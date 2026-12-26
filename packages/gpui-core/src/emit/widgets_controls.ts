@@ -54,7 +54,7 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
 
   const onSubmit = node.props.on_submit;
   const onSubmitCb = onSubmit
-    ? `Some(Box::new(|app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${emitAppMessageExpr(onSubmit, "Input", "onSubmit", ctx)}, window, cx); }))`
+    ? `{ let __draki_submit_msg = ${emitAppMessageExpr(onSubmit, "Input", "onSubmit", ctx)}; Some(Box::new(move |app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_submit_msg.clone(), window, cx); })) }`
     : "None";
 
   const appearance = readBool(node.props, "appearance", node.tag);

@@ -1,3 +1,5 @@
+/** @jsxRuntime automatic */
+/** @jsxImportSource @draki/core */
 import {
   Button,
   Column,

@@ -1925,10 +1925,10 @@ export function generateGpuiAppRs(
     "",
     "    #[allow(unused_variables)]",
     "    pub fn title(&self) -> String {",
+    "        let router = &self.router;",
+    "        let theme_mode = self.theme_context();",
     ...(col.titleArms.length > 0
       ? [
-          "        let router = &self.router;",
-          "        let theme_mode = self.theme_context();",
           "        if router.current_route::<Route>().is_none() {",
           `            return ${defaultTitleExpr};`,
           "        }",
