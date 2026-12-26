@@ -1,7 +1,8 @@
 //! Persistent widget state bridge (`InputHost`, `TextBuffer`) for GPUI generated views.
 
+use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -78,35 +79,268 @@ impl SyncTracker {
     }
 }
 
-struct InputEntry {
-    entity: Entity<InputState>,
-    sync: Rc<RefCell<SyncTracker>>,
-    last_seen_frame: u64,
-    on_submit_slot: Box<dyn std::any::Any>,
-    _subscription: Subscription,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputPropDiff {
+    value: bool,
+    placeholder: bool,
+    masked: bool,
 }
 
-struct TextareaEntry {
-    entity: Entity<TextareaState>,
+impl InputPropDiff {
+    fn any(self) -> bool {
+        self.value || self.placeholder || self.masked
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextareaPropDiff {
+    value: bool,
+    placeholder: bool,
+}
+
+impl TextareaPropDiff {
+    fn any(self) -> bool {
+        self.value || self.placeholder
+    }
+}
+
+struct CallbackSlot<C> {
+    inner: Rc<RefCell<C>>,
+}
+
+impl<C> Clone for CallbackSlot<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+        }
+    }
+}
+
+impl<C> CallbackSlot<C> {
+    fn new(value: C) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(value)),
+        }
+    }
+
+    fn replace(&self, next: C) {
+        // Move the previous callback out of the RefMut borrow before dropping it so a Drop impl
+        // that inspects the slot cannot trigger a re-entrant RefCell borrow panic.
+        let _prev = { std::mem::replace(&mut *self.inner.borrow_mut(), next) };
+    }
+
+    fn read_with<R>(&self, f: impl FnOnce(&C) -> R) -> R {
+        let borrow = self.inner.borrow();
+        f(&borrow)
+    }
+}
+
+struct InputCallbacks<A> {
+    on_change: Option<Rc<InputChangeCallback<A>>>,
+    on_submit: Option<Rc<InputSubmitCallback<A>>>,
+}
+
+impl<A> InputCallbacks<A> {
+    fn new(
+        on_change: Option<InputChangeCallback<A>>,
+        on_submit: Option<InputSubmitCallback<A>>,
+    ) -> Self {
+        Self {
+            on_change: on_change.map(Rc::new),
+            on_submit: on_submit.map(Rc::new),
+        }
+    }
+}
+
+struct TextareaCallbacks<A> {
+    on_change: Option<Rc<InputChangeCallback<A>>>,
+}
+
+impl<A> TextareaCallbacks<A> {
+    fn new(on_change: Option<InputChangeCallback<A>>) -> Self {
+        Self {
+            on_change: on_change.map(Rc::new),
+        }
+    }
+}
+
+struct InputRecord<E, S> {
+    entity: E,
     sync: Rc<RefCell<SyncTracker>>,
     last_seen_frame: u64,
-    _subscription: Subscription,
+    last_placeholder: String,
+    last_masked: bool,
+    callbacks: Rc<dyn Any>,
+    _subscription: S,
+}
+
+impl<E, S> InputRecord<E, S> {
+    fn compute_prop_diff(
+        &mut self,
+        value: &str,
+        placeholder: &str,
+        masked: bool,
+    ) -> InputPropDiff {
+        let value_changed = { self.sync.borrow_mut().take_programmatic_sync(value) };
+        let placeholder_changed = if self.last_placeholder != placeholder {
+            self.last_placeholder.clear();
+            self.last_placeholder.push_str(placeholder);
+            true
+        } else {
+            false
+        };
+        let masked_changed = if self.last_masked != masked {
+            self.last_masked = masked;
+            true
+        } else {
+            false
+        };
+        InputPropDiff {
+            value: value_changed,
+            placeholder: placeholder_changed,
+            masked: masked_changed,
+        }
+    }
+}
+
+struct TextareaRecord<E, S> {
+    entity: E,
+    sync: Rc<RefCell<SyncTracker>>,
+    last_seen_frame: u64,
+    last_placeholder: String,
+    callbacks: Rc<dyn Any>,
+    _subscription: S,
+}
+
+impl<E, S> TextareaRecord<E, S> {
+    fn compute_prop_diff(&mut self, value: &str, placeholder: &str) -> TextareaPropDiff {
+        let value_changed = { self.sync.borrow_mut().take_programmatic_sync(value) };
+        let placeholder_changed = if self.last_placeholder != placeholder {
+            self.last_placeholder.clear();
+            self.last_placeholder.push_str(placeholder);
+            true
+        } else {
+            false
+        };
+        TextareaPropDiff {
+            value: value_changed,
+            placeholder: placeholder_changed,
+        }
+    }
+}
+
+struct KeyedInputStore<I, T, S> {
+    frame_seq: u64,
+    inputs: HashMap<String, InputRecord<I, S>>,
+    textareas: HashMap<String, TextareaRecord<T, S>>,
+    frame_tracking: bool,
+    touched_inputs: HashSet<String>,
+    touched_textareas: HashSet<String>,
+}
+
+impl<I, T, S> Default for KeyedInputStore<I, T, S> {
+    fn default() -> Self {
+        Self {
+            frame_seq: 0,
+            inputs: HashMap::new(),
+            textareas: HashMap::new(),
+            frame_tracking: false,
+            touched_inputs: HashSet::new(),
+            touched_textareas: HashSet::new(),
+        }
+    }
+}
+
+impl<I, T, S> KeyedInputStore<I, T, S> {
+    fn len(&self) -> usize {
+        self.inputs.len() + self.textareas.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inputs.is_empty() && self.textareas.is_empty()
+    }
+
+    fn mark_input_touched(&mut self, key: &str) {
+        if self.frame_tracking {
+            self.touched_inputs.insert(key.to_string());
+        }
+    }
+
+    fn mark_textarea_touched(&mut self, key: &str) {
+        if self.frame_tracking {
+            self.touched_textareas.insert(key.to_string());
+        }
+    }
+
+    fn remove(&mut self, key: &str) -> bool {
+        let removed_input = self.inputs.remove(key).is_some();
+        let removed_textarea = self.textareas.remove(key).is_some();
+        self.touched_inputs.remove(key);
+        self.touched_textareas.remove(key);
+        removed_input || removed_textarea
+    }
+
+    fn retain_keys(&mut self, active: &HashSet<String>) {
+        self.inputs.retain(|k, _| active.contains(k));
+        self.textareas.retain(|k, _| active.contains(k));
+        if self.frame_tracking {
+            self.touched_inputs.retain(|k| active.contains(k));
+            self.touched_textareas.retain(|k| active.contains(k));
+        }
+    }
+
+    fn clear_prefix(&mut self, prefix: &str) -> usize {
+        let before = self.len();
+        self.inputs.retain(|k, _| !k.starts_with(prefix));
+        self.textareas.retain(|k, _| !k.starts_with(prefix));
+        if self.frame_tracking {
+            self.touched_inputs.retain(|k| !k.starts_with(prefix));
+            self.touched_textareas.retain(|k| !k.starts_with(prefix));
+        }
+        before - self.len()
+    }
+
+    fn clear(&mut self) {
+        self.inputs.clear();
+        self.textareas.clear();
+        self.touched_inputs.clear();
+        self.touched_textareas.clear();
+        self.frame_tracking = false;
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.frame_tracking = true;
+        self.touched_inputs.clear();
+        self.touched_textareas.clear();
+    }
+
+    fn end_frame(&mut self) -> usize {
+        if !self.frame_tracking {
+            return 0;
+        }
+        let before = self.len();
+        let touched_inputs = std::mem::take(&mut self.touched_inputs);
+        let touched_textareas = std::mem::take(&mut self.touched_textareas);
+        self.inputs.retain(|k, _| touched_inputs.contains(k));
+        self.textareas.retain(|k, _| touched_textareas.contains(k));
+        self.frame_tracking = false;
+        before - self.len()
+    }
 }
 
 /// Manages persistent `gpui-component` [`InputState`] and [`TextareaState`] entities
 /// across render frames while synchronizing programmatic Rust state updates cleanly.
 #[derive(Default)]
 pub struct InputHost {
-    frame_seq: u64,
-    inputs: HashMap<String, InputEntry>,
-    textareas: HashMap<String, TextareaEntry>,
+    store: KeyedInputStore<Entity<InputState>, Entity<TextareaState>, Subscription>,
 }
 
 impl fmt::Debug for InputHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InputHost")
-            .field("inputs", &self.inputs.len())
-            .field("textareas", &self.textareas.len())
+            .field("inputs", &self.store.inputs.len())
+            .field("textareas", &self.store.textareas.len())
             .finish()
     }
 }
@@ -117,24 +351,60 @@ impl InputHost {
         Self::default()
     }
 
-    /// Advances the active render frame generation so unmounted inputs no longer count as focused.
-    pub fn begin_frame(&mut self) {
-        self.frame_seq = self.frame_seq.wrapping_add(1);
-    }
-
     /// Returns `true` if any mounted single-line input or multi-line textarea currently holds focus.
     pub fn has_focused_input(&self, window: &Window, cx: &gpui::App) -> bool {
         use gpui::Focusable as _;
-        let active_frame = self.frame_seq;
-        self.inputs.values().any(|entry| {
+        let active_frame = self.store.frame_seq;
+        self.store.inputs.values().any(|entry| {
             entry.last_seen_frame == active_frame
                 && entry.entity.read(cx).focus_handle(cx).is_focused(window)
-        }) || self.textareas.values().any(|entry| {
+        }) || self.store.textareas.values().any(|entry| {
             entry.last_seen_frame == active_frame
                 && entry.entity.read(cx).focus_handle(cx).is_focused(window)
         })
     }
 
+    /// Returns the total number of cached input and textarea entities.
+    pub fn len(&self) -> usize {
+        self.store.len()
+    }
+
+    /// Returns `true` if no input or textarea entities are cached.
+    pub fn is_empty(&self) -> bool {
+        self.store.is_empty()
+    }
+
+    /// Drops any cached input or textarea entry matching `key`, releasing its entity and subscription.
+    pub fn remove(&mut self, key: &str) -> bool {
+        self.store.remove(key)
+    }
+
+    /// Retains only entries whose keys appear in `active`, dropping unmounted entries.
+    pub fn retain_keys(&mut self, active: &HashSet<String>) {
+        self.store.retain_keys(active);
+    }
+
+    /// Drops all entries whose keys start with `prefix`, returning the number of removed entries.
+    pub fn clear_prefix(&mut self, prefix: &str) -> usize {
+        self.store.clear_prefix(prefix)
+    }
+
+    /// Drops all cached inputs and textareas.
+    pub fn clear(&mut self) {
+        self.store.clear();
+    }
+
+    /// Advances the active render frame generation and begins a frame mark-and-sweep pass.
+    /// Pair with [`Self::end_frame`] to drop untouched entries.
+    pub fn begin_frame(&mut self) {
+        self.store.begin_frame();
+    }
+
+    /// Completes a frame pass started by [`Self::begin_frame`], dropping entries not touched
+    /// during the frame and returning the number of pruned entries.
+    pub fn end_frame(&mut self) -> usize {
+        self.store.end_frame()
+    }
     /// Returns (or lazily creates and subscribes to) a single-line [`InputState`] entity.
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_input<A: 'static>(
@@ -148,20 +418,32 @@ impl InputHost {
         on_change: Option<InputChangeCallback<A>>,
         on_submit: Option<InputSubmitCallback<A>>,
     ) -> Entity<InputState> {
-        if let Some(entry) = self.inputs.get_mut(key) {
-            entry.last_seen_frame = self.frame_seq;
-            if let Some(slot) = entry
-                .on_submit_slot
-                .downcast_ref::<Rc<RefCell<Option<InputSubmitCallback<A>>>>>()
-            {
-                *slot.borrow_mut() = on_submit;
-            }
-            let needs_sync = { entry.sync.borrow_mut().take_programmatic_sync(value) };
-            if needs_sync {
-                let next_val = value.to_string();
-                entry
-                    .entity
-                    .update(cx, |state, cx| state.set_value(next_val, window, cx));
+        self.store.mark_input_touched(key);
+
+        let next_callbacks = InputCallbacks::new(on_change, on_submit);
+        let active_frame = self.store.frame_seq;
+        if let Some(entry) = self.store.inputs.get_mut(key)
+            && let Some(slot) = entry
+                .callbacks
+                .downcast_ref::<CallbackSlot<InputCallbacks<A>>>()
+        {
+            entry.last_seen_frame = active_frame;
+            slot.replace(next_callbacks);
+            let diff = entry.compute_prop_diff(value, placeholder, masked);
+            if diff.any() {
+                let next_val = diff.value.then(|| value.to_string());
+                let next_placeholder = diff.placeholder.then(|| placeholder.to_string());
+                entry.entity.update(cx, |state, cx| {
+                    if let Some(val) = next_val {
+                        state.set_value(val, window, cx);
+                    }
+                    if let Some(ph) = next_placeholder {
+                        state.set_placeholder(ph, window, cx);
+                    }
+                    if diff.masked {
+                        state.set_masked(masked, window, cx);
+                    }
+                });
             }
             return entry.entity.clone();
         }
@@ -176,9 +458,9 @@ impl InputHost {
         });
         let sync = Rc::new(RefCell::new(SyncTracker::new(value)));
         let synced_cb = Rc::clone(&sync);
-        let on_submit_rc: Rc<RefCell<Option<InputSubmitCallback<A>>>> =
-            Rc::new(RefCell::new(on_submit));
-        let on_submit_cb = Rc::clone(&on_submit_rc);
+        let callbacks_slot = Rc::new(CallbackSlot::new(next_callbacks));
+        let callbacks_cb = Rc::clone(&callbacks_slot);
+
         let subscription = cx.subscribe_in(
             &entity,
             window,
@@ -188,25 +470,29 @@ impl InputHost {
                     {
                         synced_cb.borrow_mut().record_user_change(current.clone());
                     }
-                    if let Some(cb) = on_change.as_ref() {
+                    let cb = callbacks_cb.read_with(|cbs| cbs.on_change.clone());
+                    if let Some(cb) = cb {
                         cb(app, current, window, cx);
                     }
                 }
                 InputEvent::PressEnter { .. } => {
-                    if let Some(cb) = on_submit_cb.borrow().as_ref() {
+                    let cb = callbacks_cb.read_with(|cbs| cbs.on_submit.clone());
+                    if let Some(cb) = cb {
                         cb(app, window, cx);
                     }
                 }
                 InputEvent::Focus | InputEvent::Blur => {}
             },
         );
-        self.inputs.insert(
+        self.store.inputs.insert(
             key.to_string(),
-            InputEntry {
+            InputRecord {
                 entity: entity.clone(),
                 sync,
-                last_seen_frame: self.frame_seq,
-                on_submit_slot: Box::new(on_submit_rc),
+                last_seen_frame: active_frame,
+                last_placeholder: placeholder.to_string(),
+                last_masked: masked,
+                callbacks: callbacks_slot,
                 _subscription: subscription,
             },
         );
@@ -223,14 +509,29 @@ impl InputHost {
         cx: &mut Context<A>,
         on_change: Option<InputChangeCallback<A>>,
     ) -> Entity<TextareaState> {
-        if let Some(entry) = self.textareas.get_mut(key) {
-            entry.last_seen_frame = self.frame_seq;
-            let needs_sync = { entry.sync.borrow_mut().take_programmatic_sync(value) };
-            if needs_sync {
-                let next_val = value.to_string();
-                entry
-                    .entity
-                    .update(cx, |state, cx| state.set_value(next_val, window, cx));
+        self.store.mark_textarea_touched(key);
+
+        let next_callbacks = TextareaCallbacks::new(on_change);
+        let active_frame = self.store.frame_seq;
+        if let Some(entry) = self.store.textareas.get_mut(key)
+            && let Some(slot) = entry
+                .callbacks
+                .downcast_ref::<CallbackSlot<TextareaCallbacks<A>>>()
+        {
+            entry.last_seen_frame = active_frame;
+            slot.replace(next_callbacks);
+            let diff = entry.compute_prop_diff(value, placeholder);
+            if diff.any() {
+                let next_val = diff.value.then(|| value.to_string());
+                let next_placeholder = diff.placeholder.then(|| placeholder.to_string());
+                entry.entity.update(cx, |state, cx| {
+                    if let Some(val) = next_val {
+                        state.set_value(val, window, cx);
+                    }
+                    if let Some(ph) = next_placeholder {
+                        state.set_placeholder(ph, window, cx);
+                    }
+                });
             }
             return entry.entity.clone();
         }
@@ -244,6 +545,9 @@ impl InputHost {
         });
         let sync = Rc::new(RefCell::new(SyncTracker::new(value)));
         let synced_cb = Rc::clone(&sync);
+        let callbacks_slot = Rc::new(CallbackSlot::new(next_callbacks));
+        let callbacks_cb = Rc::clone(&callbacks_slot);
+
         let subscription = cx.subscribe_in(
             &entity,
             window,
@@ -253,18 +557,21 @@ impl InputHost {
                     {
                         synced_cb.borrow_mut().record_user_change(current.clone());
                     }
-                    if let Some(cb) = on_change.as_ref() {
+                    let cb = callbacks_cb.read_with(|cbs| cbs.on_change.clone());
+                    if let Some(cb) = cb {
                         cb(app, current, window, cx);
                     }
                 }
             },
         );
-        self.textareas.insert(
+        self.store.textareas.insert(
             key.to_string(),
-            TextareaEntry {
+            TextareaRecord {
                 entity: entity.clone(),
                 sync,
-                last_seen_frame: self.frame_seq,
+                last_seen_frame: active_frame,
+                last_placeholder: placeholder.to_string(),
+                callbacks: callbacks_slot,
                 _subscription: subscription,
             },
         );
@@ -275,6 +582,59 @@ impl InputHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    struct DropCounter(Rc<Cell<usize>>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    fn insert_dummy_input(
+        store: &mut KeyedInputStore<DropCounter, DropCounter, ()>,
+        key: &str,
+        value: &str,
+        placeholder: &str,
+        masked: bool,
+        drops: &Rc<Cell<usize>>,
+    ) {
+        store.mark_input_touched(key);
+        store.inputs.insert(
+            key.to_string(),
+            InputRecord {
+                entity: DropCounter(Rc::clone(drops)),
+                sync: Rc::new(RefCell::new(SyncTracker::new(value))),
+                last_seen_frame: store.frame_seq,
+                last_placeholder: placeholder.to_string(),
+                last_masked: masked,
+                callbacks: Rc::new(CallbackSlot::new(())),
+                _subscription: (),
+            },
+        );
+    }
+
+    fn insert_dummy_textarea(
+        store: &mut KeyedInputStore<DropCounter, DropCounter, ()>,
+        key: &str,
+        value: &str,
+        placeholder: &str,
+        drops: &Rc<Cell<usize>>,
+    ) {
+        store.mark_textarea_touched(key);
+        store.textareas.insert(
+            key.to_string(),
+            TextareaRecord {
+                entity: DropCounter(Rc::clone(drops)),
+                sync: Rc::new(RefCell::new(SyncTracker::new(value))),
+                last_seen_frame: store.frame_seq,
+                last_placeholder: placeholder.to_string(),
+                callbacks: Rc::new(CallbackSlot::new(())),
+                _subscription: (),
+            },
+        );
+    }
 
     #[test]
     fn text_buffer_supports_default_as_ref_display_and_updates() {
@@ -301,5 +661,178 @@ mod tests {
 
         assert!(tracker.take_programmatic_sync("loaded file"));
         assert!(!tracker.take_programmatic_sync("loaded file"));
+    }
+
+    #[test]
+    fn prop_diffs_trigger_only_when_value_placeholder_or_masked_changes() {
+        let drops = Rc::new(Cell::new(0));
+        let mut store = KeyedInputStore::<DropCounter, DropCounter, ()>::default();
+        insert_dummy_input(&mut store, "pw", "secret", "Enter password", true, &drops);
+        insert_dummy_textarea(&mut store, "notes", "hello", "Write notes", &drops);
+
+        let input = store.inputs.get_mut("pw").unwrap();
+        let unchanged_input = input.compute_prop_diff("secret", "Enter password", true);
+        assert!(!unchanged_input.any());
+        assert_eq!(
+            unchanged_input,
+            InputPropDiff {
+                value: false,
+                placeholder: false,
+                masked: false,
+            }
+        );
+
+        let ph_and_mask = input.compute_prop_diff("secret", "New placeholder", false);
+        assert!(ph_and_mask.any());
+        assert_eq!(
+            ph_and_mask,
+            InputPropDiff {
+                value: false,
+                placeholder: true,
+                masked: true,
+            }
+        );
+        assert!(!input.compute_prop_diff("secret", "New placeholder", false).any());
+
+        let val_only = input.compute_prop_diff("updated", "New placeholder", false);
+        assert!(val_only.any());
+        assert_eq!(
+            val_only,
+            InputPropDiff {
+                value: true,
+                placeholder: false,
+                masked: false,
+            }
+        );
+
+        let textarea = store.textareas.get_mut("notes").unwrap();
+        let unchanged_ta = textarea.compute_prop_diff("hello", "Write notes");
+        assert!(!unchanged_ta.any());
+        let ph_ta = textarea.compute_prop_diff("hello", "Localized placeholder");
+        assert!(ph_ta.any());
+        assert_eq!(
+            ph_ta,
+            TextareaPropDiff {
+                value: false,
+                placeholder: true,
+            }
+        );
+        let val_ta = textarea.compute_prop_diff("next body", "Localized placeholder");
+        assert!(val_ta.any());
+        assert_eq!(
+            val_ta,
+            TextareaPropDiff {
+                value: true,
+                placeholder: false,
+            }
+        );
+    }
+
+    #[test]
+    fn callback_slot_replaces_closures_drops_old_outside_borrow_and_allows_reentrant_updates() {
+        type Handler = Rc<dyn Fn(&mut Vec<String>, String)>;
+        let slot: CallbackSlot<Option<Handler>> = CallbackSlot::new(Some(Rc::new(|log, v| {
+            log.push(format!("v1:{v}"));
+        })));
+
+        let mut log = Vec::new();
+        let cb1 = slot.read_with(Clone::clone).unwrap();
+        cb1(&mut log, "a".to_string());
+        assert_eq!(log, vec!["v1:a"]);
+
+        // Drop probe proves CallbackSlot::replace releases RefMut before dropping the previous callback.
+        struct DropReader(CallbackSlot<Option<Handler>>, Rc<Cell<bool>>);
+        impl Drop for DropReader {
+            fn drop(&mut self) {
+                let is_some = self.0.read_with(Option::is_some);
+                self.1.set(is_some);
+            }
+        }
+        let saw_next_on_drop = Rc::new(Cell::new(false));
+        let drop_probe = DropReader(slot.clone(), Rc::clone(&saw_next_on_drop));
+
+        let slot_for_cb = slot.clone();
+        slot.replace(Some(Rc::new(move |log, v| {
+            let _ = &drop_probe;
+            log.push(format!("v2:{v}"));
+            slot_for_cb.replace(Some(Rc::new(|log, next| {
+                log.push(format!("v3:{next}"));
+            })));
+        })));
+
+        let cb2 = slot.read_with(Clone::clone).unwrap();
+        cb2(&mut log, "b".to_string());
+        drop(cb2);
+        assert!(saw_next_on_drop.get());
+
+        let cb3 = slot.read_with(Clone::clone).unwrap();
+        cb3(&mut log, "c".to_string());
+
+        slot.replace(None);
+        assert!(slot.read_with(Clone::clone).is_none());
+        assert_eq!(log, vec!["v1:a", "v2:b", "v3:c"]);
+    }
+
+    #[test]
+    fn keyed_store_prunes_via_remove_retain_prefix_and_frame_sweep_dropping_entities() {
+        let drops = Rc::new(Cell::new(0));
+        let mut store = KeyedInputStore::<DropCounter, DropCounter, ()>::default();
+        assert!(store.is_empty());
+        assert_eq!(store.end_frame(), 0);
+
+        insert_dummy_input(&mut store, "modal/name", "", "", false, &drops);
+        insert_dummy_input(&mut store, "modal/email", "", "", false, &drops);
+        insert_dummy_input(&mut store, "search", "", "", false, &drops);
+        insert_dummy_textarea(&mut store, "modal/bio", "", "", &drops);
+        insert_dummy_textarea(&mut store, "editor/main", "", "", &drops);
+        assert_eq!(store.len(), 5);
+        assert_eq!(drops.get(), 0);
+
+        assert_eq!(store.clear_prefix("modal/"), 3);
+        assert_eq!(store.len(), 2);
+        assert_eq!(drops.get(), 3);
+
+        assert!(store.remove("search"));
+        assert!(!store.remove("search"));
+        assert_eq!(store.len(), 1);
+        assert_eq!(drops.get(), 4);
+
+        insert_dummy_input(&mut store, "row/1", "", "", false, &drops);
+        insert_dummy_input(&mut store, "row/2", "", "", false, &drops);
+        let active = HashSet::from(["editor/main".to_string(), "row/2".to_string()]);
+        store.retain_keys(&active);
+        assert_eq!(store.len(), 2);
+        assert_eq!(drops.get(), 5);
+
+        // Frame mark-and-sweep preserves touched inputs AND touched textareas while dropping untouched ones.
+        insert_dummy_textarea(&mut store, "editor/stale", "", "", &drops);
+        store.begin_frame();
+        store.mark_input_touched("row/2");
+        store.mark_textarea_touched("editor/main");
+        assert_eq!(store.end_frame(), 1);
+        assert_eq!(store.len(), 2);
+        assert_eq!(drops.get(), 6);
+        assert!(store.inputs.contains_key("row/2"));
+        assert!(store.textareas.contains_key("editor/main"));
+        assert!(!store.textareas.contains_key("editor/stale"));
+
+        // Mid-frame clear_prefix removes matching touched entries cleanly.
+        insert_dummy_input(&mut store, "panel/a", "", "", false, &drops);
+        store.begin_frame();
+        store.mark_input_touched("panel/a");
+        store.mark_input_touched("row/2");
+        assert_eq!(store.clear_prefix("panel/"), 1);
+        assert_eq!(store.end_frame(), 1);
+        assert_eq!(store.len(), 1);
+        assert!(store.inputs.contains_key("row/2"));
+        assert_eq!(drops.get(), 8);
+
+        // Mid-frame clear resets frame_tracking so a subsequent end_frame is a no-op.
+        store.begin_frame();
+        store.mark_input_touched("row/2");
+        store.clear();
+        assert!(store.is_empty());
+        assert_eq!(drops.get(), 9);
+        assert_eq!(store.end_frame(), 0);
     }
 }

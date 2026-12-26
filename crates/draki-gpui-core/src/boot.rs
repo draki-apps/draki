@@ -3,11 +3,13 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::future::Future as _;
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Poll, Waker};
 
 use draki_runtime::{
-    AppCommand, AppLifecycle, HostWindowConfig, PRIMARY_WINDOW_LABEL, SystemEvent, ThemeMessage,
-    ThemeMode, WindowCommand, WindowHandleRef, WindowOpenOptions,
+    AppCommand, AppLifecycle, CommandReceiver, HostWindowConfig, PRIMARY_WINDOW_LABEL, SystemEvent,
+    ThemeMessage, ThemeMode, WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
 #[cfg(not(target_family = "wasm"))]
 use gpui::WindowBounds;
@@ -259,20 +261,71 @@ pub fn build_window_options(config: &WindowConfig, cx: &App) -> WindowOptions {
     build_window_options_with_bounds(config, bounds)
 }
 
-/// Applies an engine-agnostic [`WindowCommand`] to a live GPUI [`Window`].
-pub fn apply_window_command(command: WindowCommand, window: &mut Window, cx: &mut App) {
+trait WindowCommandTarget {
+    fn set_title(&mut self, title: &str);
+    fn resize(&mut self, width: f32, height: f32);
+    fn minimize(&mut self);
+    fn activate(&mut self);
+    fn is_maximized(&self) -> bool;
+    fn zoom(&mut self);
+    fn hide_app(&mut self);
+    fn activate_app_and_window(&mut self);
+    fn close(&mut self);
+}
+
+impl WindowCommandTarget for (&mut Window, &mut App) {
+    fn set_title(&mut self, title: &str) {
+        self.0.set_window_title(title);
+    }
+
+    fn resize(&mut self, width: f32, height: f32) {
+        self.0.resize(size(px(width), px(height)));
+    }
+
+    fn minimize(&mut self) {
+        self.0.minimize_window();
+    }
+
+    fn activate(&mut self) {
+        self.0.activate_window();
+    }
+
+    fn is_maximized(&self) -> bool {
+        self.0.is_maximized()
+    }
+
+    fn zoom(&mut self) {
+        self.0.zoom_window();
+    }
+
+    fn hide_app(&mut self) {
+        self.1.hide();
+    }
+
+    fn activate_app_and_window(&mut self) {
+        self.1.activate(true);
+        self.0.activate_window();
+    }
+
+    fn close(&mut self) {
+        self.0.remove_window();
+    }
+}
+
+fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowCommandTarget) {
     match command {
-        WindowCommand::SetTitle(title) => window.set_window_title(&title),
-        WindowCommand::SetSize { width, height } => window.resize(size(px(width), px(height))),
-        WindowCommand::SetMinimized(true) => window.minimize_window(),
-        WindowCommand::SetMinimized(false) => window.activate_window(),
-        WindowCommand::SetMaximized(_) => window.zoom_window(),
-        WindowCommand::SetVisible(false) => cx.hide(),
-        WindowCommand::SetVisible(true) | WindowCommand::Focus => {
-            cx.activate(true);
-            window.activate_window();
+        WindowCommand::SetTitle(title) => target.set_title(&title),
+        WindowCommand::SetSize { width, height } => target.resize(width, height),
+        WindowCommand::SetMinimized(true) => target.minimize(),
+        WindowCommand::SetMinimized(false) => target.activate(),
+        WindowCommand::SetMaximized(maximize) => {
+            if target.is_maximized() != maximize {
+                target.zoom();
+            }
         }
-        WindowCommand::Close => window.remove_window(),
+        WindowCommand::SetVisible(false) => target.hide_app(),
+        WindowCommand::SetVisible(true) | WindowCommand::Focus => target.activate_app_and_window(),
+        WindowCommand::Close => target.close(),
         WindowCommand::SetPosition { .. }
         | WindowCommand::SetAlwaysOnTop(_)
         | WindowCommand::SetDecorations(_)
@@ -280,6 +333,104 @@ pub fn apply_window_command(command: WindowCommand, window: &mut Window, cx: &mu
         | WindowCommand::Open(_)
         | WindowCommand::Target { .. }
         | WindowCommand::NavigateWindow { .. } => {}
+    }
+}
+
+/// Applies an engine-agnostic [`WindowCommand`] to a live GPUI [`Window`].
+pub fn apply_window_command(command: WindowCommand, window: &mut Window, cx: &mut App) {
+    let mut target = (window, cx);
+    apply_window_command_to(command, &mut target);
+}
+
+#[derive(Default)]
+struct ShutdownState {
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+/// Async cancellation signal stopping the GPUI command loop when the window closes or app quits.
+#[derive(Clone, Default)]
+struct ShutdownSignal {
+    state: Arc<Mutex<ShutdownState>>,
+}
+
+impl ShutdownSignal {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn trigger(&self) {
+        let waker = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("gpui shutdown signal mutex poisoned");
+            guard.closed = true;
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn register_waker(&self, waker: &Waker) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("gpui shutdown signal mutex poisoned");
+        if guard.closed {
+            return true;
+        }
+        if guard
+            .waker
+            .as_ref()
+            .is_none_or(|existing| !existing.will_wake(waker))
+        {
+            guard.waker = Some(waker.clone());
+        }
+        false
+    }
+
+    fn clear_waker(&self) {
+        let _old = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("gpui shutdown signal mutex poisoned");
+            guard.waker.take()
+        };
+    }
+}
+
+async fn recv_command_or_shutdown(
+    rx: &CommandReceiver,
+    shutdown: &ShutdownSignal,
+) -> Option<AppCommand> {
+    let mut recv_fut = std::pin::pin!(rx.recv_async());
+    std::future::poll_fn(|cx| {
+        if shutdown.register_waker(cx.waker()) {
+            shutdown.clear_waker();
+            return Poll::Ready(None);
+        }
+        match recv_fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(cmd)) => {
+                shutdown.clear_waker();
+                Poll::Ready(Some(cmd))
+            }
+            Poll::Ready(Err(_)) => {
+                shutdown.clear_waker();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+fn shutdown_weak_lifecycle(lifecycle: &Weak<Mutex<AppLifecycle>>) {
+    if let Some(lc) = lifecycle.upgrade() {
+        let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+        guard.shutdown();
     }
 }
 
@@ -318,7 +469,7 @@ fn apply_standalone_theme_command(
     msg: ThemeMessage,
     window: &mut Window,
     cx: &mut App,
-    lifecycle: &Arc<Mutex<AppLifecycle>>,
+    lifecycle: &Weak<Mutex<AppLifecycle>>,
 ) {
     let resolved = match msg {
         ThemeMessage::SetLight => {
@@ -337,16 +488,16 @@ fn apply_standalone_theme_command(
             mode
         }
     };
-    let mut guard = lifecycle
-        .lock()
-        .expect("gpui app lifecycle mutex poisoned");
-    guard.dispatch_event(&SystemEvent::ThemeChanged(resolved));
+    if let Some(lc) = lifecycle.upgrade() {
+        let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+        guard.dispatch_event(&SystemEvent::ThemeChanged(resolved));
+    }
 }
 
 struct CommandDispatchContext<'a, V: Render + 'static> {
     any_window: AnyWindowHandle,
     view_entity: Option<&'a Entity<V>>,
-    lifecycle: &'a Arc<Mutex<AppLifecycle>>,
+    lifecycle: &'a Weak<Mutex<AppLifecycle>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -358,16 +509,11 @@ struct CommandDispatchPlan {
 
 fn plan_command_dispatch(
     command: AppCommand,
-    lifecycle: &Arc<Mutex<AppLifecycle>>,
+    lifecycle: &Weak<Mutex<AppLifecycle>>,
 ) -> CommandDispatchPlan {
     match command {
         AppCommand::Exit => {
-            {
-                let mut guard = lifecycle
-                    .lock()
-                    .expect("gpui app lifecycle mutex poisoned");
-                guard.shutdown();
-            }
+            shutdown_weak_lifecycle(lifecycle);
             CommandDispatchPlan {
                 window_cmd: None,
                 view_cmd: None,
@@ -383,11 +529,12 @@ fn plan_command_dispatch(
                 should_quit: false,
             }
         }
+        // `AppCommand::Plugin` is broadcast to `AppLifecycle` once here before forwarding
+        // to the view handler (e.g. generated `App::handle_host_command`, which only resolves
+        // pending result callbacks and does not re-dispatch `SystemEvent::Plugin`).
         AppCommand::Plugin(event) => {
-            {
-                let mut guard = lifecycle
-                    .lock()
-                    .expect("gpui app lifecycle mutex poisoned");
+            if let Some(lc) = lifecycle.upgrade() {
+                let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
                 guard.dispatch_event(&SystemEvent::Plugin(event.clone()));
             }
             CommandDispatchPlan {
@@ -474,7 +621,7 @@ where
     F: FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 {
     let shared = Arc::new(Mutex::new(lifecycle));
-    let theme_lifecycle = Arc::clone(&shared);
+    let theme_lifecycle = Arc::downgrade(&shared);
     run_app_with_shared_lifecycle(
         config,
         shared,
@@ -489,6 +636,10 @@ where
 
 /// Launches a GPUI 0.3 application with an [`AppLifecycle`] and a custom view command handler
 /// for route navigation, theme switching, and plugin events.
+///
+/// `AppCommand::Plugin` is dispatched to [`AppLifecycle`] once by the host loop before being
+/// forwarded to `on_command`; view handlers should resolve view-side callbacks without
+/// re-dispatching `SystemEvent::Plugin` back to [`AppLifecycle`].
 pub fn run_app_with_command_handler<V, F, H>(
     config: WindowConfig,
     lifecycle: AppLifecycle,
@@ -504,6 +655,10 @@ pub fn run_app_with_command_handler<V, F, H>(
 
 /// Launches a GPUI 0.3 application with a shared [`Arc<Mutex<AppLifecycle>>`] and custom view
 /// command handler, allowing the root view to also emit lifecycle events directly.
+///
+/// `AppCommand::Plugin` is dispatched to [`AppLifecycle`] once by the host loop before being
+/// forwarded to `on_command`; view handlers should resolve view-side callbacks without
+/// re-dispatching `SystemEvent::Plugin` back to [`AppLifecycle`].
 pub fn run_app_with_shared_lifecycle<V, F, H>(
     config: WindowConfig,
     lifecycle: Arc<Mutex<AppLifecycle>>,
@@ -536,12 +691,39 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
             return;
         }
 
-        let quit_lifecycle = Arc::clone(&lifecycle);
+        let shutdown = ShutdownSignal::new();
+        let main_window_id: Arc<Mutex<Option<WindowId>>> = Arc::new(Mutex::new(None));
+
+        let close_window_id = Arc::clone(&main_window_id);
+        let close_shutdown = shutdown.clone();
+        cx.on_window_closed(move |_cx, closed_id| {
+            let is_main = {
+                let guard = close_window_id
+                    .lock()
+                    .expect("gpui main window id mutex poisoned");
+                *guard == Some(closed_id)
+            };
+            if is_main {
+                close_shutdown.trigger();
+            }
+        })
+        .detach();
+
+        let quit_lifecycle = Arc::new(Mutex::new(Some(Arc::clone(&lifecycle))));
+        let quit_shutdown = shutdown.clone();
         cx.on_app_quit(move |_cx| {
-            let lc = Arc::clone(&quit_lifecycle);
+            quit_shutdown.trigger();
+            let lc = {
+                let mut guard = quit_lifecycle
+                    .lock()
+                    .expect("gpui quit lifecycle mutex poisoned");
+                guard.take()
+            };
             async move {
-                let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
-                guard.shutdown();
+                if let Some(lc) = lc {
+                    let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+                    guard.shutdown();
+                }
             }
         })
         .detach();
@@ -555,50 +737,59 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
 
         let options = build_window_options(&config, cx);
         let ready_lifecycle = Arc::clone(&lifecycle);
+        let open_window_id = Arc::clone(&main_window_id);
         let view_slot: Arc<Mutex<Option<Entity<V>>>> = Arc::new(Mutex::new(None));
         let view_slot_init = Arc::clone(&view_slot);
         let mut build_slot = Some(build_view);
 
         let open_task = cx.open_window(options, move |window, cx| {
+            {
+                let mut guard = open_window_id
+                    .lock()
+                    .expect("gpui main window id mutex poisoned");
+                *guard = Some(Window::window_handle(window).window_id());
+            }
             notify_window_ready(window, &ready_lifecycle);
             let build = build_slot
                 .take()
                 .expect("window builder invoked more than once");
             let view = cx.new(|cx| build(window, cx));
-            *view_slot_init
-                .lock()
-                .expect("gpui view slot mutex poisoned") = Some(view.clone());
+            {
+                let mut guard = view_slot_init
+                    .lock()
+                    .expect("gpui view slot mutex poisoned");
+                *guard = Some(view.clone());
+            }
             cx.new(|cx| Root::new(view, window, cx))
         });
 
-        let cmd_lifecycle = Arc::clone(&lifecycle);
+        let cmd_lifecycle = Arc::downgrade(&lifecycle);
+        let loop_shutdown = shutdown;
         cx.spawn(async move |cx: &mut AsyncApp| {
             let win_handle = match open_task.await {
                 Ok(handle) => handle,
                 Err(err) => {
                     eprintln!("draki gpui failed to open main window: {err}");
-                    {
-                        let mut guard = cmd_lifecycle
-                            .lock()
-                            .expect("gpui app lifecycle mutex poisoned");
-                        guard.shutdown();
-                    }
+                    loop_shutdown.trigger();
+                    shutdown_weak_lifecycle(&cmd_lifecycle);
                     cx.update(|cx| cx.quit());
                     return;
                 }
             };
             let any_window: AnyWindowHandle = *win_handle;
-            let view_entity = view_slot
-                .lock()
-                .expect("gpui view slot mutex poisoned")
-                .take();
+            let view_entity = {
+                let mut guard = view_slot
+                    .lock()
+                    .expect("gpui view slot mutex poisoned");
+                guard.take()
+            };
             let dispatch_ctx = CommandDispatchContext {
                 any_window,
                 view_entity: view_entity.as_ref(),
                 lifecycle: &cmd_lifecycle,
             };
 
-            while let Ok(cmd) = rx.recv_async().await {
+            while let Some(cmd) = recv_command_or_shutdown(&rx, &loop_shutdown).await {
                 if dispatch_command(cmd, &dispatch_ctx, &mut on_command, cx) {
                     break;
                 }
@@ -723,7 +914,7 @@ fn dispatch_targeted_window_command<V, H>(
 
 fn build_tracked_root<V, F>(
     open_ctx: WindowOpenContext,
-    lifecycle: &Arc<Mutex<AppLifecycle>>,
+    lifecycle: &Weak<Mutex<AppLifecycle>>,
     build_view: &Arc<F>,
     view_slot: &Arc<Mutex<Option<Entity<V>>>>,
     window: &mut Window,
@@ -733,15 +924,17 @@ where
     V: Render + 'static,
     F: Fn(WindowOpenContext, &mut Window, &mut Context<V>) -> V + 'static,
 {
-    notify_window_ready_with_label(&open_ctx.label, window, lifecycle);
-    let focus_lc = Arc::clone(lifecycle);
+    if let Some(lc) = lifecycle.upgrade() {
+        notify_window_ready_with_label(&open_ctx.label, window, &lc);
+    }
+    let focus_lc = Weak::clone(lifecycle);
     let focus_label = open_ctx.label.clone();
     let view = cx.new(|cx| {
         cx.observe_window_activation(window, move |_v, window, _cx| {
-            if window.is_window_active() {
-                let mut guard = focus_lc
-                    .lock()
-                    .expect("gpui app lifecycle mutex poisoned");
+            if window.is_window_active()
+                && let Some(lc) = focus_lc.upgrade()
+            {
+                let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
                 guard.dispatch_event(&SystemEvent::WindowFocused {
                     window_id: focus_label.clone(),
                 });
@@ -750,14 +943,17 @@ where
         .detach();
         build_view(open_ctx, window, cx)
     });
-    *view_slot.lock().expect("gpui view slot mutex poisoned") = Some(view.clone());
+    {
+        let mut guard = view_slot.lock().expect("gpui view slot mutex poisoned");
+        *guard = Some(view.clone());
+    }
     cx.new(|cx| Root::new(view, window, cx))
 }
 
 struct MultiWindowLoopContext<V: Render + 'static, F> {
     primary_app_id: Option<String>,
     primary_title: String,
-    lifecycle: Arc<Mutex<AppLifecycle>>,
+    lifecycle: Weak<Mutex<AppLifecycle>>,
     registry: Arc<Mutex<GpuiWindowRegistry<V>>>,
     build_view: Arc<F>,
 }
@@ -775,13 +971,7 @@ where
 {
     match cmd {
         AppCommand::Exit => {
-            {
-                let mut guard = ctx
-                    .lifecycle
-                    .lock()
-                    .expect("gpui app lifecycle mutex poisoned");
-                guard.shutdown();
-            }
+            shutdown_weak_lifecycle(&ctx.lifecycle);
             cx.update(|cx| cx.quit());
             return true;
         }
@@ -808,7 +998,7 @@ where
                 initial_route: Some(opts.route),
                 title_override: opts.title,
             };
-            let sec_lc = Arc::clone(&ctx.lifecycle);
+            let sec_lc = Weak::clone(&ctx.lifecycle);
             let sec_builder = Arc::clone(&ctx.build_view);
             let sec_slot: Arc<Mutex<Option<Entity<V>>>> = Arc::new(Mutex::new(None));
             let sec_slot_init = Arc::clone(&sec_slot);
@@ -819,7 +1009,11 @@ where
 
             match open_sec.await {
                 Ok(handle) => {
-                    if let Some(view) = sec_slot.lock().expect("gpui view slot mutex poisoned").take() {
+                    let view = {
+                        let mut guard = sec_slot.lock().expect("gpui view slot mutex poisoned");
+                        guard.take()
+                    };
+                    if let Some(view) = view {
                         let any_handle: AnyWindowHandle = *handle;
                         let mut guard = ctx
                             .registry
@@ -871,11 +1065,8 @@ where
             }
         }
         AppCommand::Plugin(event) => {
-            {
-                let mut guard = ctx
-                    .lifecycle
-                    .lock()
-                    .expect("gpui app lifecycle mutex poisoned");
+            if let Some(lc) = ctx.lifecycle.upgrade() {
+                let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
                 guard.dispatch_event(&SystemEvent::Plugin(event.clone()));
             }
             for (any_window, view) in registry_all(&ctx.registry) {
@@ -941,12 +1132,23 @@ pub fn run_multi_window_app<V, F, H>(
             return;
         }
 
-        let quit_lifecycle = Arc::clone(&lifecycle);
+        let shutdown = ShutdownSignal::new();
+
+        let quit_lifecycle = Arc::new(Mutex::new(Some(Arc::clone(&lifecycle))));
+        let quit_shutdown = shutdown.clone();
         cx.on_app_quit(move |_cx| {
-            let lc = Arc::clone(&quit_lifecycle);
+            quit_shutdown.trigger();
+            let lc = {
+                let mut guard = quit_lifecycle
+                    .lock()
+                    .expect("gpui quit lifecycle mutex poisoned");
+                guard.take()
+            };
             async move {
-                let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
-                guard.shutdown();
+                if let Some(lc) = lc {
+                    let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+                    guard.shutdown();
+                }
             }
         })
         .detach();
@@ -955,7 +1157,8 @@ pub fn run_multi_window_app<V, F, H>(
             Arc::new(Mutex::new(GpuiWindowRegistry::default()));
 
         let close_registry = Arc::clone(&registry);
-        let close_lifecycle = Arc::clone(&lifecycle);
+        let close_lifecycle = Arc::downgrade(&lifecycle);
+        let close_shutdown = shutdown.clone();
         cx.on_window_closed(move |cx, window_id| {
             let (closed_label, remaining) = {
                 let mut guard = close_registry
@@ -965,15 +1168,16 @@ pub fn run_multi_window_app<V, F, H>(
                 (label, guard.len())
             };
             if let Some(label) = closed_label {
-                let has_multi_window = {
-                    let mut guard = close_lifecycle
-                        .lock()
-                        .expect("gpui app lifecycle mutex poisoned");
+                let has_multi_window = if let Some(lc) = close_lifecycle.upgrade() {
+                    let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
                     let has = guard.plugin_names().contains(&"multi-window");
                     guard.dispatch_event(&SystemEvent::WindowClosed { window_id: label });
                     has
+                } else {
+                    false
                 };
                 if !has_multi_window && remaining == 0 {
+                    close_shutdown.trigger();
                     cx.quit();
                 }
             }
@@ -990,7 +1194,7 @@ pub fn run_multi_window_app<V, F, H>(
         let loop_ctx = MultiWindowLoopContext {
             primary_app_id: primary_config.app_id.clone(),
             primary_title: primary_config.title.clone(),
-            lifecycle: Arc::clone(&lifecycle),
+            lifecycle: Arc::downgrade(&lifecycle),
             registry: Arc::clone(&registry),
             build_view: Arc::clone(&build_view),
         };
@@ -998,7 +1202,7 @@ pub fn run_multi_window_app<V, F, H>(
         let primary_options = build_window_options(&primary_config, cx);
         let primary_slot: Arc<Mutex<Option<Entity<V>>>> = Arc::new(Mutex::new(None));
         let primary_slot_init = Arc::clone(&primary_slot);
-        let primary_lc = Arc::clone(&lifecycle);
+        let primary_lc = Arc::downgrade(&lifecycle);
         let primary_builder = Arc::clone(&build_view);
 
         let open_primary = cx.open_window(primary_options, move |window, cx| {
@@ -1007,30 +1211,35 @@ pub fn run_multi_window_app<V, F, H>(
                 initial_route: None,
                 title_override: None,
             };
-            build_tracked_root(open_ctx, &primary_lc, &primary_builder, &primary_slot_init, window, cx)
+            build_tracked_root(
+                open_ctx,
+                &primary_lc,
+                &primary_builder,
+                &primary_slot_init,
+                window,
+                cx,
+            )
         });
 
+        let loop_shutdown = shutdown;
         cx.spawn(async move |cx: &mut AsyncApp| {
             let primary_handle = match open_primary.await {
                 Ok(handle) => handle,
                 Err(err) => {
                     eprintln!("draki gpui failed to open primary window: {err}");
-                    {
-                        let mut guard = loop_ctx
-                            .lifecycle
-                            .lock()
-                            .expect("gpui app lifecycle mutex poisoned");
-                        guard.shutdown();
-                    }
+                    loop_shutdown.trigger();
+                    shutdown_weak_lifecycle(&loop_ctx.lifecycle);
                     cx.update(|cx| cx.quit());
                     return;
                 }
             };
-            if let Some(view) = primary_slot
-                .lock()
-                .expect("gpui view slot mutex poisoned")
-                .take()
-            {
+            let primary_view = {
+                let mut guard = primary_slot
+                    .lock()
+                    .expect("gpui view slot mutex poisoned");
+                guard.take()
+            };
+            if let Some(view) = primary_view {
                 let any_handle: AnyWindowHandle = *primary_handle;
                 let mut guard = loop_ctx
                     .registry
@@ -1046,7 +1255,7 @@ pub fn run_multi_window_app<V, F, H>(
                 );
             }
 
-            while let Ok(cmd) = rx.recv_async().await {
+            while let Some(cmd) = recv_command_or_shutdown(&rx, &loop_shutdown).await {
                 if handle_multi_window_command(cmd, &loop_ctx, &mut on_command, cx).await {
                     break;
                 }
@@ -1062,15 +1271,32 @@ pub fn run_multi_window_app<V, F, H>(
 mod tests {
     use super::*;
     use draki_runtime::{EngineKind, Location, PluginEvent, SystemEventListener, TargetPlatform};
+    use std::task::{Context as TaskContext, Wake};
 
     struct EventCollector(Arc<Mutex<Vec<SystemEvent>>>);
 
     impl SystemEventListener for EventCollector {
         fn on_system_event(&self, event: &SystemEvent) {
-            self.0
+            let mut guard = self.0.lock().expect("events mutex poisoned");
+            guard.push(event.clone());
+        }
+    }
+
+    struct FlagWaker(std::sync::atomic::AtomicBool);
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl ShutdownSignal {
+        fn has_waker(&self) -> bool {
+            let guard = self
+                .state
                 .lock()
-                .expect("events mutex poisoned")
-                .push(event.clone());
+                .expect("gpui shutdown signal mutex poisoned");
+            guard.waker.is_some()
         }
     }
 
@@ -1105,7 +1331,6 @@ mod tests {
         assert_eq!(cfg.traffic_light_position, Some((14.0, 14.0)));
         assert_eq!(cfg.default_theme, ThemeMode::Light);
 
-        // Decorated opaque windows omit transparent traffic lights and use opaque appearance.
         let opaque = HostWindowConfig {
             title: Some("Opaque Studio".to_string()),
             decorations: true,
@@ -1122,7 +1347,6 @@ mod tests {
         assert!(!opaque_cfg.always_on_top);
         assert_eq!(opaque_cfg.traffic_light_position, None);
 
-        // Frameless windows omit macOS traffic lights and fall back to fallback_title when title is None.
         let frameless = HostWindowConfig {
             title: None,
             decorations: false,
@@ -1139,7 +1363,6 @@ mod tests {
     fn builds_window_options_for_decorated_opaque_transparent_and_frameless_configs() {
         let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(1200.0), px(800.0)));
 
-        // Transparent, blurred, floating popup window
         let popup_cfg = WindowConfig::new("Draki Notes")
             .app_id("dev.draki.notes")
             .min_size(640.0, 400.0)
@@ -1165,7 +1388,6 @@ mod tests {
         assert!(titlebar.appears_transparent);
         assert_eq!(titlebar.traffic_light_position, Some(point(px(14.0), px(14.0))));
 
-        // Standard opaque decorated window
         let opaque_cfg = WindowConfig::new("Draki Notes")
             .decorations(true)
             .transparent_titlebar(false)
@@ -1185,12 +1407,108 @@ mod tests {
         assert!(!opaque_bar.appears_transparent);
         assert_eq!(opaque_bar.traffic_light_position, None);
 
-        // Frameless window omits titlebar completely
         let frameless_cfg = WindowConfig::new("Frameless")
             .decorations(false)
             .transparent_titlebar(true);
         let frameless_opts = build_window_options_with_bounds(&frameless_cfg, bounds);
         assert!(frameless_opts.titlebar.is_none());
+    }
+
+    #[derive(Default)]
+    struct MockWindowTarget {
+        maximized: bool,
+        zoom_calls: usize,
+        ops: Vec<String>,
+    }
+
+    impl WindowCommandTarget for MockWindowTarget {
+        fn set_title(&mut self, title: &str) {
+            self.ops.push(format!("title:{title}"));
+        }
+
+        fn resize(&mut self, width: f32, height: f32) {
+            self.ops.push(format!("resize:{width}x{height}"));
+        }
+
+        fn minimize(&mut self) {
+            self.ops.push("minimize".to_string());
+        }
+
+        fn activate(&mut self) {
+            self.ops.push("activate".to_string());
+        }
+
+        fn is_maximized(&self) -> bool {
+            self.maximized
+        }
+
+        fn zoom(&mut self) {
+            self.zoom_calls += 1;
+            self.maximized = !self.maximized;
+            self.ops.push(format!("zoom:{}", self.maximized));
+        }
+
+        fn hide_app(&mut self) {
+            self.ops.push("hide".to_string());
+        }
+
+        fn activate_app_and_window(&mut self) {
+            self.ops.push("focus".to_string());
+        }
+
+        fn close(&mut self) {
+            self.ops.push("close".to_string());
+        }
+    }
+
+    #[test]
+    fn apply_window_command_makes_set_maximized_idempotent_and_dispatches_window_ops() {
+        let mut target = MockWindowTarget::default();
+
+        // SetMaximized(false) while already unmaximized is a no-op.
+        apply_window_command_to(WindowCommand::SetMaximized(false), &mut target);
+        assert_eq!(target.zoom_calls, 0);
+        assert!(!target.maximized);
+
+        // SetMaximized(true) zooms once; repeating SetMaximized(true) is idempotent.
+        apply_window_command_to(WindowCommand::SetMaximized(true), &mut target);
+        apply_window_command_to(WindowCommand::SetMaximized(true), &mut target);
+        assert_eq!(target.zoom_calls, 1);
+        assert!(target.maximized);
+
+        // SetMaximized(false) un-zooms once; repeating SetMaximized(false) is idempotent.
+        apply_window_command_to(WindowCommand::SetMaximized(false), &mut target);
+        apply_window_command_to(WindowCommand::SetMaximized(false), &mut target);
+        assert_eq!(target.zoom_calls, 2);
+        assert!(!target.maximized);
+
+        apply_window_command_to(WindowCommand::SetTitle("Notes".to_string()), &mut target);
+        apply_window_command_to(
+            WindowCommand::SetSize {
+                width: 800.0,
+                height: 600.0,
+            },
+            &mut target,
+        );
+        apply_window_command_to(WindowCommand::SetMinimized(true), &mut target);
+        apply_window_command_to(WindowCommand::SetMinimized(false), &mut target);
+        apply_window_command_to(WindowCommand::SetVisible(false), &mut target);
+        apply_window_command_to(WindowCommand::Focus, &mut target);
+        apply_window_command_to(WindowCommand::Close, &mut target);
+        assert_eq!(
+            target.ops,
+            vec![
+                "zoom:true",
+                "zoom:false",
+                "title:Notes",
+                "resize:800x600",
+                "minimize",
+                "activate",
+                "hide",
+                "focus",
+                "close",
+            ]
+        );
     }
 
     #[test]
@@ -1206,12 +1524,11 @@ mod tests {
         lc.add_listener(Arc::new(EventCollector(Arc::clone(&events))));
         lc.boot().unwrap();
         let shared = Arc::new(Mutex::new(lc));
+        let weak = Arc::downgrade(&shared);
 
-        // SetTitle must BOTH apply to the native window AND forward to the view command handler
-        // so App.title_override & last_title stay synchronized across renders.
         let title_plan = plan_command_dispatch(
             AppCommand::Window(WindowCommand::SetTitle("Projects".to_string())),
-            &shared,
+            &weak,
         );
         assert_eq!(
             title_plan,
@@ -1224,8 +1541,7 @@ mod tests {
             }
         );
 
-        // Other window commands apply to the native window without redundant view dispatch.
-        let focus_plan = plan_command_dispatch(AppCommand::Window(WindowCommand::Focus), &shared);
+        let focus_plan = plan_command_dispatch(AppCommand::Window(WindowCommand::Focus), &weak);
         assert_eq!(
             focus_plan,
             CommandDispatchPlan {
@@ -1235,9 +1551,8 @@ mod tests {
             }
         );
 
-        // Route commands forward directly to the view handler.
         let nav_plan =
-            plan_command_dispatch(AppCommand::Navigate(Location::parse("/projects")), &shared);
+            plan_command_dispatch(AppCommand::Navigate(Location::parse("/projects")), &weak);
         assert_eq!(
             nav_plan,
             CommandDispatchPlan {
@@ -1247,9 +1562,8 @@ mod tests {
             }
         );
 
-        // Plugin commands broadcast SystemEvent::Plugin to lifecycle AND forward to the view.
         let plugin_ev = PluginEvent::new("dialog", "pick_file_result", "\"/tmp/a.md\"");
-        let plugin_plan = plan_command_dispatch(AppCommand::Plugin(plugin_ev.clone()), &shared);
+        let plugin_plan = plan_command_dispatch(AppCommand::Plugin(plugin_ev.clone()), &weak);
         assert_eq!(
             plugin_plan,
             CommandDispatchPlan {
@@ -1259,8 +1573,7 @@ mod tests {
             }
         );
 
-        // Exit shuts down the lifecycle and requests app quit.
-        let exit_plan = plan_command_dispatch(AppCommand::Exit, &shared);
+        let exit_plan = plan_command_dispatch(AppCommand::Exit, &weak);
         assert_eq!(
             exit_plan,
             CommandDispatchPlan {
@@ -1270,10 +1583,114 @@ mod tests {
             }
         );
 
-        let recorded = events.lock().expect("events mutex poisoned");
+        let recorded = {
+            let guard = events.lock().expect("events mutex poisoned");
+            guard.clone()
+        };
         assert!(recorded.contains(&SystemEvent::Booted));
-        assert!(recorded.contains(&SystemEvent::Plugin(plugin_ev)));
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|ev| **ev == SystemEvent::Plugin(plugin_ev.clone()))
+                .count(),
+            1
+        );
         assert!(recorded.contains(&SystemEvent::ShuttingDown));
+        // Expired Weak lifecycle handles Plugin and Exit without panicking.
+        drop(shared);
+        let expired_plugin = PluginEvent::new("tray", "left_click", "{}");
+        assert_eq!(
+            plan_command_dispatch(AppCommand::Plugin(expired_plugin.clone()), &weak),
+            CommandDispatchPlan {
+                window_cmd: None,
+                view_cmd: Some(AppCommand::Plugin(expired_plugin)),
+                should_quit: false,
+            }
+        );
+        assert_eq!(
+            plan_command_dispatch(AppCommand::Exit, &weak),
+            CommandDispatchPlan {
+                window_cmd: None,
+                view_cmd: None,
+                should_quit: true,
+            }
+        );
+    }
+
+    #[test]
+    fn command_loop_exits_on_shutdown_signal_clears_waker_and_wakes_on_sender_drop() {
+        use std::sync::atomic::Ordering;
+
+        let lc = AppLifecycle::with_target_and_capacity(
+            "CycleCheck",
+            "dev.draki.cycle",
+            EngineKind::Gpui,
+            TargetPlatform::current(),
+            8,
+        );
+        let rx = lc.command_receiver();
+        let handle = lc.handle();
+        let shared = Arc::new(Mutex::new(lc));
+        let shutdown = ShutdownSignal::new();
+
+        let flag = Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = TaskContext::from_waker(&waker);
+
+        // Delivers queued command normally and clears stored waker on Poll::Ready.
+        handle.window(WindowCommand::Focus).unwrap();
+        {
+            let mut fut = std::pin::pin!(recv_command_or_shutdown(&rx, &shutdown));
+            assert_eq!(
+                fut.as_mut().poll(&mut cx),
+                Poll::Ready(Some(AppCommand::Window(WindowCommand::Focus)))
+            );
+            assert!(
+                !shutdown.has_waker(),
+                "ShutdownSignal must clear its stored waker on Poll::Ready"
+            );
+        }
+        assert_eq!(Arc::strong_count(&flag), 2);
+
+        // Pending receive wakes and returns None immediately when ShutdownSignal triggers,
+        // even though `handle` and `shared` are still alive.
+        {
+            let mut fut = std::pin::pin!(recv_command_or_shutdown(&rx, &shutdown));
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+            assert!(shutdown.has_waker());
+            shutdown.trigger();
+            assert!(!shutdown.has_waker());
+            assert!(flag.0.load(Ordering::SeqCst));
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(None));
+        }
+        assert_eq!(Arc::strong_count(&flag), 2);
+
+        // Pre-triggered ShutdownSignal short-circuits even when a command is already buffered.
+        handle.window(WindowCommand::Close).unwrap();
+        {
+            let mut fut = std::pin::pin!(recv_command_or_shutdown(&rx, &shutdown));
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(None));
+        }
+        // Drain the buffered command so the next poll genuinely blocks on the channel.
+        assert_eq!(rx.try_recv(), Ok(AppCommand::Window(WindowCommand::Close)));
+
+        // Reset waker flag and verify dropping all senders wakes the pending future and terminates it.
+        let fresh_shutdown = ShutdownSignal::new();
+        flag.0.store(false, Ordering::SeqCst);
+        {
+            let mut fut = std::pin::pin!(recv_command_or_shutdown(&rx, &fresh_shutdown));
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+            assert!(fresh_shutdown.has_waker());
+            drop(handle);
+            drop(shared);
+            assert!(
+                flag.0.load(Ordering::SeqCst),
+                "dropping AppLifecycle and AppHandle must wake pending command receiver"
+            );
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(None));
+            assert!(!fresh_shutdown.has_waker());
+        }
+        assert_eq!(Arc::strong_count(&flag), 2);
     }
 
     #[test]
