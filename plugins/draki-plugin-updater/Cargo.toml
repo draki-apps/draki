@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+engine = ["updater-plus/engine"]
+http = ["updater-plus/http"]
+native-installer = ["updater-plus/native-installer"]
+
 [dependencies]
 aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 draki-runtime = { path = "../../crates/draki-runtime" }
@@ -12,4 +18,5 @@ semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+updater-plus = { version = "0.7", default-features = false }
 url = { version = "2", features = ["serde"] }

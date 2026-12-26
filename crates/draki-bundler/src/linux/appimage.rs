@@ -3,16 +3,17 @@
 //! to a self-contained `.AppDir.tar.gz` archive on non-Linux hosts.
 
 use std::fs::{self, File};
+use std::io::Cursor;
 use std::path::Path;
 use std::process::Command;
 
 use draki_runtime::BundleFormat;
 use flate2::Compression;
-use flate2::write::GzEncoder;
 
 use crate::error::{BundlerError, Result};
 use crate::linux::LinuxPackageAssets;
 use crate::macos::app::copy_path_recursive;
+use crate::rsyncable::RsyncableGzipWriter;
 use crate::runner::{arch_from_triple, find_tool};
 use crate::{BundleArtifact, BundleOptions};
 
@@ -155,10 +156,9 @@ fn run_appimage_tool(
 
 fn pack_appdir_tarball(app_dir: &Path, root_name: &str, tarball_path: &Path) -> Result<()> {
     let file = File::create(tarball_path).map_err(|err| BundlerError::io(tarball_path, err))?;
-    let encoder = GzEncoder::new(file, Compression::default());
+    let encoder = RsyncableGzipWriter::new(file, Compression::default());
     let mut tar = tar::Builder::new(encoder);
-    tar.append_dir_all(root_name, app_dir)
-        .map_err(|err| BundlerError::io(tarball_path, err))?;
+    append_appdir_path_sorted(&mut tar, app_dir, root_name, tarball_path)?;
     let encoder = tar
         .into_inner()
         .map_err(|err| BundlerError::io(tarball_path, err))?;
@@ -166,6 +166,94 @@ fn pack_appdir_tarball(app_dir: &Path, root_name: &str, tarball_path: &Path) -> 
         .finish()
         .map_err(|err| BundlerError::io(tarball_path, err))?;
     Ok(())
+}
+
+fn append_appdir_path_sorted<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    src: &Path,
+    tar_path: &str,
+    tarball_path: &Path,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(src).map_err(|err| BundlerError::io(src, err))?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src).map_err(|err| BundlerError::io(src, err))?;
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_mode(0o777);
+        header.set_size(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_cksum();
+        tar.append_link(&mut header, tar_path, &target)
+            .map_err(|err| BundlerError::io(tarball_path, err))?;
+        return Ok(());
+    }
+
+    if meta.is_dir() {
+        let dir_path = if tar_path.ends_with('/') {
+            tar_path.to_string()
+        } else {
+            format!("{tar_path}/")
+        };
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_cksum();
+        tar.append_data(&mut header, &dir_path, std::io::empty())
+            .map_err(|err| BundlerError::io(tarball_path, err))?;
+
+        let mut entries: Vec<_> = fs::read_dir(src)
+            .map_err(|err| BundlerError::io(src, err))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|err| BundlerError::io(src, err))?;
+        entries.sort_by(|a, b| {
+            a.file_name()
+                .to_string_lossy()
+                .cmp(&b.file_name().to_string_lossy())
+                .then_with(|| a.file_name().cmp(&b.file_name()))
+        });
+        for entry in entries {
+            let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
+            append_appdir_path_sorted(tar, &entry.path(), &child_tar, tarball_path)?;
+        }
+        return Ok(());
+    }
+
+    let data = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(normalized_file_mode(tar_path, &meta));
+    header.set_size(data.len() as u64);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_cksum();
+    tar.append_data(&mut header, tar_path, Cursor::new(&data))
+        .map_err(|err| BundlerError::io(tarball_path, err))
+}
+
+#[cfg(unix)]
+fn normalized_file_mode(_tar_path: &str, meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+#[cfg(not(unix))]
+fn normalized_file_mode(tar_path: &str, _meta: &fs::Metadata) -> u32 {
+    if tar_path.ends_with("/AppRun") || tar_path.contains("/usr/bin/") {
+        0o755
+    } else {
+        0o644
+    }
 }
 
 #[cfg(unix)]

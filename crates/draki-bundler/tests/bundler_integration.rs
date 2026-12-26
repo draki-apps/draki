@@ -7,9 +7,10 @@ use aws_lc_rs::digest;
 use draki_bundler::macos::ds_store::{DmgWindowLayout, generate_ds_store};
 use draki_bundler::windows::{build_msi_installer, generate_nsis_script, generate_wix_manifest};
 use draki_bundler::{
-    BuildPlanInput, BuildRunner, BundleConfig, BundleOptions, BundlePlanRequest, BundlerError,
-    FileAssociation, LinuxBundleConfig, MacosBundleConfig, UpdateManifest, UpdaterBundleConfig,
-    WasmBundleConfig, WindowsBundleConfig, bundle_project, plan_build_command, plan_bundle,
+    BlockMap, BuildPlanInput, BuildRunner, BundleConfig, BundleOptions, BundlePlanRequest,
+    BundlerError, ChunkerConfig, DownloadPlan, FileAssociation, LinuxBundleConfig,
+    MacosBundleConfig, PlanOptions, UpdateManifest, UpdaterBundleConfig, WasmBundleConfig,
+    WindowsBundleConfig, bundle_project, plan_build_command, plan_bundle,
     resolve_built_binary_path, resolve_runner, resolve_target_triple, sha256_bytes,
 };
 use draki_runtime::{BundleFormat, EngineKind, PluginBundleMetadata, TargetPlatform};
@@ -425,17 +426,44 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
     assert_eq!(&ds_bytes[0..4], &1u32.to_be_bytes());
     assert_eq!(&ds_bytes[4..8], b"Bud1");
 
-    // 3. Verify `update-manifest.json` SHA-256 digest via `aws-lc-rs`.
+    // 3. Verify `update-manifest.json` SHA-256 digest via `aws-lc-rs` and `.blockmap` generation.
     let manifest_path = output
         .updater_manifest
         .as_ref()
         .expect("updater manifest should be emitted");
+    let manifest_raw = fs::read_to_string(manifest_path).unwrap();
+    let manifest_json: serde_json::Value =
+        serde_json::from_str(&manifest_raw).expect("parse raw JSON");
     let manifest: UpdateManifest =
-        serde_json::from_str(&fs::read_to_string(manifest_path).unwrap())
-            .expect("parse update-manifest.json");
+        serde_json::from_str(&manifest_raw).expect("parse update-manifest.json");
     assert_eq!(manifest.version, "1.4.2");
     assert_eq!(manifest.artifacts.len(), 2);
 
+    // Directory artifact (`.app`) must NOT emit a blockmap.
+    let app_entry = manifest
+        .artifacts
+        .iter()
+        .find(|a| a.format == BundleFormat::App)
+        .expect("app entry in update-manifest.json");
+    assert_eq!(app_entry.kind, "directory");
+    assert!(app_entry.blockmap_file.is_none());
+    assert!(app_entry.blockmap_sha256.is_none());
+    let app_json = manifest_json["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["format"] == "app")
+        .unwrap();
+    assert!(app_json.get("blockmapFile").is_none());
+    assert!(app_json.get("blockmapSha256").is_none());
+    assert!(
+        !out_dir
+            .join(format!("{}.blockmap", app_entry.relative_path))
+            .exists(),
+        ".app directory artifact must not emit a .blockmap file on disk"
+    );
+
+    // File artifact (`.dmg`) must emit an adjacent v2 `.blockmap` with `blockmapFile` + `blockmapSha256`.
     let dmg_entry = manifest
         .artifacts
         .iter()
@@ -445,6 +473,50 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
     let expected_sha = sha256_bytes(&dmg_bytes);
     assert_eq!(dmg_entry.sha256, expected_sha);
     assert_eq!(dmg_entry.sha256.len(), 64);
+
+    let dmg_bm_rel = dmg_entry
+        .blockmap_file
+        .as_deref()
+        .expect("dmg entry must populate blockmapFile");
+    assert_eq!(dmg_bm_rel, format!("{}.blockmap", dmg_entry.relative_path));
+    let dmg_bm_path = out_dir.join(dmg_bm_rel);
+    let dmg_bm_bytes = fs::read(&dmg_bm_path).expect("read generated .dmg.blockmap");
+    assert_eq!(
+        &dmg_bm_bytes[..2],
+        &[0x1f, 0x8b],
+        ".dmg.blockmap must be gzip-compressed"
+    );
+    assert_eq!(
+        dmg_entry.blockmap_sha256.as_deref(),
+        Some(sha256_bytes(&dmg_bm_bytes).as_str())
+    );
+    let dmg_blockmap = BlockMap::from_bytes(&dmg_bm_bytes).expect("decode v2 .dmg.blockmap");
+    assert_eq!(dmg_blockmap.version, "2");
+    assert_eq!(dmg_blockmap.total_size(), dmg_bytes.len() as u64);
+    assert_eq!(dmg_blockmap.chunker_config(), ChunkerConfig::default());
+    let expected_dmg_bm =
+        BlockMap::generate(std::io::Cursor::new(&dmg_bytes), "file", ChunkerConfig::default())
+            .unwrap()
+            .blockmap;
+    let dmg_self_plan =
+        DownloadPlan::build(&dmg_blockmap, &expected_dmg_bm, PlanOptions::default()).unwrap();
+    assert_eq!(
+        dmg_self_plan.download_bytes, 0,
+        ".dmg.blockmap chunks must match actual .dmg bytes"
+    );
+    assert_eq!(dmg_self_plan.reused_bytes, dmg_bytes.len() as u64);
+
+    let dmg_json = manifest_json["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["format"] == "dmg")
+        .unwrap();
+    assert_eq!(dmg_json["blockmapFile"], dmg_bm_rel);
+    assert_eq!(
+        dmg_json["blockmapSha256"],
+        dmg_entry.blockmap_sha256.as_deref().unwrap()
+    );
 
     // Cross-check directly against raw `aws_lc_rs::digest::SHA256`.
     let direct = digest::digest(&digest::SHA256, &dmg_bytes);
@@ -1048,9 +1120,27 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
         assert_eq!(buf, b"hello assets");
     }
 
-    // Verify NSIS `.nsi` script: URL schemes, per-association unique prog_id,
+    // Verify NSIS `.nsi` script: non-solid `SetCompressor zlib`, URL schemes, per-association unique prog_id,
     // single shell\open\command per association, and non-destructive OpenWithProgids uninstall.
     let nsi = generate_nsis_script(&options, &out_dir.join("nsis/setup.exe"));
+    let nsi_preamble = nsi
+        .split("Section \"Install\"")
+        .next()
+        .expect("NSIS script must contain Install section");
+    let compressor_lines: Vec<&str> = nsi_preamble
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("SetCompressor"))
+        .collect();
+    assert_eq!(
+        compressor_lines,
+        vec!["SetCompressor zlib"],
+        "NSIS preamble must specify exactly one non-solid `SetCompressor zlib` directive"
+    );
+    assert!(
+        !nsi.to_ascii_uppercase().contains("/SOLID"),
+        "NSIS script must NOT emit `/SOLID` compression"
+    );
     assert!(nsi.contains(r#"Software\Classes\draki-plugin"#));
     assert!(nsi.contains(r#"Software\Classes\drakisample"#));
     assert!(nsi.contains(r#""URL Protocol" """#));
@@ -1242,6 +1332,14 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
     assert_eq!(manifest.platform, TargetPlatform::Wasm);
     assert_eq!(manifest.artifacts[0].kind, "directory");
     assert_eq!(manifest.artifacts[0].sha256.len(), 64);
+    assert!(manifest.artifacts[0].blockmap_file.is_none());
+    assert!(manifest.artifacts[0].blockmap_sha256.is_none());
+    assert!(
+        !out_dir
+            .join(format!("{}.blockmap", manifest.artifacts[0].relative_path))
+            .exists(),
+        "WASM directory artifact must not emit a .blockmap file on disk"
+    );
 }
 
 #[test]
@@ -1435,4 +1533,415 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
             target: TargetPlatform::Windows
         }
     ));
+}
+
+fn deterministic_pseudo_binary(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed;
+    let mut i = 0usize;
+    while out.len() < len {
+        if i.is_multiple_of(4) {
+            let line = format!("DRAKI_SYM_{i:06}_RENDER_PIPELINE_ENTRY\0");
+            out.extend_from_slice(line.as_bytes());
+        } else {
+            for _ in 0..96 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                out.push((state >> 56) as u8);
+            }
+        }
+        i += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timestamps() {
+    let tmp = TempDir::new().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let assets_dir = project_dir.join("assets");
+    fs::create_dir_all(assets_dir.join("nested")).unwrap();
+    fs::write(assets_dir.join("zeta.txt"), b"zeta payload").unwrap();
+    fs::write(assets_dir.join("alpha.txt"), b"alpha payload").unwrap();
+    fs::write(assets_dir.join("nested/b.dat"), b"nested b").unwrap();
+    fs::write(assets_dir.join("nested/a.dat"), b"nested a").unwrap();
+    fs::write(project_dir.join("extra.txt"), b"extra file").unwrap();
+
+    let bin_payload = deterministic_pseudo_binary(96 * 1024, 0xCAFE_BABE_0001);
+    let linux_bin = create_dummy_binary(&project_dir, "draki-det", &bin_payload);
+    let win_bin = create_dummy_binary(&project_dir, "draki-det.exe", &bin_payload);
+
+    let mut cfg_a = sample_bundle_config();
+    cfg_a.resources = vec![PathBuf::from("assets"), PathBuf::from("extra.txt")];
+    let mut cfg_b = sample_bundle_config();
+    // Reverse top-level resource listing order to verify deterministic resource sorting.
+    cfg_b.resources = vec![PathBuf::from("extra.txt"), PathBuf::from("assets")];
+
+    // 1. Repeated Linux `.deb` + `.AppDir.tar.gz` builds produce byte-for-byte identical files.
+    let linux_out_1 = tmp.path().join("linux-1");
+    let linux_out_2 = tmp.path().join("linux-2");
+    let linux_1 = bundle_project(&BundleOptions {
+        project_dir: project_dir.clone(),
+        binary_path: linux_bin.clone(),
+        binary_name: "draki-det".to_string(),
+        out_dir: linux_out_1,
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        target_platform: TargetPlatform::Linux,
+        formats: vec![BundleFormat::Deb, BundleFormat::AppImage],
+        config: cfg_a.clone(),
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    })
+    .expect("first linux bundle");
+    let linux_2 = bundle_project(&BundleOptions {
+        project_dir: project_dir.clone(),
+        binary_path: linux_bin,
+        binary_name: "draki-det".to_string(),
+        out_dir: linux_out_2,
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        target_platform: TargetPlatform::Linux,
+        formats: vec![BundleFormat::Deb, BundleFormat::AppImage],
+        config: cfg_b.clone(),
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    })
+    .expect("second linux bundle");
+
+    let deb_1 = fs::read(&linux_1.artifacts[0].path).unwrap();
+    let deb_2 = fs::read(&linux_2.artifacts[0].path).unwrap();
+    assert_eq!(deb_1, deb_2, ".deb builds must be byte-for-byte deterministic");
+
+    let appdir_1 = fs::read(&linux_1.artifacts[1].path).unwrap();
+    let appdir_2 = fs::read(&linux_2.artifacts[1].path).unwrap();
+    assert_eq!(
+        appdir_1, appdir_2,
+        ".AppDir.tar.gz builds must be byte-for-byte deterministic"
+    );
+
+    // Verify ar/gzip/tar timestamps, uid/gid normalization, and sorted recursive entries in `.deb`.
+    let mut ar_reader = ar::Archive::new(std::io::Cursor::new(&deb_1));
+    let mut deb_data_paths = Vec::new();
+    while let Some(entry_res) = ar_reader.next_entry() {
+        let mut entry = entry_res.unwrap();
+        let name = String::from_utf8_lossy(entry.header().identifier()).into_owned();
+        assert_eq!(entry.header().mtime(), 0, "ar entry {name} mtime must be 0");
+        assert_eq!(entry.header().uid(), 0, "ar entry {name} uid must be 0");
+        assert_eq!(entry.header().gid(), 0, "ar entry {name} gid must be 0");
+        if name.ends_with(".tar.gz") {
+            let mut gz_bytes = Vec::new();
+            entry.read_to_end(&mut gz_bytes).unwrap();
+            assert_eq!(&gz_bytes[4..8], &[0, 0, 0, 0], "{name} gzip MTIME must be 0");
+            assert_eq!(gz_bytes[9], 0x03, "{name} gzip OS must be Unix (3)");
+            let mut tar_archive = tar::Archive::new(GzDecoder::new(std::io::Cursor::new(gz_bytes)));
+            for tar_entry in tar_archive.entries().unwrap() {
+                let tar_entry = tar_entry.unwrap();
+                let path = tar_entry.path().unwrap().to_string_lossy().replace('\\', "/");
+                assert_eq!(
+                    tar_entry.header().mtime().unwrap(),
+                    0,
+                    "tar entry {path} inside {name} must have mtime == 0"
+                );
+                assert_eq!(
+                    tar_entry.header().uid().unwrap(),
+                    0,
+                    "tar entry {path} inside {name} must have uid == 0"
+                );
+                assert_eq!(
+                    tar_entry.header().gid().unwrap(),
+                    0,
+                    "tar entry {path} inside {name} must have gid == 0"
+                );
+                if name == "data.tar.gz" && tar_entry.header().entry_type().is_file() {
+                    deb_data_paths.push(path);
+                }
+            }
+        }
+    }
+    let deb_res_paths: Vec<&str> = deb_data_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| p.contains("usr/share/draki-det/"))
+        .map(|p| p.trim_start_matches("./"))
+        .collect();
+    assert_eq!(
+        deb_res_paths,
+        vec![
+            "usr/share/draki-det/assets/alpha.txt",
+            "usr/share/draki-det/assets/nested/a.dat",
+            "usr/share/draki-det/assets/nested/b.dat",
+            "usr/share/draki-det/assets/zeta.txt",
+            "usr/share/draki-det/extra.txt",
+        ],
+        ".deb resources and nested directory entries must be sorted deterministically"
+    );
+
+    assert_eq!(&appdir_1[4..8], &[0, 0, 0, 0], "AppDir.tar.gz MTIME must be 0");
+    assert_eq!(appdir_1[9], 0x03, "AppDir.tar.gz OS must be Unix (3)");
+    let mut appdir_tar = tar::Archive::new(GzDecoder::new(std::io::Cursor::new(&appdir_1)));
+    let mut appdir_file_paths = Vec::new();
+    for entry in appdir_tar.entries().unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path().unwrap().to_string_lossy().replace('\\', "/");
+        assert_eq!(
+            entry.header().mtime().unwrap(),
+            0,
+            "AppDir tar entry {path} must have mtime == 0"
+        );
+        assert_eq!(
+            entry.header().uid().unwrap(),
+            0,
+            "AppDir tar entry {path} must have uid == 0"
+        );
+        assert_eq!(
+            entry.header().gid().unwrap(),
+            0,
+            "AppDir tar entry {path} must have gid == 0"
+        );
+        if entry.header().entry_type().is_file() {
+            appdir_file_paths.push(path);
+        }
+    }
+    let appdir_res_paths: Vec<&str> = appdir_file_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| p.contains("/usr/share/draki-det/"))
+        .collect();
+    assert_eq!(
+        appdir_res_paths,
+        vec![
+            "Draki Sample.AppDir/usr/share/draki-det/assets/alpha.txt",
+            "Draki Sample.AppDir/usr/share/draki-det/assets/nested/a.dat",
+            "Draki Sample.AppDir/usr/share/draki-det/assets/nested/b.dat",
+            "Draki Sample.AppDir/usr/share/draki-det/assets/zeta.txt",
+            "Draki Sample.AppDir/usr/share/draki-det/extra.txt",
+        ],
+        "AppDir.tar.gz resources and nested directory entries must be sorted deterministically"
+    );
+
+    // 2. Repeated Windows `.zip` builds produce byte-for-byte identical files with zeroed timestamps and sorted entries.
+    let win_out_1 = tmp.path().join("win-1");
+    let win_out_2 = tmp.path().join("win-2");
+    let win_1 = bundle_project(&BundleOptions {
+        project_dir: project_dir.clone(),
+        binary_path: win_bin.clone(),
+        binary_name: "draki-det".to_string(),
+        out_dir: win_out_1,
+        target_triple: "x86_64-pc-windows-msvc".to_string(),
+        target_platform: TargetPlatform::Windows,
+        formats: vec![BundleFormat::PortableZip],
+        config: cfg_a,
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    })
+    .expect("first windows zip");
+    let win_2 = bundle_project(&BundleOptions {
+        project_dir,
+        binary_path: win_bin,
+        binary_name: "draki-det".to_string(),
+        out_dir: win_out_2,
+        target_triple: "x86_64-pc-windows-msvc".to_string(),
+        target_platform: TargetPlatform::Windows,
+        formats: vec![BundleFormat::PortableZip],
+        config: cfg_b,
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    })
+    .expect("second windows zip");
+
+    let zip_1 = fs::read(&win_1.artifacts[0].path).unwrap();
+    let zip_2 = fs::read(&win_2.artifacts[0].path).unwrap();
+    assert_eq!(zip_1, zip_2, ".zip builds must be byte-for-byte deterministic");
+
+    let mut zip_archive = zip::ZipArchive::new(std::io::Cursor::new(&zip_1)).unwrap();
+    let mut zip_entries = Vec::with_capacity(zip_archive.len());
+    for idx in 0..zip_archive.len() {
+        let entry = zip_archive.by_index(idx).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        assert_eq!(
+            entry.last_modified(),
+            Some(zip::DateTime::default()),
+            "zip entry {name} must use deterministic default DOS timestamp"
+        );
+        zip_entries.push(name);
+    }
+    assert_eq!(
+        zip_entries,
+        vec![
+            "Draki Sample/draki-det.exe",
+            "Draki Sample/assets/alpha.txt",
+            "Draki Sample/assets/nested/a.dat",
+            "Draki Sample/assets/nested/b.dat",
+            "Draki Sample/assets/zeta.txt",
+            "Draki Sample/extra.txt",
+        ],
+        ".zip entries and nested directory files must be sorted deterministically"
+    );
+}
+
+#[test]
+fn deb_and_zip_single_resource_change_preserves_high_blockmap_download_plan_reuse() {
+    let tmp = TempDir::new().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let assets_dir = project_dir.join("assets");
+    fs::create_dir_all(&assets_dir).unwrap();
+
+    // Place the majority (>90%) of unchanged bytes AFTER the mutated resource (`01-locales.json`)
+    // and grow that resource across a 512-byte tar block boundary so both tar and zip offsets
+    // shift. Continuous gzip would cascade through the trailing 1 MiB payload and collapse reuse.
+    let bin_bytes = deterministic_pseudo_binary(64 * 1024, 0xDEAD_BEEF_1234);
+    let linux_bin = create_dummy_binary(&project_dir, "draki-diff", &bin_bytes);
+    let win_bin = create_dummy_binary(&project_dir, "draki-diff.exe", &bin_bytes);
+
+    fs::write(
+        assets_dir.join("01-locales.json"),
+        b"{\"en\":\"Hello Draki\",\"version\":1}\n",
+    )
+    .unwrap();
+    fs::write(
+        assets_dir.join("02-shaders.bin"),
+        deterministic_pseudo_binary(1024 * 1024, 0x3333_4444),
+    )
+    .unwrap();
+
+    let mut cfg = sample_bundle_config();
+    cfg.resources = vec![PathBuf::from("assets")];
+
+    // Build v1 Linux `.deb` + Windows `.zip` with updater manifests & `.blockmap` files.
+    let deb_v1_out = tmp.path().join("deb-v1");
+    let deb_v1 = bundle_project(&BundleOptions {
+        project_dir: project_dir.clone(),
+        binary_path: linux_bin.clone(),
+        binary_name: "draki-diff".to_string(),
+        out_dir: deb_v1_out.clone(),
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        target_platform: TargetPlatform::Linux,
+        formats: vec![BundleFormat::Deb],
+        config: cfg.clone(),
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: true,
+        tool_search_paths: Some(Vec::new()),
+    })
+    .expect("deb v1");
+
+    let zip_v1_out = tmp.path().join("zip-v1");
+    let zip_v1 = bundle_project(&BundleOptions {
+        project_dir: project_dir.clone(),
+        binary_path: win_bin.clone(),
+        binary_name: "draki-diff".to_string(),
+        out_dir: zip_v1_out.clone(),
+        target_triple: "x86_64-pc-windows-msvc".to_string(),
+        target_platform: TargetPlatform::Windows,
+        formats: vec![BundleFormat::PortableZip],
+        config: cfg.clone(),
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: true,
+        tool_search_paths: Some(Vec::new()),
+    })
+    .expect("zip v1");
+
+    // Mutate only 1 early resource (`01-locales.json`), growing it past a 512-byte tar block
+    // boundary ahead of the 1 MiB `02-shaders.bin` payload, and bump patch version.
+    let updated_locale = format!(
+        "{{\"en\":\"{}\",\"version\":2}}\n",
+        "Hello Draki! ".repeat(48)
+    );
+    fs::write(assets_dir.join("01-locales.json"), updated_locale.as_bytes()).unwrap();
+    cfg.version = Some("1.4.3".to_string());
+
+    let deb_v2_out = tmp.path().join("deb-v2");
+    let deb_v2 = bundle_project(&BundleOptions {
+        project_dir: project_dir.clone(),
+        binary_path: linux_bin,
+        binary_name: "draki-diff".to_string(),
+        out_dir: deb_v2_out.clone(),
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        target_platform: TargetPlatform::Linux,
+        formats: vec![BundleFormat::Deb],
+        config: cfg.clone(),
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: true,
+        tool_search_paths: Some(Vec::new()),
+    })
+    .expect("deb v2");
+
+    let zip_v2_out = tmp.path().join("zip-v2");
+    let zip_v2 = bundle_project(&BundleOptions {
+        project_dir,
+        binary_path: win_bin,
+        binary_name: "draki-diff".to_string(),
+        out_dir: zip_v2_out.clone(),
+        target_triple: "x86_64-pc-windows-msvc".to_string(),
+        target_platform: TargetPlatform::Windows,
+        formats: vec![BundleFormat::PortableZip],
+        config: cfg,
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: true,
+        tool_search_paths: Some(Vec::new()),
+    })
+    .expect("zip v2");
+
+    // Load v1 & v2 blockmaps directly from the emitted `update-manifest.json` metadata.
+    let load_blockmap = |manifest_path: &Path, out_dir: &Path| -> BlockMap {
+        let raw = fs::read_to_string(manifest_path).unwrap();
+        let manifest: UpdateManifest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(manifest.artifacts.len(), 1);
+        let entry = &manifest.artifacts[0];
+        let rel = entry
+            .blockmap_file
+            .as_deref()
+            .expect("file artifact must include blockmapFile");
+        let bm_bytes = fs::read(out_dir.join(rel)).expect("read .blockmap file");
+        assert_eq!(
+            &bm_bytes[..2],
+            &[0x1f, 0x8b],
+            "{rel} must be gzip-compressed"
+        );
+        assert_eq!(
+            entry.blockmap_sha256.as_deref(),
+            Some(sha256_bytes(&bm_bytes).as_str()),
+            "blockmapSha256 must match SHA-256 of .blockmap file"
+        );
+        let bm = BlockMap::from_bytes(&bm_bytes).expect("decode v2 .blockmap");
+        assert_eq!(bm.version, "2");
+        assert_eq!(bm.total_size(), entry.size);
+        bm
+    };
+
+    let deb_bm_v1 = load_blockmap(deb_v1.updater_manifest.as_deref().unwrap(), &deb_v1_out);
+    let deb_bm_v2 = load_blockmap(deb_v2.updater_manifest.as_deref().unwrap(), &deb_v2_out);
+    let deb_plan = DownloadPlan::build(&deb_bm_v1, &deb_bm_v2, PlanOptions::default()).unwrap();
+    assert!(deb_plan.download_bytes > 0, ".deb v1 and v2 must differ");
+    assert!(
+        deb_plan.saved_percent() > 60.0,
+        ".deb differential reuse {:.2}% must exceed 60% when an early resource shifts >90% of payload (reused={}/{})",
+        deb_plan.saved_percent(),
+        deb_plan.reused_bytes,
+        deb_plan.total_size,
+    );
+
+    let zip_bm_v1 = load_blockmap(zip_v1.updater_manifest.as_deref().unwrap(), &zip_v1_out);
+    let zip_bm_v2 = load_blockmap(zip_v2.updater_manifest.as_deref().unwrap(), &zip_v2_out);
+    let zip_plan = DownloadPlan::build(&zip_bm_v1, &zip_bm_v2, PlanOptions::default()).unwrap();
+    assert!(zip_plan.download_bytes > 0, ".zip v1 and v2 must differ");
+    assert!(
+        zip_plan.saved_percent() > 60.0,
+        ".zip differential reuse {:.2}% must exceed 60% when an early resource shifts >90% of payload (reused={}/{})",
+        zip_plan.saved_percent(),
+        zip_plan.reused_bytes,
+        zip_plan.total_size,
+    );
 }

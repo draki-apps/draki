@@ -18,6 +18,8 @@ pub struct PlatformRelease {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blockmap_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blockmap_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
 

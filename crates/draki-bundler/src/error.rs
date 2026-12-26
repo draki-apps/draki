@@ -76,6 +76,9 @@ pub enum BundlerError {
 
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+
+    #[error("blockmap error: {0}")]
+    BlockMap(#[from] updater_plus::Error),
 }
 
 impl BundlerError {

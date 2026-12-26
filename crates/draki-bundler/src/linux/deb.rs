@@ -1,15 +1,15 @@
-//! Pure-Rust Debian `.deb` archive builder using `ar`, `tar`, and `flate2`.
+//! Pure-Rust Debian `.deb` archive builder using `ar`, `tar`, and rsyncable gzip.
 
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
-use flate2::write::GzEncoder;
 
 use crate::BundleOptions;
 use crate::error::{BundlerError, Result};
 use crate::linux::{LinuxPackageAssets, deb_arch_from_triple, sanitize_linux_package_name};
+use crate::rsyncable::RsyncableGzipWriter;
 
 /// Builds a Debian `.deb` package (`debian-binary`, `control.tar.gz`, `data.tar.gz`) in pure Rust.
 pub fn build_deb_package(options: &BundleOptions, assets: &LinuxPackageAssets<'_>) -> Result<PathBuf> {
@@ -59,7 +59,7 @@ fn append_ar_entry<W: std::io::Write>(
 }
 
 fn build_control_tar_gz(control_text: &str) -> Result<Vec<u8>> {
-    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let encoder = RsyncableGzipWriter::new(Vec::new(), Compression::default());
     let mut tar = tar::Builder::new(encoder);
     append_tar_file(&mut tar, "./control", control_text.as_bytes(), 0o644)?;
     let encoder = tar
@@ -76,7 +76,7 @@ fn build_data_tar_gz(
     binary_bytes: &[u8],
     assets: &LinuxPackageAssets<'_>,
 ) -> Result<(Vec<u8>, u64)> {
-    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let encoder = RsyncableGzipWriter::new(Vec::new(), Compression::default());
     let mut tar = tar::Builder::new(encoder);
     let mut total_bytes: u64 = 0;
 
@@ -128,6 +128,8 @@ fn build_data_tar_gz(
 
     if !options.config.resources.is_empty() {
         append_tar_dir(&mut tar, &format!("./usr/share/{bin}/"))?;
+        let mut sorted_resources: Vec<(String, PathBuf)> =
+            Vec::with_capacity(options.config.resources.len());
         for res in &options.config.resources {
             let src = if res.is_absolute() {
                 res.clone()
@@ -137,11 +139,15 @@ fn build_data_tar_gz(
             let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
                 message: format!("resource path has no file name: {}", src.display()),
             })?;
-            total_bytes += append_host_path_to_tar(
-                &mut tar,
-                &src,
-                &format!("./usr/share/{bin}/{}", name.to_string_lossy()),
-            )?;
+            sorted_resources.push((
+                format!("./usr/share/{bin}/{}", name.to_string_lossy()),
+                src,
+            ));
+        }
+        sorted_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (tar_path, src) in sorted_resources {
+            total_bytes += append_host_path_to_tar(&mut tar, &src, &tar_path)?;
         }
     }
 
@@ -199,9 +205,18 @@ fn append_host_path_to_tar<W: std::io::Write>(
             format!("{tar_path}/")
         };
         append_tar_dir(tar, &dir_path)?;
+        let mut entries: Vec<_> = fs::read_dir(src)
+            .map_err(|err| BundlerError::io(src, err))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|err| BundlerError::io(src, err))?;
+        entries.sort_by(|a, b| {
+            a.file_name()
+                .to_string_lossy()
+                .cmp(&b.file_name().to_string_lossy())
+                .then_with(|| a.file_name().cmp(&b.file_name()))
+        });
         let mut total = 0u64;
-        for entry in fs::read_dir(src).map_err(|err| BundlerError::io(src, err))? {
-            let entry = entry.map_err(|err| BundlerError::io(src, err))?;
+        for entry in entries {
             let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
             total += append_host_path_to_tar(tar, &entry.path(), &child_tar)?;
         }

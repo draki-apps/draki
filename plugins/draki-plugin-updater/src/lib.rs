@@ -1,7 +1,9 @@
 //! Runtime-agnostic, cryptographically verified application updater plugin for Draki.
 
+mod differential;
 mod manifest;
 
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
@@ -11,13 +13,24 @@ use semver::Version;
 use thiserror::Error;
 use url::Url;
 
+pub use differential::{InstallSummary, plan_download_ranges, reconstruct_artifact};
 pub use manifest::{
     AvailableUpdate, PlatformRelease, UpdateCheckResult, UpdateManifest, UpdateProgress,
     compute_sha256_hex, verify_ed25519_signature, verify_sha256_hex,
 };
+pub use updater_plus::{
+    BlockMap, BlockMapArtifact, BlockMapFile, ByteRange, ChunkerConfig, DownloadPlan,
+    PlanOperation, PlanOptions,
+};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "updater";
+
+/// Default maximum byte gap coalesced between adjacent differential download ranges (64 KiB).
+pub const DEFAULT_MAX_RANGE_GAP: u64 = 64 * 1024;
+
+/// Default delta-to-total ratio at or above which differential updates fall back to full download.
+pub const DEFAULT_FULL_DOWNLOAD_THRESHOLD: f64 = 0.85;
 
 /// Typed errors produced during update discovery, verification, download, and installation.
 #[derive(Debug, Error)]
@@ -30,6 +43,9 @@ pub enum UpdaterError {
 
     #[error("invalid update endpoint: {0}")]
     InvalidEndpoint(String),
+
+    #[error("invalid updater configuration: {0}")]
+    InvalidConfig(String),
 
     #[error("manifest does not contain a release for target platform `{platform}`")]
     PlatformNotFound { platform: String },
@@ -45,6 +61,12 @@ pub enum UpdaterError {
 
     #[error("refusing downgrade from {current} to {target}")]
     DowngradeRejected { current: Version, target: Version },
+
+    #[error("differential update unavailable: {0}")]
+    DifferentialUnavailable(String),
+
+    #[error("differential reconstruction failed: {0}")]
+    DifferentialFailed(String),
 
     #[error("update transport error: {0}")]
     Transport(String),
@@ -76,7 +98,7 @@ impl UpdateListener for DummyUpdateListener {
     fn on_error(&self, _error: &UpdaterError) {}
 }
 
-/// Pluggable network transport fetching manifests and release artifacts.
+/// Pluggable network transport fetching manifests, blockmaps, byte ranges, and release artifacts.
 pub trait UpdateTransport: Send + Sync {
     fn fetch_manifest(&self, endpoint: &Url) -> Result<String, UpdaterError>;
     fn download_artifact(
@@ -84,6 +106,22 @@ pub trait UpdateTransport: Send + Sync {
         url: &Url,
         on_progress: &dyn Fn(UpdateProgress),
     ) -> Result<Vec<u8>, UpdaterError>;
+
+    fn download_blockmap(&self, _url: &Url) -> Result<Vec<u8>, UpdaterError> {
+        Err(UpdaterError::DifferentialUnavailable(
+            "blockmap download not supported by transport".into(),
+        ))
+    }
+
+    fn download_ranges(
+        &self,
+        _url: &Url,
+        _ranges: &[ByteRange],
+    ) -> Result<Vec<Vec<u8>>, UpdaterError> {
+        Err(UpdaterError::DifferentialUnavailable(
+            "byte-range download not supported by transport".into(),
+        ))
+    }
 }
 
 /// Pluggable installer invoked only after artifact size and SHA-256 verification succeed.
@@ -104,6 +142,8 @@ pub struct UpdaterConfig {
     allow_downgrade: bool,
     allow_insecure_http: bool,
     verifying_key: Option<[u8; 32]>,
+    max_range_gap: u64,
+    full_download_threshold: f64,
 }
 
 impl UpdaterConfig {
@@ -118,7 +158,7 @@ impl UpdaterConfig {
                 message: err.to_string(),
             })?;
         // Permit `http://` syntactically here so callers can chain `.allow_insecure_http(true)`;
-        // scheme enforcement runs in `validate()`, `check_for_update()`, and `download_and_install()`.
+        // scheme enforcement runs in `validate()`, `check_for_update()`, and download methods.
         let parsed_url = manifest::parse_url(endpoint, true)?;
         Ok(Self {
             current_version: parsed_version,
@@ -127,6 +167,8 @@ impl UpdaterConfig {
             allow_downgrade: false,
             allow_insecure_http: false,
             verifying_key: None,
+            max_range_gap: DEFAULT_MAX_RANGE_GAP,
+            full_download_threshold: DEFAULT_FULL_DOWNLOAD_THRESHOLD,
         })
     }
 
@@ -155,9 +197,38 @@ impl UpdaterConfig {
         self
     }
 
-    /// Validates that the configured manifest endpoint satisfies the HTTPS policy.
+    /// Sets the maximum byte gap between adjacent differential download ranges to coalesce into a
+    /// single range request (default `64 * 1024`).
+    pub fn with_max_range_gap(mut self, max_range_gap: u64) -> Self {
+        self.max_range_gap = max_range_gap;
+        self
+    }
+
+    /// Sets the delta-to-total ratio at or above which differential updates fall back to a full
+    /// artifact download (default `0.85`, validated in `(0.0, 1.0]`).
+    pub fn with_full_download_threshold(mut self, threshold: f64) -> Self {
+        self.full_download_threshold = threshold;
+        self
+    }
+
+    /// Validates that the manifest endpoint satisfies HTTPS policy and differential settings are
+    /// within allowed bounds.
     pub fn validate(&self) -> Result<(), UpdaterError> {
-        manifest::validate_url(&self.endpoint, self.allow_insecure_http)
+        manifest::validate_url(&self.endpoint, self.allow_insecure_http)?;
+        self.validate_differential_threshold()
+    }
+
+    fn validate_differential_threshold(&self) -> Result<(), UpdaterError> {
+        if !self.full_download_threshold.is_finite()
+            || self.full_download_threshold <= 0.0
+            || self.full_download_threshold > 1.0
+        {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "full_download_threshold must be finite and in (0.0, 1.0], got {}",
+                self.full_download_threshold
+            )));
+        }
+        Ok(())
     }
 
     pub fn current_version(&self) -> &Version {
@@ -183,6 +254,26 @@ impl UpdaterConfig {
     pub fn verifying_key(&self) -> Option<&[u8; 32]> {
         self.verifying_key.as_ref()
     }
+
+    pub fn max_range_gap(&self) -> u64 {
+        self.max_range_gap
+    }
+
+    pub fn full_download_threshold(&self) -> f64 {
+        self.full_download_threshold
+    }
+}
+
+struct PreparedInstall {
+    download_url: Url,
+    blockmap_url: Option<Url>,
+    expected_sig: Option<[u8; 64]>,
+}
+
+struct VerifiedArtifact {
+    bytes: Vec<u8>,
+    verified_sha: String,
+    summary: InstallSummary,
 }
 
 /// Core verified update engine orchestrating version checks, SHA-256 verification, and install.
@@ -279,7 +370,19 @@ impl UpdaterEngine {
             return Err(self.report_error(err));
         }
 
+        if let Some(bm_url) = release.blockmap_url.as_deref()
+            && let Err(err) = manifest::parse_url(bm_url, self.config.allow_insecure_http)
+        {
+            return Err(self.report_error(err));
+        }
+
         if let Err(err) = manifest::validate_sha256_hex_format(&release.sha256) {
+            return Err(self.report_error(err));
+        }
+
+        if let Some(bm_sha) = release.blockmap_sha256.as_deref()
+            && let Err(err) = manifest::validate_sha256_hex_format(bm_sha)
+        {
             return Err(self.report_error(err));
         }
 
@@ -306,82 +409,57 @@ impl UpdaterEngine {
     /// Downloads, verifies byte size, `aws-lc-rs` SHA-256 digest, and optional Ed25519 signature,
     /// then installs `update`.
     pub fn download_and_install(&self, update: &AvailableUpdate) -> Result<(), UpdaterError> {
-        if !self.config.allow_downgrade && update.target_version < self.config.current_version {
-            return Err(self.report_error(UpdaterError::DowngradeRejected {
-                current: self.config.current_version.clone(),
-                target: update.target_version.clone(),
-            }));
-        }
+        self.download_and_install_differential(update, None)?;
+        Ok(())
+    }
 
-        if let Err(err) = manifest::validate_sha256_hex_format(&update.release.sha256) {
-            return Err(self.report_error(err));
-        }
+    /// Downloads, verifies byte size, `aws-lc-rs` SHA-256 digest, and optional Ed25519 signature,
+    /// then installs `update`, using FastCDC blockmap differential patching when `local_baseline`
+    /// and `update.release.blockmap_url` are both present.
+    ///
+    /// Any failure on the differential path (unsupported transport, bad or mismatched blockmap,
+    /// delta exceeding `full_download_threshold`, range mismatch, or reconstructed artifact
+    /// verification failure) transparently falls back to a verified full artifact download.
+    pub fn download_and_install_differential(
+        &self,
+        update: &AvailableUpdate,
+        local_baseline: Option<&[u8]>,
+    ) -> Result<InstallSummary, UpdaterError> {
+        let prepared = match self.prepare_install(update) {
+            Ok(prepared) => prepared,
+            Err(err) => return Err(self.report_error(err)),
+        };
 
-        let download_url =
-            match manifest::parse_url(&update.release.url, self.config.allow_insecure_http) {
-                Ok(url) => url,
-                Err(err) => return Err(self.report_error(err)),
-            };
+        let diff_artifact = local_baseline.and_then(|baseline| {
+            let blockmap_url = prepared.blockmap_url.as_ref()?;
+            self.try_differential_download(update, &prepared, blockmap_url, baseline)
+                .ok()
+        });
 
-        let expected_sig = if self.config.verifying_key.is_some() {
-            let Some(sig_raw) = update.release.signature.as_deref() else {
-                return Err(self.report_error(UpdaterError::InvalidSignature(
-                    "release is missing required Ed25519 signature".to_string(),
-                )));
-            };
-            match manifest::decode_ed25519_signature(sig_raw) {
-                Ok(sig) => Some(sig),
-                Err(err) => return Err(self.report_error(err)),
+        let artifact = match diff_artifact {
+            Some(diff) => {
+                self.emit_progress(UpdateProgress {
+                    downloaded_bytes: diff.summary.downloaded_bytes,
+                    total_bytes: diff.summary.downloaded_bytes,
+                });
+                diff
             }
-        } else {
-            None
+            None => match self.download_full_artifact(update, &prepared) {
+                Ok(full) => full,
+                Err(err) => return Err(self.report_error(err)),
+            },
         };
 
-        let bytes = match self.transport.download_artifact(&download_url, &|progress| {
-            self.listener.on_progress(progress);
-            self.emit(
-                "progress",
-                serde_json::json!({
-                    "downloaded_bytes": progress.downloaded_bytes,
-                    "total_bytes": progress.total_bytes,
-                }),
-            );
-        }) {
-            Ok(bytes) => bytes,
-            Err(err) => return Err(self.report_error(err)),
-        };
-
-        let actual_size = bytes.len() as u64;
-        if actual_size != update.release.size {
-            return Err(self.report_error(UpdaterError::SizeMismatch {
-                expected: update.release.size,
-                actual: actual_size,
-            }));
-        }
-
-        let verified_sha = match verify_sha256_hex(&bytes, &update.release.sha256) {
-            Ok(hex) => hex,
-            Err(err) => return Err(self.report_error(err)),
-        };
-
-        if let (Some(verifying_key), Some(sig_bytes)) =
-            (self.config.verifying_key.as_ref(), expected_sig.as_ref())
-            && let Err(err) =
-                manifest::verify_ed25519_signature_bytes(&bytes, sig_bytes, verifying_key)
-        {
-            return Err(self.report_error(err));
-        }
-
-        self.listener.on_verified(update, &verified_sha);
+        self.listener.on_verified(update, &artifact.verified_sha);
         self.emit(
             "verified",
             serde_json::json!({
                 "version": update.target_version.to_string(),
-                "sha256": verified_sha,
+                "sha256": artifact.verified_sha,
             }),
         );
 
-        if let Err(err) = self.installer.install_package(update, &bytes) {
+        if let Err(err) = self.installer.install_package(update, &artifact.bytes) {
             return Err(self.report_error(err));
         }
 
@@ -390,7 +468,170 @@ impl UpdaterEngine {
             "installed",
             serde_json::json!({ "version": update.target_version.to_string() }),
         );
-        Ok(())
+        Ok(artifact.summary)
+    }
+
+    fn prepare_install(&self, update: &AvailableUpdate) -> Result<PreparedInstall, UpdaterError> {
+        self.config.validate_differential_threshold()?;
+
+        if !self.config.allow_downgrade && update.target_version < self.config.current_version {
+            return Err(UpdaterError::DowngradeRejected {
+                current: self.config.current_version.clone(),
+                target: update.target_version.clone(),
+            });
+        }
+
+        let download_url = manifest::parse_url(&update.release.url, self.config.allow_insecure_http)?;
+
+        let blockmap_url = match update.release.blockmap_url.as_deref() {
+            Some(raw) => Some(manifest::parse_url(raw, self.config.allow_insecure_http)?),
+            None => None,
+        };
+
+        manifest::validate_sha256_hex_format(&update.release.sha256)?;
+
+        if let Some(bm_sha) = update.release.blockmap_sha256.as_deref() {
+            manifest::validate_sha256_hex_format(bm_sha)?;
+        }
+
+        let expected_sig = if self.config.verifying_key.is_some() {
+            let sig_raw = update.release.signature.as_deref().ok_or_else(|| {
+                UpdaterError::InvalidSignature(
+                    "release is missing required Ed25519 signature".to_string(),
+                )
+            })?;
+            Some(manifest::decode_ed25519_signature(sig_raw)?)
+        } else {
+            None
+        };
+
+        Ok(PreparedInstall {
+            download_url,
+            blockmap_url,
+            expected_sig,
+        })
+    }
+
+    fn try_differential_download(
+        &self,
+        update: &AvailableUpdate,
+        prepared: &PreparedInstall,
+        blockmap_url: &Url,
+        baseline: &[u8],
+    ) -> Result<VerifiedArtifact, UpdaterError> {
+        let blockmap_bytes = self.transport.download_blockmap(blockmap_url)?;
+        if let Some(expected_bm_sha) = update.release.blockmap_sha256.as_deref() {
+            verify_sha256_hex(&blockmap_bytes, expected_bm_sha)?;
+        }
+
+        let remote_map = BlockMap::from_bytes(&blockmap_bytes)
+            .map_err(|err| UpdaterError::DifferentialFailed(err.to_string()))?;
+        if remote_map.total_size() != update.release.size {
+            return Err(UpdaterError::SizeMismatch {
+                expected: update.release.size,
+                actual: remote_map.total_size(),
+            });
+        }
+
+        let chunker = remote_map.chunker.unwrap_or_default();
+        let local_artifact = BlockMap::generate(Cursor::new(baseline), "file", chunker)
+            .map_err(|err| UpdaterError::DifferentialFailed(err.to_string()))?;
+
+        let plan = DownloadPlan::build(
+            &local_artifact.blockmap,
+            &remote_map,
+            PlanOptions {
+                max_range_gap: self.config.max_range_gap,
+            },
+        )
+        .map_err(|err| UpdaterError::DifferentialFailed(err.to_string()))?;
+
+        if plan.should_fallback_to_full(self.config.full_download_threshold) {
+            return Err(UpdaterError::DifferentialUnavailable(
+                "delta exceeds full_download_threshold".to_string(),
+            ));
+        }
+
+        let ranges = plan_download_ranges(&plan)?;
+        let downloaded_ranges = if ranges.is_empty() {
+            Vec::new()
+        } else {
+            self.transport
+                .download_ranges(&prepared.download_url, &ranges)?
+        };
+
+        let bytes = reconstruct_artifact(baseline, &plan, &downloaded_ranges)?;
+        let verified_sha = self.verify_artifact(update, &bytes, prepared.expected_sig.as_ref())?;
+
+        Ok(VerifiedArtifact {
+            bytes,
+            verified_sha,
+            summary: InstallSummary {
+                used_differential: true,
+                total_bytes: update.release.size,
+                downloaded_bytes: plan.download_bytes,
+                reused_bytes: plan.reused_bytes,
+            },
+        })
+    }
+
+    fn download_full_artifact(
+        &self,
+        update: &AvailableUpdate,
+        prepared: &PreparedInstall,
+    ) -> Result<VerifiedArtifact, UpdaterError> {
+        let bytes = self
+            .transport
+            .download_artifact(&prepared.download_url, &|progress| {
+                self.emit_progress(progress)
+            })?;
+        let verified_sha = self.verify_artifact(update, &bytes, prepared.expected_sig.as_ref())?;
+        Ok(VerifiedArtifact {
+            bytes,
+            verified_sha,
+            summary: InstallSummary {
+                used_differential: false,
+                total_bytes: update.release.size,
+                downloaded_bytes: update.release.size,
+                reused_bytes: 0,
+            },
+        })
+    }
+
+    fn verify_artifact(
+        &self,
+        update: &AvailableUpdate,
+        bytes: &[u8],
+        expected_sig: Option<&[u8; 64]>,
+    ) -> Result<String, UpdaterError> {
+        let actual_size = bytes.len() as u64;
+        if actual_size != update.release.size {
+            return Err(UpdaterError::SizeMismatch {
+                expected: update.release.size,
+                actual: actual_size,
+            });
+        }
+
+        let verified_sha = verify_sha256_hex(bytes, &update.release.sha256)?;
+
+        if let (Some(verifying_key), Some(sig_bytes)) =
+            (self.config.verifying_key.as_ref(), expected_sig)
+        {
+            manifest::verify_ed25519_signature_bytes(bytes, sig_bytes, verifying_key)?;
+        }
+
+        Ok(verified_sha)
+    }
+
+    fn emit_progress(&self, progress: UpdateProgress) {
+        self.listener.on_progress(progress);
+        self.emit(
+            "progress",
+            serde_json::json!({
+                "downloaded_bytes": progress.downloaded_bytes,
+                "total_bytes": progress.total_bytes,
+            }),
+        );
     }
 
     /// Checks for an update and immediately downloads, verifies, and installs it if available.
@@ -466,13 +707,16 @@ impl DrakiPlugin for UpdaterPlugin {
 }
 
 #[cfg(test)]
+mod differential_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct MockTransport {
+    pub(super) struct MockTransport {
         manifest_result: Result<String, String>,
         artifact_result: Result<Vec<u8>, String>,
         progress_chunks: Vec<UpdateProgress>,
@@ -481,7 +725,7 @@ mod tests {
     }
 
     impl MockTransport {
-        fn ok(
+        pub(super) fn ok(
             manifest_json: String,
             artifact_bytes: Vec<u8>,
             progress_chunks: Vec<UpdateProgress>,
@@ -499,7 +743,7 @@ mod tests {
             self.fetch_calls.load(Ordering::SeqCst)
         }
 
-        fn download_count(&self) -> usize {
+        pub(super) fn download_count(&self) -> usize {
             self.download_calls.load(Ordering::SeqCst)
         }
     }
@@ -527,14 +771,14 @@ mod tests {
         }
     }
 
-    struct RecordingInstaller {
+    pub(super) struct RecordingInstaller {
         calls: AtomicUsize,
         fail_message: Option<String>,
         installed_payloads: Mutex<Vec<(Version, Vec<u8>)>>,
     }
 
     impl RecordingInstaller {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 calls: AtomicUsize::new(0),
                 fail_message: None,
@@ -542,7 +786,7 @@ mod tests {
             }
         }
 
-        fn failing(message: &str) -> Self {
+        pub(super) fn failing(message: &str) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
                 fail_message: Some(message.to_string()),
@@ -550,11 +794,11 @@ mod tests {
             }
         }
 
-        fn call_count(&self) -> usize {
+        pub(super) fn call_count(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
 
-        fn payloads(&self) -> Vec<(Version, Vec<u8>)> {
+        pub(super) fn payloads(&self) -> Vec<(Version, Vec<u8>)> {
             self.installed_payloads
                 .lock()
                 .expect("installed payloads mutex poisoned")
@@ -583,18 +827,18 @@ mod tests {
         }
     }
 
-    struct RecordingUpdateListener {
+    pub(super) struct RecordingUpdateListener {
         stages: Mutex<Vec<String>>,
     }
 
     impl RecordingUpdateListener {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 stages: Mutex::new(Vec::new()),
             }
         }
 
-        fn stages(&self) -> Vec<String> {
+        pub(super) fn stages(&self) -> Vec<String> {
             self.stages
                 .lock()
                 .expect("stages mutex poisoned")
@@ -670,6 +914,7 @@ mod tests {
                 sha256: sha256.to_string(),
                 size,
                 blockmap_url: Some("https://releases.draki.dev/app-v2.blockmap".to_string()),
+                blockmap_sha256: None,
                 signature: None,
             },
         );
@@ -1267,7 +1512,7 @@ mod tests {
         );
     }
 
-    fn encode_base64_std(bytes: &[u8]) -> String {
+    pub(super) fn encode_base64_std(bytes: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -1411,6 +1656,7 @@ mod tests {
                 sha256: sha256.clone(),
                 size: payload.len() as u64,
                 blockmap_url: None,
+                blockmap_sha256: None,
                 signature: sig,
             },
         };
@@ -1523,6 +1769,7 @@ mod tests {
                 sha256: NIST_SHA256_ABC.to_string(),
                 size: 3,
                 blockmap_url: None,
+                blockmap_sha256: None,
                 signature: None,
             },
         };
@@ -1549,6 +1796,7 @@ mod tests {
                 sha256: "not-a-sha256".to_string(),
                 size: 3,
                 blockmap_url: None,
+                blockmap_sha256: None,
                 signature: None,
             },
         };

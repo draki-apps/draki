@@ -1,4 +1,5 @@
-//! Updater manifest generator powered by `aws-lc-rs::digest::SHA256`.
+//! Updater manifest and `.blockmap` generator powered by `aws-lc-rs::digest::SHA256`
+//! and `updater-plus`.
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -7,13 +8,14 @@ use std::path::{Path, PathBuf};
 use aws_lc_rs::digest;
 use draki_runtime::{BundleFormat, TargetPlatform};
 use serde::{Deserialize, Serialize};
+use updater_plus::{BlockMap, ChunkerConfig};
 
 use crate::error::{BundlerError, Result};
 use crate::{BundleArtifact, BundleOptions};
 
 const HASH_BUF_SIZE: usize = 64 * 1024;
 
-/// Single artifact checksum entry inside `update-manifest.json`.
+/// Single artifact checksum and optional `.blockmap` entry inside `update-manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateArtifactEntry {
@@ -23,6 +25,10 @@ pub struct UpdateArtifactEntry {
     pub kind: String,
     pub size: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blockmap_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blockmap_sha256: Option<String>,
 }
 
 /// Top-level `update-manifest.json` structure emitted by `draki bundle --updater`.
@@ -101,7 +107,8 @@ pub fn sha256_directory(root: &Path) -> Result<(String, u64)> {
     Ok((encode_hex(ctx.finish().as_ref()), total_size))
 }
 
-/// Writes `<out_dir>/update-manifest.json` describing every produced artifact and its SHA-256 hash.
+/// Writes `<out_dir>/update-manifest.json` describing every produced artifact, its SHA-256 hash,
+/// and for regular file artifacts an adjacent `updater-plus`-compatible `<artifact>.blockmap`.
 pub fn write_update_manifest(
     options: &BundleOptions,
     artifacts: &[BundleArtifact],
@@ -109,10 +116,32 @@ pub fn write_update_manifest(
     let mut entries = Vec::with_capacity(artifacts.len());
 
     for artifact in artifacts {
-        let (kind, (sha256, size)) = if artifact.path.is_dir() {
-            ("directory".to_string(), sha256_directory(&artifact.path)?)
+        let (kind, (sha256, size), blockmap_file, blockmap_sha256) = if artifact.path.is_dir() {
+            (
+                "directory".to_string(),
+                sha256_directory(&artifact.path)?,
+                None,
+                None,
+            )
         } else {
-            ("file".to_string(), sha256_file(&artifact.path)?)
+            let file_hash = sha256_file(&artifact.path)?;
+            let bm_artifact =
+                BlockMap::generate_from_path(&artifact.path, ChunkerConfig::default())?;
+            let bm_bytes = bm_artifact.blockmap.to_gzip_bytes()?;
+            let bm_path = blockmap_path_for(&artifact.path);
+            fs::write(&bm_path, &bm_bytes).map_err(|err| BundlerError::io(&bm_path, err))?;
+            let bm_sha256 = sha256_bytes(&bm_bytes);
+            let bm_rel = bm_path
+                .strip_prefix(&options.out_dir)
+                .unwrap_or(&bm_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            (
+                "file".to_string(),
+                file_hash,
+                Some(bm_rel),
+                Some(bm_sha256),
+            )
         };
 
         let file_name = artifact
@@ -135,6 +164,8 @@ pub fn write_update_manifest(
             kind,
             size,
             sha256,
+            blockmap_file,
+            blockmap_sha256,
         });
     }
 
@@ -184,6 +215,12 @@ fn collect_files_sorted(
         }
     }
     Ok(())
+}
+
+fn blockmap_path_for(artifact_path: &Path) -> PathBuf {
+    let mut os = artifact_path.as_os_str().to_os_string();
+    os.push(".blockmap");
+    PathBuf::from(os)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

@@ -11,6 +11,7 @@ pub mod config;
 pub mod error;
 pub mod linux;
 pub mod macos;
+pub mod rsyncable;
 pub mod runner;
 pub mod updater;
 pub mod wasm;
@@ -25,12 +26,14 @@ pub use config::{
     UpdaterBundleConfig, WasmBundleConfig, WindowsBundleConfig,
 };
 pub use error::{BundlerError, Result};
+pub use rsyncable::{RsyncableDeflateWriter, RsyncableGzipWriter};
 pub use runner::{
     BuildCommandSpec, BuildPlanInput, arch_from_triple, execute_build_step, find_tool,
     host_target_triple, plan_build_command, resolve_built_binary_path, resolve_runner,
     resolve_target_triple,
 };
 pub use updater::{UpdateArtifactEntry, UpdateManifest, sha256_bytes, sha256_file};
+pub use updater_plus::{BlockMap, BlockMapArtifact, ChunkerConfig, DownloadPlan, PlanOptions};
 
 /// Request parameters for planning a compile + bundle pipeline via [`plan_bundle`].
 #[derive(Debug, Clone)]

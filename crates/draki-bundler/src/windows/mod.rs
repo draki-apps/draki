@@ -66,7 +66,9 @@ pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
 
     let file = File::create(&zip_path).map_err(|err| BundlerError::io(&zip_path, err))?;
     let mut zip = ZipWriter::new(file);
-    let file_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let file_opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default());
 
     let bin_bytes =
         fs::read(&options.binary_path).map_err(|err| BundlerError::io(&options.binary_path, err))?;
@@ -74,6 +76,8 @@ pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
     zip.write_all(&bin_bytes)
         .map_err(|err| BundlerError::io(&zip_path, err))?;
 
+    let mut sorted_resources: Vec<(String, PathBuf)> =
+        Vec::with_capacity(options.config.resources.len());
     for res in &options.config.resources {
         let src = if res.is_absolute() {
             res.clone()
@@ -83,13 +87,15 @@ pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
         let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
             message: format!("resource path has no file name: {}", src.display()),
         })?;
-        add_path_to_zip(
-            &mut zip,
-            &src,
-            &format!("{product_name}/{}", name.to_string_lossy()),
-            file_opts,
-            &zip_path,
-        )?;
+        sorted_resources.push((
+            format!("{product_name}/{}", name.to_string_lossy()),
+            src,
+        ));
+    }
+    sorted_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (entry_name, src) in sorted_resources {
+        add_path_to_zip(&mut zip, &src, &entry_name, file_opts, &zip_path)?;
     }
 
     zip.finish()?;
@@ -105,8 +111,17 @@ fn add_path_to_zip(
 ) -> Result<()> {
     let meta = fs::metadata(src).map_err(|err| BundlerError::io(src, err))?;
     if meta.is_dir() {
-        for entry in fs::read_dir(src).map_err(|err| BundlerError::io(src, err))? {
-            let entry = entry.map_err(|err| BundlerError::io(src, err))?;
+        let mut entries: Vec<_> = fs::read_dir(src)
+            .map_err(|err| BundlerError::io(src, err))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|err| BundlerError::io(src, err))?;
+        entries.sort_by(|a, b| {
+            a.file_name()
+                .to_string_lossy()
+                .cmp(&b.file_name().to_string_lossy())
+                .then_with(|| a.file_name().cmp(&b.file_name()))
+        });
+        for entry in entries {
             let child = format!("{entry_name}/{}", entry.file_name().to_string_lossy());
             add_path_to_zip(zip, &entry.path(), &child, file_opts, zip_path)?;
         }
@@ -230,6 +245,7 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
          InstallDir \"{install_dir}\"\n\
          RequestExecutionLevel {exec_level}\n\
          Unicode True\n\
+         SetCompressor zlib\n\
          \n\
          !insertmacro MUI_PAGE_WELCOME\n\
          !insertmacro MUI_PAGE_DIRECTORY\n\
