@@ -193,27 +193,55 @@ pub fn apply_cargo_actions(
     Ok(())
 }
 
+/// Strips the Windows extended-length verbatim prefix (`\\?\` or `\\?\UNC\`) returned by
+/// `std::fs::canonicalize`, because external tools such as Node.js (`fs.realpathSync`),
+/// `cmd.exe` batch wrappers (`tsx.cmd`), and `makensis` reject `\\?\D:\...` paths.
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &raw[8..]));
+    }
+    if let Some(drive_rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = drive_rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(drive_rest);
+        }
+    }
+    path
+}
+
+/// Canonicalizes `path` and strips any Windows verbatim path prefix.
+pub(crate) fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    fs::canonicalize(path).map(strip_windows_verbatim_prefix)
+}
+
 /// Resolves `path` to an absolute path, canonicalizing it if it already exists on disk.
 pub(crate) fn resolve_abs_path(path: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
-        return Ok(path.to_path_buf());
+        return Ok(strip_windows_verbatim_prefix(path.to_path_buf()));
     }
-    if let Ok(canon) = fs::canonicalize(path) {
+    if let Ok(canon) = canonicalize_clean(path) {
         return Ok(canon);
     }
     let cwd = std::env::current_dir().context("failed to read current working directory")?;
-    Ok(cwd.join(path))
+    Ok(strip_windows_verbatim_prefix(cwd.join(path)))
 }
 
-fn resolve_abs_dir(dir: &Path) -> PathBuf {
-    fs::canonicalize(dir).unwrap_or_else(|_| {
-        if dir.is_absolute() {
+pub(crate) fn resolve_abs_dir(dir: &Path) -> PathBuf {
+    canonicalize_clean(dir).unwrap_or_else(|_| {
+        let raw = if dir.is_absolute() {
             dir.to_path_buf()
         } else {
             std::env::current_dir()
                 .map(|cwd| cwd.join(dir))
                 .unwrap_or_else(|_| dir.to_path_buf())
-        }
+        };
+        strip_windows_verbatim_prefix(raw)
     })
 }
 
@@ -267,5 +295,35 @@ mod tests {
         assert_eq!(actual_envs.get("DRAKI_DEVTOOLS"), Some(&Some("1")));
         assert_eq!(actual_envs.get("DRAKI_DEVTOOLS_PORT"), Some(&Some("9333")));
         assert_eq!(actual_envs.len(), 2);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_normalizes_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\D:\a\draki\draki\examples\profile-demo\draki.json"
+            )),
+            PathBuf::from(r"D:\a\draki\draki\examples\profile-demo\draki.json")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\fileserver\share\draki.json")),
+            PathBuf::from(r"\\fileserver\share\draki.json")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\unc\fileserver\share\draki.json")),
+            PathBuf::from(r"\\fileserver\share\draki.json")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\Volume{1234}\draki.json")),
+            PathBuf::from(r"\\?\Volume{1234}\draki.json")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"C:\dev\draki\draki.json")),
+            PathBuf::from(r"C:\dev\draki\draki.json")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/workspace/draki/draki.json")),
+            PathBuf::from("/workspace/draki/draki.json")
+        );
     }
 }

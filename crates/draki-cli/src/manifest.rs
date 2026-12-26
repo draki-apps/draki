@@ -7,6 +7,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::config::Engine;
+use crate::runner::resolve_abs_dir;
 
 /// Returns `true` if an npm package name follows Draki's prefix convention:
 /// - Official packages: `@draki/<name>`
@@ -615,18 +616,6 @@ fn find_sibling_workspace_crate(abs_project_dir: &Path, crate_name: &str) -> Opt
         }
     }
     None
-}
-
-fn resolve_abs_dir(dir: &Path) -> PathBuf {
-    fs::canonicalize(dir).unwrap_or_else(|_| {
-        if dir.is_absolute() {
-            dir.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(dir))
-                .unwrap_or_else(|_| dir.to_path_buf())
-        }
-    })
 }
 
 /// Scans only prefix-matched Draki dependencies from `<project_dir>/package.json`

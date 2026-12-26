@@ -132,8 +132,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d "/c/Program Files (x86)/NSIS" ]; then
-            echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+          if ! command -v makensis >/dev/null 2>&1; then
+            if [ -d "/c/Program Files (x86)/NSIS" ]; then
+              echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+            elif command -v choco >/dev/null 2>&1; then
+              choco install nsis -y --no-progress || true
+              if [ -d "/c/Program Files (x86)/NSIS" ]; then
+                echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+              fi
+            fi
           fi
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master

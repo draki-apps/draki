@@ -1,6 +1,5 @@
 //! Interactive live-watch development workflow (`draki dev`) and debug launch helpers.
 
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -11,7 +10,10 @@ use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::config::{DrakiConfig, Engine};
-use crate::runner::{resolve_abs_path, run_codegen, spawn_cargo_with_env};
+use crate::runner::{
+    canonicalize_clean, resolve_abs_path, run_codegen, spawn_cargo_with_env,
+    strip_windows_verbatim_prefix,
+};
 
 /// Default port for the Draki Chrome-like DevTools server.
 pub const DEFAULT_DEVTOOLS_PORT: u16 = 9229;
@@ -525,12 +527,13 @@ fn reload_engine_if_json(abs_config: &Path) -> Option<Engine> {
 }
 
 fn canonicalize_or_keep(path: PathBuf) -> PathBuf {
-    fs::canonicalize(&path).unwrap_or(path)
+    canonicalize_clean(&path).unwrap_or_else(|_| strip_windows_verbatim_prefix(path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use notify::event::{AccessKind, CreateKind, DataChange, MetadataKind, RemoveKind, RenameMode};
 
     #[test]
