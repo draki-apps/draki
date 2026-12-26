@@ -14,7 +14,7 @@ import {
 
 export { parseRustContract };
 
-export type ContractExprKind = "bool" | "str" | "num" | "list_str" | "list_num" | "raw";
+export type ContractExprKind = "bool" | "str" | "num" | "list_str" | "list_num" | "list_bool" | "raw";
 
 export interface ContractGetterSpec {
   kind?: ContractExprKind;
@@ -75,6 +75,10 @@ function toFluentModelType(
     usedTypes.add("ListExpr");
     return { tsType: "ListExpr<number>", kind: "list_num" };
   }
+  if (rawTsType === "readonly boolean[]") {
+    usedTypes.add("ListExpr");
+    return { tsType: "ListExpr<boolean>", kind: "list_bool" };
+  }
   const enumListMatch = rawTsType.match(/^readonly ([A-Za-z_][A-Za-z0-9_]*)\[\]$/);
   if (enumListMatch && enumNames.has(enumListMatch[1]!)) {
     usedTypes.add("ListExpr");
@@ -113,6 +117,10 @@ function toFluentInputType(
   if (rawTsType === "readonly number[]") {
     usedTypes.add("ListInput");
     return "ListInput<number>";
+  }
+  if (rawTsType === "readonly boolean[]") {
+    usedTypes.add("ListInput");
+    return "ListInput<boolean>";
   }
   const enumListMatch = rawTsType.match(/^readonly ([A-Za-z_][A-Za-z0-9_]*)\[\]$/);
   if (enumListMatch && enumNames.has(enumListMatch[1]!)) {
@@ -183,10 +191,28 @@ export function generateContractTs(spec: RustContractSpec): string {
         `  ${key}: createContractAction<[${safeParam(p.name)}: ${inputType}]>(${variant}, ${opts}),`,
       );
     } else {
+      const enumNamesInParams = [
+        ...new Set(m.params.map((p) => p.enumName).filter((e): e is string => Boolean(e))),
+      ];
+      const hasNonEnumStringParam = m.params.some(
+        (p) => !p.enumName && (p.tsType === "string" || p.tsType === "unknown"),
+      );
+      if (
+        enumNamesInParams.length > 1 ||
+        (enumNamesInParams.length === 1 && hasNonEnumStringParam)
+      ) {
+        throw new StaticEvalError(
+          `Multi-parameter action "${m.name}" in ${spec.rsPath} mixes #[draki_enum] parameters (${enumNamesInParams.join(", ")}) with another enum or string parameter, which cannot be represented unambiguously with a single enumType. Split into separate actions or use a single enum type with non-string parameters.`,
+        );
+      }
       const paramsTuple = m.params
         .map((p) => `${safeParam(p.name)}: ${toFluentInputType(p.tsType, enumNames, usedTypes, p.enumName)}`)
         .join(", ");
-      actionEntries.push(`  ${key}: createContractAction<[${paramsTuple}]>(${variant}),`);
+      const opts =
+        enumNamesInParams.length === 1
+          ? `, { enumType: ${JSON.stringify(enumNamesInParams[0]!)} }`
+          : "";
+      actionEntries.push(`  ${key}: createContractAction<[${paramsTuple}]>(${variant}${opts}),`);
     }
   }
 
@@ -259,6 +285,8 @@ function wrapContractExpr<T>(expr: IrExpr, kind?: ContractExprKind): T {
       return makeListExpr(expr, "str") as unknown as T;
     case "list_num":
       return makeListExpr(expr, "num") as unknown as T;
+    case "list_bool":
+      return makeListExpr(expr, "bool") as unknown as T;
     default:
       return Object.freeze({
         [DRAKI_BINDING_SYMBOL]: { kind: "expr", expr },
@@ -279,6 +307,8 @@ function wrapContractField(prop: string, kind?: ContractExprKind): unknown {
       return makeListExpr(binding, "str");
     case "list_num":
       return makeListExpr(binding, "num");
+    case "list_bool":
+      return makeListExpr(binding, "bool");
     default:
       return createStateProxy([prop], { source: "data" });
   }

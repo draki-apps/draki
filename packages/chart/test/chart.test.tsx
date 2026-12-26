@@ -121,19 +121,28 @@ test("lowers all engine-agnostic chart components with axes, stacking, annotatio
 
   function getChart(index: number) {
     const child = node.children[index];
-    assert.ok(child && child.kind === "node");
-    assert.ok(child.node.props.chart_spec?.kind === "chart_spec");
-    return { node: child.node, spec: child.node.props.chart_spec };
+    if (!child || child.kind !== "node") {
+      throw new Error(`Expected chart node at index ${index}`);
+    }
+    assert.equal(child.node.tag, "Chart");
+    const spec = child.node.props.chart_spec;
+    if (spec?.kind !== "chart_spec") {
+      throw new Error(`Expected chart_spec prop on chart node at index ${index}`);
+    }
+    return { node: child.node, spec };
   }
 
   // 0: LineChart
   const line = getChart(0);
   assert.equal(line.spec.chart_type, "line");
+  assert.deepEqual(line.spec.labels, ["Jan", "Feb", "Mar", "Apr"]);
   assert.equal(line.spec.curve, "stepAfter");
   assert.equal(line.spec.connect_nulls, true);
   assert.equal(line.spec.zoomable, true);
   assert.equal(line.spec.legend_position, "bottom");
   assert.deepEqual(line.spec.series[0]?.values, [-20, null, 60, 110]);
+  assert.deepEqual(line.spec.series[0]?.color, { r: 0x00, g: 0x6c, b: 0xec });
+  assert.deepEqual(line.spec.series[0]?.dark_color, { r: 0x41, g: 0x9c, b: 0xff });
   assert.equal(line.spec.series[0]?.dashed, true);
   assert.equal(line.spec.series[0]?.show_points, true);
   assert.equal(line.spec.series[0]?.point_radius, 4);
@@ -236,9 +245,16 @@ test("chartFormats and chartPalettes build expected formatting and color tokens"
   assert.deepEqual(chartFormats.percent(1), { notation: "percent", decimals: 1 });
   assert.deepEqual(chartFormats.currency("€", 2), { notation: "compact", decimals: 2, prefix: "€" });
   assert.deepEqual(chartFormats.unit(" ms", 1), { notation: "compact", decimals: 1, suffix: " ms" });
-  assert.ok(chartPalettes.default.length >= 6);
-  assert.ok(chartPalettes.ocean[0].color.startsWith("#"));
-  assert.ok(chartPalettes.ocean[0].darkColor.startsWith("#"));
+  const paletteNames = Object.keys(chartPalettes) as Array<keyof typeof chartPalettes>;
+  assert.deepEqual(paletteNames, ["default", "ocean", "emerald", "warm", "monochrome"]);
+  for (const name of paletteNames) {
+    const entries = chartPalettes[name];
+    assert.ok(entries.length >= 4, `palette "${name}" must contain at least 4 colors`);
+    for (const entry of entries) {
+      assert.match(entry.color, /^#[0-9a-f]{6}$/i);
+      assert.match(entry.darkColor, /^#[0-9a-f]{6}$/i);
+    }
+  }
 });
 
 test("rejects invalid chart axis scale, stacking, empty series, and non-finite values with exact StaticEvalError", () => {
@@ -270,7 +286,10 @@ test("rejects invalid chart axis scale, stacking, empty series, and non-finite v
   );
   assert.throws(
     () => validateAndLowerNode(<LineChart series={[]} />),
-    (err: unknown) => err instanceof StaticEvalError && err.prop === "series",
+    (err: unknown) =>
+      err instanceof StaticEvalError &&
+      err.prop === "series" &&
+      /non-empty "series" array/i.test(err.message),
   );
   assert.throws(
     () =>

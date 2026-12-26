@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { dirname, resolve } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { extractCallerDirFromStack } from "../src/caller_dir.ts";
+import { generateContractTs, parseRustContract } from "../src/contract.ts";
+import { toIrExpr, type ListExpr } from "../src/ops.ts";
 import {
   Button,
   Chart,
@@ -954,6 +958,906 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
           />,
         ),
       (err) => err instanceof StaticEvalError && /<Table rows=\{...\}> must be a static array or symbolic state array binding/.test(err.message),
+    );
+  });
+});
+
+describe("Rust contract parser & fluent generator", () => {
+  async function parseFixture(rsSource: string) {
+    const dir = await mkdtemp(join(tmpdir(), "draki-parser-test-"));
+    const rsPath = join(dir, "page.rs");
+    const genPath = join(dir, ".draki", "page.gen.ts");
+    try {
+      await writeFile(rsPath, rsSource, "utf8");
+      return await parseRustContract(rsPath, genPath);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  async function parseFixtureStrict(rsSource: string) {
+    const spec = await parseFixture(rsSource);
+    if (!spec) throw new Error("Expected parseRustContract to return a contract spec");
+    return spec;
+  }
+
+  test("handles raw byte/C strings, char/byte-char escapes, raw idents, and lifetimes without mis-parsing", async () => {
+    const spec = await parseFixtureStrict(`
+use draki_contract::{draki_actions, draki_model};
+
+const BYTES: &[u8] = b"hello \\" } // not comment";
+const CSTR: &std::ffi::CStr = c"hello \\" /* } */";
+const RAW0: &str = r"raw // } \\";
+const RAW_BYTES: &[u8] = br##"embedded " and "# } /* not comment */"##;
+const RAW_CSTR: &std::ffi::CStr = cr#"embedded " and } // not comment"#;
+const ADJACENT_CHARS: ([char; 2], [char; 2], [char; 2], [char; 2]) = (
+    ['\\n','"'],
+    ['\\'','"'],
+    ['\\u{1f600}','"'],
+    ['😀','"'],
+);
+const ADJACENT_BYTES: ((u8, char), (u8, char), (u8, char)) = (
+    (b'x','"'),
+    (b'\\'','"'),
+    (b'\\x7f','"'),
+);
+
+#[draki_model]
+pub struct State {
+    pub title: String,
+    pub flags: Vec<bool>,
+}
+
+#[draki_actions]
+impl State {
+    pub fn borrowed<'a, 'b: 'a>(&'a self, input: &'b str) -> &'static str {
+        let r#type = "not_raw }";
+        let _ = stringify!(r#r"hello \\" } world");
+        let _ = (r#type, input, '}', b'}', br#"a " }"#, cr#"a " }"#, ['\\'','"'], (b'\\'','"'));
+        "ok"
+    }
+
+    pub fn static_ref<'a>(&self, _a: &'a str, _b: &'_ str) -> String {
+        self.title.clone()
+    }
+}
+`);
+    assert.equal(spec.structName, "State");
+    assert.deepEqual(
+      spec.fields.map((f) => [f.name, f.rustType, f.tsType]),
+      [
+        ["title", "String", "string"],
+        ["flags", "Vec<bool>", "readonly boolean[]"],
+      ],
+    );
+    assert.equal(spec.methods.length, 2);
+    assert.deepEqual(
+      spec.methods.map((m) => ({
+        name: m.name,
+        kind: m.kind,
+        params: m.params.map((p) => [p.name, p.rustType, p.tsType]),
+        returnRustType: m.returnRustType,
+        returnTsType: m.returnTsType,
+      })),
+      [
+        {
+          name: "borrowed",
+          kind: "getter",
+          params: [["input", "&'b str", "string"]],
+          returnRustType: "&'static str",
+          returnTsType: "string",
+        },
+        {
+          name: "static_ref",
+          kind: "getter",
+          params: [
+            ["_a", "&'a str", "string"],
+            ["_b", "&'_ str", "string"],
+          ],
+          returnRustType: "String",
+          returnTsType: "string",
+        },
+      ],
+    );
+  });
+
+  test("parses nested generic parameters and complex where clauses with closures and const generics", async () => {
+    const spec = await parseFixtureStrict(`
+use draki_contract::{draki_actions, draki_model};
+
+#[draki_model]
+pub struct GenericState<T>
+where
+    T: Fn(),
+{
+    pub name: String,
+}
+
+#[draki_actions]
+impl<T> GenericState<T>
+where
+    T: Fn(),
+{
+    pub fn encode<U: Into<Vec<u8>>, const N: usize>(&self, seed: usize) -> Vec<String>
+    where
+        U: Clone + Fn(usize) -> bool,
+        [u8; { 1 + 1 }]: Sized,
+    {
+        let _ = seed;
+        vec![self.name.clone()]
+    }
+
+    pub fn update_with<F>(&mut self, idx: usize)
+    where
+        for<'a> F: Fn(&'a str) -> String,
+    {
+        let _ = idx;
+    }
+
+    pub fn const_ret(&self) -> Foo<{ 1 < 2 }>
+    where
+        [u8; { 2 > 1 }]: Sized,
+    {
+        unimplemented!()
+    }
+}
+`);
+    assert.equal(spec.structName, "GenericState");
+    assert.deepEqual(
+      spec.fields.map((f) => [f.name, f.rustType, f.tsType]),
+      [["name", "String", "string"]],
+    );
+    assert.equal(spec.methods.length, 3);
+    assert.deepEqual(
+      spec.methods.map((m) => ({
+        name: m.name,
+        kind: m.kind,
+        params: m.params.map((p) => [p.name, p.rustType, p.tsType]),
+        returnRustType: m.returnRustType,
+        returnTsType: m.returnTsType,
+        isListReturn: m.isListReturn,
+      })),
+      [
+        {
+          name: "encode",
+          kind: "getter",
+          params: [["seed", "usize", "number"]],
+          returnRustType: "Vec<String>",
+          returnTsType: "readonly string[]",
+          isListReturn: true,
+        },
+        {
+          name: "update_with",
+          kind: "action",
+          params: [["idx", "usize", "number"]],
+          returnRustType: undefined,
+          returnTsType: undefined,
+          isListReturn: undefined,
+        },
+        {
+          name: "const_ret",
+          kind: "getter",
+          params: [],
+          returnRustType: "Foo<{ 1 < 2 }>",
+          returnTsType: "unknown",
+          isListReturn: undefined,
+        },
+      ],
+    );
+  });
+
+  test("preserves async-action chaining (a -> then=b -> then=c), supports zero-arg callbacks, and rejects cycles/invalid targets", async () => {
+    const spec = await parseFixtureStrict(`
+use std::future::Future;
+use draki_contract::{draki_actions, draki_model};
+
+#[draki_model]
+pub struct State {
+    pub status: String,
+}
+
+#[draki_actions]
+impl State {
+    #[draki(on_mount, then = "step_b")]
+    pub fn step_a(&mut self) -> impl Future<Output = String> + Send + 'static {
+        async { "token".to_string() }
+    }
+
+    #[draki(then = r#"step_c"#)]
+    pub fn step_b(&mut self, token: String) -> impl Future<Output = usize> + Send + 'static {
+        async move { token.len() }
+    }
+
+    pub fn step_c(&mut self, len: usize) {
+        self.status = len.to_string();
+    }
+
+    #[draki(then = "on_pinged")]
+    pub fn ping(&mut self) -> impl Future<Output = ()> + Send + 'static {
+        async {}
+    }
+
+    pub fn on_pinged(&mut self) {}
+
+    pub fn copy_clip(&mut self) -> iced::Task<()> {
+        iced::Task::none()
+    }
+}
+`);
+    const a = spec.methods.find((m) => m.name === "step_a");
+    const b = spec.methods.find((m) => m.name === "step_b");
+    const c = spec.methods.find((m) => m.name === "step_c");
+    const ping = spec.methods.find((m) => m.name === "ping");
+    const onPinged = spec.methods.find((m) => m.name === "on_pinged");
+    const copyClip = spec.methods.find((m) => m.name === "copy_clip");
+    assert.equal(a?.kind, "async_action");
+    assert.equal(a?.onMount, true);
+    assert.equal(a?.thenMethod, "step_b");
+    assert.equal(a?.thenPayloadRustType, "String");
+    assert.equal(b?.kind, "async_action");
+    assert.equal(b?.thenMethod, "step_c");
+    assert.equal(b?.thenPayloadRustType, "usize");
+    assert.equal(c?.kind, "callback");
+    assert.equal(ping?.kind, "async_action");
+    assert.equal(ping?.thenMethod, "on_pinged");
+    assert.equal(ping?.thenPayloadRustType, undefined);
+    assert.equal(onPinged?.kind, "callback");
+    assert.equal(copyClip?.kind, "action");
+    assert.equal(copyClip?.returnsTask, true);
+
+    const genTs = generateContractTs(spec);
+    assert.match(genTs, /stepA: createContractAction<\[\]>\("StepA"\)/);
+    assert.match(genTs, /stepB: createContractAction<\[token: StrInput\]>\("StepB", \{ payload: true \}\)/);
+    assert.match(genTs, /ping: createContractAction<\[\]>\("Ping"\)/);
+    assert.doesNotMatch(genTs, /stepC:/);
+    assert.doesNotMatch(genTs, /onPinged:/);
+
+    // Self-referencing then = "fetch" is rejected
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(then = "fetch")]
+    pub fn fetch(&mut self) -> impl std::future::Future<Output = ()> { async {} }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /cannot reference itself/.test(err.message),
+    );
+
+    // Cyclic 2-node then chain a -> b -> a is rejected
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(then = "b")]
+    pub fn a(&mut self) -> impl std::future::Future<Output = ()> { async {} }
+    #[draki(then = "a")]
+    pub fn b(&mut self) -> impl std::future::Future<Output = ()> { async {} }
+}
+`),
+      (err: unknown) =>
+        err instanceof StaticEvalError && /Cyclic #\[draki\(then = \.\.\.\)\] chain.*a -> b -> a/.test(err.message),
+    );
+
+    // Cyclic 3-node chain with stem entry -> b -> c -> b is rejected
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(then = "b")]
+    pub fn entry(&mut self) -> impl std::future::Future<Output = ()> { async {} }
+    #[draki(then = "c")]
+    pub fn b(&mut self) -> impl std::future::Future<Output = ()> { async {} }
+    #[draki(then = "b")]
+    pub fn c(&mut self) -> impl std::future::Future<Output = ()> { async {} }
+}
+`),
+      (err: unknown) =>
+        err instanceof StaticEvalError && /Cyclic #\[draki\(then = \.\.\.\)\] chain.*b -> c -> b/.test(err.message),
+    );
+
+    // Missing then target is rejected
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(then = "missing")]
+    pub fn load(&mut self) -> impl std::future::Future<Output = i32> { async { 1 } }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /"missing".*not found/.test(err.message),
+    );
+
+    // Negative control: then targeting a &self getter is rejected
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(then = "read_x")]
+    pub fn load(&mut self) -> impl std::future::Future<Output = i32> { async { 1 } }
+    pub fn read_x(&self) -> i32 { self.x }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /takes &self/.test(err.message),
+    );
+
+    // Negative control: then targeting a method with >1 payload param is rejected
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(then = "on_two")]
+    pub fn load(&mut self) -> impl std::future::Future<Output = i32> { async { 1 } }
+    pub fn on_two(&mut self, a: i32, b: String) { let _ = (a, b); }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /accepts 2 parameters/.test(err.message),
+    );
+
+    // Negative control: then placed on a &self getter is rejected
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(then = "done")]
+    pub fn read_x(&self) -> i32 { self.x }
+    pub fn done(&mut self) {}
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /takes &self/.test(err.message),
+    );
+  });
+
+  test("rejects async fn, invalid #[draki(...)] attrs, mismatched markers, pub(self), and supports extern fn", async () => {
+    // Plain .rs file without #[draki_model] returns null
+    assert.equal(await parseFixture(`pub struct Plain { pub x: i32 }`), null);
+
+    // #[draki_model] without pub struct (private or pub(self)) fails fast
+    await assert.rejects(
+      () => parseFixture(`#[draki_model]\nstruct PrivateState { pub x: i32 }`),
+      (err: unknown) => err instanceof StaticEvalError && /no paired `pub struct`/.test(err.message),
+    );
+    await assert.rejects(
+      () => parseFixture(`#[draki_model]\npub(self) struct SelfOnlyState { pub x: i32 }`),
+      (err: unknown) => err instanceof StaticEvalError && /no paired `pub struct`/.test(err.message),
+    );
+
+    // Unconditional marker validation for #[draki_enum] and #[draki_actions]
+    await assert.rejects(
+      () => parseFixture(`#[draki_enum]\nenum Filter { A }\n#[draki_model]\npub struct State { pub x: i32 }`),
+      (err: unknown) => err instanceof StaticEvalError && /no paired `pub enum`/.test(err.message),
+    );
+    await assert.rejects(
+      () => parseFixture(`#[draki_enum]\npub(self) enum Filter { A }\n#[draki_model]\npub struct State { pub x: i32 }`),
+      (err: unknown) => err instanceof StaticEvalError && /no paired `pub enum`/.test(err.message),
+    );
+    await assert.rejects(
+      () => parseFixture(`#[draki_enum(bad)]\nenum Filter { A }`),
+      (err: unknown) => err instanceof StaticEvalError && /#\[draki_enum\].*does not accept attribute arguments/.test(err.message),
+    );
+    await assert.rejects(
+      () => parseFixture(`#[draki_actions(bad)]\nfn f() {}`),
+      (err: unknown) => err instanceof StaticEvalError && /#\[draki_actions\].*does not accept attribute arguments/.test(err.message),
+    );
+    await assert.rejects(
+      () => parseFixture(`#[draki_actions]\nfn f() {}\n#[draki_model]\npub struct State { pub x: i32 }`),
+      (err: unknown) => err instanceof StaticEvalError && /no paired `impl` block/.test(err.message),
+    );
+
+    // async fn rejected on both &mut self and &self
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(then = "done")]
+    pub async fn fetch(&mut self) -> i32 { 42 }
+    pub fn done(&mut self, v: i32) { self.x = v; }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /async fn/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    pub async fn compute(&self) -> i32 { self.x }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /async fn/.test(err.message),
+    );
+
+    // Exact diagnostic checks on malformed #[draki(...)] on #[draki_model] fields
+    const badModelCases: Array<[string, RegExp]> = [
+      ["#[draki(unknown)]", /Invalid #\[draki\(\.\.\.\)\] attribute `unknown` on #\[draki_model\]/],
+      ["#[draki(togle)]", /Invalid #\[draki\(\.\.\.\)\] attribute `togle` on #\[draki_model\]/],
+      ["#[draki()]", /Expected at least one argument inside #\[draki\(\.\.\.\)\] on #\[draki_model\]/],
+      ["#[draki]", /Invalid #\[draki\] attribute on #\[draki_model\] in .*: expected parenthesized arguments/],
+      ["#[draki(set, set)]", /Duplicate `set` in #\[draki\(\.\.\.\)\] attribute on #\[draki_model\]/],
+      ["#[draki(toggle, toggle)]", /Duplicate `toggle` in #\[draki\(\.\.\.\)\] attribute on #\[draki_model\]/],
+      ["#[draki(set = true)]", /Invalid #\[draki\(\.\.\.\)\] attribute `set = true` on #\[draki_model\]/],
+      ["#[draki(on_mount)]", /Invalid #\[draki\(\.\.\.\)\] attribute `on_mount` on #\[draki_model\]/],
+    ];
+    for (const [badAttr, pattern] of badModelCases) {
+      await assert.rejects(
+        () =>
+          parseFixture(`
+#[draki_model]
+pub struct State {
+    ${badAttr}
+    pub flag: bool,
+}
+`),
+        (err: unknown) => err instanceof StaticEvalError && pattern.test(err.message),
+        `expected ${badAttr} on #[draki_model] field to match ${pattern}`,
+      );
+    }
+
+    // Exact diagnostic checks on malformed #[draki(...)] on #[draki_actions] methods
+    const badActionCases: Array<[string, RegExp]> = [
+      ["#[draki(unknown)]", /Invalid #\[draki\(\.\.\.\)\] attribute `unknown` on #\[draki_actions\]/],
+      ["#[draki(then = 123)]", /Invalid #\[draki\(then = 123\)\].*expected a string literal identifier/],
+      ['#[draki(then = "123bad")]', /`123bad` is not a valid Rust identifier/],
+      ['#[draki(then = "")]', /`` is not a valid Rust identifier/],
+      ['#[draki(then = "_")]', /`_` is not a valid Rust identifier/],
+      ["#[draki(then = on_done)]", /Invalid #\[draki\(then = on_done\)\].*expected a string literal identifier/],
+      ['#[draki(then == "on_done")]', /Invalid #\[draki\(\.\.\.\)\] attribute `then == "on_done"` on #\[draki_actions\]/],
+      ["#[draki(on_mount, on_mount)]", /Duplicate `on_mount` in #\[draki\(\.\.\.\)\] attribute on #\[draki_actions\]/],
+      ['#[draki(then = "on_done", then = "on_done")]', /Duplicate `then` in #\[draki\(\.\.\.\)\] attribute on #\[draki_actions\]/],
+      ["#[draki(toggle)]", /Invalid #\[draki\(\.\.\.\)\] attribute `toggle` on #\[draki_actions\]/],
+      ["#[draki()]", /Expected at least one argument inside #\[draki\(\.\.\.\)\] on #\[draki_actions\]/],
+      ["#[draki]", /Invalid #\[draki\] attribute on #\[draki_actions\] in .*: expected parenthesized arguments/],
+    ];
+    for (const [badAttr, pattern] of badActionCases) {
+      await assert.rejects(
+        () =>
+          parseFixture(`
+#[draki_model]
+pub struct State { pub flag: bool }
+#[draki_actions]
+impl State {
+    ${badAttr}
+    pub fn run(&mut self) {}
+    pub fn on_done(&mut self) {}
+}
+`),
+        (err: unknown) => err instanceof StaticEvalError && pattern.test(err.message),
+        `expected ${badAttr} on #[draki_actions] method to match ${pattern}`,
+      );
+    }
+
+    // #[draki(...)] helper attribute on #[draki_enum] variant is rejected
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_enum]
+pub enum Mode {
+    #[draki(set)]
+    A,
+}
+#[draki_model]
+pub struct State { pub mode: Mode }
+`),
+      (err: unknown) => err instanceof StaticEvalError && /helper attributes are not supported on #\[draki_enum\]/.test(err.message),
+    );
+
+    // Semantic field/method guards: private & pub(self), toggle non-bool, on_mount on &self / with params
+    await assert.rejects(
+      () => parseFixture(`#[draki_model]\npub struct State { #[draki(set)] secret: String }`),
+      (err: unknown) => err instanceof StaticEvalError && /must be pub/.test(err.message),
+    );
+    await assert.rejects(
+      () => parseFixture(`#[draki_model]\npub struct State { #[draki(set)] pub(self) secret: String }`),
+      (err: unknown) => err instanceof StaticEvalError && /must be pub/.test(err.message),
+    );
+    await assert.rejects(
+      () => parseFixture(`#[draki_model]\npub struct State { #[draki(toggle)] pub count: i32 }`),
+      (err: unknown) => err instanceof StaticEvalError && /expected "bool"/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(on_mount)]
+    pub(self) fn hidden(&mut self) {}
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /must be pub/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(on_mount)]
+    pub fn read_x(&self) -> i32 { self.x }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /takes &self/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(on_mount)]
+    pub fn load(&mut self, id: String) { let _ = id; }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /no parameters beyond &mut self/.test(err.message),
+    );
+
+    // Positive control: pub extern "C" fn in #[draki_actions] and pub(self) non-annotated items ignored
+    const externSpec = await parseFixtureStrict(`
+#[draki_model]
+pub struct State {
+    pub title: String,
+    pub(self) internal: i32,
+}
+impl State {
+    pub(self) fn new() -> Self { unimplemented!() }
+}
+#[draki_actions]
+impl State {
+    pub(self) fn internal_helper(&mut self) {}
+    pub extern "C" fn abi_getter(&self) -> i32 { self.internal }
+    pub unsafe extern "C" fn abi_action(&mut self, v: i32) { self.internal = v; }
+}
+`);
+    assert.equal(externSpec.hasNewConstructor, undefined);
+    assert.deepEqual(
+      externSpec.fields.map((f) => f.name),
+      ["title"],
+    );
+    assert.deepEqual(
+      externSpec.methods.map((m) => [m.name, m.kind]),
+      [
+        ["abi_getter", "getter"],
+        ["abi_action", "action"],
+      ],
+    );
+  });
+
+  test("rejects tuple/unit #[draki_model] structs without brace stealing and handles unit/bitflag vs non-unit #[draki_enum] variants", async () => {
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct BadTuple(pub String);
+
+pub struct Innocent {
+    pub value: String,
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /BadTuple/.test(err.message) && /tuple/.test(err.message),
+    );
+
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct BadUnit;
+
+impl BadUnit {
+    pub fn noop(&self) {}
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /BadUnit/.test(err.message) && /unit/.test(err.message),
+    );
+
+    // Tuple variant in #[draki_enum]
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_enum]
+pub enum Status {
+    Idle,
+    Failed(String),
+}
+#[draki_model]
+pub struct State { pub status: Status }
+`),
+      (err: unknown) => err instanceof StaticEvalError && /Status/.test(err.message) && /Failed/.test(err.message) && /tuple/.test(err.message),
+    );
+
+    // Struct variant in #[draki_enum]
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_enum]
+pub enum Status {
+    Idle,
+    Custom { code: i32 },
+}
+#[draki_model]
+pub struct State { pub status: Status }
+`),
+      (err: unknown) => err instanceof StaticEvalError && /Status/.test(err.message) && /Custom/.test(err.message) && /struct/.test(err.message),
+    );
+
+    // Positive control: bitflag `<<` and turbofish `::<u8, u16>` discriminants preserve all variants!
+    const discSpec = await parseFixtureStrict(`
+#[draki_enum]
+#[repr(u8)]
+pub enum Perm {
+    Read = 1 << 0,
+    Write = 1 << 1,
+    Admin = 1 << 2,
+    Custom = helper::<u8, u16>() as u8,
+}
+#[draki_model]
+pub struct State { pub perm: Perm }
+`);
+    assert.deepEqual(
+      discSpec.enums[0]?.variants,
+      [
+        { name: "Read", value: "read" },
+        { name: "Write", value: "write" },
+        { name: "Admin", value: "admin" },
+        { name: "Custom", value: "custom" },
+      ],
+    );
+  });
+
+  test("scopes hasNewConstructor to inherent impl of structName, skips module-scope #[cfg(test)], and scans use only at top-level", async () => {
+    // Negative controls: top-level #[cfg(test)] use/impl, item-level #[cfg(test)] fn new/method, helper struct new(), trait impl new(), self-receiver new(&mut self), and inner use statements
+    const negSpec = await parseFixtureStrict(`
+use crate::domain::Record as DomainRecord;
+
+#[cfg(test)]
+use mock_test::LocalOnly;
+
+#[draki_model]
+pub struct State {
+    pub title: String,
+    pub record: DomainRecord,
+    pub local_only: LocalOnly,
+}
+
+pub struct Helper;
+impl Helper {
+    pub fn new() -> Self { Self }
+}
+
+pub trait Factory {
+    fn new() -> Self;
+}
+impl Factory for State {
+    pub fn new() -> Self { unimplemented!() }
+}
+
+#[cfg(test)]
+impl State {
+    pub fn new() -> Self { unimplemented!() }
+}
+
+impl State {
+    #[cfg(test)]
+    pub fn new() -> Self { unimplemented!() }
+    fn new() -> Self { unimplemented!() }
+    pub fn new(&mut self) {
+        use fake::LocalOnly;
+        let _ = "pub fn new()";
+    }
+}
+
+#[draki_actions]
+impl State {
+    #[cfg(test)]
+    pub fn test_only(&mut self) {}
+}
+
+fn helper_fn() {
+    use evil_inner::String;
+    let _ = ();
+}
+
+#[cfg(test)]
+mod tests {
+    use mock_test::String;
+    impl super::State {
+        pub fn new() -> Self { unimplemented!() }
+    }
+}
+`);
+    assert.equal(negSpec.hasNewConstructor, undefined);
+    assert.deepEqual(negSpec.methods, []);
+    // Top-level `use` expanded `DomainRecord`, while `#[cfg(test)]` & function-body `use` did NOT shadow `String` or expand `LocalOnly`!
+    assert.equal(negSpec.fields.find((f) => f.name === "title")?.rustType, "String");
+    assert.equal(negSpec.fields.find((f) => f.name === "title")?.tsType, "string");
+    assert.equal(negSpec.fields.find((f) => f.name === "record")?.rustType, "crate::domain::Record");
+    assert.equal(negSpec.fields.find((f) => f.name === "local_only")?.rustType, "LocalOnly");
+
+    // Positive controls: inherent `impl State { pub fn new(...) }` (zero-arg, route-param, and extern "C" constructor)
+    const zeroArgSpec = await parseFixtureStrict(`
+#[draki_model]
+pub struct State { pub title: String }
+impl State {
+    pub fn new() -> Self { Self { title: String::new() } }
+}
+`);
+    assert.equal(zeroArgSpec.hasNewConstructor, true);
+
+    const paramArgSpec = await parseFixtureStrict(`
+#[draki_model]
+pub struct State { pub section: String }
+impl State {
+    pub fn new(section: String) -> Self { Self { section } }
+}
+`);
+    assert.equal(paramArgSpec.hasNewConstructor, true);
+
+    const externNewSpec = await parseFixtureStrict(`
+#[draki_model]
+pub struct State { pub section: String }
+impl State {
+    pub extern "C" fn new(section: String) -> Self { Self { section } }
+}
+`);
+    assert.equal(externNewSpec.hasNewConstructor, true);
+  });
+
+  test("generates fluent ListExpr<boolean>/ListInput<boolean> and validates multi-param enum actions", async () => {
+    const spec = await parseFixtureStrict(`
+#[draki_enum]
+pub enum ViewMode {
+    Editor,
+    Split,
+}
+
+#[draki_model]
+pub struct State {
+    #[draki(set)]
+    pub flags: Vec<bool>,
+    pub mode: ViewMode,
+}
+
+#[draki_actions]
+impl State {
+    pub fn active_flags(&self) -> Vec<bool> { self.flags.clone() }
+    pub fn select_mode(&mut self, idx: usize, mode: ViewMode) { let _ = (idx, mode); }
+    pub fn swap_modes(&mut self, a: ViewMode, b: ViewMode) { let _ = (a, b); }
+}
+`);
+    const genTs = generateContractTs(spec);
+    assert.match(genTs, /readonly flags: ListExpr<boolean>;/);
+    assert.match(genTs, /active_flags\(\): ListExpr<boolean>;/);
+    assert.match(genTs, /flags: "list_bool",/);
+    assert.match(genTs, /active_flags: \{ kind: "list_bool", isList: true \},/);
+    assert.match(
+      genTs,
+      /setFlags: createContractAction<\[value: ListInput<boolean>\]>\("SetFlags", \{ payload: true \}\),/,
+    );
+    assert.match(
+      genTs,
+      /selectMode: createContractAction<\[idx: NumInput, mode: StrInput<ViewMode>\]>\("SelectMode", \{ enumType: "ViewMode" \}\),/,
+    );
+    assert.match(
+      genTs,
+      /swapModes: createContractAction<\[a: StrInput<ViewMode>, b: StrInput<ViewMode>\]>\("SwapModes", \{ enumType: "ViewMode" \}\),/,
+    );
+
+    // Runtime proxy supports `list_bool` fluent BoolExpr item operations on both fields and getters
+    const proxy = createContractModelProxy<{
+      readonly flags: ListExpr<boolean>;
+      active_flags(): ListExpr<boolean>;
+    }>({
+      fields: { flags: "list_bool" },
+      getters: { active_flags: { kind: "list_bool", isList: true } },
+    });
+    const negated = toIrExpr(proxy.flags.filter((b) => b.not()));
+    if (negated.kind !== "op_call") throw new Error(`Expected op_call, got ${negated.kind}`);
+    assert.equal(negated.op, "filter");
+    assert.equal(negated.is_list, true);
+    assert.deepEqual(negated.args[0], { kind: "state", path: ["flags"], source: "data" });
+    const filterLambda = negated.args[1];
+    if (filterLambda?.kind !== "op_lambda") throw new Error("Expected filter op_lambda");
+    assert.equal(filterLambda.params.length, 1);
+    assert.deepEqual(filterLambda.body, {
+      kind: "op_call",
+      op: "not",
+      args: [{ kind: "op_var", name: filterLambda.params[0]! }],
+    });
+
+    const getterAny = toIrExpr(proxy.active_flags().any((b) => b.not()));
+    if (getterAny.kind !== "op_call") throw new Error(`Expected op_call, got ${getterAny.kind}`);
+    assert.equal(getterAny.op, "any");
+    assert.deepEqual(getterAny.args[0], {
+      kind: "method_call",
+      method: "active_flags",
+      args: [],
+      is_list: true,
+    });
+    const anyLambda = getterAny.args[1];
+    if (anyLambda?.kind !== "op_lambda") throw new Error("Expected any op_lambda");
+    assert.equal(anyLambda.params.length, 1);
+    assert.deepEqual(anyLambda.body, {
+      kind: "op_call",
+      op: "not",
+      args: [{ kind: "op_var", name: anyLambda.params[0]! }],
+    });
+
+    // Negative control: multi-param action mixing enum + String fails fast
+    const mixedStringSpec = await parseFixtureStrict(`
+#[draki_enum]
+pub enum ViewMode { Editor, Split }
+#[draki_model]
+pub struct State { pub mode: ViewMode }
+#[draki_actions]
+impl State {
+    pub fn rename_in_mode(&mut self, name: String, mode: ViewMode) { let _ = (name, mode); }
+}
+`);
+    assert.throws(
+      () => generateContractTs(mixedStringSpec),
+      (err: unknown) => err instanceof StaticEvalError && /rename_in_mode/.test(err.message) && /enumType/.test(err.message),
+    );
+
+    // Negative control: multi-param action mixing enum + opaque struct (`unknown`) fails fast
+    const mixedOpaqueSpec = await parseFixtureStrict(`
+#[draki_enum]
+pub enum ViewMode { Editor, Split }
+#[draki_model]
+pub struct State { pub mode: ViewMode }
+#[draki_actions]
+impl State {
+    pub fn apply_opaque(&mut self, payload: CustomOpaque, mode: ViewMode) { let _ = (payload, mode); }
+}
+`);
+    assert.throws(
+      () => generateContractTs(mixedOpaqueSpec),
+      (err: unknown) => err instanceof StaticEvalError && /apply_opaque/.test(err.message) && /enumType/.test(err.message),
+    );
+
+    // Negative control: multi-param action mixing two distinct enums fails fast
+    const twoEnumsSpec = await parseFixtureStrict(`
+#[draki_enum]
+pub enum ViewMode { Editor, Split }
+#[draki_enum]
+pub enum Level { Low, High }
+#[draki_model]
+pub struct State { pub mode: ViewMode }
+#[draki_actions]
+impl State {
+    pub fn configure(&mut self, mode: ViewMode, level: Level) { let _ = (mode, level); }
+}
+`);
+    assert.throws(
+      () => generateContractTs(twoEnumsSpec),
+      (err: unknown) => err instanceof StaticEvalError && /configure/.test(err.message) && /ViewMode.*Level/.test(err.message),
     );
   });
 });

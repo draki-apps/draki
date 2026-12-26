@@ -144,7 +144,9 @@ export function emitBoolExpr(
   if (val.kind === "state") {
     return emitIrBoolExpr({ kind: "state", path: val.path, source: val.source }, ctx);
   }
-  if (val.kind === "loop_item") return loopItemExpr(val.var_name, val.path);
+  if (val.kind === "loop_item") {
+    return emitIrBoolExpr({ kind: "loop_item", var_name: val.var_name, path: val.path }, ctx);
+  }
   if (val.kind === "boolean") return String(val.value);
 
   switch (val.kind) {

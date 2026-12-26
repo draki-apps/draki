@@ -10,6 +10,10 @@ import { jsx } from "@draki/core/jsx-runtime";
 
 export { Chart, type ChartProps, type ChartSeriesDef };
 
+function createChartNode(props: ChartProps): RawHNode {
+  return jsx(Chart, { ...props }) as RawHNode;
+}
+
 export type BaseChartComponentProps = Omit<ChartProps, "chartType"> & {
   height?: number;
 };
@@ -25,7 +29,7 @@ export function LineChart({
   animate = true,
   ...rest
 }: BaseChartComponentProps): RawHNode {
-  return jsx(Chart, {
+  return createChartNode({
     chartType: "line",
     style: { height, ...style },
     smooth,
@@ -48,7 +52,7 @@ export function AreaChart({
   animate = true,
   ...rest
 }: BaseChartComponentProps): RawHNode {
-  return jsx(Chart, {
+  return createChartNode({
     chartType: "area",
     style: { height, ...style },
     smooth,
@@ -71,7 +75,7 @@ export function BarChart({
   barRadius = 5,
   ...rest
 }: BaseChartComponentProps): RawHNode {
-  return jsx(Chart, {
+  return createChartNode({
     chartType: "bar",
     style: { height, ...style },
     grid,
@@ -109,7 +113,7 @@ export function DonutChart({
   donutRatio = 0.62,
   ...rest
 }: BaseChartComponentProps): RawHNode {
-  return jsx(Chart, {
+  return createChartNode({
     chartType: "donut",
     style: { height, ...style },
     legend,
@@ -138,7 +142,7 @@ export function ScatterChart({
   animate = true,
   ...rest
 }: BaseChartComponentProps): RawHNode {
-  return jsx(Chart, {
+  return createChartNode({
     chartType: "scatter",
     style: { height, ...style },
     grid,
@@ -160,7 +164,7 @@ export function RadarChart({
   animate = true,
   ...rest
 }: BaseChartComponentProps): RawHNode {
-  return jsx(Chart, {
+  return createChartNode({
     chartType: "radar",
     style: { height, ...style },
     grid,
@@ -184,7 +188,7 @@ export function ComboChart({
   barRadius = 5,
   ...rest
 }: BaseChartComponentProps): RawHNode {
-  return jsx(Chart, {
+  return createChartNode({
     chartType: "combo",
     style: { height, ...style },
     grid,
@@ -216,7 +220,7 @@ export function RadialChart({
 }: RadialChartProps): RawHNode {
   const resolvedStart = startAngle ?? (semiCircle ? -180 : -90);
   const resolvedEnd = endAngle ?? (semiCircle ? 0 : 270);
-  return jsx(Chart, {
+  return createChartNode({
     chartType: "radial",
     style: { height, ...style },
     startAngle: resolvedStart,
@@ -266,7 +270,7 @@ export function Sparkline({
       ? [{ value: referenceValue, dashed: true, color, darkColor }]
       : undefined;
 
-  return jsx(Chart, {
+  return createChartNode({
     chartType: "sparkline",
     style: { ...(width !== undefined ? { width } : {}), height },
     smooth,

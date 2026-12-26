@@ -7,15 +7,19 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import {
   Column,
+  For,
+  Show,
   StaticEvalError,
   Table,
   Text,
   createContractAction,
+  createContractModelProxy,
   createStateProxy,
   runWithEvalContext,
   setActiveStylePlugin,
   useUiState,
   validateAndLowerNode,
+  type ListExpr,
 } from "@draki/core";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
 import {
@@ -35,6 +39,8 @@ import {
   generateGpuiAppRs,
 } from "../src/index.ts";
 import { ViewIdCounter } from "../src/emit.ts";
+import { emitIrBoolExpr } from "../src/emit/expr.ts";
+import { emitBoolExpr } from "../src/emit/messages.ts";
 import { assertIdent, escapeRustString } from "../src/emit/primitives.ts";
 import { AutoMessageCollector, emitAutoStateModule } from "../src/state_emit.ts";
 
@@ -584,5 +590,107 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
       }
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("GPUI dereferences borrowed &bool op_var and loop_item in list_bool ops and <For>/<Show> without double-deref", () => {
+    const model = createContractModelProxy<{
+      readonly flags: ListExpr<boolean>;
+      readonly todos: ReadonlyArray<{ done: boolean; title: string }>;
+    }>({
+      fields: { flags: "list_bool" },
+    });
+
+    const ctx = {
+      mode: { kind: "routed_page" as const, pages: [] },
+      dataReceiver: "state.data",
+      viewIds: new ViewIdCounter(),
+    };
+
+    const tree = validateAndLowerNode(
+      <Column>
+        <Show when={model.flags.any((f) => f.and(true))}>
+          <Text>AnyTrue</Text>
+        </Show>
+        <Show when={model.flags.all((f) => f.or(false))}>
+          <Text>AllTrue</Text>
+        </Show>
+        <Text>{model.flags.count((f) => f)}</Text>
+        <Text>{model.flags.filter((f) => f.not()).len()}</Text>
+        <Column>
+          {model.flags.each((f) => (
+            <Show when={f}>
+              <Text>On</Text>
+            </Show>
+          ))}
+        </Column>
+        <Column>
+          {model.flags.each((f) => (
+            <Show when={f.not()}>
+              <Text>Off</Text>
+            </Show>
+          ))}
+        </Column>
+        <Column>
+          {model.flags.filter((f) => f).each((f) => (
+            <Show when={f}>
+              <Text>OwnedOn</Text>
+            </Show>
+          ))}
+        </Column>
+        <Column>
+          <For each={model.todos}>
+            {(t) => (
+              <Show when={t.done}>
+                <Text>{t.title}</Text>
+              </Show>
+            )}
+          </For>
+        </Column>
+      </Column>,
+    );
+
+    const rust = emitGpuiNode(tree, ctx);
+    assert.match(rust, /draki_ops::any\(&state\.data\.flags, \|(__u\d+)\| draki_ops::and\(\*\1, true\)\)/);
+    assert.match(rust, /draki_ops::all\(&state\.data\.flags, \|(__u\d+)\| draki_ops::or\(\*\1, false\)\)/);
+    assert.match(rust, /draki_ops::count\(&state\.data\.flags, \|(__u\d+)\| \*\1\)/);
+    assert.match(rust, /draki_ops::filter\(&state\.data\.flags, \|(__u\d+)\| draki_ops::not\(\*\1\)\)/);
+    assert.match(rust, /draki_ops::filter\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\.into_iter\(\)/);
+    // Borrowed `.iter()` loop_item derefs once (`*item`), never double-derefs (`**item`).
+    assert.ok(
+      rust.includes("for (index, item) in (state.data.flags.iter()).enumerate() { __draki_items.push((if *item {"),
+      rust,
+    );
+    assert.ok(
+      rust.includes("for (index, item) in (state.data.flags.iter()).enumerate() { __draki_items.push((if draki_ops::not(*item) {"),
+      rust,
+    );
+    // Owned `.into_iter()` loop_item uses `item` directly without `*`.
+    assert.ok(
+      rust.includes(".into_iter()).enumerate() { __draki_items.push((if item {"),
+      rust,
+    );
+    // Struct field loop_item uses `item.done` without `*`.
+    assert.ok(rust.includes("if item.done {"), rust);
+    assert.ok(!rust.includes("**"), `unexpected double-deref in emitted GPUI Rust:\n${rust}`);
+
+    // Direct helper checks
+    assert.equal(emitIrBoolExpr({ kind: "op_var", name: "__u0" }, ctx), "*__u0");
+    assert.equal(emitIrBoolExpr({ kind: "op_var", name: "__u0", path: ["active"] }, ctx), "__u0.active");
+    assert.equal(
+      emitBoolExpr({ kind: "loop_item", var_name: "item", path: [] }, ctx, "when"),
+      "*item",
+    );
+    assert.equal(
+      emitBoolExpr(
+        { kind: "loop_item", var_name: "item", path: [] },
+        { ...ctx, loopItemOwned: true },
+        "when",
+      ),
+      "item",
+    );
+    assert.equal(
+      emitBoolExpr({ kind: "loop_item", var_name: "item", path: ["done"] }, ctx, "when"),
+      "item.done",
+    );
   });
 });

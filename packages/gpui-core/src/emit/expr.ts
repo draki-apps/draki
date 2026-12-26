@@ -191,6 +191,14 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
     }
     case "loop_index":
       return `${assertIdent(expr.var_name, "loop index")} != 0`;
+    case "op_var": {
+      const code = emitOpVarExpr(expr, false);
+      return !expr.path || expr.path.length === 0 ? `*${code}` : code;
+    }
+    case "loop_item": {
+      const code = loopItemExpr(expr.var_name, expr.path);
+      return !ctx.loopItemOwned && expr.path.length === 0 ? `*${code}` : code;
+    }
     default:
       return emitIrExpr(expr, ctx);
   }
