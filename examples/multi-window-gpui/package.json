@@ -1,0 +1,11 @@
+{
+  "name": "multi-window-gpui-ui",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@draki/core": "workspace:*",
+    "@draki/gpui-core": "workspace:*",
+    "@draki/gpui-kit": "workspace:*",
+    "@draki/tailwind": "workspace:*"
+  }
+}

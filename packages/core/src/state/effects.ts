@@ -130,6 +130,84 @@ export const screenshot = {
   },
 };
 
+/** Options passed to `windows.open(...)` for opening a named secondary window. */
+export interface OpenWindowOptions {
+  label: StrInput;
+  route?: StrInput;
+  title?: StrInput;
+  width?: NumInput;
+  height?: NumInput;
+  decorations?: BoolInput;
+  resizable?: BoolInput;
+  alwaysOnTop?: BoolInput;
+  focusIfExists?: BoolInput;
+}
+
+/**
+ * Declarative multi-window lifecycle, routing, and cross-window messaging effects
+ * (`draki-plugin-multi-window`).
+ */
+export const windows = {
+  open(options: OpenWindowOptions, targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect(
+      "multi-window",
+      "open",
+      [
+        options.label,
+        options.route ?? "/",
+        options.title ?? "",
+        options.width ?? 960,
+        options.height ?? 640,
+        options.decorations ?? true,
+        options.resizable ?? true,
+        options.alwaysOnTop ?? false,
+        options.focusIfExists ?? true,
+      ],
+      targetSetter,
+    );
+  },
+  close(label: StrInput, targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("multi-window", "close", [label], targetSetter);
+  },
+  closeAll(targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("multi-window", "close_all", [], targetSetter);
+  },
+  focus(label: StrInput, targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("multi-window", "focus", [label], targetSetter);
+  },
+  navigate(label: StrInput, route: StrInput, targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("multi-window", "navigate", [label, route], targetSetter);
+  },
+  setTitle(label: StrInput, title: StrInput, targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("multi-window", "set_title", [label, title], targetSetter);
+  },
+  setSize(
+    label: StrInput,
+    width: NumInput,
+    height: NumInput,
+    targetSetter?: StringSetter,
+  ): LocalActionBinding {
+    return pluginEffect("multi-window", "set_size", [label, width, height], targetSetter);
+  },
+  broadcast(topic: StrInput, payload: StrInput, from: StrInput = "main"): LocalActionBinding {
+    return pluginEffect("multi-window", "broadcast", [from, topic, payload]);
+  },
+  send(
+    to: StrInput,
+    topic: StrInput,
+    payload: StrInput,
+    from: StrInput = "main",
+  ): LocalActionBinding {
+    return pluginEffect("multi-window", "send_message", [from, to, topic, payload]);
+  },
+  list(targetSetter: StringSetter): LocalActionBinding {
+    return pluginEffect("multi-window", "list", [], targetSetter);
+  },
+  count(targetSetter: StringSetter): LocalActionBinding {
+    return pluginEffect("multi-window", "count", [], targetSetter);
+  },
+};
+
 /**
  * Built-in native Iced widget focus & scroll operations (compiled to `iced::widget::operation`).
  */

@@ -1,0 +1,15 @@
+{
+  "engine": "gpui",
+  "appDir": "./app",
+  "outDir": "./src/generated",
+  "defaultTheme": "light",
+  "window": {
+    "title": "Draki MultiWindow · Main",
+    "width": 760,
+    "height": 540,
+    "decorations": true,
+    "resizable": true,
+    "transparentTitlebar": false,
+    "blurredBackground": false
+  }
+}

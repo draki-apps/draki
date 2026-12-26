@@ -305,6 +305,36 @@ importers:
         specifier: ^5.7.0
         version: 5.7.0(react@19.3.1)
 
+  examples/multi-window-gpui:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@draki/gpui-core':
+        specifier: workspace:*
+        version: link:../../packages/gpui-core
+      '@draki/gpui-kit':
+        specifier: workspace:*
+        version: link:../../packages/gpui-kit
+      '@draki/tailwind':
+        specifier: workspace:*
+        version: link:../../packages/tailwind
+
+  examples/multi-window-iced:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@draki/iced-core':
+        specifier: workspace:*
+        version: link:../../packages/iced-core
+      '@draki/tailwind':
+        specifier: workspace:*
+        version: link:../../packages/tailwind
+      '@draki/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+
   examples/profile-demo:
     dependencies:
       '@draki/core':

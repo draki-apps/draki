@@ -24,8 +24,9 @@ pub use lifecycle::{
     CommandTryRecvError, DEFAULT_COMMAND_CAPACITY, HostWindowConfig,
 };
 pub use plugin::{
-    AppCommand, BootContext, DrakiPlugin, DummySystemEventListener, PluginBundleMetadata,
-    PluginError, PluginEvent, SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef,
+    AppCommand, BootContext, DrakiPlugin, DummySystemEventListener, PRIMARY_WINDOW_LABEL,
+    PluginBundleMetadata, PluginError, PluginEvent, SystemEvent, SystemEventListener,
+    WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
 pub use router::{DrakiRoute, Location, RouteEvent, Router, RouterMessage};
 pub use target::{

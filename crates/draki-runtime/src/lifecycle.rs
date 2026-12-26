@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::plugin::{
     AppCommand, BootContext, DrakiPlugin, PluginBundleMetadata, PluginError, PluginEvent,
-    SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef,
+    SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
 use crate::router::Location;
 use crate::target::{EngineKind, TargetPlatform};
@@ -162,9 +162,35 @@ impl AppHandle {
         self.send(AppCommand::Theme(message))
     }
 
-    /// Dispatches an engine-agnostic window command.
+    /// Dispatches an engine-agnostic window command targeting the primary window.
     pub fn window(&self, command: WindowCommand) -> Result<(), PluginError> {
         self.send(AppCommand::Window(command))
+    }
+
+    /// Requests opening a secondary window with the specified [`WindowOpenOptions`].
+    pub fn open_window(&self, options: WindowOpenOptions) -> Result<(), PluginError> {
+        self.window(WindowCommand::Open(options))
+    }
+
+    /// Dispatches an engine-agnostic window command targeting the window named `label`.
+    pub fn window_for(
+        &self,
+        label: impl Into<String>,
+        command: WindowCommand,
+    ) -> Result<(), PluginError> {
+        self.window(WindowCommand::for_window(label, command))
+    }
+
+    /// Navigates the router of the window identified by `label` to `url`.
+    pub fn navigate_window(
+        &self,
+        label: impl Into<String>,
+        url: &str,
+    ) -> Result<(), PluginError> {
+        self.window(WindowCommand::NavigateWindow {
+            label: label.into(),
+            location: Location::parse(url),
+        })
     }
 
     /// Emits a structured plugin event into the UI loop.
@@ -821,5 +847,102 @@ mod tests {
             .navigate("/after-close")
             .expect_err("closed command channel must report CommandChannelClosed");
         assert!(matches!(closed, PluginError::CommandChannelClosed));
+    }
+
+    #[test]
+    fn multi_window_commands_options_and_events_roundtrip_cleanly() {
+        use crate::plugin::{PRIMARY_WINDOW_LABEL, WindowOpenOptions};
+
+        assert_eq!(PRIMARY_WINDOW_LABEL, "main");
+
+        let opts = WindowOpenOptions::new("inspector")
+            .route("/settings?tab=theme")
+            .title("Inspector")
+            .size(720.0, 480.0)
+            .position(120.0, 80.0)
+            .min_size(400.0, 300.0)
+            .decorations(false)
+            .resizable(false)
+            .always_on_top(true)
+            .transparent_titlebar(true)
+            .blurred_background(true)
+            .focus_if_exists(true);
+
+        let json = serde_json::to_string(&opts).expect("serialize WindowOpenOptions");
+        assert!(json.contains("\"alwaysOnTop\":true"));
+        assert!(json.contains("\"focusIfExists\":true"));
+        assert!(json.contains("\"transparentTitlebar\":true"));
+        assert_eq!(
+            serde_json::from_str::<WindowOpenOptions>(&json).expect("deserialize full options"),
+            opts
+        );
+
+        let host_cfg = opts.to_host_window_config();
+        assert_eq!(host_cfg.title.as_deref(), Some("Inspector"));
+        assert_eq!(host_cfg.width, 720.0);
+        assert_eq!(host_cfg.height, 480.0);
+        assert_eq!(host_cfg.min_size, Some((400.0, 300.0)));
+        assert!(!host_cfg.decorations);
+        assert!(!host_cfg.resizable);
+        assert!(host_cfg.always_on_top);
+        assert!(host_cfg.transparent_titlebar);
+        assert!(host_cfg.blurred_background);
+
+        let from_partial: WindowOpenOptions =
+            serde_json::from_str(r#"{"label":"preview"}"#).expect("deserialize minimal JSON");
+        assert_eq!(from_partial, WindowOpenOptions::new("preview"));
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MultiApp",
+            "dev.draki.multi",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            8,
+        );
+        host.add_listener(Arc::new(VecListener(Arc::clone(&observed))));
+        let handle = host.handle();
+        let rx = host.command_receiver();
+
+        handle.open_window(opts.clone()).unwrap();
+        handle
+            .window_for("inspector", WindowCommand::SetTitle("Renamed".to_string()))
+            .unwrap();
+        handle.navigate_window("inspector", "/about").unwrap();
+
+        assert_eq!(rx.try_recv().unwrap(), AppCommand::Window(WindowCommand::Open(opts)));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Target {
+                label: "inspector".to_string(),
+                command: Box::new(WindowCommand::SetTitle("Renamed".to_string())),
+            })
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::NavigateWindow {
+                label: "inspector".to_string(),
+                location: Location::parse("/about"),
+            })
+        );
+
+        host.dispatch_event(&SystemEvent::WindowFocused {
+            window_id: "inspector".to_string(),
+        });
+        host.dispatch_event(&SystemEvent::WindowClosed {
+            window_id: "inspector".to_string(),
+        });
+        let events = observed.lock().expect("events mutex poisoned");
+        assert_eq!(
+            *events,
+            vec![
+                SystemEvent::WindowFocused {
+                    window_id: "inspector".to_string(),
+                },
+                SystemEvent::WindowClosed {
+                    window_id: "inspector".to_string(),
+                },
+            ]
+        );
     }
 }

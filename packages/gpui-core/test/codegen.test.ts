@@ -48,6 +48,7 @@ import {
   useUiState,
   useWindowTitle,
   validateAndLowerNode,
+  windows,
   type AppIrTree,
   type RustContractSpec,
 } from "@draki/core";
@@ -711,7 +712,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("pub fn on_event<F>(self, hook: F) -> Self"));
     assert.ok(code.includes("pub fn on_shutdown<F>(self, hook: F) -> Self"));
     assert.ok(code.includes("pub fn handle(&self) -> AppHandle"));
-    assert.ok(code.includes("draki_gpui_core::run_app_with_shared_lifecycle("));
+    assert.ok(code.includes("draki_gpui_core::run_multi_window_app("));
     assert.ok(code.includes("HostCommand(AppCommand)"));
     assert.ok(code.includes("pub fn handle_host_command("));
     assert.ok(code.includes("SystemEvent::RouteChanged"));
@@ -1100,7 +1101,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(parsedManifest.elements.some((el: { id: string }) => el.id === "layout:Root#0"));
 
     // Runtime bridge, poller, sync, and action recording
-    assert.ok(code.includes("devtools: draki_gpui_core::devtools::GpuiDevTools,"));
+    assert.ok(code.includes("devtools: Option<draki_gpui_core::devtools::GpuiDevTools>,"));
     assert.ok(
       code.includes(
         "draki_gpui_core::devtools::GpuiDevTools::new(&last_title, DRAKI_DEVTOOLS_MANIFEST_JSON)",
@@ -1109,19 +1110,19 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("fn sync_devtools(&self)"));
     assert.ok(code.includes("fn start_devtools_poller("));
     assert.ok(code.includes("std::time::Duration::from_millis(50)"));
-    assert.ok(code.includes("app.devtools.hub().drain_commands()"));
-    assert.ok(code.includes("app.devtools.sync_recorder(&app.last_title)"));
+    assert.ok(code.includes("devtools.hub().drain_commands()"));
+    assert.ok(code.includes("devtools.sync_recorder(&app.last_title)"));
     assert.ok(code.includes("draki_gpui_core::devtools::map_command(cmd)"));
     assert.ok(
       code.includes(
-        "draki_gpui_core::recorder::wrap_root_with_recorder(root_el, std::sync::Arc::clone(self.devtools.hub()))",
+        "draki_gpui_core::recorder::wrap_root_with_recorder(root_el, std::sync::Arc::clone(devtools.hub()))",
       ),
     );
     assert.ok(code.includes("std::time::Instant::now()"));
-    assert.ok(code.includes("self.devtools.hub().record_action("));
-    assert.ok(code.includes("self.devtools.hub().update_router("));
-    assert.ok(code.includes("self.devtools.hub().update_theme("));
-    assert.ok(code.includes("self.devtools.hub().update_state("));
+    assert.ok(code.includes("devtools.hub().record_action("));
+    assert.ok(code.includes("devtools.hub().update_router("));
+    assert.ok(code.includes("devtools.hub().update_theme("));
+    assert.ok(code.includes("devtools.hub().update_state("));
     assert.ok(code.includes("RouterMessage::Jump(index) => self.router.jump_to(index)"));
 
     // View instrumentation: devtools_hub param, apply_devtools_style, and loop-safe IDs
@@ -1803,5 +1804,152 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       { projectDir: "/tmp/draki-gpui-chart", devtools: false },
     );
     assert.doesNotMatch(String(cleanFiles[0]!.content), /\.with_debug_id\(/);
+  });
+
+  test("emits GPUI multi-window App::new_for_window, AppState::new_with_url, and all windows.* plugin JSON payloads", () => {
+    const mwPage = runWithEvalContext({}, (ctx) => {
+      const [status, setStatus] = useUiState("", "status");
+      const [targetLabel] = useUiState("inspector", "targetLabel");
+      const [winWidth] = useUiState(720, "winWidth");
+      const [winHeight] = useUiState(480, "winHeight");
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          children: [
+            jsx(Button, {
+              onClick: windows.open(
+                {
+                  label: targetLabel,
+                  route: "/inspector",
+                  title: "Inspector",
+                  width: 520,
+                  height: 440,
+                  focusIfExists: true,
+                },
+                setStatus,
+              ),
+              children: "Open",
+            }),
+            jsx(Button, {
+              onClick: windows.navigate(targetLabel, "/settings", setStatus),
+              children: "Navigate",
+            }),
+            jsx(Button, {
+              onClick: windows.setTitle(targetLabel, "Tools", setStatus),
+              children: "Rename",
+            }),
+            jsx(Button, {
+              onClick: windows.setSize(targetLabel, winWidth, winHeight, setStatus),
+              children: "Resize",
+            }),
+            jsx(Button, {
+              onClick: windows.broadcast("sync", "ready"),
+              children: "Broadcast",
+            }),
+            jsx(Button, {
+              onClick: windows.send(targetLabel, "ping", status),
+              children: "Send",
+            }),
+            jsx(Button, {
+              onClick: windows.close(targetLabel, setStatus),
+              children: "Close",
+            }),
+            jsx(Button, {
+              onClick: windows.closeAll(setStatus),
+              children: "CloseAll",
+            }),
+            jsx(Button, {
+              onClick: windows.focus(targetLabel),
+              children: "Focus",
+            }),
+            jsx(Button, {
+              onClick: windows.list(setStatus),
+              children: "List",
+            }),
+            jsx(Button, {
+              onClick: windows.count(setStatus),
+              children: "Count",
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-mw/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-mw/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: mwPage,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-mw/src/generated",
+    );
+    assertValidRustSyntax(code);
+    assert.ok(code.includes("pub fn new_with_url(initial_url: &str)"));
+    assert.ok(code.includes("fn new_for_window("));
+    assert.ok(code.includes("draki_gpui_core::run_multi_window_app("));
+
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"open",\s*format!\(\s*"\{\{\\"label\\":\{\},\\"route\\":\{\},\\"title\\":\{\},\\"width\\":\{\},\\"height\\":\{\},\\"decorations\\":\{\},\\"resizable\\":\{\},\\"alwaysOnTop\\":\{\},\\"focusIfExists\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),\s*super::__draki_json_string\("\/inspector"\),\s*super::__draki_json_string\("Inspector"\),\s*520,\s*440,\s*true,\s*true,\s*false,\s*true,?\s*\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"navigate",\s*format!\(\s*"\{\{\\"label\\":\{\},\\"route\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),\s*super::__draki_json_string\("\/settings"\),?\s*\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"set_title",\s*format!\(\s*"\{\{\\"label\\":\{\},\\"title\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),\s*super::__draki_json_string\("Tools"\),?\s*\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"set_size",\s*format!\(\s*"\{\{\\"label\\":\{\},\\"width\\":\{\},\\"height\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),\s*self\.win_width\.to_string\(\),\s*self\.win_height\.to_string\(\),?\s*\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"broadcast",\s*format!\(\s*"\{\{\\"from\\":\{\},\\"topic\\":\{\},\\"payload\\":\{\}\}\}",\s*super::__draki_json_string\("main"\),\s*super::__draki_json_string\("sync"\),\s*super::__draki_json_string\("ready"\),?\s*\),?\s*\),\s*on_result:\s*None/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"send_message",\s*format!\(\s*"\{\{\\"from\\":\{\},\\"to\\":\{\},\\"topic\\":\{\},\\"payload\\":\{\}\}\}",\s*super::__draki_json_string\("main"\),\s*super::__draki_json_string\(&self\.target_label\),\s*super::__draki_json_string\("ping"\),\s*super::__draki_json_string\(&self\.status\),?\s*\),?\s*\),\s*on_result:\s*None/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"close",\s*self\.target_label\.clone\(\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"close_all",\s*String::new\(\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"focus",\s*self\.target_label\.clone\(\),?\s*\),\s*on_result:\s*None/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"list",\s*String::new\(\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
+    );
+    assert.match(
+      code,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"count",\s*String::new\(\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
+    );
   });
 });

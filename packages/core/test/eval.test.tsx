@@ -7,6 +7,7 @@ import { generateContractTs, parseRustContract } from "../src/contract.ts";
 import { createChildrenSlotNode, createSlotNode } from "../src/eval.ts";
 import { assertNoDynamicStateBranching } from "../src/guard.ts";
 import {
+  Column,
   For,
   INTERACTIVE_STYLE_PROPS,
   Link,
@@ -43,6 +44,7 @@ import {
   useTheme,
   useUiState,
   useWindowTitle,
+  windows,
   validateAndLowerNode,
   type BaseStyleSugarProps,
   type LayoutProps,
@@ -1313,5 +1315,326 @@ impl State {
     assert.match(xml, /plugin:opener\.open_url/);
     assert.match(xml, /plugin:dialog\.pick_file-&gt;file_path/);
     assert.match(xml, /plugin:screenshot\.capture_primary-&gt;shot_path/);
+  });
+
+  test("lowers declarative windows.* multi-window effects with static and dynamic arguments", () => {
+    const Btn = definePrimitive<{ onClick?: unknown }>({
+      tag: "Btn",
+      allowedProps: new Set(["on_press"]),
+    });
+
+    const { ir } = runWithEvalContext({}, (ctx) => {
+      const [status, setStatus] = useUiState("", "status");
+      const [label, _setLabel] = useUiState("inspector", "label");
+      const [route, _setRoute] = useUiState("/inspector", "route");
+      const [title, _setTitle] = useUiState("Dynamic Inspector", "title");
+      const [width, _setWidth] = useUiState(640, "width");
+      const [height, _setHeight] = useUiState(480, "height");
+      const [pinned, setPinned] = useUiState(false, "pinned");
+      const [sender, _setSender] = useUiState("tools", "sender");
+      void pinned;
+
+      // Non-string setters fail fast at compile time across windows.* helpers.
+      const badSetter = setPinned as unknown as import("../src/index.ts").StringSetter;
+      assert.throws(
+        () => windows.open({ label: "bad" }, badSetter),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          /targetSetter requires a string useUiState\(""\) setter/.test(err.message),
+      );
+      assert.throws(
+        () => windows.list(badSetter),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          /targetSetter requires a string useUiState\(""\) setter/.test(err.message),
+      );
+      assert.throws(
+        () => windows.count(badSetter),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          /targetSetter requires a string useUiState\(""\) setter/.test(err.message),
+      );
+
+      const root = validateAndLowerNode(
+        <Column>
+          <Btn
+            onClick={windows.open(
+              {
+                label: "inspector",
+                route: "/inspector",
+                title: "Live Inspector",
+                width: 520,
+                height: 440,
+                alwaysOnTop: true,
+                focusIfExists: true,
+              },
+              setStatus,
+            )}
+          />
+          <Btn onClick={windows.navigate(label, "/settings", setStatus)} />
+          <Btn onClick={windows.setTitle(label, "Renamed", setStatus)} />
+          <Btn onClick={windows.setSize(label, 800, 600, setStatus)} />
+          <Btn onClick={windows.focus(label, setStatus)} />
+          <Btn onClick={windows.close(label, setStatus)} />
+          <Btn onClick={windows.closeAll(setStatus)} />
+          <Btn onClick={windows.broadcast("sync", status)} />
+          <Btn onClick={windows.send(label, "ping", "hello", "main")} />
+          <Btn onClick={windows.list(setStatus)} />
+          <Btn onClick={windows.count(setStatus)} />
+          <Btn onClick={windows.open({ label: "minimal" })} />
+          <Btn
+            onClick={windows.open({
+              label: "frameless",
+              decorations: false,
+              resizable: false,
+              alwaysOnTop: true,
+              focusIfExists: false,
+            })}
+          />
+          <Btn
+            onClick={windows.open({
+              label,
+              route,
+              title,
+              width,
+              height,
+              alwaysOnTop: pinned,
+            })}
+          />
+          <Btn onClick={windows.setSize(label, width, height)} />
+          <Btn onClick={windows.broadcast("sync", status, sender)} />
+          <Btn onClick={windows.send(label, "ping", status, sender)} />
+        </Column>,
+      );
+      return { ir: root, decls: ctx.localStates.decls };
+    });
+
+    const opsOf = (idx: number) => {
+      const child = ir.children[idx];
+      assert.equal(child?.kind, "node");
+      assert.equal(child.node.props.on_press?.kind, "local_action");
+      return child.node.props.on_press.ops;
+    };
+
+    assert.deepEqual(opsOf(0), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "open",
+        args: [
+          { kind: "string", value: "inspector" },
+          { kind: "string", value: "/inspector" },
+          { kind: "string", value: "Live Inspector" },
+          { kind: "number", value: 520 },
+          { kind: "number", value: 440 },
+          { kind: "boolean", value: true },
+          { kind: "boolean", value: true },
+          { kind: "boolean", value: true },
+          { kind: "boolean", value: true },
+        ],
+        target_field: "status",
+      },
+    ]);
+    assert.deepEqual(opsOf(1), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "navigate",
+        args: [
+          { kind: "state", field: "label" },
+          { kind: "string", value: "/settings" },
+        ],
+        target_field: "status",
+      },
+    ]);
+    assert.deepEqual(opsOf(2), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "set_title",
+        args: [
+          { kind: "state", field: "label" },
+          { kind: "string", value: "Renamed" },
+        ],
+        target_field: "status",
+      },
+    ]);
+    assert.deepEqual(opsOf(3), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "set_size",
+        args: [
+          { kind: "state", field: "label" },
+          { kind: "number", value: 800 },
+          { kind: "number", value: 600 },
+        ],
+        target_field: "status",
+      },
+    ]);
+    assert.deepEqual(opsOf(4), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "focus",
+        args: [{ kind: "state", field: "label" }],
+        target_field: "status",
+      },
+    ]);
+    assert.deepEqual(opsOf(5), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "close",
+        args: [{ kind: "state", field: "label" }],
+        target_field: "status",
+      },
+    ]);
+    assert.deepEqual(opsOf(6), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "close_all",
+        args: [],
+        target_field: "status",
+      },
+    ]);
+    assert.deepEqual(opsOf(7), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "broadcast",
+        args: [
+          { kind: "string", value: "main" },
+          { kind: "string", value: "sync" },
+          { kind: "state", field: "status" },
+        ],
+      },
+    ]);
+    assert.deepEqual(opsOf(8), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "send_message",
+        args: [
+          { kind: "string", value: "main" },
+          { kind: "state", field: "label" },
+          { kind: "string", value: "ping" },
+          { kind: "string", value: "hello" },
+        ],
+      },
+    ]);
+    assert.deepEqual(opsOf(9), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "list",
+        args: [],
+        target_field: "status",
+      },
+    ]);
+    assert.deepEqual(opsOf(10), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "count",
+        args: [],
+        target_field: "status",
+      },
+    ]);
+    // Minimal windows.open({ label }) uses documented defaults and omits target_field.
+    assert.deepEqual(opsOf(11), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "open",
+        args: [
+          { kind: "string", value: "minimal" },
+          { kind: "string", value: "/" },
+          { kind: "string", value: "" },
+          { kind: "number", value: 960 },
+          { kind: "number", value: 640 },
+          { kind: "boolean", value: true },
+          { kind: "boolean", value: true },
+          { kind: "boolean", value: false },
+          { kind: "boolean", value: true },
+        ],
+      },
+    ]);
+    // Explicit false overrides are preserved instead of replaced by ?? defaults.
+    assert.deepEqual(opsOf(12), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "open",
+        args: [
+          { kind: "string", value: "frameless" },
+          { kind: "string", value: "/" },
+          { kind: "string", value: "" },
+          { kind: "number", value: 960 },
+          { kind: "number", value: 640 },
+          { kind: "boolean", value: false },
+          { kind: "boolean", value: false },
+          { kind: "boolean", value: true },
+          { kind: "boolean", value: false },
+        ],
+      },
+    ]);
+    // Dynamic useUiState arguments for open, setSize, broadcast(from), and send(from).
+    assert.deepEqual(opsOf(13), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "open",
+        args: [
+          { kind: "state", field: "label" },
+          { kind: "state", field: "route" },
+          { kind: "state", field: "title" },
+          { kind: "state", field: "width" },
+          { kind: "state", field: "height" },
+          { kind: "boolean", value: true },
+          { kind: "boolean", value: true },
+          { kind: "state", field: "pinned" },
+          { kind: "boolean", value: true },
+        ],
+      },
+    ]);
+    assert.deepEqual(opsOf(14), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "set_size",
+        args: [
+          { kind: "state", field: "label" },
+          { kind: "state", field: "width" },
+          { kind: "state", field: "height" },
+        ],
+      },
+    ]);
+    assert.deepEqual(opsOf(15), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "broadcast",
+        args: [
+          { kind: "state", field: "sender" },
+          { kind: "string", value: "sync" },
+          { kind: "state", field: "status" },
+        ],
+      },
+    ]);
+    assert.deepEqual(opsOf(16), [
+      {
+        op: "plugin_effect",
+        plugin: "multi-window",
+        command: "send_message",
+        args: [
+          { kind: "state", field: "sender" },
+          { kind: "state", field: "label" },
+          { kind: "string", value: "ping" },
+          { kind: "state", field: "status" },
+        ],
+      },
+    ]);
   });
 });

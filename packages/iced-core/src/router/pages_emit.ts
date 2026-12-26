@@ -214,7 +214,7 @@ export function emitPagesCode(
         `${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
       );
     }
-    pageCallArgs.push("&self.router", "theme_ctx", "anim");
+    pageCallArgs.push("router", "theme_ctx", "anim");
     if (col.devtools) pageCallArgs.push("devtools_hub");
 
     let wrapExpr = `${page.viewFnName}(${pageCallArgs.join(", ")}).map(${mapClosure})`;
@@ -225,20 +225,20 @@ export function emitPagesCode(
       const layout = tree.layouts[layoutIdx]!;
       if (col.layoutHasContinuousAnim[layoutIdx]) pageTreeHasContinuousAnim = true;
       const callArgs: string[] = [];
-      if (col.layoutHasState[layoutIdx]) callArgs.push(`&self.layouts.${layout.fieldName}`);
+      if (col.layoutHasState[layoutIdx]) callArgs.push(`&layouts.${layout.fieldName}`);
       if (layout.params.length > 0) {
         callArgs.push(
           `${layout.appMsgVariant}Params { ${layout.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
         );
       }
-      callArgs.push("&self.router", "theme_ctx", "anim");
+      callArgs.push("router", "theme_ctx", "anim");
       if (col.devtools) callArgs.push("devtools_hub");
       callArgs.push(wrapExpr);
       for (const slotIdx of layout.parallelSlotIndices) {
         const sm = slotMeta[slotIdx]!;
         const slotRenderArgs = col.devtools
-          ? `&self.slots.${sm.fieldName}, &self.router, theme_ctx, anim, devtools_hub`
-          : `&self.slots.${sm.fieldName}, &self.router, theme_ctx, anim`;
+          ? `&slots.${sm.fieldName}, router, theme_ctx, anim, devtools_hub`
+          : `&slots.${sm.fieldName}, router, theme_ctx, anim`;
         callArgs.push(`${sm.renderFnName}(${slotRenderArgs})`);
       }
       wrapExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;

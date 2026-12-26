@@ -62,6 +62,152 @@ impl PluginEvent {
     }
 }
 
+/// Logical identifier assigned to the primary application window.
+pub const PRIMARY_WINDOW_LABEL: &str = "main";
+
+/// Declarative configuration for opening a named secondary window at runtime.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowOpenOptions {
+    pub label: String,
+    #[serde(default = "default_window_route")]
+    pub route: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default = "default_window_width")]
+    pub width: f32,
+    #[serde(default = "default_window_height")]
+    pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size: Option<(f32, f32)>,
+    #[serde(default = "default_true")]
+    pub decorations: bool,
+    #[serde(default = "default_true")]
+    pub resizable: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default)]
+    pub transparent_titlebar: bool,
+    #[serde(default)]
+    pub blurred_background: bool,
+    #[serde(default)]
+    pub focus_if_exists: bool,
+}
+
+fn default_window_route() -> String {
+    "/".to_string()
+}
+
+fn default_window_width() -> f32 {
+    960.0
+}
+
+fn default_window_height() -> f32 {
+    640.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl WindowOpenOptions {
+    /// Creates default secondary window options with the given logical `label`.
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            route: default_window_route(),
+            title: None,
+            width: default_window_width(),
+            height: default_window_height(),
+            x: None,
+            y: None,
+            min_size: None,
+            decorations: true,
+            resizable: true,
+            always_on_top: false,
+            transparent_titlebar: false,
+            blurred_background: false,
+            focus_if_exists: false,
+        }
+    }
+
+    pub fn route(mut self, route: impl Into<String>) -> Self {
+        self.route = route.into();
+        self
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn size(mut self, width: f32, height: f32) -> Self {
+        self.width = width;
+        self.height = height;
+        self
+    }
+
+    pub fn position(mut self, x: f32, y: f32) -> Self {
+        self.x = Some(x);
+        self.y = Some(y);
+        self
+    }
+
+    pub fn min_size(mut self, width: f32, height: f32) -> Self {
+        self.min_size = Some((width, height));
+        self
+    }
+
+    pub fn decorations(mut self, enabled: bool) -> Self {
+        self.decorations = enabled;
+        self
+    }
+
+    pub fn resizable(mut self, enabled: bool) -> Self {
+        self.resizable = enabled;
+        self
+    }
+
+    pub fn always_on_top(mut self, enabled: bool) -> Self {
+        self.always_on_top = enabled;
+        self
+    }
+
+    pub fn transparent_titlebar(mut self, enabled: bool) -> Self {
+        self.transparent_titlebar = enabled;
+        self
+    }
+
+    pub fn blurred_background(mut self, enabled: bool) -> Self {
+        self.blurred_background = enabled;
+        self
+    }
+
+    pub fn focus_if_exists(mut self, enabled: bool) -> Self {
+        self.focus_if_exists = enabled;
+        self
+    }
+
+    /// Converts geometry and chrome flags into an engine-agnostic [`crate::HostWindowConfig`].
+    pub fn to_host_window_config(&self) -> crate::lifecycle::HostWindowConfig {
+        crate::lifecycle::HostWindowConfig {
+            title: self.title.clone(),
+            width: self.width,
+            height: self.height,
+            min_size: self.min_size,
+            decorations: self.decorations,
+            transparent_titlebar: self.transparent_titlebar,
+            blurred_background: self.blurred_background,
+            resizable: self.resizable,
+            always_on_top: self.always_on_top,
+        }
+    }
+}
+
 /// Engine-agnostic window operations dispatched through [`AppHandle`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowCommand {
@@ -76,6 +222,25 @@ pub enum WindowCommand {
     Focus,
     Close,
     RequestScreenshot { request_id: u64 },
+    Open(WindowOpenOptions),
+    Target {
+        label: String,
+        command: Box<WindowCommand>,
+    },
+    NavigateWindow {
+        label: String,
+        location: Location,
+    },
+}
+
+impl WindowCommand {
+    /// Wraps `command` so it targets the window identified by `label`.
+    pub fn for_window(label: impl Into<String>, command: WindowCommand) -> Self {
+        Self::Target {
+            label: label.into(),
+            command: Box::new(command),
+        }
+    }
 }
 
 /// Host-level command pushed from user hooks, background threads, or plugins into the UI loop.
@@ -96,6 +261,8 @@ pub enum AppCommand {
 pub enum SystemEvent {
     Booted,
     WindowReady { window_id: String },
+    WindowClosed { window_id: String },
+    WindowFocused { window_id: String },
     RouteChanged { pathname: String },
     ThemeChanged(ThemeMode),
     Plugin(PluginEvent),

@@ -23,8 +23,10 @@ import {
   pluginEffect,
   screenshot,
   snapToEnd,
+  windows,
   type BatchableAction,
   type EffectArgInput,
+  type OpenWindowOptions,
 } from "./state/effects.ts";
 import {
   makeAction,
@@ -69,10 +71,12 @@ export {
   pluginEffect,
   screenshot,
   snapToEnd,
+  windows,
   type BatchableAction,
   type BoolSetter,
   type EffectArgInput,
   type NumberSetter,
+  type OpenWindowOptions,
   type StateSetter,
   type StringListSetter,
   type StringSetter,

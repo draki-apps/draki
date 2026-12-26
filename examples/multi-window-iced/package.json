@@ -1,0 +1,11 @@
+{
+  "name": "multi-window-iced-ui",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@draki/core": "workspace:*",
+    "@draki/iced-core": "workspace:*",
+    "@draki/tailwind": "workspace:*",
+    "@draki/ui": "workspace:*"
+  }
+}

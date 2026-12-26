@@ -12,6 +12,7 @@ members = [
     "crates/draki-iced-core",
     "crates/draki-gpui-core",
     "plugins/draki-plugin-window",
+    "plugins/draki-plugin-multi-window",
     "plugins/draki-plugin-clipboard",
     "plugins/draki-plugin-dialog",
     "plugins/draki-plugin-opener",
@@ -29,6 +30,8 @@ members = [
     "examples/app-router-demo",
     "examples/markdown-editor",
     "examples/markdown-editor-gpui",
+    "examples/multi-window-iced",
+    "examples/multi-window-gpui",
 ]
 
 [workspace.package]

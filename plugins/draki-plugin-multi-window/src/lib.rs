@@ -1,0 +1,1074 @@
+//! Multi-window lifecycle, routing, registry, and cross-window messaging plugin for Draki.
+
+mod error;
+mod manager;
+mod registry;
+mod spec;
+
+use std::sync::Arc;
+
+use draki_runtime::{
+    BootContext, DESKTOP_TARGETS, DrakiPlugin, PRIMARY_WINDOW_LABEL, PluginError, PluginEvent,
+    SystemEvent, TargetPlatform, WindowHandleRef, WindowOpenOptions,
+};
+use serde::Deserialize;
+
+pub use error::MultiWindowError;
+pub use manager::MultiWindowManager;
+pub use registry::WindowRegistry;
+pub use spec::{
+    ClosePolicy, DEFAULT_MAX_WINDOWS, DummyMultiWindowEventListener, MultiWindowConfig,
+    MultiWindowEvent, MultiWindowEventListener, WindowInfo, WindowMessage, validate_dimensions,
+    validate_label, validate_open_options, validate_position, validate_route,
+    validate_secondary_label, validate_topic,
+};
+
+/// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
+pub const PLUGIN_NAME: &str = "multi-window";
+
+#[derive(Deserialize)]
+struct LabelPayload {
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct NavigatePayload {
+    label: String,
+    route: String,
+}
+
+#[derive(Deserialize)]
+struct TitlePayload {
+    label: String,
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct SizePayload {
+    label: String,
+    width: f32,
+    height: f32,
+}
+
+#[derive(Deserialize)]
+struct PositionPayload {
+    label: String,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Deserialize)]
+struct BoolLabelPayload {
+    label: String,
+    value: bool,
+}
+
+#[derive(Deserialize)]
+struct BroadcastPayload {
+    #[serde(default = "default_sender")]
+    from: String,
+    topic: String,
+    #[serde(default)]
+    payload: String,
+}
+
+#[derive(Deserialize)]
+struct SendMessagePayload {
+    #[serde(default = "default_sender")]
+    from: String,
+    to: String,
+    topic: String,
+    #[serde(default)]
+    payload: String,
+}
+
+fn default_sender() -> String {
+    PRIMARY_WINDOW_LABEL.to_string()
+}
+
+/// Desktop plugin coordinating multiple named Draki windows, close policies, and cross-window messaging.
+pub struct MultiWindowPlugin {
+    config: MultiWindowConfig,
+    registry: WindowRegistry,
+    listener: Arc<dyn MultiWindowEventListener>,
+    manager: Option<MultiWindowManager>,
+}
+
+impl Default for MultiWindowPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MultiWindowPlugin {
+    /// Creates a multi-window plugin with default configuration (`max_windows = 16`, `ExitOnPrimaryClose`).
+    pub fn new() -> Self {
+        let config = MultiWindowConfig::default();
+        let registry = WindowRegistry::new(config.max_windows);
+        Self {
+            config,
+            registry,
+            listener: Arc::new(DummyMultiWindowEventListener),
+            manager: None,
+        }
+    }
+
+    /// Creates a multi-window plugin after validating `config`.
+    pub fn with_config(config: MultiWindowConfig) -> Result<Self, MultiWindowError> {
+        config.validate()?;
+        let registry = WindowRegistry::new(config.max_windows);
+        Ok(Self {
+            config,
+            registry,
+            listener: Arc::new(DummyMultiWindowEventListener),
+            manager: None,
+        })
+    }
+
+    /// Attaches a [`MultiWindowEventListener`] observing window lifecycle and cross-window messages.
+    pub fn with_listener(mut self, listener: Arc<dyn MultiWindowEventListener>) -> Self {
+        self.listener = listener;
+        self
+    }
+
+    pub fn config(&self) -> &MultiWindowConfig {
+        &self.config
+    }
+
+    /// Returns a cloneable live [`WindowRegistry`] handle.
+    pub fn registry(&self) -> WindowRegistry {
+        self.registry.clone()
+    }
+
+    /// Returns a cloneable [`MultiWindowManager`] once the plugin has booted.
+    pub fn manager(&self) -> Result<MultiWindowManager, MultiWindowError> {
+        self.manager.clone().ok_or(MultiWindowError::NotBooted)
+    }
+
+    fn handle_window_closed(&mut self, ctx: &BootContext, window_id: &str) {
+        if self.registry.remove(window_id).is_none() {
+            return;
+        }
+        self.listener.on_window_event(&MultiWindowEvent::Closed {
+            label: window_id.to_string(),
+        });
+
+        match self.config.close_policy {
+            ClosePolicy::ExitOnPrimaryClose => {
+                if window_id == PRIMARY_WINDOW_LABEL {
+                    if let Some(manager) = &self.manager {
+                        let _ = manager.close_all_secondary();
+                    }
+                    let _ = ctx.handle().exit();
+                } else if self.registry.is_empty() {
+                    let _ = ctx.handle().exit();
+                }
+            }
+            ClosePolicy::ExitWhenAllClosed => {
+                if self.registry.is_empty() {
+                    let _ = ctx.handle().exit();
+                }
+            }
+            ClosePolicy::KeepAlive => {}
+        }
+    }
+
+    fn handle_plugin_command(&self, ctx: &BootContext, event: &PluginEvent) {
+        // Ignore outbound notification/result events to prevent loopback recursion.
+        if event.kind.ends_with("_result")
+            || matches!(
+                event.kind.as_str(),
+                "error" | "message" | "opened" | "closed" | "focused" | "ready"
+            )
+        {
+            return;
+        }
+
+        let manager = self.manager.clone().unwrap_or_else(|| {
+            MultiWindowManager::with_listener(
+                ctx.handle().clone(),
+                self.registry.clone(),
+                Arc::clone(&self.listener),
+            )
+        });
+
+        let outcome = dispatch_plugin_command(&manager, &event.kind, &event.payload);
+        match outcome {
+            Ok(Some((result_kind, result_payload))) => {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event(PLUGIN_NAME, result_kind, result_payload);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
+            }
+        }
+    }
+}
+
+fn parse_label_arg(raw: &str) -> Result<String, MultiWindowError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let parsed: LabelPayload = serde_json::from_str(trimmed)
+            .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+        return Ok(parsed.label);
+    }
+    if trimmed.starts_with('"') {
+        let parsed: String = serde_json::from_str(trimmed)
+            .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+        return Ok(parsed);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn dispatch_plugin_command(
+    manager: &MultiWindowManager,
+    kind: &str,
+    payload: &str,
+) -> Result<Option<(&'static str, String)>, MultiWindowError> {
+    match kind {
+        "open" => {
+            let opts: WindowOpenOptions = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            let info = manager.open(opts)?;
+            Ok(Some(("open_result", json_string(&info.label))))
+        }
+        "close" => {
+            let label = parse_label_arg(payload)?;
+            manager.close(&label)?;
+            Ok(Some(("close_result", json_string(&label))))
+        }
+        "close_all" => {
+            let closed = manager.close_all_secondary()?;
+            Ok(Some(("close_all_result", json_string(&closed.to_string()))))
+        }
+        "focus" => {
+            let label = parse_label_arg(payload)?;
+            manager.focus(&label)?;
+            Ok(Some(("focus_result", json_string(&label))))
+        }
+        "navigate" => {
+            let req: NavigatePayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            let info = manager.navigate(&req.label, &req.route)?;
+            Ok(Some(("navigate_result", json_string(&info.route))))
+        }
+        "set_title" => {
+            let req: TitlePayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            let info = manager.set_title(&req.label, req.title)?;
+            Ok(Some((
+                "set_title_result",
+                json_string(info.title.as_deref().unwrap_or("")),
+            )))
+        }
+        "set_size" => {
+            let req: SizePayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            let info = manager.set_size(&req.label, req.width, req.height)?;
+            Ok(Some((
+                "set_size_result",
+                json_string(&format!("{}x{}", info.width as i32, info.height as i32)),
+            )))
+        }
+        "set_position" => {
+            let req: PositionPayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            let _ = manager.set_position(&req.label, req.x, req.y)?;
+            Ok(Some(("set_position_result", json_string(&req.label))))
+        }
+        "set_visible" => {
+            let req: BoolLabelPayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            manager.set_visible(&req.label, req.value)?;
+            Ok(Some(("set_visible_result", json_string(&req.label))))
+        }
+        "set_always_on_top" => {
+            let req: BoolLabelPayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            let _ = manager.set_always_on_top(&req.label, req.value)?;
+            Ok(Some(("set_always_on_top_result", json_string(&req.label))))
+        }
+        "broadcast" => {
+            let req: BroadcastPayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            let _ = manager.broadcast(req.from, req.topic, req.payload)?;
+            Ok(None)
+        }
+        "send_message" => {
+            let req: SendMessagePayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            let _ = manager.send_message(req.from, &req.to, req.topic, req.payload)?;
+            Ok(None)
+        }
+        "list" => {
+            let labels = manager.registry().labels().join(",");
+            Ok(Some(("list_result", json_string(&labels))))
+        }
+        "count" => {
+            let count = manager.count().to_string();
+            Ok(Some(("count_result", json_string(&count))))
+        }
+        _ => Ok(None),
+    }
+}
+
+impl DrakiPlugin for MultiWindowPlugin {
+    fn name(&self) -> &'static str {
+        PLUGIN_NAME
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        self.config.validate().map_err(|err| PluginError::InitFailed {
+            plugin: PLUGIN_NAME,
+            message: err.to_string(),
+        })?;
+        self.registry.ensure_primary();
+        let manager = MultiWindowManager::with_listener(
+            ctx.handle().clone(),
+            self.registry.clone(),
+            Arc::clone(&self.listener),
+        );
+        for window in &self.config.initial_windows {
+            manager.open(window.clone()).map_err(|err| PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                message: err.to_string(),
+            })?;
+        }
+        self.manager = Some(manager);
+        Ok(())
+    }
+
+    fn on_window_ready(
+        &mut self,
+        _ctx: &BootContext,
+        window: &WindowHandleRef<'_>,
+    ) -> Result<(), PluginError> {
+        let label = window.window_id();
+        if self.registry.mark_ready(label).is_some() {
+            self.listener.on_window_event(&MultiWindowEvent::Ready {
+                label: label.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        match event {
+            SystemEvent::WindowClosed { window_id } => {
+                self.handle_window_closed(ctx, window_id);
+            }
+            SystemEvent::WindowFocused { window_id } => {
+                if self.registry.mark_focused(window_id) {
+                    self.listener.on_window_event(&MultiWindowEvent::Focused {
+                        label: window_id.clone(),
+                    });
+                }
+            }
+            SystemEvent::Plugin(plugin_event) if plugin_event.plugin == PLUGIN_NAME => {
+                self.handle_plugin_command(ctx, plugin_event);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        self.manager = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use draki_runtime::{
+        AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, Location, WindowCommand,
+    };
+
+    use super::*;
+
+    struct RecordingListener(Arc<Mutex<Vec<MultiWindowEvent>>>);
+
+    impl MultiWindowEventListener for RecordingListener {
+        fn on_window_event(&self, event: &MultiWindowEvent) {
+            self.0
+                .lock()
+                .expect("multi-window listener mutex poisoned")
+                .push(event.clone());
+        }
+    }
+
+    #[test]
+    fn validation_rejects_bad_labels_routes_dimensions_positions_and_config_limits() {
+        for bad_label in ["", "   ", "main ", "bad label", "a/b", "a:b", "a\nb"] {
+            assert!(
+                matches!(
+                    validate_label(bad_label),
+                    Err(MultiWindowError::InvalidLabel { .. })
+                ),
+                "expected InvalidLabel for {bad_label:?}"
+            );
+        }
+        assert!(matches!(
+            validate_label(&"a".repeat(65)),
+            Err(MultiWindowError::InvalidLabel { .. })
+        ));
+        assert_eq!(validate_label("inspector-1_a.b").unwrap(), "inspector-1_a.b");
+
+        assert!(matches!(
+            validate_secondary_label("main"),
+            Err(MultiWindowError::ReservedPrimaryLabel)
+        ));
+
+        for bad_route in ["", "   ", "settings", "/bad\nroute"] {
+            assert!(
+                matches!(
+                    validate_route(bad_route),
+                    Err(MultiWindowError::InvalidRoute { .. })
+                ),
+                "expected InvalidRoute for {bad_route:?}"
+            );
+        }
+        assert_eq!(validate_route("/settings?tab=1").unwrap(), "/settings?tab=1");
+
+        assert!(matches!(
+            validate_open_options(&WindowOpenOptions::new("w1").size(0.0, 500.0)),
+            Err(MultiWindowError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            validate_open_options(&WindowOpenOptions::new("w1").size(500.0, f32::NAN)),
+            Err(MultiWindowError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            validate_open_options(&WindowOpenOptions::new("w1").position(f32::INFINITY, 10.0)),
+            Err(MultiWindowError::InvalidPosition { .. })
+        ));
+        assert!(matches!(
+            validate_open_options(&WindowOpenOptions {
+                x: Some(10.0),
+                y: None,
+                ..WindowOpenOptions::new("w1")
+            }),
+            Err(MultiWindowError::IncompletePosition)
+        ));
+        assert!(matches!(
+            validate_open_options(&WindowOpenOptions::new("w1").min_size(-10.0, 200.0)),
+            Err(MultiWindowError::InvalidMinSize { .. })
+        ));
+
+        assert!(matches!(
+            MultiWindowPlugin::with_config(MultiWindowConfig::new().with_max_windows(0)),
+            Err(MultiWindowError::InvalidMaxWindows { max: 0 })
+        ));
+
+        let dup_cfg = MultiWindowConfig::new()
+            .with_initial_window(WindowOpenOptions::new("notes"))
+            .with_initial_window(WindowOpenOptions::new("notes"));
+        assert!(matches!(
+            MultiWindowPlugin::with_config(dup_cfg),
+            Err(MultiWindowError::DuplicateWindow { ref label }) if label == "notes"
+        ));
+
+        let over_limit = MultiWindowConfig::new()
+            .with_max_windows(2)
+            .with_initial_window(WindowOpenOptions::new("a"))
+            .with_initial_window(WindowOpenOptions::new("b"));
+        assert!(matches!(
+            MultiWindowPlugin::with_config(over_limit),
+            Err(MultiWindowError::MaxWindowsReached { max: 2 })
+        ));
+    }
+
+    #[test]
+    fn opens_secondary_windows_enforces_limits_and_supports_focus_if_exists_and_rollback() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let cfg = MultiWindowConfig::new()
+            .with_max_windows(3)
+            .with_initial_window(
+                WindowOpenOptions::new("inspector")
+                    .route("/inspector")
+                    .title("Inspector")
+                    .size(480.0, 640.0),
+            );
+        let plugin = MultiWindowPlugin::with_config(cfg)
+            .expect("valid config")
+            .with_listener(Arc::new(RecordingListener(Arc::clone(&recorded))));
+        let registry = plugin.registry();
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "Studio",
+            "dev.draki.studio",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            16,
+        );
+        let rx = host.command_receiver();
+        let handle = host.handle();
+        host.register_plugin(plugin).expect("register plugin");
+        host.boot().expect("boot opens initial window");
+
+        assert_eq!(registry.labels(), vec!["inspector", "main"]);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Open(
+                WindowOpenOptions::new("inspector")
+                    .route("/inspector")
+                    .title("Inspector")
+                    .size(480.0, 640.0)
+            ))
+        );
+
+        let manager = MultiWindowManager::with_listener(
+            handle.clone(),
+            registry.clone(),
+            Arc::new(RecordingListener(Arc::clone(&recorded))),
+        );
+
+        // Duplicate without focus_if_exists is rejected.
+        assert!(matches!(
+            manager.open(WindowOpenOptions::new("inspector").route("/settings")),
+            Err(MultiWindowError::DuplicateWindow { ref label }) if label == "inspector"
+        ));
+
+        // Duplicate WITH focus_if_exists focuses and navigates existing window.
+        let focused = manager
+            .open(
+                WindowOpenOptions::new("inspector")
+                    .route("/settings")
+                    .focus_if_exists(true),
+            )
+            .expect("focus_if_exists must succeed");
+        assert_eq!(focused.route, "/settings");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::for_window("inspector", WindowCommand::Focus))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::NavigateWindow {
+                label: "inspector".to_string(),
+                location: Location::parse("/settings"),
+            })
+        );
+
+        // Opening third window hits max_windows = 3; fourth must fail.
+        manager
+            .open(WindowOpenOptions::new("preview").route("/preview"))
+            .expect("third window fits max_windows=3");
+        let _ = rx.try_recv().unwrap();
+        assert!(matches!(
+            manager.open(WindowOpenOptions::new("overflow")),
+            Err(MultiWindowError::MaxWindowsReached { max: 3 })
+        ));
+
+        // Window ready, focused, and closed lifecycle events keep registry synchronized.
+        host.notify_window_ready(&WindowHandleRef::headless("inspector"))
+            .unwrap();
+        assert!(registry.get("inspector").unwrap().ready);
+
+        host.dispatch_event(&SystemEvent::WindowFocused {
+            window_id: "preview".to_string(),
+        });
+        assert_eq!(registry.focused_label().as_deref(), Some("preview"));
+        assert!(registry.get("preview").unwrap().focused);
+        assert!(!registry.get("main").unwrap().focused);
+
+        host.dispatch_event(&SystemEvent::WindowClosed {
+            window_id: "preview".to_string(),
+        });
+        assert!(!registry.exists("preview"));
+        assert_eq!(registry.len(), 2);
+        assert_eq!(registry.focused_label(), None);
+
+        let emitted = recorded
+            .lock()
+            .expect("multi-window listener mutex poisoned")
+            .clone();
+        assert_eq!(
+            emitted,
+            vec![
+                MultiWindowEvent::Opened {
+                    label: "inspector".to_string(),
+                    route: "/inspector".to_string(),
+                },
+                MultiWindowEvent::Navigated {
+                    label: "inspector".to_string(),
+                    route: "/settings".to_string(),
+                },
+                MultiWindowEvent::Opened {
+                    label: "preview".to_string(),
+                    route: "/preview".to_string(),
+                },
+                MultiWindowEvent::Ready {
+                    label: "inspector".to_string(),
+                },
+                MultiWindowEvent::Focused {
+                    label: "preview".to_string(),
+                },
+                MultiWindowEvent::Closed {
+                    label: "preview".to_string(),
+                },
+            ]
+        );
+
+        // Command queue full during open must roll back registry reservation cleanly.
+        let tiny_host = AppLifecycle::with_target_and_capacity(
+            "Tiny",
+            "dev.draki.tiny",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            1,
+        );
+        let _tiny_rx = tiny_host.command_receiver();
+        let tiny_reg = WindowRegistry::new(4);
+        tiny_reg.ensure_primary();
+        let tiny_mgr = MultiWindowManager::new(tiny_host.handle(), tiny_reg.clone());
+        tiny_mgr
+            .open(WindowOpenOptions::new("first"))
+            .expect("first fits capacity 1");
+        assert!(matches!(
+            tiny_mgr.open(WindowOpenOptions::new("second")),
+            Err(MultiWindowError::CommandDispatch(
+                PluginError::CommandQueueFull
+            ))
+        ));
+        assert!(
+            !tiny_reg.exists("second"),
+            "failed open command must roll back registry reservation"
+        );
+    }
+
+    #[test]
+    fn close_policies_control_exit_and_secondary_teardown() {
+        // 1. ExitOnPrimaryClose: closing primary closes secondary windows and exits.
+        {
+            let plugin = MultiWindowPlugin::with_config(
+                MultiWindowConfig::new()
+                    .with_close_policy(ClosePolicy::ExitOnPrimaryClose)
+                    .with_initial_window(WindowOpenOptions::new("tools")),
+            )
+            .unwrap();
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "PrimaryExit",
+                "dev.draki.primary",
+                EngineKind::Iced,
+                TargetPlatform::Linux,
+                16,
+            );
+            let rx = host.command_receiver();
+            host.register_plugin(plugin).unwrap();
+            host.boot().unwrap();
+            let _ = rx.try_recv().unwrap(); // Open("tools")
+
+            host.dispatch_event(&SystemEvent::WindowClosed {
+                window_id: "main".to_string(),
+            });
+            let cmds: Vec<AppCommand> = rx.try_iter().collect();
+            assert_eq!(
+                cmds,
+                vec![
+                    AppCommand::Window(WindowCommand::for_window("tools", WindowCommand::Close)),
+                    AppCommand::Exit,
+                ]
+            );
+        }
+
+        // 2. ExitWhenAllClosed: closing primary keeps running while secondary stays open,
+        // then exits once the last secondary closes.
+        {
+            let plugin = MultiWindowPlugin::with_config(
+                MultiWindowConfig::new()
+                    .with_close_policy(ClosePolicy::ExitWhenAllClosed)
+                    .with_initial_window(WindowOpenOptions::new("editor")),
+            )
+            .unwrap();
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "AllClosedExit",
+                "dev.draki.allclosed",
+                EngineKind::Gpui,
+                TargetPlatform::Macos,
+                16,
+            );
+            let rx = host.command_receiver();
+            host.register_plugin(plugin).unwrap();
+            host.boot().unwrap();
+            let _ = rx.try_recv().unwrap();
+
+            host.dispatch_event(&SystemEvent::WindowClosed {
+                window_id: "main".to_string(),
+            });
+            assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+            host.dispatch_event(&SystemEvent::WindowClosed {
+                window_id: "editor".to_string(),
+            });
+            assert_eq!(rx.try_recv().unwrap(), AppCommand::Exit);
+        }
+
+        // 3. KeepAlive: never exits even after all windows close.
+        {
+            let plugin = MultiWindowPlugin::with_config(
+                MultiWindowConfig::new().with_close_policy(ClosePolicy::KeepAlive),
+            )
+            .unwrap();
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "TrayDaemon",
+                "dev.draki.daemon",
+                EngineKind::Iced,
+                TargetPlatform::Windows,
+                8,
+            );
+            let rx = host.command_receiver();
+            host.register_plugin(plugin).unwrap();
+            host.boot().unwrap();
+
+            host.dispatch_event(&SystemEvent::WindowClosed {
+                window_id: "main".to_string(),
+            });
+            assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+        }
+    }
+
+    #[test]
+    fn plugin_event_bus_handles_open_navigate_title_message_list_count_close_and_errors() {
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "BusApp",
+            "dev.draki.bus",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            32,
+        );
+        let rx = host.command_receiver();
+        let plugin = MultiWindowPlugin::new();
+        let registry = plugin.registry();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "open",
+            r#"{"label":"notes","route":"/notes","title":"Scratchpad","width":640,"height":480}"#,
+        )));
+        assert!(registry.exists("notes"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Open(
+                WindowOpenOptions::new("notes")
+                    .route("/notes")
+                    .title("Scratchpad")
+                    .size(640.0, 480.0)
+            ))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "open_result", "\"notes\""))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "navigate",
+            r#"{"label":"notes","route":"/settings"}"#,
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::NavigateWindow {
+                label: "notes".to_string(),
+                location: Location::parse("/settings"),
+            })
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "navigate_result",
+                "\"/settings\""
+            ))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_title",
+            r#"{"label":"notes","title":"Settings Pane"}"#,
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::for_window(
+                "notes",
+                WindowCommand::SetTitle("Settings Pane".to_string())
+            ))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "set_title_result",
+                "\"Settings Pane\""
+            ))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "broadcast",
+            r#"{"from":"main","topic":"sync","payload":"doc-42"}"#,
+        )));
+        let msg_cmd = rx.try_recv().unwrap();
+        match msg_cmd {
+            AppCommand::Plugin(ev) => {
+                assert_eq!(ev.plugin, PLUGIN_NAME);
+                assert_eq!(ev.kind, "message");
+                let parsed: WindowMessage = serde_json::from_str(&ev.payload).unwrap();
+                assert_eq!(parsed.from, "main");
+                assert_eq!(parsed.to, None);
+                assert_eq!(parsed.topic, "sync");
+                assert_eq!(parsed.payload, "doc-42");
+            }
+            other => panic!("expected message plugin event, got {other:?}"),
+        }
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "list",
+            "",
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "list_result",
+                "\"main,notes\""
+            ))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "count",
+            "",
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "count_result", "\"2\""))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "close",
+            "notes",
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::for_window("notes", WindowCommand::Close))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "close_result", "\"notes\""))
+        );
+
+        // Outbound result events must not loop back.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "open_result",
+            "\"notes\"",
+        )));
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+        // Malformed payload emits an error event without panicking.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "open",
+            "{invalid json",
+        )));
+        match rx.try_recv().unwrap() {
+            AppCommand::Plugin(ev) => {
+                assert_eq!(ev.plugin, PLUGIN_NAME);
+                assert_eq!(ev.kind, "error");
+                assert!(ev.payload.contains("invalid multi-window plugin event payload"));
+            }
+            other => panic!("expected error plugin event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_wasm_target_platform() {
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "Web",
+            "dev.draki.web",
+            EngineKind::Iced,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let err = wasm_host
+            .register_plugin(MultiWindowPlugin::new())
+            .err()
+            .expect("multi-window plugin is desktop-only");
+        assert!(matches!(
+            err,
+            PluginError::UnsupportedPlatform {
+                plugin: PLUGIN_NAME,
+                target: TargetPlatform::Wasm,
+            }
+        ));
+    }
+
+    #[test]
+    fn covers_validation_boundaries_manager_lifecycle_idempotency_and_bus_variants() {
+        let max_label = "a".repeat(64);
+        assert_eq!(validate_label(&max_label).unwrap(), max_label);
+        let normalized = validate_open_options(
+            &WindowOpenOptions::new(&max_label)
+                .title("   ")
+                .position(-120.0, -40.0),
+        )
+        .unwrap();
+        assert_eq!(normalized.title, None);
+        assert_eq!((normalized.x, normalized.y), (Some(-120.0), Some(-40.0)));
+
+        assert!(matches!(
+            validate_open_options(&WindowOpenOptions {
+                x: None,
+                y: Some(10.0),
+                ..WindowOpenOptions::new("w1")
+            }),
+            Err(MultiWindowError::IncompletePosition)
+        ));
+        assert!(matches!(
+            validate_open_options(&WindowOpenOptions::new("w1").position(f32::NAN, 0.0)),
+            Err(MultiWindowError::InvalidPosition { .. })
+        ));
+        for bad_topic in ["", "   ", "sync\nmsg"] {
+            assert!(matches!(
+                validate_topic(bad_topic),
+                Err(MultiWindowError::InvalidTopic { .. })
+            ));
+        }
+
+        // Direct on_boot / on_shutdown verify manager() NotBooted -> Ok -> NotBooted.
+        let mut lifecycle_host = AppLifecycle::with_target_and_capacity(
+            "MgrLife",
+            "dev.draki.mgrlife",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            32,
+        );
+        let ctx_slot = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&ctx_slot);
+        lifecycle_host.on_boot(move |ctx| {
+            *capture.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+            Ok(())
+        });
+        lifecycle_host.boot().unwrap();
+        let boot_ctx = ctx_slot.lock().expect("ctx slot poisoned").take().unwrap();
+        let rx = lifecycle_host.command_receiver();
+
+        let mut direct = MultiWindowPlugin::with_config(
+            MultiWindowConfig::new()
+                .with_max_windows(2)
+                .with_close_policy(ClosePolicy::ExitOnPrimaryClose),
+        )
+        .unwrap();
+        assert!(matches!(direct.manager(), Err(MultiWindowError::NotBooted)));
+        direct.on_boot(&boot_ctx).unwrap();
+        let mgr = direct.manager().expect("manager available after boot");
+
+        mgr.open(WindowOpenOptions::new("aux").route("/aux")).unwrap();
+        let _ = rx.try_recv().unwrap();
+
+        // focus_if_exists(true) with SAME route emits ONLY Focus (no NavigateWindow).
+        let same = mgr
+            .open(
+                WindowOpenOptions::new("aux")
+                    .route("/aux")
+                    .focus_if_exists(true),
+            )
+            .unwrap();
+        assert_eq!(same.route, "/aux");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::for_window("aux", WindowCommand::Focus))
+        );
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+        // Bus handles set_visible, focus via JSON object & quoted JSON string, suppresses loopback,
+        // and ignores foreign plugins.
+        direct.on_event(
+            &boot_ctx,
+            &SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "set_visible",
+                r#"{"label":"aux","value":false}"#,
+            )),
+        );
+        direct.on_event(
+            &boot_ctx,
+            &SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "focus",
+                r#"{"label":"aux"}"#,
+            )),
+        );
+        direct.on_event(
+            &boot_ctx,
+            &SystemEvent::Plugin(PluginEvent::new(PLUGIN_NAME, "focus", r#""aux""#)),
+        );
+        direct.on_event(
+            &boot_ctx,
+            &SystemEvent::Plugin(PluginEvent::new(PLUGIN_NAME, "error", "ignored")),
+        );
+        direct.on_event(
+            &boot_ctx,
+            &SystemEvent::Plugin(PluginEvent::new(PLUGIN_NAME, "message", "{}")),
+        );
+        direct.on_event(
+            &boot_ctx,
+            &SystemEvent::Plugin(PluginEvent::new("other", "close", "aux")),
+        );
+        let bus_cmds: Vec<AppCommand> = rx.try_iter().collect();
+        assert_eq!(
+            bus_cmds,
+            vec![
+                AppCommand::Window(WindowCommand::for_window(
+                    "aux",
+                    WindowCommand::SetVisible(false)
+                )),
+                AppCommand::Plugin(PluginEvent::new(
+                    PLUGIN_NAME,
+                    "set_visible_result",
+                    "\"aux\""
+                )),
+                AppCommand::Window(WindowCommand::for_window("aux", WindowCommand::Focus)),
+                AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "focus_result", "\"aux\"")),
+                AppCommand::Window(WindowCommand::for_window("aux", WindowCommand::Focus)),
+                AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "focus_result", "\"aux\"")),
+            ]
+        );
+
+        // Closing secondary under ExitOnPrimaryClose does NOT exit; duplicate close is a no-op.
+        direct.on_event(
+            &boot_ctx,
+            &SystemEvent::WindowClosed {
+                window_id: "aux".to_string(),
+            },
+        );
+        direct.on_event(
+            &boot_ctx,
+            &SystemEvent::WindowClosed {
+                window_id: "aux".to_string(),
+            },
+        );
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+        assert_eq!(direct.registry().labels(), vec!["main"]);
+
+        direct.on_shutdown(&boot_ctx);
+        assert!(matches!(direct.manager(), Err(MultiWindowError::NotBooted)));
+    }
+}

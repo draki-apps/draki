@@ -2166,7 +2166,7 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /AppBuilder::app_name\(\) must be called before handle\(\)/);
     assert.match(code, /AppBuilder::app_id\(\) must be called before handle\(\)/);
     assert.doesNotMatch(code, /drop\(pending\);/);
-    assert.match(code, /eprintln!\("draki iced on_window_ready failed: \{err\}"\)/);
+    assert.match(code, /eprintln!\("draki iced on_window_ready \(\{label\}\) failed: \{err\}"\)/);
     assert.match(code, /pub fn window_size\(mut self, width: f32, height: f32\) -> Self/);
     assert.match(code, /pub fn title\(mut self, title: impl Into<String>\) -> Self/);
     assert.match(code, /pub fn decorations\(mut self, enabled: bool\) -> Self/);
@@ -3083,5 +3083,342 @@ describe("@draki/iced-core codegen", () => {
     assert.ok(code.includes("iced::alignment::Horizontal::Right"));
     assert.ok(code.includes("height(iced::Length::Fixed(2.0_f32))"));
     assert.ok(code.includes("height(iced::Length::Fixed(1.0_f32))"));
+  });
+
+  test("emits Iced multi-window daemon, SecondaryWindowState, targeted commands, and all multi-window JSON payloads", () => {
+    const code = emitSinglePageApp({
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      local_states: [
+        { id: "status", kind: "string", initial: "" },
+        { id: "target_label", kind: "string", initial: "inspector" },
+        { id: "win_width", kind: "int", initial: 640 },
+        { id: "win_height", kind: "int", initial: 480 },
+        { id: "pinned", kind: "bool", initial: true },
+      ],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "open",
+                      args: [
+                        { kind: "state", field: "target_label" },
+                        { kind: "string", value: "/inspector" },
+                        { kind: "string", value: "Inspector" },
+                        { kind: "state", field: "win_width" },
+                        { kind: "state", field: "win_height" },
+                        { kind: "boolean", value: true },
+                        { kind: "boolean", value: true },
+                        { kind: "state", field: "pinned" },
+                        { kind: "boolean", value: true },
+                      ],
+                      target_field: "status",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Open" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "navigate",
+                      args: [
+                        { kind: "state", field: "target_label" },
+                        { kind: "string", value: "/settings" },
+                      ],
+                      target_field: "status",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Navigate" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "set_title",
+                      args: [
+                        { kind: "state", field: "target_label" },
+                        { kind: "string", value: "Renamed" },
+                      ],
+                      target_field: "status",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "SetTitle" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "set_size",
+                      args: [
+                        { kind: "state", field: "target_label" },
+                        { kind: "state", field: "win_width" },
+                        { kind: "state", field: "win_height" },
+                      ],
+                      target_field: "status",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "SetSize" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "broadcast",
+                      args: [
+                        { kind: "string", value: "main" },
+                        { kind: "string", value: "sync" },
+                        { kind: "state", field: "status" },
+                      ],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Broadcast" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "send_message",
+                      args: [
+                        { kind: "string", value: "main" },
+                        { kind: "state", field: "target_label" },
+                        { kind: "string", value: "ping" },
+                        { kind: "state", field: "status" },
+                      ],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Send" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "close",
+                      args: [{ kind: "state", field: "target_label" }],
+                      target_field: "status",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Close" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "close_all",
+                      args: [],
+                      target_field: "status",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "CloseAll" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "focus",
+                      args: [{ kind: "state", field: "target_label" }],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Focus" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "list",
+                      args: [],
+                      target_field: "status",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "List" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "multi-window",
+                      command: "count",
+                      args: [],
+                      target_field: "status",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Count" }],
+            },
+          },
+        ],
+      },
+    });
+    assertValidRustSyntax(code);
+    assert.ok(code.includes("pub struct SecondaryWindowState"));
+    assert.ok(code.includes("iced::daemon("));
+    assert.ok(code.includes("App::view_for_window"));
+    assert.ok(code.includes("App::title_for_window"));
+    assert.ok(code.includes("App::theme_for_window"));
+    assert.ok(code.includes("pub fn window_id(&self, label: &str) -> Option<iced::window::Id>"));
+    assert.ok(code.includes("WindowMessage(iced::window::Id, Box<AppMessage>)"));
+    assert.ok(code.includes("WindowClosed(iced::window::Id)"));
+    assert.ok(code.includes("WindowFocused(iced::window::Id)"));
+    assert.ok(code.includes("WindowCommand::Open(opts)"));
+    assert.ok(code.includes("WindowCommand::Target { label, command }"));
+    assert.ok(code.includes("WindowCommand::NavigateWindow { label, location }"));
+
+    // Verify exact per-command PluginEvent construction and result callback binding.
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"open",\s*format!\(\s*"\{\{\\"label\\":\{\},\\"route\\":\{\},\\"title\\":\{\},\\"width\\":\{\},\\"height\\":\{\},\\"decorations\\":\{\},\\"resizable\\":\{\},\\"alwaysOnTop\\":\{\},\\"focusIfExists\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),\s*super::__draki_json_string\("\/inspector"\),\s*super::__draki_json_string\("Inspector"\),\s*self\.win_width,\s*self\.win_height,\s*true,\s*true,\s*self\.pinned,\s*true,?\s*\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"navigate",\s*format!\(\s*"\{\{\\"label\\":\{\},\\"route\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),\s*super::__draki_json_string\("\/settings"\),?\s*\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"set_title",\s*format!\(\s*"\{\{\\"label\\":\{\},\\"title\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),\s*super::__draki_json_string\("Renamed"\),?\s*\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"set_size",\s*format!\(\s*"\{\{\\"label\\":\{\},\\"width\\":\{\},\\"height\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),\s*self\.win_width,\s*self\.win_height,?\s*\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"broadcast",\s*format!\(\s*"\{\{\\"from\\":\{\},\\"topic\\":\{\},\\"payload\\":\{\}\}\}",\s*super::__draki_json_string\("main"\),\s*super::__draki_json_string\("sync"\),\s*super::__draki_json_string\(&self\.status\),?\s*\),?\s*\),\s*None/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"send_message",\s*format!\(\s*"\{\{\\"from\\":\{\},\\"to\\":\{\},\\"topic\\":\{\},\\"payload\\":\{\}\}\}",\s*super::__draki_json_string\("main"\),\s*super::__draki_json_string\(&self\.target_label\),\s*super::__draki_json_string\("ping"\),\s*super::__draki_json_string\(&self\.status\),?\s*\),?\s*\),\s*None/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"close",\s*self\.target_label\.clone\(\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"close_all",\s*String::new\(\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"focus",\s*self\.target_label\.clone\(\),?\s*\),\s*None/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"list",\s*String::new\(\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"count",\s*String::new\(\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
+    );
   });
 });

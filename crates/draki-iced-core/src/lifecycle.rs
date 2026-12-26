@@ -1,16 +1,28 @@
 //! Iced 0.14 host lifecycle bridge: `HostWindowConfig` mapping, `WindowCommand` task translation,
 //! bounded `AppCommand` subscription streaming, and RAII shutdown management.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 pub use draki_runtime::{
     AppCommand, AppHandle, AppLifecycle, BootContext, CommandReceiver, DrakiPlugin,
-    DummySystemEventListener, EngineKind, HostWindowConfig, PluginError, PluginEvent, SystemEvent,
-    SystemEventListener, TargetPlatform, WindowCommand, WindowHandleRef,
+    DummySystemEventListener, EngineKind, HostWindowConfig, PRIMARY_WINDOW_LABEL, PluginError,
+    PluginEvent, SystemEvent, SystemEventListener, TargetPlatform, WindowCommand, WindowHandleRef,
+    WindowOpenOptions,
 };
 
+#[derive(Debug, Clone)]
+struct TrackedWindow {
+    #[cfg(feature = "host")]
+    id: iced::window::Id,
+    title_override: Option<String>,
+    decorations_enabled: bool,
+    window_ready_notified: bool,
+}
+
 /// Mutable host window state tracked alongside an Iced application to support idempotent
-/// window commands (`SetTitle`, `SetDecorations`) and one-shot `on_window_ready` delivery.
+/// window commands (`SetTitle`, `SetDecorations`), multi-window label mapping, and one-shot
+/// `on_window_ready` delivery per window.
 #[derive(Debug, Clone)]
 pub struct IcedWindowState {
     title_override: Option<String>,
@@ -18,6 +30,7 @@ pub struct IcedWindowState {
     #[cfg(feature = "host")]
     primary_window: Option<iced::window::Id>,
     window_ready_notified: bool,
+    secondary_windows: BTreeMap<String, TrackedWindow>,
 }
 
 impl IcedWindowState {
@@ -29,6 +42,7 @@ impl IcedWindowState {
             #[cfg(feature = "host")]
             primary_window: None,
             window_ready_notified: false,
+            secondary_windows: BTreeMap::new(),
         }
     }
 
@@ -37,9 +51,29 @@ impl IcedWindowState {
         self.title_override.as_deref()
     }
 
+    /// Returns the explicit window title override for a named window, if set.
+    pub fn title_override_for(&self, label: &str) -> Option<&str> {
+        if label == PRIMARY_WINDOW_LABEL {
+            return self.title_override.as_deref();
+        }
+        self.secondary_windows
+            .get(label)
+            .and_then(|w| w.title_override.as_deref())
+    }
+
     /// Returns whether window decorations are currently enabled.
     pub fn decorations_enabled(&self) -> bool {
         self.decorations_enabled
+    }
+
+    /// Returns whether decorations are currently enabled for a named window.
+    pub fn decorations_enabled_for(&self, label: &str) -> Option<bool> {
+        if label == PRIMARY_WINDOW_LABEL {
+            return Some(self.decorations_enabled);
+        }
+        self.secondary_windows
+            .get(label)
+            .map(|w| w.decorations_enabled)
     }
 
     /// Returns the tracked primary window identifier, if a window has opened.
@@ -48,7 +82,27 @@ impl IcedWindowState {
         self.primary_window
     }
 
-    /// Returns whether `on_window_ready` has already been dispatched.
+    /// Resolves the Iced window identifier for a logical label (`"main"` or secondary).
+    #[cfg(feature = "host")]
+    pub fn window_id_for(&self, label: &str) -> Option<iced::window::Id> {
+        if label == PRIMARY_WINDOW_LABEL {
+            return self.primary_window;
+        }
+        self.secondary_windows.get(label).map(|w| w.id)
+    }
+
+    /// Resolves the logical label for an Iced window identifier, if tracked.
+    #[cfg(feature = "host")]
+    pub fn label_for_window(&self, id: iced::window::Id) -> Option<&str> {
+        if self.primary_window == Some(id) {
+            return Some(PRIMARY_WINDOW_LABEL);
+        }
+        self.secondary_windows
+            .iter()
+            .find_map(|(label, entry)| (entry.id == id).then_some(label.as_str()))
+    }
+
+    /// Returns whether `on_window_ready` has already been dispatched for the primary window.
     pub fn window_ready_notified(&self) -> bool {
         self.window_ready_notified
     }
@@ -59,12 +113,51 @@ impl IcedWindowState {
         self.primary_window = Some(id);
     }
 
+    /// Registers a secondary Iced window under `label`.
+    #[cfg(feature = "host")]
+    pub fn register_secondary_window(
+        &mut self,
+        label: impl Into<String>,
+        id: iced::window::Id,
+        options: &WindowOpenOptions,
+    ) {
+        self.secondary_windows.insert(
+            label.into(),
+            TrackedWindow {
+                id,
+                title_override: options.title.clone(),
+                decorations_enabled: options.decorations,
+                window_ready_notified: false,
+            },
+        );
+    }
+
+    /// Removes a tracked secondary window by label.
+    pub fn remove_secondary_window(&mut self, label: &str) -> bool {
+        self.secondary_windows.remove(label).is_some()
+    }
+
     /// Marks `on_window_ready` as notified and returns `true` only on the first call.
     pub fn mark_window_ready(&mut self) -> bool {
         if self.window_ready_notified {
             return false;
         }
         self.window_ready_notified = true;
+        true
+    }
+
+    /// Marks `on_window_ready` as notified for a named window and returns `true` only once.
+    pub fn mark_window_ready_for(&mut self, label: &str) -> bool {
+        if label == PRIMARY_WINDOW_LABEL {
+            return self.mark_window_ready();
+        }
+        let Some(entry) = self.secondary_windows.get_mut(label) else {
+            return false;
+        };
+        if entry.window_ready_notified {
+            return false;
+        }
+        entry.window_ready_notified = true;
         true
     }
 
@@ -77,12 +170,42 @@ impl IcedWindowState {
         true
     }
 
+    /// Applies an explicit title override for a named window and returns whether it changed.
+    pub fn set_title_for(&mut self, label: &str, title: String) -> bool {
+        if label == PRIMARY_WINDOW_LABEL {
+            return self.set_title(title);
+        }
+        let Some(entry) = self.secondary_windows.get_mut(label) else {
+            return false;
+        };
+        if entry.title_override.as_deref() == Some(title.as_str()) {
+            return false;
+        }
+        entry.title_override = Some(title);
+        true
+    }
+
     /// Updates tracked decorations state and returns `true` only when a toggle is needed.
     pub fn apply_decorations(&mut self, desired: bool) -> bool {
         if self.decorations_enabled == desired {
             return false;
         }
         self.decorations_enabled = desired;
+        true
+    }
+
+    /// Updates tracked decorations state for a named window and returns `true` only when toggling.
+    pub fn apply_decorations_for(&mut self, label: &str, desired: bool) -> bool {
+        if label == PRIMARY_WINDOW_LABEL {
+            return self.apply_decorations(desired);
+        }
+        let Some(entry) = self.secondary_windows.get_mut(label) else {
+            return false;
+        };
+        if entry.decorations_enabled == desired {
+            return false;
+        }
+        entry.decorations_enabled = desired;
         true
     }
 }
@@ -112,6 +235,16 @@ pub fn window_settings_from_host(config: &HostWindowConfig) -> iced::window::Set
     }
 }
 
+/// Converts [`WindowOpenOptions`] into Iced 0.14 [`iced::window::Settings`].
+#[cfg(feature = "host")]
+pub fn window_settings_from_open_options(options: &WindowOpenOptions) -> iced::window::Settings {
+    let mut settings = window_settings_from_host(&options.to_host_window_config());
+    if let (Some(x), Some(y)) = (options.x, options.y) {
+        settings.position = iced::window::Position::Specific(iced::Point::new(x, y));
+    }
+    settings
+}
+
 #[cfg(feature = "host")]
 fn for_target_window<M, F>(primary: Option<iced::window::Id>, f: F) -> iced::Task<M>
 where
@@ -129,30 +262,72 @@ where
 }
 
 /// Translates a [`WindowCommand`] into an Iced 0.14 [`iced::Task`], updating [`IcedWindowState`]
-/// for title overrides and idempotent decoration toggling.
+/// for title overrides, multi-window targeting, and idempotent decoration toggling.
 #[cfg(feature = "host")]
 pub fn window_command_to_task<M: Send + 'static>(
     state: &mut IcedWindowState,
     command: WindowCommand,
     on_screenshot: Option<fn(u64, iced::window::Screenshot) -> M>,
 ) -> iced::Task<M> {
-    let primary = state.primary_window;
+    window_command_for_label_to_task(state, PRIMARY_WINDOW_LABEL, command, on_screenshot)
+}
+
+#[cfg(feature = "host")]
+fn dispatch_for_label<M, F>(
+    label: &str,
+    target: Option<iced::window::Id>,
+    f: F,
+) -> iced::Task<M>
+where
+    M: Send + 'static,
+    F: Fn(iced::window::Id) -> iced::Task<M> + Send + 'static,
+{
+    if label == PRIMARY_WINDOW_LABEL {
+        for_target_window(target, f)
+    } else if let Some(id) = target {
+        f(id)
+    } else {
+        iced::Task::none()
+    }
+}
+
+#[cfg(feature = "host")]
+fn window_command_for_label_to_task<M: Send + 'static>(
+    state: &mut IcedWindowState,
+    label: &str,
+    command: WindowCommand,
+    on_screenshot: Option<fn(u64, iced::window::Screenshot) -> M>,
+) -> iced::Task<M> {
+    let target = state.window_id_for(label);
     match command {
+        WindowCommand::Target {
+            label: inner_label,
+            command: inner_cmd,
+        } => window_command_for_label_to_task(state, &inner_label, *inner_cmd, on_screenshot),
+        WindowCommand::Open(options) => {
+            let settings = window_settings_from_open_options(&options);
+            let (id, open_task) = iced::window::open(settings);
+            state.register_secondary_window(options.label.clone(), id, &options);
+            open_task.discard()
+        }
+        WindowCommand::NavigateWindow { .. } => iced::Task::none(),
         WindowCommand::SetTitle(title) => {
-            state.set_title(title);
+            state.set_title_for(label, title);
             iced::Task::none()
         }
-        WindowCommand::SetSize { width, height } => for_target_window(primary, move |id| {
-            iced::window::resize(id, iced::Size::new(width, height))
-        }),
-        WindowCommand::SetPosition { x, y } => for_target_window(primary, move |id| {
-            iced::window::move_to(id, iced::Point::new(x, y))
-        }),
+        WindowCommand::SetSize { width, height } => {
+            let sz = iced::Size::new(width, height);
+            dispatch_for_label(label, target, move |id| iced::window::resize(id, sz))
+        }
+        WindowCommand::SetPosition { x, y } => {
+            let pt = iced::Point::new(x, y);
+            dispatch_for_label(label, target, move |id| iced::window::move_to(id, pt))
+        }
         WindowCommand::SetMinimized(minimized) => {
-            for_target_window(primary, move |id| iced::window::minimize(id, minimized))
+            dispatch_for_label(label, target, move |id| iced::window::minimize(id, minimized))
         }
         WindowCommand::SetMaximized(maximized) => {
-            for_target_window(primary, move |id| iced::window::maximize(id, maximized))
+            dispatch_for_label(label, target, move |id| iced::window::maximize(id, maximized))
         }
         WindowCommand::SetVisible(visible) => {
             let mode = if visible {
@@ -160,7 +335,7 @@ pub fn window_command_to_task<M: Send + 'static>(
             } else {
                 iced::window::Mode::Hidden
             };
-            for_target_window(primary, move |id| iced::window::set_mode(id, mode))
+            dispatch_for_label(label, target, move |id| iced::window::set_mode(id, mode))
         }
         WindowCommand::SetAlwaysOnTop(on_top) => {
             let level = if on_top {
@@ -168,20 +343,20 @@ pub fn window_command_to_task<M: Send + 'static>(
             } else {
                 iced::window::Level::Normal
             };
-            for_target_window(primary, move |id| iced::window::set_level(id, level))
+            dispatch_for_label(label, target, move |id| iced::window::set_level(id, level))
         }
         WindowCommand::SetDecorations(desired) => {
-            if state.apply_decorations(desired) {
-                for_target_window(primary, iced::window::toggle_decorations)
+            if state.apply_decorations_for(label, desired) {
+                dispatch_for_label(label, target, iced::window::toggle_decorations)
             } else {
                 iced::Task::none()
             }
         }
-        WindowCommand::Focus => for_target_window(primary, iced::window::gain_focus),
-        WindowCommand::Close => for_target_window(primary, iced::window::close),
+        WindowCommand::Focus => dispatch_for_label(label, target, iced::window::gain_focus),
+        WindowCommand::Close => dispatch_for_label(label, target, iced::window::close),
         WindowCommand::RequestScreenshot { request_id } => {
             if let Some(callback) = on_screenshot {
-                for_target_window(primary, move |id| {
+                dispatch_for_label(label, target, move |id| {
                     iced::window::screenshot(id).map(move |shot| callback(request_id, shot))
                 })
             } else {
@@ -236,18 +411,19 @@ pub fn command_subscription<M: Send + 'static>(
 }
 
 /// Captures the native [`raw_window_handle`] for `id` on the UI thread and invokes
-/// [`AppLifecycle::notify_window_ready`].
+/// [`AppLifecycle::notify_window_ready`] with the logical window `label`.
 #[cfg(feature = "host")]
-pub fn notify_window_ready_task<M: Send + Clone + 'static>(
+pub fn notify_window_ready_for_label_task<M: Send + Clone + 'static>(
     id: iced::window::Id,
+    label: impl Into<String>,
     lifecycle: Arc<Mutex<AppLifecycle>>,
     done: M,
 ) -> iced::Task<M> {
+    let label = label.into();
     iced::window::run(id, move |win| {
         let raw_win = win.window_handle().ok().map(|h| h.as_raw());
         let raw_disp = win.display_handle().ok().map(|h| h.as_raw());
-        let win_id = format!("{id:?}");
-        let handle_ref = WindowHandleRef::new(&win_id, raw_win, raw_disp);
+        let handle_ref = WindowHandleRef::new(&label, raw_win, raw_disp);
         let res = {
             let mut guard = lifecycle.lock().expect("iced lifecycle mutex poisoned");
             guard.notify_window_ready(&handle_ref)
@@ -257,6 +433,17 @@ pub fn notify_window_ready_task<M: Send + Clone + 'static>(
         }
     })
     .map(move |()| done.clone())
+}
+
+/// Captures the native [`raw_window_handle`] for `id` on the UI thread and invokes
+/// [`AppLifecycle::notify_window_ready`].
+#[cfg(feature = "host")]
+pub fn notify_window_ready_task<M: Send + Clone + 'static>(
+    id: iced::window::Id,
+    lifecycle: Arc<Mutex<AppLifecycle>>,
+    done: M,
+) -> iced::Task<M> {
+    notify_window_ready_for_label_task(id, PRIMARY_WINDOW_LABEL, lifecycle, done)
 }
 
 /// RAII host wrapper pairing an [`AppLifecycle`], [`HostWindowConfig`], and [`IcedWindowState`].
@@ -664,5 +851,84 @@ mod tests {
                 Msg::Primary(AppCommand::Exit),
             ]
         );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn maps_window_open_options_and_tracks_secondary_window_titles_and_decorations() {
+        let opts = WindowOpenOptions::new("inspector")
+            .route("/inspector")
+            .title("Live Inspector")
+            .size(520.0, 440.0)
+            .position(120.0, 90.0)
+            .min_size(320.0, 240.0)
+            .decorations(false)
+            .resizable(false)
+            .always_on_top(true);
+
+        let settings = window_settings_from_open_options(&opts);
+        assert_eq!(settings.size, iced::Size::new(520.0, 440.0));
+        assert!(matches!(
+            settings.position,
+            iced::window::Position::Specific(pt) if pt == iced::Point::new(120.0, 90.0)
+        ));
+        assert_eq!(settings.min_size, Some(iced::Size::new(320.0, 240.0)));
+        assert!(!settings.decorations);
+        assert!(!settings.resizable);
+        assert_eq!(settings.level, iced::window::Level::AlwaysOnTop);
+
+        let lc = AppLifecycle::new("MultiIced", "dev.draki.multi.iced", EngineKind::Iced);
+        let mut host = IcedLifecycleHost::new(lc, HostWindowConfig::default());
+
+        let _open_task: iced::Task<()> =
+            host.handle_window_command(WindowCommand::Open(opts), None);
+        assert_eq!(
+            host.window_state().title_override_for("inspector"),
+            Some("Live Inspector")
+        );
+        assert_eq!(
+            host.window_state().decorations_enabled_for("inspector"),
+            Some(false)
+        );
+        let sec_id = host
+            .window_state()
+            .window_id_for("inspector")
+            .expect("secondary window id must be tracked");
+        assert_eq!(host.window_state().label_for_window(sec_id), Some("inspector"));
+
+        let _rename: iced::Task<()> = host.handle_window_command(
+            WindowCommand::for_window("inspector", WindowCommand::SetTitle("Renamed".to_string())),
+            None,
+        );
+        assert_eq!(
+            host.window_state().title_override_for("inspector"),
+            Some("Renamed")
+        );
+        assert_eq!(host.window_state().title_override(), None);
+
+        assert!(!host.window_state_mut().apply_decorations_for("inspector", false));
+        let _enable_dec: iced::Task<()> = host.handle_window_command(
+            WindowCommand::for_window("inspector", WindowCommand::SetDecorations(true)),
+            None,
+        );
+        assert_eq!(
+            host.window_state().decorations_enabled_for("inspector"),
+            Some(true)
+        );
+        assert!(host.window_state().decorations_enabled());
+
+        assert!(!host.window_state_mut().set_title_for("inspector", "Renamed".to_string()));
+        assert!(!host.window_state_mut().set_title_for("missing", "Noop".to_string()));
+        assert!(!host.window_state_mut().apply_decorations_for("missing", false));
+        assert!(!host.window_state_mut().mark_window_ready_for("missing"));
+        assert_eq!(host.window_state().title_override_for("missing"), None);
+        assert_eq!(host.window_state().decorations_enabled_for("missing"), None);
+
+        assert!(host.window_state_mut().mark_window_ready_for("inspector"));
+        assert!(!host.window_state_mut().mark_window_ready_for("inspector"));
+        assert!(host.window_state_mut().remove_secondary_window("inspector"));
+        assert!(!host.window_state_mut().remove_secondary_window("inspector"));
+        assert_eq!(host.window_state().window_id_for("inspector"), None);
+        assert_eq!(host.window_state().label_for_window(sec_id), None);
     }
 }
