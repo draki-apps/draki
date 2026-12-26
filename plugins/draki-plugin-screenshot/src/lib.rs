@@ -3,9 +3,11 @@
 mod backend;
 mod image_ops;
 
-use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::PathBuf;
+use std::io::Write as _;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +63,9 @@ pub enum ScreenshotError {
 
     #[error("I/O error while saving screenshot: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("invalid screenshot output path: {0}")]
+    InvalidOutputPath(String),
 
     #[error("screen capture failed: {0}")]
     CaptureFailed(String),
@@ -139,10 +144,32 @@ pub struct WebCapturedPayload {
     pub png_base64: String,
 }
 
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` is a thread-safe POSIX syscall with no preconditions or memory side effects.
+    unsafe { geteuid() }
+}
+
+/// Returns the default directory permitted for event-triggered screenshot output files.
+pub fn default_output_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("draki-screenshots-uid-{}", current_uid()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("draki-screenshots")
+    }
+}
+
 /// Draki plugin providing desktop screen and browser canvas capture plus macOS Info.plist metadata.
 pub struct ScreenshotPlugin {
     client: ScreenshotClient,
     permission_reason: String,
+    allowed_output_dir: Option<PathBuf>,
 }
 
 impl ScreenshotPlugin {
@@ -162,6 +189,7 @@ impl ScreenshotPlugin {
         Self {
             client: ScreenshotClient::new(backend),
             permission_reason: DEFAULT_PERMISSION_REASON.to_string(),
+            allowed_output_dir: None,
         }
     }
 
@@ -169,6 +197,20 @@ impl ScreenshotPlugin {
     pub fn with_permission_reason(mut self, reason: impl Into<String>) -> Self {
         self.permission_reason = reason.into();
         self
+    }
+
+    /// Restricts `on_event("screenshot", "capture_primary", ...)` file writes to `dir`.
+    /// When unset, defaults to [`default_output_dir`].
+    pub fn with_allowed_output_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.allowed_output_dir = Some(dir.into());
+        self
+    }
+
+    /// Returns the effective directory allowed for event-triggered screenshot writes.
+    pub fn allowed_output_dir(&self) -> PathBuf {
+        self.allowed_output_dir
+            .clone()
+            .unwrap_or_else(default_output_dir)
     }
 
     /// Returns a cloneable, thread-safe client usable from sync or async threads.
@@ -216,10 +258,10 @@ impl Default for ScreenshotPlugin {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn next_temp_screenshot_path() -> PathBuf {
+fn next_temp_screenshot_path(output_dir: &Path) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
+    output_dir.join(format!(
         "draki-screenshot-{}-{seq}.png",
         std::process::id()
     ))
@@ -246,6 +288,273 @@ fn encode_base64_std(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn next_staging_path(parent: &Path) -> PathBuf {
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".draki-screenshot-tmp-{}-{seq}.png",
+        std::process::id()
+    ))
+}
+
+#[cfg(unix)]
+fn ensure_secure_output_dir(dir: &Path) -> Result<PathBuf, ScreenshotError> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let expected_uid = current_uid();
+    let create_err = match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+    {
+        Ok(()) => None,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => None,
+        Err(source) => Some(source),
+    };
+
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(source) => return Err(ScreenshotError::Io(create_err.unwrap_or(source))),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "allowed_output_dir must not be a symlink".to_string(),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "allowed_output_dir must be a directory".to_string(),
+        ));
+    }
+    if meta.uid() != expected_uid {
+        return Err(ScreenshotError::InvalidOutputPath(format!(
+            "allowed_output_dir is owned by uid {}, expected uid {expected_uid}",
+            meta.uid()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(ScreenshotError::InvalidOutputPath(format!(
+            "allowed_output_dir has group/world-writable permissions {mode:#05o}; expected owner-only access (0o700)"
+        )));
+    }
+    if mode & 0o077 != 0 {
+        let dir_fd = std::fs::File::open(dir)?;
+        let fd_meta = dir_fd.metadata()?;
+        if !fd_meta.is_dir()
+            || fd_meta.dev() != meta.dev()
+            || fd_meta.ino() != meta.ino()
+            || fd_meta.uid() != expected_uid
+            || (fd_meta.mode() & 0o022) != 0
+        {
+            return Err(ScreenshotError::InvalidOutputPath(
+                "allowed_output_dir changed during security verification".to_string(),
+            ));
+        }
+        dir_fd.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        let verified = std::fs::symlink_metadata(dir)?;
+        if verified.file_type().is_symlink()
+            || !verified.is_dir()
+            || verified.dev() != fd_meta.dev()
+            || verified.ino() != fd_meta.ino()
+            || verified.uid() != expected_uid
+            || (verified.mode() & 0o077) != 0
+        {
+            return Err(ScreenshotError::InvalidOutputPath(
+                "allowed_output_dir failed post-fchmod security verification".to_string(),
+            ));
+        }
+    }
+
+    Ok(std::fs::canonicalize(dir)?)
+}
+
+#[cfg(not(unix))]
+fn ensure_secure_output_dir(dir: &Path) -> Result<PathBuf, ScreenshotError> {
+    std::fs::create_dir_all(dir)?;
+    Ok(std::fs::canonicalize(dir)?)
+}
+
+fn resolve_and_validate_output_path(
+    allowed_dir: &Path,
+    raw_payload: &str,
+) -> Result<(PathBuf, bool), ScreenshotError> {
+    let canonical_base = ensure_secure_output_dir(allowed_dir)?;
+
+    let trimmed = raw_payload.trim();
+    if trimmed.is_empty() {
+        return Ok((next_temp_screenshot_path(&canonical_base), true));
+    }
+
+    if trimmed.chars().any(char::is_control) {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path must not contain control characters".to_string(),
+        ));
+    }
+
+    let requested = PathBuf::from(trimmed);
+    if requested
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path must not contain parent directory traversal (`..`)".to_string(),
+        ));
+    }
+
+    let has_png_extension = requested
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+    if !has_png_extension {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path must have a `.png` file extension".to_string(),
+        ));
+    }
+
+    let candidate = if requested.is_absolute() {
+        requested
+    } else {
+        canonical_base.join(&requested)
+    };
+
+    let Some(file_name) = candidate.file_name() else {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path must include a file name".to_string(),
+        ));
+    };
+    let Some(parent) = candidate.parent() else {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path must have a parent directory inside allowed_output_dir".to_string(),
+        ));
+    };
+
+    // Walk ancestors using `symlink_metadata` so dangling symlinks are detected and rejected
+    // rather than treated as missing directories.
+    let mut existing_ancestor = parent;
+    let mut missing_segments: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(existing_ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ScreenshotError::InvalidOutputPath(
+                        "output path must not traverse a symlink".to_string(),
+                    ));
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(segment) = existing_ancestor.file_name() else {
+                    return Err(ScreenshotError::InvalidOutputPath(
+                        "output path resolves outside allowed_output_dir".to_string(),
+                    ));
+                };
+                missing_segments.push(segment);
+                let Some(next) = existing_ancestor.parent() else {
+                    return Err(ScreenshotError::InvalidOutputPath(
+                        "output path resolves outside allowed_output_dir".to_string(),
+                    ));
+                };
+                existing_ancestor = next;
+            }
+            Err(source) => return Err(ScreenshotError::Io(source)),
+        }
+    }
+
+    let canonical_ancestor = std::fs::canonicalize(existing_ancestor)?;
+    if !canonical_ancestor.starts_with(&canonical_base) {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path resolves outside allowed_output_dir".to_string(),
+        ));
+    }
+
+    let mut resolved_parent = canonical_ancestor;
+    for segment in missing_segments.into_iter().rev() {
+        resolved_parent.push(segment);
+    }
+    let resolved = resolved_parent.join(file_name);
+
+    if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+        if meta.file_type().is_symlink() {
+            return Err(ScreenshotError::InvalidOutputPath(
+                "output path must not be a symlink".to_string(),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(ScreenshotError::InvalidOutputPath(
+                "output path must be a file, not a directory".to_string(),
+            ));
+        }
+    }
+
+    Ok((resolved, false))
+}
+
+fn create_new_private_file(path: &Path) -> Result<std::fs::File, ScreenshotError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts.open(path)?)
+}
+
+fn write_png_no_symlink_follow(
+    target_path: &Path,
+    is_auto: bool,
+    png_bytes: &[u8],
+) -> Result<(), ScreenshotError> {
+    if is_auto {
+        let write_result = {
+            let mut file = create_new_private_file(target_path)?;
+            file.write_all(png_bytes).and_then(|()| file.flush())
+        };
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(target_path);
+            return Err(ScreenshotError::Io(err));
+        }
+        return Ok(());
+    }
+
+    let parent = target_path.parent().ok_or_else(|| {
+        ScreenshotError::InvalidOutputPath("output path missing parent directory".to_string())
+    })?;
+    let staging_path = next_staging_path(parent);
+    let staging_write_result = {
+        let mut staging = create_new_private_file(&staging_path)?;
+        staging.write_all(png_bytes).and_then(|()| staging.flush())
+    };
+    if let Err(err) = staging_write_result {
+        let _ = std::fs::remove_file(&staging_path);
+        return Err(ScreenshotError::Io(err));
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&staging_path);
+            return Err(ScreenshotError::InvalidOutputPath(
+                "output path must not be a symlink".to_string(),
+            ));
+        }
+        if meta.is_dir() {
+            let _ = std::fs::remove_file(&staging_path);
+            return Err(ScreenshotError::InvalidOutputPath(
+                "output path must be a file, not a directory".to_string(),
+            ));
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&staging_path, target_path) {
+        let _ = std::fs::remove_file(&staging_path);
+        return Err(ScreenshotError::Io(err));
+    }
+    Ok(())
 }
 
 impl DrakiPlugin for ScreenshotPlugin {
@@ -316,15 +625,26 @@ impl DrakiPlugin for ScreenshotPlugin {
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let trimmed = plugin_event.payload.trim();
-                let target_path = if trimmed.is_empty() {
-                    next_temp_screenshot_path()
-                } else {
-                    PathBuf::from(trimmed)
+                let (target_path, is_auto) = match resolve_and_validate_output_path(
+                    &self.allowed_output_dir(),
+                    &plugin_event.payload,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        let _ = ctx
+                            .handle()
+                            .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
+                        return;
+                    }
                 };
 
-                match self.capture_primary_to_file(&target_path) {
-                    Ok(_) => match serde_json::to_string(&target_path) {
+                let write_result = self
+                    .capture_primary()
+                    .and_then(|captured| captured.to_png_bytes())
+                    .and_then(|bytes| write_png_no_symlink_follow(&target_path, is_auto, &bytes));
+
+                match write_result {
+                    Ok(()) => match serde_json::to_string(&target_path) {
                         Ok(serialized) => {
                             let _ = ctx
                                 .handle()
@@ -410,6 +730,17 @@ mod tests {
             "draki-screenshot-{label}-{}-{seq}.png",
             std::process::id()
         ))
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "draki-screenshot-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create unique temp test dir");
+        path
     }
 
     #[test]
@@ -920,6 +1251,12 @@ mod tests {
             window_images: HashMap::new(),
         });
 
+        let temp_dir = unique_temp_dir("on-event-dir");
+        scopeguard::defer! {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        }
+        let canonical_temp_dir = std::fs::canonicalize(&temp_dir).expect("canonicalize temp dir");
+
         let mut host = AppLifecycle::with_target_and_capacity(
             "SnapEvents",
             "dev.draki.snap.events",
@@ -928,19 +1265,13 @@ mod tests {
             16,
         );
         let cmd_rx = host.command_receiver();
-        host.register_plugin(ScreenshotPlugin::with_backend(backend))
-            .expect("register screenshot plugin");
+        host.register_plugin(
+            ScreenshotPlugin::with_backend(backend).with_allowed_output_dir(&temp_dir),
+        )
+        .expect("register screenshot plugin");
         host.boot().expect("boot lifecycle");
 
-        // 1. Explicit target path in a dedicated temp directory.
-        let temp_dir = std::env::temp_dir().join(format!(
-            "draki-screenshot-on-event-dir-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&temp_dir).expect("create temp capture dir");
-        scopeguard::defer! {
-            let _ = std::fs::remove_dir_all(&temp_dir);
-        }
+        // 1. Explicit target path inside the configured allowed output directory.
         let explicit_path = temp_dir.join("explicit.png");
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
@@ -959,7 +1290,7 @@ mod tests {
                 assert_eq!(kind, "captured");
                 let emitted_path: PathBuf =
                     serde_json::from_str(&payload).expect("captured payload must be JSON path");
-                assert_eq!(emitted_path, explicit_path);
+                assert_eq!(emitted_path, canonical_temp_dir.join("explicit.png"));
                 let disk_bytes =
                     std::fs::read(&emitted_path).expect("explicit PNG file must exist on disk");
                 let decoded =
@@ -971,7 +1302,31 @@ mod tests {
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
 
-        // 2. Empty/whitespace payload generates unique temp PNG paths inside temp_dir().
+        // 2. Relative filename (including uppercase `.PNG`) resolves inside allowed_output_dir cleanly.
+        for filename in ["relative-shot.png", "UPPERCASE.PNG"] {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "capture_primary",
+                filename,
+            )));
+            match cmd_rx.try_recv().expect("expected relative captured event") {
+                AppCommand::Plugin(PluginEvent {
+                    plugin,
+                    kind,
+                    payload,
+                }) => {
+                    assert_eq!(plugin, PLUGIN_NAME);
+                    assert_eq!(kind, "captured");
+                    let emitted_path: PathBuf =
+                        serde_json::from_str(&payload).expect("valid JSON PathBuf");
+                    assert_eq!(emitted_path, canonical_temp_dir.join(filename));
+                    assert!(emitted_path.exists());
+                }
+                other => panic!("expected AppCommand::Plugin, got {other:?}"),
+            }
+        }
+
+        // 3. Empty/whitespace payload generates unique PNG paths inside allowed_output_dir.
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             "capture_primary",
@@ -989,10 +1344,7 @@ mod tests {
             }
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         };
-        scopeguard::defer! {
-            let _ = std::fs::remove_file(&first_auto_path);
-        }
-        assert!(first_auto_path.starts_with(std::env::temp_dir()));
+        assert!(first_auto_path.starts_with(&canonical_temp_dir));
         let first_bytes = std::fs::read(&first_auto_path).expect("auto PNG must exist on disk");
         let first_decoded =
             image::load_from_memory_with_format(&first_bytes, image::ImageFormat::Png)
@@ -1018,16 +1370,14 @@ mod tests {
             }
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         };
-        scopeguard::defer! {
-            let _ = std::fs::remove_file(&second_auto_path);
-        }
         assert_ne!(
             first_auto_path, second_auto_path,
             "successive empty-payload captures must generate unique temp paths"
         );
+        assert!(second_auto_path.starts_with(&canonical_temp_dir));
         assert!(second_auto_path.exists());
 
-        // 3. Unrelated or non-capture_primary events must be ignored.
+        // 4. Unrelated or non-capture_primary events must be ignored.
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             "captured",
@@ -1060,6 +1410,11 @@ mod tests {
             window_images: HashMap::new(),
         });
 
+        let allowed_dir = unique_temp_dir("denied-dir");
+        scopeguard::defer! {
+            let _ = std::fs::remove_dir_all(&allowed_dir);
+        }
+
         let mut host = AppLifecycle::with_target_and_capacity(
             "SnapDenied",
             "dev.draki.snap.denied",
@@ -1068,14 +1423,13 @@ mod tests {
             8,
         );
         let cmd_rx = host.command_receiver();
-        host.register_plugin(ScreenshotPlugin::with_backend(denied_backend))
-            .expect("register screenshot plugin");
+        host.register_plugin(
+            ScreenshotPlugin::with_backend(denied_backend).with_allowed_output_dir(&allowed_dir),
+        )
+        .expect("register screenshot plugin");
         host.boot().expect("boot lifecycle");
 
-        let unused_path = unique_temp_png_path("denied");
-        scopeguard::defer! {
-            let _ = std::fs::remove_file(&unused_path);
-        }
+        let unused_path = allowed_dir.join("denied.png");
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             "capture_primary",
@@ -1098,6 +1452,182 @@ mod tests {
             !unused_path.exists(),
             "denied capture must not create an output file"
         );
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
+    }
+
+    #[test]
+    fn on_event_rejects_traversal_outside_paths_non_png_and_symlinks() {
+        let primary_img = sample_image_4x3();
+        let backend = Arc::new(MockCaptureBackend {
+            permission_granted: true,
+            monitors: vec![MonitorInfo {
+                id: 1,
+                name: "Primary".to_string(),
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 3,
+                scale_factor: 1.0,
+                is_primary: true,
+            }],
+            monitor_images: HashMap::from([(1, primary_img)]),
+            windows: Vec::new(),
+            window_images: HashMap::new(),
+        });
+
+        let root_dir = unique_temp_dir("security");
+        let allowed_dir = root_dir.join("allowed");
+        let outside_dir = root_dir.join("outside");
+        std::fs::create_dir_all(&allowed_dir).expect("create allowed dir");
+        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+        scopeguard::defer! {
+            let _ = std::fs::remove_dir_all(&root_dir);
+        }
+
+        let existing_dir_named_png = allowed_dir.join("existing_dir.png");
+        std::fs::create_dir(&existing_dir_named_png).expect("create existing_dir.png");
+
+        let plugin = ScreenshotPlugin::with_backend(backend);
+        assert_eq!(plugin.allowed_output_dir(), default_output_dir());
+        #[cfg(unix)]
+        assert!(
+            default_output_dir()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == format!("draki-screenshots-uid-{}", current_uid())),
+            "default output dir must be per-UID on Unix"
+        );
+        let plugin = plugin.with_allowed_output_dir(&allowed_dir);
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "SnapSec",
+            "dev.draki.snap.sec",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(plugin)
+            .expect("register screenshot plugin");
+        host.boot().expect("boot lifecycle");
+
+        let outside_png = outside_dir.join("escaped.png");
+        let nonexistent_external = outside_dir.join("missing_nested/deep/escaped.png");
+        let rejected_payloads = [
+            ("../outside/escaped.png".to_string(), "parent directory traversal"),
+            ("nested/../../outside/escaped.png".to_string(), "parent directory traversal"),
+            (outside_png.to_string_lossy().into_owned(), "outside allowed_output_dir"),
+            (
+                nonexistent_external.to_string_lossy().into_owned(),
+                "outside allowed_output_dir",
+            ),
+            ("existing_dir.png".to_string(), "not a directory"),
+            ("payload.txt".to_string(), ".png"),
+            ("no_extension".to_string(), ".png"),
+            ("bad\0name.png".to_string(), "control characters"),
+        ];
+
+        for (payload, expected_substr) in rejected_payloads {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "capture_primary",
+                payload.clone(),
+            )));
+            match cmd_rx.try_recv().expect("expected rejection error event") {
+                AppCommand::Plugin(PluginEvent {
+                    plugin,
+                    kind,
+                    payload: err_msg,
+                }) => {
+                    assert_eq!(plugin, PLUGIN_NAME);
+                    assert_eq!(kind, "error");
+                    assert!(
+                        err_msg.contains(expected_substr),
+                        "payload `{payload}` expected `{expected_substr}`, got `{err_msg}`"
+                    );
+                }
+                other => panic!("expected AppCommand::Plugin error, got {other:?}"),
+            }
+        }
+        assert!(!outside_png.exists(), "rejected traversal must never write outside file");
+        assert!(existing_dir_named_png.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let linked_dir = allowed_dir.join("escape_link");
+            symlink(&outside_dir, &linked_dir).expect("create symlinked dir");
+            let dangling_dir = allowed_dir.join("dangling_link");
+            symlink(outside_dir.join("missing_target"), &dangling_dir)
+                .expect("create dangling symlinked dir");
+            let linked_file = allowed_dir.join("file_link.png");
+            let target_outside = outside_dir.join("symlink_target.png");
+            std::fs::write(&target_outside, b"sentinel").expect("create target file");
+            symlink(&target_outside, &linked_file).expect("create symlinked file");
+
+            for (payload, expected_substr) in [
+                ("escape_link/pwn.png", "symlink"),
+                ("dangling_link/sub/pwn.png", "symlink"),
+                ("file_link.png", "symlink"),
+            ] {
+                host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                    PLUGIN_NAME,
+                    "capture_primary",
+                    payload,
+                )));
+                match cmd_rx.try_recv().expect("expected symlink rejection error") {
+                    AppCommand::Plugin(PluginEvent {
+                        plugin,
+                        kind,
+                        payload: err_msg,
+                    }) => {
+                        assert_eq!(plugin, PLUGIN_NAME);
+                        assert_eq!(kind, "error");
+                        assert!(
+                            err_msg.contains(expected_substr),
+                            "payload `{payload}` expected `{expected_substr}`, got `{err_msg}`"
+                        );
+                    }
+                    other => panic!("expected AppCommand::Plugin error, got {other:?}"),
+                }
+            }
+            assert!(!outside_dir.join("pwn.png").exists());
+            assert_eq!(
+                std::fs::read(&target_outside).expect("sentinel intact"),
+                b"sentinel"
+            );
+
+            // Direct write_png_no_symlink_follow refuses symlink destinations in both explicit and
+            // auto modes and removes any staging file on failure.
+            let explicit_err = write_png_no_symlink_follow(&linked_file, false, b"PNG")
+                .expect_err("explicit write must reject symlink destination");
+            assert!(matches!(
+                explicit_err,
+                ScreenshotError::InvalidOutputPath(ref msg) if msg.contains("symlink")
+            ));
+            let auto_err = write_png_no_symlink_follow(&linked_file, true, b"PNG")
+                .expect_err("auto create_new write must reject existing symlink");
+            assert!(matches!(auto_err, ScreenshotError::Io(_)));
+            assert_eq!(
+                std::fs::read(&target_outside).expect("symlink target untouched"),
+                b"sentinel"
+            );
+            let leftover_staging: Vec<_> = std::fs::read_dir(&allowed_dir)
+                .expect("read allowed dir")
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(".draki-screenshot-tmp-"))
+                })
+                .collect();
+            assert!(
+                leftover_staging.is_empty(),
+                "staging files must be cleaned up on rejection: {leftover_staging:?}"
+            );
+        }
+
         assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
     }
 }

@@ -64,16 +64,21 @@ impl TrayEventSource for ChannelTrayEventSource {
 const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 128;
 
 #[cfg(not(target_arch = "wasm32"))]
+type TrayEventHandlerFn = Arc<dyn Fn(tray_icon::TrayIconEvent) + Send + Sync + 'static>;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct NativeTrayRoutes {
     tray_routes: HashMap<String, Vec<(u64, flume::Sender<TrayEvent>)>>,
     menu_routes: HashMap<String, Vec<(u64, flume::Sender<TrayEvent>)>>,
+    tray_handlers: Vec<(u64, TrayEventHandlerFn)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct NativeTrayRouter {
     routes: Mutex<NativeTrayRoutes>,
+    next_handler_id: AtomicU64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -124,25 +129,75 @@ impl NativeTrayRouter {
         }
     }
 
+    fn add_tray_event_handler(&self, handler: TrayEventHandlerFn) -> u64 {
+        let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut guard = self
+                .routes
+                .lock()
+                .expect("native tray router mutex poisoned");
+            guard.tray_handlers.push((id, handler));
+        }
+        id
+    }
+
+    fn remove_tray_event_handler(&self, handler_id: u64) {
+        let _removed: Vec<TrayEventHandlerFn> = {
+            let mut guard = self
+                .routes
+                .lock()
+                .expect("native tray router mutex poisoned");
+            let mut removed = Vec::new();
+            let mut idx = 0;
+            while idx < guard.tray_handlers.len() {
+                if guard.tray_handlers[idx].0 == handler_id {
+                    removed.push(guard.tray_handlers.swap_remove(idx).1);
+                } else {
+                    idx += 1;
+                }
+            }
+            removed
+        };
+    }
+
+    fn register_guard(self: &Arc<Self>, handler: TrayEventHandlerFn) -> TrayEventHandlerGuard {
+        let handler_id = self.add_tray_event_handler(handler);
+        TrayEventHandlerGuard {
+            handler_id,
+            router: Arc::clone(self),
+        }
+    }
+
     fn dispatch_tray_event(&self, event: tray_icon::TrayIconEvent) -> bool {
         let tray_id = event.id().as_ref().to_owned();
-        let Some(mapped) = map_native_tray_event(&tray_id, event) else {
-            return false;
-        };
-        let targets = {
+        let (targets, handlers) = {
             let guard = self
                 .routes
                 .lock()
                 .expect("native tray router mutex poisoned");
-            guard.tray_routes.get(&tray_id).cloned()
+            let targets = guard.tray_routes.get(&tray_id).cloned().unwrap_or_default();
+            let handlers: Vec<TrayEventHandlerFn> = guard
+                .tray_handlers
+                .iter()
+                .map(|(_, handler)| Arc::clone(handler))
+                .collect();
+            (targets, handlers)
         };
-        let Some(targets) = targets else {
-            return false;
-        };
-        for (_, tx) in targets {
-            let _ = tx.try_send(mapped.clone());
+
+        let mut handled = false;
+        if !targets.is_empty()
+            && let Some(mapped) = map_native_tray_event(&tray_id, event.clone())
+        {
+            for (_, tx) in targets {
+                let _ = tx.try_send(mapped.clone());
+            }
+            handled = true;
         }
-        true
+        for handler in handlers {
+            handler(event.clone());
+            handled = true;
+        }
+        handled
     }
 
     fn dispatch_menu_event(&self, event: &muda::MenuEvent) -> bool {
@@ -164,6 +219,21 @@ impl NativeTrayRouter {
             let _ = tx.try_send(mapped.clone());
         }
         true
+    }
+}
+
+/// RAII handle that unregisters a fan-out `TrayIconEvent` listener when dropped.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "dropping the returned guard immediately unregisters the tray event handler"]
+pub struct TrayEventHandlerGuard {
+    handler_id: u64,
+    router: Arc<NativeTrayRouter>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TrayEventHandlerGuard {
+    fn drop(&mut self) {
+        self.router.remove_tray_event_handler(self.handler_id);
     }
 }
 
@@ -193,21 +263,125 @@ fn native_tray_router() -> &'static Arc<NativeTrayRouter> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct DeferredDropState {
+    owners: HashMap<u64, ThreadId>,
+    pending: HashMap<ThreadId, Vec<u64>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct DeferredDropQueue {
+    state: Mutex<DeferredDropState>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DeferredDropQueue {
+    fn record_owner(&self, handle_id: u64, owner_thread: ThreadId) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("native tray deferred drop queue mutex poisoned");
+        guard.owners.insert(handle_id, owner_thread);
+    }
+
+    fn remove_owner(&self, handle_id: u64) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("native tray deferred drop queue mutex poisoned");
+        guard.owners.remove(&handle_id);
+    }
+
+    fn enqueue_if_live(&self, owner_thread: ThreadId, handle_id: u64) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("native tray deferred drop queue mutex poisoned");
+        if guard.owners.get(&handle_id) != Some(&owner_thread) {
+            return false;
+        }
+        guard.owners.remove(&handle_id);
+        guard.pending.entry(owner_thread).or_default().push(handle_id);
+        true
+    }
+
+    fn take_for_thread(&self, thread_id: ThreadId) -> Vec<u64> {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("native tray deferred drop queue mutex poisoned");
+        guard.pending.remove(&thread_id).unwrap_or_default()
+    }
+
+    fn clear_thread(&self, thread_id: ThreadId) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("native tray deferred drop queue mutex poisoned");
+        guard.owners.retain(|_, owner| *owner != thread_id);
+        guard.pending.remove(&thread_id);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static DEFERRED_TRAY_DROPS: OnceLock<DeferredDropQueue> = OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn deferred_tray_drops() -> &'static DeferredDropQueue {
+    DEFERRED_TRAY_DROPS.get_or_init(DeferredDropQueue::default)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct MainThreadTrayStore {
+    trays: HashMap<u64, tray_icon::TrayIcon>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for MainThreadTrayStore {
+    fn drop(&mut self) {
+        self.trays.clear();
+        if let Some(queue) = DEFERRED_TRAY_DROPS.get() {
+            queue.clear_thread(std::thread::current().id());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     // `tray_icon::TrayIcon` is !Send because AppKit/GTK/Win32 tray handles are thread-affine.
     // Storing handles on the host main thread keeps `TrayPlugin: Send + 'static` without unsafe Send.
-    static MAIN_THREAD_TRAYS: RefCell<HashMap<u64, tray_icon::TrayIcon>> =
-        RefCell::new(HashMap::new());
+    static MAIN_THREAD_TRAYS: RefCell<MainThreadTrayStore> =
+        RefCell::new(MainThreadTrayStore::default());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 static NEXT_TRAY_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_deferred_drops_on_current_thread() -> usize {
+    let pending = deferred_tray_drops().take_for_thread(std::thread::current().id());
+    if pending.is_empty() {
+        return 0;
+    }
+    let removed_trays: Vec<tray_icon::TrayIcon> = MAIN_THREAD_TRAYS
+        .try_with(|store| {
+            let mut map = store.borrow_mut();
+            pending
+                .into_iter()
+                .filter_map(|handle_id| map.trays.remove(&handle_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    removed_trays.len()
+}
+
 /// Owning handle for a native desktop tray icon.
 ///
-/// Because AppKit/Win32 tray handles are main-thread-affine, `NativeTrayInstance` (and thus
-/// `TrayPlugin`) MUST be dropped on the same thread that created it so the native tray handle
-/// stored in `MAIN_THREAD_TRAYS` is released cleanly.
+/// If dropped on its owning thread, the thread-affine OS tray handle is released immediately;
+/// if dropped on a different thread, cleanup is queued safely for the owner thread instead of
+/// panicking or leaking silently.
 #[cfg(not(target_arch = "wasm32"))]
 struct NativeTrayInstance {
     handle_id: u64,
@@ -222,15 +396,16 @@ impl Drop for NativeTrayInstance {
     fn drop(&mut self) {
         self.router
             .unregister(self.handle_id, &self.tray_id, &self.menu_item_ids);
-        debug_assert_eq!(
-            std::thread::current().id(),
-            self.owner_thread,
-            "NativeTrayInstance must be dropped on the same main thread that created it"
-        );
         if std::thread::current().id() == self.owner_thread {
-            MAIN_THREAD_TRAYS.with(|store| {
-                store.borrow_mut().remove(&self.handle_id);
-            });
+            deferred_tray_drops().remove_owner(self.handle_id);
+            // Move the native tray handle out of TLS before dropping to prevent RefCell re-entrancy.
+            let _removed = MAIN_THREAD_TRAYS
+                .try_with(|store| store.borrow_mut().trays.remove(&self.handle_id))
+                .ok()
+                .flatten();
+            let _ = drain_deferred_drops_on_current_thread();
+        } else {
+            let _ = deferred_tray_drops().enqueue_if_live(self.owner_thread, self.handle_id);
         }
     }
 }
@@ -274,11 +449,26 @@ impl NativeTrayBackend {
     pub fn new() -> Self {
         Self
     }
+
+    /// Registers an additional `TrayIconEvent` fan-out handler on the shared native tray router
+    /// without overwriting existing handlers. Dropping the returned RAII guard unregisters it.
+    pub fn register_event_handler<F>(handler: F) -> TrayEventHandlerGuard
+    where
+        F: Fn(tray_icon::TrayIconEvent) + Send + Sync + 'static,
+    {
+        native_tray_router().register_guard(Arc::new(handler))
+    }
+
+    /// Releases any tray handles owned by the current thread that were dropped from other threads.
+    pub fn drain_deferred_drops() -> usize {
+        drain_deferred_drops_on_current_thread()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TrayBackend for NativeTrayBackend {
     fn create(&self, config: &TrayConfig) -> Result<CreatedTray, TrayError> {
+        let _ = drain_deferred_drops_on_current_thread();
         config.validate()?;
 
         let mut builder = tray_icon::TrayIconBuilder::new()
@@ -310,17 +500,19 @@ impl TrayBackend for NativeTrayBackend {
 
         let router = Arc::clone(native_tray_router());
         let handle_id = NEXT_TRAY_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        let owner_thread = std::thread::current().id();
         let menu_item_ids = config.collect_menu_item_ids();
         let (tx, rx) = flume::bounded(NATIVE_EVENT_CHANNEL_CAPACITY);
         router.register(handle_id, config.id.clone(), &menu_item_ids, tx);
+        deferred_tray_drops().record_owner(handle_id, owner_thread);
 
         MAIN_THREAD_TRAYS.with(|store| {
-            store.borrow_mut().insert(handle_id, tray_icon);
+            store.borrow_mut().trays.insert(handle_id, tray_icon);
         });
 
         let instance = Box::new(NativeTrayInstance {
             handle_id,
-            owner_thread: std::thread::current().id(),
+            owner_thread,
             tray_id: config.id.clone(),
             menu_item_ids,
             router,
@@ -394,8 +586,20 @@ fn build_muda_submenu(label: &str, items: &[TrayMenuItem]) -> Result<muda::Subme
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use tray_icon::dpi::PhysicalPosition;
     use tray_icon::{MouseButton, MouseButtonState, Rect, TrayIconEvent, TrayIconId};
+
+    fn make_click(id: &str, button: MouseButton) -> TrayIconEvent {
+        TrayIconEvent::Click {
+            id: TrayIconId::new(id),
+            position: PhysicalPosition::default(),
+            rect: Rect::default(),
+            button,
+            button_state: MouseButtonState::Up,
+            activation_token: None,
+        }
+    }
 
     #[test]
     fn native_tray_router_isolates_multiple_trays_preserves_unmatched_menus_and_cleans_up() {
@@ -408,18 +612,9 @@ mod tests {
         router.register(1, "tray-a".to_string(), &menu_a, tx_a);
         router.register(2, "tray-b".to_string(), &menu_b, tx_b);
 
-        let click = |id: &str, button: MouseButton| TrayIconEvent::Click {
-            id: TrayIconId::new(id),
-            position: PhysicalPosition::default(),
-            rect: Rect::default(),
-            button,
-            button_state: MouseButtonState::Up,
-            activation_token: None,
-        };
-
-        assert!(router.dispatch_tray_event(click("tray-a", MouseButton::Left)));
-        assert!(router.dispatch_tray_event(click("tray-b", MouseButton::Right)));
-        assert!(!router.dispatch_tray_event(click("other-tray", MouseButton::Left)));
+        assert!(router.dispatch_tray_event(make_click("tray-a", MouseButton::Left)));
+        assert!(router.dispatch_tray_event(make_click("tray-b", MouseButton::Right)));
+        assert!(!router.dispatch_tray_event(make_click("other-tray", MouseButton::Left)));
 
         assert!(router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("open"),
@@ -427,7 +622,6 @@ mod tests {
         assert!(router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("sync"),
         }));
-        // Unregistered native app menu ID returns false so chained handlers still receive it.
         assert!(!router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("app-about"),
         }));
@@ -450,13 +644,155 @@ mod tests {
         );
         assert_eq!(rx_b.try_recv(), Err(flume::TryRecvError::Empty));
 
-        // Unregister tray-a; its routes disappear while tray-b stays intact.
         router.unregister(1, "tray-a", &menu_a);
-        assert!(!router.dispatch_tray_event(click("tray-a", MouseButton::Left)));
+        assert!(!router.dispatch_tray_event(make_click("tray-a", MouseButton::Left)));
         assert!(!router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("open"),
         }));
-        assert!(router.dispatch_tray_event(click("tray-b", MouseButton::Left)));
+        assert!(router.dispatch_tray_event(make_click("tray-b", MouseButton::Left)));
         assert_eq!(rx_b.try_recv(), Ok(TrayEvent::LeftClick));
+    }
+
+    #[test]
+    fn tray_event_handler_guards_fan_out_unregister_on_drop_and_drop_outside_router_lock() {
+        struct ReentrantDropProbe {
+            router: Arc<NativeTrayRouter>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for ReentrantDropProbe {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                // Re-acquiring the router mutex during handler drop proves removal drops
+                // the closure after releasing the lock.
+                let _ = self.router.dispatch_menu_event(&muda::MenuEvent {
+                    id: muda::MenuId::new("probe"),
+                });
+            }
+        }
+
+        let router = Arc::new(NativeTrayRouter::default());
+        let first_hits = Arc::new(AtomicUsize::new(0));
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let probe_drops = Arc::new(AtomicUsize::new(0));
+
+        let hits1 = Arc::clone(&first_hits);
+        let router_reentrant = Arc::clone(&router);
+        let probe = ReentrantDropProbe {
+            router: Arc::clone(&router),
+            drops: Arc::clone(&probe_drops),
+        };
+        let guard1 = router.register_guard(Arc::new(move |ev| {
+            let _ = &probe;
+            hits1.fetch_add(1, Ordering::SeqCst);
+            let _ = router_reentrant.dispatch_menu_event(&muda::MenuEvent {
+                id: muda::MenuId::new(ev.id().as_ref()),
+            });
+        }));
+
+        let hits2 = Arc::clone(&second_hits);
+        let guard2 = router.register_guard(Arc::new(move |_| {
+            hits2.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        assert!(router.dispatch_tray_event(make_click("external-tray", MouseButton::Left)));
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(probe_drops.load(Ordering::SeqCst), 0);
+
+        drop(guard1);
+        assert_eq!(probe_drops.load(Ordering::SeqCst), 1);
+        assert!(router.dispatch_tray_event(make_click("external-tray", MouseButton::Right)));
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 2);
+
+        drop(guard2);
+        assert!(!router.dispatch_tray_event(make_click("external-tray", MouseButton::Left)));
+    }
+
+    #[test]
+    fn deferred_drop_queue_tracks_live_owners_prevents_dead_thread_leaks_and_drains_once() {
+        let queue = DeferredDropQueue::default();
+        let owner = std::thread::current().id();
+        let other = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .expect("spawn helper thread");
+
+        queue.record_owner(1, owner);
+        queue.record_owner(2, owner);
+        queue.record_owner(3, other);
+
+        // Same-thread removal clears ownership so later cross-thread enqueue is ignored.
+        queue.remove_owner(1);
+        assert!(!queue.enqueue_if_live(owner, 1));
+
+        // Live cross-thread enqueue succeeds once and is rejected on duplicate enqueue.
+        assert!(queue.enqueue_if_live(owner, 2));
+        assert!(!queue.enqueue_if_live(owner, 2));
+        assert_eq!(queue.take_for_thread(owner), vec![2]);
+        assert!(queue.take_for_thread(owner).is_empty());
+
+        // Clearing a dead thread removes its owners so late drops do not leak into pending.
+        queue.clear_thread(other);
+        assert!(!queue.enqueue_if_live(other, 3));
+        assert!(queue.take_for_thread(other).is_empty());
+    }
+
+    #[test]
+    fn native_tray_instance_handles_same_thread_and_cross_thread_drops_cleanly() {
+        // Run on a dedicated owner thread so DEFERRED_TRAY_DROPS entries are isolated from parallel tests.
+        std::thread::spawn(|| {
+            struct ThreadQueueCleanup(ThreadId);
+            impl Drop for ThreadQueueCleanup {
+                fn drop(&mut self) {
+                    deferred_tray_drops().clear_thread(self.0);
+                }
+            }
+
+            let owner_thread = std::thread::current().id();
+            let _cleanup = ThreadQueueCleanup(owner_thread);
+            let router = Arc::new(NativeTrayRouter::default());
+            let menu_ids = HashSet::from(["quit".to_string()]);
+
+            // 1. Same-thread drop removes owner immediately without enqueueing deferred work.
+            let same_id = NEXT_TRAY_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+            let (tx_same, _rx_same) = flume::bounded(2);
+            router.register(same_id, "same-thread-tray".to_string(), &menu_ids, tx_same);
+            deferred_tray_drops().record_owner(same_id, owner_thread);
+            let same_instance = NativeTrayInstance {
+                handle_id: same_id,
+                owner_thread,
+                tray_id: "same-thread-tray".to_string(),
+                menu_item_ids: menu_ids.clone(),
+                router: Arc::clone(&router),
+            };
+            drop(same_instance);
+            assert!(!router.dispatch_tray_event(make_click("same-thread-tray", MouseButton::Left)));
+            assert!(deferred_tray_drops().take_for_thread(owner_thread).is_empty());
+
+            // 2. Cross-thread drop unregisters routes immediately and queues exact handle_id for owner.
+            let cross_id = NEXT_TRAY_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+            let (tx_cross, _rx_cross) = flume::bounded(2);
+            router.register(cross_id, "cross-thread-tray".to_string(), &menu_ids, tx_cross);
+            deferred_tray_drops().record_owner(cross_id, owner_thread);
+            let cross_instance = NativeTrayInstance {
+                handle_id: cross_id,
+                owner_thread,
+                tray_id: "cross-thread-tray".to_string(),
+                menu_item_ids: menu_ids,
+                router: Arc::clone(&router),
+            };
+            std::thread::spawn(move || drop(cross_instance))
+                .join()
+                .expect("cross-thread drop must not panic");
+
+            assert!(!router.dispatch_tray_event(make_click("cross-thread-tray", MouseButton::Left)));
+            assert_eq!(
+                deferred_tray_drops().take_for_thread(owner_thread),
+                vec![cross_id]
+            );
+            assert!(deferred_tray_drops().take_for_thread(owner_thread).is_empty());
+        })
+        .join()
+        .expect("owner thread test must not panic");
     }
 }

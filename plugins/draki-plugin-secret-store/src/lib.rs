@@ -5,10 +5,11 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
-    ALL_ENGINES, ALL_TARGETS, DrakiPlugin, EngineKind, PluginBundleMetadata, TargetPlatform,
+    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, PluginBundleMetadata,
+    SystemEvent, TargetPlatform,
 };
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Canonical plugin name registered in [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "secret-store";
@@ -594,6 +595,7 @@ impl<B: SecretBackend> SecretStore<B> {
 pub struct SecretStorePlugin<B: SecretBackend = OsKeyringBackend> {
     store: SecretStore<B>,
     keychain_access_group: Option<String>,
+    allow_event_get: bool,
 }
 
 impl SecretStorePlugin<OsKeyringBackend> {
@@ -618,6 +620,7 @@ impl<B: SecretBackend> SecretStorePlugin<B> {
         Self {
             store,
             keychain_access_group: None,
+            allow_event_get: false,
         }
     }
 
@@ -634,9 +637,243 @@ impl<B: SecretBackend> SecretStorePlugin<B> {
         Ok(self)
     }
 
+    /// Controls whether `on_event("secret-store", "get", ...)` is permitted to broadcast plaintext
+    /// secrets over [`SystemEvent::Plugin`]. Defaults to `false`; prefer calling
+    /// [`SecretStore::get`] directly unless broadcast event retrieval is explicitly required.
+    pub fn with_allow_event_get(mut self, allow: bool) -> Self {
+        self.allow_event_get = allow;
+        self
+    }
+
+    pub fn allows_event_get(&self) -> bool {
+        self.allow_event_get
+    }
+
     pub fn store(&self) -> &SecretStore<B> {
         &self.store
     }
+}
+
+fn json_escape_inner(raw: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(raw.len()));
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut *out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn encode_json_string(raw: &str) -> Zeroizing<String> {
+    let inner = json_escape_inner(raw);
+    let mut out = Zeroizing::new(String::with_capacity(inner.len() + 2));
+    out.push('"');
+    out.push_str(&inner);
+    out.push('"');
+    out
+}
+
+struct JsonCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        let trimmed = self.rest().trim_start_matches([' ', '\t', '\r', '\n']);
+        self.pos = self.src.len() - trimmed.len();
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn consume_char(&mut self, expected: char) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += expected.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let rest = self.rest();
+        if rest.len() < 4 || !rest.is_char_boundary(4) {
+            return None;
+        }
+        let hex = &rest[..4];
+        let val = u16::from_str_radix(hex, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<Zeroizing<String>> {
+        self.skip_ws();
+        if !self.consume_char('"') {
+            return None;
+        }
+        let mut out = Zeroizing::new(String::new());
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => match self.next_char()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if !self.consume_char('\\') || !self.consume_char('u') {
+                                return None;
+                            }
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let combined = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10)
+                                    | (u32::from(low) - 0xDC00));
+                            out.push(char::from_u32(combined)?);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(u32::from(code))?);
+                        }
+                    }
+                    _ => return None,
+                },
+                c if (c as u32) < 0x20 => return None,
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    fn parse_string_object(&mut self) -> Option<BTreeMap<String, Zeroizing<String>>> {
+        self.skip_ws();
+        if !self.consume_char('{') {
+            return None;
+        }
+        let mut fields: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+        self.skip_ws();
+        if self.consume_char('}') {
+            self.skip_ws();
+            return self.rest().is_empty().then_some(fields);
+        }
+        loop {
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if !self.consume_char(':') {
+                return None;
+            }
+            let value = self.parse_string()?;
+            if fields.insert((*key).clone(), value).is_some() {
+                return None;
+            }
+            self.skip_ws();
+            if self.consume_char(',') {
+                continue;
+            }
+            if self.consume_char('}') {
+                self.skip_ws();
+                return self.rest().is_empty().then_some(fields);
+            }
+            return None;
+        }
+    }
+}
+
+fn parse_key_payload(payload: &str) -> Result<String, &'static str> {
+    let trimmed = payload.trim();
+    if trimmed.starts_with('{') {
+        let mut fields = JsonCursor::new(trimmed)
+            .parse_string_object()
+            .ok_or("invalid secret-store payload: expected JSON object with string `key` field")?;
+        return fields
+            .remove("key")
+            .map(|k| (*k).clone())
+            .ok_or("invalid secret-store payload: missing required `key` field");
+    }
+    if trimmed.starts_with('"') {
+        let mut cursor = JsonCursor::new(trimmed);
+        let parsed = cursor
+            .parse_string()
+            .ok_or("invalid secret-store key JSON string")?;
+        cursor.skip_ws();
+        if !cursor.rest().is_empty() {
+            return Err("invalid secret-store key JSON string");
+        }
+        return Ok((*parsed).clone());
+    }
+    Ok(payload.to_string())
+}
+
+fn parse_set_payload(payload: &str) -> Result<(String, SecretValue), &'static str> {
+    let mut fields = JsonCursor::new(payload).parse_string_object().ok_or(
+        "invalid secret-store `set` payload: expected JSON object with string `key` and `value` fields",
+    )?;
+    let key = fields
+        .remove("key")
+        .map(|k| (*k).clone())
+        .ok_or("invalid secret-store `set` payload: missing required `key` field")?;
+    let value = fields
+        .remove("value")
+        .ok_or("invalid secret-store `set` payload: missing required `value` field")?;
+    Ok((key, SecretValue::new(value.as_str())))
+}
+
+fn sanitize_error_message(message: &str, secret: Option<&SecretValue>) -> String {
+    let Some(value) = secret else {
+        return message.to_string();
+    };
+    if value.is_empty() {
+        return message.to_string();
+    }
+    let raw = value.expose();
+    let mut sanitized = message.replace(raw, REDACTED_TEXT);
+    let debug_escaped = Zeroizing::new(raw.escape_debug().to_string());
+    if !debug_escaped.is_empty() && debug_escaped.as_str() != raw {
+        sanitized = sanitized.replace(debug_escaped.as_str(), REDACTED_TEXT);
+    }
+    let json_escaped = json_escape_inner(raw);
+    if !json_escaped.is_empty()
+        && json_escaped.as_str() != raw
+        && json_escaped.as_str() != debug_escaped.as_str()
+    {
+        sanitized = sanitized.replace(json_escaped.as_str(), REDACTED_TEXT);
+    }
+    sanitized
 }
 
 impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
@@ -660,11 +897,124 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
         }
         meta
     }
+
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let SystemEvent::Plugin(plugin_event) = event else {
+            return;
+        };
+        if plugin_event.plugin != PLUGIN_NAME {
+            return;
+        }
+
+        match plugin_event.kind.as_str() {
+            "has" => match parse_key_payload(&plugin_event.payload) {
+                Ok(key) => match self.store.exists(&key) {
+                    Ok(exists) => {
+                        let _ = ctx.handle().emit_plugin_event(
+                            PLUGIN_NAME,
+                            "has_result",
+                            if exists { "true" } else { "false" },
+                        );
+                    }
+                    Err(err) => {
+                        let _ = ctx.handle().emit_plugin_event(
+                            PLUGIN_NAME,
+                            "error",
+                            sanitize_error_message(&err.to_string(), None),
+                        );
+                    }
+                },
+                Err(reason) => {
+                    let _ = ctx
+                        .handle()
+                        .emit_plugin_event(PLUGIN_NAME, "error", reason);
+                }
+            },
+            "get" => {
+                if !self.allow_event_get {
+                    let _ = ctx.handle().emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        "secret-store `get` over broadcast plugin events is disabled; use SecretStore::get() directly or enable via with_allow_event_get(true)",
+                    );
+                    return;
+                }
+                match parse_key_payload(&plugin_event.payload) {
+                    Ok(key) => match self.store.get(&key) {
+                        Ok(secret) => {
+                            let encoded = encode_json_string(secret.expose());
+                            let _ = ctx.handle().emit_plugin_event(
+                                PLUGIN_NAME,
+                                "get_result",
+                                encoded.as_str(),
+                            );
+                        }
+                        Err(err) => {
+                            let _ = ctx.handle().emit_plugin_event(
+                                PLUGIN_NAME,
+                                "error",
+                                sanitize_error_message(&err.to_string(), None),
+                            );
+                        }
+                    },
+                    Err(reason) => {
+                        let _ = ctx
+                            .handle()
+                            .emit_plugin_event(PLUGIN_NAME, "error", reason);
+                    }
+                }
+            }
+            "set" => match parse_set_payload(&plugin_event.payload) {
+                Ok((key, secret)) => match self.store.set(&key, secret.clone()) {
+                    Ok(()) => {
+                        let _ = ctx
+                            .handle()
+                            .emit_plugin_event(PLUGIN_NAME, "set_result", "true");
+                    }
+                    Err(err) => {
+                        let sanitized = sanitize_error_message(&err.to_string(), Some(&secret));
+                        let _ = ctx
+                            .handle()
+                            .emit_plugin_event(PLUGIN_NAME, "error", sanitized);
+                    }
+                },
+                Err(reason) => {
+                    let _ = ctx
+                        .handle()
+                        .emit_plugin_event(PLUGIN_NAME, "error", reason);
+                }
+            },
+            "delete" => match parse_key_payload(&plugin_event.payload) {
+                Ok(key) => match self.store.delete(&key) {
+                    Ok(()) => {
+                        let _ = ctx
+                            .handle()
+                            .emit_plugin_event(PLUGIN_NAME, "delete_result", "true");
+                    }
+                    Err(err) => {
+                        let _ = ctx.handle().emit_plugin_event(
+                            PLUGIN_NAME,
+                            "error",
+                            sanitize_error_message(&err.to_string(), None),
+                        );
+                    }
+                },
+                Err(reason) => {
+                    let _ = ctx
+                        .handle()
+                        .emit_plugin_event(PLUGIN_NAME, "error", reason);
+                }
+            },
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use draki_runtime::{AppLifecycle, EngineKind};
+    use draki_runtime::{
+        AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, PluginEvent,
+    };
 
     use super::*;
 
@@ -1030,5 +1380,326 @@ mod tests {
                 key: "token".to_string(),
             }
         );
+    }
+
+    struct SecretLeakingErrorBackend;
+
+    impl SecretBackend for SecretLeakingErrorBackend {
+        fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+            Err(SecretStoreError::NotFound {
+                service: service.to_string(),
+                key: key.to_string(),
+            })
+        }
+
+        fn set(
+            &self,
+            _service: &str,
+            _key: &str,
+            value: &SecretValue,
+        ) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::BackendFailed {
+                operation: "set",
+                message: format!("rejected credential value `{}`", value.expose()),
+            })
+        }
+
+        fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::NotFound {
+                service: service.to_string(),
+                key: key.to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn on_event_handles_has_set_get_opt_in_delete_and_ignores_unrelated_or_reply_events() {
+        let backend = Arc::new(InMemorySecretBackend::new());
+        let mut default_host = AppLifecycle::with_target_and_capacity(
+            "SecretDefaultGetDisabled",
+            "dev.draki.secret.default",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        );
+        let default_rx = default_host.command_receiver();
+        let default_plugin = SecretStorePlugin::with_backend(
+            "dev.draki.secret.default",
+            Arc::clone(&backend),
+        )
+        .expect("create default secret-store plugin");
+        assert!(!default_plugin.allows_event_get());
+        default_plugin
+            .store()
+            .set("private_key", "never-broadcast")
+            .unwrap();
+        default_host
+            .register_plugin(default_plugin)
+            .expect("register default plugin");
+        default_host.boot().expect("boot default lifecycle");
+
+        // Broadcast `get` is denied by default so secrets are not exposed to arbitrary listeners.
+        default_host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "get",
+            "private_key",
+        )));
+        assert_eq!(
+            default_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "error",
+                "secret-store `get` over broadcast plugin events is disabled; use SecretStore::get() directly or enable via with_allow_event_get(true)"
+            ))
+        );
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "SecretEvents",
+            "dev.draki.secret.events",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+        let plugin = SecretStorePlugin::with_backend(
+            "dev.draki.secret.events",
+            Arc::clone(&backend),
+        )
+        .expect("create secret-store plugin")
+        .with_allow_event_get(true);
+        assert!(plugin.allows_event_get());
+        host.register_plugin(plugin).expect("register plugin");
+        host.boot().expect("boot lifecycle");
+
+        // 1. `has` returns false before secret exists.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "has",
+            "api_token",
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "has_result", "false"))
+        );
+
+        // 2. `set` decodes literal spec JSON escapes, persists exact raw value, and never echoes it.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set",
+            r#"{"key":"api_token","value":"tok-\"line1\"\n\\end"}"#,
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "set_result", "true"))
+        );
+        assert_eq!(
+            backend
+                .get("dev.draki.secret.events", "api_token")
+                .expect("secret must be persisted in backend")
+                .expose(),
+            "tok-\"line1\"\n\\end"
+        );
+
+        // 3. `has` accepts JSON object or JSON string payloads and returns true.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "has",
+            r#"{"key":"api_token"}"#,
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "has_result", "true"))
+        );
+
+        // 4. Opt-in `get` returns exact RFC 8259 JSON-escaped string literal.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "get",
+            r#""api_token""#,
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "get_result",
+                r#""tok-\"line1\"\n\\end""#
+            ))
+        );
+
+        // 5. `delete` removes the secret from the backend and subsequent `has` / `get` reflect removal.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "delete",
+            "api_token",
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "delete_result", "true"))
+        );
+        assert!(matches!(
+            backend.get("dev.draki.secret.events", "api_token"),
+            Err(SecretStoreError::NotFound { .. })
+        ));
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "has",
+            "api_token",
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "has_result", "false"))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "get",
+            "api_token",
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "error",
+                "secret `api_token` was not found in service `dev.draki.secret.events`"
+            ))
+        );
+
+        // 6. Reply events, unknown commands, and other plugins are ignored cleanly.
+        for (plugin, kind) in [
+            (PLUGIN_NAME, "has_result"),
+            (PLUGIN_NAME, "get_result"),
+            (PLUGIN_NAME, "set_result"),
+            (PLUGIN_NAME, "delete_result"),
+            (PLUGIN_NAME, "error"),
+            (PLUGIN_NAME, "unknown_op"),
+            ("other-plugin", "get"),
+        ] {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                plugin,
+                kind,
+                "api_token",
+            )));
+        }
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
+    }
+
+    #[test]
+    fn on_event_redacts_raw_debug_and_json_escaped_secrets_and_validates_json_cursor() {
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "SecretRedact",
+            "dev.draki.secret.redact",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+        let plugin =
+            SecretStorePlugin::with_backend("dev.draki.secret.redact", SecretLeakingErrorBackend)
+                .expect("create plugin");
+        host.register_plugin(plugin).expect("register plugin");
+        host.boot().expect("boot lifecycle");
+
+        let sensitive = "ultra-secret-password-9999";
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set",
+            format!(r#"{{"key":"token","value":"{sensitive}"}}"#),
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "error",
+                "secret backend failed during `set`: rejected credential value `[REDACTED]`"
+            ))
+        );
+
+        // Debug-escaped and JSON-escaped secret forms are also redacted; empty secret is a no-op.
+        let multiline_secret = SecretValue::new("line1\n\"quoted\"\\tail");
+        let debug_leaked = format!("backend err: {:?}", multiline_secret.expose());
+        let sanitized_debug = sanitize_error_message(&debug_leaked, Some(&multiline_secret));
+        assert_eq!(sanitized_debug, "backend err: \"[REDACTED]\"");
+        let json_leaked = r#"failed value=line1\n\"quoted\"\\tail"#;
+        let sanitized_json = sanitize_error_message(json_leaked, Some(&multiline_secret));
+        assert_eq!(sanitized_json, "failed value=[REDACTED]");
+        assert_eq!(
+            sanitize_error_message("keep message intact", Some(&SecretValue::new(""))),
+            "keep message intact"
+        );
+
+        // Malformed `set` payload emits exact parse error without echoing secret text.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set",
+            format!(r#"{{"key":"token","value":"{sensitive}"#),
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "error",
+                "invalid secret-store `set` payload: expected JSON object with string `key` and `value` fields"
+            ))
+        );
+
+        // Missing `value` field and invalid whitespace key emit exact reasons.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set",
+            r#"{"key":"token"}"#,
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "error",
+                "invalid secret-store `set` payload: missing required `value` field"
+            ))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "delete",
+            " bad_key ",
+        )));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "error",
+                "invalid secret key: must not have leading or trailing whitespace"
+            ))
+        );
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+        // JsonCursor Unicode escapes, surrogate pairs, and strict rejection boundaries.
+        assert_eq!(
+            JsonCursor::new(r#""\u0041\uD83D\uDE00\/\b\f\t\r\n""#)
+                .parse_string()
+                .as_deref()
+                .map(String::as_str),
+            Some("A\u{1F600}/\u{0008}\u{000c}\t\r\n")
+        );
+        for malformed in [
+            r#""\uD83D""#,         // lone high surrogate
+            r#""\uDE00""#,         // lone low surrogate
+            r#""\uD83D\u0041""#,   // high surrogate followed by non-low
+            "\"\\u\u{1F600}\"",    // multi-byte UTF-8 after \u (char boundary check)
+            "\"raw\nnewline\"",    // unescaped control char
+            "\"raw\0nul\"",        // unescaped NUL
+            r#""\q""#,             // unknown escape
+        ] {
+            assert!(
+                JsonCursor::new(malformed).parse_string().is_none(),
+                "malformed JSON string `{malformed:?}` must be rejected"
+            );
+        }
+        assert!(JsonCursor::new(r#"{"key":"a","key":"b"}"#).parse_string_object().is_none());
+        assert!(JsonCursor::new(r#"{"key":"a"} trailing"#).parse_string_object().is_none());
+        assert!(parse_key_payload(r#"{"other":"x"}"#).is_err());
+        assert!(parse_key_payload(r#""k" extra"#).is_err());
+        assert!(parse_set_payload(r#"{"value":"only-val"}"#).is_err());
     }
 }

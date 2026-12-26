@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use backend::NativeTrayBackend;
+pub use backend::{NativeTrayBackend, TrayEventHandlerGuard};
 pub use backend::{
     ChannelTrayEventSource, CreatedTray, TrayBackend, TrayEventSource, TrayInstance,
 };

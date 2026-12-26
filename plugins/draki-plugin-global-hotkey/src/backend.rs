@@ -4,6 +4,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::ThreadId;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use crate::shortcut::{KeyCode, Shortcut, ShortcutModifiers};
@@ -311,6 +315,88 @@ mod wasm_keydown {
 const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnregisterRoute {
+    SameThread,
+    DeferredCrossThread,
+    NotFound,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct HotkeyThreadRegistryState {
+    owners: HashMap<u32, ThreadId>,
+    pending_unregisters: HashMap<ThreadId, Vec<u32>>,
+}
+
+/// Tracks which OS thread registered each native hotkey so cross-thread unregisters and drops
+/// queue deferred cleanup for the owning thread instead of failing with `NotRegistered` and leaking.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct HotkeyThreadRegistry {
+    state: Mutex<HotkeyThreadRegistryState>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HotkeyThreadRegistry {
+    fn record_owner(&self, native_id: u32, owner: ThreadId) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("hotkey thread registry mutex poisoned");
+        guard.owners.insert(native_id, owner);
+    }
+
+    fn classify_unregister(&self, native_id: u32, caller: ThreadId) -> UnregisterRoute {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("hotkey thread registry mutex poisoned");
+        let Some(owner) = guard.owners.remove(&native_id) else {
+            return UnregisterRoute::NotFound;
+        };
+        if owner == caller {
+            return UnregisterRoute::SameThread;
+        }
+        guard
+            .pending_unregisters
+            .entry(owner)
+            .or_default()
+            .push(native_id);
+        UnregisterRoute::DeferredCrossThread
+    }
+
+    fn take_pending_for(&self, owner: ThreadId) -> Vec<u32> {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("hotkey thread registry mutex poisoned");
+        guard.pending_unregisters.remove(&owner).unwrap_or_default()
+    }
+
+    fn clear_owner_entries(&self, ids: &[u32], owner: ThreadId) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("hotkey thread registry mutex poisoned");
+        for id in ids {
+            if guard.owners.get(id) == Some(&owner) {
+                guard.owners.remove(id);
+            }
+        }
+        guard.pending_unregisters.remove(&owner);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static HOTKEY_THREAD_REGISTRY: OnceLock<HotkeyThreadRegistry> = OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hotkey_thread_registry() -> &'static HotkeyThreadRegistry {
+    HOTKEY_THREAD_REGISTRY.get_or_init(HotkeyThreadRegistry::default)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct MainThreadHotkeyState {
     manager: Option<global_hotkey::GlobalHotKeyManager>,
     registered: HashMap<u32, global_hotkey::hotkey::HotKey>,
@@ -337,6 +423,33 @@ impl MainThreadHotkeyState {
         }
         Ok(self.manager.as_ref().expect("manager initialized above"))
     }
+
+    fn release_ids(&mut self, ids: &[u32]) -> usize {
+        let mut released = 0;
+        for id in ids {
+            if let Some(native) = self.registered.remove(id) {
+                if let Some(manager) = &self.manager {
+                    let _ = manager.unregister(native);
+                }
+                released += 1;
+            }
+        }
+        if self.registered.is_empty() {
+            self.manager = None;
+        }
+        released
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for MainThreadHotkeyState {
+    fn drop(&mut self) {
+        let ids: Vec<u32> = self.registered.keys().copied().collect();
+        let _ = self.release_ids(&ids);
+        if let Some(registry) = HOTKEY_THREAD_REGISTRY.get() {
+            registry.clear_owner_entries(&ids, std::thread::current().id());
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -345,6 +458,17 @@ thread_local! {
     // Keeping it in thread-local storage ensures `NativeHotkeyBackend` stays Send + Sync cleanly.
     static MAIN_THREAD_HOTKEYS: RefCell<MainThreadHotkeyState> =
         RefCell::new(MainThreadHotkeyState::new());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_pending_on_current_thread() -> usize {
+    let pending = hotkey_thread_registry().take_pending_for(std::thread::current().id());
+    if pending.is_empty() {
+        return 0;
+    }
+    MAIN_THREAD_HOTKEYS
+        .try_with(|cell| cell.borrow_mut().release_ids(&pending))
+        .unwrap_or(0)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -388,11 +512,17 @@ impl NativeHotkeyBackend {
     pub fn new() -> Self {
         Self
     }
+
+    /// Unregisters any hotkeys owned by the current thread that were released from other threads.
+    pub fn drain_deferred_unregisters() -> usize {
+        drain_pending_on_current_thread()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl HotkeyBackend for NativeHotkeyBackend {
     fn register(&self, shortcut: &Shortcut) -> Result<u32, HotkeyError> {
+        let _ = drain_pending_on_current_thread();
         let native = crate::shortcut::to_native_hotkey(*shortcut);
         let native_id = native.id();
         MAIN_THREAD_HOTKEYS.with(|cell| {
@@ -411,37 +541,163 @@ impl HotkeyBackend for NativeHotkeyBackend {
                 });
             }
             state.registered.insert(native_id, native);
-            Ok(native_id)
-        })
+            Ok(())
+        })?;
+        hotkey_thread_registry().record_owner(native_id, std::thread::current().id());
+        Ok(native_id)
     }
 
     fn unregister(&self, native_id: u32) -> Result<(), HotkeyError> {
-        MAIN_THREAD_HOTKEYS.with(|cell| {
-            let mut state = cell.borrow_mut();
-            let Some(&native) = state.registered.get(&native_id) else {
-                return Err(HotkeyError::NotRegistered {
-                    id: native_id.to_string(),
+        let _ = drain_pending_on_current_thread();
+        let caller = std::thread::current().id();
+        match hotkey_thread_registry().classify_unregister(native_id, caller) {
+            UnregisterRoute::DeferredCrossThread => Ok(()),
+            UnregisterRoute::NotFound => Err(HotkeyError::NotRegistered {
+                id: native_id.to_string(),
+            }),
+            UnregisterRoute::SameThread => {
+                let unreg_result = MAIN_THREAD_HOTKEYS.try_with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    let Some(&native) = state.registered.get(&native_id) else {
+                        return Err(HotkeyError::NotRegistered {
+                            id: native_id.to_string(),
+                        });
+                    };
+                    if let Some(manager) = &state.manager {
+                        manager.unregister(native).map_err(|err| {
+                            HotkeyError::RegistrationFailed {
+                                shortcut: native.to_string(),
+                                message: err.to_string(),
+                            }
+                        })?;
+                    }
+                    state.registered.remove(&native_id);
+                    if state.registered.is_empty() {
+                        state.manager = None;
+                    }
+                    Ok(())
                 });
-            };
-            if let Some(manager) = &state.manager {
-                manager
-                    .unregister(native)
-                    .map_err(|err| HotkeyError::RegistrationFailed {
-                        shortcut: native.to_string(),
-                        message: err.to_string(),
-                    })?;
+                match unreg_result {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => {
+                        if matches!(err, HotkeyError::RegistrationFailed { .. }) {
+                            hotkey_thread_registry().record_owner(native_id, caller);
+                        }
+                        Err(err)
+                    }
+                    Err(_) => Ok(()),
+                }
             }
-            state.registered.remove(&native_id);
-            if state.registered.is_empty() {
-                state.manager = None;
-            }
-            Ok(())
-        })
+        }
     }
 
     fn event_source(&self) -> Box<dyn HotkeyEventSource> {
         Box::new(NativeHotkeyEventSource {
             poll_interval: NATIVE_POLL_INTERVAL,
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use draki_runtime::TargetPlatform;
+    use std::sync::Arc;
+
+    #[test]
+    fn hotkey_registry_atomically_routes_same_thread_defers_cross_thread_and_isolates_clear() {
+        let registry = Arc::new(HotkeyThreadRegistry::default());
+        let owner = std::thread::current().id();
+        registry.record_owner(10, owner);
+        registry.record_owner(20, owner);
+        registry.record_owner(30, owner);
+
+        // Same-thread classify atomically removes ownership so a duplicate call sees NotFound.
+        assert_eq!(
+            registry.classify_unregister(10, owner),
+            UnregisterRoute::SameThread
+        );
+        assert_eq!(
+            registry.classify_unregister(10, owner),
+            UnregisterRoute::NotFound
+        );
+        assert!(registry.take_pending_for(owner).is_empty());
+
+        // Cross-thread unregister from a worker thread queues deferred cleanup only for `owner`,
+        // and re-registering ID 30 on the worker must survive `clear_owner_entries` for `owner`.
+        let reg_worker = Arc::clone(&registry);
+        let (worker_id, worker_results) = std::thread::spawn(move || {
+            let worker = std::thread::current().id();
+            let first = reg_worker.classify_unregister(20, worker);
+            let second = reg_worker.classify_unregister(20, worker);
+            let unknown = reg_worker.classify_unregister(999, worker);
+            reg_worker.record_owner(30, worker);
+            assert!(reg_worker.take_pending_for(worker).is_empty());
+            (worker, (first, second, unknown))
+        })
+        .join()
+        .expect("worker thread must not panic");
+
+        assert_eq!(
+            worker_results,
+            (
+                UnregisterRoute::DeferredCrossThread,
+                UnregisterRoute::NotFound,
+                UnregisterRoute::NotFound,
+            )
+        );
+        assert_eq!(registry.take_pending_for(owner), vec![20]);
+        assert!(registry.take_pending_for(owner).is_empty());
+
+        // Clearing `owner`'s entries removes live `owner`-owned IDs and pending deferred entries
+        // for `owner`, while preserving ID 30 re-registered under `worker_id`.
+        registry.record_owner(40, owner);
+        registry.record_owner(50, owner);
+        let reg_defer = Arc::clone(&registry);
+        std::thread::spawn(move || {
+            assert_eq!(
+                reg_defer.classify_unregister(50, std::thread::current().id()),
+                UnregisterRoute::DeferredCrossThread
+            );
+        })
+        .join()
+        .expect("defer helper thread must not panic");
+
+        registry.clear_owner_entries(&[30, 40], owner);
+        assert_eq!(
+            registry.classify_unregister(40, owner),
+            UnregisterRoute::NotFound
+        );
+        assert!(registry.take_pending_for(owner).is_empty());
+        assert_eq!(
+            registry.classify_unregister(30, worker_id),
+            UnregisterRoute::SameThread
+        );
+    }
+
+    #[test]
+    fn main_thread_hotkey_state_release_ids_removes_matching_entries_and_ignores_unknowns() {
+        let sc_a = crate::shortcut::to_native_hotkey(
+            Shortcut::parse_for_platform("Ctrl+Shift+A", TargetPlatform::Linux)
+                .expect("parse shortcut A"),
+        );
+        let sc_b = crate::shortcut::to_native_hotkey(
+            Shortcut::parse_for_platform("Alt+F6", TargetPlatform::Linux)
+                .expect("parse shortcut B"),
+        );
+        let id_a = sc_a.id();
+        let id_b = sc_b.id();
+
+        let mut state = MainThreadHotkeyState::new();
+        state.registered.insert(id_a, sc_a);
+        state.registered.insert(id_b, sc_b);
+
+        assert_eq!(state.release_ids(&[u32::MAX, id_a]), 1);
+        assert!(!state.registered.contains_key(&id_a));
+        assert!(state.registered.contains_key(&id_b));
+
+        assert_eq!(state.release_ids(&[id_a, id_b]), 1);
+        assert!(state.registered.is_empty());
+        assert!(state.manager.is_none());
     }
 }

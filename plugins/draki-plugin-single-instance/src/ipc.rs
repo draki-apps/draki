@@ -134,16 +134,180 @@ fn default_socket_dir() -> PathBuf {
     {
         PathBuf::from("/draki-web-single-instance")
     }
-    #[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
-        && !runtime_dir.is_empty()
+    #[cfg(all(not(target_arch = "wasm32"), unix))]
     {
-        return PathBuf::from(runtime_dir);
+        default_unix_socket_dir(
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+            &std::env::temp_dir(),
+            current_uid(),
+        )
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
     {
         std::env::temp_dir()
     }
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` is a thread-safe POSIX syscall with no preconditions or memory side effects.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn default_unix_socket_dir(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &Path,
+    uid: u32,
+) -> PathBuf {
+    if let Some(runtime_dir) = xdg_runtime_dir
+        && !runtime_dir.is_empty()
+        && Path::new(runtime_dir).is_absolute()
+    {
+        return PathBuf::from(runtime_dir).join("draki-ipc");
+    }
+    temp_dir.join(format!("draki-uid-{uid}"))
+}
+
+#[cfg(unix)]
+fn ensure_secure_unix_dir(dir: &Path) -> Result<(), SingleInstanceError> {
+    ensure_secure_unix_dir_for_uid(dir, current_uid())
+}
+
+#[cfg(unix)]
+fn ensure_secure_unix_dir_for_uid(
+    dir: &Path,
+    expected_uid: u32,
+) -> Result<(), SingleInstanceError> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let create_err = match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+    {
+        Ok(()) => None,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => None,
+        Err(source) => Some(source),
+    };
+
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(source) => {
+            return Err(SingleInstanceError::LockFailed {
+                path: dir.to_path_buf(),
+                source: create_err.unwrap_or(source),
+            });
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(SingleInstanceError::LockFailed {
+            path: dir.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "single-instance socket directory must not be a symlink",
+            ),
+        });
+    }
+    if !meta.is_dir() {
+        return Err(SingleInstanceError::LockFailed {
+            path: dir.to_path_buf(),
+            source: create_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    ErrorKind::NotADirectory,
+                    "single-instance socket directory path is not a directory",
+                )
+            }),
+        });
+    }
+    if meta.uid() != expected_uid {
+        return Err(SingleInstanceError::LockFailed {
+            path: dir.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "single-instance socket directory is owned by uid {}, expected uid {expected_uid}",
+                    meta.uid()
+                ),
+            ),
+        });
+    }
+
+    let mode = meta.mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(SingleInstanceError::LockFailed {
+            path: dir.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "single-instance socket directory has group/world-writable permissions {mode:#05o}; expected owner-only access (0o700)"
+                ),
+            ),
+        });
+    }
+
+    if mode & 0o077 != 0 {
+        // Open the directory and verify its inode matches the non-symlink `symlink_metadata`
+        // result before issuing `fchmod` via the file descriptor, eliminating symlink-swap TOCTOU.
+        let dir_fd = std::fs::File::open(dir).map_err(|source| SingleInstanceError::LockFailed {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let fd_meta = dir_fd
+            .metadata()
+            .map_err(|source| SingleInstanceError::LockFailed {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        if !fd_meta.is_dir()
+            || fd_meta.dev() != meta.dev()
+            || fd_meta.ino() != meta.ino()
+            || fd_meta.uid() != expected_uid
+            || (fd_meta.mode() & 0o022) != 0
+        {
+            return Err(SingleInstanceError::LockFailed {
+                path: dir.to_path_buf(),
+                source: std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "single-instance socket directory changed during security verification",
+                ),
+            });
+        }
+        dir_fd
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(|source| SingleInstanceError::LockFailed {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        let verified = std::fs::symlink_metadata(dir).map_err(|source| {
+            SingleInstanceError::LockFailed {
+                path: dir.to_path_buf(),
+                source,
+            }
+        })?;
+        if verified.file_type().is_symlink()
+            || !verified.is_dir()
+            || verified.dev() != fd_meta.dev()
+            || verified.ino() != fd_meta.ino()
+            || verified.uid() != expected_uid
+            || (verified.mode() & 0o077) != 0
+        {
+            return Err(SingleInstanceError::LockFailed {
+                path: dir.to_path_buf(),
+                source: std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "single-instance socket directory failed post-fchmod security verification",
+                ),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -323,14 +487,11 @@ pub(crate) fn acquire_transport(
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
 
+    let encoded_line = serialize_payload_line(payload)?;
     if let Some(parent) = endpoint_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| SingleInstanceError::LockFailed {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+        ensure_secure_unix_dir(parent)?;
     }
 
-    let encoded_line = serialize_payload_line(payload)?;
     let init_lock_path = endpoint_path.with_extension("lock");
 
     // Serialize bind/probe/stale-cleanup across concurrent startups so a second instance
@@ -629,6 +790,7 @@ pub(crate) fn acquire_transport(
     use std::fs::TryLockError;
     use std::net::{Shutdown, TcpListener, TcpStream};
 
+    let encoded_line = serialize_payload_line(payload)?;
     if let Some(parent) = endpoint_path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| SingleInstanceError::LockFailed {
             path: parent.to_path_buf(),
@@ -636,7 +798,6 @@ pub(crate) fn acquire_transport(
         })?;
     }
 
-    let encoded_line = serialize_payload_line(payload)?;
     let addr_path = endpoint_path.with_extension("addr");
 
     for attempt in 0..MAX_BIND_ATTEMPTS {
@@ -865,5 +1026,130 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secrex"));
         assert!(!constant_time_eq(b"secret", b"short"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_default_socket_dir_uses_private_per_user_subdir_when_xdg_runtime_dir_is_absent_or_relative() {
+        use std::ffi::OsStr;
+
+        let shared_tmp = Path::new("/tmp");
+        assert_eq!(
+            default_unix_socket_dir(Some(OsStr::new("/run/user/1000")), shared_tmp, 1000),
+            PathBuf::from("/run/user/1000/draki-ipc")
+        );
+        assert_eq!(
+            default_unix_socket_dir(Some(OsStr::new("")), shared_tmp, 1000),
+            PathBuf::from("/tmp/draki-uid-1000")
+        );
+        assert_eq!(
+            default_unix_socket_dir(Some(OsStr::new("relative/runtime")), shared_tmp, 1000),
+            PathBuf::from("/tmp/draki-uid-1000")
+        );
+        assert_eq!(
+            default_unix_socket_dir(None, shared_tmp, 501),
+            PathBuf::from("/tmp/draki-uid-501")
+        );
+        assert_ne!(default_unix_socket_dir(None, shared_tmp, 501), shared_tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_secure_unix_dir_creates_0700_and_rejects_symlinks_files_wrong_uid_and_writable_modes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().expect("create test tempdir");
+        let uid = current_uid();
+
+        // Creates a fresh private directory with mode 0o700 owned by current user.
+        let private_dir = root.path().join(format!("draki-uid-{uid}"));
+        ensure_secure_unix_dir_for_uid(&private_dir, uid)
+            .expect("creating private 0o700 dir must succeed");
+        let mode = std::fs::symlink_metadata(&private_dir)
+            .expect("stat private dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // Existing valid 0o700 directory owned by current user succeeds.
+        ensure_secure_unix_dir_for_uid(&private_dir, uid)
+            .expect("existing 0o700 dir must pass verification");
+
+        // Regular file occupying socket directory path is rejected.
+        let file_blocker = root.path().join("regular-file");
+        std::fs::write(&file_blocker, b"not-a-dir").expect("create regular file");
+        let file_err = ensure_secure_unix_dir_for_uid(&file_blocker, uid)
+            .expect_err("regular file must be rejected as socket directory");
+        assert!(matches!(
+            file_err,
+            SingleInstanceError::LockFailed { ref source, .. }
+                if source.kind() == std::io::ErrorKind::NotADirectory
+                    && source.to_string().contains("not a directory")
+        ));
+
+        // Wrong expected UID fails with PermissionDenied.
+        let wrong_uid = ensure_secure_unix_dir_for_uid(&private_dir, uid.wrapping_add(1))
+            .expect_err("directory owned by another uid must be rejected");
+        assert!(matches!(
+            wrong_uid,
+            SingleInstanceError::LockFailed { ref source, .. }
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+                    && source.to_string().contains("owned by uid")
+        ));
+
+        // Symlinked directory (live target) and dangling symlink are both rejected.
+        let link_dir = root.path().join("squatted-link");
+        symlink(&private_dir, &link_dir).expect("create symlink");
+        let sym_err = ensure_secure_unix_dir_for_uid(&link_dir, uid)
+            .expect_err("symlink socket directory must be rejected");
+        assert!(matches!(
+            sym_err,
+            SingleInstanceError::LockFailed { ref source, .. }
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+                    && source.to_string().contains("symlink")
+        ));
+
+        let dangling_link = root.path().join("dangling-link");
+        symlink(root.path().join("missing-target"), &dangling_link)
+            .expect("create dangling symlink");
+        let dangling_err = ensure_secure_unix_dir_for_uid(&dangling_link, uid)
+            .expect_err("dangling symlink socket directory must be rejected");
+        assert!(matches!(
+            dangling_err,
+            SingleInstanceError::LockFailed { ref source, .. }
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+                    && source.to_string().contains("symlink")
+        ));
+
+        // Group-writable (0o770) and world-writable (0o777) directories are rejected outright.
+        for (name, perm) in [("group-writable-dir", 0o770), ("world-writable-dir", 0o777)] {
+            let writable_dir = root.path().join(name);
+            std::fs::create_dir(&writable_dir).expect("create writable dir");
+            std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(perm))
+                .expect("set writable permissions");
+            let perm_err = ensure_secure_unix_dir_for_uid(&writable_dir, uid)
+                .expect_err("group/world-writable directory must be rejected");
+            assert!(matches!(
+                perm_err,
+                SingleInstanceError::LockFailed { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+                        && source.to_string().contains("group/world-writable")
+            ));
+        }
+
+        // Owner-only-writable 0o755 directory is tightened to 0o700 via fchmod before bind.
+        let tighten_dir = root.path().join("tighten-0755-dir");
+        std::fs::create_dir(&tighten_dir).expect("create 0o755 dir");
+        std::fs::set_permissions(&tighten_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set 0o755");
+        ensure_secure_unix_dir_for_uid(&tighten_dir, uid)
+            .expect("owned 0o755 directory must be tightened to 0o700");
+        let tightened_mode = std::fs::symlink_metadata(&tighten_dir)
+            .expect("stat tightened dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tightened_mode, 0o700);
     }
 }
