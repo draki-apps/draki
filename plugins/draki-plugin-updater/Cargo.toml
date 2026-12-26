@@ -20,6 +20,7 @@ serde_json = "1"
 thiserror = "2"
 updater-plus = { version = "0.7", default-features = false }
 url = { version = "2", features = ["serde"] }
-
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
+draki-bundler = { path = "../../crates/draki-bundler" }
+tempfile = "3"

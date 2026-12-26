@@ -1,6 +1,6 @@
 //! Windows packager: pure-Rust portable `.zip`, NSIS `.nsi`/`makensis`, and WiX v4 `.wxs`/`wix`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -325,9 +325,11 @@ pub fn build_nsis_installer(options: &BundleOptions) -> Result<PathBuf> {
     Ok(installer_path)
 }
 
-/// Generates a WiX v4 `.wxs` installer manifest for MSI packaging.
+/// Generates a WiX v4 `.wxs` installer manifest for MSI packaging, including custom URL schemes,
+/// configured file associations, and bundled resource files.
 pub fn generate_wix_manifest(options: &BundleOptions) -> String {
-    let product_name = xml_escape(&options.config.resolved_product_name(&options.binary_name));
+    let raw_product_name = options.config.resolved_product_name(&options.binary_name);
+    let product_name = xml_escape(&raw_product_name);
     let version = xml_escape(&normalize_msi_version(&options.config.resolved_version()));
     let publisher = xml_escape(&options.config.resolved_publisher());
     let identifier = options.config.resolved_identifier(&options.binary_name);
@@ -340,7 +342,8 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
             .clone()
             .unwrap_or_else(|| deterministic_guid(&format!("draki-upgrade:{identifier}"))),
     );
-    let exe_name = xml_escape(&ensure_exe_suffix(&options.binary_name));
+    let raw_exe_name = ensure_exe_suffix(&options.binary_name);
+    let exe_name = xml_escape(&raw_exe_name);
     let bin_src = xml_escape(&options.binary_path.to_string_lossy());
 
     let per_machine = options
@@ -354,6 +357,12 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
         (" Scope=\"perMachine\"", "ProgramFiles64Folder", "HKLM")
     } else {
         (" Scope=\"perUser\"", "LocalAppDataFolder", "HKCU")
+    };
+
+    let main_component_guid = if per_machine {
+        "*".to_string()
+    } else {
+        deterministic_guid(&format!("draki-component:{identifier}:main"))
     };
 
     let (file_key_path, per_user_xml) = if per_machine {
@@ -382,6 +391,26 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
         ));
     }
 
+    let file_assoc_xml =
+        render_wix_file_associations(options, &identifier, &raw_product_name, per_machine);
+
+    let resource_tree = collect_wix_resource_tree(options, &raw_exe_name);
+    let mut render_state = WixResourceRenderState {
+        per_machine,
+        raw_identifier: identifier,
+        reg_key_prefix: format!("Software\\{publisher}\\{esc_id}\\Resources"),
+        next_component_idx: 0,
+        next_dir_idx: 0,
+        component_refs: vec!["MainExecutableComponent".to_string()],
+        out: String::new(),
+    };
+    render_state.render_dir_contents(&resource_tree, "", 8, None);
+
+    let mut feature_refs_xml = String::new();
+    for comp_id in &render_state.component_refs {
+        feature_refs_xml.push_str(&format!("      <ComponentRef Id=\"{comp_id}\" />\n"));
+    }
+
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Wix xmlns=\"http://wixtoolset.org/schemas/v4/wxs\">\n\
@@ -390,19 +419,367 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
              <MediaTemplate EmbedCab=\"yes\" />\n\
              <StandardDirectory Id=\"{standard_dir}\">\n\
                <Directory Id=\"INSTALLFOLDER\" Name=\"{product_name}\">\n\
-                 <Component Id=\"MainExecutableComponent\" Guid=\"*\">\n\
+                 <Component Id=\"MainExecutableComponent\" Guid=\"{main_component_guid}\">\n\
                    <File Id=\"MainExecutable\" Name=\"{exe_name}\" Source=\"{bin_src}\"{file_key_path} />\n\
          {per_user_xml}\
          {registry_xml}\
+         {file_assoc_xml}\
                  </Component>\n\
+         {}\
                </Directory>\n\
              </StandardDirectory>\n\
              <Feature Id=\"MainFeature\" Title=\"{product_name}\" Level=\"1\">\n\
-               <ComponentRef Id=\"MainExecutableComponent\" />\n\
+         {feature_refs_xml}\
              </Feature>\n\
            </Package>\n\
-         </Wix>\n"
+         </Wix>\n",
+        render_state.out
     )
+}
+
+#[derive(Default)]
+struct WixDirNode {
+    files: BTreeMap<String, (String, PathBuf)>,
+    subdirs: BTreeMap<String, (String, WixDirNode)>,
+}
+
+impl WixDirNode {
+    fn has_any_file(&self) -> bool {
+        !self.files.is_empty() || self.subdirs.values().any(|(_, sub)| sub.has_any_file())
+    }
+
+    fn finalize(&mut self, reserved_file_lower: Option<&str>) {
+        self.subdirs.retain(|_, (_, sub)| {
+            sub.finalize(None);
+            sub.has_any_file()
+        });
+        if let Some(reserved) = reserved_file_lower {
+            self.files.remove(reserved);
+        }
+        self.files.retain(|key, _| !self.subdirs.contains_key(key));
+    }
+}
+
+struct WixResourceRenderState {
+    per_machine: bool,
+    raw_identifier: String,
+    reg_key_prefix: String,
+    next_component_idx: usize,
+    next_dir_idx: usize,
+    component_refs: Vec<String>,
+    out: String,
+}
+
+impl WixResourceRenderState {
+    fn render_dir_contents(
+        &mut self,
+        node: &WixDirNode,
+        rel_dir_lower: &str,
+        indent_spaces: usize,
+        remove_dir_id: Option<&str>,
+    ) {
+        let indent = " ".repeat(indent_spaces);
+        let inner_indent = " ".repeat(indent_spaces + 2);
+        let mut pending_remove_dir = if self.per_machine {
+            None
+        } else {
+            remove_dir_id
+        };
+
+        for (file_lower, (file_name, src_path)) in &node.files {
+            let idx = self.next_component_idx;
+            self.next_component_idx += 1;
+            let comp_id = format!("ResourceComponent_{idx}");
+            let file_id = format!("ResourceFile_{idx}");
+            let esc_name = xml_escape(file_name);
+            let esc_src = xml_escape(&src_path.to_string_lossy());
+            let rel_path_lower = join_rel_lower(rel_dir_lower, file_lower);
+            let guid = if self.per_machine {
+                "*".to_string()
+            } else {
+                deterministic_guid(&format!(
+                    "draki-component:{}:file:{rel_path_lower}",
+                    self.raw_identifier
+                ))
+            };
+
+            self.out
+                .push_str(&format!("{indent}<Component Id=\"{comp_id}\" Guid=\"{guid}\">\n"));
+            if self.per_machine {
+                self.out.push_str(&format!(
+                    "{inner_indent}<File Id=\"{file_id}\" Name=\"{esc_name}\" Source=\"{esc_src}\" KeyPath=\"yes\" />\n"
+                ));
+            } else {
+                self.out.push_str(&format!(
+                    "{inner_indent}<File Id=\"{file_id}\" Name=\"{esc_name}\" Source=\"{esc_src}\" />\n"
+                ));
+                self.out.push_str(&format!(
+                    "{inner_indent}<RegistryValue Root=\"HKCU\" Key=\"{}\" Name=\"{comp_id}\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n",
+                    self.reg_key_prefix
+                ));
+                if let Some(rm_id) = pending_remove_dir.take() {
+                    self.out.push_str(&format!(
+                        "{inner_indent}<RemoveFolder Id=\"{rm_id}\" On=\"uninstall\" />\n"
+                    ));
+                }
+            }
+            self.out.push_str(&format!("{indent}</Component>\n"));
+            self.component_refs.push(comp_id);
+        }
+
+        if let Some(rm_id) = pending_remove_dir.take() {
+            let idx = self.next_component_idx;
+            self.next_component_idx += 1;
+            let comp_id = format!("ResourceComponent_{idx}");
+            let guid = deterministic_guid(&format!(
+                "draki-component:{}:dir:{rel_dir_lower}",
+                self.raw_identifier
+            ));
+            self.out
+                .push_str(&format!("{indent}<Component Id=\"{comp_id}\" Guid=\"{guid}\">\n"));
+            self.out.push_str(&format!(
+                "{inner_indent}<RegistryValue Root=\"HKCU\" Key=\"{}\" Name=\"{comp_id}\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n",
+                self.reg_key_prefix
+            ));
+            self.out.push_str(&format!(
+                "{inner_indent}<RemoveFolder Id=\"{rm_id}\" On=\"uninstall\" />\n"
+            ));
+            self.out.push_str(&format!("{indent}</Component>\n"));
+            self.component_refs.push(comp_id);
+        }
+
+        for (dir_lower, (dir_name, subdir)) in &node.subdirs {
+            let dir_idx = self.next_dir_idx;
+            self.next_dir_idx += 1;
+            let dir_id = format!("ResourceDir_{dir_idx}");
+            let rm_id = format!("RemoveResourceDir_{dir_idx}");
+            let esc_dir_name = xml_escape(dir_name);
+            let child_rel_lower = join_rel_lower(rel_dir_lower, dir_lower);
+
+            self.out.push_str(&format!(
+                "{indent}<Directory Id=\"{dir_id}\" Name=\"{esc_dir_name}\">\n"
+            ));
+            self.render_dir_contents(subdir, &child_rel_lower, indent_spaces + 2, Some(&rm_id));
+            self.out.push_str(&format!("{indent}</Directory>\n"));
+        }
+    }
+}
+
+fn join_rel_lower(parent: &str, child: &str) -> String {
+    if parent.is_empty() {
+        child.to_string()
+    } else {
+        format!("{parent}/{child}")
+    }
+}
+
+fn collect_wix_resource_tree(options: &BundleOptions, raw_exe_name: &str) -> WixDirNode {
+    let mut root = WixDirNode::default();
+    let mut visited = BTreeSet::new();
+
+    for res in &options.config.resources {
+        let src = if res.is_absolute() {
+            res.clone()
+        } else {
+            options.project_dir.join(res)
+        };
+        let Some(name_os) = src.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy().into_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        match fs::symlink_metadata(&src) {
+            Ok(meta) if meta.file_type().is_symlink() => continue,
+            Ok(meta) if meta.is_dir() => {
+                let (_, child) = root
+                    .subdirs
+                    .entry(key)
+                    .or_insert_with(|| (name, WixDirNode::default()));
+                collect_wix_dir_recursive(&src, child, &mut visited);
+            }
+            Ok(meta) if meta.is_file() => {
+                root.files.entry(key).or_insert((name, src));
+            }
+            Ok(_) => continue,
+            Err(_) => {
+                root.files.entry(key).or_insert((name, src));
+            }
+        }
+    }
+
+    root.finalize(Some(&raw_exe_name.to_ascii_lowercase()));
+    root
+}
+
+fn collect_wix_dir_recursive(
+    dir: &Path,
+    node: &mut WixDirNode,
+    visited: &mut BTreeSet<PathBuf>,
+) {
+    let Ok(canonical) = fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited.insert(canonical) {
+        return;
+    }
+
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(std::result::Result::ok).collect();
+    entries.sort_by(|a, b| {
+        a.file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .cmp(&b.file_name().to_string_lossy().to_ascii_lowercase())
+            .then_with(|| a.file_name().cmp(&b.file_name()))
+    });
+
+    for entry in entries {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if meta.is_dir() {
+            let (_, child) = node
+                .subdirs
+                .entry(key)
+                .or_insert_with(|| (name, WixDirNode::default()));
+            collect_wix_dir_recursive(&path, child, visited);
+        } else if meta.is_file() {
+            node.files.entry(key).or_insert((name, path));
+        }
+    }
+}
+
+fn sanitize_wix_prog_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.chars().all(|c| matches!(c, '_' | '.')) {
+        return "DrakiApp".to_string();
+    }
+    if !out.as_bytes()[0].is_ascii_alphabetic() && out.as_bytes()[0] != b'_' {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn sanitize_wix_extension(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn render_wix_file_associations(
+    options: &BundleOptions,
+    raw_identifier: &str,
+    raw_product_name: &str,
+    per_machine: bool,
+) -> String {
+    let mut out = String::new();
+    let mut seen_exts = BTreeSet::new();
+
+    for (idx, assoc) in options.config.file_associations.iter().enumerate() {
+        let mut exts = Vec::new();
+        for raw_ext in &assoc.ext {
+            if let Some(cleaned) = sanitize_wix_extension(raw_ext)
+                && seen_exts.insert(cleaned.to_ascii_lowercase())
+            {
+                exts.push(cleaned);
+            }
+        }
+        if exts.is_empty() {
+            continue;
+        }
+
+        let prog_id = sanitize_wix_prog_id(&format!("{raw_identifier}.assoc.{idx}"));
+        let esc_desc = xml_escape(
+            assoc
+                .description
+                .as_deref()
+                .or(assoc.name.as_deref())
+                .unwrap_or(raw_product_name),
+        );
+        let trimmed_mime = assoc
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+
+        if per_machine {
+            let content_type_attr = trimmed_mime
+                .map(|m| format!(" ContentType=\"{}\"", xml_escape(m)))
+                .unwrap_or_default();
+
+            out.push_str(&format!(
+                "          <ProgId Id=\"{prog_id}\" Description=\"{esc_desc}\" Icon=\"MainExecutable\" IconIndex=\"0\" Advertise=\"no\">\n"
+            ));
+            for ext in exts {
+                out.push_str(&format!(
+                    "            <Extension Id=\"{ext}\"{content_type_attr}>\n\
+                     \x20             <Verb Id=\"open\" Command=\"Open\" TargetFile=\"MainExecutable\" Argument=\"&quot;%1&quot;\" />\n\
+                     \x20           </Extension>\n"
+                ));
+            }
+            out.push_str("          </ProgId>\n");
+        } else {
+            out.push_str(&format!(
+                "          <RegistryKey Root=\"HKCU\" Key=\"Software\\Classes\\{prog_id}\">\n\
+                 \x20           <RegistryValue Type=\"string\" Value=\"{esc_desc}\" />\n\
+                 \x20           <RegistryKey Key=\"DefaultIcon\">\n\
+                 \x20             <RegistryValue Type=\"string\" Value=\"[#MainExecutable],0\" />\n\
+                 \x20           </RegistryKey>\n\
+                 \x20           <RegistryKey Key=\"shell\\open\\command\">\n\
+                 \x20             <RegistryValue Type=\"string\" Value=\"&quot;[#MainExecutable]&quot; &quot;%1&quot;\" />\n\
+                 \x20           </RegistryKey>\n\
+                 \x20         </RegistryKey>\n"
+            ));
+            for ext in exts {
+                out.push_str(&format!(
+                    "          <RegistryKey Root=\"HKCU\" Key=\"Software\\Classes\\.{ext}\">\n"
+                ));
+                if let Some(mime) = trimmed_mime {
+                    let esc_mime = xml_escape(mime);
+                    out.push_str(&format!(
+                        "            <RegistryValue Type=\"string\" Name=\"Content Type\" Value=\"{esc_mime}\" />\n"
+                    ));
+                }
+                out.push_str(&format!(
+                    "            <RegistryKey Key=\"OpenWithProgids\">\n\
+                     \x20             <RegistryValue Type=\"string\" Name=\"{prog_id}\" Value=\"\" />\n\
+                     \x20           </RegistryKey>\n\
+                     \x20         </RegistryKey>\n"
+                ));
+            }
+        }
+    }
+
+    out
 }
 
 /// Writes `<Product>.wxs` and builds `<Product>_<ver>_<arch>.msi` via WiX v4 (`wix`).
@@ -518,4 +895,359 @@ fn xml_escape(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BundleConfig, FileAssociation, WindowsBundleConfig};
+    use draki_runtime::{PluginBundleMetadata, TargetPlatform};
+    use tempfile::TempDir;
+
+    fn sample_wix_options(tmp: &TempDir) -> BundleOptions {
+        let project_dir = tmp.path().join("project");
+        fs::create_dir_all(&project_dir).unwrap();
+        let bin_path = project_dir.join("sample.exe");
+        fs::write(&bin_path, b"MZ").unwrap();
+
+        BundleOptions {
+            project_dir,
+            binary_path: bin_path,
+            binary_name: "sample".to_string(),
+            out_dir: tmp.path().join("out"),
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            target_platform: TargetPlatform::Windows,
+            formats: vec![BundleFormat::Msi],
+            config: BundleConfig {
+                identifier: Some("dev.draki.test".to_string()),
+                product_name: Some("Sample App".to_string()),
+                version: Some("1.2.3".to_string()),
+                publisher: Some("Draki Labs".to_string()),
+                ..BundleConfig::default()
+            },
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: false,
+            tool_search_paths: Some(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn wix_manifest_wires_single_file_and_nested_directory_resources_for_per_user_and_per_machine()
+    {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut opts = sample_wix_options(&tmp);
+
+        let assets_dir = opts.project_dir.join("assets");
+        let nested_dir = assets_dir.join("nested");
+        let container_deep = opts.project_dir.join("container/deep");
+        let empty_dir = opts.project_dir.join("empty_dir");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::create_dir_all(&container_deep).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::write(opts.project_dir.join("README.txt"), b"readme").unwrap();
+        fs::write(assets_dir.join("config.json"), b"{}").unwrap();
+        fs::write(nested_dir.join("theme.css"), b"body{}").unwrap();
+        fs::write(container_deep.join("data.bin"), b"data").unwrap();
+
+        opts.config.resources = vec![
+            PathBuf::from("assets"),
+            PathBuf::from("README.txt"),
+            PathBuf::from("container"),
+            PathBuf::from("empty_dir"),
+        ];
+
+        let per_user = generate_wix_manifest(&opts);
+
+        // perUser components MUST use deterministic GUIDs (never Guid="*", which fails WIX0230 with HKCU KeyPath).
+        assert!(
+            !per_user.contains("Guid=\"*\""),
+            "perUser manifest must not emit Guid=\"*\""
+        );
+        assert!(per_user.contains(&format!(
+            "<Component Id=\"MainExecutableComponent\" Guid=\"{}\">",
+            deterministic_guid("draki-component:dev.draki.test:main")
+        )));
+        assert!(per_user.contains(&format!(
+            "<Component Id=\"ResourceComponent_0\" Guid=\"{}\">",
+            deterministic_guid("draki-component:dev.draki.test:file:readme.txt")
+        )));
+        assert!(per_user.contains(&format!(
+            "<Component Id=\"ResourceComponent_1\" Guid=\"{}\">",
+            deterministic_guid("draki-component:dev.draki.test:file:assets/config.json")
+        )));
+        assert!(per_user.contains(&format!(
+            "<Component Id=\"ResourceComponent_2\" Guid=\"{}\">",
+            deterministic_guid("draki-component:dev.draki.test:file:assets/nested/theme.css")
+        )));
+        // Intermediate `container` has no direct files -> emits synthetic RemoveFolder-only component.
+        assert!(per_user.contains(&format!(
+            "<Component Id=\"ResourceComponent_3\" Guid=\"{}\">",
+            deterministic_guid("draki-component:dev.draki.test:dir:container")
+        )));
+        assert!(per_user.contains(&format!(
+            "<Component Id=\"ResourceComponent_4\" Guid=\"{}\">",
+            deterministic_guid("draki-component:dev.draki.test:file:container/deep/data.bin")
+        )));
+
+        // Verify directory nesting order and RemoveFolder placement.
+        let assets_pos = per_user
+            .find("<Directory Id=\"ResourceDir_0\" Name=\"assets\">")
+            .expect("assets dir");
+        let config_pos = per_user
+            .find("<File Id=\"ResourceFile_1\" Name=\"config.json\"")
+            .expect("config.json");
+        let nested_pos = per_user
+            .find("<Directory Id=\"ResourceDir_1\" Name=\"nested\">")
+            .expect("nested dir");
+        let theme_pos = per_user
+            .find("<File Id=\"ResourceFile_2\" Name=\"theme.css\"")
+            .expect("theme.css");
+        let container_pos = per_user
+            .find("<Directory Id=\"ResourceDir_2\" Name=\"container\">")
+            .expect("container dir");
+        let deep_pos = per_user
+            .find("<Directory Id=\"ResourceDir_3\" Name=\"deep\">")
+            .expect("deep dir");
+        let data_pos = per_user
+            .find("<File Id=\"ResourceFile_4\" Name=\"data.bin\"")
+            .expect("data.bin");
+        assert!(assets_pos < config_pos && config_pos < nested_pos && nested_pos < theme_pos);
+        assert!(theme_pos < container_pos && container_pos < deep_pos && deep_pos < data_pos);
+
+        for dir_idx in 0..4 {
+            assert!(per_user.contains(&format!(
+                "<RemoveFolder Id=\"RemoveResourceDir_{dir_idx}\" On=\"uninstall\" />"
+            )));
+        }
+        for comp_idx in 0..5 {
+            assert!(per_user.contains(&format!(
+                "<RegistryValue Root=\"HKCU\" Key=\"Software\\Draki Labs\\dev.draki.test\\Resources\" Name=\"ResourceComponent_{comp_idx}\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />"
+            )));
+            assert!(per_user.contains(&format!(
+                "<ComponentRef Id=\"ResourceComponent_{comp_idx}\" />"
+            )));
+        }
+        assert!(
+            !per_user.contains("empty_dir"),
+            "empty resource directories without files must be omitted"
+        );
+
+        let per_user_files: Vec<&str> = per_user
+            .lines()
+            .filter(|l| l.contains("<File Id=\"ResourceFile_"))
+            .collect();
+        assert_eq!(per_user_files.len(), 4);
+        for line in per_user_files {
+            assert!(
+                !line.contains("KeyPath=\"yes\""),
+                "perUser resource <File> must not be KeyPath (ICE38): {line}"
+            );
+        }
+
+        // perMachine mode uses Guid="*", KeyPath="yes" on every resource File, and no synthetic dir components.
+        opts.config.windows = WindowsBundleConfig {
+            install_mode: Some("perMachine".to_string()),
+            ..WindowsBundleConfig::default()
+        };
+        let per_machine = generate_wix_manifest(&opts);
+        assert!(per_machine.contains("<Component Id=\"MainExecutableComponent\" Guid=\"*\">"));
+        let per_machine_files: Vec<&str> = per_machine
+            .lines()
+            .filter(|l| l.contains("<File Id=\"ResourceFile_"))
+            .collect();
+        assert_eq!(per_machine_files.len(), 4);
+        for line in per_machine_files {
+            assert!(
+                line.contains("KeyPath=\"yes\" />"),
+                "perMachine resource <File> must set KeyPath=\"yes\": {line}"
+            );
+        }
+        assert!(!per_machine.contains("\\Resources\""));
+        assert!(!per_machine.contains("RemoveResourceDir_"));
+        for comp_idx in 0..4 {
+            assert!(per_machine.contains(&format!(
+                "<Component Id=\"ResourceComponent_{comp_idx}\" Guid=\"*\">"
+            )));
+            assert!(per_machine.contains(&format!(
+                "<ComponentRef Id=\"ResourceComponent_{comp_idx}\" />"
+            )));
+        }
+    }
+
+    #[test]
+    fn wix_manifest_wires_file_associations_for_per_user_and_per_machine_and_escapes_xml() {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut opts = sample_wix_options(&tmp);
+
+        // Use Windows-legal characters (`&` and `'`) for NTFS directory/file names; test `<`/`>` on metadata.
+        let special_dir = opts.project_dir.join("R&D 'Assets'");
+        fs::create_dir_all(&special_dir).unwrap();
+        let special_file = special_dir.join("a&b'c.txt");
+        fs::write(&special_file, b"ok").unwrap();
+        let escaped_special_src = xml_escape(&special_file.to_string_lossy());
+
+        opts.config.product_name = Some("Draki & \"Co\" <Pro>".to_string());
+        opts.config.resources = vec![PathBuf::from("R&D 'Assets'")];
+        opts.config.file_associations = vec![
+            FileAssociation {
+                ext: vec![
+                    " .drk ".to_string(),
+                    "md".to_string(),
+                    ".MD".to_string(),
+                    "".to_string(),
+                    "...".to_string(),
+                    "bad/ext".to_string(),
+                    "has space".to_string(),
+                ],
+                name: Some("Draki Doc".to_string()),
+                description: Some("Draki & <Markup> \"File\" '1'".to_string()),
+                mime_type: Some("application/x-draki&doc".to_string()),
+                role: Some("Editor".to_string()),
+            },
+            FileAssociation {
+                ext: vec!["notes".to_string()],
+                name: Some("Named Fallback".to_string()),
+                description: None,
+                mime_type: Some("   ".to_string()),
+                role: None,
+            },
+            FileAssociation {
+                ext: vec!["txt".to_string()],
+                name: None,
+                description: None,
+                mime_type: None,
+                role: None,
+            },
+            FileAssociation {
+                ext: vec![".".to_string(), "invalid\\ext".to_string()],
+                name: Some("Skipped".to_string()),
+                description: None,
+                mime_type: None,
+                role: None,
+            },
+        ];
+
+        // 1. perUser mode uses HKCU Software\Classes registry entries (no mixed-scope <ProgId>).
+        let per_user = generate_wix_manifest(&opts);
+        assert!(per_user.contains("<Directory Id=\"ResourceDir_0\" Name=\"R&amp;D &apos;Assets&apos;\">"));
+        assert!(per_user.contains(&format!(
+            "<File Id=\"ResourceFile_0\" Name=\"a&amp;b&apos;c.txt\" Source=\"{escaped_special_src}\" />"
+        )));
+        assert!(
+            !per_user.contains("<ProgId"),
+            "perUser manifest must use HKCU RegistryKey instead of <ProgId> (ICE57)"
+        );
+        assert!(per_user.contains("<RegistryKey Root=\"HKCU\" Key=\"Software\\Classes\\dev.draki.test.assoc.0\">"));
+        assert!(per_user.contains(
+            "<RegistryValue Type=\"string\" Value=\"Draki &amp; &lt;Markup&gt; &quot;File&quot; &apos;1&apos;\" />"
+        ));
+        assert!(per_user.contains("<RegistryKey Root=\"HKCU\" Key=\"Software\\Classes\\.drk\">"));
+        assert!(per_user.contains(
+            "<RegistryValue Type=\"string\" Name=\"Content Type\" Value=\"application/x-draki&amp;doc\" />"
+        ));
+        assert!(per_user.contains("<RegistryKey Root=\"HKCU\" Key=\"Software\\Classes\\.md\">"));
+        assert_eq!(
+            per_user.matches("Key=\"Software\\Classes\\.md\"").count(),
+            1,
+            "duplicate extensions differing only by case/dot must be deduplicated"
+        );
+        assert!(per_user.contains("<RegistryValue Type=\"string\" Name=\"dev.draki.test.assoc.0\" Value=\"\" />"));
+        assert!(per_user.contains("<RegistryValue Type=\"string\" Value=\"Named Fallback\" />"));
+        assert!(per_user.contains(
+            "<RegistryValue Type=\"string\" Value=\"Draki &amp; &quot;Co&quot; &lt;Pro&gt;\" />"
+        ));
+        assert!(!per_user.contains("&amp;amp;"));
+        assert!(!per_user.contains("bad/ext"));
+        assert!(!per_user.contains("has space"));
+        assert!(!per_user.contains("assoc.3"));
+
+        // 2. perMachine mode uses WiX v4 <ProgId> / <Extension> / <Verb>.
+        opts.config.windows.install_mode = Some("perMachine".to_string());
+        let per_machine = generate_wix_manifest(&opts);
+        assert!(per_machine.contains(&format!(
+            "<File Id=\"ResourceFile_0\" Name=\"a&amp;b&apos;c.txt\" Source=\"{escaped_special_src}\" KeyPath=\"yes\" />"
+        )));
+        assert!(per_machine.contains(
+            "<ProgId Id=\"dev.draki.test.assoc.0\" Description=\"Draki &amp; &lt;Markup&gt; &quot;File&quot; &apos;1&apos;\" Icon=\"MainExecutable\" IconIndex=\"0\" Advertise=\"no\">"
+        ));
+        assert!(per_machine.contains("<Extension Id=\"drk\" ContentType=\"application/x-draki&amp;doc\">"));
+        assert!(per_machine.contains("<Extension Id=\"md\" ContentType=\"application/x-draki&amp;doc\">"));
+        assert_eq!(per_machine.matches("<Extension Id=\"md\"").count(), 1);
+        assert!(per_machine.contains(
+            "<Verb Id=\"open\" Command=\"Open\" TargetFile=\"MainExecutable\" Argument=\"&quot;%1&quot;\" />"
+        ));
+        // Whitespace-only mime_type omits ContentType; name fallback used when description is None.
+        assert!(per_machine.contains(
+            "<ProgId Id=\"dev.draki.test.assoc.1\" Description=\"Named Fallback\" Icon=\"MainExecutable\" IconIndex=\"0\" Advertise=\"no\">"
+        ));
+        assert!(per_machine.contains("<Extension Id=\"notes\">"));
+        // Product name fallback escaped once.
+        assert!(per_machine.contains(
+            "<ProgId Id=\"dev.draki.test.assoc.2\" Description=\"Draki &amp; &quot;Co&quot; &lt;Pro&gt;\" Icon=\"MainExecutable\" IconIndex=\"0\" Advertise=\"no\">"
+        ));
+        assert!(per_machine.contains("<Extension Id=\"txt\">"));
+        assert!(!per_machine.contains("&amp;amp;"));
+        assert!(!per_machine.contains("assoc.3"));
+
+        assert_eq!(sanitize_wix_prog_id("123 bad&id!"), "_123_bad_id_");
+        assert_eq!(sanitize_wix_prog_id("..."), "DrakiApp");
+        assert_eq!(sanitize_wix_extension(" .C++ "), Some("C++".to_string()));
+        assert_eq!(sanitize_wix_extension("bad/ext"), None);
+    }
+
+    #[test]
+    fn wix_resources_handle_case_insensitive_dedup_collisions_and_symlink_cycles() {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut opts = sample_wix_options(&tmp);
+
+        let dir_a = opts.project_dir.join("dir_a");
+        let dir_b = opts.project_dir.join("dir_b");
+        let res_sub = opts.project_dir.join("data");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&res_sub).unwrap();
+
+        // Two distinct resource paths resolving to the same root filename differing only by ASCII case.
+        fs::write(dir_a.join("Readme.txt"), b"first").unwrap();
+        fs::write(dir_b.join("readme.txt"), b"second").unwrap();
+        // Root file colliding case-insensitively with MainExecutable (`sample.exe`) must be skipped.
+        fs::write(dir_a.join("SAMPLE.EXE"), b"collide").unwrap();
+        // Root file colliding case-insensitively with sibling subdir (`data`) must be skipped.
+        fs::write(dir_a.join("DATA"), b"collide-dir").unwrap();
+        fs::write(res_sub.join("inside.txt"), b"ok").unwrap();
+
+        #[cfg(unix)]
+        {
+            // Directory symlink cycle pointing back to parent and file symlink must both be skipped cleanly.
+            std::os::unix::fs::symlink(&res_sub, res_sub.join("loop_back")).unwrap();
+            std::os::unix::fs::symlink(dir_a.join("Readme.txt"), res_sub.join("link.txt")).unwrap();
+        }
+
+        opts.config.resources = vec![
+            PathBuf::from("dir_a/Readme.txt"),
+            PathBuf::from("dir_b/readme.txt"),
+            PathBuf::from("dir_a/SAMPLE.EXE"),
+            PathBuf::from("dir_a/DATA"),
+            PathBuf::from("data"),
+        ];
+
+        let wxs = generate_wix_manifest(&opts);
+        let res_files: Vec<&str> = wxs
+            .lines()
+            .filter(|l| l.contains("<File Id=\"ResourceFile_"))
+            .collect();
+        assert_eq!(
+            res_files.len(),
+            2,
+            "expected only Readme.txt and data/inside.txt after dedup/collision/symlink filtering: {res_files:?}"
+        );
+        assert!(wxs.contains("Name=\"Readme.txt\""));
+        assert!(!wxs.contains("Name=\"readme.txt\""));
+        assert!(!wxs.contains("SAMPLE.EXE"));
+        assert!(!wxs.contains("Name=\"DATA\""));
+        assert!(wxs.contains("Name=\"inside.txt\""));
+        assert!(!wxs.contains("loop_back"));
+        assert!(!wxs.contains("link.txt"));
+    }
 }

@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::config::{DrakiConfig, Engine};
 use crate::manifest::{is_draki_package_name, read_package_json};
-use crate::runner::{AmbientRustflags, build_engine_cfg_env, invoke_ts_runner, resolve_abs_path};
+use crate::runner::{AmbientRustflags, build_engine_cfg_env, resolve_abs_path, run_codegen};
 
 /// CLI-facing wrapper around [`draki_bundler::BuildRunner`] implementing [`clap::ValueEnum`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -179,6 +179,13 @@ fn resolve_bundle_execution_with_target_dir(
 ) -> Result<ResolvedBundleExecution> {
     let abs_config = resolve_abs_path(&args.config)?;
     let config = DrakiConfig::load(&abs_config)?;
+    if !args.debug && config.devtools {
+        bail!(
+            "cannot build a release bundle with `\"devtools\": true` in {}; \
+             disable `\"devtools\"` for release builds or pass `--debug` for a debug bundle",
+            abs_config.display()
+        );
+    }
     let project_dir = abs_config
         .parent()
         .map(Path::to_path_buf)
@@ -231,7 +238,7 @@ fn resolve_bundle_execution_with_target_dir(
         None => None,
     };
 
-    let plan = plan_bundle(&BundlePlanRequest {
+    let mut plan = plan_bundle(&BundlePlanRequest {
         engine: config.engine.kind(),
         target_dir,
         binary_name: binary_name.clone(),
@@ -245,6 +252,22 @@ fn resolve_bundle_execution_with_target_dir(
         release: !args.debug,
         emit_updater_manifest: args.updater || bundle_config.updater.enabled,
     })?;
+
+    if config.devtools && plan.target_platform == TargetPlatform::Wasm {
+        bail!(
+            "cannot build a WebAssembly bundle with `\"devtools\": true` in {}; \
+             DevTools is desktop-only — set `\"devtools\": false` to bundle for WASM",
+            abs_config.display()
+        );
+    }
+
+    if args.debug
+        && config.devtools
+        && config.engine == Engine::Iced
+        && let Some(build_cmd) = plan.build_command.as_mut()
+    {
+        append_cargo_feature(&mut build_cmd.args, "draki-iced-core/devtools");
+    }
 
     let mut plugin_metadata = config.resolve_plugin_bundle_metadata(&binary_name);
     merge_installed_package_metadata(&project_dir, plan.target_platform, &mut plugin_metadata)?;
@@ -289,12 +312,11 @@ pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
     let mut binary_path = resolved.plan.binary_path.clone();
     if let Some(build_spec) = &resolved.plan.build_command {
         if !args.skip_codegen {
-            let runner_args = vec![
-                "build".to_string(),
-                "--config".to_string(),
-                resolved.abs_config.to_string_lossy().into_owned(),
-            ];
-            invoke_ts_runner(&resolved.project_dir, &runner_args)?;
+            run_codegen(
+                &resolved.project_dir,
+                &resolved.abs_config,
+                resolved.config.devtools,
+            )?;
         }
         println!("Running: {}", build_spec.display_command());
         let ambient = AmbientRustflags::from_env();
@@ -330,6 +352,53 @@ pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
     Ok(())
 }
 
+fn append_cargo_feature(args: &mut Vec<String>, feature: &str) {
+    let passthrough_pos = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+
+    let mut idx = 0;
+    while idx < passthrough_pos {
+        if (args[idx] == "--features" || args[idx] == "-F") && idx + 1 < passthrough_pos {
+            let existing = &mut args[idx + 1];
+            if !existing
+                .split([',', ' '])
+                .any(|f| !f.is_empty() && f == feature)
+            {
+                if !existing.is_empty() {
+                    existing.push(',');
+                }
+                existing.push_str(feature);
+            }
+            return;
+        }
+        if let Some(rest) = args[idx]
+            .strip_prefix("--features=")
+            .or_else(|| args[idx].strip_prefix("-F="))
+        {
+            if !rest
+                .split([',', ' '])
+                .any(|f| !f.is_empty() && f == feature)
+            {
+                if rest.is_empty() {
+                    args[idx].push_str(feature);
+                } else {
+                    args[idx].push(',');
+                    args[idx].push_str(feature);
+                }
+            }
+            return;
+        }
+        idx += 1;
+    }
+
+    args.splice(
+        passthrough_pos..passthrough_pos,
+        ["--features".to_string(), feature.to_string()],
+    );
+}
+
 fn print_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) {
     let formats: Vec<&str> = resolved.plan.formats.iter().map(|f| f.as_str()).collect();
     println!(
@@ -341,8 +410,13 @@ fn print_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) 
     );
     if let Some(build_spec) = &resolved.plan.build_command {
         if !args.skip_codegen {
+            let devtools_flag = if resolved.config.devtools {
+                " --devtools"
+            } else {
+                ""
+            };
             println!(
-                "[dry-run] codegen: draki-core build --config {}",
+                "[dry-run] codegen: draki-core build --config {}{devtools_flag}",
                 resolved.abs_config.display()
             );
         }
@@ -787,7 +861,75 @@ description = "Cross-platform notes"
         assert_eq!(manifest.artifacts.len(), 1);
         assert_eq!(manifest.artifacts[0].format, BundleFormat::App);
         assert_eq!(manifest.artifacts[0].kind, "directory");
+        assert_eq!(manifest.artifacts[0].relative_path, "macos/My Notes.app");
         assert_eq!(manifest.artifacts[0].sha256.len(), 64);
+        assert!(manifest.artifacts[0].size > 0);
+        assert!(
+            manifest.platforms.is_empty(),
+            "directory-only .app bundle must not emit single-file entries into platforms"
+        );
+
+        // File-artifact bundle (`.zip`) populates `platforms[target]` with percent-encoded relative URL and blockmap.
+        let zip_out = tmp.path().join("dist-zip");
+        cmd_bundle(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("x86_64-pc-windows-msvc".to_string()),
+            bundles: Some(vec![BundleFormat::PortableZip]),
+            runner: CliBuildRunner::Auto,
+            out_dir: Some(zip_out.clone()),
+            binary: Some(project.join("my-notes-bin")),
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: true,
+            dry_run: false,
+        })
+        .expect("cmd_bundle for portable zip should succeed");
+
+        let zip_file_path = zip_out.join("zip/My Notes_2.1.0_x86_64.zip");
+        let zip_bm_path = zip_out.join("zip/My Notes_2.1.0_x86_64.zip.blockmap");
+        let zip_bytes = fs::read(&zip_file_path).expect("read generated zip");
+        let zip_bm_bytes = fs::read(&zip_bm_path).expect("read generated zip blockmap");
+        let expected_zip_sha = draki_bundler::sha256_bytes(&zip_bytes);
+        let expected_bm_sha = draki_bundler::sha256_bytes(&zip_bm_bytes);
+        let expected_zip_size = zip_bytes.len() as u64;
+
+        let zip_manifest: UpdateManifest = serde_json::from_str(
+            &fs::read_to_string(zip_out.join("update-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(zip_manifest.artifacts.len(), 1);
+        let zip_artifact = &zip_manifest.artifacts[0];
+        assert_eq!(zip_artifact.format, BundleFormat::PortableZip);
+        assert_eq!(zip_artifact.kind, "file");
+        assert_eq!(zip_artifact.relative_path, "zip/My Notes_2.1.0_x86_64.zip");
+        assert_eq!(zip_artifact.sha256, expected_zip_sha);
+        assert_eq!(zip_artifact.size, expected_zip_size);
+        assert_eq!(
+            zip_artifact.blockmap_file.as_deref(),
+            Some("zip/My Notes_2.1.0_x86_64.zip.blockmap")
+        );
+        assert_eq!(
+            zip_artifact.blockmap_sha256.as_deref(),
+            Some(expected_bm_sha.as_str())
+        );
+
+        let zip_platform = zip_manifest
+            .platforms
+            .get("x86_64-pc-windows-msvc")
+            .expect("file artifact bundle must populate platforms[target]");
+        assert_eq!(zip_platform.url, "zip/My%20Notes_2.1.0_x86_64.zip");
+        assert_eq!(zip_platform.sha256, expected_zip_sha);
+        assert_eq!(zip_platform.size, expected_zip_size);
+        assert_eq!(
+            zip_platform.blockmap_url.as_deref(),
+            Some("zip/My%20Notes_2.1.0_x86_64.zip.blockmap")
+        );
+        assert_eq!(
+            zip_platform.blockmap_sha256.as_deref(),
+            Some(expected_bm_sha.as_str())
+        );
+        assert_eq!(zip_platform.signature, None);
     }
 
     #[test]
@@ -900,7 +1042,6 @@ edition = "2024"
             }) if package == "@draki/plugin-screenshot"
         ));
     }
-
     #[test]
     fn bundle_build_step_injects_engine_cfg_flags_end_to_end() {
         let tmp = TempDir::new().expect("temp dir");
@@ -996,6 +1137,263 @@ fn main() {
         assert_eq!(
             String::from_utf8_lossy(&run_out.stdout).trim(),
             "bundle-gpui-ok"
+        );
+    }
+
+    #[test]
+    fn rejects_release_bundle_when_devtools_enabled_in_draki_json() {
+        let tmp = TempDir::new().expect("temp dir");
+        for engine in ["iced", "gpui"] {
+            let project = tmp.path().join(format!("release-devtools-{engine}"));
+            fs::create_dir_all(&project).unwrap();
+            fs::write(
+                project.join("draki.json"),
+                format!(r#"{{"engine": "{engine}", "devtools": true}}"#),
+            )
+            .unwrap();
+
+            let err = resolve_bundle_execution(&BundleCliArgs {
+                config: project.join("draki.json"),
+                target: Some("aarch64-apple-darwin".to_string()),
+                bundles: Some(vec![BundleFormat::App]),
+                runner: CliBuildRunner::Auto,
+                out_dir: None,
+                binary: None,
+                skip_codegen: false,
+                debug: false,
+                no_sign: true,
+                updater: false,
+                dry_run: true,
+            })
+            .expect_err("release bundle with devtools: true must fail fast");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("release bundle")
+                    && msg.contains("\"devtools\": true")
+                    && msg.contains("--debug"),
+                "unexpected error message for {engine}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn forwards_iced_devtools_feature_only_for_debug_iced_bundles_with_devtools_enabled() {
+        let tmp = TempDir::new().expect("temp dir");
+
+        // 1. Iced + --debug + devtools: true => adds `--features draki-iced-core/devtools` and omits `--release`.
+        let iced_dev = tmp.path().join("iced-devtools");
+        fs::create_dir_all(&iced_dev).unwrap();
+        fs::write(
+            iced_dev.join("Cargo.toml"),
+            "[package]\nname = \"iced-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            iced_dev.join("draki.json"),
+            r#"{"engine": "iced", "devtools": true}"#,
+        )
+        .unwrap();
+
+        let iced_resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: iced_dev.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: true,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("debug iced bundle with devtools: true should resolve");
+
+        let iced_cmd = iced_resolved
+            .plan
+            .build_command
+            .expect("build command planned");
+        assert!(!iced_cmd.args.iter().any(|a| a == "--release"));
+        assert!(
+            iced_cmd
+                .args
+                .windows(2)
+                .any(|w| w == ["--features", "draki-iced-core/devtools"]),
+            "expected `--features draki-iced-core/devtools` in {:?}",
+            iced_cmd.args
+        );
+
+        // 2. GPUI + --debug + devtools: true => succeeds without `draki-iced-core/devtools`.
+        let gpui_dev = tmp.path().join("gpui-devtools");
+        fs::create_dir_all(&gpui_dev).unwrap();
+        fs::write(
+            gpui_dev.join("draki.json"),
+            r#"{"engine": "gpui", "devtools": true}"#,
+        )
+        .unwrap();
+
+        let gpui_resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: gpui_dev.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: true,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("debug gpui bundle with devtools: true should resolve");
+
+        let gpui_cmd = gpui_resolved
+            .plan
+            .build_command
+            .expect("build command planned");
+        assert!(!gpui_cmd.args.iter().any(|a| a == "--release"));
+        assert!(
+            !gpui_cmd.args.iter().any(|a| a == "--features"),
+            "gpui debug bundle must not pass iced devtools feature: {:?}",
+            gpui_cmd.args
+        );
+
+        // 3. Iced + --debug + devtools: false => does NOT pass `draki-iced-core/devtools`.
+        let iced_plain = tmp.path().join("iced-no-devtools");
+        fs::create_dir_all(&iced_plain).unwrap();
+        fs::write(
+            iced_plain.join("draki.json"),
+            r#"{"engine": "iced", "devtools": false}"#,
+        )
+        .unwrap();
+
+        let plain_resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: iced_plain.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: true,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("debug iced bundle without devtools should resolve");
+
+        let plain_cmd = plain_resolved
+            .plan
+            .build_command
+            .expect("build command planned");
+        assert!(
+            !plain_cmd.args.iter().any(|a| a == "--features"),
+            "iced debug bundle without devtools must not add devtools feature: {:?}",
+            plain_cmd.args
+        );
+    }
+
+    #[test]
+    fn rejects_wasm_bundle_with_devtools_enabled_even_in_debug_mode() {
+        let tmp = TempDir::new().expect("temp dir");
+        for engine in ["iced", "gpui"] {
+            let project = tmp.path().join(format!("wasm-devtools-{engine}"));
+            fs::create_dir_all(&project).unwrap();
+            fs::write(
+                project.join("draki.json"),
+                format!(r#"{{"engine": "{engine}", "devtools": true}}"#),
+            )
+            .unwrap();
+
+            let err = resolve_bundle_execution(&BundleCliArgs {
+                config: project.join("draki.json"),
+                target: Some("wasm".to_string()),
+                bundles: Some(vec![BundleFormat::Wasm]),
+                runner: CliBuildRunner::Auto,
+                out_dir: None,
+                binary: None,
+                skip_codegen: false,
+                debug: true,
+                no_sign: true,
+                updater: false,
+                dry_run: true,
+            })
+            .expect_err("debug WASM bundle with devtools: true must fail fast");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("WebAssembly") && msg.contains("\"devtools\": true"),
+                "unexpected wasm devtools error for {engine}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_cargo_feature_merges_existing_feature_flags_and_respects_passthrough_separator() {
+        let mut plain = vec!["build".to_string(), "--bin".to_string(), "app".to_string()];
+        append_cargo_feature(&mut plain, "draki-iced-core/devtools");
+        assert_eq!(
+            plain,
+            vec![
+                "build",
+                "--bin",
+                "app",
+                "--features",
+                "draki-iced-core/devtools"
+            ]
+        );
+
+        // Merges into existing `--features` and stays idempotent.
+        let mut with_long = vec![
+            "build".to_string(),
+            "--features".to_string(),
+            "alpha".to_string(),
+        ];
+        append_cargo_feature(&mut with_long, "draki-iced-core/devtools");
+        assert_eq!(
+            with_long,
+            vec!["build", "--features", "alpha,draki-iced-core/devtools"]
+        );
+        append_cargo_feature(&mut with_long, "draki-iced-core/devtools");
+        assert_eq!(
+            with_long,
+            vec!["build", "--features", "alpha,draki-iced-core/devtools"]
+        );
+
+        // Merges into `-F` and `--features=`.
+        let mut with_short = vec!["build".to_string(), "-F".to_string(), "beta".to_string()];
+        append_cargo_feature(&mut with_short, "draki-iced-core/devtools");
+        assert_eq!(
+            with_short,
+            vec!["build", "-F", "beta,draki-iced-core/devtools"]
+        );
+
+        let mut with_eq = vec!["build".to_string(), "--features=gamma".to_string()];
+        append_cargo_feature(&mut with_eq, "draki-iced-core/devtools");
+        assert_eq!(
+            with_eq,
+            vec!["build", "--features=gamma,draki-iced-core/devtools"]
+        );
+
+        // Inserts before `--` and ignores `--features` appearing after `--`.
+        let mut with_sep = vec![
+            "build".to_string(),
+            "--".to_string(),
+            "--features".to_string(),
+            "passthrough".to_string(),
+        ];
+        append_cargo_feature(&mut with_sep, "draki-iced-core/devtools");
+        assert_eq!(
+            with_sep,
+            vec![
+                "build",
+                "--features",
+                "draki-iced-core/devtools",
+                "--",
+                "--features",
+                "passthrough",
+            ]
         );
     }
 }

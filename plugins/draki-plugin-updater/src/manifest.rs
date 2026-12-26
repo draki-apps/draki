@@ -27,11 +27,19 @@ pub struct PlatformRelease {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateManifest {
     pub version: Version,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub notes: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pub_date: Option<String>,
     pub platforms: BTreeMap<String, PlatformRelease>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl UpdateManifest {
@@ -156,6 +164,24 @@ pub(crate) fn decode_ed25519_signature(raw: &str) -> Result<[u8; 64], UpdaterErr
 
 pub(crate) fn parse_url(raw: &str, allow_insecure_http: bool) -> Result<Url, UpdaterError> {
     let parsed = Url::parse(raw).map_err(|err| UpdaterError::InvalidEndpoint(err.to_string()))?;
+    validate_url(&parsed, allow_insecure_http)?;
+    Ok(parsed)
+}
+
+pub(crate) fn resolve_url(
+    base: &Url,
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<Url, UpdaterError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UpdaterError::InvalidEndpoint(
+            "release URL must not be empty".to_string(),
+        ));
+    }
+    let parsed = base
+        .join(trimmed)
+        .map_err(|err| UpdaterError::InvalidEndpoint(err.to_string()))?;
     validate_url(&parsed, allow_insecure_http)?;
     Ok(parsed)
 }
@@ -305,4 +331,213 @@ pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_exact_draki_bundler_update_manifest_json_and_ignores_extra_bundler_metadata() {
+        let payload_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let blockmap_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        let bundler_json = format!(
+            r#"{{
+  "version": "1.4.2",
+  "productName": "Draki Sample",
+  "identifier": "dev.draki.sample",
+  "target": "aarch64-apple-darwin",
+  "platform": "macos",
+  "channel": "stable",
+  "endpoints": [
+    "https://updates.draki.dev/{{{{target}}}}/latest.json"
+  ],
+  "pubkey": "ed25519:sample-key",
+  "platforms": {{
+    "aarch64-apple-darwin": {{
+      "url": "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_1.4.2_aarch64.dmg",
+      "sha256": "{payload_sha}",
+      "size": 4096,
+      "blockmap_url": "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_1.4.2_aarch64.dmg.blockmap",
+      "blockmap_sha256": "{blockmap_sha}"
+    }}
+  }},
+  "artifacts": [
+    {{
+      "format": "app",
+      "fileName": "Draki Sample.app",
+      "relativePath": "macos/Draki Sample.app",
+      "kind": "directory",
+      "size": 2048,
+      "sha256": "{blockmap_sha}"
+    }},
+    {{
+      "format": "dmg",
+      "fileName": "Draki Sample_1.4.2_aarch64.dmg",
+      "relativePath": "dmg/Draki Sample_1.4.2_aarch64.dmg",
+      "kind": "file",
+      "size": 4096,
+      "sha256": "{payload_sha}",
+      "blockmapFile": "dmg/Draki Sample_1.4.2_aarch64.dmg.blockmap",
+      "blockmapSha256": "{blockmap_sha}"
+    }}
+  ]
+}}"#
+        );
+
+        let parsed = UpdateManifest::from_json(&bundler_json)
+            .expect("draki-bundler update-manifest.json must deserialize cleanly");
+        assert_eq!(parsed.version, Version::new(1, 4, 2));
+        assert_eq!(parsed.notes, "");
+        assert_eq!(parsed.pub_date, None);
+        assert_eq!(parsed.platforms.len(), 1);
+
+        let release = parsed
+            .platforms
+            .get("aarch64-apple-darwin")
+            .expect("target platform entry must exist");
+        assert_eq!(
+            release.url,
+            "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_1.4.2_aarch64.dmg"
+        );
+        assert_eq!(release.sha256, payload_sha);
+        assert_eq!(release.size, 4096);
+        assert_eq!(
+            release.blockmap_url.as_deref(),
+            Some(
+                "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_1.4.2_aarch64.dmg.blockmap"
+            )
+        );
+        assert_eq!(release.blockmap_sha256.as_deref(), Some(blockmap_sha));
+        assert_eq!(release.signature, None);
+    }
+
+    #[test]
+    fn parses_optional_notes_null_and_pub_date_and_rejects_malformed_types() {
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let raw_null_notes = format!(
+            r#"{{
+  "version": "2.0.0",
+  "notes": null,
+  "pub_date": null,
+  "platforms": {{
+    "x86_64-unknown-linux-gnu": {{
+      "url": "https://releases.draki.dev/app.deb",
+      "sha256": "{sha}",
+      "size": 512,
+      "signature": "YWJj"
+    }}
+  }}
+}}"#
+        );
+
+        let parsed =
+            UpdateManifest::from_json(&raw_null_notes).expect("null notes and pub_date must parse");
+        assert_eq!(parsed.version, Version::new(2, 0, 0));
+        assert_eq!(parsed.notes, "");
+        assert_eq!(parsed.pub_date, None);
+        let release = &parsed.platforms["x86_64-unknown-linux-gnu"];
+        assert_eq!(release.signature.as_deref(), Some("YWJj"));
+        assert_eq!(release.blockmap_url, None);
+        assert_eq!(release.blockmap_sha256, None);
+
+        let with_notes = format!(
+            r#"{{
+  "version": "2.1.0",
+  "notes": "Bug fixes and faster startup",
+  "pub_date": "2026-12-26T00:00:00Z",
+  "platforms": {{
+    "x86_64-unknown-linux-gnu": {{
+      "url": "deb/app.deb",
+      "sha256": "{sha}",
+      "size": 512
+    }}
+  }}
+}}"#
+        );
+        let parsed_notes = UpdateManifest::from_json(&with_notes).expect("string notes must parse");
+        assert_eq!(parsed_notes.notes, "Bug fixes and faster startup");
+        assert_eq!(
+            parsed_notes.pub_date.as_deref(),
+            Some("2026-12-26T00:00:00Z")
+        );
+
+        let wrong_notes_type = format!(
+            r#"{{
+  "version": "2.0.0",
+  "notes": 123,
+  "platforms": {{
+    "x86_64-unknown-linux-gnu": {{
+      "url": "https://releases.draki.dev/app.deb",
+      "sha256": "{sha}",
+      "size": 512
+    }}
+  }}
+}}"#
+        );
+        assert!(matches!(
+            UpdateManifest::from_json(&wrong_notes_type),
+            Err(UpdaterError::InvalidManifest(_))
+        ));
+
+        let invalid_semver = format!(
+            r#"{{
+  "version": "not-semver",
+  "platforms": {{
+    "x86_64-unknown-linux-gnu": {{
+      "url": "https://releases.draki.dev/app.deb",
+      "sha256": "{sha}",
+      "size": 512
+    }}
+  }}
+}}"#
+        );
+        assert!(matches!(
+            UpdateManifest::from_json(&invalid_semver),
+            Err(UpdaterError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_url_handles_relative_absolute_and_scheme_policy() {
+        let base = Url::parse("https://updates.draki.dev/aarch64-apple-darwin/latest.json").unwrap();
+
+        assert_eq!(
+            resolve_url(&base, "dmg/Draki%20Sample.dmg", false)
+                .unwrap()
+                .as_str(),
+            "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample.dmg"
+        );
+        assert_eq!(
+            resolve_url(&base, "../shared/app.dmg", false)
+                .unwrap()
+                .as_str(),
+            "https://updates.draki.dev/shared/app.dmg"
+        );
+        assert_eq!(
+            resolve_url(&base, "https://cdn.draki.dev/app.dmg", false)
+                .unwrap()
+                .as_str(),
+            "https://cdn.draki.dev/app.dmg"
+        );
+        assert!(matches!(
+            resolve_url(&base, "http://cdn.draki.dev/app.dmg", false),
+            Err(UpdaterError::InvalidEndpoint(ref msg)) if msg.contains("plaintext http://")
+        ));
+        assert_eq!(
+            resolve_url(&base, "http://cdn.draki.dev/app.dmg", true)
+                .unwrap()
+                .as_str(),
+            "http://cdn.draki.dev/app.dmg"
+        );
+        assert!(matches!(
+            resolve_url(&base, "ftp://cdn.draki.dev/app.dmg", true),
+            Err(UpdaterError::InvalidEndpoint(_))
+        ));
+        assert!(matches!(
+            resolve_url(&base, "   ", false),
+            Err(UpdaterError::InvalidEndpoint(ref msg)) if msg.contains("must not be empty")
+        ));
+    }
 }

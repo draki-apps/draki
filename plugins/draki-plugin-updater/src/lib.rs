@@ -367,12 +367,20 @@ impl UpdaterEngine {
             }));
         };
 
-        if let Err(err) = manifest::parse_url(&release.url, self.config.allow_insecure_http) {
+        if let Err(err) = manifest::resolve_url(
+            &self.config.endpoint,
+            &release.url,
+            self.config.allow_insecure_http,
+        ) {
             return Err(self.report_error(err));
         }
 
         if let Some(bm_url) = release.blockmap_url.as_deref()
-            && let Err(err) = manifest::parse_url(bm_url, self.config.allow_insecure_http)
+            && let Err(err) = manifest::resolve_url(
+                &self.config.endpoint,
+                bm_url,
+                self.config.allow_insecure_http,
+            )
         {
             return Err(self.report_error(err));
         }
@@ -482,10 +490,18 @@ impl UpdaterEngine {
             });
         }
 
-        let download_url = manifest::parse_url(&update.release.url, self.config.allow_insecure_http)?;
+        let download_url = manifest::resolve_url(
+            &self.config.endpoint,
+            &update.release.url,
+            self.config.allow_insecure_http,
+        )?;
 
         let blockmap_url = match update.release.blockmap_url.as_deref() {
-            Some(raw) => Some(manifest::parse_url(raw, self.config.allow_insecure_http)?),
+            Some(raw) => Some(manifest::resolve_url(
+                &self.config.endpoint,
+                raw,
+                self.config.allow_insecure_http,
+            )?),
             None => None,
         };
 
@@ -2040,5 +2056,205 @@ mod tests {
                 engine: EngineKind::Web,
             })
         ));
+    }
+
+    #[test]
+    fn updater_engine_roundtrips_real_draki_bundler_manifests_with_and_without_endpoints() {
+        use draki_bundler::{
+            BundleArtifact, BundleConfig, BundleOptions, UpdaterBundleConfig,
+            updater::write_update_manifest,
+        };
+        use draki_runtime::{BundleFormat, PluginBundleMetadata};
+        use std::fs;
+        use tempfile::TempDir;
+
+        struct UrlCapturingTransport {
+            manifest_json: String,
+            artifact_bytes: Vec<u8>,
+            downloaded_urls: Mutex<Vec<String>>,
+        }
+
+        impl UpdateTransport for UrlCapturingTransport {
+            fn fetch_manifest(&self, _endpoint: &Url) -> Result<String, UpdaterError> {
+                Ok(self.manifest_json.clone())
+            }
+
+            fn download_artifact(
+                &self,
+                url: &Url,
+                on_progress: &dyn Fn(UpdateProgress),
+            ) -> Result<Vec<u8>, UpdaterError> {
+                self.downloaded_urls
+                    .lock()
+                    .expect("downloaded_urls mutex poisoned")
+                    .push(url.as_str().to_string());
+                let len = self.artifact_bytes.len() as u64;
+                on_progress(UpdateProgress {
+                    downloaded_bytes: len,
+                    total_bytes: len,
+                });
+                Ok(self.artifact_bytes.clone())
+            }
+        }
+
+        let tmp = TempDir::new().expect("temp dir");
+        let payload = b"real draki-bundler dmg payload for cross-crate updater round-trip".to_vec();
+        let expected_sha = compute_sha256_hex(&payload);
+
+        // 1. Configured `endpoints` template -> absolute HTTPS URLs in `platforms[target]`.
+        let out_abs = tmp.path().join("out-abs");
+        let dmg_abs = out_abs.join("dmg/Draki Sample_2.0.0_aarch64.dmg");
+        fs::create_dir_all(dmg_abs.parent().unwrap()).unwrap();
+        fs::write(&dmg_abs, &payload).unwrap();
+
+        let make_opts = |out_dir: std::path::PathBuf, endpoints: Vec<String>| BundleOptions {
+            project_dir: tmp.path().to_path_buf(),
+            binary_path: tmp.path().join("draki-sample"),
+            binary_name: "draki-sample".to_string(),
+            out_dir,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::Dmg],
+            config: BundleConfig {
+                product_name: Some("Draki Sample".to_string()),
+                identifier: Some("dev.draki.sample".to_string()),
+                version: Some("2.0.0".to_string()),
+                updater: UpdaterBundleConfig {
+                    enabled: true,
+                    endpoints,
+                    channel: Some("stable".to_string()),
+                    pubkey: None,
+                },
+                ..BundleConfig::default()
+            },
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: true,
+            tool_search_paths: Some(Vec::new()),
+        };
+
+        let abs_manifest_path = write_update_manifest(
+            &make_opts(
+                out_abs,
+                vec!["https://updates.draki.dev/{{target}}/latest.json".to_string()],
+            ),
+            &[BundleArtifact {
+                format: BundleFormat::Dmg,
+                path: dmg_abs.clone(),
+                notes: Vec::new(),
+            }],
+        )
+        .expect("draki-bundler write_update_manifest (absolute endpoint) must succeed");
+
+        let abs_bm_sha = compute_sha256_hex(
+            &fs::read(format!("{}.blockmap", dmg_abs.display())).expect("read generated blockmap"),
+        );
+        let abs_manifest_raw = fs::read_to_string(&abs_manifest_path).unwrap();
+        let parsed_abs = UpdateManifest::from_json(&abs_manifest_raw)
+            .expect("real draki-bundler manifest must deserialize in draki-plugin-updater");
+        assert_eq!(parsed_abs.version, Version::new(2, 0, 0));
+        let abs_release = &parsed_abs.platforms["aarch64-apple-darwin"];
+        assert_eq!(
+            abs_release.url,
+            "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_2.0.0_aarch64.dmg"
+        );
+        assert_eq!(abs_release.sha256, expected_sha);
+        assert_eq!(abs_release.size, payload.len() as u64);
+        assert_eq!(
+            abs_release.blockmap_url.as_deref(),
+            Some(
+                "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_2.0.0_aarch64.dmg.blockmap"
+            )
+        );
+        assert_eq!(abs_release.blockmap_sha256.as_deref(), Some(abs_bm_sha.as_str()));
+
+        let abs_transport = Arc::new(UrlCapturingTransport {
+            manifest_json: abs_manifest_raw,
+            artifact_bytes: payload.clone(),
+            downloaded_urls: Mutex::new(Vec::new()),
+        });
+        let abs_installer = Arc::new(RecordingInstaller::new());
+        let abs_engine = UpdaterEngine::new(
+            UpdaterConfig::new("1.4.2", "https://updates.draki.dev/aarch64-apple-darwin/latest.json")
+                .unwrap()
+                .with_platform_key("aarch64-apple-darwin"),
+            Arc::clone(&abs_transport) as Arc<dyn UpdateTransport>,
+            Arc::clone(&abs_installer) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+        assert!(matches!(
+            abs_engine.check_and_install(),
+            Ok(UpdateCheckResult::Available(u)) if u.target_version == Version::new(2, 0, 0)
+        ));
+        assert_eq!(
+            *abs_transport.downloaded_urls.lock().unwrap(),
+            vec!["https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_2.0.0_aarch64.dmg"]
+        );
+        assert_eq!(
+            abs_installer.payloads(),
+            vec![(Version::new(2, 0, 0), payload.clone())]
+        );
+
+        // 2. Empty `endpoints` -> relative percent-encoded URLs resolved against `UpdaterConfig::endpoint`.
+        let out_rel = tmp.path().join("out-rel");
+        let dmg_rel = out_rel.join("dmg/Draki Sample_2.0.0_aarch64.dmg");
+        fs::create_dir_all(dmg_rel.parent().unwrap()).unwrap();
+        fs::write(&dmg_rel, &payload).unwrap();
+
+        let rel_manifest_path = write_update_manifest(
+            &make_opts(out_rel, Vec::new()),
+            &[BundleArtifact {
+                format: BundleFormat::Dmg,
+                path: dmg_rel.clone(),
+                notes: Vec::new(),
+            }],
+        )
+        .expect("draki-bundler write_update_manifest (empty endpoints) must succeed");
+
+        let rel_bm_sha = compute_sha256_hex(
+            &fs::read(format!("{}.blockmap", dmg_rel.display())).expect("read relative blockmap"),
+        );
+        let rel_manifest_raw = fs::read_to_string(&rel_manifest_path).unwrap();
+        let parsed_rel = UpdateManifest::from_json(&rel_manifest_raw)
+            .expect("relative draki-bundler manifest must deserialize cleanly");
+        let rel_release = &parsed_rel.platforms["aarch64-apple-darwin"];
+        assert_eq!(rel_release.url, "dmg/Draki%20Sample_2.0.0_aarch64.dmg");
+        assert_eq!(
+            rel_release.blockmap_url.as_deref(),
+            Some("dmg/Draki%20Sample_2.0.0_aarch64.dmg.blockmap")
+        );
+        assert_eq!(rel_release.blockmap_sha256.as_deref(), Some(rel_bm_sha.as_str()));
+
+        let rel_transport = Arc::new(UrlCapturingTransport {
+            manifest_json: rel_manifest_raw,
+            artifact_bytes: payload.clone(),
+            downloaded_urls: Mutex::new(Vec::new()),
+        });
+        let rel_installer = Arc::new(RecordingInstaller::new());
+        let rel_engine = UpdaterEngine::new(
+            UpdaterConfig::new(
+                "1.4.2",
+                "https://releases.draki.dev/stable/aarch64-apple-darwin/update-manifest.json",
+            )
+            .unwrap()
+            .with_platform_key("aarch64-apple-darwin"),
+            Arc::clone(&rel_transport) as Arc<dyn UpdateTransport>,
+            Arc::clone(&rel_installer) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+        assert!(matches!(
+            rel_engine.check_and_install(),
+            Ok(UpdateCheckResult::Available(u)) if u.target_version == Version::new(2, 0, 0)
+        ));
+        assert_eq!(
+            *rel_transport.downloaded_urls.lock().unwrap(),
+            vec![
+                "https://releases.draki.dev/stable/aarch64-apple-darwin/dmg/Draki%20Sample_2.0.0_aarch64.dmg"
+            ]
+        );
+        assert_eq!(
+            rel_installer.payloads(),
+            vec![(Version::new(2, 0, 0), payload)]
+        );
     }
 }

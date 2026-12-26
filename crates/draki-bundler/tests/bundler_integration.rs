@@ -527,6 +527,47 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
         .map(|b| format!("{b:02x}"))
         .collect();
     assert_eq!(dmg_entry.sha256, direct_hex);
+
+    // 4. Verify unified `platforms[target]` snake_case schema matches `draki-plugin-updater`.
+    let platform_entry = manifest
+        .platforms
+        .get("aarch64-apple-darwin")
+        .expect("update-manifest.json must populate platforms[target]");
+    assert_eq!(
+        platform_entry.url,
+        "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_1.4.2_aarch64.dmg"
+    );
+    assert_eq!(platform_entry.sha256, dmg_entry.sha256);
+    assert_eq!(platform_entry.size, dmg_entry.size);
+    assert_eq!(
+        platform_entry.blockmap_url.as_deref(),
+        Some(
+            "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_1.4.2_aarch64.dmg.blockmap"
+        )
+    );
+    assert_eq!(platform_entry.blockmap_sha256, dmg_entry.blockmap_sha256);
+    assert_eq!(platform_entry.signature, None);
+
+    let platform_json = manifest_json["platforms"]["aarch64-apple-darwin"]
+        .as_object()
+        .expect("platforms[target] JSON object");
+    assert_eq!(platform_json["url"], platform_entry.url);
+    assert_eq!(platform_json["sha256"], platform_entry.sha256);
+    assert_eq!(platform_json["size"], platform_entry.size);
+    assert_eq!(
+        platform_json["blockmap_url"],
+        platform_entry.blockmap_url.as_deref().unwrap()
+    );
+    assert_eq!(
+        platform_json["blockmap_sha256"],
+        platform_entry.blockmap_sha256.as_deref().unwrap()
+    );
+    assert!(!platform_json.contains_key("blockmapUrl"));
+    assert!(!platform_json.contains_key("blockmapSha256"));
+
+    let generated = draki_bundler::updater::generate_update_manifest(&options, &output.artifacts)
+        .expect("generate_update_manifest should succeed");
+    assert_eq!(generated, manifest);
 }
 
 #[test]
@@ -1198,6 +1239,27 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
         r#"<RegistryValue Root="HKCU" Key="Software\Draki Labs\dev.draki.sample" Name="Installed" Type="integer" Value="1" KeyPath="yes" />"#
     ));
     assert!(wxs.contains(r#"<RemoveFolder Id="RemoveInstallFolder" On="uninstall" />"#));
+    assert!(
+        !wxs.contains("Guid=\"*\""),
+        "perUser WiX components must use deterministic GUIDs instead of Guid=\"*\""
+    );
+    assert!(wxs.contains(r#"<File Id="ResourceFile_0" Name="readme.txt""#));
+    assert!(wxs.contains(r#"<ComponentRef Id="ResourceComponent_0" />"#));
+    assert!(
+        !wxs.contains("<ProgId"),
+        "perUser WiX manifest must register file associations under HKCU Software\\Classes"
+    );
+    assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\dev.draki.sample.assoc.0">"#));
+    assert!(wxs.contains(r#"<RegistryValue Type="string" Value="Draki project document" />"#));
+    assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\dev.draki.sample.assoc.1">"#));
+    assert!(wxs.contains(r#"<RegistryValue Type="string" Value="Plain Text" />"#));
+    assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\.drk">"#));
+    assert!(wxs.contains(r#"<RegistryValue Type="string" Name="Content Type" Value="application/x-draki-doc" />"#));
+    assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\.md">"#));
+    assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\.txt">"#));
+    assert!(wxs.contains(r#"<RegistryValue Type="string" Name="Content Type" Value="text/plain" />"#));
+    assert!(wxs.contains(r#"<RegistryValue Type="string" Name="dev.draki.sample.assoc.0" Value="" />"#));
+    assert!(wxs.contains(r#"<RegistryValue Type="string" Name="dev.draki.sample.assoc.1" Value="" />"#));
 
     // Verify WiX v4 `perMachine` mode (`File ... KeyPath="yes"`), `upgrade_code` XML escaping, and MSI version clamping.
     let mut machine_opts = options.clone();
@@ -1218,6 +1280,27 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
         per_machine_file_line.contains("KeyPath=\"yes\" />"),
         "perMachine <File> must keep KeyPath=\"yes\": {per_machine_file_line}"
     );
+    let per_machine_res_line = machine_wxs
+        .lines()
+        .find(|line| line.contains("<File Id=\"ResourceFile_0\""))
+        .expect("perMachine ResourceFile_0 element");
+    assert!(
+        per_machine_res_line.contains("Name=\"readme.txt\"")
+            && per_machine_res_line.contains("KeyPath=\"yes\" />"),
+        "perMachine resource <File> must set KeyPath=\"yes\": {per_machine_res_line}"
+    );
+    assert!(machine_wxs.contains(
+        r#"<ProgId Id="dev.draki.sample.assoc.0" Description="Draki project document" Icon="MainExecutable" IconIndex="0" Advertise="no">"#
+    ));
+    assert!(machine_wxs.contains(
+        r#"<ProgId Id="dev.draki.sample.assoc.1" Description="Plain Text" Icon="MainExecutable" IconIndex="0" Advertise="no">"#
+    ));
+    assert!(machine_wxs.contains(r#"<Extension Id="drk" ContentType="application/x-draki-doc">"#));
+    assert!(machine_wxs.contains(r#"<Extension Id="md" ContentType="application/x-draki-doc">"#));
+    assert!(machine_wxs.contains(r#"<Extension Id="txt" ContentType="text/plain">"#));
+    assert!(machine_wxs.contains(
+        r#"<Verb Id="open" Command="Open" TargetFile="MainExecutable" Argument="&quot;%1&quot;" />"#
+    ));
     assert!(!machine_wxs.contains("Name=\"Installed\""));
     assert!(!machine_wxs.contains("RemoveInstallFolder"));
 
@@ -1270,14 +1353,86 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
     ));
 }
 
+#[cfg(unix)]
+fn create_mock_wasm_bindgen(tools_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(tools_dir).unwrap();
+    let mock_bindgen = tools_dir.join("wasm-bindgen");
+    fs::write(
+        &mock_bindgen,
+        "#!/bin/sh\n\
+         target=\"\"\n\
+         out_dir=\"\"\n\
+         out_name=\"\"\n\
+         input=\"\"\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --target) target=\"$2\"; shift 2 ;;\n\
+             --out-dir) out_dir=\"$2\"; shift 2 ;;\n\
+             --out-name) out_name=\"$2\"; shift 2 ;;\n\
+             *) input=\"$1\"; shift ;;\n\
+           esac\n\
+         done\n\
+         if [ \"$target\" != \"web\" ]; then\n\
+           echo \"expected --target web, got '$target'\" >&2\n\
+           exit 1\n\
+         fi\n\
+         printf 'export default async function init() {}\\n' > \"$out_dir/$out_name.js\"\n\
+         cp \"$input\" \"$out_dir/${out_name}_bg.wasm\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_bindgen).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_bindgen, perms).unwrap();
+}
+
+#[test]
+fn wasm_bundle_fails_fast_when_wasm_bindgen_is_missing() {
+    let tmp = TempDir::new().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&project_dir).unwrap();
+    let wasm_bin = create_dummy_binary(&project_dir, "draki_sample.wasm", b"\0asm\x01\x00\x00\x00");
+
+    let options = BundleOptions {
+        project_dir,
+        binary_path: wasm_bin,
+        binary_name: "draki-sample".to_string(),
+        out_dir: out_dir.clone(),
+        target_triple: "wasm32-unknown-unknown".to_string(),
+        target_platform: TargetPlatform::Wasm,
+        formats: vec![BundleFormat::Wasm],
+        config: sample_bundle_config(),
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    };
+
+    let err = bundle_project(&options).expect_err("missing wasm-bindgen must fail fast");
+    assert!(matches!(
+        err,
+        BundlerError::MissingExternalTool { ref tool, ref purpose }
+            if tool == "wasm-bindgen" && purpose.contains("cargo install wasm-bindgen-cli")
+    ));
+    assert!(
+        !out_dir.join("wasm").exists(),
+        "must not create wasm output directory when wasm-bindgen is absent"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
     let tmp = TempDir::new().expect("temp dir");
     let project_dir = tmp.path().join("project");
     let public_dir = project_dir.join("public");
     let out_dir = tmp.path().join("out");
+    let mock_tools = tmp.path().join("tools");
     fs::create_dir_all(&public_dir).unwrap();
     fs::write(public_dir.join("robots.txt"), b"User-agent: *\nAllow: /\n").unwrap();
+    create_mock_wasm_bindgen(&mock_tools);
 
     // Minimal valid WebAssembly module header (`\0asm` version 1).
     let wasm_payload = b"\0asm\x01\x00\x00\x00";
@@ -1298,15 +1453,16 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
         emit_updater_manifest: true,
-        tool_search_paths: Some(Vec::new()),
+        tool_search_paths: Some(vec![mock_tools]),
     };
 
     let output = bundle_project(&options).expect("WASM bundle should succeed");
     assert_eq!(output.artifacts.len(), 1);
     let wasm_out = &output.artifacts[0].path;
-    assert!(wasm_out.join("draki_sample.wasm").is_file());
+    assert!(wasm_out.join("draki_sample.js").is_file());
+    assert!(wasm_out.join("draki_sample_bg.wasm").is_file());
     assert_eq!(
-        fs::read(wasm_out.join("draki_sample.wasm")).unwrap(),
+        fs::read(wasm_out.join("draki_sample_bg.wasm")).unwrap(),
         wasm_payload
     );
     assert!(wasm_out.join("robots.txt").is_file());
@@ -1317,7 +1473,8 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
     assert!(index_html.contains("<canvas id=\"sample-canvas\"></canvas>"));
     assert!(index_html.contains("<title>Draki Sample Web</title>"));
     assert!(index_html.contains("./manifest.json"));
-    assert!(index_html.contains("draki_sample.wasm"));
+    assert!(index_html.contains("import init from './draki_sample.js';"));
+    assert!(!index_html.contains("WebAssembly.instantiate"));
 
     let pwa: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(wasm_out.join("manifest.json")).unwrap())
@@ -1335,6 +1492,10 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
     assert!(manifest.artifacts[0].blockmap_file.is_none());
     assert!(manifest.artifacts[0].blockmap_sha256.is_none());
     assert!(
+        manifest.platforms.is_empty(),
+        "WASM directory bundle must not populate single-file platforms map"
+    );
+    assert!(
         !out_dir
             .join(format!("{}.blockmap", manifest.artifacts[0].relative_path))
             .exists(),
@@ -1342,12 +1503,15 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn wasm_bundle_escapes_html_and_sanitizes_unsafe_canvas_id() {
     let tmp = TempDir::new().expect("temp dir");
     let project_dir = tmp.path().join("project");
     let out_dir = tmp.path().join("out");
+    let mock_tools = tmp.path().join("tools");
     fs::create_dir_all(&project_dir).unwrap();
+    create_mock_wasm_bindgen(&mock_tools);
     let wasm_bin = create_dummy_binary(&project_dir, "demo.wasm", b"\0asm\x01\x00\x00\x00");
 
     let cfg = BundleConfig {
@@ -1375,7 +1539,7 @@ fn wasm_bundle_escapes_html_and_sanitizes_unsafe_canvas_id() {
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
         emit_updater_manifest: false,
-        tool_search_paths: Some(Vec::new()),
+        tool_search_paths: Some(vec![mock_tools]),
     };
 
     let output = bundle_project(&options).expect("WASM bundle should succeed");
@@ -1391,13 +1555,16 @@ fn wasm_bundle_escapes_html_and_sanitizes_unsafe_canvas_id() {
     assert!(index_html.contains("#draki-canvas {"));
 }
 
+#[cfg(unix)]
 #[test]
 fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
     let tmp = TempDir::new().expect("temp dir");
     let project_dir = tmp.path().join("project");
     let out_valid = tmp.path().join("out-valid");
     let out_unsafe = tmp.path().join("out-unsafe");
+    let mock_tools = tmp.path().join("tools");
     fs::create_dir_all(&project_dir).unwrap();
+    create_mock_wasm_bindgen(&mock_tools);
     let wasm_bin = create_dummy_binary(&project_dir, "web_demo.wasm", b"\0asm\x01\x00\x00\x00");
 
     let valid_opts = BundleOptions {
@@ -1419,7 +1586,7 @@ fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
         emit_updater_manifest: false,
-        tool_search_paths: Some(Vec::new()),
+        tool_search_paths: Some(vec![mock_tools.clone()]),
     };
     let valid_out = bundle_project(&valid_opts).expect("valid mount_id bundle should succeed");
     let valid_html = fs::read_to_string(valid_out.artifacts[0].path.join("index.html")).unwrap();
@@ -1446,7 +1613,7 @@ fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
         emit_updater_manifest: false,
-        tool_search_paths: Some(Vec::new()),
+        tool_search_paths: Some(vec![mock_tools]),
     };
     let unsafe_out = bundle_project(&unsafe_opts).expect("unsafe mount_id should fall back cleanly");
     let unsafe_html = fs::read_to_string(unsafe_out.artifacts[0].path.join("index.html")).unwrap();
