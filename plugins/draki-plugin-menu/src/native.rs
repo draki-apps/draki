@@ -139,6 +139,10 @@ enum NativeItemRef {
 }
 
 struct NativeMenuStore {
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows")),
+        allow(dead_code)
+    )]
     menu_bar: Option<muda::Menu>,
     context_menus: HashMap<String, muda::Menu>,
     items: HashMap<String, NativeItemRef>,
@@ -226,6 +230,9 @@ fn teardown_native_store(store: NativeMenuStore) {
         // SAFETY: `hwnd` was captured from a live Win32 window where `init_for_hwnd` succeeded.
         let _ = unsafe { menu_bar.remove_for_hwnd(hwnd) };
     }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    drop(store);
 }
 
 impl MenuHandle for NativeMenuHandle {
