@@ -1,6 +1,8 @@
 //! Thin Iced 0.14 GPU Canvas adapter powered by the engine-agnostic [`draki_chart`] kernel.
 
 use std::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 pub use draki_chart::{
@@ -59,12 +61,30 @@ impl<Message> DrakiChartProgram<Message> {
     }
 }
 
+const THEME_UNOBSERVED: u8 = 0;
+const THEME_LIGHT: u8 = 1;
+const THEME_DARK: u8 = 2;
+
 /// Persistent Iced canvas state wrapping the engine-agnostic [`ChartState`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DrakiChartState {
     pub inner: ChartState,
     last_tick: Option<iced::time::Instant>,
     last_click_at: Option<iced::time::Instant>,
+    theme_mode: AtomicU8,
+    last_reported_snapshot: Mutex<Option<draki_runtime::chart_debug::LiveChartSnapshot>>,
+}
+
+impl Default for DrakiChartState {
+    fn default() -> Self {
+        Self {
+            inner: ChartState::default(),
+            last_tick: None,
+            last_click_at: None,
+            theme_mode: AtomicU8::new(THEME_UNOBSERVED),
+            last_reported_snapshot: Mutex::new(None),
+        }
+    }
 }
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(320);
@@ -79,6 +99,52 @@ impl DrakiChartState {
         let running = self.inner.tick(spec.animate, dt) || data_changed;
         self.last_tick = if running { Some(now) } else { None };
         running
+    }
+
+    fn observed_is_dark(&self) -> Option<bool> {
+        match self.theme_mode.load(Ordering::Relaxed) {
+            THEME_LIGHT => Some(false),
+            THEME_DARK => Some(true),
+            _ => None,
+        }
+    }
+
+    fn is_dark_or_default(&self) -> bool {
+        self.observed_is_dark().unwrap_or(false)
+    }
+
+    fn report_devtools_if_changed(&self, chart_id: &str, spec: &ChartSpec, is_dark: bool) {
+        let snapshot = build_live_chart_snapshot(chart_id, spec, is_dark);
+        let changed = {
+            let mut last = self
+                .last_reported_snapshot
+                .lock()
+                .expect("chart devtools snapshot mutex poisoned");
+            if last.as_ref() != Some(&snapshot) {
+                *last = Some(snapshot.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            draki_runtime::chart_debug::report_live_chart(snapshot);
+        }
+    }
+
+    fn sync_theme_and_report_devtools(
+        &self,
+        debug_id: Option<&str>,
+        spec: &ChartSpec,
+        theme: &iced::Theme,
+    ) -> bool {
+        let is_dark = theme.extended_palette().is_dark;
+        let encoded = if is_dark { THEME_DARK } else { THEME_LIGHT };
+        self.theme_mode.store(encoded, Ordering::Relaxed);
+        if let Some(id) = debug_id {
+            self.report_devtools_if_changed(id, spec, is_dark);
+        }
+        is_dark
     }
 }
 
@@ -299,8 +365,10 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
 
         match event {
             iced::widget::canvas::Event::Window(iced::window::Event::RedrawRequested(now)) => {
-                if let Some(id) = self.debug_id.as_deref() {
-                    state.inner.report_devtools_if_changed(id, &effective, false);
+                if let Some(id) = self.debug_id.as_deref()
+                    && let Some(is_dark) = state.observed_is_dark()
+                {
+                    state.report_devtools_if_changed(id, &effective, is_dark);
                 }
                 if state.tick(&effective, *now) {
                     return Some(iced::widget::canvas::Action::request_redraw());
@@ -331,7 +399,12 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
                 state.last_click_at = Some(now);
                 state.inner.cursor = Some(pt);
 
-                let hit_scene = render_chart_scene(&effective, &state.inner, size, false);
+                let hit_scene = render_chart_scene(
+                    &effective,
+                    &state.inner,
+                    size,
+                    state.is_dark_or_default(),
+                );
                 let outcome = state
                     .inner
                     .on_pointer_down(pt, &hit_scene, &effective, click_count);
@@ -384,7 +457,8 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
         cursor: iced::mouse::Cursor,
     ) -> Vec<iced::widget::canvas::Geometry> {
         let effective = effective_chart_spec_cow(&self.spec, self.debug_id.as_deref());
-        let is_dark = theme.extended_palette().is_dark;
+        let is_dark =
+            state.sync_theme_and_report_devtools(self.debug_id.as_deref(), &effective, theme);
         let size = Size::new(bounds.width, bounds.height);
 
         // Ensure cursor matches live draw coordinates even on initial hover before move settles.
@@ -411,7 +485,12 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
             if effective.show_legend && effective.interactive_legend {
                 let pt = Point::new(rel.x, rel.y);
                 let size = Size::new(bounds.width, bounds.height);
-                let scene = render_chart_scene(&effective, &state.inner, size, false);
+                let scene = render_chart_scene(
+                    &effective,
+                    &state.inner,
+                    size,
+                    state.is_dark_or_default(),
+                );
                 if scene.legend_hits.iter().any(|h| h.rect.contains(pt))
                     || scene.reset_zoom_rect.is_some_and(|r| r.contains(pt))
                     || (self.on_point_click.is_some() && scene.hovered_click.is_some())
@@ -480,7 +559,8 @@ mod tests {
         let mut state = DrakiChartState::default();
         let bounds = iced::Rectangle::with_size(iced::Size::new(320.0, 200.0));
 
-        // RedrawRequested reports both series (including empty series stats) and keeps animating.
+        // Frame-0 RedrawRequested before first draw() animates without publishing a premature
+        // light-mode snapshot; once draw() observes an authoritative Theme, live stats are reported.
         let ev = iced::widget::canvas::Event::Window(iced::window::Event::RedrawRequested(t0));
         let act = iced::widget::canvas::Program::update(
             &prog,
@@ -490,6 +570,14 @@ mod tests {
             iced::mouse::Cursor::Unavailable,
         );
         assert!(act.is_some());
+        assert!(draki_runtime::chart_debug::live_charts().is_empty());
+
+        let effective = effective_chart_spec_cow(&prog.spec, prog.debug_id.as_deref());
+        assert!(!state.sync_theme_and_report_devtools(
+            prog.debug_id.as_deref(),
+            &effective,
+            &iced::Theme::Light,
+        ));
         let live = draki_runtime::chart_debug::live_charts();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].chart_id, "page:Dash#3");
@@ -628,5 +716,106 @@ mod tests {
             .is_some()
         );
         assert!(state.inner.is_zoomed());
+    }
+
+    #[test]
+    fn devtools_snapshot_tracks_iced_theme_dark_mode_dedup_overrides_and_no_debug_id() {
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+
+        let bounds = iced::Rectangle::with_size(iced::Size::new(320.0, 200.0));
+        let redraw_ev = || {
+            iced::widget::canvas::Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ))
+        };
+
+        // A chart without debug_id must never emit live DevTools snapshots.
+        let unlabelled = DrakiChartProgram::<()>::new(sample_spec());
+        let mut unlabelled_state = DrakiChartState::default();
+        assert!(unlabelled_state.sync_theme_and_report_devtools(
+            unlabelled.debug_id.as_deref(),
+            &unlabelled.spec,
+            &iced::Theme::Dark,
+        ));
+        let _ = iced::widget::canvas::Program::update(
+            &unlabelled,
+            &mut unlabelled_state,
+            &redraw_ev(),
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(draki_runtime::chart_debug::live_charts().is_empty());
+
+        let prog = DrakiChartProgram::<()>::new(sample_spec()).with_debug_id("page:ThemeChart#1");
+        let mut state = DrakiChartState::default();
+        let effective = effective_chart_spec_cow(&prog.spec, prog.debug_id.as_deref());
+
+        // Frame-0 RedrawRequested before draw() observes a Theme must not publish a bogus light snapshot.
+        let _ = iced::widget::canvas::Program::update(
+            &prog,
+            &mut state,
+            &redraw_ev(),
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(draki_runtime::chart_debug::live_charts().is_empty());
+
+        // Dark Iced theme derives is_dark = true and reports dark series color (#7dd3fc).
+        assert!(state.sync_theme_and_report_devtools(
+            prog.debug_id.as_deref(),
+            &effective,
+            &iced::Theme::Dark,
+        ));
+        let dark_live = draki_runtime::chart_debug::live_charts();
+        assert_eq!(dark_live.len(), 1);
+        assert_eq!(dark_live[0].chart_id, "page:ThemeChart#1");
+        assert_eq!(dark_live[0].series[0].color, "#7dd3fc");
+        assert!(dark_live[0].show_grid);
+
+        // Snapshot deduplication: if externally removed and spec/theme are unchanged,
+        // RedrawRequested must not spuriously re-emit.
+        assert!(draki_runtime::chart_debug::remove_live_chart("page:ThemeChart#1"));
+        let _ = iced::widget::canvas::Program::update(
+            &prog,
+            &mut state,
+            &redraw_ev(),
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(draki_runtime::chart_debug::live_charts().is_empty());
+
+        // Applying a DevTools override mutates the effective spec, causing RedrawRequested
+        // to re-emit while preserving dark mode (#7dd3fc).
+        draki_runtime::chart_debug::set_chart_override(
+            "page:ThemeChart#1".to_string(),
+            draki_runtime::chart_debug::ChartOverride {
+                show_grid: Some(false),
+                ..Default::default()
+            },
+        );
+        let _ = iced::widget::canvas::Program::update(
+            &prog,
+            &mut state,
+            &redraw_ev(),
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let overridden = draki_runtime::chart_debug::live_charts();
+        assert_eq!(overridden.len(), 1);
+        assert!(!overridden[0].show_grid);
+        assert_eq!(overridden[0].series[0].color, "#7dd3fc");
+
+        // Switching to Iced Light theme updates DevTools snapshot to light series color (#38bdf8).
+        let effective_with_override = effective_chart_spec_cow(&prog.spec, prog.debug_id.as_deref());
+        assert!(!state.sync_theme_and_report_devtools(
+            prog.debug_id.as_deref(),
+            &effective_with_override,
+            &iced::Theme::Light,
+        ));
+        let light_live = draki_runtime::chart_debug::live_charts();
+        assert_eq!(light_live.len(), 1);
+        assert!(!light_live[0].show_grid);
+        assert_eq!(light_live[0].series[0].color, "#38bdf8");
     }
 }

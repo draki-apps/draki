@@ -65,40 +65,155 @@ impl LayoutDelta {
     }
 }
 
+/// Maximum number of distinct `layout_id` bounds retained concurrently in [`SharedLayoutRegistry`].
+/// When full, recording a new key evicts the least-recently-updated entry.
+pub const MAX_SHARED_LAYOUT_ENTRIES: usize = 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct SharedLayoutEntry {
+    rect: LayoutRect,
+    seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct SharedLayoutStore {
+    next_seq: u64,
+    entries: HashMap<String, SharedLayoutEntry>,
+}
+
+impl SharedLayoutStore {
+    fn alloc_seq(&mut self) -> u64 {
+        if let Some(next) = self.next_seq.checked_add(1) {
+            self.next_seq = next;
+            return next;
+        }
+        self.compact_sequences();
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    fn compact_sequences(&mut self) {
+        let mut ordered: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .map(|(k, entry)| (entry.seq, k.clone()))
+            .collect();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (idx, (_, key)) in ordered.into_iter().enumerate() {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.seq = (idx as u64) + 1;
+            }
+        }
+        self.next_seq = self.entries.len() as u64;
+    }
+
+    fn record(
+        &mut self,
+        layout_id: &str,
+        rect: LayoutRect,
+        max_entries: usize,
+    ) -> Option<LayoutRect> {
+        if max_entries == 0 {
+            self.entries.clear();
+            self.next_seq = 0;
+            return None;
+        }
+
+        let seq = self.alloc_seq();
+        if let Some(existing) = self.entries.get_mut(layout_id) {
+            let prev = existing.rect;
+            existing.rect = rect;
+            existing.seq = seq;
+            return Some(prev);
+        }
+
+        while self.entries.len() >= max_entries {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+
+        self.entries
+            .insert(layout_id.to_string(), SharedLayoutEntry { rect, seq });
+        None
+    }
+}
+
 /// Process-wide shared element bounds registry enabling `layoutId` transitions when an element
 /// unmounts in one branch (e.g., active tab indicator) and mounts in another.
 #[derive(Debug, Default)]
 pub struct SharedLayoutRegistry;
 
-static SHARED_BOUNDS: OnceLock<Mutex<HashMap<String, LayoutRect>>> = OnceLock::new();
+static SHARED_BOUNDS: OnceLock<Mutex<SharedLayoutStore>> = OnceLock::new();
 
 impl SharedLayoutRegistry {
-    fn map() -> &'static Mutex<HashMap<String, LayoutRect>> {
-        SHARED_BOUNDS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn store() -> &'static Mutex<SharedLayoutStore> {
+        SHARED_BOUNDS.get_or_init(|| Mutex::new(SharedLayoutStore::default()))
+    }
+
+    /// Builds a collision-free scoped layout key for multi-window or multi-subtree isolation.
+    pub fn scoped_key(scope: &str, layout_id: &str) -> String {
+        format!("{}:{scope}:{layout_id}", scope.len())
     }
 
     /// Records the latest observed bounds for `layout_id` and returns the previous bounds if any.
     pub fn record(layout_id: &str, rect: LayoutRect) -> Option<LayoutRect> {
-        let mut guard = Self::map()
+        let mut guard = Self::store()
             .lock()
             .expect("shared layout registry mutex poisoned");
-        guard.insert(layout_id.to_string(), rect)
+        guard.record(layout_id, rect, MAX_SHARED_LAYOUT_ENTRIES)
     }
 
     /// Peeks the last known bounds for `layout_id` without modifying the registry.
     pub fn last(layout_id: &str) -> Option<LayoutRect> {
-        let guard = Self::map()
+        let store = SHARED_BOUNDS.get()?;
+        let guard = store
             .lock()
             .expect("shared layout registry mutex poisoned");
-        guard.get(layout_id).copied()
+        guard.entries.get(layout_id).map(|entry| entry.rect)
     }
 
-    /// Clears all stored entries (primarily for isolated tests).
+    /// Removes the stored bounds for `layout_id`, returning `true` if an entry was removed.
+    pub fn remove(layout_id: &str) -> bool {
+        let Some(store) = SHARED_BOUNDS.get() else {
+            return false;
+        };
+        let mut guard = store
+            .lock()
+            .expect("shared layout registry mutex poisoned");
+        guard.entries.remove(layout_id).is_some()
+    }
+
+    /// Returns the number of currently stored `layout_id` entries.
+    pub fn len() -> usize {
+        let Some(store) = SHARED_BOUNDS.get() else {
+            return 0;
+        };
+        let guard = store
+            .lock()
+            .expect("shared layout registry mutex poisoned");
+        guard.entries.len()
+    }
+
+    /// Returns `true` when no `layout_id` entries are stored.
+    pub fn is_empty() -> bool {
+        Self::len() == 0
+    }
+
+    /// Clears all stored entries (primarily for isolated tests or window resets).
     pub fn clear() {
-        if let Some(m) = SHARED_BOUNDS.get() {
-            m.lock()
-                .expect("shared layout registry mutex poisoned")
-                .clear();
+        if let Some(store) = SHARED_BOUNDS.get() {
+            let mut guard = store
+                .lock()
+                .expect("shared layout registry mutex poisoned");
+            guard.entries.clear();
+            guard.next_seq = 0;
         }
     }
 }
@@ -283,5 +398,129 @@ mod tests {
         assert!(tracker.observe(LayoutRect::new(100.0, 0.0, 0.0, 40.0), None));
         assert!(tracker.delta().scale_x.is_finite());
         assert!(tracker.delta().dx.is_finite());
+    }
+
+    #[test]
+    fn shared_layout_registry_supports_scoped_keys_removal_and_clear() {
+        let _g = SharedLayoutGuard::lock();
+        assert!(SharedLayoutRegistry::is_empty());
+        assert_eq!(SharedLayoutRegistry::len(), 0);
+
+        let win_a = SharedLayoutRegistry::scoped_key("win:a", "tab-pill");
+        let win_b = SharedLayoutRegistry::scoped_key("win", "a:tab-pill");
+        assert_ne!(win_a, win_b, "scoped keys must not collide across delimiter boundaries");
+        assert_ne!(
+            SharedLayoutRegistry::scoped_key("", "1:a"),
+            SharedLayoutRegistry::scoped_key("1", "a"),
+            "empty scope must not collide with digit-prefixed scope",
+        );
+        assert_ne!(
+            SharedLayoutRegistry::scoped_key("", ":a"),
+            SharedLayoutRegistry::scoped_key(":", "a"),
+            "empty scope must not collide with delimiter scope",
+        );
+
+        let rect_a = LayoutRect::new(10.0, 10.0, 80.0, 32.0);
+        let rect_b = LayoutRect::new(200.0, 10.0, 90.0, 32.0);
+        assert_eq!(SharedLayoutRegistry::record(&win_a, rect_a), None);
+        assert_eq!(SharedLayoutRegistry::record(&win_b, rect_b), None);
+        assert_eq!(SharedLayoutRegistry::len(), 2);
+        assert!(!SharedLayoutRegistry::is_empty());
+        assert_eq!(SharedLayoutRegistry::last(&win_a), Some(rect_a));
+        assert_eq!(SharedLayoutRegistry::last(&win_b), Some(rect_b));
+
+        assert!(SharedLayoutRegistry::remove(&win_a));
+        assert!(!SharedLayoutRegistry::remove(&win_a));
+        assert_eq!(SharedLayoutRegistry::last(&win_a), None);
+        assert_eq!(SharedLayoutRegistry::last(&win_b), Some(rect_b));
+        assert_eq!(SharedLayoutRegistry::len(), 1);
+
+        SharedLayoutRegistry::clear();
+        assert_eq!(SharedLayoutRegistry::len(), 0);
+        assert!(SharedLayoutRegistry::is_empty());
+    }
+
+    #[test]
+    fn shared_layout_registry_bounds_capacity_and_evicts_oldest_updated_entries() {
+        let _g = SharedLayoutGuard::lock();
+
+        for idx in 0..MAX_SHARED_LAYOUT_ENTRIES {
+            let key = format!("dynamic-card-{idx:04}");
+            let rect = LayoutRect::new(idx as f32, 0.0, 40.0, 40.0);
+            assert_eq!(SharedLayoutRegistry::record(&key, rect), None);
+        }
+        assert_eq!(SharedLayoutRegistry::len(), MAX_SHARED_LAYOUT_ENTRIES);
+
+        // Refresh entry 0 so entry 1 becomes the oldest-updated entry.
+        let refreshed = LayoutRect::new(999.0, 0.0, 40.0, 40.0);
+        assert_eq!(
+            SharedLayoutRegistry::record("dynamic-card-0000", refreshed),
+            Some(LayoutRect::new(0.0, 0.0, 40.0, 40.0))
+        );
+        assert_eq!(SharedLayoutRegistry::len(), MAX_SHARED_LAYOUT_ENTRIES);
+
+        // Peeking entry 1 via `last()` must NOT refresh its recency.
+        assert_eq!(
+            SharedLayoutRegistry::last("dynamic-card-0001"),
+            Some(LayoutRect::new(1.0, 0.0, 40.0, 40.0))
+        );
+
+        // Inserting two new keys must evict entries 1 and 2 while retaining entry 0 and entry 3.
+        let rect_new_a = LayoutRect::new(1.0, 2.0, 30.0, 30.0);
+        let rect_new_b = LayoutRect::new(3.0, 4.0, 30.0, 30.0);
+        assert_eq!(SharedLayoutRegistry::record("dynamic-card-new-a", rect_new_a), None);
+        assert_eq!(SharedLayoutRegistry::record("dynamic-card-new-b", rect_new_b), None);
+
+        assert_eq!(SharedLayoutRegistry::len(), MAX_SHARED_LAYOUT_ENTRIES);
+        assert_eq!(SharedLayoutRegistry::last("dynamic-card-0000"), Some(refreshed));
+        assert_eq!(SharedLayoutRegistry::last("dynamic-card-0001"), None);
+        assert_eq!(SharedLayoutRegistry::last("dynamic-card-0002"), None);
+        assert_eq!(
+            SharedLayoutRegistry::last("dynamic-card-0003"),
+            Some(LayoutRect::new(3.0, 0.0, 40.0, 40.0))
+        );
+        assert_eq!(SharedLayoutRegistry::last("dynamic-card-new-a"), Some(rect_new_a));
+        assert_eq!(SharedLayoutRegistry::last("dynamic-card-new-b"), Some(rect_new_b));
+
+        // Removing an entry at capacity frees a slot so the next insert evicts nothing.
+        assert!(SharedLayoutRegistry::remove("dynamic-card-new-b"));
+        assert_eq!(SharedLayoutRegistry::len(), MAX_SHARED_LAYOUT_ENTRIES - 1);
+        let rect_new_c = LayoutRect::new(5.0, 6.0, 30.0, 30.0);
+        assert_eq!(SharedLayoutRegistry::record("dynamic-card-new-c", rect_new_c), None);
+        assert_eq!(SharedLayoutRegistry::len(), MAX_SHARED_LAYOUT_ENTRIES);
+        assert_eq!(
+            SharedLayoutRegistry::last("dynamic-card-0003"),
+            Some(LayoutRect::new(3.0, 0.0, 40.0, 40.0))
+        );
+        assert_eq!(SharedLayoutRegistry::last("dynamic-card-new-c"), Some(rect_new_c));
+    }
+
+    #[test]
+    fn shared_layout_store_handles_zero_capacity_and_sequence_compaction() {
+        let mut store = SharedLayoutStore::default();
+        let rect_a = LayoutRect::new(1.0, 2.0, 10.0, 10.0);
+        let rect_b = LayoutRect::new(3.0, 4.0, 20.0, 20.0);
+        let rect_c = LayoutRect::new(5.0, 6.0, 30.0, 30.0);
+
+        // Zero capacity clears any existing entries and declines insertion.
+        assert_eq!(store.record("a", rect_a, 2), None);
+        assert_eq!(store.record("b", rect_b, 0), None);
+        assert!(store.entries.is_empty());
+        assert_eq!(store.next_seq, 0);
+
+        // Force sequence counter to u64::MAX and verify compaction preserves recency order
+        // so the oldest entry ("a") is evicted rather than the newly inserted entry ("c").
+        assert_eq!(store.record("a", rect_a, 2), None);
+        assert_eq!(store.record("b", rect_b, 2), None);
+        store.entries.get_mut("a").expect("a").seq = u64::MAX - 1;
+        store.entries.get_mut("b").expect("b").seq = u64::MAX;
+        store.next_seq = u64::MAX;
+
+        assert_eq!(store.record("c", rect_c, 2), None);
+        assert_eq!(store.entries.len(), 2);
+        assert!(!store.entries.contains_key("a"));
+        assert_eq!(store.entries.get("b").map(|e| e.rect), Some(rect_b));
+        assert_eq!(store.entries.get("c").map(|e| e.rect), Some(rect_c));
+        assert!(store.entries["b"].seq < store.entries["c"].seq);
     }
 }

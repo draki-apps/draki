@@ -235,4 +235,267 @@ describe("@draki/ui shadcn component library", () => {
       assert.equal(badgeContainer.node.data_styles?.[0]?.attr, "dirty");
     }
   });
+
+  test("merges both class and className with default styles on Label, UiSwitch, UiCheckbox, UiSelect, UiSlider, and UiProgress", () => {
+    const luminance = (c: { r: number; g: number; b: number }) => c.r + c.g + c.b;
+
+    const ir = runWithEvalContext({}, () => {
+      const [flag, setFlag] = useUiState(true, "flag");
+      const [themeName, setThemeName] = useUiState("base16-ocean", "themeName");
+      const [level, setLevel] = useUiState(42, "level");
+
+      return validateAndLowerNode(
+        <Column class="w-full gap-2">
+          <UiSwitch
+            label="Notifications"
+            checked={flag}
+            onToggle={setFlag}
+            class="w-full"
+            className="rounded-lg"
+          />
+          <UiCheckbox
+            label="Accept"
+            checked={flag}
+            onToggle={setFlag}
+            class="w-full"
+            className="text-zinc-900"
+          />
+          <UiSelect
+            options={["base16-ocean", "solarized-dark"]}
+            value={themeName}
+            onChange={setThemeName}
+            className="px-4"
+            class="px-6 w-full"
+          />
+          <UiSlider
+            min={0}
+            max={100}
+            value={level}
+            onChange={setLevel}
+            class="border border-zinc-400"
+            className="h-6"
+          />
+          <UiProgress
+            min={0}
+            max={100}
+            value={level}
+            class="border border-zinc-400"
+            className="text-blue-500"
+          />
+          <Label className="font-semibold" class="text-sm">
+            Settings
+          </Label>
+          <UiSwitch label="Class-only" checked={flag} onToggle={setFlag} class="w-full" />
+          <UiCheckbox label="Class-only" checked={flag} onToggle={setFlag} class="w-full" />
+          <UiSelect
+            options={["base16-ocean", "solarized-dark"]}
+            value={themeName}
+            onChange={setThemeName}
+            class="w-full"
+          />
+          <UiSlider min={0} max={100} value={level} onChange={setLevel} class="h-6" />
+          <UiProgress min={0} max={100} value={level} class="text-blue-500" />
+        </Column>,
+      );
+    });
+
+    assert.equal(ir.tag, "Column");
+    assert.equal(ir.children.length, 11);
+
+    // UiSwitch: preserves default bg/color/dark polarity while merging class="w-full" & className="rounded-lg"
+    const sw = ir.children[0];
+    assert.equal(sw?.kind, "node");
+    if (sw?.kind === "node") {
+      assert.equal(sw.node.tag, "Switch");
+      assert.deepEqual(sw.node.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(sw.node.props.radius, { kind: "number", value: 8 });
+      assert.equal(sw.node.props.bg?.kind, "color");
+      assert.equal(sw.node.dark?.props?.bg?.kind, "color");
+      if (sw.node.props.bg?.kind === "color" && sw.node.dark?.props?.bg?.kind === "color") {
+        assert.notDeepEqual(sw.node.props.bg, sw.node.dark.props.bg);
+        assert.ok(
+          luminance(sw.node.props.bg) > luminance(sw.node.dark.props.bg),
+          "bg-zinc-300 must be brighter than dark:bg-zinc-700",
+        );
+      }
+      assert.equal(sw.node.props.color?.kind, "color");
+      assert.equal(sw.node.dark?.props?.color?.kind, "color");
+      if (sw.node.props.color?.kind === "color" && sw.node.dark?.props?.color?.kind === "color") {
+        assert.notDeepEqual(sw.node.props.color, sw.node.dark.props.color);
+        assert.ok(
+          luminance(sw.node.props.color) < luminance(sw.node.dark.props.color),
+          "text-zinc-900 must be darker than dark:text-zinc-100",
+        );
+      }
+    }
+
+    // UiCheckbox: preserves default rounded (4px)/bg/border/dark polarity while merging class & className
+    const cb = ir.children[1];
+    assert.equal(cb?.kind, "node");
+    if (cb?.kind === "node") {
+      assert.equal(cb.node.tag, "Checkbox");
+      assert.deepEqual(cb.node.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(cb.node.props.radius, { kind: "number", value: 4 });
+      assert.deepEqual(cb.node.props.border_width, { kind: "number", value: 1 });
+      assert.equal(cb.node.props.color?.kind, "color");
+      if (cb.node.props.color?.kind === "color") {
+        assert.ok(luminance(cb.node.props.color) < 120, "text-zinc-900 must be dark");
+      }
+      assert.equal(cb.node.props.bg?.kind, "color");
+      assert.equal(cb.node.dark?.props?.bg?.kind, "color");
+      if (cb.node.props.bg?.kind === "color" && cb.node.dark?.props?.bg?.kind === "color") {
+        assert.notDeepEqual(cb.node.props.bg, cb.node.dark.props.bg);
+        assert.ok(
+          luminance(cb.node.props.bg) < luminance(cb.node.dark.props.bg),
+          "bg-zinc-900 must be darker than dark:bg-zinc-100",
+        );
+      }
+      assert.equal(cb.node.props.border_color?.kind, "color");
+      assert.equal(cb.node.dark?.props?.border_color?.kind, "color");
+      if (
+        cb.node.props.border_color?.kind === "color" &&
+        cb.node.dark?.props?.border_color?.kind === "color"
+      ) {
+        assert.notDeepEqual(cb.node.props.border_color, cb.node.dark.props.border_color);
+        assert.ok(
+          luminance(cb.node.props.border_color) > luminance(cb.node.dark.props.border_color),
+          "border-zinc-300 must be brighter than dark:border-zinc-700",
+        );
+      }
+    }
+
+    // UiSelect: verifies default (px-3) < className (px-4) < class (px-6) precedence while preserving default py-2
+    const sel = ir.children[2];
+    assert.equal(sel?.kind, "node");
+    if (sel?.kind === "node") {
+      assert.equal(sel.node.tag, "Select");
+      assert.deepEqual(sel.node.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(sel.node.props.padding, {
+        kind: "padding",
+        top: 8,
+        right: 24,
+        bottom: 8,
+        left: 24,
+      });
+    }
+
+    // UiSlider: preserves default w-full/bg/color/dark polarity while merging class & className
+    const slider = ir.children[3];
+    assert.equal(slider?.kind, "node");
+    if (slider?.kind === "node") {
+      assert.equal(slider.node.tag, "Slider");
+      assert.deepEqual(slider.node.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(slider.node.props.height, { kind: "length", mode: "fixed", value: 24 });
+      assert.deepEqual(slider.node.props.border_width, { kind: "number", value: 1 });
+      assert.equal(slider.node.props.border_color?.kind, "color");
+      assert.equal(slider.node.props.bg?.kind, "color");
+      assert.equal(slider.node.dark?.props?.bg?.kind, "color");
+      if (slider.node.props.bg?.kind === "color" && slider.node.dark?.props?.bg?.kind === "color") {
+        assert.notDeepEqual(slider.node.props.bg, slider.node.dark.props.bg);
+        assert.ok(
+          luminance(slider.node.props.bg) > luminance(slider.node.dark.props.bg),
+          "bg-zinc-200 must be brighter than dark:bg-zinc-800",
+        );
+      }
+      assert.equal(slider.node.props.color?.kind, "color");
+      assert.equal(slider.node.dark?.props?.color?.kind, "color");
+      if (
+        slider.node.props.color?.kind === "color" &&
+        slider.node.dark?.props?.color?.kind === "color"
+      ) {
+        assert.ok(luminance(slider.node.props.color) < luminance(slider.node.dark.props.color));
+      }
+    }
+
+    // UiProgress: preserves default w-full/rounded-full (9999)/bg/dark polarity while merging class & className
+    const progress = ir.children[4];
+    assert.equal(progress?.kind, "node");
+    if (progress?.kind === "node") {
+      assert.equal(progress.node.tag, "Progress");
+      assert.deepEqual(progress.node.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(progress.node.props.radius, { kind: "number", value: 9999 });
+      assert.deepEqual(progress.node.props.border_width, { kind: "number", value: 1 });
+      assert.equal(progress.node.props.border_color?.kind, "color");
+      assert.equal(progress.node.props.bg?.kind, "color");
+      assert.equal(progress.node.dark?.props?.bg?.kind, "color");
+      if (
+        progress.node.props.bg?.kind === "color" &&
+        progress.node.dark?.props?.bg?.kind === "color"
+      ) {
+        assert.notDeepEqual(progress.node.props.bg, progress.node.dark.props.bg);
+        assert.ok(luminance(progress.node.props.bg) > luminance(progress.node.dark.props.bg));
+      }
+      assert.equal(progress.node.props.color?.kind, "color");
+      if (progress.node.props.color?.kind === "color") {
+        assert.ok(progress.node.props.color.b > progress.node.props.color.r, "text-blue-500 override applied");
+      }
+    }
+
+    // Label: merges className & class while preserving default light/dark text colors
+    const lbl = ir.children[5];
+    assert.equal(lbl?.kind, "node");
+    if (lbl?.kind === "node") {
+      assert.equal(lbl.node.tag, "Text");
+      assert.deepEqual(lbl.node.props.size, { kind: "number", value: 14 });
+      assert.deepEqual(lbl.node.props.weight, { kind: "string", value: "semibold" });
+      assert.equal(lbl.node.props.color?.kind, "color");
+      assert.equal(lbl.node.dark?.props?.color?.kind, "color");
+      if (lbl.node.props.color?.kind === "color" && lbl.node.dark?.props?.color?.kind === "color") {
+        assert.notDeepEqual(lbl.node.props.color, lbl.node.dark.props.color);
+        assert.ok(
+          luminance(lbl.node.props.color) < luminance(lbl.node.dark.props.color),
+          "text-zinc-700 must be darker than dark:text-zinc-300",
+        );
+      }
+    }
+
+    // Class-only overrides (no className passed) must still preserve defaults on all 5 controls.
+    const swClassOnly = ir.children[6];
+    assert.equal(swClassOnly?.kind, "node");
+    if (swClassOnly?.kind === "node") {
+      assert.deepEqual(swClassOnly.node.props.width, { kind: "length", mode: "fill" });
+      assert.equal(swClassOnly.node.props.bg?.kind, "color");
+      assert.equal(swClassOnly.node.dark?.props?.bg?.kind, "color");
+    }
+
+    const cbClassOnly = ir.children[7];
+    assert.equal(cbClassOnly?.kind, "node");
+    if (cbClassOnly?.kind === "node") {
+      assert.deepEqual(cbClassOnly.node.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(cbClassOnly.node.props.radius, { kind: "number", value: 4 });
+      assert.deepEqual(cbClassOnly.node.props.border_width, { kind: "number", value: 1 });
+    }
+
+    const selClassOnly = ir.children[8];
+    assert.equal(selClassOnly?.kind, "node");
+    if (selClassOnly?.kind === "node") {
+      assert.deepEqual(selClassOnly.node.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(selClassOnly.node.props.padding, {
+        kind: "padding",
+        top: 8,
+        right: 12,
+        bottom: 8,
+        left: 12,
+      });
+    }
+
+    const sliderClassOnly = ir.children[9];
+    assert.equal(sliderClassOnly?.kind, "node");
+    if (sliderClassOnly?.kind === "node") {
+      assert.deepEqual(sliderClassOnly.node.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(sliderClassOnly.node.props.height, { kind: "length", mode: "fixed", value: 24 });
+      assert.equal(sliderClassOnly.node.props.bg?.kind, "color");
+    }
+
+    const progressClassOnly = ir.children[10];
+    assert.equal(progressClassOnly?.kind, "node");
+    if (progressClassOnly?.kind === "node") {
+      assert.deepEqual(progressClassOnly.node.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(progressClassOnly.node.props.radius, { kind: "number", value: 9999 });
+      assert.equal(progressClassOnly.node.props.color?.kind, "color");
+      if (progressClassOnly.node.props.color?.kind === "color") {
+        assert.ok(progressClassOnly.node.props.color.b > progressClassOnly.node.props.color.r);
+      }
+    }
+  });
 });

@@ -19,9 +19,17 @@ import {
 } from "@draki/core";
 import { cn } from "./utils.ts";
 
-export function Label({ className, children }: { className?: string; children?: DrakiChild }) {
+export function Label({
+  className,
+  class: klass,
+  children,
+}: {
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}) {
   return (
-    <Text class={cn("text-xs font-medium text-zinc-700 dark:text-zinc-300", className)}>
+    <Text class={cn("text-xs font-medium text-zinc-700 dark:text-zinc-300", className, klass)}>
       {children}
     </Text>
   );
@@ -46,15 +54,16 @@ export function UiInput({
 
 export function UiSwitch({
   className,
+  class: klass,
   size = 18,
   spacing = 8,
   ...rest
-}: SwitchProps & { className?: string }) {
+}: Omit<SwitchProps, "class" | "className"> & { className?: string; class?: string }) {
   return (
     <Switch
       size={size}
       spacing={spacing}
-      class={cn("bg-zinc-300 dark:bg-zinc-700 text-zinc-900 dark:text-zinc-100", className)}
+      class={cn("bg-zinc-300 dark:bg-zinc-700 text-zinc-900 dark:text-zinc-100", className, klass)}
       {...rest}
     />
   );
@@ -62,10 +71,11 @@ export function UiSwitch({
 
 export function UiCheckbox({
   className,
+  class: klass,
   size = 16,
   spacing = 8,
   ...rest
-}: CheckboxProps & { className?: string }) {
+}: Omit<CheckboxProps, "class" | "className"> & { className?: string; class?: string }) {
   return (
     <Checkbox
       size={size}
@@ -73,6 +83,7 @@ export function UiCheckbox({
       class={cn(
         "rounded bg-zinc-900 dark:bg-zinc-100 border border-zinc-300 dark:border-zinc-700",
         className,
+        klass,
       )}
       {...rest}
     />
@@ -81,11 +92,12 @@ export function UiCheckbox({
 
 export function UiSelect({
   className,
+  class: klass,
   ...rest
-}: SelectProps & { className?: string }) {
+}: Omit<SelectProps, "class" | "className"> & { className?: string; class?: string }) {
   return (
     <Select
-      class={cn("px-3 py-2", className)}
+      class={cn("px-3 py-2", className, klass)}
       {...rest}
     />
   );
@@ -93,11 +105,16 @@ export function UiSelect({
 
 export function UiSlider({
   className,
+  class: klass,
   ...rest
-}: SliderProps & { className?: string }) {
+}: Omit<SliderProps, "class" | "className"> & { className?: string; class?: string }) {
   return (
     <Slider
-      class={cn("w-full bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100", className)}
+      class={cn(
+        "w-full bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100",
+        className,
+        klass,
+      )}
       {...rest}
     />
   );
@@ -105,15 +122,17 @@ export function UiSlider({
 
 export function UiProgress({
   className,
+  class: klass,
   girth = 6,
   ...rest
-}: ProgressProps & { className?: string }) {
+}: Omit<ProgressProps, "class" | "className"> & { className?: string; class?: string }) {
   return (
     <Progress
       girth={girth}
       class={cn(
         "w-full rounded-full bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100",
         className,
+        klass,
       )}
       {...rest}
     />

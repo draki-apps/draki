@@ -61,10 +61,20 @@ impl DrakiLottieProgram {
         }
         let raw_tick = (elapsed_secs * spec.fps * self.speed).max(0.0) as usize;
         if self.looping {
-            (spec.timeline[raw_tick % spec.timeline.len()], true)
+            let frame_idx = spec
+                .timeline
+                .get(raw_tick % spec.timeline.len())
+                .copied()
+                .unwrap_or(0);
+            (frame_idx, true)
         } else {
             let last = spec.timeline.len() - 1;
-            (spec.timeline[raw_tick.min(last)], raw_tick < last)
+            let frame_idx = spec
+                .timeline
+                .get(raw_tick.min(last))
+                .copied()
+                .unwrap_or(0);
+            (frame_idx, raw_tick < last)
         }
     }
 
@@ -125,6 +135,187 @@ impl DrakiLottieProgram {
     }
 }
 
+fn compute_lottie_viewport(
+    spec_w: f32,
+    spec_h: f32,
+    bounds_w: f32,
+    bounds_h: f32,
+) -> Option<(f32, f32, f32)> {
+    if !spec_w.is_finite()
+        || !spec_h.is_finite()
+        || spec_w <= 0.0
+        || spec_h <= 0.0
+        || !bounds_w.is_finite()
+        || !bounds_h.is_finite()
+        || bounds_w <= 0.0
+        || bounds_h <= 0.0
+    {
+        return None;
+    }
+    let scale = (bounds_w / spec_w).min(bounds_h / spec_h);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let ox = (bounds_w - spec_w * scale) * 0.5;
+    let oy = (bounds_h - spec_h * scale) * 0.5;
+    if !ox.is_finite() || !oy.is_finite() {
+        return None;
+    }
+    Some((ox, oy, scale))
+}
+
+fn resolve_frame_shapes(
+    spec: &DrakiLottieSpec,
+    frame_idx: usize,
+) -> Option<&'static [DrakiLottieShape]> {
+    let &(shape_start, shape_len) = spec.frames.get(frame_idx)?;
+    let shape_end = shape_start.checked_add(shape_len)?;
+    spec.shapes.get(shape_start..shape_end)
+}
+
+fn build_shape_path(
+    spec: &DrakiLottieSpec,
+    shape: &DrakiLottieShape,
+    ox: f32,
+    oy: f32,
+    scale: f32,
+) -> Option<(iced::widget::canvas::Path, usize)> {
+    if !ox.is_finite() || !oy.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let op_end = shape.op_start.checked_add(shape.op_len)?;
+    let ops = spec.ops.get(shape.op_start..op_end)?;
+    let transform_pt = |x: f32, y: f32| -> Option<iced::Point> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let tx = ox + x * scale;
+        let ty = oy + y * scale;
+        if !tx.is_finite() || !ty.is_finite() {
+            return None;
+        }
+        Some(iced::Point::new(tx, ty))
+    };
+
+    let mut applied_ops = 0usize;
+    let path = iced::widget::canvas::Path::new(|b| {
+        let mut pi = shape.pt_start;
+        for &op in ops {
+            match op {
+                0 => {
+                    let Some(end) = pi.checked_add(2) else {
+                        break;
+                    };
+                    let Some(&[x, y]) = spec.pts.get(pi..end) else {
+                        break;
+                    };
+                    let Some(p) = transform_pt(x, y) else {
+                        break;
+                    };
+                    b.move_to(p);
+                    pi = end;
+                    applied_ops += 1;
+                }
+                1 => {
+                    let Some(end) = pi.checked_add(2) else {
+                        break;
+                    };
+                    let Some(&[x, y]) = spec.pts.get(pi..end) else {
+                        break;
+                    };
+                    let Some(p) = transform_pt(x, y) else {
+                        break;
+                    };
+                    b.line_to(p);
+                    pi = end;
+                    applied_ops += 1;
+                }
+                2 => {
+                    let Some(end) = pi.checked_add(6) else {
+                        break;
+                    };
+                    let Some(&[cx1, cy1, cx2, cy2, x, y]) = spec.pts.get(pi..end) else {
+                        break;
+                    };
+                    let (Some(c1), Some(c2), Some(to)) = (
+                        transform_pt(cx1, cy1),
+                        transform_pt(cx2, cy2),
+                        transform_pt(x, y),
+                    ) else {
+                        break;
+                    };
+                    b.bezier_curve_to(c1, c2, to);
+                    pi = end;
+                    applied_ops += 1;
+                }
+                3 => {
+                    b.close();
+                    applied_ops += 1;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    Some((path, applied_ops))
+}
+
+fn paint_lottie_frame(
+    frame: &mut iced::widget::canvas::Frame,
+    spec: &DrakiLottieSpec,
+    frame_idx: usize,
+    bounds: iced::Rectangle,
+) {
+    if spec.timeline.is_empty() {
+        return;
+    }
+    let Some((ox, oy, scale)) =
+        compute_lottie_viewport(spec.width, spec.height, bounds.width, bounds.height)
+    else {
+        return;
+    };
+    let Some(shapes) = resolve_frame_shapes(spec, frame_idx) else {
+        return;
+    };
+    for shape in shapes {
+        let Some((path, applied_ops)) = build_shape_path(spec, shape, ox, oy, scale) else {
+            continue;
+        };
+        if applied_ops == 0 {
+            continue;
+        }
+        if let Some(fill) = shape.fill {
+            frame.fill(&path, fill);
+        }
+        if let Some(stroke_col) = shape.stroke
+            && shape.stroke_width.is_finite()
+            && shape.stroke_width >= 0.0
+        {
+            let scaled_width = shape.stroke_width * scale;
+            if scaled_width.is_finite() {
+                let cap = match shape.line_cap {
+                    1 => iced::widget::canvas::LineCap::Round,
+                    2 => iced::widget::canvas::LineCap::Square,
+                    _ => iced::widget::canvas::LineCap::Butt,
+                };
+                let join = match shape.line_join {
+                    1 => iced::widget::canvas::LineJoin::Round,
+                    2 => iced::widget::canvas::LineJoin::Bevel,
+                    _ => iced::widget::canvas::LineJoin::Miter,
+                };
+                frame.stroke(
+                    &path,
+                    iced::widget::canvas::Stroke::default()
+                        .with_color(stroke_col)
+                        .with_width(scaled_width.max(0.5))
+                        .with_line_cap(cap)
+                        .with_line_join(join),
+                );
+            }
+        }
+    }
+}
+
 impl<Message> iced::widget::canvas::Program<Message> for DrakiLottieProgram {
     type State = DrakiLottieState;
 
@@ -154,65 +345,7 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiLottieProgram {
     ) -> Vec<iced::widget::canvas::Geometry> {
         let (frame_idx, _) = self.resolve_frame(self.effective_elapsed(state));
         let geom = state.cache.draw(renderer, bounds.size(), |frame| {
-            let spec = self.spec;
-            if spec.timeline.is_empty() || spec.width <= 0.0 || spec.height <= 0.0 {
-                return;
-            }
-            let (shape_start, shape_len) = spec.frames[frame_idx];
-            let scale = (bounds.width / spec.width).min(bounds.height / spec.height);
-            let ox = (bounds.width - spec.width * scale) * 0.5;
-            let oy = (bounds.height - spec.height * scale) * 0.5;
-            let pt = |x: f32, y: f32| iced::Point::new(ox + x * scale, oy + y * scale);
-            for shape in &spec.shapes[shape_start..shape_start + shape_len] {
-                let path = iced::widget::canvas::Path::new(|b| {
-                    let mut pi = shape.pt_start;
-                    for &op in &spec.ops[shape.op_start..shape.op_start + shape.op_len] {
-                        match op {
-                            0 => {
-                                b.move_to(pt(spec.pts[pi], spec.pts[pi + 1]));
-                                pi += 2;
-                            }
-                            1 => {
-                                b.line_to(pt(spec.pts[pi], spec.pts[pi + 1]));
-                                pi += 2;
-                            }
-                            2 => {
-                                b.bezier_curve_to(
-                                    pt(spec.pts[pi], spec.pts[pi + 1]),
-                                    pt(spec.pts[pi + 2], spec.pts[pi + 3]),
-                                    pt(spec.pts[pi + 4], spec.pts[pi + 5]),
-                                );
-                                pi += 6;
-                            }
-                            3 => b.close(),
-                            _ => {}
-                        }
-                    }
-                });
-                if let Some(fill) = shape.fill {
-                    frame.fill(&path, fill);
-                }
-                if let Some(stroke_col) = shape.stroke {
-                    let cap = match shape.line_cap {
-                        1 => iced::widget::canvas::LineCap::Round,
-                        2 => iced::widget::canvas::LineCap::Square,
-                        _ => iced::widget::canvas::LineCap::Butt,
-                    };
-                    let join = match shape.line_join {
-                        1 => iced::widget::canvas::LineJoin::Round,
-                        2 => iced::widget::canvas::LineJoin::Bevel,
-                        _ => iced::widget::canvas::LineJoin::Miter,
-                    };
-                    frame.stroke(
-                        &path,
-                        iced::widget::canvas::Stroke::default()
-                            .with_color(stroke_col)
-                            .with_width((shape.stroke_width * scale).max(0.5))
-                            .with_line_cap(cap)
-                            .with_line_join(join),
-                    );
-                }
-            }
+            paint_lottie_frame(frame, self.spec, frame_idx, bounds);
         });
         vec![geom]
     }
@@ -242,6 +375,174 @@ mod tests {
         shapes: &[],
         frames: &[],
         timeline: &[],
+    };
+
+    const VALID_SHAPE: DrakiLottieShape = DrakiLottieShape {
+        op_start: 0,
+        op_len: 4,
+        pt_start: 0,
+        fill: Some(iced::Color::WHITE),
+        stroke: Some(iced::Color::BLACK),
+        stroke_width: 2.0,
+        line_cap: 1,
+        line_join: 1,
+    };
+
+    const VALID_SPEC: DrakiLottieSpec = DrakiLottieSpec {
+        width: 100.0,
+        height: 100.0,
+        fps: 24.0,
+        // MoveTo, LineTo, CubicTo, Close
+        ops: &[0, 1, 2, 3],
+        pts: &[0.0, 0.0, 10.0, 0.0, 15.0, 5.0, 20.0, 10.0, 25.0, 20.0],
+        shapes: &[VALID_SHAPE],
+        frames: &[(0, 1)],
+        timeline: &[0],
+    };
+
+    const EMPTY_FRAMES_SPEC: DrakiLottieSpec = DrakiLottieSpec {
+        width: 100.0,
+        height: 100.0,
+        fps: 24.0,
+        ops: &[],
+        pts: &[],
+        shapes: &[],
+        frames: &[],
+        timeline: &[0],
+    };
+
+    const OUT_OF_RANGE_SHAPES_SPEC: DrakiLottieSpec = DrakiLottieSpec {
+        width: 100.0,
+        height: 100.0,
+        fps: 24.0,
+        ops: &[0],
+        pts: &[1.0, 2.0],
+        shapes: &[VALID_SHAPE],
+        frames: &[(0, 5), (usize::MAX, 2)],
+        timeline: &[0, 1],
+    };
+
+    const TRUNCATED_OPS_AND_PTS_SPEC: DrakiLottieSpec = DrakiLottieSpec {
+        width: 100.0,
+        height: 100.0,
+        fps: 24.0,
+        // Trailing Close(3) after every truncated op proves the decoder `break`s rather than `continue`s:
+        // [0..2]: MoveTo(0), Close(3)                  -> shape 1 (pt_start = 10 -> 1 float left)
+        // [2..5]: MoveTo(0), LineTo(1), Close(3)       -> shape 2 (pt_start = 8  -> 3 floats left)
+        // [5..8]: MoveTo(0), CubicTo(2), Close(3)      -> shape 3 (pt_start = 4  -> 7 floats left)
+        // [8..10]: Unknown(99), Close(3)               -> shape 4 (unknown op ignored, Close applies)
+        ops: &[0, 3, 0, 1, 3, 0, 2, 3, 99, 3],
+        pts: &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+        shapes: &[
+            DrakiLottieShape {
+                op_start: 8,
+                op_len: 10, // out-of-bounds op slice
+                pt_start: 0,
+                fill: Some(iced::Color::WHITE),
+                stroke: None,
+                stroke_width: 0.0,
+                line_cap: 0,
+                line_join: 0,
+            },
+            DrakiLottieShape {
+                op_start: 0,
+                op_len: 2,
+                pt_start: 10, // 1 float remains -> MoveTo truncated before trailing Close
+                fill: Some(iced::Color::WHITE),
+                stroke: None,
+                stroke_width: 0.0,
+                line_cap: 0,
+                line_join: 0,
+            },
+            DrakiLottieShape {
+                op_start: 2,
+                op_len: 3,
+                pt_start: 8, // 3 floats remain -> MoveTo consumes 2, LineTo truncated before Close
+                fill: Some(iced::Color::WHITE),
+                stroke: None,
+                stroke_width: 0.0,
+                line_cap: 0,
+                line_join: 0,
+            },
+            DrakiLottieShape {
+                op_start: 5,
+                op_len: 3,
+                pt_start: 4, // 7 floats remain -> MoveTo consumes 2, CubicTo truncated before Close
+                fill: Some(iced::Color::WHITE),
+                stroke: None,
+                stroke_width: 0.0,
+                line_cap: 0,
+                line_join: 0,
+            },
+            DrakiLottieShape {
+                op_start: 8,
+                op_len: 2,
+                pt_start: 0, // Unknown(99) skipped, Close(3) applied
+                fill: Some(iced::Color::WHITE),
+                stroke: None,
+                stroke_width: 0.0,
+                line_cap: 0,
+                line_join: 0,
+            },
+        ],
+        frames: &[(0, 5)],
+        timeline: &[0],
+    };
+
+    const NON_FINITE_PTS_SPEC: DrakiLottieSpec = DrakiLottieSpec {
+        width: 100.0,
+        height: 100.0,
+        fps: 24.0,
+        // [0..2]: MoveTo, Close
+        // [2..5]: MoveTo, LineTo, Close
+        // [5..8]: MoveTo, CubicTo, Close
+        ops: &[0, 3, 0, 1, 3, 0, 2, 3],
+        pts: &[
+            f32::NAN,
+            0.0, // shape 0: MoveTo NaN
+            f32::INFINITY,
+            0.0, // shape 1: MoveTo Inf
+            1.0,
+            2.0,
+            f32::MAX,
+            0.0, // shape 2: MoveTo ok, LineTo overflows when scale = 2.0
+            1.0,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            f32::NEG_INFINITY,
+            7.0,
+            8.0, // shape 3: MoveTo ok, CubicTo has -Inf control point
+        ],
+        shapes: &[
+            DrakiLottieShape {
+                op_start: 0,
+                op_len: 2,
+                pt_start: 0,
+                ..VALID_SHAPE
+            },
+            DrakiLottieShape {
+                op_start: 0,
+                op_len: 2,
+                pt_start: 2,
+                ..VALID_SHAPE
+            },
+            DrakiLottieShape {
+                op_start: 2,
+                op_len: 3,
+                pt_start: 4,
+                ..VALID_SHAPE
+            },
+            DrakiLottieShape {
+                op_start: 5,
+                op_len: 3,
+                pt_start: 8,
+                ..VALID_SHAPE
+            },
+        ],
+        frames: &[(0, 4)],
+        timeline: &[0],
     };
 
     #[test]
@@ -323,5 +624,147 @@ mod tests {
         assert!(prog.tick(&mut state, t0 + Duration::from_millis(1900)));
         assert!((state.accumulated_secs - 0.0).abs() < 1e-5);
         assert_eq!(state.cached_frame, Some(2));
+    }
+
+    #[test]
+    fn bounds_safe_lottie_decoding_handles_empty_out_of_range_truncated_and_valid_specs() {
+        // Empty frames or out-of-range frame indices must return None without panicking.
+        assert!(resolve_frame_shapes(&EMPTY_FRAMES_SPEC, 0).is_none());
+        assert!(resolve_frame_shapes(&VALID_SPEC, 99).is_none());
+
+        // Out-of-range and overflowing shape slices must return None without panicking.
+        assert!(resolve_frame_shapes(&OUT_OF_RANGE_SHAPES_SPEC, 0).is_none());
+        assert!(resolve_frame_shapes(&OUT_OF_RANGE_SHAPES_SPEC, 1).is_none());
+
+        // Valid spec resolves its shape and applies all 4 ops (MoveTo, LineTo, CubicTo, Close).
+        let valid_shapes = resolve_frame_shapes(&VALID_SPEC, 0).expect("valid frame shapes");
+        assert_eq!(valid_shapes.len(), 1);
+        let (_, valid_ops) =
+            build_shape_path(&VALID_SPEC, &valid_shapes[0], 0.0, 0.0, 1.0).expect("valid path");
+        assert_eq!(valid_ops, 4);
+
+        // Truncated ops & pts gracefully skip or `break` before trailing Close(3).
+        let bad_shapes =
+            resolve_frame_shapes(&TRUNCATED_OPS_AND_PTS_SPEC, 0).expect("truncated frame shapes");
+        assert_eq!(bad_shapes.len(), 5);
+
+        // Shape 0: op slice out-of-bounds -> None.
+        assert!(
+            build_shape_path(&TRUNCATED_OPS_AND_PTS_SPEC, &bad_shapes[0], 0.0, 0.0, 1.0).is_none()
+        );
+
+        // Shape 1: MoveTo with 1 float remaining -> breaks before Close -> 0 ops.
+        let (_, move_ops) =
+            build_shape_path(&TRUNCATED_OPS_AND_PTS_SPEC, &bad_shapes[1], 0.0, 0.0, 1.0)
+                .expect("move truncated path");
+        assert_eq!(move_ops, 0);
+
+        // Shape 2: MoveTo succeeds, LineTo truncated -> breaks before Close -> 1 op.
+        let (_, line_ops) =
+            build_shape_path(&TRUNCATED_OPS_AND_PTS_SPEC, &bad_shapes[2], 0.0, 0.0, 1.0)
+                .expect("line truncated path");
+        assert_eq!(line_ops, 1);
+
+        // Shape 3: MoveTo succeeds, CubicTo truncated with 5 floats -> breaks before Close -> 1 op.
+        let (_, cubic_ops) =
+            build_shape_path(&TRUNCATED_OPS_AND_PTS_SPEC, &bad_shapes[3], 0.0, 0.0, 1.0)
+                .expect("cubic truncated path");
+        assert_eq!(cubic_ops, 1);
+
+        // Shape 4: Unknown opcode 99 is skipped and trailing Close(3) still applies -> 1 op.
+        let (_, unknown_ops) =
+            build_shape_path(&TRUNCATED_OPS_AND_PTS_SPEC, &bad_shapes[4], 0.0, 0.0, 1.0)
+                .expect("unknown op path");
+        assert_eq!(unknown_ops, 1);
+
+        // Overflowing op_start returns None.
+        let op_overflow_shape = DrakiLottieShape {
+            op_start: usize::MAX,
+            op_len: 1,
+            pt_start: 0,
+            ..VALID_SHAPE
+        };
+        assert!(build_shape_path(&VALID_SPEC, &op_overflow_shape, 0.0, 0.0, 1.0).is_none());
+
+        // Overflowing pt_start on MoveTo and near-usize::MAX CubicTo both break before Close.
+        let move_overflow_shape = DrakiLottieShape {
+            op_start: 0,
+            op_len: 2, // MoveTo, Close
+            pt_start: usize::MAX,
+            ..VALID_SHAPE
+        };
+        let (_, move_overflow_ops) =
+            build_shape_path(&TRUNCATED_OPS_AND_PTS_SPEC, &move_overflow_shape, 0.0, 0.0, 1.0)
+                .expect("move overflow path");
+        assert_eq!(move_overflow_ops, 0);
+
+        let cubic_overflow_shape = DrakiLottieShape {
+            op_start: 6,
+            op_len: 2, // CubicTo, Close
+            pt_start: usize::MAX - 3,
+            ..VALID_SHAPE
+        };
+        let (_, cubic_overflow_ops) =
+            build_shape_path(&TRUNCATED_OPS_AND_PTS_SPEC, &cubic_overflow_shape, 0.0, 0.0, 1.0)
+                .expect("cubic overflow path");
+        assert_eq!(cubic_overflow_ops, 0);
+
+        // Non-finite points and transformed coordinate overflow break before trailing Close.
+        let nf_shapes =
+            resolve_frame_shapes(&NON_FINITE_PTS_SPEC, 0).expect("non-finite frame shapes");
+        assert_eq!(
+            build_shape_path(&NON_FINITE_PTS_SPEC, &nf_shapes[0], 0.0, 0.0, 1.0)
+                .expect("nan move")
+                .1,
+            0
+        );
+        assert_eq!(
+            build_shape_path(&NON_FINITE_PTS_SPEC, &nf_shapes[1], 0.0, 0.0, 1.0)
+                .expect("inf move")
+                .1,
+            0
+        );
+        assert_eq!(
+            build_shape_path(&NON_FINITE_PTS_SPEC, &nf_shapes[2], 0.0, 0.0, 2.0)
+                .expect("overflow transform")
+                .1,
+            1
+        );
+        assert_eq!(
+            build_shape_path(&NON_FINITE_PTS_SPEC, &nf_shapes[3], 0.0, 0.0, 1.0)
+                .expect("neg inf cubic")
+                .1,
+            1
+        );
+
+        // Non-finite or non-positive viewport arguments reject path building cleanly.
+        assert!(build_shape_path(&VALID_SPEC, &VALID_SHAPE, f32::NAN, 0.0, 1.0).is_none());
+        assert!(build_shape_path(&VALID_SPEC, &VALID_SHAPE, 0.0, f32::INFINITY, 1.0).is_none());
+        assert!(build_shape_path(&VALID_SPEC, &VALID_SHAPE, 0.0, 0.0, 0.0).is_none());
+        assert!(build_shape_path(&VALID_SPEC, &VALID_SHAPE, 0.0, 0.0, -1.0).is_none());
+        assert!(build_shape_path(&VALID_SPEC, &VALID_SHAPE, 0.0, 0.0, f32::INFINITY).is_none());
+
+        // Viewport calculation handles valid centering and rejects zero/negative/non-finite/overflowing inputs.
+        assert_eq!(
+            compute_lottie_viewport(100.0, 100.0, 200.0, 100.0),
+            Some((50.0, 0.0, 1.0))
+        );
+        assert_eq!(compute_lottie_viewport(0.0, 100.0, 200.0, 100.0), None);
+        assert_eq!(compute_lottie_viewport(100.0, -5.0, 200.0, 100.0), None);
+        assert_eq!(compute_lottie_viewport(100.0, 100.0, 0.0, 100.0), None);
+        assert_eq!(compute_lottie_viewport(100.0, 100.0, 200.0, -1.0), None);
+        assert_eq!(compute_lottie_viewport(f32::NAN, 100.0, 200.0, 100.0), None);
+        assert_eq!(
+            compute_lottie_viewport(100.0, 100.0, f32::INFINITY, 100.0),
+            None
+        );
+        assert_eq!(
+            compute_lottie_viewport(f32::MIN_POSITIVE, f32::MIN_POSITIVE, f32::MAX, f32::MAX),
+            None
+        );
+        assert_eq!(
+            compute_lottie_viewport(f32::MAX, f32::MAX, f32::MIN_POSITIVE, f32::MIN_POSITIVE),
+            None
+        );
     }
 }

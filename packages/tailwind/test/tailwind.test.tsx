@@ -17,6 +17,7 @@ import {
   createStateProxy,
   fontsource,
   getActiveStylePlugin,
+  parseCssColor,
   prepareStylePluginForProject,
   renderIrToXml,
   setActiveStylePlugin,
@@ -563,5 +564,277 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
       setActiveStylePlugin(prevPlugin);
       await rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("preserves exact Tailwind v4 canonical cascade order across single-batch and multi-batch incremental compilation", async () => {
+    const projectDir = resolve(import.meta.dirname, "../../..");
+
+    const cases: Array<{ tokens: string[]; assertOrder: (ordered: string[]) => void }> = [
+      {
+        tokens: ["p-4", "px-2"],
+        assertOrder: (ordered) => assert.deepEqual(ordered, ["p-4", "px-2"]),
+      },
+      {
+        tokens: ["px-2", "p-4"],
+        assertOrder: (ordered) => assert.deepEqual(ordered, ["p-4", "px-2"]),
+      },
+      {
+        tokens: ["bg-red-500", "bg-blue-500"],
+        assertOrder: (ordered) => assert.deepEqual(ordered, ["bg-blue-500", "bg-red-500"]),
+      },
+      {
+        tokens: ["bg-blue-500", "bg-red-500"],
+        assertOrder: (ordered) => assert.deepEqual(ordered, ["bg-blue-500", "bg-red-500"]),
+      },
+      {
+        tokens: [
+          "dark:bg-neutral-900",
+          "hover:bg-blue-500",
+          "data-[active]:bg-[#006cec]/12",
+          "bg-blue-600",
+          "dark:hover:bg-neutral-700",
+          "dark:data-[active]:bg-[#1e89fd]/20",
+        ],
+        assertOrder: (ordered) => {
+          // Unconditional base utility must precede all conditional variants.
+          assert.equal(ordered[0], "bg-blue-600");
+          // Single dark: variant must precede compound dark:hover: / dark:data-[active]: variants.
+          assert.ok(ordered.indexOf("dark:bg-neutral-900") < ordered.indexOf("dark:hover:bg-neutral-700"));
+          assert.ok(
+            ordered.indexOf("dark:bg-neutral-900") < ordered.indexOf("dark:data-[active]:bg-[#1e89fd]/20"),
+          );
+        },
+      },
+    ];
+
+    for (const { tokens, assertOrder } of cases) {
+      // Fresh plugin instances per case prevent earlier warm caches from bypassing incremental paths.
+      const singleBatch = await createStylePlugin({ projectDir });
+      const forwardSplit = await createStylePlugin({ projectDir });
+      const reverseSplit = await createStylePlugin({ projectDir });
+
+      for (const tok of tokens) {
+        forwardSplit.resolveTokens([tok]);
+      }
+      for (const tok of [...tokens].reverse()) {
+        reverseSplit.resolveTokens([tok]);
+      }
+
+      const expected = singleBatch.resolveTokens(tokens).rules.map((r) => r.token);
+      const fwd = forwardSplit.resolveTokens(tokens).rules.map((r) => r.token);
+      const rev = reverseSplit.resolveTokens(tokens).rules.map((r) => r.token);
+
+      assertOrder(expected);
+      assert.deepEqual(fwd, expected, `forward incremental order mismatch for [${tokens.join(", ")}]`);
+      assert.deepEqual(rev, expected, `reverse incremental order mismatch for [${tokens.join(", ")}]`);
+    }
+
+    // Verify lowered padding & background IR match regardless of batch split order,
+    // and that bg-red-500 wins over bg-blue-500 in both class attribute orders.
+    const singleBatch = await createStylePlugin({ projectDir });
+    const forwardSplit = await createStylePlugin({ projectDir });
+    const reverseSplit = await createStylePlugin({ projectDir });
+    for (const tok of ["p-4", "px-2", "bg-blue-500", "bg-red-500"]) {
+      forwardSplit.resolveTokens([tok]);
+    }
+    for (const tok of ["bg-red-500", "bg-blue-500", "px-2", "p-4"]) {
+      reverseSplit.resolveTokens([tok]);
+    }
+
+    const buildNodes = () => (
+      <Column>
+        <Container class="px-2 p-4" />
+        <Container class="bg-red-500 bg-blue-500" />
+        <Container class="bg-blue-500 bg-red-500" />
+      </Column>
+    );
+    const irSingle = withStylePlugin(singleBatch, () => validateAndLowerNode(buildNodes()));
+    const irForward = withStylePlugin(forwardSplit, () => validateAndLowerNode(buildNodes()));
+    const irReverse = withStylePlugin(reverseSplit, () => validateAndLowerNode(buildNodes()));
+    assert.deepEqual(irForward, irSingle);
+    assert.deepEqual(irReverse, irSingle);
+
+    const padded = irReverse.children[0];
+    assert.equal(padded?.kind, "node");
+    if (padded?.kind === "node") {
+      // `px-2` must always override left/right of `p-4` in canonical Tailwind v4 order.
+      assert.deepEqual(padded.node.props.padding, {
+        kind: "padding",
+        top: 16,
+        right: 8,
+        bottom: 16,
+        left: 8,
+      });
+    }
+    const bgRedFirst = irReverse.children[1];
+    const bgBlueFirst = irReverse.children[2];
+    assert.equal(bgRedFirst?.kind, "node");
+    assert.equal(bgBlueFirst?.kind, "node");
+    if (bgRedFirst?.kind === "node" && bgBlueFirst?.kind === "node") {
+      assert.deepEqual(bgRedFirst.node.props.bg, bgBlueFirst.node.props.bg);
+      assert.equal(bgRedFirst.node.props.bg?.kind, "color");
+      if (bgRedFirst.node.props.bg?.kind === "color") {
+        assert.ok(
+          bgRedFirst.node.props.bg.r > bgRedFirst.node.props.bg.b,
+          "bg-red-500 sorts after bg-blue-500 and must win in both orders",
+        );
+      }
+    }
+  });
+
+  test("compiles 150 distinct arbitrary color tokens incrementally with exact parsed color declarations", async () => {
+    const plugin = await createStylePlugin({
+      projectDir: resolve(import.meta.dirname, "../../.."),
+    });
+
+    const anchorBefore = plugin.resolveTokens(["p-4"]);
+    assert.equal(anchorBefore.rules.length, 1);
+    const anchorDeclsBefore = structuredClone(anchorBefore.rules[0]!.declarations);
+
+    const tokens = Array.from({ length: 150 }, (_, i) => {
+      const hex = (0x100000 + i * 137).toString(16).padStart(6, "0");
+      return {
+        token: `text-[#${hex}]`,
+        r: ((0x100000 + i * 137) >> 16) & 0xff,
+        g: ((0x100000 + i * 137) >> 8) & 0xff,
+        b: (0x100000 + i * 137) & 0xff,
+      };
+    });
+
+    for (const item of tokens) {
+      const resolved = plugin.resolveTokens([item.token]);
+      assert.equal(resolved.unknownTokens.length, 0);
+      assert.equal(resolved.rules.length, 1);
+      assert.equal(resolved.rules[0]?.token, item.token);
+      const colorDecl = resolved.rules[0]?.declarations.find((d) => d.property === "color");
+      assert.ok(colorDecl, `missing color declaration for ${item.token}`);
+      const parsed = parseCssColor(colorDecl.value);
+      assert.deepEqual(parsed, { r: item.r, g: item.g, b: item.b });
+    }
+
+    // Previously cached anchor rule remains intact after 150 incremental compiles.
+    const anchorAfter = plugin.resolveTokens(["p-4"]);
+    assert.deepEqual(anchorAfter.rules[0]?.declarations, anchorDeclsBefore);
+
+    // Lower the last arbitrary token through @draki/core to verify full end-to-end resolution.
+    const last = tokens[149]!;
+    const ir = withStylePlugin(plugin, () =>
+      validateAndLowerNode(<Text class={last.token}>Token</Text>),
+    );
+    assert.deepEqual(ir.props.color, {
+      kind: "color",
+      r: last.r,
+      g: last.g,
+      b: last.b,
+    });
+  });
+
+  test("handles @theme CSS functions, @property precedence, unlayered CSS trailing utilities, empty/cached errors, and percentage bounds", async () => {
+    const customPlugin = await createStylePlugin({
+      projectDir: resolve(import.meta.dirname, "../../.."),
+      cssSource: `
+        @import "tailwindcss";
+        @theme {
+          --color-brand: #006cec;
+          --color-brand-soft: --alpha(var(--color-brand) / 50%);
+          --color-brand-alias: --theme(--color-brand);
+          --spacing-card: --spacing(5);
+          --tw-shadow-alpha: 40%;
+        }
+        .override-pad {
+          padding: 32px;
+        }
+      `,
+    });
+
+    // Empty token input returns empty rules without throwing.
+    const emptyRes = customPlugin.resolveTokens([]);
+    assert.deepEqual(emptyRes.rules, []);
+    assert.deepEqual(emptyRes.unknownTokens, []);
+
+    // `@theme` CSS functions (`--alpha()`, `--theme()`, `--spacing()`) expand cleanly,
+    // `@property` emitted by `shadow-lg` does not overwrite `@theme` `--tw-shadow-alpha`,
+    // and unlayered `.override-pad` trails `@layer utilities` (`p-4`) to win in the cascade.
+    const ir = withStylePlugin(customPlugin, () =>
+      validateAndLowerNode(
+        <Column>
+          <Container class="bg-brand-soft p-card" />
+          <Container class="bg-brand-alias shadow-lg shadow-blue-500" />
+          <Container class="override-pad p-4" />
+        </Column>,
+      ),
+    );
+
+    assert.equal(customPlugin.resolveTokens(["shadow-lg"]).themeVars.get("--tw-shadow-alpha"), "40%");
+
+    const softBox = ir.children[0];
+    assert.equal(softBox?.kind, "node");
+    if (softBox?.kind === "node") {
+      assert.deepEqual(softBox.node.props.bg, { kind: "color", r: 0x00, g: 0x6c, b: 0xec, a: 0.5 });
+      assert.deepEqual(softBox.node.props.padding, {
+        kind: "padding",
+        top: 20,
+        right: 20,
+        bottom: 20,
+        left: 20,
+      });
+    }
+
+    const aliasBox = ir.children[1];
+    assert.equal(aliasBox?.kind, "node");
+    if (aliasBox?.kind === "node") {
+      assert.deepEqual(aliasBox.node.props.bg, { kind: "color", r: 0x00, g: 0x6c, b: 0xec });
+      assert.equal(aliasBox.node.props.shadow?.kind, "shadow");
+      if (aliasBox.node.props.shadow?.kind === "shadow") {
+        assert.ok(
+          Math.abs(aliasBox.node.props.shadow.a - 0.4) < 0.02,
+          "@theme --tw-shadow-alpha: 40% must not be overwritten by @property initial-value: 100%",
+        );
+      }
+    }
+
+    const unlayeredBox = ir.children[2];
+    assert.equal(unlayeredBox?.kind, "node");
+    if (unlayeredBox?.kind === "node") {
+      assert.deepEqual(unlayeredBox.node.props.padding, {
+        kind: "padding",
+        top: 32,
+        right: 32,
+        bottom: 32,
+        left: 32,
+      });
+    }
+
+    // Cached invalid-variant error must re-throw StaticEvalError on subsequent calls too.
+    assert.throws(
+      () => customPlugin.resolveTokens(["md:p-4"]),
+      (err) => err instanceof StaticEvalError && /Unsupported Tailwind variant/.test(err.message),
+    );
+    assert.throws(
+      () => customPlugin.resolveTokens(["md:p-4"]),
+      (err) => err instanceof StaticEvalError && /Unsupported Tailwind variant/.test(err.message),
+    );
+
+    // Percentage boundary widths: 0% -> fixed(0), 100% -> fill, 0.01% -> portion(1), negative -> error.
+    const boundsIr = validateAndLowerNode(
+      <Column>
+        <Container class="w-[0%]" />
+        <Container class="w-[100%]" />
+        <Container class="w-[0.01%]" />
+      </Column>,
+    );
+    const widths = boundsIr.children.map((c) => {
+      assert.equal(c.kind, "node");
+      return c.node.props.width;
+    });
+    assert.deepEqual(widths, [
+      { kind: "length", mode: "fixed", value: 0 },
+      { kind: "length", mode: "fill" },
+      { kind: "length", mode: "portion", value: 1 },
+    ]);
+    assert.throws(
+      () => validateAndLowerNode(<Container class="w-[-10%]" />),
+      (err) => err instanceof StaticEvalError && /Invalid CSS width "-10%"/.test(err.message),
+    );
   });
 });

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
-import { compile } from "tailwindcss";
+import { __unstable__loadDesignSystem, compile } from "tailwindcss";
 import {
   ALL_DRAKI_ENGINES,
   StaticEvalError,
@@ -45,11 +45,16 @@ function buildEntryStylesheet(userCss?: string): string {
 
 function createStylesheetLoader(projectDir: string) {
   const twPkgDir = dirname(req.resolve("tailwindcss/package.json"));
+  const fileCache = new Map<string, { path: string; base: string; content: string }>();
 
   return async (id: string, base: string) => {
+    const cacheKey = `${base}\0${id}`;
+    const cached = fileCache.get(cacheKey);
+    if (cached) return cached;
+
     // Normalize `@import "tailwindcss"` to theme + utilities without preflight reset rules.
     if (id === "tailwindcss") {
-      return {
+      const virtualSheet = {
         path: resolve(twPkgDir, "draki-virtual.css"),
         base: twPkgDir,
         content: [
@@ -57,6 +62,8 @@ function createStylesheetLoader(projectDir: string) {
           '@import "./utilities.css" layer(utilities);',
         ].join("\n"),
       };
+      fileCache.set(cacheKey, virtualSheet);
+      return virtualSheet;
     }
 
     const searchPaths = [base, projectDir, twPkgDir, dirname(req.resolve("tailwindcss/index.css"))];
@@ -69,11 +76,13 @@ function createStylesheetLoader(projectDir: string) {
 
     try {
       const content = await readFile(resolvedPath, "utf8");
-      return {
+      const loaded = {
         path: resolvedPath,
         base: dirname(resolvedPath),
         content,
       };
+      fileCache.set(cacheKey, loaded);
+      return loaded;
     } catch (err) {
       throw new StaticEvalError(
         `Failed to load CSS stylesheet "${id}" referenced from "${base}": ${
@@ -89,10 +98,16 @@ export interface TailwindPluginOptions extends StylePluginInitOptions {
   cssSource?: string;
 }
 
+type MatchedRuleEntry = {
+  isBase: boolean;
+  order: number;
+  rule: CompiledStyleRule;
+};
+
 /**
  * Creates a Draki `StylePlugin` powered by official Tailwind CSS v4 + LightningCSS.
- * Compiles only exact evaluated class candidates (no filesystem scanning needed) and
- * returns canonical CSS rules for `@draki/core`'s built-in Attribute Transform.
+ * Compiles only newly-seen class candidates incrementally (O(1) amortized per unique token)
+ * while preserving exact Tailwind CSS v4 canonical cascade ordering via `DesignSystem.getClassOrder`.
  */
 export async function createStylePlugin(
   options: TailwindPluginOptions = { projectDir: process.cwd() },
@@ -108,15 +123,33 @@ export async function createStylePlugin(
   }
 
   const entryCss = buildEntryStylesheet(userCss);
-  const compiler = await compile(entryCss, {
+  const loadStylesheet = createStylesheetLoader(projectDir);
+  const designSystem = await __unstable__loadDesignSystem(entryCss, {
     base: baseDir,
-    loadStylesheet: createStylesheetLoader(projectDir),
+    loadStylesheet,
   });
 
+  // Compile theme variables and static user CSS once via Tailwind v4's official compiler so
+  // `@theme` CSS functions (`--alpha()`, `--theme()`, `--spacing()`), escaping, `reference`
+  // exclusion, `:root` overrides, and plain/`@apply` user rules follow Tailwind's exact semantics.
+  const themeVarCandidates: string[] = [];
+  for (const [key] of designSystem.theme.entries()) {
+    if (key.startsWith("--")) {
+      themeVarCandidates.push(key.replace(/\\/g, "\\\\"));
+    }
+  }
+  const baseCompiler = await compile(entryCss, {
+    base: baseDir,
+    loadStylesheet,
+  });
+  const parsedBase = parseCompiledTailwindCss(baseCompiler.build(themeVarCandidates));
+
+  const themeVars = parsedBase.themeVars;
+  const baseRulesByToken = parsedBase.rulesByToken;
+  const baseErrorsByToken = parsedBase.errorsByToken;
+  const utilityRulesByToken = new Map<string, Array<{ order: number; rule: CompiledStyleRule }>>();
+  const utilityErrorsByToken = new Map<string, string>();
   const knownTokens = new Set<string>();
-  let themeVars = new Map<string, string>();
-  let rulesByToken = new Map<string, Array<{ order: number; rule: CompiledStyleRule }>>();
-  let errorsByToken = new Map<string, string>();
 
   function ensureCompiled(tokens: readonly string[]): void {
     const pending: string[] = [];
@@ -127,13 +160,35 @@ export async function createStylePlugin(
     }
     if (pending.length === 0) return;
 
-    const nextCandidates = [...knownTokens, ...pending];
-    const rawCss = compiler.build(nextCandidates);
-    const parsed = parseCompiledTailwindCss(rawCss);
-    for (const tok of pending) knownTokens.add(tok);
-    themeVars = parsed.themeVars;
-    rulesByToken = parsed.rulesByToken;
-    errorsByToken = parsed.errorsByToken;
+    const compiledChunks = designSystem.candidatesToCss(pending);
+    const nonEmptyChunks: string[] = [];
+    for (const chunk of compiledChunks) {
+      if (chunk !== null && chunk.trim().length > 0) {
+        nonEmptyChunks.push(chunk);
+      }
+    }
+
+    if (nonEmptyChunks.length > 0) {
+      const parsed = parseCompiledTailwindCss(nonEmptyChunks.join("\n"));
+      // `@property` initial values supply defaults without overwriting `@theme` or `:root` overrides.
+      for (const [k, v] of parsed.themeVars) {
+        if (!themeVars.has(k)) {
+          themeVars.set(k, v);
+        }
+      }
+      for (const [tok, entries] of parsed.rulesByToken) {
+        utilityRulesByToken.set(tok, entries);
+      }
+      for (const [tok, errMsg] of parsed.errorsByToken) {
+        if (!utilityErrorsByToken.has(tok)) {
+          utilityErrorsByToken.set(tok, errMsg);
+        }
+      }
+    }
+
+    for (const tok of pending) {
+      knownTokens.add(tok);
+    }
   }
 
   return {
@@ -156,24 +211,65 @@ export async function createStylePlugin(
 
       ensureCompiled(uniqueTokens);
 
-      const matched: Array<{ order: number; rule: CompiledStyleRule }> = [];
+      const matched: MatchedRuleEntry[] = [];
+      const matchedUtilityTokens: string[] = [];
       const unknownTokens: string[] = [];
 
       for (const tok of uniqueTokens) {
-        const selErr = errorsByToken.get(tok);
+        const selErr = utilityErrorsByToken.get(tok) ?? baseErrorsByToken.get(tok);
         if (selErr) {
           throw new StaticEvalError(selErr, { prop: "class" });
         }
-        const entries = rulesByToken.get(tok);
-        if (!entries || entries.length === 0) {
+        const utilEntries = utilityRulesByToken.get(tok);
+        const baseEntries = baseRulesByToken.get(tok);
+        if (
+          (!utilEntries || utilEntries.length === 0) &&
+          (!baseEntries || baseEntries.length === 0)
+        ) {
           unknownTokens.push(tok);
           continue;
         }
-        matched.push(...entries);
+        if (utilEntries && utilEntries.length > 0) {
+          matchedUtilityTokens.push(tok);
+          for (const entry of utilEntries) {
+            matched.push({ isBase: false, order: entry.order, rule: entry.rule });
+          }
+        }
+        if (baseEntries && baseEntries.length > 0) {
+          for (const entry of baseEntries) {
+            matched.push({ isBase: true, order: entry.order, rule: entry.rule });
+          }
+        }
       }
 
-      // Preserve exact Tailwind CSS v4 canonical cascade order.
-      matched.sort((a, b) => a.order - b.order);
+      if (matched.length > 1) {
+        const classOrder = new Map<string, bigint>();
+        if (matchedUtilityTokens.length > 1) {
+          for (const [tok, ord] of designSystem.getClassOrder(matchedUtilityTokens)) {
+            if (ord !== null) {
+              classOrder.set(tok, ord);
+            }
+          }
+        }
+
+        // Preserve exact Tailwind CSS v4 canonical cascade order across incremental batches,
+        // keeping unlayered user CSS rules after `@layer utilities`.
+        matched.sort((a, b) => {
+          if (a.isBase !== b.isBase) {
+            return a.isBase ? 1 : -1;
+          }
+          if (!a.isBase) {
+            const ordA = classOrder.get(a.rule.token);
+            const ordB = classOrder.get(b.rule.token);
+            if (ordA !== ordB) {
+              if (ordA === undefined) return 1;
+              if (ordB === undefined) return -1;
+              return ordA < ordB ? -1 : 1;
+            }
+          }
+          return a.order - b.order;
+        });
+      }
 
       return {
         themeVars,
