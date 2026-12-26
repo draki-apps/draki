@@ -37,6 +37,8 @@ export const PROP_ALIASES: Record<string, string> = {
   onSubmit: "on_submit",
   onAction: "on_action",
   onLinkClick: "on_link_click",
+  onPointClick: "on_point_click",
+  onSliceClick: "on_point_click",
   onResize: "on_resize",
   onDrag: "on_drag",
   paddingX: "padding_x",

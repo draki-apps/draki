@@ -38,7 +38,10 @@ export { assertNoDynamicStateBranching };
 
 const CHART_SKIP_PROPS = new Set([
   "chartType", "type", "data", "labels", "labelKey", "series", "smooth",
-  "grid", "axes", "legend", "tooltip", "animate", "donutRatio", "barRadius",
+  "curve", "stacking", "horizontal", "grid", "axes", "legend", "legendPosition",
+  "interactiveLegend", "tooltip", "showValues", "connectNulls", "animate",
+  "zoomable", "donutRatio", "barRadius", "startAngle", "endAngle", "xAxis",
+  "yAxis", "yAxisRight", "referenceLines", "referenceBands", "emptyText",
 ]);
 
 const DATA_PASSTHROUGH_BINDINGS = new Set([

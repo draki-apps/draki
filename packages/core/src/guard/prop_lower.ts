@@ -254,6 +254,7 @@ export function lowerExplicitProp(
     case "on_submit":
     case "on_action":
     case "on_link_click":
+    case "on_point_click":
     case "on_resize":
     case "on_drag":
     case "on_release":

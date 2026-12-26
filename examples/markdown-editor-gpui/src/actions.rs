@@ -271,6 +271,39 @@ pub fn workspace_total_words(projects: &[String]) -> usize {
         .sum()
 }
 
+pub fn project_word_counts(projects: &[String]) -> Vec<f32> {
+    let guard = store().read().expect("workspace lock");
+    projects
+        .iter()
+        .map(|name| {
+            guard
+                .projects
+                .iter()
+                .find(|p| &p.name == name)
+                .map_or(0.0, |p| {
+                    p.contents
+                        .values()
+                        .map(|c| c.split_whitespace().count())
+                        .sum::<usize>() as f32
+                })
+        })
+        .collect()
+}
+
+pub fn project_note_counts(projects: &[String]) -> Vec<f32> {
+    let guard = store().read().expect("workspace lock");
+    projects
+        .iter()
+        .map(|name| {
+            guard
+                .projects
+                .iter()
+                .find(|p| &p.name == name)
+                .map_or(0.0, |p| p.files.len() as f32)
+        })
+        .collect()
+}
+
 pub fn load_file(project: &str, filename: &str) -> String {
     let guard = store().read().expect("workspace lock");
     guard

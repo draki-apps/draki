@@ -1,4 +1,5 @@
 import { StaticEvalError, type IrNode } from "@draki/core";
+import { emitChart } from "./chart_emit.ts";
 import {
   ViewIdCounter,
   collectReferencedFontAssets,
@@ -114,6 +115,7 @@ export function emitGpuiNode(node: IrNode, ctx: EmitViewContext): string {
     case "PaneGrid": return emitPaneGrid(node, ctx, emitGpuiNode);
     case "ComboBox": return emitComboBox(node, ctx);
     case "QrCode": return emitQrCode(node, ctx);
+    case "Chart": return emitChart(node, ctx);
 
     // GPUI-specific primitives (@draki/gpui-core)
     case "GpuiGlass": return emitGpuiGlass(node, ctx, emitGpuiNode);

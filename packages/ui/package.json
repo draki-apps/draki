@@ -6,6 +6,7 @@
     ".": "./src/index.tsx"
   },
   "dependencies": {
+    "@draki/chart": "workspace:*",
     "@draki/core": "workspace:*",
     "@draki/motion": "workspace:*",
     "class-variance-authority": "^0.7.1",

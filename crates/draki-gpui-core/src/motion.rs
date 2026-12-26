@@ -325,31 +325,11 @@ impl Element for DrakiMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
     use std::time::Duration;
-
-    struct AnimDebugGuard {
-        _guard: MutexGuard<'static, ()>,
-    }
-
-    impl AnimDebugGuard {
-        fn lock() -> Self {
-            static LOCK: Mutex<()> = Mutex::new(());
-            let guard = LOCK.lock().expect("gpui motion anim debug lock poisoned");
-            draki_runtime::anim_debug::reset_anim_debug();
-            Self { _guard: guard }
-        }
-    }
-
-    impl Drop for AnimDebugGuard {
-        fn drop(&mut self) {
-            draki_runtime::anim_debug::reset_anim_debug();
-        }
-    }
 
     #[test]
     fn gpui_motion_state_advances_spring_width_interrupts_settles_and_reopens_cleanly() {
-        let _guard = AnimDebugGuard::lock();
+        let _guard = crate::test_support::AnimDebugGuard::lock();
         let cfg = MotionConfig {
             initial: MotionPose {
                 width: Some(48.0),

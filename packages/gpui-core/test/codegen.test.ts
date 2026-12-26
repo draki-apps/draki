@@ -1595,4 +1595,213 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(code, /\.fill_width\(true\)/);
     assert.match(code, /draki_gpui_core::motion::TransitionDriver::Tween/);
   });
+
+  test("emits engine-agnostic GPUI DrakiChart with full ChartSpec, click handlers, DevTools ID, and CSE hoisting", () => {
+    const sharedLabelsExpr = {
+      kind: "op_call" as const,
+      op: "filter",
+      args: [
+        { kind: "state" as const, path: ["labels"] },
+        {
+          kind: "op_lambda" as const,
+          params: ["l"],
+          body: {
+            kind: "op_call" as const,
+            op: "not",
+            args: [
+              {
+                kind: "op_call" as const,
+                op: "str_is_empty",
+                args: [{ kind: "op_var" as const, name: "l" }],
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    const chartTree: AppIrTree = {
+      appDir: "/tmp/draki-gpui-chart/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/tmp/draki-gpui-chart/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/page.tsx",
+            local_states: [
+              { id: "selected", kind: "string", initial: "" },
+              { id: "selected_idx", kind: "int", initial: 0 },
+              { id: "labels", kind: "string_list", initial: ["Q1", "Q2", "Q3"] },
+            ],
+            root: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Chart",
+                    props: {
+                      width: { kind: "length", mode: "fixed", value: 480 },
+                      height: { kind: "length", mode: "fixed", value: 240 },
+                      on_point_click: {
+                        kind: "local_setter",
+                        field: "selected",
+                        valueKind: "string",
+                      },
+                      chart_spec: {
+                        kind: "chart_spec",
+                        chart_type: "combo",
+                        labels_expr: sharedLabelsExpr,
+                        series: [
+                          {
+                            label: "Revenue",
+                            values: [120, 180, 210],
+                            color: { r: 59, g: 130, b: 246 },
+                            series_type: "bar",
+                            y_axis: "left",
+                          },
+                          {
+                            label: "Margin",
+                            values: [18, null, 29],
+                            color: { r: 16, g: 185, b: 129 },
+                            series_type: "line",
+                            y_axis: "right",
+                            dashed: true,
+                            show_points: true,
+                          },
+                        ],
+                        zoomable: true,
+                        show_grid: true,
+                        show_axes: true,
+                        show_legend: true,
+                        legend_position: "bottom",
+                        show_tooltip: true,
+                        animate: true,
+                        y_axis_right: {
+                          title: "Margin %",
+                          format: { notation: "percent", decimals: 0 },
+                        },
+                        reference_lines: [
+                          {
+                            value: 150,
+                            axis: "y",
+                            label: "Target",
+                            color: { r: 245, g: 158, b: 11 },
+                            dashed: true,
+                          },
+                        ],
+                        reference_bands: [
+                          {
+                            from: 100,
+                            to: 160,
+                            axis: "y",
+                            label: "Goal",
+                            color: { r: 16, g: 185, b: 129 },
+                          },
+                        ],
+                        empty_text: "No metrics",
+                      },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Chart",
+                    props: {
+                      on_point_click: {
+                        kind: "local_setter",
+                        field: "selected_idx",
+                        valueKind: "number",
+                      },
+                      chart_spec: {
+                        kind: "chart_spec",
+                        chart_type: "radar",
+                        labels_expr: sharedLabelsExpr,
+                        series: [
+                          {
+                            label: "Draki",
+                            values: [95, 98, 90],
+                            color: { r: 99, g: 102, b: 241 },
+                          },
+                        ],
+                        show_grid: true,
+                        show_axes: true,
+                        show_legend: true,
+                        show_tooltip: true,
+                        animate: true,
+                      },
+                    },
+                    children: [],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    };
+
+    const files = gpui({ outDir: "./src/generated", format: false }).emitAppRouter(chartTree, {
+      projectDir: "/tmp/draki-gpui-chart",
+      devtools: true,
+    });
+    const code = String(files[0]!.content);
+    assertValidRustSyntax(code);
+    assert.equal((code.match(/draki_gpui_core::chart::DrakiChart::new\(/g) ?? []).length, 2);
+    assert.match(code, /let __draki_c0 = draki_ops::filter\(/);
+    assert.equal((code.match(/labels:\s*__draki_c0\.clone\(\)/g) ?? []).length, 2);
+    assert.match(code, /draki_gpui_core::chart::ChartKind::Combo/);
+    assert.match(code, /draki_gpui_core::chart::ChartKind::Radar/);
+    assert.match(code, /draki_gpui_core::chart::AxisSide::Right/);
+    assert.match(code, /f32::NAN/);
+    assert.match(code, /dashed:\s*true,\s*show_points:\s*true/);
+    assert.match(code, /zoomable:\s*true/);
+    assert.match(code, /LegendPosition::Bottom/);
+    assert.match(
+      code,
+      /y_axis_right:\s*Some\(draki_gpui_core::chart::AxisSpec\s*\{[^}]*title:\s*Some\("Margin %"\.to_string\(\)\)[^}]*ValueNotation::Percent[^}]*decimals:\s*Some\(0u8\)/,
+    );
+    assert.match(
+      code,
+      /reference_lines:\s*vec!\[draki_gpui_core::chart::ReferenceLine\s*\{[^}]*value:\s*150\.0_f32[^}]*label:\s*Some\("Target"\.to_string\(\)\)[^}]*dashed:\s*true/,
+    );
+    assert.match(
+      code,
+      /reference_bands:\s*vec!\[draki_gpui_core::chart::ReferenceBand\s*\{[^}]*from:\s*100\.0_f32,\s*to:\s*160\.0_f32/,
+    );
+    assert.match(code, /empty_text:\s*Some\("No metrics"\.to_string\(\)\)/);
+    assert.match(code, /\.width\(gpui::px\(480\.0_f32\)\)/);
+    assert.match(code, /\.height\(gpui::px\(240\.0_f32\)\)/);
+    assert.match(code, /\.height\(gpui::px\(220\.0_f32\)\)/);
+    assert.match(code, /\.with_debug_id\("page:Home#1"\)/);
+    assert.match(code, /\.with_debug_id\("page:Home#2"\)/);
+    assert.match(
+      code,
+      /AppMessage::PageHome\(page_home::Message::SetSelected\(__ev\.label\)\)/,
+    );
+    assert.match(
+      code,
+      /AppMessage::PageHome\(page_home::Message::SetSelectedIdx\(__ev\.point_index as i32\)\)/,
+    );
+
+    // When devtools is disabled, `.with_debug_id` must not be emitted.
+    const cleanFiles = gpui({ outDir: "./src/generated", format: false }).emitAppRouter(
+      chartTree,
+      { projectDir: "/tmp/draki-gpui-chart", devtools: false },
+    );
+    assert.doesNotMatch(String(cleanFiles[0]!.content), /\.with_debug_id\(/);
+  });
 });

@@ -572,7 +572,13 @@ function collectChartSpec(
       color: formatColorHexOrRgba(s.color),
       ...(s.stroke_width !== undefined ? { strokeWidth: s.stroke_width } : {}),
       fillArea: Boolean(s.fill_area),
-      ...(s.values ? { staticValues: [...s.values] } : {}),
+      ...(s.values
+        ? {
+            staticValues: s.values.filter(
+              (v): v is number => typeof v === "number" && Number.isFinite(v),
+            ),
+          }
+        : {}),
     })),
     smooth: Boolean(spec.smooth),
     showGrid: Boolean(spec.show_grid),

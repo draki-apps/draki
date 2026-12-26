@@ -95,6 +95,8 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
         if (val.labels_expr) visitExpr(val.labels_expr);
         for (const s of val.series) {
           if (s.values_expr) visitExpr(s.values_expr);
+          if (s.x_values_expr) visitExpr(s.x_values_expr);
+          if (s.size_values_expr) visitExpr(s.size_values_expr);
         }
       } else if (val.kind === "table_spec") {
         for (const col of val.columns) {

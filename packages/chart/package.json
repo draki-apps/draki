@@ -1,0 +1,30 @@
+{
+  "name": "@draki/chart",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "draki": {
+    "crates": {
+      "draki-chart": "0.1"
+    },
+    "engineCrates": {
+      "iced": {
+        "draki-iced-core": {
+          "version": "0.1",
+          "features": ["chart"]
+        }
+      },
+      "gpui": {
+        "draki-gpui-core": {
+          "version": "0.1",
+          "features": ["chart"]
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "@draki/core": "workspace:*"
+  }
+}

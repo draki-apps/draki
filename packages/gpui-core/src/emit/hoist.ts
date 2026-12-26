@@ -89,6 +89,14 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
             for (const a of act.args) visitExpr(a);
           }
         }
+      } else if (val.kind === "chart_spec") {
+        if (val.data_expr) visitExpr(val.data_expr);
+        if (val.labels_expr) visitExpr(val.labels_expr);
+        for (const s of val.series) {
+          if (s.values_expr) visitExpr(s.values_expr);
+          if (s.x_values_expr) visitExpr(s.x_values_expr);
+          if (s.size_values_expr) visitExpr(s.size_values_expr);
+        }
       } else if (val.kind === "table_spec") {
         for (const col of val.columns) {
           if (col.header_node) visitNode(col.header_node);

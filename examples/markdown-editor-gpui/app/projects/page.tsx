@@ -23,6 +23,14 @@ import {
   useWindowTitle,
 } from "@draki/core";
 import {
+  AreaChart,
+  ComboChart,
+  DonutChart,
+  RadarChart,
+  Sparkline,
+  chartFormats,
+} from "@draki/chart";
+import {
   KitBadge,
   KitBreadcrumb,
   KitBreadcrumbItem,
@@ -34,6 +42,7 @@ import {
   KitCardFooter,
   KitCardHeader,
   KitCardTitle,
+  KitChartCard,
   KitDialog,
   KitDivider,
   KitInput,
@@ -42,6 +51,16 @@ import {
 } from "@draki/gpui-kit";
 import { geist, geistMono } from "@/app/fonts";
 import { actions, model } from "./.draki/page.gen";
+
+const WEEKLY_ACTIVITY = [
+  { day: "Mon", words: 420, edits: 110 },
+  { day: "Tue", words: 680, edits: 190 },
+  { day: "Wed", words: 540, edits: 150 },
+  { day: "Thu", words: 890, edits: 240 },
+  { day: "Fri", words: 1120, edits: 320 },
+  { day: "Sat", words: 760, edits: 210 },
+  { day: "Sun", words: 1340, edits: 380 },
+] as const;
 
 export default function ProjectsPage() {
   useWindowTitle("DrakiMark GPUI · Projects");
@@ -162,6 +181,12 @@ export default function ProjectsPage() {
                 >
                   Synced local vaults
                 </Text>
+                <Sparkline
+                  values={[2, 2, 3, 3, 4, 4]}
+                  color="#3b82f6"
+                  darkColor="#60a5fa"
+                  height={34}
+                />
               </KitCardContent>
             </KitCard>
 
@@ -188,6 +213,13 @@ export default function ProjectsPage() {
                 >
                   CommonMark documents
                 </Text>
+                <Sparkline
+                  values={[3, 4, 5, 6, 7, 8]}
+                  variant="bar"
+                  color="#10b981"
+                  darkColor="#34d399"
+                  height={34}
+                />
               </KitCardContent>
             </KitCard>
 
@@ -214,8 +246,134 @@ export default function ProjectsPage() {
                 >
                   Indexed by native Rust
                 </Text>
+                <Sparkline
+                  values={[420, 680, 540, 890, 1120, 1340]}
+                  showMinMax
+                  color="#f59e0b"
+                  darkColor="#fbbf24"
+                  height={34}
+                />
               </KitCardContent>
             </KitCard>
+          </Row>
+
+          {/* Engine-agnostic GPU Analytics Charts (@draki/chart on GPUI 0.3) */}
+          <Row class="w-full gap-4">
+            <KitChartCard
+              title="Writing Velocity (7d)"
+              description="Zoomable AreaChart powered by engine-agnostic draki-chart on GPUI"
+              badge={<KitBadge variant="success">Interactive</KitBadge>}
+            >
+              <AreaChart
+                data={WEEKLY_ACTIVITY}
+                labelKey="day"
+                height={200}
+                zoomable
+                yAxis={{ format: chartFormats.compact(0) }}
+                referenceLines={[
+                  {
+                    value: 800,
+                    label: "Daily Goal",
+                    color: "#f59e0b",
+                    darkColor: "#fbbf24",
+                    dashed: true,
+                  },
+                ]}
+                series={[
+                  {
+                    dataKey: "words",
+                    label: "Words",
+                    color: "#3b82f6",
+                    darkColor: "#60a5fa",
+                    showPoints: true,
+                  },
+                  {
+                    dataKey: "edits",
+                    label: "Edits",
+                    color: "#10b981",
+                    darkColor: "#34d399",
+                  },
+                ]}
+              />
+            </KitChartCard>
+
+            <KitChartCard
+              title="Words & Notes per Workspace"
+              description="Dual-axis ComboChart bound to Rust getters — click a bar to activate workspace"
+              badge={
+                <KitBadge variant="glass">
+                  {model.projects.len()} vaults
+                </KitBadge>
+              }
+            >
+              <ComboChart
+                labels={model.projects}
+                height={200}
+                yAxis={{ title: "Words", format: chartFormats.compact(0) }}
+                yAxisRight={{ title: "Notes", format: chartFormats.integer() }}
+                onPointClick={actions.activateProject}
+                series={[
+                  {
+                    label: "Words",
+                    values: model.word_counts(),
+                    seriesType: "bar",
+                    yAxis: "left",
+                    color: "#3b82f6",
+                    darkColor: "#60a5fa",
+                  },
+                  {
+                    label: "Notes",
+                    values: model.note_counts(),
+                    seriesType: "line",
+                    yAxis: "right",
+                    showPoints: true,
+                    color: "#f59e0b",
+                    darkColor: "#fbbf24",
+                  },
+                ]}
+              />
+            </KitChartCard>
+          </Row>
+
+          <Row class="w-full gap-4">
+            <KitChartCard
+              title="Workspace Content Share"
+              description="Click any slice to switch the active Markdown vault"
+              badge={<KitBadge variant="glass">DonutChart</KitBadge>}
+            >
+              <DonutChart
+                labels={model.projects}
+                height={190}
+                showValues
+                onSliceClick={actions.activateProject}
+                series={[{ label: "Words", values: model.word_counts() }]}
+              />
+            </KitChartCard>
+
+            <KitChartCard
+              title="Studio Quality Profile"
+              description="Multi-series RadarChart rendered with identical draki-chart geometry"
+              badge={<KitBadge variant="glass">RadarChart</KitBadge>}
+            >
+              <RadarChart
+                labels={["Speed", "Memory", "Clarity", "Offline", "Safety"]}
+                height={190}
+                series={[
+                  {
+                    label: "Draki Native",
+                    values: [96, 94, 92, 100, 98],
+                    color: "#6366f1",
+                    darkColor: "#818cf8",
+                  },
+                  {
+                    label: "WebView",
+                    values: [64, 38, 82, 70, 72],
+                    color: "#f43f5e",
+                    darkColor: "#fb7185",
+                  },
+                ]}
+              />
+            </KitChartCard>
           </Row>
 
           {/* Filtered Project Cards List */}

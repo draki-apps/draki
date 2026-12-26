@@ -14,10 +14,16 @@ import {
   Text,
 } from "@draki/core";
 import {
-  Alert,
   AreaChart,
+  ComboChart,
+  DonutChart,
+  RadarChart,
+  Sparkline,
+  chartFormats,
+} from "@draki/chart";
+import {
+  Alert,
   Badge,
-  BarChart,
   Breadcrumb,
   BreadcrumbItem,
   BreadcrumbSeparator,
@@ -30,12 +36,10 @@ import {
   CardTitle,
   ChartCard,
   Dialog,
-  DonutChart,
   EmptyState,
   Label,
   NavButton,
   Separator,
-  Sparkline,
   TabTrigger,
   Tabs,
   UiInput,
@@ -272,23 +276,35 @@ export default function ProjectsPage() {
             </Row>
           </Motion>
 
-          {/* Native GPU Canvas Analytics Charts (Shadcn @draki/ui) */}
+          {/* Engine-agnostic GPU Analytics Charts (@draki/chart) */}
           <Row class="w-full gap-4">
             <ChartCard
               title="Writing Velocity (7d)"
-              description="Smooth AreaChart rendered natively on Iced GPU Canvas with hover crosshair"
+              description="Zoomable AreaChart with target reference line & clickable legend"
               badge={<Badge variant="success">Interactive</Badge>}
             >
               <AreaChart
                 data={WEEKLY_ACTIVITY}
                 labelKey="day"
                 height={200}
+                zoomable
+                yAxis={{ format: chartFormats.compact(0) }}
+                referenceLines={[
+                  {
+                    value: 800,
+                    label: "Daily Goal",
+                    color: "#f59e0b",
+                    darkColor: "#fbbf24",
+                    dashed: true,
+                  },
+                ]}
                 series={[
                   {
                     dataKey: "words",
                     label: "Words",
                     color: "#3b82f6",
                     darkColor: "#60a5fa",
+                    showPoints: true,
                   },
                   {
                     dataKey: "edits",
@@ -301,27 +317,35 @@ export default function ProjectsPage() {
             </ChartCard>
 
             <ChartCard
-              title="Words per Workspace"
-              description="Live Rust model getters — updates automatically when projects change"
+              title="Words & Notes per Workspace"
+              description="Dual-axis ComboChart bound to Rust getters — click a bar to activate workspace"
               badge={
                 <Badge variant="secondary">
                   {model.projects.len()} vaults
                 </Badge>
               }
             >
-              <BarChart
+              <ComboChart
                 labels={model.projects}
                 height={200}
+                yAxis={{ title: "Words", format: chartFormats.compact(0) }}
+                yAxisRight={{ title: "Notes", format: chartFormats.integer() }}
+                onPointClick={actions.activateProject}
                 series={[
                   {
                     label: "Words",
                     values: model.word_counts(),
+                    seriesType: "bar",
+                    yAxis: "left",
                     color: "#3b82f6",
                     darkColor: "#60a5fa",
                   },
                   {
                     label: "Notes",
                     values: model.note_counts(),
+                    seriesType: "line",
+                    yAxis: "right",
+                    showPoints: true,
                     color: "#f59e0b",
                     darkColor: "#fbbf24",
                   },
@@ -330,17 +354,46 @@ export default function ProjectsPage() {
             </ChartCard>
           </Row>
 
-          <ChartCard
-            title="Workspace Content Share"
-            description="Hover slices to inspect word share across your local Markdown vaults"
-            badge={<Badge variant="outline">DonutChart</Badge>}
-          >
-            <DonutChart
-              labels={model.projects}
-              height={180}
-              series={[{ label: "Words", values: model.word_counts() }]}
-            />
-          </ChartCard>
+          <Row class="w-full gap-4">
+            <ChartCard
+              title="Workspace Content Share"
+              description="Click any slice to switch the active Markdown vault"
+              badge={<Badge variant="outline">DonutChart</Badge>}
+            >
+              <DonutChart
+                labels={model.projects}
+                height={190}
+                showValues
+                onSliceClick={actions.activateProject}
+                series={[{ label: "Words", values: model.word_counts() }]}
+              />
+            </ChartCard>
+
+            <ChartCard
+              title="Studio Quality Profile"
+              description="Multi-series RadarChart comparing native Draki rendering across dimensions"
+              badge={<Badge variant="outline">RadarChart</Badge>}
+            >
+              <RadarChart
+                labels={["Speed", "Memory", "Clarity", "Offline", "Safety"]}
+                height={190}
+                series={[
+                  {
+                    label: "Draki Native",
+                    values: [96, 94, 92, 100, 98],
+                    color: "#6366f1",
+                    darkColor: "#818cf8",
+                  },
+                  {
+                    label: "WebView",
+                    values: [64, 38, 82, 70, 72],
+                    color: "#f43f5e",
+                    darkColor: "#fb7185",
+                  },
+                ]}
+              />
+            </ChartCard>
+          </Row>
 
           {/* Active Workspace Status Alert */}
           <Alert

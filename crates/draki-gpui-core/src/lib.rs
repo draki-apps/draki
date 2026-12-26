@@ -1,6 +1,8 @@
 //! Companion runtime & GPUI 0.3 / `gpui-component 1.1` bridge for Draki.
 
 pub mod boot;
+#[cfg(feature = "chart")]
+pub mod chart;
 pub mod color;
 pub mod devtools;
 pub mod inspector;
@@ -31,3 +33,54 @@ pub use theme::{
     to_gpui_theme_mode,
 };
 pub use widgets::{InputChangeCallback, InputHost, InputSubmitCallback, TextBuffer};
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_support {
+    use std::sync::{Mutex, MutexGuard};
+
+    static ANIM_DEBUG_LOCK: Mutex<()> = Mutex::new(());
+    static CHART_DEBUG_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct AnimDebugGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl AnimDebugGuard {
+        pub(crate) fn lock() -> Self {
+            let guard = ANIM_DEBUG_LOCK
+                .lock()
+                .expect("gpui anim debug lock poisoned");
+            draki_runtime::anim_debug::reset_anim_debug();
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for AnimDebugGuard {
+        fn drop(&mut self) {
+            draki_runtime::anim_debug::reset_anim_debug();
+        }
+    }
+
+    pub(crate) struct ChartDebugGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl ChartDebugGuard {
+        pub(crate) fn lock() -> Self {
+            let guard = CHART_DEBUG_LOCK
+                .lock()
+                .expect("gpui chart debug lock poisoned");
+            draki_runtime::chart_debug::clear_chart_override(None);
+            draki_runtime::chart_debug::clear_live_charts();
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for ChartDebugGuard {
+        fn drop(&mut self) {
+            draki_runtime::chart_debug::clear_chart_override(None);
+            draki_runtime::chart_debug::clear_live_charts();
+        }
+    }
+}

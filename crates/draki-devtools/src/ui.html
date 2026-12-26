@@ -2038,12 +2038,23 @@ button.recording-live:hover:not(:disabled) {
       return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#202739" stroke-width="1"/>`;
     }).join("") : "";
 
-    if (chart.chart_type === "donut") {
+    if (chart.chart_type === "donut" || chart.chart_type === "radial") {
       const vals = series[0]?.values || allVals;
       const total = vals.reduce((a, b) => a + Math.max(0, b), 0) || 1;
       const palette = ["#38bdf8", "#818cf8", "#34d399", "#fbbf24", "#fb7185", "#c084fc"];
       const cx = W / 2, cy = H / 2, r = 44;
       const circ = 2 * Math.PI * r;
+      if (chart.chart_type === "radial") {
+        const rings = vals.slice(0, 4).map((v, idx) => {
+          const rr = r - idx * 9;
+          const cc = 2 * Math.PI * rr;
+          const frac = Math.max(0, Math.min(1, v / 100));
+          const col = series[idx]?.color || palette[idx % palette.length];
+          return `<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="#202739" stroke-width="6"/>` +
+            `<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="${col}" stroke-width="6" stroke-dasharray="${(frac * cc).toFixed(1)} ${cc.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>`;
+        }).join("");
+        return `<svg class="chart-preview-svg" viewBox="0 0 ${W} ${H}">${rings}</svg>`;
+      }
       let acc = 0;
       const rings = vals.map((v, idx) => {
         const frac = Math.max(0, v) / total;
@@ -2055,10 +2066,50 @@ button.recording-live:hover:not(:disabled) {
       return `<svg class="chart-preview-svg" viewBox="0 0 ${W} ${H}">${rings}</svg>`;
     }
 
+    if (chart.chart_type === "radar") {
+      const cx = W / 2, cy = H / 2, r = 46;
+      const nAxes = Math.max(3, ...series.map((s) => (s.values || []).length));
+      const maxVal = Math.max(...allVals, 1);
+      const web = effGrid ? [0.33, 0.66, 1].map((f) => {
+        const pts = Array.from({ length: nAxes }, (_, i) => {
+          const a = -Math.PI / 2 + (i / nAxes) * Math.PI * 2;
+          return `${(cx + Math.cos(a) * r * f).toFixed(1)},${(cy + Math.sin(a) * r * f).toFixed(1)}`;
+        }).join(" ");
+        return `<polygon points="${pts}" fill="none" stroke="#202739" stroke-width="1"/>`;
+      }).join("") : "";
+      const polys = series.map((s) => {
+        const vals = s.values || [];
+        const pts = Array.from({ length: nAxes }, (_, i) => {
+          const a = -Math.PI / 2 + (i / nAxes) * Math.PI * 2;
+          const frac = Math.max(0, Number(vals[i] || 0)) / maxVal;
+          return `${(cx + Math.cos(a) * r * frac).toFixed(1)},${(cy + Math.sin(a) * r * frac).toFixed(1)}`;
+        }).join(" ");
+        const col = esc(s.color || "#38bdf8");
+        return `<polygon points="${pts}" fill="${col}" fill-opacity="0.22" stroke="${col}" stroke-width="1.8"/>`;
+      }).join("");
+      return `<svg class="chart-preview-svg" viewBox="0 0 ${W} ${H}">${web}${polys}</svg>`;
+    }
+
     const minV = Math.min(0, ...allVals);
-    const maxV = Math.max(...allVals);
+    const maxV = Math.max(0, ...allVals);
     const span = (maxV - minV) || 1;
     const mapY = (v) => padT + plotH - ((v - minV) / span) * plotH;
+    const zeroY = mapY(0);
+
+    if (chart.chart_type === "scatter") {
+      let dots = "";
+      series.forEach((s) => {
+        const vals = s.values || [];
+        const col = esc(s.color || "#38bdf8");
+        vals.forEach((v, i) => {
+          if (!Number.isFinite(v)) return;
+          const x = padL + (vals.length === 1 ? plotW / 2 : (i / (vals.length - 1)) * plotW);
+          const y = mapY(v);
+          dots += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4.2" fill="${col}" fill-opacity="0.72" stroke="${col}" stroke-width="1.2"/>`;
+        });
+      });
+      return `<svg class="chart-preview-svg" viewBox="0 0 ${W} ${H}">${gridLines}${dots}</svg>`;
+    }
 
     if (chart.chart_type === "bar") {
       const maxLen = Math.max(...series.map((s) => (s.values || []).length), 1);
@@ -2067,9 +2118,11 @@ button.recording-live:hover:not(:disabled) {
       let bars = "";
       series.forEach((s, si) => {
         (s.values || []).forEach((v, i) => {
+          if (!Number.isFinite(v)) return;
           const x = padL + i * groupW + groupW * 0.12 + si * barW;
-          const y = mapY(v);
-          const h = Math.max(2, padT + plotH - y);
+          const vy = mapY(v);
+          const y = Math.min(vy, zeroY);
+          const h = Math.max(2, Math.abs(vy - zeroY));
           bars += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(barW - 1).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${esc(s.color || "#38bdf8")}" opacity="0.88"/>`;
         });
       });

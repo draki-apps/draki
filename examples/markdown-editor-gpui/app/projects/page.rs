@@ -33,6 +33,14 @@ impl State {
         crate::actions::workspace_total_words(&self.projects)
     }
 
+    pub fn word_counts(&self) -> Vec<f32> {
+        crate::actions::project_word_counts(&self.projects)
+    }
+
+    pub fn note_counts(&self) -> Vec<f32> {
+        crate::actions::project_note_counts(&self.projects)
+    }
+
     pub fn is_pinned(&self, name: &str) -> bool {
         crate::actions::is_project_pinned(name)
     }

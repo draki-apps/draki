@@ -1561,10 +1561,11 @@ describe("@draki/iced-core codegen", () => {
 
     const code = emitSinglePageApp(doc);
     assert.doesNotMatch(code, /struct DrakiChartProgram/);
-    assert.match(code, /draki_iced_core::chart::DrakiChartProgram/);
-    assert.match(code, /draki_iced_core::chart::DrakiChartSeries/);
-    assert.match(code, /draki_iced_core::chart::DrakiChartKind::Bar/);
-    assert.match(code, /draki_iced_core::chart::DrakiChartKind::Donut/);
+    assert.match(code, /draki_iced_core::chart::DrakiChartProgram::new/);
+    assert.match(code, /draki_iced_core::chart::ChartSpec/);
+    assert.match(code, /draki_iced_core::chart::ChartSeries/);
+    assert.match(code, /draki_iced_core::chart::ChartKind::Bar/);
+    assert.match(code, /draki_iced_core::chart::ChartKind::Donut/);
     assert.match(code, /bar_radius:\s*5(?:\.0)?_f32/);
     assert.match(code, /donut_ratio:\s*0\.62_f32/);
     assert.match(code, /show_legend:\s*true/);
@@ -2639,7 +2640,7 @@ describe("@draki/iced-core codegen", () => {
     assert.doesNotMatch(code, /wrap_with_pointer_overlay/);
     assert.doesNotMatch(code, /record_iced_event/);
     assert.doesNotMatch(code, /capture_frame_task/);
-    assert.doesNotMatch(code, /DrakiDebugChartProgram/);
+    assert.doesNotMatch(code, /with_debug_id/);
     assert.doesNotMatch(code, /wrap_element/);
     assert.doesNotMatch(code, /maybe_explain/);
   });
@@ -2849,7 +2850,7 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /self\.sync_devtools\(\)/);
     assert.match(code, /draki_iced_core::devtools::maybe_explain\(root_el,\s*devtools_hub\)/);
     assertValidRustSyntax(code);
-    assert.match(code, /draki_iced_core::chart::DrakiDebugChartProgram::new\(\s*"page:Home#3"/);
+    assert.match(code, /\.with_debug_id\(\s*"page:Home#3"\s*\)/);
     assert.match(code, /draki_iced_core::devtools::wrap_element\(/);
     assert.match(code, /devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub/);
 

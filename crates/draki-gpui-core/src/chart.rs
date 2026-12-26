@@ -1,0 +1,613 @@
+//! Thin GPUI 0.3 [`gpui::Element`] adapter powered by the engine-agnostic [`draki_chart`] kernel.
+//!
+//! Persists per-element [`ChartState`] inside GPUI's native element state tree
+//! (`window.with_element_state`), drives smooth VSync animations via
+//! `window.request_animation_frame()`, supports interactive legend toggling, hover tooltips,
+//! scroll-wheel zoom / drag pan, and click callbacks with zero boilerplate on the root `App`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+pub use draki_chart::{
+    AxisScale, AxisSide, AxisSpec, ChartClickEvent, ChartColor, ChartKind, ChartScene,
+    ChartSeries, ChartSpec, ChartState, CurveMode, DrawCommand, LegendPosition, NumericScale,
+    PathCmd, Point, Rect, RefAxis, ReferenceBand, ReferenceLine, SeriesKind, Size, StackingMode,
+    StrokeStyle, TextAlignH, TextAlignV, ValueFormat, ValueNotation, apply_chart_override,
+    build_live_chart_snapshot, default_dark_palette, default_light_palette, effective_chart_spec,
+    effective_chart_spec_cow, render_chart_scene, scene_to_svg,
+};
+use gpui::{
+    AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, DispatchPhase, Edges, Element,
+    ElementId, FillOptions, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement,
+    LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, PathStyle, Pixels, Rgba, ScrollDelta, ScrollEvent, SharedString, StrokeOptions,
+    Styled as _, TextAlign, TextRun, Window, div, point, px, quad, size,
+};
+
+/// Callback invoked when the user clicks a point, bar, or slice inside a GPUI [`DrakiChart`].
+pub type ChartClickCallback = Box<dyn Fn(ChartClickEvent, &mut Window, &mut App)>;
+
+#[derive(Default)]
+struct GpuiChartState {
+    inner: ChartState,
+    last_tick: Option<Instant>,
+}
+
+impl GpuiChartState {
+    fn tick(&mut self, spec: &ChartSpec, now: Instant) -> bool {
+        let data_changed = self.inner.sync_spec(spec);
+        let dt = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.0);
+        let running = self.inner.tick(spec.animate, dt) || data_changed;
+        self.last_tick = if running { Some(now) } else { None };
+        running
+    }
+}
+
+/// Self-driven GPUI 0.3 chart element powered by [`draki_chart`].
+pub struct DrakiChart {
+    id: ElementId,
+    spec: ChartSpec,
+    is_dark: bool,
+    debug_id: Option<String>,
+    width: Option<Pixels>,
+    height: Pixels,
+    on_point_click: Option<Rc<ChartClickCallback>>,
+}
+
+impl DrakiChart {
+    pub fn new(id: impl Into<ElementId>, spec: ChartSpec, is_dark: bool) -> Self {
+        Self {
+            id: id.into(),
+            spec,
+            is_dark,
+            debug_id: None,
+            width: None,
+            height: px(220.0),
+            on_point_click: None,
+        }
+    }
+
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = height;
+        self
+    }
+
+    pub fn with_debug_id(mut self, debug_id: impl Into<String>) -> Self {
+        self.debug_id = Some(debug_id.into());
+        self
+    }
+
+    pub fn on_point_click<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(ChartClickEvent, &mut Window, &mut App) + 'static,
+    {
+        self.on_point_click = Some(Rc::new(Box::new(handler)));
+        self
+    }
+}
+
+pub struct DrakiChartLayoutState {
+    box_el: AnyElement,
+    state_rc: Rc<RefCell<GpuiChartState>>,
+    effective_spec: ChartSpec,
+}
+
+impl Element for DrakiChart {
+    type RequestLayoutState = DrakiChartLayoutState;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let effective_spec = effective_chart_spec(&self.spec, self.debug_id.as_deref());
+        let now = Instant::now();
+
+        let state_rc = if let Some(gid) = global_id {
+            window.with_element_state(gid, |prev: Option<Rc<RefCell<GpuiChartState>>>, _win| {
+                let rc = prev.unwrap_or_else(|| Rc::new(RefCell::new(GpuiChartState::default())));
+                (Rc::clone(&rc), rc)
+            })
+        } else {
+            Rc::new(RefCell::new(GpuiChartState::default()))
+        };
+
+        let still_running = {
+            let mut st = state_rc.borrow_mut();
+            if let Some(id) = self.debug_id.as_deref() {
+                st.inner
+                    .report_devtools_if_changed(id, &effective_spec, self.is_dark);
+            }
+            st.tick(&effective_spec, now) || st.inner.is_animating(effective_spec.animate)
+        };
+
+        if still_running {
+            window.request_animation_frame();
+        }
+
+        let mut box_div = div().h(self.height).flex_shrink_0();
+        box_div = if let Some(w) = self.width {
+            box_div.w(w)
+        } else {
+            box_div.w_full()
+        };
+        let mut box_el = box_div.into_any_element();
+        let layout_id = box_el.request_layout(window, cx);
+
+        (
+            layout_id,
+            DrakiChartLayoutState {
+                box_el,
+                state_rc,
+                effective_spec,
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        layout_state.box_el.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        layout_state.box_el.paint(window, cx);
+
+        let chart_size = Size::new(f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let effective = &layout_state.effective_spec;
+
+        // Register pointer move / click / release / scroll handlers for interactive charts.
+        {
+            let state_move = Rc::clone(&layout_state.state_rc);
+            let spec_move = effective.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let local = if bounds.contains(&ev.position) {
+                    Some(Point::new(
+                        f32::from(ev.position.x - bounds.origin.x),
+                        f32::from(ev.position.y - bounds.origin.y),
+                    ))
+                } else {
+                    None
+                };
+                let changed = state_move
+                    .borrow_mut()
+                    .inner
+                    .on_pointer_move(local, chart_size, &spec_move);
+                if changed {
+                    window.refresh();
+                }
+            });
+
+            let state_down = Rc::clone(&layout_state.state_rc);
+            let spec_down = effective.clone();
+            let is_dark = self.is_dark;
+            let on_click = self.on_point_click.clone();
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || ev.button != MouseButton::Left
+                    || !bounds.contains(&ev.position)
+                {
+                    return;
+                }
+                let local = Point::new(
+                    f32::from(ev.position.x - bounds.origin.x),
+                    f32::from(ev.position.y - bounds.origin.y),
+                );
+                let outcome = {
+                    let mut st = state_down.borrow_mut();
+                    st.inner.cursor = Some(local);
+                    let hit_scene =
+                        render_chart_scene(&spec_down, &st.inner, chart_size, is_dark);
+                    st.inner.on_pointer_down(
+                        local,
+                        &hit_scene,
+                        &spec_down,
+                        ev.click_count.min(255) as u8,
+                    )
+                };
+                if let Some(clicked) = outcome.clicked_point
+                    && let Some(cb) = on_click.as_ref()
+                {
+                    cb(clicked, window, cx);
+                }
+                if outcome.needs_redraw {
+                    window.refresh();
+                }
+            });
+
+            let state_up = Rc::clone(&layout_state.state_rc);
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, _cx| {
+                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                    return;
+                }
+                if state_up.borrow_mut().inner.on_pointer_up() {
+                    window.refresh();
+                }
+            });
+
+            if effective.zoomable {
+                let state_scroll = Rc::clone(&layout_state.state_rc);
+                let spec_scroll = effective.clone();
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || !bounds.contains(&ev.position) {
+                        return;
+                    }
+                    let dy = match ev.delta {
+                        ScrollDelta::Lines(p) => p.y,
+                        ScrollDelta::Pixels(p) => f32::from(p.y) / 24.0,
+                    };
+                    let local = Point::new(
+                        f32::from(ev.position.x - bounds.origin.x),
+                        f32::from(ev.position.y - bounds.origin.y),
+                    );
+                    if state_scroll
+                        .borrow_mut()
+                        .inner
+                        .on_scroll(local, dy, chart_size, &spec_scroll)
+                    {
+                        cx.stop_propagation();
+                        window.refresh();
+                    }
+                });
+            }
+        }
+
+        let scene = {
+            let st = layout_state.state_rc.borrow();
+            render_chart_scene(effective, &st.inner, chart_size, self.is_dark)
+        };
+        paint_gpui_chart_scene(&scene, bounds.origin, window, cx);
+    }
+}
+
+#[inline]
+fn to_hsla(c: ChartColor) -> Hsla {
+    Rgba {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
+    .into()
+}
+
+#[inline]
+fn to_gpui_pt(p: Point, origin: gpui::Point<Pixels>) -> gpui::Point<Pixels> {
+    point(origin.x + px(p.x), origin.y + px(p.y))
+}
+
+fn build_gpui_path(
+    builder: &mut PathBuilder,
+    cmds: &[PathCmd],
+    origin: gpui::Point<Pixels>,
+) {
+    for cmd in cmds {
+        match *cmd {
+            PathCmd::MoveTo(p) => builder.move_to(to_gpui_pt(p, origin)),
+            PathCmd::LineTo(p) => builder.line_to(to_gpui_pt(p, origin)),
+            // GPUI `PathBuilder::cubic_bezier_to` takes `(to, control_a, control_b)`.
+            PathCmd::CubicTo { c1, c2, to } => {
+                builder.cubic_bezier_to(
+                    to_gpui_pt(to, origin),
+                    to_gpui_pt(c1, origin),
+                    to_gpui_pt(c2, origin),
+                );
+            }
+            PathCmd::Close => builder.close(),
+        }
+    }
+}
+
+fn new_stroke_builder(style: &StrokeStyle) -> PathBuilder {
+    let mut b = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: style.width.max(0.5),
+        line_cap: if style.round_cap {
+            LineCap::Round
+        } else {
+            LineCap::Butt
+        },
+        line_join: if style.round_join {
+            LineJoin::Round
+        } else {
+            LineJoin::Miter
+        },
+        ..StrokeOptions::default()
+    }));
+    if let Some([d, g]) = style.dash {
+        b = b.dash_array(&[px(d.max(1.0)), px(g.max(1.0))]);
+    }
+    b
+}
+
+/// Paints an engine-agnostic [`ChartScene`] onto the active GPUI [`Window`] at `origin`.
+pub fn paint_gpui_chart_scene(
+    scene: &ChartScene,
+    origin: gpui::Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut idx = 0usize;
+    paint_gpui_commands(&scene.commands, &mut idx, origin, window, cx);
+}
+
+fn paint_gpui_commands(
+    commands: &[DrawCommand],
+    idx: &mut usize,
+    origin: gpui::Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    while *idx < commands.len() {
+        let cmd = &commands[*idx];
+        *idx += 1;
+        match cmd {
+            DrawCommand::PushClip(rect) => {
+                let clip_bounds = Bounds::new(
+                    point(origin.x + px(rect.x), origin.y + px(rect.y)),
+                    size(px(rect.width.max(0.0)), px(rect.height.max(0.0))),
+                );
+                window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
+                    paint_gpui_commands(commands, idx, origin, window, cx);
+                });
+            }
+            DrawCommand::PopClip => {
+                return;
+            }
+            DrawCommand::FillPath { commands: pcmds, color } => {
+                let mut builder = PathBuilder::default().with_style(PathStyle::Fill(FillOptions::default()));
+                build_gpui_path(&mut builder, pcmds, origin);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, to_hsla(*color));
+                }
+            }
+            DrawCommand::StrokePath { commands: pcmds, stroke } => {
+                let mut builder = new_stroke_builder(stroke);
+                build_gpui_path(&mut builder, pcmds, origin);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, to_hsla(stroke.color));
+                }
+            }
+            DrawCommand::FillRect {
+                rect,
+                color,
+                radius,
+            } => {
+                let b = Bounds::new(
+                    point(origin.x + px(rect.x), origin.y + px(rect.y)),
+                    size(px(rect.width.max(0.0)), px(rect.height.max(0.0))),
+                );
+                window.paint_quad(quad(
+                    b,
+                    Corners::all(px(*radius)),
+                    to_hsla(*color),
+                    Edges::all(px(0.0)),
+                    Hsla::transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            }
+            DrawCommand::StrokeRect {
+                rect,
+                stroke,
+                radius,
+            } => {
+                let b = Bounds::new(
+                    point(origin.x + px(rect.x), origin.y + px(rect.y)),
+                    size(px(rect.width.max(0.0)), px(rect.height.max(0.0))),
+                );
+                window.paint_quad(quad(
+                    b,
+                    Corners::all(px(*radius)),
+                    Hsla::transparent_black(),
+                    Edges::all(px(stroke.width)),
+                    to_hsla(stroke.color),
+                    BorderStyle::Solid,
+                ));
+            }
+            DrawCommand::FillCircle {
+                center,
+                radius,
+                color,
+            } => {
+                let r = radius.max(0.5);
+                let b = Bounds::new(
+                    point(origin.x + px(center.x - r), origin.y + px(center.y - r)),
+                    size(px(r * 2.0), px(r * 2.0)),
+                );
+                window.paint_quad(quad(
+                    b,
+                    Corners::all(px(r)),
+                    to_hsla(*color),
+                    Edges::all(px(0.0)),
+                    Hsla::transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            }
+            DrawCommand::StrokeCircle {
+                center,
+                radius,
+                stroke,
+            } => {
+                let r = radius.max(0.5);
+                let b = Bounds::new(
+                    point(origin.x + px(center.x - r), origin.y + px(center.y - r)),
+                    size(px(r * 2.0), px(r * 2.0)),
+                );
+                window.paint_quad(quad(
+                    b,
+                    Corners::all(px(r)),
+                    Hsla::transparent_black(),
+                    Edges::all(px(stroke.width)),
+                    to_hsla(stroke.color),
+                    BorderStyle::Solid,
+                ));
+            }
+            DrawCommand::Line { from, to, stroke } => {
+                let mut builder = new_stroke_builder(stroke);
+                builder.move_to(to_gpui_pt(*from, origin));
+                builder.line_to(to_gpui_pt(*to, origin));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, to_hsla(stroke.color));
+                }
+            }
+            DrawCommand::Text(t) => {
+                if t.content.is_empty() {
+                    continue;
+                }
+                let text = SharedString::from(t.content.replace('\n', " "));
+                let mut font = window.text_style().font();
+                if t.bold {
+                    font.weight = FontWeight::SEMIBOLD;
+                }
+                let run = TextRun {
+                    len: text.len(),
+                    font,
+                    color: to_hsla(t.color),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let font_size = px(t.size);
+                let line_height = px(t.size * 1.25);
+                let shaped = window
+                    .text_system()
+                    .shape_line(text, font_size, &[run], None);
+                let dx = match t.align_x {
+                    TextAlignH::Left => px(0.0),
+                    TextAlignH::Center => -shaped.width * 0.5,
+                    TextAlignH::Right => -shaped.width,
+                };
+                let dy = match t.align_y {
+                    TextAlignV::Top => px(0.0),
+                    TextAlignV::Center => -line_height * 0.5,
+                    TextAlignV::Bottom => -line_height,
+                };
+                let pos = point(
+                    origin.x + px(t.position.x) + dx,
+                    origin.y + px(t.position.y) + dy,
+                );
+                let _ = shaped.paint(pos, line_height, TextAlign::Left, None, window, cx);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn gpui_chart_state_ticks_entrance_idle_gap_and_data_updates_cleanly() {
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        let mut spec = ChartSpec {
+            kind: ChartKind::Bar,
+            labels: vec!["A".into(), "B".into()],
+            series: vec![ChartSeries {
+                label: "Words".into(),
+                values: vec![10.0, 20.0],
+                ..ChartSeries::default()
+            }],
+            animate: true,
+            ..ChartSpec::default()
+        };
+
+        let t0 = Instant::now();
+        let mut st = GpuiChartState::default();
+        assert!(st.tick(&spec, t0));
+        assert!(st.tick(&spec, t0 + Duration::from_millis(200)));
+        assert!(!st.tick(&spec, t0 + Duration::from_millis(900)));
+        assert!(st.last_tick.is_none(), "settled chart must clear last_tick");
+        assert!((st.inner.entrance_progress(true) - 1.0).abs() < 1e-4);
+
+        // Update data after a 5-second idle gap: cleared last_tick ensures dt == 0 on first frame
+        // rather than jumping past the 0.35s data transition.
+        let t_update = t0 + Duration::from_secs(6);
+        spec.series[0].values = vec![40.0, 80.0];
+        assert!(st.tick(&spec, t_update));
+        assert!(st.tick(&spec, t_update + Duration::from_millis(100)));
+        let mid = st.inner.interpolated_values(&spec);
+        assert!(mid[0][0] > 10.0 && mid[0][0] < 40.0);
+        assert!(mid[0][1] > 20.0 && mid[0][1] < 80.0);
+
+        // Transition finishes cleanly and clears last_tick again.
+        assert!(!st.tick(&spec, t_update + Duration::from_millis(400)));
+        assert!(st.last_tick.is_none());
+        assert_eq!(st.inner.interpolated_values(&spec)[0], vec![40.0, 80.0]);
+
+        // Non-animated spec settles immediately without requesting frames.
+        spec.animate = false;
+        spec.series[0].values = vec![100.0, 200.0];
+        assert!(!st.tick(&spec, t_update + Duration::from_secs(1)));
+        assert!(st.last_tick.is_none());
+    }
+
+    #[test]
+    fn gpui_path_and_color_converters_preserve_channels_and_bezier_geometry() {
+        let hsla = to_hsla(ChartColor::from_rgba8(59, 130, 246, 0.5));
+        let rgba = Rgba::from(hsla);
+        assert!((rgba.r - 59.0 / 255.0).abs() < 0.01);
+        assert!((rgba.g - 130.0 / 255.0).abs() < 0.01);
+        assert!((rgba.b - 246.0 / 255.0).abs() < 0.01);
+        assert!((rgba.a - 0.5).abs() < 0.01);
+
+        let mut builder = new_stroke_builder(&StrokeStyle::dashed(
+            ChartColor::from_rgb8(99, 102, 241),
+            2.0,
+            6.0,
+            4.0,
+        ));
+        build_gpui_path(
+            &mut builder,
+            &[
+                PathCmd::MoveTo(Point::new(0.0, 10.0)),
+                PathCmd::CubicTo {
+                    c1: Point::new(10.0, 0.0),
+                    c2: Point::new(20.0, 20.0),
+                    to: Point::new(30.0, 10.0),
+                },
+                PathCmd::LineTo(Point::new(40.0, 10.0)),
+            ],
+            point(px(10.0), px(20.0)),
+        );
+        let built = builder.build();
+        assert!(built.is_ok(), "dashed cubic bezier path should build cleanly");
+    }
+}

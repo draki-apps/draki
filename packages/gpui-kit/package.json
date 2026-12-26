@@ -12,6 +12,7 @@
     }
   },
   "dependencies": {
+    "@draki/chart": "workspace:*",
     "@draki/core": "workspace:*",
     "@draki/gpui-core": "workspace:*",
     "@draki/motion": "workspace:*",

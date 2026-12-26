@@ -8,8 +8,10 @@ license.workspace = true
 default = ["motion"]
 inspector = ["gpui/inspector", "gpui-component/inspector"]
 motion = ["dep:draki-motion"]
+chart = ["dep:draki-chart"]
 
 [dependencies]
+draki-chart = { path = "../draki-chart", optional = true }
 draki-devtools = { path = "../draki-devtools" }
 draki-motion = { path = "../draki-motion", optional = true }
 draki-plugin-screenshot = { path = "../../plugins/draki-plugin-screenshot" }

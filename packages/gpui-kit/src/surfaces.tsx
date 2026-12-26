@@ -5,6 +5,7 @@ import {
   Modal,
   Row,
   ScrollArea,
+  Spacer,
   Text,
   TextEditor,
   type BoolInput,
@@ -69,6 +70,40 @@ export function KitCardContent({ className, children }: KitCardProps) {
 
 export function KitCardFooter({ className, children }: KitCardProps) {
   return <Row class={cn("w-full px-5 pb-5 gap-2 items-center", className)}>{children}</Row>;
+}
+
+export interface KitChartCardProps {
+  title: StrInput;
+  description?: StrInput;
+  badge?: DrakiChild;
+  footer?: DrakiChild;
+  className?: string;
+  children?: DrakiChild;
+}
+
+/** Elevated Liquid Glass Card wrapper structured for `@draki/chart` visualizations in GPUI apps. */
+export function KitChartCard({
+  title,
+  description,
+  badge,
+  footer,
+  className,
+  children,
+}: KitChartCardProps) {
+  return (
+    <KitCard className={cn("w-full", className)}>
+      <KitCardHeader>
+        <Row class="w-full items-center gap-2">
+          <KitCardTitle>{title}</KitCardTitle>
+          <Spacer />
+          {badge ? badge : null}
+        </Row>
+        {description ? <KitCardDescription>{description}</KitCardDescription> : null}
+      </KitCardHeader>
+      <KitCardContent>{children}</KitCardContent>
+      {footer ? <KitCardFooter>{footer}</KitCardFooter> : null}
+    </KitCard>
+  );
 }
 
 export interface KitDialogProps {
