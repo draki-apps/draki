@@ -1007,7 +1007,6 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
         tar_entries
             .contains(&"Draki Sample.AppDir/usr/share/draki-sample/hello.txt".to_string())
     );
-    #[cfg(unix)]
     assert_eq!(tar_apprun_mode, Some(0o755));
 }
 
