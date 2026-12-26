@@ -1,9 +1,10 @@
-@iced @gpui @tui
+@headless @iced @gpui @tui @web
 Feature: TanStack-style Virtualizer Plugin
   As a Draki application developer
   I want an external virtualizer plugin with O(log N) range calculation, dynamic measurement, multi-lane masonry, sticky headers, and declarative TSX components
-  So that Iced, GPUI, and TUI applications render 100,000+ rows smoothly without modifying Draki core.
+  So that Iced, GPUI, TUI, and Web applications render 100,000+ rows smoothly without modifying Draki core.
 
+  @rust @ts
   Scenario: 100,000-item O(log N) windowing and overscan
     Given a virtualizer configured with 100000 items of estimated size 40, viewport size 400, and overscan 2
     When the scroll offset is set to 2000000
@@ -11,6 +12,7 @@ Feature: TanStack-style Virtualizer Plugin
     And the visible range spans indices 50000 through 50009
     And get_virtual_items returns exactly 14 items covering indices 49998 through 50011
 
+  @rust @ts
   Scenario: Variable-height dynamic measurement and scroll anchor stabilization
     Given a virtualizer with 100 items of estimated size 50, viewport size 300, and scroll offset 500
     When item 3 before the viewport is measured at size 110
@@ -22,6 +24,7 @@ Feature: TanStack-style Virtualizer Plugin
     When measure resets all measurements
     Then total scrollable size returns to 5000
 
+  @rust @ts
   Scenario: Programmatic scrollToIndex with start, center, end, and auto alignment
     Given a virtualizer with 100 items of size 50, gap 10, padding start 20, padding end 30, and viewport size 300
     When scrollToIndex is invoked for index 20 with alignment "start"
@@ -33,6 +36,7 @@ Feature: TanStack-style Virtualizer Plugin
     When scrollToIndex is invoked with alignment "auto" for an item already fully visible
     Then the scroll offset remains unchanged
 
+  @rust @ts
   Scenario: Multi-lane masonry and virtual grid placement
     Given a virtualizer configured with 3 lanes, gap 8, viewport size 400, and variable item heights
     When virtual items are computed
@@ -40,18 +44,21 @@ Feature: TanStack-style Virtualizer Plugin
     And tall items from earlier indices remain visible while their end exceeds scroll offset
     And measuring an earlier item incrementally reflows downstream lane assignments
 
+  @rust @ts
   Scenario: Sticky headers via StickyRangeExtractor
     Given a virtualizer with 200 items of size 40, viewport size 200, overscan 1, and StickyRangeExtractor pinning indices 0 and 50
     When the scroll offset is set to 4000
     Then get_virtual_items includes pinned sticky indices 0 and 50 alongside the overscanned window
     And returned indices are strictly sorted and deduplicated
 
+  @rust @ts
   Scenario: Horizontal virtualization with scroll direction tracking
     Given a horizontal virtualizer with 500 items of size 120, gap 8, and viewport size 600
     When the scroll offset advances from 0 to 1280 and then returns to 640
     Then scroll direction updates to forward and then backward
     And virtual items reflect horizontal coordinates along the x-axis
 
+  @rust @ts
   Scenario: Declarative TSX VirtualList, VirtualGrid, VirtualTable lowering and plugin effects
     Given a Draki component calling useVirtualizer and rendering VirtualList, VirtualGrid, and VirtualTable
     When the component is evaluated and lowered via @draki/core

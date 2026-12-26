@@ -14,3 +14,6 @@ thiserror = "2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
+
+[dev-dependencies]
+draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }

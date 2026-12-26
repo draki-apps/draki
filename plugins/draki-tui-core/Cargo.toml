@@ -15,4 +15,5 @@ thiserror = "2"
 unicode-width = "0.2"
 
 [dev-dependencies]
+draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
 draki-ops = { path = "../../crates/draki-ops" }

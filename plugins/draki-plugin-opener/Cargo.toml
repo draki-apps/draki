@@ -17,4 +17,5 @@ open = "5.4"
 web-sys = { version = "0.3", features = ["Window"] }
 
 [dev-dependencies]
+draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
 tempfile = "3"

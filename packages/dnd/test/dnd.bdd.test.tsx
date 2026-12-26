@@ -1,4 +1,3 @@
-import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -53,9 +52,11 @@ import {
   restrictToVerticalAxis,
   verticalListSortingStrategy,
 } from "../src/index.ts";
-import { defineFeatureSuite, type BddStep } from "./bdd_harness.ts";
+import { defineFeatureSuite, type BddStep } from "../../../tests/bdd/ts-harness.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const DND_BDD_APP_DIR = join(tmpdir(), "draki-dnd-bdd", "app");
+const DND_BDD_OUT_DIR = join(tmpdir(), "draki-dnd-bdd", "out");
 
 function assertValidRustSyntax(code: string): void {
   const res = spawnSync("rustfmt", ["--edition", "2024"], {
@@ -76,7 +77,7 @@ function assertValidRustSyntax(code: string): void {
 
 function buildSinglePageTree(doc: IrDocument, contract?: RustContractSpec): AppIrTree {
   return {
-    appDir: "/tmp/draki-dnd-bdd/app",
+    appDir: DND_BDD_APP_DIR,
     layouts: [],
     parallelSlots: [],
     pages: [
@@ -421,14 +422,14 @@ async function executeStep(world: BddWorld, step: BddStep): Promise<void> {
     world.doc = evaluateBasicDndDoc();
   } else if (text === "Iced code generation is attempted without the plugin") {
     try {
-      generateAppRouterRs(buildSinglePageTree(world.doc!), "/tmp/out");
+      generateAppRouterRs(buildSinglePageTree(world.doc!), DND_BDD_OUT_DIR);
       world.caughtError = undefined;
     } catch (err) {
       world.caughtError = err;
     }
   } else if (text === "GPUI code generation is attempted without the plugin") {
     try {
-      generateGpuiAppRs(buildSinglePageTree(world.doc!), "/tmp/out");
+      generateGpuiAppRs(buildSinglePageTree(world.doc!), DND_BDD_OUT_DIR);
       world.caughtError = undefined;
     } catch (err) {
       world.caughtError = err;
@@ -465,7 +466,7 @@ async function executeStep(world: BddWorld, step: BddStep): Promise<void> {
     text === "Iced code generation runs on the pure-TSX page"
   ) {
     world.generatedRust = formatRustCode(
-      generateAppRouterRs(buildSinglePageTree(world.doc!, world.contract), "/tmp/out"),
+      generateAppRouterRs(buildSinglePageTree(world.doc!, world.contract), DND_BDD_OUT_DIR),
     );
   } else if (
     text === "GPUI code generation runs on the IR" ||
@@ -473,8 +474,27 @@ async function executeStep(world: BddWorld, step: BddStep): Promise<void> {
     text === "GPUI code generation runs on the pure-TSX page"
   ) {
     world.generatedRust = formatRustCode(
-      generateGpuiAppRs(buildSinglePageTree(world.doc!, world.contract), "/tmp/out"),
+      generateGpuiAppRs(buildSinglePageTree(world.doc!, world.contract), DND_BDD_OUT_DIR),
     );
+  } else if (
+    text === "Web code generation runs on the Kanban page" ||
+    text === "Web code generation runs on the pure-TSX page"
+  ) {
+    world.generatedRust = withCompilerPlugins([dndCompilerPlugin], () =>
+      generateWebAppRs(buildSinglePageTree(world.doc!, world.contract), DND_BDD_OUT_DIR),
+    );
+  } else if (text === 'the "@draki/dnd" compiler plugin and package.json manifest are inspected') {
+    const pkgPath = join(__dirname, "..", "package.json");
+    world.manifest = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
+  } else if (
+    text === 'dndCompilerPlugin.supportedEngines should include "web" alongside "iced" and "gpui"'
+  ) {
+    assert.deepEqual(dndCompilerPlugin.supportedEngines, ["iced", "gpui", "web"]);
+  } else if (text === "dndCompilerPlugin.emitters.web should be an executable emitter function") {
+    assert.equal(typeof dndCompilerPlugin.emitters?.web, "function");
+  } else if (text === 'draki.engines should include "web" alongside "iced" and "gpui"') {
+    const draki = world.manifest!.draki as { engines: string[] };
+    assert.deepEqual(draki.engines, ["iced", "gpui", "web"]);
   } else if (text === "the generated Rust passes rustfmt syntax verification") {
     assert.ok(world.generatedRust && world.generatedRust.length > 0);
     assertValidRustSyntax(world.generatedRust);
@@ -489,7 +509,7 @@ async function executeStep(world: BddWorld, step: BddStep): Promise<void> {
     await symlink(
       join(__dirname, ".."),
       join(world.tempDir, "node_modules", "@draki", "dnd"),
-      "dir",
+      process.platform === "win32" ? "junction" : "dir",
     );
     await writeFile(
       join(world.tempDir, "package.json"),
@@ -579,50 +599,10 @@ defineFeatureSuite(
   cleanupWorld,
 );
 
-describe("@draki/dnd web engine metadata and emitter", () => {
-  test("declares supportedEngines including web and emits syntactically valid Rust for all 7 web widgets", () => {
-    assert.deepEqual(dndCompilerPlugin.supportedEngines, ["iced", "gpui", "web"]);
-    assert.equal(typeof dndCompilerPlugin.emitters?.web, "function");
-
-    const pkg = JSON.parse(
-      readFileSync(join(__dirname, "..", "package.json"), "utf8"),
-    ) as {
-      draki: {
-        engines: string[];
-        engineCrates: Record<string, Record<string, { features?: string[] }>>;
-      };
-    };
-    assert.deepEqual(pkg.draki.engines, ["iced", "gpui", "web"]);
-    assert.deepEqual(pkg.draki.engineCrates.web?.["draki-plugin-dnd"]?.features, ["web"]);
-
-    const kanban = evaluateKanbanDoc();
-    const kanbanRust = withCompilerPlugins([dndCompilerPlugin], () =>
-      generateWebAppRs(buildSinglePageTree(kanban.doc, kanban.contract), "/tmp/out"),
-    );
-    assertValidRustSyntax(kanbanRust);
-    for (const needle of [
-      'draki_plugin_dnd::web::DndContext::new("kanban".to_string()',
-      ".sensors(",
-      ".collision(draki_plugin_dnd::BuiltinCollision::ClosestCorners)",
-      ".modifiers(",
-      ".auto_scroll(",
-      'draki_plugin_dnd::web::SortableContext::new("todo".to_string()',
-      ".strategy(draki_plugin_dnd::BuiltinSortingStrategy::VerticalList)",
-      "draki_plugin_dnd::web::SortableItem::with_options(",
-      "draki_plugin_dnd::web::DragHandle::new(",
-      'draki_plugin_dnd::web::Droppable::new("archive".to_string()',
-      "draki_plugin_dnd::web::DragOverlay::new(",
-      ".into_web_node()",
-    ]) {
-      assert.ok(kanbanRust.includes(needle), `Missing ${needle} in generated web Kanban Rust`);
-    }
-
-    const pureRust = withCompilerPlugins([dndCompilerPlugin], () =>
-      generateWebAppRs(buildSinglePageTree(evaluatePureTsxDndDoc()), "/tmp/out"),
-    );
-    assertValidRustSyntax(pureRust);
-    assert.ok(pureRust.includes('draki_plugin_dnd::web::Draggable::new("chip-a".to_string()'));
-    assert.ok(pureRust.includes("__dnd_ev.active_id.clone()"));
-    assert.ok(pureRust.includes("__dnd_ev.delta.y"));
-  });
-});
+defineFeatureSuite(
+  join(__dirname, "features", "web_engine_codegen.feature"),
+  () => ({ savedPlugins: getCompilerPlugins() }),
+  executeStep,
+  cleanupWorld,
+  { tag: "ts" },
+);

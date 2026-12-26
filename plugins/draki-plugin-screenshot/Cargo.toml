@@ -27,4 +27,5 @@ web-sys = { version = "0.3", features = [
 ] }
 
 [dev-dependencies]
+draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
 scopeguard = "1"
