@@ -20,12 +20,13 @@ use thiserror::Error;
 pub enum Engine {
     Iced,
     Gpui,
+    Tui,
 }
 
 impl Engine {
     /// Returns all supported engines in display order.
     pub const fn all() -> &'static [Self] {
-        &[Self::Iced, Self::Gpui]
+        &[Self::Iced, Self::Gpui, Self::Tui]
     }
 
     /// Converts to the runtime [`EngineKind`].
@@ -33,6 +34,7 @@ impl Engine {
         match self {
             Self::Iced => EngineKind::Iced,
             Self::Gpui => EngineKind::Gpui,
+            Self::Tui => EngineKind::Tui,
         }
     }
 
@@ -103,6 +105,7 @@ impl From<EngineKind> for Engine {
         match value {
             EngineKind::Iced => Self::Iced,
             EngineKind::Gpui => Self::Gpui,
+            EngineKind::Tui => Self::Tui,
         }
     }
 }
@@ -194,6 +197,8 @@ pub struct WindowConfig {
 #[serde(rename_all = "camelCase")]
 pub struct DrakiConfig {
     pub engine: Engine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_package: Option<String>,
     #[serde(default = "default_app_dir")]
     pub app_dir: String,
     #[serde(default = "default_out_dir")]
@@ -241,6 +246,7 @@ impl DrakiConfig {
     pub fn for_engine(engine: Engine) -> Self {
         Self {
             engine,
+            engine_package: None,
             app_dir: default_app_dir(),
             out_dir: default_out_dir(),
             default_theme: ThemeMode::default(),
@@ -416,7 +422,7 @@ mod tests {
 
     #[test]
     fn engine_helpers_and_capabilities_match_explicit_contract() {
-        assert_eq!(Engine::all(), &[Engine::Iced, Engine::Gpui]);
+        assert_eq!(Engine::all(), &[Engine::Iced, Engine::Gpui, Engine::Tui]);
 
         assert_eq!(Engine::Iced.as_str(), "iced");
         assert_eq!(Engine::Iced.to_string(), "iced");
@@ -428,7 +434,22 @@ mod tests {
         assert_eq!(Engine::Gpui.package_name(), "@draki/gpui-core");
         assert_eq!(Engine::Gpui.companion_crate(), "draki-gpui-core");
 
-        for engine in Engine::all() {
+        assert_eq!(Engine::Tui.as_str(), "tui");
+        assert_eq!(Engine::Tui.to_string(), "tui");
+        assert_eq!(Engine::Tui.package_name(), "@draki/tui-core");
+        assert_eq!(Engine::Tui.companion_crate(), "draki-tui-core");
+        assert_eq!(
+            Engine::Tui.supported_targets(),
+            &[
+                TargetPlatform::Macos,
+                TargetPlatform::Linux,
+                TargetPlatform::Windows,
+            ]
+        );
+        assert!(!Engine::Tui.supports_target(TargetPlatform::Wasm));
+        assert!(Engine::Tui.supported_bundles(TargetPlatform::Wasm).is_empty());
+
+        for engine in [Engine::Iced, Engine::Gpui] {
             assert_eq!(
                 engine.supported_targets(),
                 &[

@@ -1,0 +1,189 @@
+import {
+  StaticEvalError,
+  toSnakeCase,
+  type IrValue,
+  type PrimitiveTag,
+} from "@draki/core";
+import type { EmitViewContext } from "./context.ts";
+
+export interface RgbaColor {
+  r: number;
+  g: number;
+  b: number;
+  a?: number;
+}
+
+export type RadiusValue =
+  | number
+  | { top_left: number; top_right: number; bottom_right: number; bottom_left: number };
+
+export type StateSource = "data" | "ui";
+
+export function escapeRustString(str: string): string {
+  return JSON.stringify(str);
+}
+
+export function assertIdent(name: string, label = "identifier"): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw new StaticEvalError(`Invalid Rust ${label} "${name}".`);
+  }
+  return name;
+}
+
+export function formatFloat(n: number): string {
+  return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
+}
+
+export function formatF64(n: number): string {
+  return Number.isInteger(n) ? `${n}.0_f64` : `${n}_f64`;
+}
+
+export function statePathExpr(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+): string {
+  const segments = path.map((seg) => assertIdent(toSnakeCase(seg), "field"));
+  const recv =
+    source === "data"
+      ? (ctx.dataReceiver ?? "state")
+      : source === "ui"
+        ? (ctx.uiReceiver ?? "state")
+        : "state";
+  return `${recv}.${segments.join(".")}`;
+}
+
+export function loopItemExpr(varName: string, path: string[]): string {
+  const ident = assertIdent(varName, "loop variable");
+  if (path.length === 0) return ident;
+  const segments = path.map((seg) => assertIdent(toSnakeCase(seg), "field"));
+  return `${ident}.${segments.join(".")}`;
+}
+
+export function readNumber(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): number | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "number") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected number.`);
+  }
+  return val.value;
+}
+
+export function readBool(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): boolean | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "boolean") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected boolean.`);
+  }
+  return val.value;
+}
+
+export function readString(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): string | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "string") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected string.`);
+  }
+  return val.value;
+}
+
+export function readColor(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): RgbaColor | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "color") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected color.`);
+  }
+  return val.a !== undefined
+    ? { r: val.r, g: val.g, b: val.b, a: val.a }
+    : { r: val.r, g: val.g, b: val.b };
+}
+
+export function readRadius(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): RadiusValue | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind === "number") return val.value;
+  if (val.kind === "radius") {
+    return {
+      top_left: val.top_left,
+      top_right: val.top_right,
+      bottom_right: val.bottom_right,
+      bottom_left: val.bottom_left,
+    };
+  }
+  throw new StaticEvalError(`<${tag}> prop "${key}" expected radius.`);
+}
+
+export function readLength(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): Extract<IrValue, { kind: "length" }> | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "length") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected length.`);
+  }
+  return val;
+}
+
+export function readPadding(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): Extract<IrValue, { kind: "padding" }> | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "padding") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected padding.`);
+  }
+  return val;
+}
+
+export function emitTuiColor(c: RgbaColor): string {
+  if (c.a === 0) return "draki_tui_core::TuiColor::Reset";
+  if (c.a !== undefined && c.a < 1) {
+    return `draki_tui_core::rgba_f32(${c.r}, ${c.g}, ${c.b}, ${formatFloat(c.a)})`;
+  }
+  return `draki_tui_core::rgb_u8(${c.r}, ${c.g}, ${c.b})`;
+}
+
+export function colorsEqual(a: RgbaColor, b: RgbaColor): boolean {
+  return a.r === b.r && a.g === b.g && a.b === b.b && (a.a ?? 1) === (b.a ?? 1);
+}
+
+export function isSameIrValue(a: IrValue | undefined, b: IrValue | undefined): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function diffDarkProps(
+  lightProps: Record<string, IrValue>,
+  darkProps: Record<string, IrValue> | undefined,
+): Record<string, IrValue> | undefined {
+  if (!darkProps) return undefined;
+  const out: Record<string, IrValue> = {};
+  for (const [k, v] of Object.entries(darkProps)) {
+    if (!isSameIrValue(lightProps[k], v)) out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}

@@ -494,6 +494,16 @@ importers:
         specifier: ^3.0.1
         version: 3.7.1
 
+  packages/tui-core:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@draki/tailwind':
+        specifier: workspace:*
+        version: link:../tailwind
+
   packages/ui:
     dependencies:
       '@draki/chart':

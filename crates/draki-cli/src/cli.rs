@@ -968,11 +968,13 @@ mod tests {
                 "--cfg",
                 "iced",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
+                "--check-cfg",
+                "cfg(tui)",
             ]
         );
 
@@ -1003,11 +1005,13 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
+                "--check-cfg",
+                "cfg(tui)",
             ]
         );
 
@@ -1035,11 +1039,13 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
+                "--check-cfg",
+                "cfg(tui)",
             ]
         );
 
@@ -1199,11 +1205,13 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
+                "--check-cfg",
+                "cfg(tui)",
             ]
         );
     }

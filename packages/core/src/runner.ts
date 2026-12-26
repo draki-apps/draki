@@ -18,11 +18,12 @@ import {
 } from "./types.ts";
 import { renderIrToXml } from "./xml.ts";
 
-type DrakiEngine = "iced" | "gpui";
+type DrakiEngine = "iced" | "gpui" | "tui";
 type ThemeMode = "light" | "dark" | "system";
 
 export interface ResolvedDrakiJson {
   engine: DrakiEngine;
+  enginePackage?: string;
   appDir: string;
   outDir: string;
   defaultTheme: ThemeMode;
@@ -57,10 +58,11 @@ const ENGINE_META: Record<
 > = {
   iced: { packageName: "@draki/iced-core", factoryName: "iced" },
   gpui: { packageName: "@draki/gpui-core", factoryName: "gpui" },
+  tui: { packageName: "@draki/tui-core", factoryName: "tui" },
 };
 
 function isEngine(value: unknown): value is DrakiEngine {
-  return value === "iced" || value === "gpui";
+  return value === "iced" || value === "gpui" || value === "tui";
 }
 
 function isThemeMode(value: unknown): value is ThemeMode {
@@ -147,9 +149,13 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
   const obj = parsed as Record<string, unknown>;
   if (!isEngine(obj.engine)) {
     throw new StaticEvalError(
-      `Config "${absConfig}" must specify "engine" as "iced" or "gpui".`,
+      `Config "${absConfig}" must specify "engine" as "iced", "gpui", or "tui".`,
     );
   }
+  const enginePackage =
+    typeof obj.enginePackage === "string" && obj.enginePackage.trim().length > 0
+      ? obj.enginePackage.trim()
+      : undefined;
 
   const appDir = obj.appDir ?? "./app";
   const outDir = obj.outDir ?? "./src/generated";
@@ -195,6 +201,7 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
 
   return {
     engine: obj.engine,
+    ...(enginePackage ? { enginePackage } : {}),
     appDir,
     outDir,
     defaultTheme,
@@ -300,12 +307,13 @@ async function loadJsonConfig(
   const jsonCfg = await parseDrakiJson(absConfig);
   const devtools = forceDevtools || jsonCfg.devtools;
   const meta = ENGINE_META[jsonCfg.engine];
-  const mod = await importEngineModule(meta.packageName, projectDir);
-  const factory = mod[meta.factoryName];
+  const pkgName = jsonCfg.enginePackage ?? meta.packageName;
+  const mod = await importEngineModule(pkgName, projectDir);
+  const factory = mod[meta.factoryName] ?? mod.default;
 
   if (typeof factory !== "function") {
     throw new StaticEvalError(
-      `Engine package "${meta.packageName}" does not export factory "${meta.factoryName}()".`,
+      `Engine package "${pkgName}" does not export factory "${meta.factoryName}()".`,
     );
   }
 

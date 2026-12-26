@@ -230,6 +230,14 @@ pub fn format_debug_banner(
                 );
             }
         }
+        Engine::Tui => {
+            out.push_str("  • TUI Runtime:     Ratatui + Crossterm (Tab/Shift+Tab focus, Ctrl+C quit)\n");
+            if iced_debug || time_travel {
+                out.push_str(
+                    "  • Note:            --iced-debug / --time-travel only apply to Iced and were ignored\n",
+                );
+            }
+        }
     }
 
     out
@@ -1176,11 +1184,13 @@ mod tests {
                 "--cfg",
                 "iced",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
+                "--check-cfg",
+                "cfg(tui)",
             ]
         );
 
@@ -1210,11 +1220,13 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
+                "--check-cfg",
+                "cfg(tui)",
             ]
         );
     }
