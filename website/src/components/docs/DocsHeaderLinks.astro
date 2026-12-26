@@ -1,0 +1,58 @@
+---
+import { withBase } from '../../lib/urls';
+---
+
+<nav class="dk-docs-nav" aria-label="Quick links">
+  <a href={withBase('/')} class="dk-docs-link">Home</a>
+  <a href={withBase('/examples/')} class="dk-docs-pill">GPUI WASM</a>
+  <a
+    href="https://github.com/draki-apps/draki"
+    target="_blank"
+    rel="noopener noreferrer"
+    class="dk-docs-link"
+  >
+    GitHub
+  </a>
+</nav>
+
+<style>
+  .dk-docs-nav {
+    display: flex;
+    align-items: center;
+    gap: 0.8rem;
+  }
+  .dk-docs-link {
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+    font-size: 0.82rem;
+    font-weight: 500;
+    transition: color 150ms ease;
+    white-space: nowrap;
+  }
+  .dk-docs-link:hover {
+    color: var(--sl-color-white);
+  }
+  .dk-docs-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.3rem 0.74rem;
+    border-radius: 9999px;
+    border: 1px solid rgba(232, 93, 63, 0.42);
+    background: rgba(232, 93, 63, 0.14);
+    color: var(--sl-color-white);
+    text-decoration: none;
+    font-size: 0.78rem;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: border-color 150ms ease, background-color 150ms ease;
+  }
+  .dk-docs-pill:hover {
+    border-color: rgba(232, 93, 63, 0.75);
+    background: rgba(232, 93, 63, 0.24);
+  }
+  :global([data-theme='light']) .dk-docs-pill {
+    border-color: rgba(207, 71, 41, 0.34);
+    background: rgba(207, 71, 41, 0.1);
+    color: #8c2712;
+  }
+</style>

@@ -1,0 +1,59 @@
+---
+title: Motion & GPU Charts
+description: Animate native layouts with analytical spring physics (@draki/motion) and render 12 interactive GPU/SVG chart types (@draki/chart).
+---
+
+Draki includes two engine-agnostic pure-Rust rendering kernels—`draki-motion` and `draki-chart`—paired with declarative TSX component kits.
+
+## Physics Motion (`@draki/motion`)
+
+Install `@draki/motion` via `draki add @draki/motion`. It automatically enables the `motion` feature on your companion crate (`draki-gpui-core`, `draki-iced-core`, or `draki-web-core`).
+
+### Analytical Springs & Collapsible Panels
+
+```tsx
+import { Collapsible, Motion, springs } from "@draki/motion";
+
+<Collapsible
+  open={inspectorOpen}
+  axis="x"
+  openSize={285}
+  closedSize={0}
+  slideOffset={16}
+  transition={springs.drawer}
+>
+  <InspectorPanel />
+</Collapsible>
+```
+
+Available primitives and presets:
+
+- Components: `Motion`, `AnimatePresence`, `Collapsible`, `MotionGroup`
+- Presets: `springs.snappy`, `springs.smooth`, `springs.drawer`, `springs.sidebar`, `springFromBounce(...)`, `easings`
+- Velocity-preserving retargeting: interrupting an in-flight spring mid-motion preserves momentum cleanly via `draki-motion`'s analytical integrator.
+
+## Native Charts (`@draki/chart`)
+
+Install `@draki/chart` via `draki add @draki/chart`. `draki-chart` compiles a pure-Rust `DisplayList` scene graph that GPUI and Iced paint directly onto GPU vector paths and Web emits as crisp SVG.
+
+Supported chart types:
+`LineChart`, `AreaChart`, `BarChart`, `StackedBarChart`, `HorizontalBarChart`, `ComboChart`, `DonutChart`, `PieChart`, `ScatterChart`, `RadarChart`, `RadialChart`, and `Sparkline`.
+
+```tsx
+import { AreaChart, chartFormats } from "@draki/chart";
+
+<AreaChart
+  height={300}
+  labels={model.labels}
+  legend
+  yAxis={{ min: 80, max: 125, format: chartFormats.integer() }}
+  referenceLines={[{ value: 120, label: "120 FPS Target", dashed: true }]}
+  onPointClick={actions.selectPoint}
+  series={[
+    { label: "GPUI 0.3", values: model.gpui_fps, color: "#e85d3f" },
+    { label: "Iced 0.14", values: model.iced_fps, color: "#0ea5e9" },
+  ]}
+/>
+```
+
+Try live GPUI WebAssembly charts and a spring-animated drawer in the [GPU Telemetry & Charts Tutorial](../../learn/gpu-charts-dashboard/).

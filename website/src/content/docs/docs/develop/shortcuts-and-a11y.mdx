@@ -1,0 +1,42 @@
+---
+title: Shortcuts, A11y, DnD & i18n
+description: Wire cross-engine keyboard shortcuts, AccessKit accessibility trees, drag-and-drop, TanStack-style virtualized lists, and compile-time i18n.
+---
+
+Draki provides first-party TSX + Rust packages for production desktop and web ergonomics.
+
+## In-App Keyboard Shortcuts (`useShortcut`)
+
+Bind declarative shortcuts inside any page or layout using `useShortcut` / `useShortcuts` from `@draki/core`:
+
+```tsx
+import { useShortcut } from "@draki/core";
+
+useShortcut("Mod+S", actions.save, { allowInInput: true });
+useShortcut("Mod+K", setCommandPaletteOpen.toggle);
+```
+
+- `Mod` resolves automatically to `Cmd` on macOS and `Ctrl` on Linux/Windows.
+- Shortcuts respect focused text inputs by default (`allowInInput: false`) and intercept keystrokes natively in GPUI (`cx.intercept_keystrokes`) and Iced.
+
+## Virtual Lists, Grids & Masonry (`@draki/virtual`)
+
+Window 100,000+ rows with cached binary search, sticky headers, overscan, and scroll anchoring:
+
+```bash
+draki add @draki/virtual
+```
+
+Exposes `useVirtualizer`, `VirtualList`, `VirtualGrid`, and `VirtualTable` backed by `draki-plugin-virtual`.
+
+## Drag & Drop (`@draki/dnd`)
+
+`@draki/dnd` ships a cross-engine compiler plugin supporting GPUI, Iced, and Web with typed drag payloads, drop zones, and sortable lists backed by `draki-plugin-dnd`.
+
+## Accessibility (`@draki/a11y`)
+
+Backed by `draki-plugin-a11y`, providing AccessKit accessibility tree mapping, keyboard focus traps for dialogs/menus, ARIA attribute lowering, and an automated WCAG contrast auditor.
+
+## Internationalization (`@draki/i18n`)
+
+Supports both compile-time zero-overhead message folding and dynamic runtime locale switching via `draki-plugin-i18n`.

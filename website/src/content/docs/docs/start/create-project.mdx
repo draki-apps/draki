@@ -1,0 +1,78 @@
+---
+title: Create a Project
+description: Scaffold a new Draki application with draki init, add packages with automatic Cargo crate sync, and run in dev mode.
+---
+
+import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Draki projects use a **flat directory layout** with no `build.rs` npm hooks. The Rust CLI orchestrates TSX evaluation, Rust contract parsing, crate manifest syncing, and Cargo builds cleanly.
+
+<Steps>
+
+1. **Scaffold a new project**
+
+   Choose your initial rendering engine (`gpui`, `iced`, `tui`, or `web`):
+
+   <Tabs>
+     <TabItem label="GPUI 0.3">
+       ```bash
+       draki init my-app --engine gpui
+       cd my-app
+       ```
+     </TabItem>
+     <TabItem label="Iced 0.14">
+       ```bash
+       draki init my-app --engine iced
+       cd my-app
+       ```
+     </TabItem>
+     <TabItem label="Ratatui TUI">
+       ```bash
+       draki init my-app --engine tui
+       cd my-app
+       ```
+     </TabItem>
+     <TabItem label="Web / WASM">
+       ```bash
+       draki init my-app --engine web
+       cd my-app
+       ```
+     </TabItem>
+   </Tabs>
+
+2. **Install UI & capability packages**
+
+   Use `draki add` to install npm packages and automatically synchronize their declared Rust crates into `Cargo.toml`:
+
+   ```bash
+   draki add @draki/gpui-kit @draki/motion @draki/chart
+   ```
+
+   If you manually edit `package.json`, run `draki sync` (alias `draki update`) to reconcile `Cargo.toml` with installed `@draki/*` and `draki-*` packages.
+
+3. **Launch interactive dev mode**
+
+   ```bash
+   draki dev
+   ```
+
+   `draki dev` watches `app/` and Rust sources, regenerates `src/generated/mod.rs` on save, injects the active engine's `--cfg` flags, and starts the embedded DevTools server on port `9229`.
+
+4. **Build a release binary or bundle**
+
+   ```bash
+   draki build --release
+   draki bundle
+   ```
+
+</Steps>
+
+## Running the Monorepo Examples
+
+If you cloned `draki-apps/draki` directly, you can run every built-in example immediately:
+
+```bash
+pnpm install
+pnpm build:demos
+cargo run -p draki-cli --bin draki -- run --config examples/markdown-editor-gpui/draki.json
+```

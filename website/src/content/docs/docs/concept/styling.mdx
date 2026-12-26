@@ -1,0 +1,72 @@
+---
+title: "Tailwind & data-* Styling"
+description: "Style native Rust widgets with Tailwind utilities, cva, tailwind-merge, dark mode, Fontsource fonts, and zero-overhead data-[...]: variants."
+---
+
+Draki compiles Tailwind utility classes directly into native styling calls via `@draki/tailwind`. Standard TypeScript composition tools—`class-variance-authority` (`cva`) and `tailwind-merge` (`twMerge`)—work out of the box during compile-time evaluation.
+
+## Declarative Dynamic Styles with `data-*`
+
+Rather than duplicating JSX branches to highlight active buttons or tabs, bind symbolic expressions to `data-*` attributes and style them with Tailwind `data-[...]:` variants:
+
+```tsx
+const TAB_CLS =
+  "px-3 py-1.5 rounded-lg text-xs font-medium bg-transparent text-[#52525b] " +
+  "hover:bg-black/5 dark:text-[#a1a1aa] dark:hover:bg-white/8 " +
+  "data-[active]:bg-[#e85d3f] data-[active]:text-white";
+
+<Button
+  data-active={tab.eq("files")}
+  onClick={setTab("files")}
+  class={TAB_CLS}
+>
+  <Text>Files</Text>
+</Button>
+```
+
+### Static Folding & Linear Override Emission
+
+- **Static `data-*` literals** (`data-active={true}`) fold away completely at compile time with zero runtime branching.
+- **Dynamic `data-*` expressions** (`data-active={tab.eq("files")}`) pre-evaluate boolean locals (`let __draki_d0: bool = ...;`) before the widget builder and apply matching rules linearly in $O(N)$, avoiding combinatorial style explosion.
+- Modifier order is flexible: `dark:data-[active]:bg-[#e85d3f]`, `hover:data-[active]:text-white`, and `data-[mode=split]:border-[#e85d3f]` all desugar cleanly.
+
+## Dark Mode & `useTheme()`
+
+Prefix dark-palette classes with `dark:`. Switch themes declaratively with `useTheme()`:
+
+```tsx
+const theme = useTheme();
+
+<Button onClick={theme.toggle}>
+  <Show when={theme.isDark} fallback={<PiMoon className="size-4" />}>
+    <PiSun className="size-4" />
+  </Show>
+</Button>
+```
+
+The initial theme mode is configured via `"defaultTheme": "light" | "dark" | "system"` in `draki.json`.
+
+## Compile-Time Fontsource Embedding
+
+Embed crisp TTF fonts into native binaries and WebAssembly bundles using `fontsource()` from `@draki/core`:
+
+```ts
+// app/fonts.ts
+import { fontsource } from "@draki/core";
+
+export const geist = fontsource("@fontsource/geist", {
+  weights: [400, 600, 700],
+  subset: "latin",
+});
+
+export const geistMono = fontsource("@fontsource/geist-mono", {
+  weights: [400, 600],
+  subset: "latin",
+});
+```
+
+Reference the exported handle in `<Text style={{ fontFamily: geist }}>`. Draki copies the resolved `.ttf` payloads into `src/generated/fonts/` and registers them via `embedded_fonts` automatically—critical for GPUI WebAssembly, where `gpui_platform_web` begins with an empty font database.
+
+## Compile-Time SVG Icons
+
+Import icons from `react-icons` (such as `react-icons/pi` or `react-icons/lu`) directly in TSX. Draki lowers their SVG geometry at compile time into native vector drawing commands without shipping React or icon JS bundles.

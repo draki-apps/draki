@@ -1,0 +1,74 @@
+---
+title: Configuration (draki.json)
+description: Configure rendering engines, initial themes, window chrome, DevTools, MDX prose/Shiki options, plugins, and bundle metadata in draki.json.
+---
+
+Every Draki app is driven by a declarative `draki.json` file at the project root. The Rust CLI (`crates/draki-cli`) parses and validates it upfront with typed error diagnostics.
+
+## Full Example
+
+```json
+{
+  "engine": "gpui",
+  "appDir": "./app",
+  "outDir": "./src/generated",
+  "defaultTheme": "dark",
+  "fileName": "mod.rs",
+  "format": true,
+  "devtools": false,
+  "window": {
+    "title": "Draki Studio",
+    "width": 1280,
+    "height": 820,
+    "minWidth": 720,
+    "minHeight": 480,
+    "decorations": true,
+    "resizable": true,
+    "alwaysOnTop": false,
+    "transparentTitlebar": true,
+    "blurredBackground": false
+  },
+  "plugins": ["screenshot", "deep-link:drakistudio", "notification"],
+  "mdx": {
+    "prose": {
+      "size": "base",
+      "color": "zinc",
+      "copyableCode": true,
+      "showLineNumbers": false
+    },
+    "shiki": {
+      "light": "vitesse-light",
+      "dark": "vitesse-dark"
+    }
+  },
+  "bundle": {
+    "productName": "Draki Studio",
+    "identifier": "dev.draki.studio",
+    "description": "Zero-JS native workspace",
+    "category": "DeveloperTool",
+    "targets": ["app", "dmg"],
+    "urlSchemes": ["drakistudio"],
+    "updater": {
+      "enabled": true,
+      "channel": "stable"
+    }
+  }
+}
+```
+
+## Declarative Window Inheritance
+
+Settings in `draki.json` under `"window"` are emitted directly into `App::builder()`, so `App::run()` automatically inherits size, min-size, decorations, transparent titlebars, and vibrancy without duplicating Rust window configuration.
+
+You can still override any property fluently in `src/main.rs`:
+
+```rust
+fn main() {
+    generated::App::builder()
+        .title("Custom Launch Title")
+        .window_size(1440.0, 900.0)
+        .run();
+}
+```
+
+See the complete field-by-field table in the [draki.json Schema Reference](../../reference/config/).

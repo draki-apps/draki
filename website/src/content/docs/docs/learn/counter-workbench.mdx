@@ -1,0 +1,96 @@
+---
+title: Reactive State Workbench (GPUI WASM)
+description: Walk through a live GPUI 0.3 WebAssembly app demonstrating #[draki_model], useUiState, atomic batch(), CSE-hoisted draki_ops filtering, and Tailwind data-* styling.
+---
+
+import WasmEmbed from '../../../../components/docs/WasmEmbed.astro';
+
+This tutorial walks through `examples/gpui-wasm-counter`—a complete Draki GPUI 0.3 application compiled directly to `wasm32-unknown-unknown` and rendered live below on WebGPU / WebGL2.
+
+## Live Interactive Demo
+
+<WasmEmbed slug="counter" />
+
+## 1. Pure-Rust Business Contract (`app/page.rs`)
+
+All business state and mutations live in plain Rust with zero UI crate imports:
+
+```rust
+use draki_contract::{draki_actions, draki_model};
+
+#[draki_model]
+#[derive(Debug, Clone)]
+pub struct State {
+    pub count: i64,
+    pub step: i64,
+    pub operations: i64,
+    pub last_event: String,
+    pub entries: Vec<String>,
+}
+
+#[draki_actions]
+impl State {
+    pub fn increment(&mut self) {
+        self.count += self.step;
+        self.operations += 1;
+        let msg = format!("[step] +{} -> count {}", self.step, self.count);
+        self.last_event = msg.clone();
+        self.entries.insert(0, msg);
+        self.entries.truncate(24);
+    }
+
+    pub fn record_note(&mut self, note: String) {
+        let trimmed = note.trim();
+        let summary = if trimmed.is_empty() {
+            format!("[snapshot] Checkpoint recorded at {}", self.count)
+        } else {
+            format!("[snapshot] {trimmed} (count = {})", self.count)
+        };
+        self.operations += 1;
+        self.last_event = summary.clone();
+        self.entries.insert(0, summary);
+    }
+}
+```
+
+## 2. Transient View State & `draki_ops` CSE (`app/page.tsx`)
+
+The search query, category filter tab, and snapshot draft stay inside TSX `useUiState`:
+
+```tsx
+const [draftNote, setDraftNote] = useUiState("", "draftNote");
+const [searchQuery, setSearchQuery] = useUiState("", "searchQuery");
+const [category, setCategory] = useUiState<"all" | "step" | "snapshot">("all", "category");
+
+const trimmedQuery = searchQuery.trim();
+const visibleEntries = model.entries.filter((entry) => {
+  const matchesSearch = trimmedQuery.isEmpty().or(entry.containsCi(trimmedQuery));
+  const matchesCategory = category
+    .eq("all")
+    .or(category.eq("step").and(entry.containsCi("[step]")))
+    .or(category.eq("snapshot").and(entry.containsCi("[snapshot]")));
+  return matchesSearch.and(matchesCategory);
+});
+```
+
+Because `visibleEntries` is used in `{visibleEntries.len()}`, `visibleEntries.isEmpty()`, and `visibleEntries.each(...)`, `@draki/gpui-core` hoists it once into `let __draki_c0 = draki_ops::filter(...);` at the top of `view()`.
+
+## 3. Atomic Cross-Layer `batch()`
+
+Clicking **Save Snapshot & Clear Draft** dispatches both the Rust business action and the local `useUiState` clear inside one atomic transaction:
+
+```tsx
+<Button onClick={batch(actions.recordNote(draftNote), setDraftNote.clear)}>
+  Save Snapshot & Clear Draft
+</Button>
+```
+
+## Run Locally
+
+```bash
+# Run native desktop GPUI app
+cargo run -p draki-cli --bin draki -- run --config examples/gpui-wasm-counter/draki.json
+
+# Run pure-Rust unit tests
+cargo test -p gpui-wasm-counter
+```

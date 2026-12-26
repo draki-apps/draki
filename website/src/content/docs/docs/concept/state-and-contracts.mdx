@@ -1,0 +1,101 @@
+---
+title: State & Rust Contracts
+description: Separate GUI-free business models (#[draki_model] / #[draki_actions]) from transient TSX view state (useUiState) and commit across both atomically with batch().
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Draki separates every route into **two orthogonal state shells** so your business logic stays clean and testable while transient UI state never pollutes Rust domain structs.
+
+## The "Unplug the GUI" Rule
+
+Deciding where a piece of state belongs follows one concrete test:
+
+> If you unplugged the graphical interface and drove this module solely from unit tests or a CLI, would this field still exist?
+
+- **Yes → Hand-written Rust (`app/page.rs`)**: domain entities, counters, workspace files, saved preferences, async API results.
+- **No → TSX `useUiState` (`app/page.tsx`)**: open modal flags, search filter text, active tab, sidebar collapse state, unsaved input drafts.
+
+## Defining a Rust Contract
+
+Use zero-dependency macros from `draki-contract`:
+
+```rust
+use draki_contract::{draki_actions, draki_enum, draki_model};
+
+#[draki_enum]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilterMode {
+    #[default]
+    All,
+    Active,
+}
+
+#[draki_model]
+#[derive(Debug, Clone, Default)]
+pub struct State {
+    pub count: i64,
+    pub mode: FilterMode,
+    pub notes: Vec<String>,
+}
+
+#[draki_actions]
+impl State {
+    pub fn increment(&mut self) {
+        self.count += 1;
+    }
+
+    pub fn add_note(&mut self, text: String) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.notes.insert(0, trimmed.to_string());
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!("{} notes (count {})", self.notes.len(), self.count)
+    }
+}
+```
+
+- Methods taking `&mut self` become callable **actions** (`actions.increment`, `actions.addNote(draft)`).
+- Methods taking `&self` become read-only **getters** (`model.summary()`).
+
+## Transient View State (`useUiState`)
+
+Inside `app/page.tsx`, declare transient UI state with `useUiState`:
+
+```tsx
+const [draft, setDraft] = useUiState("", "draft");
+const [drawerOpen, setDrawerOpen] = useUiState(false, "drawerOpen");
+const [tab, setTab] = useUiState<"write" | "preview">("write", "tab");
+```
+
+Setters expose typed, compile-time action helpers—no runtime closures needed:
+
+- `BoolSetter`: `setOpen(true)`, `setOpen(false)`, `setOpen.toggle`
+- `StringSetter`: `setDraft` (for `onChange`), `setDraft("preset")`, `setDraft.clear`
+- `NumberSetter`: `setVal(42)`, `setVal.inc()`, `setVal.dec()`
+- `ListSetter`: `setItems.push(draft)`, `setItems.removeAt(idx)`, `setItems.clear`
+
+## Atomic Cross-Layer Commits with `batch()`
+
+When a single user click must both mutate Rust domain state and clear local UI drafts or close a modal, combine them with `batch()`:
+
+```tsx
+<Button
+  onClick={batch(
+    actions.addNote(draft),
+    setDraft.clear,
+    setDrawerOpen(false),
+  )}
+>
+  Save Note
+</Button>
+```
+
+Draki emits a single `Message::Batch(...)` that executes each sub-message in order across `state.data` and `state.ui`, merging any returned async effects cleanly.
+
+<Aside type="tip">
+  Because `state.data` and `state.ui` live side-by-side inside the generated `State { pub data, pub ui }`, your Rust `add_note(&mut self, text: String)` method never needs to know whether a modal or draft box exists.
+</Aside>

@@ -1,0 +1,47 @@
+---
+title: Draki Documentation
+description: Complete guide to building zero-JS native Rust UI applications with Draki across GPUI, Iced, Ratatui TUI, and WebAssembly.
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+**Draki** is a compile-time partial evaluation **TSX-to-Native** declarative routing and UI framework for Rust. Author layouts and components in TypeScript + JSX with Tailwind CSS and `data-[...]:` variants, keep business logic in pure GUI-free Rust (`#[draki_model]` / `#[draki_actions]`), and compile ahead-of-time into **100% native Rust binaries** with **zero JavaScript runtime**.
+
+<CardGrid>
+  <Card title="Start Building" icon="rocket">
+    Install prerequisites, scaffold your first flat Draki project with `draki init`, and choose between GPUI, Iced, Ratatui TUI, or WebAssembly.
+    [Get started →](./start/what-is-draki/)
+  </Card>
+  <Card title="Core Concepts" icon="open-book">
+    Understand compile-time partial evaluation, orthogonal dual-state separation, `draki_ops` CSE hoisting, and the file-based App Router.
+    [Explore architecture →](./concept/architecture/)
+  </Card>
+  <Card title="Live GPUI WASM Tutorials" icon="laptop">
+    Run real GPUI 0.3 examples compiled to `wasm32-unknown-unknown` directly in your browser alongside their TSX and Rust contract code.
+    [Try Reactive Workbench →](./learn/counter-workbench/)
+  </Card>
+  <Card title="Plugins & Reference" icon="puzzle">
+    Integrate 19+ official plugins (`window`, `multi-window`, `tray`, `dialog`, `updater`, `virtual`, `dnd`, `a11y`, `i18n`, `mdx`) and inspect the CLI schema.
+    [Browse plugins →](./plugin/overview/)
+  </Card>
+</CardGrid>
+
+## Documentation Map
+
+Draki's documentation is organized into seven progressive sections:
+
+| Section | Focus |
+| :--- | :--- |
+| **Start** | Overview, toolchain setup, `draki init`, flat project layout, and engine selection |
+| **Core Concepts** | Partial evaluation, Rust contracts, `draki_ops`, Tailwind `data-*`, and App Router |
+| **Develop** | `draki.json`, async Rust actions, UI kits, physics motion, GPU charts, DevTools, testing |
+| **Distribute** | Desktop bundles (`.app`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, `.zip`, NSIS/MSI), GPUI WASM, CI |
+| **Learn** | End-to-end walkthroughs with interactive GPUI WebAssembly demos and multi-window guides |
+| **Plugins** | `DrakiPlugin` lifecycle, automatic crate manifest sync, and official plugin catalog |
+| **Reference** | Complete `draki` CLI flags, `draki.json` schema, and workspace crates/packages index |
+
+<LinkCard
+  title="Jump Straight into Live GPUI WASM Examples"
+  description="Interact with Counter Workbench, GPU Telemetry Charts, and Multi-Route Markdown Studio running on WebGPU / WebGL2."
+  href="../examples/"
+/>

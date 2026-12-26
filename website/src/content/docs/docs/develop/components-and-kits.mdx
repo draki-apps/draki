@@ -1,0 +1,48 @@
+---
+title: UI Kits & Components
+description: Compose cross-engine @draki/core primitives, target-agnostic @draki/ui shadcn-style components, and @draki/gpui-kit Liquid Glass & Typora components.
+---
+
+Draki ships three composable component layers so you can choose maximum cross-engine portability or engine-native polish.
+
+## 1. Cross-Engine Primitives (`@draki/core`)
+
+Available across GPUI, Iced, Ratatui TUI, and Web engines:
+
+- **Layout**: `Container`, `Column`, `Row`, `Stack`, `Spacer`, `ScrollArea`
+- **Content**: `Text`, `Svg`, `Image`
+- **Controls**: `Button`, `TextInput`, `Checkbox`, `Radio`, `Select`, `Slider`, `Link`, `Tooltip`
+- **Flow**: `Show`, `batch()`, `useUiState`, `useRoute`, `useTheme`, `useWindowTitle`, `useShortcut`
+
+## 2. Target-Agnostic UI Library (`@draki/ui`)
+
+`@draki/ui` provides shadcn-inspired native components built purely on `@draki/core` + `cva` + `tailwind-merge`, compiling identically across engines:
+
+```bash
+draki add @draki/ui
+```
+
+## 3. GPUI Liquid Glass & Editorial Kit (`@draki/gpui-kit`)
+
+Built on `@draki/gpui-core` (`GPUI 0.3` + `gpui-component 1.1`), `@draki/gpui-kit` delivers high-craft desktop & WASM components:
+
+- **Chrome**: `GlassSidebar`, `GlassCapsule`, `GlassToolbar`, `GlassStatusBar`
+- **Controls**: `KitButton`, `KitBadge`, `KitInput`, `KitSwitch`, `KitDivider`
+- **Navigation**: `KitTabs`, `KitTabTrigger`, `KitSidebarItem`, `KitBreadcrumb`
+- **Surfaces & Editorial**: `KitCard`, `KitChartCard`, `KitDialog`, `KitResizableSplit`, `KitMarkdownEditor`, `KitMarkdownView`
+
+```tsx
+import { KitMarkdownEditor, KitMarkdownView } from "@draki/gpui-kit";
+
+<KitMarkdownEditor content={model.content} onAction={actions.setContent} />
+<KitMarkdownView source={model.content} />
+```
+
+## 4. Engine-Specific Primitives
+
+| Engine | Dedicated Primitives |
+| :--- | :--- |
+| `@draki/gpui-core` | `GpuiGlass`, `GpuiSurface`, `GpuiSidebar`, `GpuiTabBar`, `GpuiResizable`, `GpuiInput`, `GpuiButton`, `GpuiBadge`, `GpuiSwitch`, `GpuiMarkdown` |
+| `@draki/iced-core` | `Pin`, `Float`, `VerticalSlider` |
+| `@draki/tui-core` | `TuiBox`, `TuiList`, `TuiGauge`, `TuiStatusBar`, `TuiSparkline` |
+| `@draki/web-core` | `WebHtml`, `WebCanvas`, `WebAnchor`, `WebPortal` |

@@ -1,0 +1,69 @@
+---
+title: Calling Rust & Async Tasks
+description: Invoke synchronous actions, asynchronous Rust futures with #[draki(then = "...")], mount hooks, and plugin commands from TSX views.
+---
+
+Because Draki compiles directly to Rust, calling Rust from TSX involves **zero serialization or JSON IPC**. Every action in `#[draki_actions]` compiles to an enum variant on the generated `Message` type.
+
+## Synchronous Actions
+
+Define methods taking `&mut self` inside `#[draki_actions]`:
+
+```rust
+#[draki_actions]
+impl State {
+    pub fn rename_project(&mut self, name: String) {
+        self.project_name = name;
+    }
+}
+```
+
+Bind them in TSX via the auto-generated `.draki/page.gen.ts`:
+
+```tsx
+<Button onClick={actions.renameProject(draftName)}>Rename</Button>
+<KitInput value={draftName} onChange={setDraftName} />
+```
+
+## Async Actions with `#[draki(then = "...")]`
+
+Mark async operations with `#[draki(then = "callback_method")]` so the engine spawns the future natively (`iced::Task::perform` or `GpuiEffect::Spawn`) and delivers the result back into your state cleanly:
+
+```rust
+#[draki_actions]
+impl State {
+    #[draki(then = "on_loaded")]
+    pub async fn fetch_releases(&self) -> Result<Vec<String>, String> {
+        Ok(vec!["v0.1.0".to_string(), "v0.2.0".to_string()])
+    }
+
+    pub fn on_loaded(&mut self, result: Result<Vec<String>, String>) {
+        match result {
+            Ok(items) => self.releases = items,
+            Err(err) => self.error = err,
+        }
+    }
+}
+```
+
+## Route Mount Lifecycle (`#[draki(on_mount)]`)
+
+Annotate a method with `#[draki(on_mount)]` to dispatch it automatically whenever the user navigates to that route:
+
+```rust
+#[draki_actions]
+impl State {
+    #[draki(on_mount, then = "on_synced")]
+    pub async fn load_initial_data(&self) -> String {
+        "Synced".to_string()
+    }
+
+    pub fn on_synced(&mut self, status: String) {
+        self.status = status;
+    }
+}
+```
+
+## Host Commands & Plugin Replies
+
+Long-running Rust background tasks and plugins interact with the live UI through `AppHandle` (obtained from `App::builder().handle()`), sending bounded `AppCommand` messages (`Navigate`, `Theme`, `Window`, `Plugin`, `Exit`) without polling from the frontend.

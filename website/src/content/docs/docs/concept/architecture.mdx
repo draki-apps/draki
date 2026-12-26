@@ -1,0 +1,48 @@
+---
+title: Architecture & Partial Evaluation
+description: Deep dive into Draki's unidirectional compilation pipeline from Rust contracts and TSX views to Canonical H-Tree IR and pure native Rust.
+---
+
+Draki compiles TSX views into pure Rust without attempting to build a general-purpose JS-to-Rust transpiler. Instead, it treats TypeScript as a **compile-time partial evaluator** over symbolic data handles.
+
+## Compilation Pipeline
+
+```text
+app/**/{page,layout}.rs  ──▶  [@draki/core Contract Parser]  ──▶  app/**/.draki/*.gen.ts
+                                                                         │
+app/** + components/**   ──▶  [@draki/core Partial Eval]     ──▶  Canonical H-Tree IR (IrDocument)
+  (TSX, useUiState,            (JSX flatten + Tailwind data-*            │
+   draki_ops, cva, twMerge)     desugar + Proxy guards + router)         ├──▶ @draki/gpui-core ──▶ GPUI 0.3
+                                                                         ├──▶ @draki/iced-core ──▶ Iced 0.14
+                                                                         ├──▶ @draki/tui-core  ──▶ Ratatui
+                                                                         └──▶ @draki/web-core  ──▶ Web / DOM
+```
+
+### Stage 1: Contract Projection (`*.rs` → `.draki/*.gen.ts`)
+
+`@draki/core` scans each route's `page.rs` or `layout.rs` for `#[draki_model]`, `#[draki_enum]`, and `#[draki_actions]` items. It extracts field types, enums, getters, synchronous actions, and async actions (`#[draki(then = "...")]`) into a `RustContractSpec` and writes a strictly typed `.gen.ts` proxy file.
+
+### Stage 2: Compile-Time Partial Evaluation (`*.tsx` → `IrDocument`)
+
+Each route component executes **once at compile time** inside a lightweight eval context:
+
+- Regular React/TypeScript helper components, `cva()` variants, `twMerge()`, static loops, and constant branches collapse completely away.
+- Dynamic references (`model.count`, `useUiState`, `useRoute()`, `useTheme()`) return symbolic `Expr<T>` proxies that record operations into IR nodes instead of computing concrete values.
+- Tailwind utility strings are lowered by `@draki/tailwind` into typed IR style props and `IrDataStyleRule` overrides.
+- Icon components (`react-icons`, `lucide-react`) and Fontsource imports (`fontsource(...)`) are lowered into embedded SVG paths and binary TTF assets.
+
+### Stage 3: Backend Code Generation (`IrDocument` → `src/generated/mod.rs`)
+
+The chosen engine emitter walks the canonical `IrDocument` and generates:
+
+- `Route` enum & typed URL matcher (static, dynamic `[param]`, catch-all `[...slug]`, route groups `(group)`, parallel `@slot`, loading/error/not-found boundaries).
+- Per-route orthogonal `*_msg`, `*_ui`, and `*_combined` modules.
+- Common Subexpression Elimination (CSE) hoisting (`let __draki_c0 = draki_ops::filter(...);`) at the top of `view()`.
+- `AppBuilder` and `App` root host integrated with `draki_runtime::AppLifecycle`.
+
+## Core Architectural Invariants
+
+1. **Zero JS runtime**: No JS engine is ever linked into output binaries.
+2. **Strict unidirectional data flow**: Two-way binding is forbidden; parent components pass read-only `Expr` values and explicit action bindings down.
+3. **Zero syntax illusion**: Only operations explicitly exposed on `Expr<T>` compile. Implicit JS coercion (`!expr`, `expr === 1`, template coercion) triggers an immediate `StaticEvalError`.
+4. **GUI-free backend**: Domain Rust modules compile and test cleanly with `cargo test` even if all TSX files are deleted.

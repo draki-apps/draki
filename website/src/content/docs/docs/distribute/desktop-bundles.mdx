@@ -1,0 +1,64 @@
+---
+title: Desktop Installers & Updater
+description: Package Draki apps into macOS .app/.dmg, Linux .deb/.rpm/.AppImage, Windows .zip/NSIS/MSI, and generate SHA-256 updater manifests.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Configure packaging metadata under `"bundle"` in `draki.json`:
+
+```json
+{
+  "bundle": {
+    "productName": "DrakiMark GPUI",
+    "identifier": "dev.draki.drakimark.gpui",
+    "description": "Zero-JS native Markdown studio built with Draki and GPUI",
+    "category": "Office",
+    "fileAssociations": [
+      {
+        "ext": ["md", "markdown"],
+        "name": "Markdown Document",
+        "mimeType": "text/markdown"
+      }
+    ],
+    "updater": {
+      "enabled": true,
+      "channel": "stable"
+    }
+  }
+}
+```
+
+## Platform Formats
+
+<Tabs>
+  <TabItem label="macOS">
+    - Formats: `app`, `dmg`
+    - Generates `.app` bundle with `Info.plist`, generated `.icns` app icon, URL schemes, file associations, and DMG disk image with `.DS_Store` layout.
+    - Pass `--no-sign` to skip local `codesign` when testing unsigned builds.
+
+    ```bash
+    draki bundle --bundles app,dmg
+    ```
+  </TabItem>
+  <TabItem label="Linux">
+    - Formats: `deb`, `rpm`, `appimage`
+    - Generates `.desktop` entries, icon sets, MIME associations, and distributable packages.
+
+    ```bash
+    draki bundle --bundles deb,rpm,appimage
+    ```
+  </TabItem>
+  <TabItem label="Windows">
+    - Formats: `zip`, `nsis`, `msi`
+    - Generates portable `.zip` archives and NSIS (`-setup.exe`) installers when `makensis` is on `PATH`.
+
+    ```bash
+    draki bundle --bundles zip,nsis
+    ```
+  </TabItem>
+</Tabs>
+
+## Differential Updates & `update-manifest.json`
+
+Pass `--updater` (or set `"bundle.updater.enabled": true`) to generate `update-manifest.json` alongside `.blockmap` rsyncable delta indexes and SHA-256 digests compatible with `draki-plugin-updater`.

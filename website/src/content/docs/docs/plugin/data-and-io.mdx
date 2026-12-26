@@ -1,0 +1,34 @@
+---
+title: OS I/O, Security & Updater Plugins
+description: Official plugins for clipboard, native dialogs, URL/file opener, deep links, notifications, screenshots, zeroized secret storage, and signed updates.
+---
+
+| Plugin Crate | Purpose | WebAssembly Support |
+| :--- | :--- | :---: |
+| `draki-plugin-clipboard` | Read/write clipboard text across desktop and browser | Yes |
+| `draki-plugin-dialog` | Native open/save file pickers and confirmation alerts | Partial / Fallback |
+| `draki-plugin-opener` | Safely open external `http(s)://` URLs or reveal local paths | Yes (`window.open`) |
+| `draki-plugin-deep-link` | Custom URL schemes (`myscheme://`) auto-merged into macOS/Linux/Windows bundles | Desktop |
+| `draki-plugin-notification` | OS desktop notifications & web notification bridge | Yes |
+| `draki-plugin-screenshot` | Native desktop capture (`xcap`) + browser canvas capture (`WebCanvasCaptureBackend`) | Yes |
+| `draki-plugin-secret-store` | OS keychain integration with `zeroize` memory protection | Desktop |
+| `draki-plugin-updater` | Differential & signed application updates (`updater-plus`, `.blockmap`, SHA-256 manifests) | Desktop |
+
+## Declaring Bundle Permissions in `draki.json`
+
+Listing plugins in `draki.json` enables automatic OS permission and URL scheme merging during `draki bundle`:
+
+```json
+{
+  "engine": "gpui",
+  "plugins": [
+    "screenshot",
+    "deep-link:drakimark",
+    "notification",
+    "global-hotkey"
+  ]
+}
+```
+
+- `deep-link:drakimark` adds `drakimark` to macOS `CFBundleURLTypes`, Windows registry URL handlers, and Linux `.desktop` `x-scheme-handler/drakimark`.
+- `screenshot` adds `NSScreenCaptureUsageDescription` to macOS `Info.plist`.

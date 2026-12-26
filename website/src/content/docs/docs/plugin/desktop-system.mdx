@@ -1,0 +1,35 @@
+---
+title: Desktop & Window System Plugins
+description: Official Draki plugins for window management, multi-window orchestration, system trays, native menus, global hotkeys, single-instance locking, and autostart.
+---
+
+| Plugin Crate | Purpose | Primary Engines |
+| :--- | :--- | :--- |
+| `draki-plugin-window` | Programmatic title, size, position, minimize/maximize, focus, visibility, and close | `gpui`, `iced` |
+| `draki-plugin-multi-window` | Named secondary windows with independent routes, focus tracking, and close events | `gpui`, `iced` |
+| `draki-plugin-tray` | System tray icon management and dynamic tray context menus | `gpui`, `iced` |
+| `draki-plugin-menu` | Native OS menu bar and popup context menus (`@draki/menu`) | `gpui`, `iced`, `web` |
+| `draki-plugin-global-hotkey` | System-wide keyboard hotkey registration (auto-merges macOS `Info.plist` metadata) | `gpui`, `iced` |
+| `draki-plugin-single-instance` | Enforces one running app instance and forwards CLI arguments to the active instance | `gpui`, `iced`, `tui` |
+| `draki-plugin-autostart` | Launch-at-login integration across macOS, Linux, and Windows | `gpui`, `iced`, `tui` |
+
+## Example: Registering Desktop Plugins
+
+```rust
+use draki_plugin_single_instance::SingleInstancePlugin;
+use draki_plugin_tray::TrayPlugin;
+use draki_plugin_window::WindowPlugin;
+
+fn main() {
+    generated::App::builder()
+        .app_name("Draki Studio")
+        .app_id("dev.draki.studio")
+        .plugin_if_supported(WindowPlugin::new())
+        .expect("window plugin")
+        .plugin_if_supported(TrayPlugin::new())
+        .expect("tray plugin")
+        .plugin_if_supported(SingleInstancePlugin::new("dev.draki.studio"))
+        .expect("single-instance plugin")
+        .run();
+}
+```

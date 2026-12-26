@@ -1,0 +1,50 @@
+---
+title: Multi-Window Desktop Apps
+description: Open, focus, navigate, and synchronize themes across multiple named desktop windows using draki-plugin-multi-window in GPUI and Iced.
+---
+
+Draki supports multi-window native desktop apps across both **GPUI 0.3** and **Iced 0.14** via `draki-plugin-multi-window` and `draki_runtime::WindowOpenOptions`.
+
+See the complete working references in the monorepo:
+- `examples/multi-window-gpui`
+- `examples/multi-window-iced`
+
+## Registering the Plugin
+
+Attach `MultiWindowPlugin` through `App::builder()` in `src/main.rs`:
+
+```rust
+use draki_plugin_multi_window::MultiWindowPlugin;
+
+fn main() {
+    generated::App::builder()
+        .app_name("Draki Multi-Window")
+        .plugin(MultiWindowPlugin::new())
+        .expect("register multi-window plugin")
+        .run();
+}
+```
+
+## Opening & Navigating Named Windows
+
+Use `AppHandle` or `WindowOpenOptions` to spawn secondary windows targeting any App Router path:
+
+```rust
+use draki_runtime::{AppCommand, WindowCommand, WindowOpenOptions};
+
+let opts = WindowOpenOptions::new("inspector")
+    .route("/inspector")
+    .title("Live Inspector")
+    .size(540.0, 420.0)
+    .min_size(360.0, 280.0)
+    .focus_if_exists(true);
+
+handle.send(AppCommand::Window(WindowCommand::Open(opts)))?;
+```
+
+### Runtime Guarantees
+
+- **Per-window independent routes**: Each window maintains its own `AppState` and router history while sharing Rust stores.
+- **Label-targeted commands**: Send `WindowCommand::Target { label, command }` or `WindowCommand::NavigateWindow { label, location }` to steer a specific window.
+- **Synchronized theme changes**: `AppCommand::Theme(...)` broadcasts seamlessly across all open windows.
+- **Lifecycle events**: `SystemEvent::WindowReady`, `SystemEvent::WindowFocused`, and `SystemEvent::WindowClosed` propagate back into `AppLifecycle`.

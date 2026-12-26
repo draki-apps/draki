@@ -1,0 +1,50 @@
+---
+import BrandMark from '../BrandMark.astro';
+import { withBase } from '../../lib/urls';
+---
+
+<div class="dk-docs-brand">
+  <a href={withBase('/')} class="dk-docs-home">
+    <BrandMark size={24} />
+    <span class="dk-docs-wordmark" translate="no">Draki</span>
+  </a>
+  <span class="dk-docs-divider" aria-hidden="true">/</span>
+  <a href={withBase('/docs/')} class="dk-docs-section">Docs</a>
+</div>
+
+<style>
+  .dk-docs-brand {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+  .dk-docs-home {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    color: var(--sl-color-white);
+    text-decoration: none;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    font-size: 0.98rem;
+  }
+  .dk-docs-wordmark {
+    line-height: 1;
+  }
+  .dk-docs-divider {
+    color: var(--sl-color-gray-4);
+    font-size: 0.85rem;
+    user-select: none;
+  }
+  .dk-docs-section {
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+    font-size: 0.84rem;
+    font-weight: 500;
+    transition: color 150ms ease;
+  }
+  .dk-docs-section:hover {
+    color: var(--sl-color-white);
+  }
+</style>

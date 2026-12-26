@@ -1,0 +1,70 @@
+---
+title: File-Based App Router
+description: Build multi-page native apps using Next.js-style nested layouts, dynamic [param] and [...catchAll] routes, route groups, parallel @slots, boundaries, and route guards.
+---
+
+import { FileTree } from '@astrojs/starlight/components';
+
+Draki scans `appDir` (default `./app`) at compile time and generates a type-safe Rust `Route` enum and `draki_runtime::Router` with full browser-style history (`Push`, `Replace`, `Back`, `Forward`, `Jump`).
+
+## Directory Conventions
+
+<FileTree>
+- app/
+  - layout.tsx Root layout wrapping every route
+  - page.tsx Matches `/`
+  - not-found.tsx Fallback view for unmatched paths
+  - loading.tsx Loading boundary during async transitions
+  - error.tsx Error boundary view
+  - (workspace)/ Route group (omitted from URL)
+    - layout.tsx Shared workspace chrome
+    - projects/
+      - page.tsx Matches `/projects`
+      - [id]/
+        - page.tsx Dynamic segment `/projects/:id`
+  - docs/
+    - [...slug]/
+      - page.tsx Catch-all route `/docs/a/b/c`
+  - @inspector/
+    - page.tsx Parallel slot rendered alongside main route
+</FileTree>
+
+## Navigation & Route Hooks
+
+### `<Link>` and `useRoute()`
+
+```tsx
+import { Link, useRoute } from "@draki/core";
+
+const route = useRoute();
+
+<Link href="/templates" data-active={route.is("/templates")} class={NAV_CLS}>
+  <Text>Templates</Text>
+</Link>
+```
+
+### Dynamic Parameters & Search Queries
+
+```tsx
+import { useParams, useSearchParams } from "@draki/core";
+
+export default function ProjectDetailPage() {
+  const params = useParams<{ id: string }>();
+  const query = useSearchParams();
+
+  return (
+    <Column>
+      <Text>Project: {params.id}</Text>
+      <Text>Tab: {query.get("tab")}</Text>
+    </Column>
+  );
+}
+```
+
+### Parallel Slots (`@slot`)
+
+Declare `@inspector/page.tsx` beside `layout.tsx` and render `{inspector}` inside the layout's props. Each parallel slot maintains its own isolated Rust contract and UI state.
+
+### Route Guards
+
+Register Rust `RouteGuard` implementations via `draki_runtime::Router` to allow, redirect (`GuardDecision::Redirect`), or block transitions with loop protection (`DEFAULT_MAX_REDIRECT_HOPS`).

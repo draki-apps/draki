@@ -1,0 +1,66 @@
+---
+title: Multi-Route Markdown Studio (GPUI WASM)
+description: Build a multi-route App Router workspace (/, /templates, /settings) with live Markdown editing, native GPUI preview, and persistent layout navigation.
+---
+
+import WasmEmbed from '../../../../components/docs/WasmEmbed.astro';
+
+`examples/gpui-wasm-studio` demonstrates Draki's file-based **App Router** paired with `@draki/gpui-kit` Markdown components (`KitMarkdownEditor`, `KitMarkdownView`, `KitSwitch`) running inside GPUI 0.3 WebAssembly.
+
+## Live Interactive Demo
+
+<WasmEmbed slug="studio" />
+
+## Route Tree
+
+```text
+examples/gpui-wasm-studio/app/
+├── layout.rs / layout.tsx        # Persistent sidebar + theme switcher + active file indicator
+├── page.rs / page.tsx            # / — Split Markdown editor + live native GPUI preview
+├── templates/page.rs & page.tsx  # /templates — One-click starter template loader
+└── settings/page.rs & page.tsx   # /settings — KitSwitch preferences & workspace reset
+```
+
+## Persistent Layout Shell (`app/layout.tsx`)
+
+`StudioLayout` wraps every route cleanly and highlights the active route via `route.is(...)` and Tailwind `data-[active]:`:
+
+```tsx
+<Link href="/" data-active={route.is("/")} class={NAV_CLS}>
+  <Row class="w-full items-center gap-2">
+    <PiNotePencil className="size-4" />
+    <Text>Editor</Text>
+  </Row>
+</Link>
+<Link href="/templates" data-active={route.is("/templates")} class={NAV_CLS}>
+  <Row class="w-full items-center gap-2">
+    <PiSquaresFour className="size-4" />
+    <Text>Templates</Text>
+  </Row>
+</Link>
+```
+
+## Split Editor & Live Native Preview (`app/page.tsx`)
+
+```tsx
+<KitMarkdownEditor
+  content={model.content}
+  onAction={actions.setContent}
+  style={{ fontFamily: geistMono, fontSize: 13 }}
+  placeholder="Write Markdown..."
+  className="w-full h-full bg-transparent border-0"
+/>
+
+<ScrollArea class="w-full h-full">
+  <KitMarkdownView source={model.content} className="w-full" />
+</ScrollArea>
+```
+
+Every keystroke flows directly into Rust `State::set_content`, updates `crate::store`, and re-parses CommonMark blocks via `draki_gpui_core::parse_markdown_blocks` with zero JS serialization overhead.
+
+## Run Locally
+
+```bash
+cargo run -p draki-cli --bin draki -- run --config examples/gpui-wasm-studio/draki.json
+cargo test -p gpui-wasm-studio
+```

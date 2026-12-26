@@ -1,0 +1,70 @@
+---
+title: Typed View Operators (draki_ops)
+description: Derive filtered lists, conditional strings, and branched UI subtrees with 1:1 Rust draki_ops operators, automatic CSE hoisting, and compile-time Proxy guards.
+---
+
+In Draki, `model.*` fields and `useUiState` values are symbolic **`Expr<T>` handles** (`BoolExpr`, `StrExpr`, `NumExpr`, `ListExpr<T>`, `OptionExpr<T>`). Every method maps **1-to-1** to a pure Rust function in the zero-dependency `crates/draki-ops` crate.
+
+## Common Operators
+
+### String & Comparison Operators
+
+```tsx
+const trimmed = searchQuery.trim();
+const isEmpty = trimmed.isEmpty();
+const isMatch = entry.containsCi(trimmed); // case-insensitive substring match
+const isSplit = viewMode.eq("split");
+```
+
+### Boolean Logic & Selection
+
+```tsx
+const hasItems = visibleFiles.isEmpty().not();
+const statusLabel = model.dirty.select("Unsaved", "Saved");
+const signLabel = model.count
+  .gt(0)
+  .select("Positive", model.count.lt(0).select("Negative", "Zero"));
+```
+
+### List Filtering & Iteration
+
+```tsx
+const visibleEntries = model.entries.filter((entry) =>
+  trimmed.isEmpty().or(entry.containsCi(trimmed)),
+);
+
+return (
+  <Column class="gap-2">
+    <Text>{visibleEntries.len()} matching entries</Text>
+    {visibleEntries.isEmpty().branch(
+      <Text>No matches</Text>,
+      visibleEntries.each((item) => <Text>{item}</Text>),
+    )}
+  </Column>
+);
+```
+
+## Automatic CSE Hoisting
+
+When the same derived expression (`visibleEntries`) is referenced multiple times in a single `view()`—for example `.len()`, `.isEmpty()`, and `.each()`—Draki's `ViewHoistPool` automatically hoists it once to the top of the generated Rust `view()` function:
+
+```rust
+let __draki_c0 = draki_ops::filter(&self.data.entries, |entry| {
+    draki_ops::is_empty(&__draki_trimmed) || draki_ops::contains_ci(entry, &__draki_trimmed)
+});
+```
+
+That guarantees `O(1)` evaluation per frame with zero redundant clones and passes `cargo clippy -- -D warnings`.
+
+## Compile-Time Proxy Guards
+
+JavaScript operators like `!expr`, `expr === "foo"`, or `` `${expr}` `` cannot be intercepted by regular JS values without silently producing broken booleans or `"[object Object]"`. Draki attaches `Symbol.toPrimitive` / `valueOf` / `toString` traps onto every symbolic handle so accidental native JS operations fail immediately at compile time with an actionable `StaticEvalError`.
+
+| Instead of JS | Use Draki `Expr` Method |
+| :--- | :--- |
+| `!cond` | `cond.not()` |
+| `a && b` / `a \|\| b` | `a.and(b)` / `a.or(b)` |
+| `x === "tab"` | `x.eq("tab")` |
+| `cond ? "Yes" : "No"` | `cond.select("Yes", "No")` |
+| `cond ? <A /> : <B />` | `cond.branch(<A />, <B />)` or `<Show when={cond} fallback={<B />}><A /></Show>` |
+| `list.map(...)` | `list.each((item) => ...)` |

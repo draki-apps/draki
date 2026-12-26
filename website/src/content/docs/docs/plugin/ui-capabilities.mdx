@@ -1,0 +1,38 @@
+---
+title: UI Capability Plugins & MDX
+description: Cross-engine UI capability packages for virtualization, drag-and-drop, accessibility, localization, and compile-time MDX with Shiki syntax highlighting.
+---
+
+| npm Package | Rust Crate | Engines | Capabilities |
+| :--- | :--- | :--- | :--- |
+| `@draki/virtual` | `draki-plugin-virtual` | `gpui`, `iced`, `tui`, `web` | `useVirtualizer`, `VirtualList`, `VirtualGrid`, `VirtualTable`, sticky headers, masonry |
+| `@draki/dnd` | `draki-plugin-dnd` | `gpui`, `iced`, `web` | Compiler plugin + cross-engine drag sources, drop zones, sortable lists |
+| `@draki/a11y` | `draki-plugin-a11y` | `gpui`, `iced`, `tui`, `web` | AccessKit accessibility tree, focus traps, WCAG contrast auditor |
+| `@draki/i18n` | `draki-plugin-i18n` | `gpui`, `iced`, `tui`, `web` | Compile-time message folding + dynamic runtime locale switching |
+| `@draki/mdx` | *(compile-time)* | `gpui`, `iced`, `tui`, `web` | Lower `.mdx` pages into native widgets with Shiki themes & Prose typography |
+
+## Compile-Time MDX Configuration (`@draki/mdx`)
+
+Enable MDX pages directly inside `app/` by installing `@draki/mdx` and adding `"mdx"` to `draki.json`:
+
+```json
+{
+  "engine": "gpui",
+  "plugins": ["mdx"],
+  "mdx": {
+    "prose": {
+      "size": "base",
+      "color": "slate",
+      "maxWidth": "max-w-3xl",
+      "copyableCode": true,
+      "showLineNumbers": true
+    },
+    "shiki": {
+      "light": "vitesse-light",
+      "dark": "vitesse-dark"
+    }
+  }
+}
+```
+
+All Markdown AST parsing and Shiki syntax tokenizing runs strictly at compile time, emitting static native text runs with zero runtime highlighting cost.

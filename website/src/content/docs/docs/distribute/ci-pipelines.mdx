@@ -1,0 +1,34 @@
+---
+title: CI/CD Pipelines
+description: Run cross-platform Rust/TypeScript CI, compile GPUI WASM examples, and deploy the Draki Astro + Starlight site automatically to GitHub Pages.
+---
+
+Draki ships three GitHub Actions workflows under `.github/workflows/`:
+
+| Workflow | Trigger | Purpose |
+| :--- | :--- | :--- |
+| `ci.yml` | Push to `main`, PRs | Runs `pnpm test:ts`, cross-OS Rust tests & clippy (Ubuntu, macOS, Windows), GPUI WASM build, and Astro website check + build |
+| `pages.yml` | Push to `main`, manual dispatch | Compiles all GPUI WASM examples, builds the Astro + Starlight + React website, and deploys to GitHub Pages |
+| `release-please.yml` & `release-artifacts.yml` | Push to `main` / release | Automates version bumps, builds cross-platform CLI archives, and packages desktop app bundles |
+
+## GitHub Pages Workflow Highlights
+
+`pages.yml` compiles fresh WebAssembly bundles before building the static documentation site so binary `.wasm` files never bloat Git history:
+
+```yaml
+- name: Install Rust wasm32 target & wasm-bindgen-cli
+  run: |
+    rustup target add wasm32-unknown-unknown
+    cargo binstall --no-confirm wasm-bindgen-cli@0.2.131
+
+- name: Build GPUI WASM examples
+  run: pnpm build:wasm-examples
+
+- name: Build Astro + Starlight documentation site
+  env:
+    SITE_URL: https://draki-apps.github.io
+    BASE_PATH: /draki
+  run: pnpm --filter draki-website check && pnpm --filter draki-website build
+```
+
+Finally, `actions/upload-pages-artifact@v3` and `actions/deploy-pages@v4` publish `website/dist` directly to `https://draki-apps.github.io/draki/`.

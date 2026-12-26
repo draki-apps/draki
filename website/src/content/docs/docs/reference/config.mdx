@@ -1,0 +1,50 @@
+---
+title: draki.json Schema Reference
+description: Complete field-by-field configuration reference for draki.json parsed by crates/draki-cli.
+---
+
+## Top-Level Fields
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `engine` | `"iced" \| "gpui" \| "tui" \| "web"` | *(required)* | Target rendering engine; also injects `#[cfg(engine = "...")]` |
+| `enginePackage` | `string` | auto | Optional override for custom engine target npm package |
+| `appDir` | `string` | `"./app"` | Root directory scanned by the file-based App Router |
+| `outDir` | `string` | `"./src/generated"` | Output directory for generated Rust module & embedded fonts |
+| `defaultTheme` | `"light" \| "dark" \| "system"` | `"dark"` | Initial theme mode emitted into `AppBuilder` |
+| `fileName` | `string` | `"mod.rs"` | Generated Rust module filename inside `outDir` |
+| `format` | `boolean` | `true` | Format generated Rust output with `rustfmt` |
+| `devtools` | `boolean` | `false` | Emit DevTools manifest & instrumentation into generated code |
+| `window` | `WindowConfig` | `null` | Declarative initial window size, title, and chrome |
+| `plugins` | `string[]` | `[]` | Enabled plugins (supports inline `"deep-link:scheme"` shorthand) |
+| `mdx` | `MdxConfig` | `null` | Compile-time `@draki/mdx` prose and Shiki theme settings |
+| `css` | `string` | `null` | Optional custom CSS entrypoint for theme tokens |
+| `stylePlugin` | `string` | `null` | Optional custom style lowering plugin path |
+| `bundle` | `BundleConfig` | `null` | Cross-platform desktop and WASM packaging metadata |
+
+## `window` (`WindowConfig`)
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `title` | `string` | Initial window title |
+| `width` / `height` | `number` | Logical pixel window dimensions |
+| `minWidth` / `minHeight` | `number` | Minimum resizable dimensions |
+| `decorations` | `boolean` | Show OS window titlebar / border chrome |
+| `resizable` | `boolean` | Allow user resizing |
+| `alwaysOnTop` | `boolean` | Float window above normal desktop windows |
+| `transparentTitlebar` | `boolean` | macOS/Windows unified transparent titlebar |
+| `blurredBackground` | `boolean` | Enable OS vibrancy / blurred translucent surface |
+
+## `mdx` (`MdxConfig`)
+
+- `mdx.prose`: `size`, `color`, `maxWidth`, `copyableCode`, `showLineNumbers`
+- `mdx.shiki`: `light`, `dark`
+
+## `bundle` (`BundleConfig`)
+
+- `identifier`, `productName`, `version`, `description`, `homepage`, `category`, `icon`, `resources`
+- `targets`: array of `"app"`, `"dmg"`, `"deb"`, `"rpm"`, `"appimage"`, `"zip"`, `"nsis"`, `"msi"`, `"wasm"`
+- `urlSchemes`: custom URL schemes registered across OS bundles
+- `fileAssociations`: array of `{ ext, name, mimeType }`
+- `updater`: `{ enabled, channel }`
+- `wasm`: `{ title, themeColor, backgroundColor, canvasId, mountId, publicDir, optimize }`

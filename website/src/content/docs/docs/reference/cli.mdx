@@ -1,0 +1,86 @@
+---
+title: CLI Reference
+description: Complete command and flag reference for the pure-Rust draki and cargo-draki CLI binaries.
+---
+
+Both `draki` and `cargo draki` expose the exact same subcommand interface (`crates/draki-cli`).
+
+## `draki init`
+
+Scaffold a new flat Draki project without `build.rs`.
+
+```bash
+draki init <DIR> [--engine iced|gpui|tui|web] [--name <CRATE_NAME>]
+```
+
+## `draki add`
+
+Install JS/TS packages using the detected package manager (`pnpm`, `npm`, `yarn`, or `bun`) and auto-sync required crates from Draki-prefixed packages into `Cargo.toml`.
+
+```bash
+draki add <PACKAGES...> [-D|--dev] [--dry-run] [--no-cargo] [--project-dir <DIR>]
+```
+
+## `draki sync` *(alias: `update`)*
+
+Reconcile `Cargo.toml` dependencies against installed `@draki/*`, `draki-*`, and `@<scope>/draki-*` packages.
+
+```bash
+draki sync [--dry-run] [--project-dir <DIR>]
+```
+
+## `draki build`
+
+Run TSX → Rust code generation (`src/generated/mod.rs`) and compile via `cargo build` with automatic `--cfg engine="<name>"` injection.
+
+```bash
+draki build [--config draki.json] [--codegen-only] [--release] [--devtools]
+```
+
+## `draki run`
+
+Run codegen and launch the compiled binary via `cargo run`.
+
+```bash
+draki run [--config draki.json] [--release] [--debug] [--devtools] \
+          [--devtools-port 9229] [--iced-debug] [--time-travel] \
+          [--record] [--record-out <PATH>] [--record-fps <1..=60>] [--pointer-overlay]
+```
+
+## `draki dev`
+
+Watch TSX and Rust sources, auto-regenerate on changes, and keep DevTools live.
+
+```bash
+draki dev [--config draki.json] [--devtools-port 9229] [--codegen-only] \
+          [--iced-debug] [--time-travel] [--record] [--record-out <PATH>] \
+          [--record-fps <1..=60>] [--pointer-overlay]
+```
+
+## `draki targets`
+
+Print supported target platforms, default triples, and bundle formats per rendering engine.
+
+```bash
+draki targets [--engine iced|gpui|tui|web] [--json]
+```
+
+## `draki bundle`
+
+Compile and package native desktop installers or static WebAssembly web bundles.
+
+```bash
+draki bundle [--config draki.json] [--target <TRIPLE_OR_PLATFORM>] \
+             [--bundles app,dmg|deb,rpm,appimage|zip,nsis,msi|wasm] \
+             [--runner auto|cargo|cross|cargo-xwin] [--out-dir <DIR>] \
+             [--binary <PATH>] [--skip-codegen] [--debug] [--no-sign] \
+             [--updater] [--dry-run]
+```
+
+## `draki eval`
+
+Evaluate a single TSX page or layout into Canonical H-Tree IR JSON or XML for compiler debugging.
+
+```bash
+draki eval --entry <PATH> [--kind page|layout] [--xml]
+```

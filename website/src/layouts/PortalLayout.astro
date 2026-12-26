@@ -1,0 +1,33 @@
+---
+import '../styles/site.css';
+import PortalFooter from '../components/portal/PortalFooter.astro';
+import PortalHeader from '../components/portal/PortalHeader.astro';
+import { withBase } from '../lib/urls';
+
+interface Props {
+  title: string;
+  description: string;
+  currentPath?: string;
+}
+
+const { title, description, currentPath = '/' } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0b0c0f" />
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/svg+xml" href={withBase('/favicon.svg')} />
+    <title>{title}</title>
+  </head>
+  <body class="bg-[#0b0c0f] text-[#f3f3f6] antialiased selection:bg-[#e85d3f]/35">
+    <PortalHeader currentPath={currentPath} />
+    <main>
+      <slot />
+    </main>
+    <PortalFooter />
+  </body>
+</html>

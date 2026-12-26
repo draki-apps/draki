@@ -1,0 +1,109 @@
+@layer base, starlight, theme, components, utilities;
+
+@import "@astrojs/starlight-tailwind";
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/jetbrains-mono";
+
+@theme {
+  --font-sans:
+    "Geist Variable", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+  --font-mono:
+    "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Monaco,
+    Consolas, monospace;
+  --color-accent-50: #fff4f1;
+  --color-accent-100: #ffe5de;
+  --color-accent-200: #ffc9bc;
+  --color-accent-300: #ffa48e;
+  --color-accent-400: #f6795c;
+  --color-accent-500: #e85d3f;
+  --color-accent-600: #d14628;
+  --color-accent-700: #ae371e;
+  --color-accent-800: #8e2e1b;
+  --color-accent-900: #75291a;
+  --color-accent-950: #401108;
+}
+
+@layer utilities {
+  :root {
+    --sl-color-black: #0b0c0f;
+    --sl-color-gray-6: #13151c;
+    --sl-color-gray-5: #222633;
+    --sl-color-gray-4: #525769;
+    --sl-color-gray-3: #8e94a7;
+    --sl-color-gray-2: #c8ccd8;
+    --sl-color-gray-1: #eceef4;
+    --sl-color-white: #f8f8fa;
+    --sl-color-bg: #0b0c0f;
+    --sl-color-bg-nav: rgba(11, 12, 15, 0.88);
+    --sl-color-bg-sidebar: #0e1015;
+    --sl-color-hairline-light: rgba(255, 255, 255, 0.08);
+    --sl-color-hairline: rgba(255, 255, 255, 0.08);
+    --sl-color-hairline-shade: rgba(255, 255, 255, 0.06);
+    --sl-color-accent-low: rgba(232, 93, 63, 0.16);
+    --sl-color-accent: #e85d3f;
+    --sl-color-accent-high: #ffb7a6;
+    --sl-text-h1: clamp(1.9rem, 2.5vw, 2.4rem);
+  }
+
+  :root[data-theme="light"] {
+    --sl-color-bg: #f8f7f4;
+    --sl-color-bg-nav: rgba(248, 247, 244, 0.9);
+    --sl-color-bg-sidebar: #f1efe9;
+    --sl-color-black: #ffffff;
+    --sl-color-white: #141418;
+    --sl-color-gray-1: #23232a;
+    --sl-color-gray-2: #4a4a55;
+    --sl-color-gray-3: #6c6c78;
+    --sl-color-gray-4: #9a9aa6;
+    --sl-color-gray-5: #dcdad3;
+    --sl-color-gray-6: #eceae3;
+    --sl-color-hairline-light: rgba(20, 20, 24, 0.09);
+    --sl-color-hairline: rgba(20, 20, 24, 0.09);
+    --sl-color-hairline-shade: rgba(20, 20, 24, 0.06);
+    --sl-color-accent-low: rgba(209, 70, 40, 0.12);
+    --sl-color-accent: #cf4729;
+    --sl-color-accent-high: #7c2412;
+  }
+}
+
+header.header {
+  backdrop-filter: blur(14px);
+}
+
+.sl-markdown-content {
+  line-height: 1.75;
+}
+
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  font-size: 0.9rem;
+}
+
+.sl-markdown-content th {
+  font-weight: 600;
+  color: var(--sl-color-white);
+}
+
+.sl-markdown-content code:not(pre code) {
+  border-radius: 0.35rem;
+  border: 1px solid var(--sl-color-hairline);
+}
+
+:root[data-theme="dark"] .sidebar-content a[aria-current="page"],
+:root:not([data-theme="light"]) .sidebar-content a[aria-current="page"] {
+  background-color: rgba(232, 93, 63, 0.18);
+  color: #fff2ee;
+  border: 1px solid rgba(232, 93, 63, 0.36);
+  font-weight: 600;
+}
+
+:root[data-theme="light"] .sidebar-content a[aria-current="page"] {
+  background-color: rgba(207, 71, 41, 0.12);
+  color: #8c2712;
+  border: 1px solid rgba(207, 71, 41, 0.25);
+  font-weight: 600;
+}

@@ -1,0 +1,93 @@
+---
+title: GPU Telemetry & Charts (GPUI WASM)
+description: Build interactive GPU-rendered Area, Bar, Donut, and Sparkline charts paired with spring-physics Collapsible drawers in GPUI 0.3 WebAssembly.
+---
+
+import WasmEmbed from '../../../../components/docs/WasmEmbed.astro';
+
+`examples/gpui-wasm-charts` combines `@draki/chart` (`draki-chart`) and `@draki/motion` (`draki-motion`) inside a single GPUI 0.3 WebAssembly bundle. Switch timeframes (`7D` / `30D` / `90D`), toggle `Area` vs `Bar`, click **Pulse Data** to watch smooth chart interpolation, and toggle the spring-driven side drawer.
+
+## Live Interactive Demo
+
+<WasmEmbed slug="charts" />
+
+## 1. Time-Series Rust Model (`app/page.rs`)
+
+Dynamic `Vec<String>` labels and `Vec<f32>` series live cleanly inside `#[draki_model]`:
+
+```rust
+#[draki_model]
+#[derive(Debug, Clone)]
+pub struct State {
+    pub range: String,
+    pub labels: Vec<String>,
+    pub gpui_fps: Vec<f32>,
+    pub iced_fps: Vec<f32>,
+    pub engine_labels: Vec<String>,
+    pub engine_shares: Vec<f32>,
+    pub selected_point: String,
+}
+
+#[draki_actions]
+impl State {
+    pub fn set_range(&mut self, range: String) {
+        self.apply_range(&range);
+        self.selected_point = format!("Loaded {} window ({} samples)", self.range, self.labels.len());
+    }
+
+    pub fn select_point(&mut self, label: String) {
+        self.selected_point = format!("Focused bucket: {label} ({})", self.range);
+    }
+}
+```
+
+## 2. Interactive GPU Charts & Spring Collapsible (`app/page.tsx`)
+
+```tsx
+import { AreaChart, BarChart, DonutChart, Sparkline, chartFormats } from "@draki/chart";
+import { Collapsible, springs } from "@draki/motion";
+
+<AreaChart
+  height={300}
+  labels={model.labels}
+  legend
+  legendPosition="top"
+  yAxis={{ min: 80, max: 125, format: chartFormats.integer() }}
+  referenceLines={[
+    { value: 120, label: "120 FPS Target", color: "#10b981", dashed: true },
+  ]}
+  onPointClick={actions.selectPoint}
+  series={[
+    { label: "GPUI 0.3", values: model.gpui_fps, color: "#e85d3f", showPoints: true },
+    { label: "Iced 0.14", values: model.iced_fps, color: "#0ea5e9", showPoints: true },
+  ]}
+/>
+
+<Collapsible
+  open={inspectorOpen}
+  axis="x"
+  openSize={285}
+  closedSize={0}
+  slideOffset={16}
+  transition={springs.drawer}
+>
+  <DonutChart
+    height={230}
+    labels={model.engine_labels}
+    legend
+    legendPosition="bottom"
+    series={[{ label: "Targets", values: model.engine_shares, color: "#e85d3f" }]}
+  />
+</Collapsible>
+```
+
+## How WebAssembly Timing Works
+
+Both `draki_gpui_core::chart` and `draki_gpui_core::motion` use `web_time::Instant` rather than `std::time::Instant`, driving smooth `window.request_animation_frame()` spring and chart transitions identically on native desktop and browser WebAssembly.
+
+## Run Locally
+
+```bash
+cargo run -p draki-cli --bin draki -- run --config examples/gpui-wasm-charts/draki.json
+cargo test -p gpui-wasm-charts
+```

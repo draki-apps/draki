@@ -1,0 +1,259 @@
+---
+import GpuiWasmWorkbench from '../components/examples/GpuiWasmWorkbench';
+import ArchitectureSeparationVisual from '../components/portal/ArchitectureSeparationVisual';
+import CompilerPipelineStage from '../components/portal/CompilerPipelineStage';
+import EngineComparisonPanel from '../components/portal/EngineComparisonPanel';
+import { FAQ_ITEMS, PLUGIN_GROUPS } from '../data/site';
+import PortalLayout from '../layouts/PortalLayout.astro';
+import { withBase } from '../lib/urls';
+---
+
+<PortalLayout
+  title="Draki — Compile-Time TSX-to-Native Rust UI Framework"
+  description="Write declarative TSX views and GUI-free Rust contracts, compile ahead-of-time into pure Rust GPUI, Iced, Ratatui TUI, and WebAssembly binaries with zero JS runtime."
+  currentPath="/"
+>
+  <div class="dk-seamless-canvas relative overflow-x-clip">
+    <div class="dk-grid-backdrop pointer-events-none absolute inset-x-0 top-0 h-[560px]" aria-hidden="true" />
+
+    <!-- Section 1: Hero + Interactive Compiler Pipeline -->
+    <section class="relative pt-10 pb-16 sm:pt-14 sm:pb-24">
+      <div class="dk-container">
+        <div class="mx-auto max-w-3xl text-center">
+          <p class="dk-animate-rise font-mono text-[0.74rem] tracking-[0.08em] text-[#ff967f]">
+            GPUI 0.3 · ICED 0.14 · RATATUI TUI · WEBASSEMBLY
+          </p>
+          <h1 class="dk-display dk-animate-rise dk-delay-1 mt-3 text-[clamp(2.35rem,5.2vw,4.1rem)] leading-[1.05] font-semibold text-[#f8f8fa]">
+            TSX at compile time.<br />Pure Rust at runtime.
+          </h1>
+          <p class="dk-animate-rise dk-delay-2 mx-auto mt-4 max-w-2xl text-[0.98rem] leading-[1.7] text-[#9ea3b4] sm:text-[1.08rem]">
+            Author views with TypeScript, Tailwind <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#ffd4c8]">data-*</code> variants, and file-based App Router. Compile ahead-of-time into native Rust applications with zero JavaScript runtime.
+          </p>
+          <div class="dk-animate-rise dk-delay-3 mt-7 flex flex-wrap items-center justify-center gap-3.5">
+            <a href={withBase('/docs/start/create-project/')} class="dk-btn-primary">
+              Get Started
+            </a>
+            <a href={withBase('/examples/')} class="dk-btn-secondary">
+              Try Live GPUI WASM
+            </a>
+          </div>
+        </div>
+
+        <div class="dk-animate-rise dk-delay-3 mt-10 sm:mt-12">
+          <CompilerPipelineStage client:load />
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Live GPUI WASM Interactive Examples -->
+    <section class="relative py-16 sm:py-24">
+      <div class="dk-container space-y-8">
+        <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-end" data-reveal>
+          <div class="max-w-2xl space-y-3">
+            <p class="font-mono text-[0.74rem] tracking-[0.08em] text-[#34d399]">
+              LIVE GPUI 0.3 WEBASSEMBLY
+            </p>
+            <h2 class="dk-display text-[clamp(1.9rem,3.6vw,2.9rem)] leading-[1.12] font-semibold text-[#f8f8fa]">
+              Real GPUI apps, running in your browser
+            </h2>
+            <p class="text-[0.96rem] leading-[1.7] text-[#9ea3b4]">
+              Every example below is compiled from Draki TSX and Rust contracts straight to <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#d4d7e2]">wasm32-unknown-unknown</code> via <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#d4d7e2]">gpui_platform_web</code>.
+            </p>
+          </div>
+          <a href={withBase('/examples/')} class="dk-btn-secondary shrink-0 self-start sm:self-auto">
+            Open Full Gallery
+          </a>
+        </div>
+
+        <div data-reveal data-reveal-delay="1">
+          <GpuiWasmWorkbench
+            client:visible
+            baseUrl={import.meta.env.BASE_URL}
+            initialSlug="counter"
+            autoStart={false}
+            compact
+          />
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Orthogonal Dual-State Architecture -->
+    <section class="relative py-16 sm:py-24">
+      <div class="dk-container grid items-center gap-10 lg:grid-cols-[0.78fr_1.22fr] lg:gap-14">
+        <div class="space-y-4" data-reveal>
+          <p class="font-mono text-[0.74rem] tracking-[0.08em] text-[#ff967f]">
+            ZERO-JS ARCHITECTURE
+          </p>
+          <h2 class="dk-display text-[clamp(1.9rem,3.5vw,2.85rem)] leading-[1.12] font-semibold text-[#f8f8fa]">
+            Keep business logic 100% GUI-free
+          </h2>
+          <p class="text-[0.96rem] leading-[1.75] text-[#9ea3b4]">
+            Unplug the GUI and every <code class="font-mono text-[0.85em] text-[#d4d7e2]">#[draki_model]</code> module still compiles and passes <code class="font-mono text-[0.85em] text-[#d4d7e2]">cargo test</code>. Transient modals, search drafts, and tabs stay isolated in TSX <code class="font-mono text-[0.85em] text-[#d4d7e2]">useUiState</code>, synchronized atomically via <code class="font-mono text-[0.85em] text-[#d4d7e2]">batch()</code>.
+          </p>
+          <div class="pt-2">
+            <a
+              href={withBase('/docs/concept/state-and-contracts/')}
+              class="inline-flex items-center gap-1.5 text-sm font-medium text-[#ff967f] no-underline hover:text-[#ffb7a6]"
+            >
+              Read State &amp; Contracts Guide →
+            </a>
+          </div>
+        </div>
+
+        <div data-reveal data-reveal-delay="1">
+          <ArchitectureSeparationVisual />
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Four Pluggable Rendering Engines -->
+    <section class="relative py-16 sm:py-24">
+      <div class="dk-container space-y-8">
+        <div class="mx-auto max-w-2xl space-y-3 text-center" data-reveal>
+          <p class="font-mono text-[0.74rem] tracking-[0.08em] text-[#ff967f]">
+            PLUGGABLE ENGINES
+          </p>
+          <h2 class="dk-display text-[clamp(1.9rem,3.5vw,2.85rem)] leading-[1.12] font-semibold text-[#f8f8fa]">
+            Swap engines in one line of draki.json
+          </h2>
+          <p class="text-[0.96rem] leading-[1.7] text-[#9ea3b4]">
+            Target GPUI, Iced, Ratatui terminals, or pure-Rust WebAssembly DOM while keeping the same CLI, router, contract macros, and plugin lifecycle.
+          </p>
+        </div>
+
+        <div data-reveal data-reveal-delay="1">
+          <EngineComparisonPanel client:visible />
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Official Plugins & Companion Packages -->
+    <section class="relative py-16 sm:py-24">
+      <div class="dk-container space-y-10">
+        <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-end" data-reveal>
+          <div class="max-w-2xl space-y-3">
+            <p class="font-mono text-[0.74rem] tracking-[0.08em] text-[#ff967f]">
+              ECOSYSTEM &amp; PLUGINS
+            </p>
+            <h2 class="dk-display text-[clamp(1.9rem,3.5vw,2.85rem)] leading-[1.12] font-semibold text-[#f8f8fa]">
+              Desktop, I/O, and UI capabilities built in
+            </h2>
+          </div>
+          <a href={withBase('/docs/plugin/overview/')} class="dk-btn-secondary shrink-0 self-start sm:self-auto">
+            Browse Plugin Docs
+          </a>
+        </div>
+
+        <div class="grid gap-6 lg:grid-cols-3" data-reveal data-reveal-delay="1">
+          {
+            PLUGIN_GROUPS.map((group) => (
+              <div class="dk-surface rounded-2xl p-5">
+                <h3 class="border-b border-white/[0.08] pb-3 font-mono text-xs font-semibold tracking-wider text-[#ff967f] uppercase">
+                  {group.category}
+                </h3>
+                <ul class="mt-4 m-0 list-none space-y-3 p-0">
+                  {group.items.map((item) => (
+                    <li class="space-y-0.5">
+                      <div class="font-mono text-xs font-semibold text-[#eceef4]">
+                        {item.name}
+                      </div>
+                      <div class="text-xs leading-relaxed text-[#8e94a7]">
+                        {item.desc}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: FAQ + Closing CTA -->
+    <section class="relative pt-14 pb-24 sm:pt-20 sm:pb-28">
+      <div class="dk-container">
+        <div class="mx-auto max-w-3xl" data-reveal>
+          <div class="mb-8">
+            <p class="font-mono text-[0.74rem] tracking-[0.08em] text-[#ff967f]">
+              FAQ
+            </p>
+            <h2 class="dk-display mt-2.5 text-[clamp(1.65rem,3vw,2.25rem)] font-semibold text-[#f4f4f6]">
+              Straight answers before you build
+            </h2>
+          </div>
+
+          <dl class="divide-y divide-white/[0.08] border-y border-white/[0.08]">
+            {
+              FAQ_ITEMS.map((item) => (
+                <div class="grid gap-3 py-5 md:grid-cols-[0.95fr_1.25fr] md:gap-8">
+                  <dt class="text-[0.94rem] leading-snug font-medium text-[#f4f4f6]">
+                    {item.question}
+                  </dt>
+                  <dd class="text-[0.9rem] leading-[1.7] text-[#9ea3b4]">
+                    {item.answer}
+                  </dd>
+                </div>
+              ))
+            }
+          </dl>
+        </div>
+
+        <div class="mx-auto mt-20 max-w-2xl text-center sm:mt-24" data-reveal>
+          <h2 class="dk-display text-[clamp(1.9rem,3.6vw,2.85rem)] leading-[1.12] font-semibold text-[#f8f8fa]">
+            Compile your first native app in minutes
+          </h2>
+          <div class="mx-auto mt-6 max-w-md rounded-xl border border-white/[0.1] bg-[#12141a] px-4 py-3 font-mono text-xs text-[#d4d7e2]">
+            draki init my-app --engine gpui &amp;&amp; draki run
+          </div>
+          <div class="mt-7 flex flex-wrap items-center justify-center gap-3.5">
+            <a href={withBase('/docs/')} class="dk-btn-primary">
+              Read Documentation
+            </a>
+            <a href={withBase('/examples/')} class="dk-btn-secondary">
+              Explore GPUI WASM Demos
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script is:inline>
+    (() => {
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      const targets = Array.from(document.querySelectorAll('[data-reveal]'));
+      if (targets.length === 0) return;
+
+      document.documentElement.classList.add('dk-reveal-ready');
+
+      const reveal = (el) => el.classList.add('dk-revealed');
+
+      const checkVisible = () => {
+        const vh = window.innerHeight || 900;
+        for (const el of targets) {
+          if (el.classList.contains('dk-revealed')) continue;
+          if (el.getBoundingClientRect().top <= vh * 0.94) reveal(el);
+        }
+      };
+
+      if ('IntersectionObserver' in window) {
+        const observer = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (entry.isIntersecting) {
+                reveal(entry.target);
+                observer.unobserve(entry.target);
+              }
+            }
+          },
+          { threshold: 0.05, rootMargin: '0px 0px -24px 0px' },
+        );
+        for (const el of targets) observer.observe(el);
+      }
+
+      checkVisible();
+      window.addEventListener('scroll', checkVisible, { passive: true });
+    })();
+  </script>
+</PortalLayout>

@@ -1,0 +1,55 @@
+---
+title: Crates & npm Packages Reference
+description: Complete index of Draki Rust workspace crates, plugin crates, and @draki/* compile-time TypeScript packages.
+---
+
+## Core Rust Crates (`crates/`)
+
+| Crate | Purpose |
+| :--- | :--- |
+| `draki-cli` | Pure-Rust dual CLI (`draki` & `cargo-draki`) |
+| `draki-bundler` | Native macOS/Linux/Windows & WASM static packager |
+| `draki-contract` | Zero-dep proc macros: `#[draki_model]`, `#[draki_actions]`, `#[draki_enum]` |
+| `draki-ops` | Zero-dep view operators (`filter`, `map`, `reduce`, `contains_ci`, `select_str`, etc.) |
+| `draki-runtime` | Engine-agnostic `Router`, `Location`, `ThemeContext`, `AppLifecycle`, `DrakiPlugin`, shortcuts |
+| `draki-motion` | Analytical spring physics, decay, FLIP layout tracking, keyframe curves |
+| `draki-chart` | Engine-agnostic scene-graph chart kernel (12 chart types + SVG export) |
+| `draki-devtools` | Embedded HTTP/WebSocket DevTools server, trace recorder, RGBA overlay compositor |
+| `draki-gpui-core` | GPUI 0.3 + `gpui-component` 1.1 runtime & single-threaded `wasm32` bootstrap |
+| `draki-iced-core` | Iced 0.14 companion runtime (`host`, `motion`, `chart`, `lottie`, `devtools`) |
+| `draki-web-core` | Pure-Rust WebNode virtual DOM, `web-sys` mount, SSR HTML, and `WebTestDriver` |
+
+## Compile-Time npm Packages (`packages/`)
+
+| Package | Purpose |
+| :--- | :--- |
+| `@draki/core` | Partial evaluator, contract parser, `draki_ops` fluent IR, App Router, JSX runtime |
+| `@draki/tailwind` | Tailwind CSS & `data-[...]:` compile-time style lowering |
+| `@draki/gpui-core` | GPUI 0.3 code generator & GPUI primitives |
+| `@draki/gpui-kit` | High-craft Liquid Glass & Typora Markdown component kit for GPUI |
+| `@draki/iced-core` | Iced 0.14 code generator & Iced primitives |
+| `@draki/tui-core` | Ratatui terminal code generator & TUI primitives |
+| `@draki/web-core` | Web/DOM/WASM code generator & Web primitives |
+| `@draki/ui` | Cross-engine shadcn-style native component kit |
+| `@draki/motion` | Declarative `Motion`, `AnimatePresence`, `Collapsible`, `MotionGroup` |
+| `@draki/chart` | 12 declarative chart components, accessible palettes, and value formatters |
+| `@draki/virtual` | TanStack-style `useVirtualizer`, `VirtualList`, `VirtualGrid`, `VirtualTable` |
+| `@draki/dnd` | Cross-engine drag-and-drop compiler plugin |
+| `@draki/a11y` | AccessKit tree & WCAG accessibility helpers |
+| `@draki/i18n` | Compile-time & runtime internationalization |
+| `@draki/menu` | Declarative native & context menu definitions |
+| `@draki/mdx` | Compile-time MDX + Shiki + Prose lowering |
+
+## Workspace Examples (`examples/`)
+
+| Example | Engine | Targets |
+| :--- | :--- | :--- |
+| `examples/gpui-wasm-counter` | `gpui` | Desktop + Browser GPUI WASM |
+| `examples/gpui-wasm-charts` | `gpui` | Desktop + Browser GPUI WASM |
+| `examples/gpui-wasm-studio` | `gpui` | Desktop + Browser GPUI WASM |
+| `examples/markdown-editor-gpui` | `gpui` | Desktop Liquid Glass Studio |
+| `examples/markdown-editor` | `iced` | Desktop Liquid Glass Studio |
+| `examples/multi-window-gpui` | `gpui` | Multi-Window Desktop |
+| `examples/multi-window-iced` | `iced` | Multi-Window Desktop |
+| `examples/app-router-demo` | `iced` | Nested App Router & Slots |
+| `examples/profile-demo` | `iced` | Minimal Single-Page Contract |

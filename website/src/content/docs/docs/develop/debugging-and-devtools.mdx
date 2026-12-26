@@ -1,0 +1,45 @@
+---
+title: DevTools & Recording
+description: Inspect element trees, live state, router history, style overrides, pointer trails, and export MP4/GIF/trace recordings with Draki DevTools.
+---
+
+Draki ships an embedded HTTP + WebSocket DevTools server (`draki-devtools`) with a single-file browser inspection UI and native GPUI Inspector integration.
+
+## Launching DevTools
+
+Start any Draki app in dev mode or pass `--devtools` to `draki run`:
+
+```bash
+# Watch TSX + Rust sources, regenerate on change, launch with DevTools on :9229
+draki dev
+
+# One-shot run with DevTools + custom port
+draki run --devtools --devtools-port 9333
+
+# Iced-specific Comet F12 debugger & time-travel
+draki run --iced-debug --time-travel
+```
+
+When enabled, `draki-devtools` prints the local inspection URL (`http://127.0.0.1:9229`), falling back automatically across ports `9229..=9239` if occupied.
+
+## Capabilities
+
+- **TSX Source & Component Stack Mapping**: Maps every native widget back to its exact `app/page.tsx:line:col` location and component breadcrumb (`HomePage > GlassSidebar > KitButton`).
+- **Live Style Overrides & Layout Explain**: Override background, border, padding, radius, and opacity live or toggle bounding outlines.
+- **Router & Theme Controls**: Push/replace/jump route history and switch Light/Dark/System themes remotely.
+- **Action & Performance Timeline**: Records every dispatched `AppMessage` with microsecond latency and p95 summary.
+- **Animation & Chart Overrides**: Pause, scrub, scale time (`0.25x`–`2x`), or replay `draki-motion` and `draki-chart` timelines.
+
+## Trace & Video Recording
+
+Capture passive pointer trails, click ripples, keypress HUD badges, and desktop window frames directly from the CLI:
+
+```bash
+# Auto-record session and export a .draki-trace.json, .mp4, or .gif on exit
+draki run --record --record-out ./demo.mp4 --record-fps 30
+
+# Show live pointer trail & click ripple HUD without saving frames
+draki run --pointer-overlay
+```
+
+Trace bundles (`.draki-trace.json`) can also be driven deterministically from automated tests via `TestRecorderGuard` with `RetainPolicy::OnFailure`.

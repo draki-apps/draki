@@ -1,0 +1,91 @@
+---
+import BrandMark from '../BrandMark.astro';
+import { withBase } from '../../lib/urls';
+
+interface Props {
+  currentPath?: string;
+}
+
+const { currentPath = '/' } = Astro.props;
+
+const navItems = [
+  { label: 'Overview', href: withBase('/'), match: '/' },
+  { label: 'GPUI WASM Examples', href: withBase('/examples/'), match: '/examples' },
+  { label: 'Docs', href: withBase('/docs/'), match: '/docs' },
+  { label: 'Plugins', href: withBase('/docs/plugin/overview/'), match: '/docs/plugin' },
+  { label: 'CLI', href: withBase('/docs/reference/cli/'), match: '/docs/reference' },
+];
+
+const isActive = (match: string) => {
+  if (match === '/') return currentPath === '/';
+  return currentPath.startsWith(match);
+};
+---
+
+<header class="sticky top-0 z-40 border-b border-white/[0.06] bg-[#0b0c0f]/82 backdrop-blur-xl">
+  <div class="dk-container flex h-16 items-center justify-between gap-4">
+    <div class="flex items-center gap-7">
+      <a href={withBase('/')} class="inline-flex items-center gap-2.5 text-[#f4f4f6] no-underline">
+        <BrandMark size={26} />
+        <span class="text-[0.98rem] font-semibold tracking-[-0.025em] text-[#f4f4f6]" translate="no">
+          Draki
+        </span>
+      </a>
+
+      <nav class="hidden items-center gap-1 md:flex" aria-label="Main navigation">
+        {
+          navItems.map((item) => (
+            <a
+              href={item.href}
+              class:list={[
+                'rounded-full px-3 py-1.5 text-[0.84rem] font-medium transition-colors no-underline',
+                isActive(item.match)
+                  ? 'bg-white/[0.07] text-[#f8f8fa]'
+                  : 'text-[#a1a5b5] hover:text-[#f8f8fa]',
+              ]}
+            >
+              {item.label}
+            </a>
+          ))
+        }
+      </nav>
+    </div>
+
+    <div class="flex items-center gap-2.5 sm:gap-3">
+      <a
+        href={withBase('/docs/')}
+        class="text-[0.82rem] font-medium text-[#a1a5b5] no-underline transition-colors hover:text-[#f8f8fa] sm:hidden"
+      >
+        Docs
+      </a>
+      <a
+        href={withBase('/docs/')}
+        class="hidden items-center gap-2 rounded-full border border-white/[0.1] bg-white/[0.03] px-3 py-1.5 text-[0.78rem] text-[#9ea3b4] no-underline transition-colors hover:border-white/[0.2] hover:text-[#f4f4f6] sm:inline-flex"
+        aria-label="Search documentation"
+      >
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8" />
+          <path d="m21 21-4.3-4.3" />
+        </svg>
+        <span>Search docs</span>
+        <kbd class="rounded border border-white/[0.12] bg-white/[0.05] px-1.5 py-0.5 font-mono text-[0.68rem] text-[#c8ccd8]">
+          ⌘K
+        </kbd>
+      </a>
+      <a
+        href="https://github.com/draki-apps/draki"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="text-[0.82rem] font-medium text-[#a1a5b5] no-underline transition-colors hover:text-[#f8f8fa]"
+      >
+        GitHub
+      </a>
+      <a
+        href={withBase('/docs/start/create-project/')}
+        class="inline-flex items-center gap-1.5 rounded-full border border-[#e85d3f]/45 bg-[#e85d3f]/15 px-3.5 py-1.5 text-[0.8rem] font-medium text-[#fff4f1] no-underline transition-all hover:border-[#e85d3f]/80 hover:bg-[#e85d3f]/25"
+      >
+        Get Started
+      </a>
+    </div>
+  </div>
+</header>

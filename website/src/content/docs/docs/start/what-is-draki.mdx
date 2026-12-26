@@ -1,0 +1,43 @@
+---
+title: What is Draki?
+description: Understand Draki's compile-time TSX-to-Native Rust UI model, zero-JS runtime guarantee, and four pluggable rendering engines.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Draki bridges ergonomic TSX UI authoring with pure-Rust native execution. Instead of embedding Chromium, a WebView, or a JavaScript engine inside your desktop binary, Draki evaluates your TSX component tree **once at compile time** and emits clean, `rustfmt`-formatted Rust source code into `src/generated/mod.rs`.
+
+## Why Compile-Time Partial Evaluation?
+
+Traditional cross-platform frameworks force a tradeoff between developer ergonomics and runtime footprint:
+
+- **WebView / Electron shells** ship a browser engine and bridge business calls over JSON IPC.
+- **Hand-written Rust GUI trees** deliver native speed, but deep styling, responsive Tailwind tokens, and file-based routing become verbose to maintain.
+
+Draki eliminates the tradeoff by running TypeScript strictly as a **build-time metaprogram**:
+
+1. **Pure GUI-free Rust contracts**: Your domain models (`#[draki_model]`) and mutations (`#[draki_actions]`) live in `app/**/{page,layout}.rs` with zero GUI imports.
+2. **Typed TSX projection**: `@draki/core` parses those Rust contracts into strongly typed `.draki/*.gen.ts` handles (`model` and `actions`).
+3. **Zero syntax illusion**: Dynamic view derivations use explicit fluent operators (`draki_ops`: `.filter()`, `.containsCi()`, `.select()`, `.branch()`, `.each()`). Accidental native JS operators (`===`, `!`) on symbolic values throw a compile-time `StaticEvalError`.
+4. **Pure Rust output**: Target backends emit native code for **GPUI 0.3**, **Iced 0.14**, **Ratatui TUI**, or **Web / DOM (`web-sys`)**.
+
+<Aside type="tip" title="Zero JavaScript Runtime">
+  Once `draki build` finishes, neither Node.js, pnpm, nor any JS interpreter is required at runtime. The final binary links only Rust crates.
+</Aside>
+
+## Pluggable Rendering Engines
+
+Every Draki project declares its rendering engine in `draki.json`:
+
+| Engine | Target Package | Companion Crate | Targets |
+| :--- | :--- | :--- | :--- |
+| `gpui` | `@draki/gpui-core` | `draki-gpui-core` | macOS, Linux, Windows, WebAssembly (WebGPU / WebGL2) |
+| `iced` | `@draki/iced-core` | `draki-iced-core` | macOS, Linux, Windows, WebAssembly |
+| `tui` | `@draki/tui-core` | `draki-tui-core` | macOS, Linux, Windows terminals |
+| `web` | `@draki/web-core` | `draki-web-core` | WebAssembly (`web-sys` DOM & SSR) |
+
+## Next Steps
+
+- Check system requirements in [Prerequisites](./prerequisites/).
+- Scaffold a working app in [Create a Project](./create-project/).
+- Try three compiled GPUI apps live in [Reactive State Workbench](../learn/counter-workbench/).

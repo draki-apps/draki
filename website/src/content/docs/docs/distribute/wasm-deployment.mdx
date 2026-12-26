@@ -1,0 +1,85 @@
+---
+title: GPUI & WebAssembly Deployment
+description: Compile Draki GPUI 0.3 applications to wasm32-unknown-unknown via gpui_platform_web and deploy them statically on GitHub Pages without COOP/COEP headers.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Draki's `gpui` engine compiles directly to **`wasm32-unknown-unknown`** using GPUI 0.3's browser backend (`gpui_platform_web`), rendering via **WebGPU** with an automatic **WebGL2** fallback.
+
+## Why It Works on GitHub Pages (No COOP/COEP Needed)
+
+By default, multi-threaded WASM requires `SharedArrayBuffer`, which forces strict `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` HTTP headers that static hosts like GitHub Pages do not allow configuring natively.
+
+`draki-gpui-core` solves this automatically on `target_family = "wasm"`:
+
+- Disables `gpui_platform`'s `multithreaded` default feature on `wasm32`.
+- Boots via `gpui_platform::web_init()` + `gpui_platform::single_threaded_web()`.
+- Uses `web_time::Instant` across `draki-gpui-core` (`motion` & `chart`) and `draki-devtools` so timestamps never panic on `wasm32`.
+- Leaves `window_bounds: None` and `WindowKind::Normal` so GPUI fills the browser `<canvas>` seamlessly.
+
+<Aside type="caution" title="Embed Fonts via Fontsource">
+  `gpui_platform_web` starts with an empty font database. Import fonts in `app/fonts.ts` with `fontsource("@fontsource/geist", ...)` so Draki bundles the TTF assets directly into `embedded_fonts`.
+</Aside>
+
+## Step-by-Step GPUI WASM Build
+
+<Steps>
+
+1. **Configure dual library + binary crate targets in `Cargo.toml`**
+
+   ```toml
+   [lib]
+   crate-type = ["cdylib", "rlib"]
+
+   [[bin]]
+   name = "my-gpui-app"
+   path = "src/main.rs"
+
+   [target.'cfg(target_arch = "wasm32")'.dependencies]
+   wasm-bindgen = "0.2"
+   ```
+
+2. **Add the `wasm_bindgen(start)` entrypoint in `src/lib.rs`**
+
+   ```rust
+   pub mod generated;
+
+   #[cfg(target_arch = "wasm32")]
+   #[wasm_bindgen::prelude::wasm_bindgen(start)]
+   pub fn wasm_main() {
+       generated::App::run();
+   }
+   ```
+
+3. **Run TSX codegen and compile to `wasm32-unknown-unknown`**
+
+   ```bash
+   draki build --codegen-only --config draki.json
+   cargo build --target wasm32-unknown-unknown --profile wasm-release --lib -p my-gpui-app
+   ```
+
+4. **Generate ES module glue with `wasm-bindgen`**
+
+   ```bash
+   wasm-bindgen \
+     --target web \
+     --no-typescript \
+     --out-dir dist/wasm \
+     --out-name app \
+     target/wasm32-unknown-unknown/wasm-release/my_gpui_app.wasm
+   ```
+
+5. **Host or embed inside an `<iframe>`**
+
+   Because `gpui_platform_web` owns a full-document `<canvas>`, hosting each compiled example in its own `index.html` and embedding it inside an `<iframe>` isolates WebGPU/WebGL2 contexts, keyboard focus, and resize observers cleanly.
+
+</Steps>
+
+## Monorepo Script
+
+In the Draki monorepo, rebuild all three live GPUI WASM demos in one command:
+
+```bash
+pnpm build:wasm-examples
+```

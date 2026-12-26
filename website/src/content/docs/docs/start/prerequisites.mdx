@@ -1,0 +1,73 @@
+---
+title: Prerequisites
+description: Required Rust toolchain, Node.js/pnpm setup, platform native libraries, and WebAssembly tools for developing with Draki.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Draki compiles TypeScript views at build time using Node.js and builds native or WebAssembly binaries using Cargo.
+
+## 1. Rust Toolchain
+
+Install Rust via [rustup](https://rustup.rs/). Draki uses Rust **Edition 2024** with `rustfmt` and `clippy`:
+
+```bash
+rustup component add rustfmt clippy
+```
+
+For compiling GPUI or Web engine targets to WebAssembly, add the `wasm32-unknown-unknown` target and install `wasm-bindgen-cli` matching the `wasm-bindgen` version in `Cargo.lock`:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install --locked wasm-bindgen-cli --version 0.2.131
+```
+
+## 2. Node.js & Package Manager
+
+Install **Node.js 22+** and **pnpm** (Draki's monorepo uses `pnpm@12`, while `draki add` auto-detects `pnpm`, `npm`, `yarn`, or `bun` in standalone projects):
+
+```bash
+node --version   # v22+
+pnpm --version
+```
+
+## 3. Platform System Dependencies
+
+<Tabs>
+  <TabItem label="macOS">
+    Install Xcode Command Line Tools for Metal shader compilation and Apple frameworks:
+
+    ```bash
+    xcode-select --install
+    ```
+  </TabItem>
+  <TabItem label="Linux (Ubuntu / Debian)">
+    GPUI and Iced native builds require X11/Wayland, Vulkan, fontconfig, and audio/capture headers:
+
+    ```bash
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends \
+      pkg-config libclang-dev libpipewire-0.3-dev libspa-0.2-dev \
+      libxcb1-dev libxcb-randr0-dev libxcb-res0-dev libxcb-xfixes0-dev \
+      libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+      libfontconfig1-dev libwayland-dev libvulkan-dev libasound2-dev
+    ```
+  </TabItem>
+  <TabItem label="Windows">
+    Install the **Visual Studio Build Tools** with the *Desktop development with C++* workload (MSVC + Windows SDK). For NSIS installer packaging via `draki bundle`, install [NSIS](https://nsis.sourceforge.io/).
+  </TabItem>
+</Tabs>
+
+## 4. Install or Build the Draki CLI
+
+Draki ships a pure-Rust dual binary (`draki` and `cargo-draki`) from `crates/draki-cli`:
+
+```bash
+cargo install --path crates/draki-cli
+draki --version
+draki targets
+```
+
+<Aside type="note">
+  Because `cargo-draki` is installed alongside `draki`, every command can also be invoked as `cargo draki <subcommand>`.
+</Aside>

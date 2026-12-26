@@ -1,0 +1,68 @@
+---
+title: Plugin Architecture & Sync
+description: Learn how DrakiPlugin integrates with AppLifecycle, how draki add / draki sync reconciles Cargo.toml manifests, and how engine & platform guards work.
+---
+
+Draki plugins follow a deterministic, target-checked Rust trait (`draki_runtime::DrakiPlugin`) paired with a zero-scan npm manifest protocol.
+
+## Package Crate Manifest Protocol (`draki add` / `draki sync`)
+
+To avoid scanning all of `node_modules`, `draki add` and `draki sync` inspect **only** Draki-prefixed npm packages:
+
+- Official packages: `@draki/*`
+- Unscoped community packages: `draki-*`
+- Scoped community packages: `@<scope>/draki-*`
+
+Each package declares its supported engines, Rust crates, optional engine-specific crate features, and optional `compilerPlugin` hook inside `package.json`:
+
+```json
+{
+  "name": "@draki/chart",
+  "draki": {
+    "engines": ["iced", "gpui", "tui", "web"],
+    "crates": {
+      "draki-chart": "0.1"
+    },
+    "engineCrates": {
+      "gpui": {
+        "draki-gpui-core": { "version": "0.1", "features": ["chart"] }
+      },
+      "iced": {
+        "draki-iced-core": { "version": "0.1", "features": ["chart"] }
+      }
+    }
+  }
+}
+```
+
+Installing an engine-incompatible package fails fast during `draki sync`.
+
+## The `DrakiPlugin` Trait
+
+Every runtime plugin declares both its supported OS targets (`supported_targets()`) and supported engines (`supported_engines()`):
+
+```rust
+use draki_runtime::{BootContext, DrakiPlugin, EngineKind, GUI_ENGINES, ALL_TARGETS, SystemEvent, TargetPlatform};
+
+pub struct MyPlugin;
+
+impl DrakiPlugin for MyPlugin {
+    fn name(&self) -> &'static str {
+        "my-plugin"
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
+    }
+
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let _ = (ctx, event);
+    }
+}
+```
+
+Register plugins with `.plugin(MyPlugin)` (fails on unsupported target/engine) or `.plugin_if_supported(MyPlugin)` (gracefully skips on unsupported platforms).

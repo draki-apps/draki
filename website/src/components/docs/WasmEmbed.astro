@@ -1,0 +1,21 @@
+---
+import type { GpuiWasmExample } from '../../data/examples';
+import GpuiWasmWorkbench from '../examples/GpuiWasmWorkbench';
+
+interface Props {
+  slug: GpuiWasmExample['slug'];
+  autoStart?: boolean;
+}
+
+const { slug, autoStart = false } = Astro.props;
+---
+
+<div class="my-6">
+  <GpuiWasmWorkbench
+    client:visible
+    baseUrl={import.meta.env.BASE_URL}
+    singleSlug={slug}
+    autoStart={autoStart}
+    compact
+  />
+</div>

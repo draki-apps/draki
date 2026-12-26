@@ -1,0 +1,48 @@
+---
+title: Bundling Overview
+description: Inspect supported targets per engine with draki targets and build native installers or WebAssembly bundles with draki bundle.
+---
+
+Draki includes a built-in pure-Rust packager (`crates/draki-bundler`) exposed via `draki targets` and `draki bundle`.
+
+## Inspecting Supported Targets
+
+```bash
+draki targets
+```
+
+```text
+Engine: gpui (@draki/gpui-core / draki-gpui-core)
+  Capabilities: raw-window-handle=true, wasm-bundle=true
+  - macos    (aarch64-apple-darwin      ) bundles=[app, dmg] default=[app, dmg]
+  - linux    (x86_64-unknown-linux-gnu  ) bundles=[deb, rpm, appimage] default=[deb, appimage]
+  - windows  (x86_64-pc-windows-msvc    ) bundles=[zip, nsis, msi] default=[zip, nsis]
+  - wasm     (wasm32-unknown-unknown    ) bundles=[wasm] default=[wasm]
+```
+
+## Running `draki bundle`
+
+```bash
+# Build default native bundles for the host platform
+draki bundle
+
+# Preview the exact compile & packaging plan without executing
+draki bundle --dry-run
+
+# Build specific formats and emit updater metadata
+draki bundle --bundles app,dmg --updater
+
+# Cross-compile with cross or cargo-xwin
+draki bundle --target x86_64-pc-windows-msvc --runner cargo-xwin --bundles zip,nsis
+
+# Build a static WebAssembly web bundle
+draki bundle --target wasm --bundles wasm
+```
+
+## Plugin Bundle Metadata Merging
+
+Installed plugins contribute OS metadata automatically during `draki bundle`—for example:
+
+- `screenshot` adds `NSScreenCaptureUsageDescription` to macOS `Info.plist`.
+- `deep-link` registers custom URL schemes on macOS (`CFBundleURLTypes`), Windows registry entries, and Linux `.desktop` `x-scheme-handler/*` MIME types.
+- `notification` and `global-hotkey` merge required platform permissions cleanly.
