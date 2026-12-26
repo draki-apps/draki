@@ -9,5 +9,6 @@ draki-runtime = { path = "../draki-runtime" }
 aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 base64 = "0.22"
 flume = { version = "0.12", default-features = false }
+png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

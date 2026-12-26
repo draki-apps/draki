@@ -950,6 +950,8 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(!code.includes("apply_devtools_style"));
     assert.ok(!code.includes("devtools_hub"));
     assert.ok(!code.includes("start_devtools_poller"));
+    assert.ok(!code.includes("wrap_root_with_recorder"));
+    assert.ok(!code.includes("sync_recorder"));
   });
 
   test("devtools: true instruments manifest, GpuiDevTools bridge, command poller, action log, and loop-safe node IDs", () => {
@@ -1108,7 +1110,13 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("fn start_devtools_poller("));
     assert.ok(code.includes("std::time::Duration::from_millis(50)"));
     assert.ok(code.includes("app.devtools.hub().drain_commands()"));
+    assert.ok(code.includes("app.devtools.sync_recorder(&app.last_title)"));
     assert.ok(code.includes("draki_gpui_core::devtools::map_command(cmd)"));
+    assert.ok(
+      code.includes(
+        "draki_gpui_core::recorder::wrap_root_with_recorder(root_el, std::sync::Arc::clone(self.devtools.hub()))",
+      ),
+    );
     assert.ok(code.includes("std::time::Instant::now()"));
     assert.ok(code.includes("self.devtools.hub().record_action("));
     assert.ok(code.includes("self.devtools.hub().update_router("));

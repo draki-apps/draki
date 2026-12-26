@@ -71,12 +71,16 @@ impl IcedDevTools {
     }
 
     /// Returns a 60ms polling [`iced::Subscription`] that triggers `make()` while the embedded
-    /// DevTools server is active, or [`iced::Subscription::none()`] when inactive.
+    /// DevTools server, test recorder, or live pointer overlay is active, or
+    /// [`iced::Subscription::none()`] when all are inactive.
     ///
     /// Uses a bounded single-slot channel without requiring `iced/tokio` or `iced/smol`, and
     /// terminates its background ticker immediately when the subscription drops.
     pub fn poll_subscription<M: Send + 'static>(&self, make: fn() -> M) -> iced::Subscription<M> {
-        if !self.is_server_active() {
+        if !self.is_server_active()
+            && !self.hub.is_recording()
+            && !self.hub.is_overlay_enabled()
+        {
             return iced::Subscription::none();
         }
         let key = TickSubKey {
@@ -129,7 +133,12 @@ pub fn map_command(cmd: DevToolsCommand) -> IcedDevToolsPoll {
         | DevToolsCommand::AnimReplay
         | DevToolsCommand::AnimReset
         | DevToolsCommand::ChartSetOverride { .. }
-        | DevToolsCommand::ChartClearOverride { .. } => IcedDevToolsPoll::Refresh,
+        | DevToolsCommand::ChartClearOverride { .. }
+        | DevToolsCommand::RecordStart { .. }
+        | DevToolsCommand::RecordStop
+        | DevToolsCommand::RecordClear
+        | DevToolsCommand::RecordToggleOverlay { .. }
+        | DevToolsCommand::RecordExport { .. } => IcedDevToolsPoll::Refresh,
     }
 }
 
@@ -457,6 +466,33 @@ mod tests {
         );
         assert_eq!(
             map_command(DevToolsCommand::ChartClearOverride { chart_id: None }),
+            IcedDevToolsPoll::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordStart {
+                fps: Some(30),
+                show_overlay: Some(true),
+            }),
+            IcedDevToolsPoll::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordStop),
+            IcedDevToolsPoll::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordClear),
+            IcedDevToolsPoll::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordToggleOverlay { enabled: false }),
+            IcedDevToolsPoll::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordExport {
+                format: "mp4".into(),
+                path: None,
+                draw_cursor: Some(true),
+            }),
             IcedDevToolsPoll::Refresh
         );
     }

@@ -8,6 +8,8 @@ use draki_runtime::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::recorder::RecorderStatusSnapshot;
+
 /// Snapshot of the active router state, history stack, and matched layout/slot topology.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterSnapshot {
@@ -259,6 +261,8 @@ pub struct DevToolsSnapshot {
     pub anim_debug: AnimDebugSnapshot,
     pub live_charts: Vec<LiveChartSnapshot>,
     pub chart_overrides: BTreeMap<String, ChartOverride>,
+    #[serde(default)]
+    pub recorder: RecorderStatusSnapshot,
 }
 
 /// Commands accepted over `POST /api/command` or WebSocket text frames.
@@ -319,6 +323,24 @@ pub enum DevToolsCommand {
         #[serde(default)]
         chart_id: Option<String>,
     },
+    RecordStart {
+        #[serde(default)]
+        fps: Option<u32>,
+        #[serde(default)]
+        show_overlay: Option<bool>,
+    },
+    RecordStop,
+    RecordClear,
+    RecordToggleOverlay {
+        enabled: bool,
+    },
+    RecordExport {
+        format: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        draw_cursor: Option<bool>,
+    },
 }
 
 #[cfg(test)]
@@ -358,6 +380,44 @@ mod tests {
         let scrub: DevToolsCommand =
             serde_json::from_str(r#"{"type":"anim_set_scrub","secs":1.25}"#).expect("parse scrub");
         assert_eq!(scrub, DevToolsCommand::AnimSetScrub { secs: Some(1.25) });
+
+        let rec_start: DevToolsCommand =
+            serde_json::from_str(r#"{"type":"record_start","fps":30}"#).expect("parse rec start");
+        assert_eq!(
+            rec_start,
+            DevToolsCommand::RecordStart {
+                fps: Some(30),
+                show_overlay: None
+            }
+        );
+
+        let rec_export: DevToolsCommand =
+            serde_json::from_str(r#"{"type":"record_export","format":"mp4"}"#)
+                .expect("parse rec export");
+        assert_eq!(
+            rec_export,
+            DevToolsCommand::RecordExport {
+                format: "mp4".into(),
+                path: None,
+                draw_cursor: None
+            }
+        );
+
+        for variant in [
+            DevToolsCommand::RecordStop,
+            DevToolsCommand::RecordClear,
+            DevToolsCommand::RecordToggleOverlay { enabled: true },
+            DevToolsCommand::RecordStart {
+                fps: Some(15),
+                show_overlay: Some(false),
+            },
+        ] {
+            let wire = serde_json::to_string(&variant).expect("serialize cmd");
+            let parsed: DevToolsCommand = serde_json::from_str(&wire).expect("deserialize cmd");
+            assert_eq!(parsed, variant);
+        }
+
+        assert!(serde_json::from_str::<DevToolsCommand>(r#"{"type":"unknown_cmd"}"#).is_err());
     }
 
     #[test]

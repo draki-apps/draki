@@ -12,6 +12,7 @@ motion = ["dep:draki-motion"]
 [dependencies]
 draki-devtools = { path = "../draki-devtools" }
 draki-motion = { path = "../draki-motion", optional = true }
+draki-plugin-screenshot = { path = "../../plugins/draki-plugin-screenshot" }
 draki-runtime = { path = "../draki-runtime" }
 gpui = "=0.3.0"
 gpui-component = "1.1"

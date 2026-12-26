@@ -658,6 +658,243 @@ details.state-box pre {
   gap: 8px;
 }
 .section-hdr:first-child { margin-top: 0; }
+
+/* Recorder Tab */
+.rec-dot {
+  display: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
+  flex-shrink: 0;
+}
+.rec-dot.live {
+  display: inline-block;
+  animation: rec-pulse 1.1s ease-in-out infinite;
+}
+@keyframes rec-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.85); }
+}
+
+.rec-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.rec-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rec-toolbar select {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 7px;
+  color: var(--text-0);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+button.recording-live {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(248, 113, 113, 0.7);
+  color: #fecaca;
+}
+button.recording-live:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.34);
+}
+
+.rec-toast {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 11.5px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.rec-toast.show { display: flex; }
+.rec-toast.ok {
+  background: rgba(52, 211, 153, 0.1);
+  color: #a7f3d0;
+  border-bottom-color: rgba(52, 211, 153, 0.3);
+}
+.rec-toast.err {
+  background: rgba(251, 113, 133, 0.12);
+  color: #fecdd3;
+  border-bottom-color: rgba(251, 113, 133, 0.35);
+}
+.rec-toast.info {
+  background: rgba(56, 189, 248, 0.1);
+  color: #bae6fd;
+  border-bottom-color: rgba(56, 189, 248, 0.3);
+}
+
+.rec-stage-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-0);
+}
+.rec-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background-image:
+    linear-gradient(45deg, #111622 25%, transparent 25%),
+    linear-gradient(-45deg, #111622 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #111622 75%),
+    linear-gradient(-45deg, transparent 75%, #111622 75%);
+  background-size: 18px 18px;
+  background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+  overflow: hidden;
+}
+#rec-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #090c12;
+}
+.rec-empty-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--text-2);
+  pointer-events: none;
+  text-align: center;
+  padding: 20px;
+}
+
+.rec-transport {
+  padding: 9px 12px 11px;
+  background: var(--bg-1);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.rec-transport-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rec-scrubber {
+  position: relative;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+}
+.rec-scrubber-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  overflow: visible;
+}
+.rec-scrubber-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(14, 165, 233, 0.7), var(--accent));
+  pointer-events: none;
+}
+.rec-scrubber-markers {
+  position: absolute;
+  inset: -4px 0;
+  pointer-events: none;
+}
+.rec-marker {
+  position: absolute;
+  top: 0;
+  width: 3px;
+  height: 12px;
+  border-radius: 2px;
+  transform: translateX(-50%);
+  opacity: 0.9;
+}
+.rec-marker.click { background: var(--accent); }
+.rec-marker.route { background: var(--purple); }
+.rec-marker.action { background: var(--amber); }
+.rec-scrubber-thumb {
+  position: absolute;
+  top: 50%;
+  left: 0%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #f8fafc;
+  border: 2px solid var(--accent);
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.7);
+  pointer-events: none;
+}
+
+.rec-event-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  font-size: 11.5px;
+  margin-bottom: 3px;
+  background: rgba(255, 255, 255, 0.015);
+}
+.rec-event-row:hover {
+  background: var(--bg-2);
+  border-color: var(--border);
+}
+.rec-event-row.active {
+  background: var(--bg-active);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+.rec-ev-badge {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+.rec-ev-click { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+.rec-ev-key { background: rgba(52, 211, 153, 0.15); color: #6ee7b7; }
+.rec-ev-route { background: rgba(192, 132, 252, 0.18); color: #e9d5ff; }
+.rec-ev-action { background: rgba(251, 191, 36, 0.16); color: #fde68a; }
+.rec-ev-scroll { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; }
 </style>
 </head>
 <body>
@@ -694,6 +931,7 @@ details.state-box pre {
     <button class="tab" data-tab="charts">Charts <span class="tab-badge" id="badge-charts">0</span></button>
     <button class="tab" data-tab="state">State &amp; Actions <span class="tab-badge" id="badge-actions">0</span></button>
     <button class="tab" data-tab="perf">Performance <span class="tab-badge" id="badge-perf">0µs</span></button>
+    <button class="tab" data-tab="recorder"><span class="rec-dot" id="rec-tab-dot"></span>Recorder <span class="tab-badge" id="badge-recorder">0</span></button>
   </nav>
 
   <!-- Panels -->
@@ -834,6 +1072,97 @@ details.state-box pre {
         <div class="card" id="perf-layout-card"></div>
       </div>
     </section>
+
+    <!-- 7. Recorder & Trace Viewer -->
+    <section class="panel" id="panel-recorder">
+      <div class="rec-toolbar">
+        <div class="rec-toolbar-group">
+          <button class="primary" id="btn-rec-toggle">
+            <span class="rec-dot" id="rec-btn-dot"></span>
+            <span id="rec-toggle-label">Start Recording</span>
+          </button>
+          <select id="rec-fps-select" title="Capture FPS">
+            <option value="5">5 FPS</option>
+            <option value="10">10 FPS</option>
+            <option value="15" selected>15 FPS</option>
+            <option value="30">30 FPS</option>
+          </select>
+          <button id="btn-rec-overlay" title="Toggle live mouse trail &amp; click ripple overlay in the app window">Live Window Overlay</button>
+          <button class="danger" id="btn-rec-clear" title="Clear recorded frames and events">Clear</button>
+          <span class="pill mono" id="rec-live-metrics">00:00.0 · 0f · 0 clicks · 0 ev</span>
+        </div>
+        <div class="rec-toolbar-group">
+          <button id="btn-rec-load" title="Fetch current recording from /api/trace">Load Current Trace</button>
+          <button id="btn-rec-import" title="Import a saved .draki-trace.json file">Import Trace</button>
+          <input type="file" id="rec-import-file" accept=".json,.draki-trace.json" style="display:none" />
+          <button id="btn-rec-download-json" title="Download trace as .draki-trace.json">Download Trace</button>
+          <button id="btn-rec-export-webm" title="Render &amp; download WebM video in browser via Canvas MediaRecorder">Export WebM</button>
+          <button id="btn-rec-export-mp4" title="Export MP4 via server FFmpeg">Export MP4</button>
+          <button id="btn-rec-export-gif" title="Export GIF via server FFmpeg">Export GIF</button>
+        </div>
+      </div>
+      <div class="rec-toast" id="rec-toast">
+        <span id="rec-toast-msg" class="mono"></span>
+        <button class="sm ghost" id="btn-rec-toast-close">✕</button>
+      </div>
+      <div class="split">
+        <div class="pane pane-left">
+          <div class="rec-stage-wrap">
+            <div class="rec-stage" id="rec-stage">
+              <canvas id="rec-canvas"></canvas>
+              <div class="rec-empty-overlay" id="rec-empty">
+                <div style="font-size:14px;font-weight:600;color:var(--text-1)">No Trace Loaded</div>
+                <div>Click <strong>Start Recording</strong> to capture frames &amp; input events, or click <strong>Load Current Trace</strong> / <strong>Import Trace</strong>.</div>
+              </div>
+            </div>
+            <div class="rec-transport">
+              <div class="rec-scrubber" id="rec-scrubber" title="Click or drag to scrub timeline">
+                <div class="rec-scrubber-track">
+                  <div class="rec-scrubber-fill" id="rec-scrubber-fill"></div>
+                  <div class="rec-scrubber-markers" id="rec-scrubber-markers"></div>
+                  <div class="rec-scrubber-thumb" id="rec-scrubber-thumb"></div>
+                </div>
+              </div>
+              <div class="rec-transport-row">
+                <div class="rec-toolbar-group">
+                  <button class="primary sm" id="btn-rec-play">▶ Play</button>
+                  <button class="sm" id="btn-rec-prev" title="Previous frame">⏮</button>
+                  <button class="sm" id="btn-rec-next" title="Next frame">⏭</button>
+                  <div class="seg-group" id="rec-speed-group">
+                    <button data-rec-speed="0.25">0.25x</button>
+                    <button data-rec-speed="0.5">0.5x</button>
+                    <button class="active" data-rec-speed="1">1x</button>
+                    <button data-rec-speed="2">2x</button>
+                  </div>
+                  <label class="toggle-chip" style="padding:2px 7px">
+                    <input type="checkbox" id="chk-rec-replay-cursor" checked />
+                    <span>Cursor &amp; Trail</span>
+                  </label>
+                </div>
+                <div class="rec-toolbar-group">
+                  <span class="pill route-pill" id="rec-frame-route" style="cursor:default">/</span>
+                  <span class="dim mono" id="rec-frame-counter">Frame 0/0</span>
+                  <span class="mono" id="rec-time-readout">00:00.00 / 00:00.00</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="pane pane-right">
+          <div class="pane-header" style="flex-wrap:wrap">
+            <span class="pane-title">Trace Events &amp; Actions</span>
+            <div class="seg-group" id="rec-event-filters">
+              <button class="active" data-rec-filter="all">All</button>
+              <button data-rec-filter="clicks">Clicks</button>
+              <button data-rec-filter="keys">Keys</button>
+              <button data-rec-filter="routes">Routes</button>
+              <button data-rec-filter="actions">Actions</button>
+            </div>
+          </div>
+          <div class="scroll-tight" id="rec-event-list"></div>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
 
@@ -861,6 +1190,24 @@ details.state-box pre {
     manifestCacheKey: "",
     normalizedTree: [],
     nodeMap: new Map(),
+    rec: {
+      trace: null,
+      frameImages: new Map(),
+      timelineItems: [],
+      markers: [],
+      playing: false,
+      playheadMs: 0,
+      durationMs: 0,
+      speed: 1,
+      filter: "all",
+      drawCursor: true,
+      rafId: null,
+      lastTickTs: 0,
+      scrubbing: false,
+      wasRecording: false,
+      exportingWebm: false,
+      activeItemIdx: -1,
+    },
   };
 
   function esc(val) {
@@ -1251,6 +1598,19 @@ details.state-box pre {
     document.getElementById("badge-charts").textContent = String(charts.length);
     document.getElementById("badge-actions").textContent = String(snap.actions?.length || 0);
     document.getElementById("badge-perf").textContent = fmtUs(snap.perf?.avg_us || 0);
+
+    const rec = snap.recorder || {};
+    const recDot = document.getElementById("rec-tab-dot");
+    recDot.classList.toggle("live", Boolean(rec.recording));
+    document.getElementById("badge-recorder").textContent = rec.recording
+      ? `REC ${rec.frame_count || 0}`
+      : String(rec.frame_count || 0);
+
+    // Auto-load captured trace as soon as a live recording transitions from recording -> stopped.
+    if (state.rec.wasRecording && !rec.recording && ((rec.frame_count || 0) > 0 || (rec.event_count || 0) > 0)) {
+      loadCurrentTrace(false);
+    }
+    state.rec.wasRecording = Boolean(rec.recording);
   }
 
   function renderActiveTab(snap) {
@@ -1262,6 +1622,7 @@ details.state-box pre {
       case "charts": renderChartsTab(snap); break;
       case "state": renderStateTab(snap); break;
       case "perf": renderPerfTab(snap); break;
+      case "recorder": renderRecorderTab(snap); break;
     }
   }
 
@@ -1915,6 +2276,684 @@ details.state-box pre {
     `;
   }
 
+  // ----- Tab 7: Recorder & Playwright-Style Trace Viewer -----
+  const REC_TRAIL_MS = 500;
+  const REC_RIPPLE_MS = 650;
+  const REC_KEY_MS = 1400;
+
+  function fmtClockMs(ms, showHundredths = true) {
+    const safe = Math.max(0, Number(ms) || 0);
+    const totalSecs = Math.floor(safe / 1000);
+    const mins = Math.floor(totalSecs / 60);
+    const secs = totalSecs % 60;
+    const mm = String(mins).padStart(2, "0");
+    const ss = String(secs).padStart(2, "0");
+    if (showHundredths) {
+      const cc = String(Math.floor((safe % 1000) / 10)).padStart(2, "0");
+      return `${mm}:${ss}.${cc}`;
+    }
+    const tenths = Math.floor((safe % 1000) / 100);
+    return `${mm}:${ss}.${tenths}`;
+  }
+
+  function showRecToast(kind, message) {
+    const toast = document.getElementById("rec-toast");
+    const msg = document.getElementById("rec-toast-msg");
+    toast.className = `rec-toast show ${kind}`;
+    msg.textContent = message;
+  }
+
+  function hideRecToast() {
+    const toast = document.getElementById("rec-toast");
+    toast.className = "rec-toast";
+  }
+
+  function formatKeyCombo(key, modifiers) {
+    const k = String(key || "").trim();
+    if (!k) return "";
+    const mods = Array.isArray(modifiers) ? modifiers.filter((m) => m && m.toLowerCase() !== k.toLowerCase()) : [];
+    return mods.length ? `${mods.join("+")}+${k}` : k;
+  }
+
+  function buildTraceTimelineIndex(trace) {
+    const items = [];
+    const markers = [];
+    const events = Array.isArray(trace?.events) ? trace.events : [];
+    const actions = Array.isArray(trace?.actions) ? trace.actions : [];
+    const frames = Array.isArray(trace?.frames) ? trace.frames : [];
+
+    let lastRoute = frames[0]?.route || events[0]?.route || "/";
+
+    events.forEach((ev, idx) => {
+      const t = Number(ev.t_ms) || 0;
+      const route = ev.route || lastRoute;
+      if (route !== lastRoute) {
+        items.push({
+          id: `rt-ev-${idx}`,
+          t_ms: t,
+          category: "routes",
+          badge: "ROUTE",
+          badgeCls: "rec-ev-route",
+          summary: `${lastRoute} → ${route}`,
+          detail: "",
+        });
+        markers.push({ t_ms: t, kind: "route" });
+        lastRoute = route;
+      }
+
+      if (ev.kind === "pointer_down") {
+        const btn = ev.button || "left";
+        const cidx = ev.click_index ? `#${ev.click_index}` : "";
+        items.push({
+          id: `clk-${idx}`,
+          t_ms: t,
+          category: "clicks",
+          badge: `CLICK ${cidx}`.trim(),
+          badgeCls: "rec-ev-click",
+          summary: `${btn} (${Math.round(ev.x || 0)}, ${Math.round(ev.y || 0)})`,
+          detail: ev.target_node ? `#${ev.target_node}` : route,
+        });
+        markers.push({ t_ms: t, kind: "click" });
+      } else if (ev.kind === "key_down") {
+        const combo = formatKeyCombo(ev.key, ev.modifiers);
+        items.push({
+          id: `key-${idx}`,
+          t_ms: t,
+          category: "keys",
+          badge: "KEY",
+          badgeCls: "rec-ev-key",
+          summary: combo || String(ev.key || ""),
+          detail: route,
+        });
+      } else if (ev.kind === "pointer_scroll") {
+        items.push({
+          id: `scr-${idx}`,
+          t_ms: t,
+          category: "clicks",
+          badge: "SCROLL",
+          badgeCls: "rec-ev-scroll",
+          summary: `Δ(${fmtNum(ev.dx || 0, 1)}, ${fmtNum(ev.dy || 0, 1)})`,
+          detail: route,
+        });
+      }
+    });
+
+    actions.forEach((act, idx) => {
+      let t = Number(act.timestamp_ms) || 0;
+      if (t > 1e12) t = 0;
+      const isRoute = act.kind === "router" || act.route_before !== act.route_after;
+      items.push({
+        id: `act-${idx}`,
+        t_ms: t,
+        category: isRoute ? "routes" : "actions",
+        badge: isRoute ? "ROUTE" : "ACTION",
+        badgeCls: isRoute ? "rec-ev-route" : "rec-ev-action",
+        summary: isRoute
+          ? `${act.label || "navigate"} (${act.route_before || "/"} → ${act.route_after || "/"})`
+          : String(act.label || act.kind || "action"),
+        detail: act.duration_us ? fmtUs(act.duration_us) : "",
+      });
+      markers.push({ t_ms: t, kind: isRoute ? "route" : "action" });
+    });
+
+    items.sort((a, b) => a.t_ms - b.t_ms);
+    markers.sort((a, b) => a.t_ms - b.t_ms);
+    return { items, markers };
+  }
+
+  function loadTraceIntoViewer(trace) {
+    stopRecPlayback();
+    const frames = Array.isArray(trace?.frames) ? trace.frames : [];
+    const events = Array.isArray(trace?.events) ? trace.events : [];
+    const maxFrameT = frames.length ? Number(frames[frames.length - 1].t_ms) || 0 : 0;
+    const maxEventT = events.length ? Number(events[events.length - 1].t_ms) || 0 : 0;
+    const durationMs = Math.max(Number(trace?.duration_ms) || 0, maxFrameT, maxEventT);
+
+    const { items, markers } = buildTraceTimelineIndex(trace);
+    state.rec.trace = trace;
+    state.rec.durationMs = durationMs;
+    state.rec.playheadMs = 0;
+    state.rec.timelineItems = items;
+    state.rec.markers = markers;
+    state.rec.frameImages = new Map();
+    state.rec.activeItemIdx = -1;
+
+    // Preload frame PNGs asynchronously so scrubbing stays responsive.
+    frames.forEach((f) => {
+      if (!f.png_base64) return;
+      const img = new Image();
+      img.onload = () => {
+        if (state.activeTab === "recorder") drawRecorderFrame();
+      };
+      img.src = `data:image/png;base64,${f.png_base64}`;
+      state.rec.frameImages.set(f.seq, img);
+    });
+
+    renderRecorderMarkers();
+    renderRecorderSidebar();
+    updateRecorderTransportUi();
+    drawRecorderFrame();
+  }
+
+  async function loadCurrentTrace(showNotice = true) {
+    try {
+      const res = await fetch("/api/trace", { cache: "no-store" });
+      if (!res.ok) {
+        if (showNotice) showRecToast("err", `Failed to fetch trace (${res.status})`);
+        return;
+      }
+      const trace = await res.json();
+      loadTraceIntoViewer(trace);
+      if (showNotice) {
+        showRecToast(
+          "info",
+          `Loaded trace: ${(trace.frames || []).length} frames, ${(trace.events || []).length} events (${fmtClockMs(state.rec.durationMs, false)})`
+        );
+      }
+    } catch (err) {
+      if (showNotice) showRecToast("err", `Error fetching trace: ${err.message || err}`);
+    }
+  }
+
+  function buildOverlayAtTimeJs(events, tMs) {
+    let cursor = null;
+    const trail = [];
+    const ripples = [];
+    const keys = [];
+
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const et = Number(ev.t_ms) || 0;
+      if (et > tMs) continue;
+      const age = tMs - et;
+      if (ev.kind === "pointer_move") {
+        cursor = [ev.x, ev.y];
+        if (age <= REC_TRAIL_MS) trail.push({ x: ev.x, y: ev.y, age });
+      } else if (ev.kind === "pointer_down") {
+        cursor = [ev.x, ev.y];
+        if (age <= REC_TRAIL_MS) trail.push({ x: ev.x, y: ev.y, age });
+        if (age <= REC_RIPPLE_MS) {
+          ripples.push({
+            x: ev.x,
+            y: ev.y,
+            button: ev.button || "left",
+            click_index: ev.click_index || 0,
+            age,
+          });
+        }
+      } else if (ev.kind === "pointer_up" || ev.kind === "pointer_scroll") {
+        cursor = [ev.x, ev.y];
+      } else if (ev.kind === "key_down" && age <= REC_KEY_MS) {
+        const label = formatKeyCombo(ev.key, ev.modifiers);
+        if (label) keys.push({ label, age });
+      }
+    }
+    return {
+      cursor,
+      trail: trail.slice(-64),
+      ripples: ripples.slice(-16),
+      keys: keys.slice(-6),
+    };
+  }
+
+  function findActiveFrameIndex(frames, tMs) {
+    if (!frames || !frames.length) return -1;
+    let lo = 0;
+    let hi = frames.length - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if ((Number(frames[mid].t_ms) || 0) <= tMs) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  }
+
+  function renderTraceToCanvas(canvas, trace, tMs, drawCursorOverlay, forceLogicalSize = null) {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return { frameIdx: -1, frame: null };
+
+    const dpr = forceLogicalSize ? 1 : (window.devicePixelRatio || 1);
+    const cssW = forceLogicalSize ? forceLogicalSize.width : (canvas.clientWidth || 640);
+    const cssH = forceLogicalSize ? forceLogicalSize.height : (canvas.clientHeight || 360);
+    const targetW = Math.max(1, Math.round(cssW * dpr));
+    const targetH = Math.max(1, Math.round(cssH * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#090c12";
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const frames = Array.isArray(trace?.frames) ? trace.frames : [];
+    const events = Array.isArray(trace?.events) ? trace.events : [];
+    const frameIdx = findActiveFrameIndex(frames, tMs);
+    const frame = frameIdx >= 0 ? frames[frameIdx] : null;
+
+    const srcW = frame?.width || trace?.viewport?.[0] || cssW;
+    const srcH = frame?.height || trace?.viewport?.[1] || cssH;
+    const scale = Math.min(cssW / Math.max(1, srcW), cssH / Math.max(1, srcH));
+    const drawW = srcW * scale;
+    const drawH = srcH * scale;
+    const offX = (cssW - drawW) * 0.5;
+    const offY = (cssH - drawH) * 0.5;
+
+    if (frame) {
+      const img = state.rec.frameImages.get(frame.seq);
+      if (img && img.complete && img.naturalWidth > 0) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(img, offX, offY, drawW, drawH);
+      } else {
+        ctx.fillStyle = "#131722";
+        ctx.fillRect(offX, offY, drawW, drawH);
+      }
+    } else if (events.length) {
+      ctx.fillStyle = "#131722";
+      ctx.fillRect(offX, offY, drawW, drawH);
+      ctx.strokeStyle = "#252c3d";
+      ctx.strokeRect(offX + 0.5, offY + 0.5, drawW - 1, drawH - 1);
+    }
+
+    if (drawCursorOverlay && events.length) {
+      const ov = buildOverlayAtTimeJs(events, tMs);
+      const mapX = (x) => offX + x * scale;
+      const mapY = (y) => offY + y * scale;
+
+      // 1. Fading cyan mouse trail polyline
+      if (ov.trail.length >= 2) {
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        for (let i = 1; i < ov.trail.length; i++) {
+          const p0 = ov.trail[i - 1];
+          const p1 = ov.trail[i];
+          const avgAge = (p0.age + p1.age) * 0.5;
+          const life = Math.max(0, 1 - avgAge / REC_TRAIL_MS);
+          const alpha = life * life * 0.85;
+          if (alpha <= 0.01) continue;
+          ctx.beginPath();
+          ctx.moveTo(mapX(p0.x), mapY(p0.y));
+          ctx.lineTo(mapX(p1.x), mapY(p1.y));
+          ctx.strokeStyle = `rgba(56, 189, 248, ${alpha.toFixed(3)})`;
+          ctx.lineWidth = Math.max(1.2, 3 * (0.45 + 0.55 * life));
+          ctx.stroke();
+        }
+      }
+
+      // 2. Expanding color-coded click ripples + click index badge
+      ov.ripples.forEach((r) => {
+        const p = Math.min(1, Math.max(0, r.age / REC_RIPPLE_MS));
+        const eased = 1 - Math.pow(1 - p, 3);
+        const rgb = r.button === "right"
+          ? "245, 158, 11"
+          : (r.button === "middle" ? "167, 139, 250" : (r.button === "other" ? "52, 211, 153" : "56, 189, 248"));
+        const cx = mapX(r.x);
+        const cy = mapY(r.y);
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, (6 + 26 * eased) * Math.max(0.65, scale), 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(${rgb}, ${(0.9 * (1 - p)).toFixed(3)})`;
+        ctx.lineWidth = Math.max(1.4, 2.5 * (1 - 0.35 * p));
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(2, 4.5 * (1 - 0.5 * p)), 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(${rgb}, ${(0.95 * (1 - p)).toFixed(3)})`;
+        ctx.fill();
+
+        if (r.click_index > 0 && p < 0.85) {
+          const badgeAlpha = Math.min(1, (1 - p) * 1.4);
+          const text = `#${r.click_index}`;
+          ctx.font = "700 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+          const tw = ctx.measureText(text).width + 8;
+          const bx = cx + 10;
+          const by = cy - 18;
+          ctx.fillStyle = `rgba(13, 16, 22, ${(0.88 * badgeAlpha).toFixed(3)})`;
+          ctx.strokeStyle = `rgba(${rgb}, ${(0.85 * badgeAlpha).toFixed(3)})`;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, tw, 15, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = `rgba(248, 250, 252, ${badgeAlpha.toFixed(3)})`;
+          ctx.fillText(text, bx + 4, by + 11);
+        }
+      });
+
+      // 3. Crisp pointer cursor triangle with dark outline + subtle cyan halo
+      if (ov.cursor) {
+        const cx = mapX(ov.cursor[0]);
+        const cy = mapY(ov.cursor[1]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, 10.5, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + 1, cy + 16);
+        ctx.lineTo(cx + 5.2, cy + 12.2);
+        ctx.lineTo(cx + 12, cy + 11);
+        ctx.closePath();
+        ctx.fillStyle = "#f8fafc";
+        ctx.strokeStyle = "#0f172a";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fill();
+      }
+
+      // 4. Keypress HUD pill in bottom-right of rendered frame
+      if (ov.keys.length) {
+        ctx.font = "600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        let rightX = offX + drawW - 12;
+        const pillY = offY + drawH - 32;
+        for (let i = ov.keys.length - 1; i >= 0; i--) {
+          const k = ov.keys[i];
+          const alpha = Math.max(0, 1 - k.age / REC_KEY_MS);
+          if (alpha <= 0.05) continue;
+          const tw = ctx.measureText(k.label).width + 14;
+          rightX -= tw;
+          ctx.fillStyle = `rgba(19, 23, 34, ${(0.9 * alpha).toFixed(3)})`;
+          ctx.strokeStyle = `rgba(56, 189, 248, ${(0.65 * alpha).toFixed(3)})`;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(rightX, pillY, tw, 22, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = `rgba(237, 242, 247, ${alpha.toFixed(3)})`;
+          ctx.fillText(k.label, rightX + 7, pillY + 15);
+          rightX -= 6;
+        }
+      }
+    }
+
+    ctx.restore();
+    return { frameIdx, frame };
+  }
+
+  function drawRecorderFrame() {
+    const canvas = document.getElementById("rec-canvas");
+    const emptyEl = document.getElementById("rec-empty");
+    const trace = state.rec.trace;
+    const hasContent = Boolean(trace && ((trace.frames && trace.frames.length) || (trace.events && trace.events.length)));
+    emptyEl.style.display = hasContent ? "none" : "flex";
+
+    const { frameIdx, frame } = renderTraceToCanvas(
+      canvas,
+      trace,
+      state.rec.playheadMs,
+      state.rec.drawCursor
+    );
+
+    const totalFrames = trace?.frames?.length || 0;
+    document.getElementById("rec-frame-counter").textContent =
+      totalFrames ? `Frame ${frameIdx + 1}/${totalFrames}` : "Frame 0/0";
+    document.getElementById("rec-frame-route").textContent =
+      frame?.route || state.snapshot?.router?.current_url || "/";
+  }
+
+  function renderRecorderMarkers() {
+    const container = document.getElementById("rec-scrubber-markers");
+    const dur = Math.max(1, state.rec.durationMs);
+    container.innerHTML = state.rec.markers
+      .map((m) => {
+        const pct = Math.min(100, Math.max(0, (m.t_ms / dur) * 100));
+        return `<span class="rec-marker ${m.kind}" style="left:${pct.toFixed(2)}%"></span>`;
+      })
+      .join("");
+  }
+
+  function renderRecorderSidebar() {
+    const listEl = document.getElementById("rec-event-list");
+    const filtered = state.rec.timelineItems.filter((item) => {
+      if (state.rec.filter === "all") return true;
+      return item.category === state.rec.filter;
+    });
+
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="empty">No matching recorded events yet.</div>`;
+      return;
+    }
+
+    let activeIdx = -1;
+    for (let i = 0; i < filtered.length; i++) {
+      if (filtered[i].t_ms <= state.rec.playheadMs) activeIdx = i;
+    }
+    state.rec.activeItemIdx = activeIdx;
+
+    listEl.innerHTML = filtered
+      .map((item, idx) => `
+        <div class="rec-event-row${idx === activeIdx ? " active" : ""}" data-jump-ms="${item.t_ms}">
+          <span class="mono dim" style="min-width:54px">+${(item.t_ms / 1000).toFixed(2)}s</span>
+          <span class="rec-ev-badge ${item.badgeCls}">${esc(item.badge)}</span>
+          <span class="mono" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(item.summary)}</span>
+          ${item.detail ? `<span class="dim mono" style="font-size:10.5px;flex-shrink:0">${esc(item.detail)}</span>` : ""}
+        </div>`)
+      .join("");
+  }
+
+  function syncActiveSidebarHighlight() {
+    const listEl = document.getElementById("rec-event-list");
+    const rows = listEl.querySelectorAll(".rec-event-row");
+    if (!rows.length) return;
+    let best = -1;
+    rows.forEach((row, idx) => {
+      const t = Number(row.dataset.jumpMs) || 0;
+      if (t <= state.rec.playheadMs) best = idx;
+    });
+    if (best !== state.rec.activeItemIdx) {
+      if (state.rec.activeItemIdx >= 0 && rows[state.rec.activeItemIdx]) {
+        rows[state.rec.activeItemIdx].classList.remove("active");
+      }
+      if (best >= 0 && rows[best]) {
+        rows[best].classList.add("active");
+      }
+      state.rec.activeItemIdx = best;
+    }
+  }
+
+  function updateRecorderTransportUi() {
+    const dur = state.rec.durationMs;
+    const pct = dur > 0 ? Math.min(100, Math.max(0, (state.rec.playheadMs / dur) * 100)) : 0;
+    document.getElementById("rec-scrubber-fill").style.width = `${pct.toFixed(2)}%`;
+    document.getElementById("rec-scrubber-thumb").style.left = `${pct.toFixed(2)}%`;
+    document.getElementById("rec-time-readout").textContent =
+      `${fmtClockMs(state.rec.playheadMs)} / ${fmtClockMs(dur)}`;
+    const playBtn = document.getElementById("btn-rec-play");
+    playBtn.textContent = state.rec.playing ? "⏸ Pause" : "▶ Play";
+    playBtn.classList.toggle("active", state.rec.playing);
+  }
+
+  function stopRecPlayback() {
+    state.rec.playing = false;
+    if (state.rec.rafId !== null) {
+      cancelAnimationFrame(state.rec.rafId);
+      state.rec.rafId = null;
+    }
+    updateRecorderTransportUi();
+  }
+
+  function startRecPlayback() {
+    if (!state.rec.trace || state.rec.durationMs <= 0) return;
+    if (state.rec.playheadMs >= state.rec.durationMs) {
+      state.rec.playheadMs = 0;
+    }
+    state.rec.playing = true;
+    state.rec.lastTickTs = performance.now();
+    updateRecorderTransportUi();
+
+    const step = (now) => {
+      if (!state.rec.playing) return;
+      const dt = Math.max(0, now - state.rec.lastTickTs);
+      state.rec.lastTickTs = now;
+      state.rec.playheadMs = Math.min(state.rec.durationMs, state.rec.playheadMs + dt * state.rec.speed);
+      updateRecorderTransportUi();
+      drawRecorderFrame();
+      syncActiveSidebarHighlight();
+      if (state.rec.playheadMs >= state.rec.durationMs) {
+        stopRecPlayback();
+        return;
+      }
+      state.rec.rafId = requestAnimationFrame(step);
+    };
+    state.rec.rafId = requestAnimationFrame(step);
+  }
+
+  function seekRecPlayhead(ms) {
+    state.rec.playheadMs = Math.min(state.rec.durationMs, Math.max(0, Number(ms) || 0));
+    updateRecorderTransportUi();
+    drawRecorderFrame();
+    syncActiveSidebarHighlight();
+  }
+
+  function renderRecorderTab(snap) {
+    const rec = snap.recorder || {};
+    const toggleBtn = document.getElementById("btn-rec-toggle");
+    const toggleLbl = document.getElementById("rec-toggle-label");
+    const btnDot = document.getElementById("rec-btn-dot");
+    toggleBtn.className = rec.recording ? "recording-live" : "primary";
+    toggleLbl.textContent = rec.recording ? "Stop Recording" : "Start Recording";
+    btnDot.classList.toggle("live", Boolean(rec.recording));
+
+    const overlayBtn = document.getElementById("btn-rec-overlay");
+    overlayBtn.classList.toggle("active", Boolean(rec.overlay_enabled));
+    overlayBtn.textContent = rec.overlay_enabled ? "Live Window Overlay: ON" : "Live Window Overlay";
+
+    document.getElementById("rec-live-metrics").textContent =
+      `${fmtClockMs(rec.duration_ms || 0, false)} · ${rec.frame_count || 0}f · ${rec.click_count || 0} clicks · ${rec.event_count || 0} ev`;
+
+    const hasFfmpeg = Boolean(rec.ffmpeg_available);
+    const mp4Btn = document.getElementById("btn-rec-export-mp4");
+    const gifBtn = document.getElementById("btn-rec-export-gif");
+    mp4Btn.disabled = !hasFfmpeg;
+    gifBtn.disabled = !hasFfmpeg;
+    mp4Btn.title = hasFfmpeg ? "Export MP4 via server FFmpeg" : "ffmpeg not available on PATH";
+    gifBtn.title = hasFfmpeg ? "Export GIF via server FFmpeg" : "ffmpeg not available on PATH";
+
+    if (state.rec.trace) {
+      drawRecorderFrame();
+    } else {
+      renderRecorderSidebar();
+      updateRecorderTransportUi();
+    }
+  }
+
+  async function triggerServerExport(format) {
+    showRecToast("info", `Exporting ${format.toUpperCase()}...`);
+    try {
+      const res = await fetch("/api/trace/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ format, draw_cursor: state.rec.drawCursor }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        showRecToast("ok", `Saved ${format.toUpperCase()} → ${data.path}`);
+      } else {
+        showRecToast("err", data.error || `Export failed (${res.status})`);
+      }
+    } catch (err) {
+      showRecToast("err", `Export request failed: ${err.message || err}`);
+    }
+  }
+
+  async function downloadTraceJson() {
+    let trace = state.rec.trace;
+    if (!trace) {
+      try {
+        const res = await fetch("/api/trace", { cache: "no-store" });
+        if (res.ok) trace = await res.json();
+      } catch (_) {}
+    }
+    if (!trace) {
+      showRecToast("err", "No trace data available to download.");
+      return;
+    }
+    const blob = new Blob([JSON.stringify(trace)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const slug = String(trace.app_title || "draki").toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+    a.href = url;
+    a.download = `${slug}.draki-trace.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showRecToast("ok", `Downloaded ${a.download}`);
+  }
+
+  async function exportWebmInBrowser() {
+    if (state.rec.exportingWebm) return;
+    if (typeof MediaRecorder === "undefined") {
+      showRecToast("err", "MediaRecorder API is not supported in this browser.");
+      return;
+    }
+    if (!state.rec.trace || !(state.rec.trace.frames || []).length) {
+      await loadCurrentTrace(false);
+    }
+    const trace = state.rec.trace;
+    if (!trace || !(trace.frames || []).length) {
+      showRecToast("err", "No recorded frames available for WebM export.");
+      return;
+    }
+
+    state.rec.exportingWebm = true;
+    stopRecPlayback();
+    const fps = Math.max(1, Math.min(30, Number(trace.fps) || 15));
+    const width = trace.viewport?.[0] || trace.frames[0]?.width || 800;
+    const height = trace.viewport?.[1] || trace.frames[0]?.height || 600;
+    const offscreen = document.createElement("canvas");
+    offscreen.width = width;
+    offscreen.height = height;
+
+    const mimeCandidates = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+
+    try {
+      const stream = offscreen.captureStream(fps);
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      const chunks = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      const stopped = new Promise((resolve) => {
+        recorder.onstop = resolve;
+      });
+
+      const stepMs = Math.round(1000 / fps);
+      const totalMs = Math.max(stepMs, state.rec.durationMs);
+      showRecToast("info", `Rendering WebM (${fps} FPS, ${fmtClockMs(totalMs, false)})...`);
+      recorder.start();
+
+      for (let t = 0; t <= totalMs; t += stepMs) {
+        renderTraceToCanvas(offscreen, trace, t, state.rec.drawCursor, { width, height });
+        await new Promise((r) => setTimeout(r, stepMs));
+      }
+
+      recorder.stop();
+      await stopped;
+
+      const blob = new Blob(chunks, { type: mimeType || "video/webm" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const slug = String(trace.app_title || "draki").toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+      a.href = url;
+      a.download = `${slug}.webm`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showRecToast("ok", `Exported ${a.download} (${(blob.size / 1024).toFixed(1)} KB)`);
+    } catch (err) {
+      showRecToast("err", `WebM export failed: ${err.message || err}`);
+    } finally {
+      state.rec.exportingWebm = false;
+    }
+  }
+
   // ---------- Event Wiring ----------
   document.querySelectorAll(".tab").forEach((tabBtn) => {
     tabBtn.addEventListener("click", () => {
@@ -2138,6 +3177,141 @@ details.state-box pre {
     if (e.target.closest("#btn-perf-layout-toggle")) {
       sendCommand({ type: "toggle_layout_explain", enabled: !state.snapshot?.layout_explain });
     }
+  });
+
+  // Recorder interactions
+  document.getElementById("btn-rec-toggle").addEventListener("click", () => {
+    if (state.snapshot?.recorder?.recording) {
+      sendCommand({ type: "record_stop" });
+    } else {
+      const fps = Number(document.getElementById("rec-fps-select").value) || 15;
+      const showOverlay = state.snapshot?.recorder?.overlay_enabled ?? true;
+      sendCommand({ type: "record_start", fps, show_overlay: showOverlay });
+    }
+  });
+
+  document.getElementById("btn-rec-overlay").addEventListener("click", () => {
+    sendCommand({
+      type: "record_toggle_overlay",
+      enabled: !state.snapshot?.recorder?.overlay_enabled,
+    });
+  });
+
+  document.getElementById("btn-rec-clear").addEventListener("click", () => {
+    stopRecPlayback();
+    state.rec.trace = null;
+    state.rec.timelineItems = [];
+    state.rec.markers = [];
+    state.rec.frameImages.clear();
+    state.rec.playheadMs = 0;
+    state.rec.durationMs = 0;
+    sendCommand({ type: "record_clear" });
+    renderRecorderMarkers();
+    renderRecorderSidebar();
+    updateRecorderTransportUi();
+    drawRecorderFrame();
+    hideRecToast();
+  });
+
+  document.getElementById("btn-rec-load").addEventListener("click", () => loadCurrentTrace(true));
+
+  document.getElementById("btn-rec-import").addEventListener("click", () => {
+    document.getElementById("rec-import-file").click();
+  });
+
+  document.getElementById("rec-import-file").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      loadTraceIntoViewer(parsed);
+      showRecToast("ok", `Imported ${file.name} (${(parsed.frames || []).length} frames)`);
+    } catch (err) {
+      showRecToast("err", `Invalid trace JSON: ${err.message || err}`);
+    }
+    e.target.value = "";
+  });
+
+  document.getElementById("btn-rec-download-json").addEventListener("click", downloadTraceJson);
+  document.getElementById("btn-rec-export-webm").addEventListener("click", exportWebmInBrowser);
+  document.getElementById("btn-rec-export-mp4").addEventListener("click", () => triggerServerExport("mp4"));
+  document.getElementById("btn-rec-export-gif").addEventListener("click", () => triggerServerExport("gif"));
+  document.getElementById("btn-rec-toast-close").addEventListener("click", hideRecToast);
+
+  document.getElementById("btn-rec-play").addEventListener("click", () => {
+    if (state.rec.playing) stopRecPlayback();
+    else startRecPlayback();
+  });
+
+  document.getElementById("btn-rec-prev").addEventListener("click", () => {
+    const frames = state.rec.trace?.frames || [];
+    if (!frames.length) return;
+    stopRecPlayback();
+    const cur = findActiveFrameIndex(frames, state.rec.playheadMs);
+    const prev = Math.max(0, cur - 1);
+    seekRecPlayhead(frames[prev].t_ms);
+  });
+
+  document.getElementById("btn-rec-next").addEventListener("click", () => {
+    const frames = state.rec.trace?.frames || [];
+    if (!frames.length) return;
+    stopRecPlayback();
+    const cur = findActiveFrameIndex(frames, state.rec.playheadMs);
+    const next = Math.min(frames.length - 1, cur + 1);
+    seekRecPlayhead(frames[next].t_ms);
+  });
+
+  document.getElementById("rec-speed-group").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-rec-speed]");
+    if (!btn) return;
+    state.rec.speed = Number(btn.dataset.recSpeed) || 1;
+    document.querySelectorAll("#rec-speed-group button").forEach((b) => b.classList.toggle("active", b === btn));
+  });
+
+  document.getElementById("chk-rec-replay-cursor").addEventListener("change", (e) => {
+    state.rec.drawCursor = Boolean(e.target.checked);
+    drawRecorderFrame();
+  });
+
+  const scrubberEl = document.getElementById("rec-scrubber");
+  function scrubFromClientX(clientX) {
+    const rect = scrubberEl.getBoundingClientRect();
+    const frac = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
+    seekRecPlayhead(frac * state.rec.durationMs);
+  }
+  scrubberEl.addEventListener("pointerdown", (e) => {
+    if (state.rec.durationMs <= 0) return;
+    stopRecPlayback();
+    state.rec.scrubbing = true;
+    scrubberEl.setPointerCapture(e.pointerId);
+    scrubFromClientX(e.clientX);
+  });
+  scrubberEl.addEventListener("pointermove", (e) => {
+    if (!state.rec.scrubbing) return;
+    scrubFromClientX(e.clientX);
+  });
+  scrubberEl.addEventListener("pointerup", () => {
+    state.rec.scrubbing = false;
+  });
+
+  document.getElementById("rec-event-filters").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-rec-filter]");
+    if (!btn) return;
+    state.rec.filter = btn.dataset.recFilter;
+    document.querySelectorAll("#rec-event-filters button").forEach((b) => b.classList.toggle("active", b === btn));
+    renderRecorderSidebar();
+  });
+
+  document.getElementById("rec-event-list").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-jump-ms]");
+    if (!row) return;
+    stopRecPlayback();
+    seekRecPlayhead(Number(row.dataset.jumpMs) || 0);
+  });
+
+  window.addEventListener("resize", () => {
+    if (state.activeTab === "recorder") drawRecorderFrame();
   });
 
   // Boot

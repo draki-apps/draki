@@ -10,7 +10,7 @@ host = ["dep:iced"]
 motion = ["host", "iced/advanced", "dep:draki-motion"]
 chart = ["host", "iced/canvas"]
 lottie = ["host", "iced/canvas"]
-devtools = ["host", "dep:draki-devtools"]
+devtools = ["host", "iced/canvas", "dep:draki-devtools"]
 
 [dependencies]
 draki-runtime = { path = "../draki-runtime" }

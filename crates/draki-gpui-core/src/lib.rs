@@ -7,6 +7,7 @@ pub mod inspector;
 pub mod markdown;
 #[cfg(feature = "motion")]
 pub mod motion;
+pub mod recorder;
 pub mod theme;
 pub mod widgets;
 

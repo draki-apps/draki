@@ -1,17 +1,25 @@
 //! Thread-safe state store, action ring buffer, command queue, and live subscriber fan-out.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use draki_runtime::anim_debug;
 use draki_runtime::chart_debug;
 use draki_runtime::{Location, Router, ThemeMode, ThemePreference};
 
+use crate::compositor::{VideoFormat, encode_rgba_to_png, export_video_with_ffmpeg};
 use crate::protocol::{
     ActionLogEntry, DevToolsCommand, DevToolsSnapshot, PerfSummary, RouterSnapshot, StyleOverride,
     ThemeSnapshot,
+};
+use crate::recorder::{
+    DrakiTraceBundle, LivePointerTrailState, PointerButton, RecorderConfig, RecorderStatusSnapshot,
+    RecorderStore, sanitize_filename,
 };
 
 /// Maximum number of action/navigation entries retained in the live ring buffer.
@@ -84,6 +92,10 @@ struct Subscriber {
 /// Shared DevTools hub bridging the running native app with HTTP/WebSocket inspection clients.
 pub struct DevToolsHub {
     state: RwLock<HubState>,
+    recorder: Mutex<RecorderStore>,
+    recording_active: AtomicBool,
+    overlay_active: AtomicBool,
+    recording_session_id: AtomicU64,
     cmd_tx: flume::Sender<DevToolsCommand>,
     cmd_rx: flume::Receiver<DevToolsCommand>,
     next_sub_id: AtomicU64,
@@ -105,6 +117,7 @@ impl DevToolsHub {
             Vec::new(),
             Vec::new(),
         );
+        let initial_route = initial_router.current_url.clone();
 
         Arc::new(Self {
             state: RwLock::new(HubState {
@@ -126,6 +139,10 @@ impl DevToolsHub {
                 hovered_node: None,
                 layout_explain: false,
             }),
+            recorder: Mutex::new(RecorderStore::new(initial_route)),
+            recording_active: AtomicBool::new(false),
+            overlay_active: AtomicBool::new(false),
+            recording_session_id: AtomicU64::new(0),
             cmd_tx,
             cmd_rx,
             next_sub_id: AtomicU64::new(1),
@@ -139,6 +156,12 @@ impl DevToolsHub {
 
     fn write_state(&self) -> RwLockWriteGuard<'_, HubState> {
         self.state.write().expect("devtools hub state lock poisoned")
+    }
+
+    fn lock_recorder(&self) -> MutexGuard<'_, RecorderStore> {
+        self.recorder
+            .lock()
+            .expect("devtools hub recorder lock poisoned")
     }
 
     fn lock_subscribers(&self) -> MutexGuard<'_, Vec<Subscriber>> {
@@ -159,6 +182,7 @@ impl DevToolsHub {
         active_slots: Vec<String>,
     ) {
         let next = RouterSnapshot::from_router(router, matched_route, active_layouts, active_slots);
+        let next_url = next.current_url.clone();
         let changed = {
             let mut state = self.write_state();
             if state.router == next {
@@ -169,6 +193,7 @@ impl DevToolsHub {
             }
         };
         if changed {
+            self.lock_recorder().set_current_route(next_url);
             self.notify_subscribers();
         }
     }
@@ -256,55 +281,75 @@ impl DevToolsHub {
             DevToolsCommand::RouterPush { url } => {
                 let loc = Location::parse(url);
                 let normalized = loc.to_url();
-                let mut state = self.write_state();
-                if state.router.history.is_empty() {
-                    state.router.history.push(normalized);
-                    state.router.cursor = 0;
-                    state.router.apply_location(&loc);
-                } else if state.router.current_url != normalized {
-                    let truncate_len = state.router.cursor + 1;
-                    state.router.history.truncate(truncate_len);
-                    state.router.history.push(normalized);
-                    state.router.cursor = state.router.history.len() - 1;
-                    state.router.apply_location(&loc);
-                }
+                let new_route = {
+                    let mut state = self.write_state();
+                    if state.router.history.is_empty() {
+                        state.router.history.push(normalized);
+                        state.router.cursor = 0;
+                        state.router.apply_location(&loc);
+                    } else if state.router.current_url != normalized {
+                        let truncate_len = state.router.cursor + 1;
+                        state.router.history.truncate(truncate_len);
+                        state.router.history.push(normalized);
+                        state.router.cursor = state.router.history.len() - 1;
+                        state.router.apply_location(&loc);
+                    }
+                    state.router.current_url.clone()
+                };
+                self.lock_recorder().set_current_route(new_route);
             }
             DevToolsCommand::RouterReplace { url } => {
                 let loc = Location::parse(url);
                 let normalized = loc.to_url();
-                let mut state = self.write_state();
-                if state.router.history.is_empty() {
-                    state.router.history.push(normalized);
-                    state.router.cursor = 0;
-                } else {
-                    let cursor = state.router.cursor;
-                    state.router.history[cursor] = normalized;
-                }
-                state.router.apply_location(&loc);
+                let new_route = {
+                    let mut state = self.write_state();
+                    if state.router.history.is_empty() {
+                        state.router.history.push(normalized);
+                        state.router.cursor = 0;
+                    } else {
+                        let cursor = state.router.cursor;
+                        state.router.history[cursor] = normalized;
+                    }
+                    state.router.apply_location(&loc);
+                    state.router.current_url.clone()
+                };
+                self.lock_recorder().set_current_route(new_route);
             }
             DevToolsCommand::RouterBack => {
-                let mut state = self.write_state();
-                if state.router.cursor > 0 {
-                    state.router.cursor -= 1;
-                    let target = state.router.history[state.router.cursor].clone();
-                    state.router.apply_location(&Location::parse(&target));
-                }
+                let new_route = {
+                    let mut state = self.write_state();
+                    if state.router.cursor > 0 {
+                        state.router.cursor -= 1;
+                        let target = state.router.history[state.router.cursor].clone();
+                        state.router.apply_location(&Location::parse(&target));
+                    }
+                    state.router.current_url.clone()
+                };
+                self.lock_recorder().set_current_route(new_route);
             }
             DevToolsCommand::RouterForward => {
-                let mut state = self.write_state();
-                if state.router.cursor + 1 < state.router.history.len() {
-                    state.router.cursor += 1;
-                    let target = state.router.history[state.router.cursor].clone();
-                    state.router.apply_location(&Location::parse(&target));
-                }
+                let new_route = {
+                    let mut state = self.write_state();
+                    if state.router.cursor + 1 < state.router.history.len() {
+                        state.router.cursor += 1;
+                        let target = state.router.history[state.router.cursor].clone();
+                        state.router.apply_location(&Location::parse(&target));
+                    }
+                    state.router.current_url.clone()
+                };
+                self.lock_recorder().set_current_route(new_route);
             }
             DevToolsCommand::RouterJump { index } => {
-                let mut state = self.write_state();
-                if *index < state.router.history.len() {
-                    state.router.cursor = *index;
-                    let target = state.router.history[*index].clone();
-                    state.router.apply_location(&Location::parse(&target));
-                }
+                let new_route = {
+                    let mut state = self.write_state();
+                    if *index < state.router.history.len() {
+                        state.router.cursor = *index;
+                        let target = state.router.history[*index].clone();
+                        state.router.apply_location(&Location::parse(&target));
+                    }
+                    state.router.current_url.clone()
+                };
+                self.lock_recorder().set_current_route(new_route);
             }
             DevToolsCommand::ThemeSet { mode } => {
                 let mut state = self.write_state();
@@ -388,6 +433,36 @@ impl DevToolsHub {
             DevToolsCommand::ChartClearOverride { chart_id } => {
                 chart_debug::clear_chart_override(chart_id.as_deref());
             }
+            DevToolsCommand::RecordStart { fps, show_overlay } => {
+                let mut cfg = self.lock_recorder().config();
+                if let Some(fps) = fps {
+                    cfg.fps = *fps;
+                }
+                if let Some(show_overlay) = show_overlay {
+                    cfg.show_overlay = *show_overlay;
+                }
+                self.start_recording_inner(cfg);
+            }
+            DevToolsCommand::RecordStop => {
+                self.stop_recording_inner();
+            }
+            DevToolsCommand::RecordClear => {
+                self.clear_recording_inner();
+            }
+            DevToolsCommand::RecordToggleOverlay { enabled } => {
+                self.set_pointer_overlay_inner(*enabled);
+            }
+            DevToolsCommand::RecordExport {
+                format,
+                path,
+                draw_cursor,
+            } => {
+                let _ = self.export_recording(
+                    format,
+                    path.as_deref().map(Path::new),
+                    draw_cursor.unwrap_or(true),
+                );
+            }
         }
 
         let _ = self.cmd_tx.try_send(cmd);
@@ -420,6 +495,242 @@ impl DevToolsHub {
 
     pub fn layout_explain(&self) -> bool {
         self.read_state().layout_explain
+    }
+
+    pub fn start_recording(&self, config: RecorderConfig) {
+        self.start_recording_inner(config);
+        self.notify_subscribers();
+    }
+
+    fn start_recording_inner(&self, config: RecorderConfig) {
+        let mut rec = self.lock_recorder();
+        let show_overlay = config.show_overlay;
+        rec.start(config);
+        self.recording_session_id.fetch_add(1, Ordering::AcqRel);
+        self.recording_active.store(true, Ordering::Release);
+        self.overlay_active.store(show_overlay, Ordering::Release);
+    }
+
+    pub fn stop_recording(&self) -> DrakiTraceBundle {
+        self.stop_recording_inner();
+        let bundle = self.export_trace_bundle();
+        self.notify_subscribers();
+        bundle
+    }
+
+    fn stop_recording_inner(&self) {
+        let mut rec = self.lock_recorder();
+        rec.stop();
+        self.recording_active.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn stop_and_clear_recording(&self) {
+        {
+            let mut rec = self.lock_recorder();
+            rec.stop();
+            rec.clear();
+            self.recording_active.store(false, Ordering::Release);
+        }
+        self.notify_subscribers();
+    }
+
+    pub fn clear_recording(&self) {
+        self.clear_recording_inner();
+        self.notify_subscribers();
+    }
+
+    fn clear_recording_inner(&self) {
+        self.lock_recorder().clear();
+    }
+
+    pub fn set_pointer_overlay(&self, enabled: bool) {
+        self.set_pointer_overlay_inner(enabled);
+        self.notify_subscribers();
+    }
+
+    fn set_pointer_overlay_inner(&self, enabled: bool) {
+        let mut rec = self.lock_recorder();
+        rec.set_overlay_enabled(enabled);
+        self.overlay_active.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording_active.load(Ordering::Acquire)
+    }
+
+    pub fn is_overlay_enabled(&self) -> bool {
+        self.overlay_active.load(Ordering::Acquire)
+    }
+
+    pub fn recording_session_id(&self) -> u64 {
+        self.recording_session_id.load(Ordering::Acquire)
+    }
+
+    pub fn recorder_fps(&self) -> u32 {
+        self.lock_recorder().fps()
+    }
+
+    pub fn record_pointer_move(&self, x: f32, y: f32) {
+        if !self.is_recording() && !self.is_overlay_enabled() {
+            return;
+        }
+        self.lock_recorder().record_pointer_move(x, y);
+    }
+
+    pub fn record_pointer_down(
+        &self,
+        x: f32,
+        y: f32,
+        button: PointerButton,
+        target_node: Option<String>,
+    ) {
+        if !self.is_recording() && !self.is_overlay_enabled() {
+            return;
+        }
+        let recorded = self
+            .lock_recorder()
+            .record_pointer_down(x, y, button, target_node);
+        if recorded {
+            self.notify_subscribers();
+        }
+    }
+
+    pub fn record_pointer_up(&self, x: f32, y: f32, button: PointerButton) {
+        if !self.is_recording() && !self.is_overlay_enabled() {
+            return;
+        }
+        self.lock_recorder().record_pointer_up(x, y, button);
+    }
+
+    pub fn record_pointer_scroll(&self, x: f32, y: f32, dx: f32, dy: f32) {
+        if !self.is_recording() && !self.is_overlay_enabled() {
+            return;
+        }
+        self.lock_recorder().record_pointer_scroll(x, y, dx, dy);
+    }
+
+    pub fn record_key_down(&self, key: String, modifiers: Vec<String>) {
+        if !self.is_recording() && !self.is_overlay_enabled() {
+            return;
+        }
+        self.lock_recorder().record_key_down(key, modifiers);
+    }
+
+    pub fn record_key_up(&self, key: String) {
+        if !self.is_recording() {
+            return;
+        }
+        self.lock_recorder().record_key_up(key);
+    }
+
+    pub fn record_frame_rgba(&self, width: u32, height: u32, rgba: &[u8]) {
+        if !self.is_recording() {
+            return;
+        }
+        // Encode PNG and base64 strictly outside the recorder mutex.
+        let Ok(png_bytes) = encode_rgba_to_png(width, height, rgba) else {
+            return;
+        };
+        let png_base64 = BASE64_STANDARD.encode(&png_bytes);
+        let should_notify = self.lock_recorder().push_frame(width, height, png_base64);
+        if should_notify {
+            self.notify_subscribers();
+        }
+    }
+
+    pub fn record_frame_png(&self, width: u32, height: u32, png_bytes: &[u8]) {
+        if !self.is_recording() || width == 0 || height == 0 || png_bytes.is_empty() {
+            return;
+        }
+        let png_base64 = BASE64_STANDARD.encode(png_bytes);
+        let should_notify = self.lock_recorder().push_frame(width, height, png_base64);
+        if should_notify {
+            self.notify_subscribers();
+        }
+    }
+
+    pub fn live_pointer_overlay(&self) -> LivePointerTrailState {
+        if !self.is_recording() && !self.is_overlay_enabled() {
+            return LivePointerTrailState::default();
+        }
+        self.lock_recorder().live_overlay()
+    }
+
+    pub fn recorder_status(&self) -> RecorderStatusSnapshot {
+        // Probe ffmpeg availability before acquiring the recorder mutex.
+        let ffmpeg_available = crate::compositor::is_ffmpeg_available();
+        self.lock_recorder().status_snapshot(ffmpeg_available)
+    }
+
+    pub fn export_trace_bundle(&self) -> DrakiTraceBundle {
+        let (engine, app_title, actions) = {
+            let state = self.read_state();
+            (
+                state.engine.clone(),
+                state.app_title.clone(),
+                state.actions.iter().cloned().collect(),
+            )
+        };
+        self.lock_recorder()
+            .build_trace_bundle(engine, app_title, actions)
+    }
+
+    pub fn export_recording(
+        &self,
+        format: &str,
+        path: Option<&Path>,
+        draw_cursor: bool,
+    ) -> Result<PathBuf, String> {
+        let bundle = self.export_trace_bundle();
+        let default_dir = self.lock_recorder().output_dir();
+
+        let normalized_fmt = format.trim().to_ascii_lowercase();
+        let (ext, video_fmt) = match normalized_fmt.as_str() {
+            "trace" | "json" | "draki-trace" => ("draki-trace.json", None),
+            other => match VideoFormat::from_str_label(other) {
+                Some(vf) => (vf.extension(), Some(vf)),
+                None => {
+                    let err = format!("unsupported export format: {format}");
+                    self.lock_recorder().set_export_result(Err(&err));
+                    self.notify_subscribers();
+                    return Err(err);
+                }
+            },
+        };
+
+        let explicit_path = path.filter(|p| {
+            !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty())
+        });
+
+        let target_path = match explicit_path {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let dir =
+                    default_dir.unwrap_or_else(|| std::env::temp_dir().join("draki-recordings"));
+                let slug = sanitize_filename(&bundle.app_title);
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                dir.join(format!("draki-{slug}-{ts}.{ext}"))
+            }
+        };
+
+        // Run all file and ffmpeg subprocess I/O strictly outside any mutex/rwlock.
+        let outcome = match video_fmt {
+            None => bundle
+                .save_to_path(&target_path)
+                .map(|()| target_path.clone())
+                .map_err(|err| format!("failed to write trace file: {err}")),
+            Some(vf) => export_video_with_ffmpeg(&bundle, &target_path, vf, draw_cursor),
+        };
+
+        match &outcome {
+            Ok(saved) => self.lock_recorder().set_export_result(Ok(saved)),
+            Err(err) => self.lock_recorder().set_export_result(Err(err)),
+        }
+        self.notify_subscribers();
+        outcome
     }
 
     pub fn snapshot(&self) -> DevToolsSnapshot {
@@ -477,6 +788,7 @@ impl DevToolsHub {
             anim_debug: anim_debug::anim_debug_snapshot(),
             live_charts: chart_debug::live_charts(),
             chart_overrides: chart_debug::all_chart_overrides(),
+            recorder: self.recorder_status(),
         }
     }
 
@@ -639,5 +951,62 @@ mod tests {
 
         hub.unsubscribe(sub_id);
         assert_eq!(rx.try_recv(), Err(flume::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn hub_recorder_commands_update_state_and_forward_to_host_queue() {
+        let dir = crate::test_support::TempDirGuard::new("hub-rec-cmds");
+        let hub = DevToolsHub::new("gpui", "Rec Cmds", "{}");
+        assert_eq!(hub.recording_session_id(), 0);
+
+        let snap = hub.apply_command(DevToolsCommand::RecordStart {
+            fps: Some(24),
+            show_overlay: Some(true),
+        });
+        assert!(snap.recorder.recording);
+        assert!(snap.recorder.overlay_enabled);
+        assert_eq!(snap.recorder.fps, 24);
+        assert!(hub.is_recording());
+        assert!(hub.is_overlay_enabled());
+        assert_eq!(hub.recorder_fps(), 24);
+        assert_eq!(hub.recording_session_id(), 1);
+
+        hub.record_pointer_down(40.0, 60.0, PointerButton::Left, Some("cta".into()));
+        let png = encode_rgba_to_png(4, 4, &[0x22u8; 4 * 4 * 4]).expect("encode png");
+        hub.record_frame_png(4, 4, &png);
+        assert_eq!(hub.export_trace_bundle().viewport, (4, 4));
+
+        let snap = hub.apply_command(DevToolsCommand::RecordToggleOverlay { enabled: false });
+        assert!(!snap.recorder.overlay_enabled);
+        assert!(!hub.is_overlay_enabled());
+
+        let snap = hub.apply_command(DevToolsCommand::RecordStop);
+        assert!(!snap.recorder.recording);
+        assert_eq!(snap.recorder.frame_count, 1);
+        assert_eq!(snap.recorder.click_count, 1);
+
+        let snap = hub.apply_command(DevToolsCommand::RecordClear);
+        assert_eq!(snap.recorder.frame_count, 0);
+        assert_eq!(snap.recorder.event_count, 0);
+        assert_eq!(hub.export_trace_bundle().viewport, (0, 0));
+
+        // Second start increments session ID monotonically and respects whitespace export path fallback.
+        hub.start_recording(RecorderConfig {
+            output_dir: Some(dir.path().to_path_buf()),
+            ..RecorderConfig::default()
+        });
+        assert_eq!(hub.recording_session_id(), 2);
+        let saved = hub
+            .export_recording("trace", Some(Path::new("   ")), true)
+            .expect("whitespace path falls back to default output_dir");
+        assert!(saved.starts_with(dir.path()));
+        assert!(saved.exists());
+
+        let cmds = hub.drain_commands();
+        assert_eq!(cmds.len(), 4);
+        assert!(matches!(cmds[0], DevToolsCommand::RecordStart { fps: Some(24), .. }));
+        assert!(matches!(cmds[1], DevToolsCommand::RecordToggleOverlay { enabled: false }));
+        assert!(matches!(cmds[2], DevToolsCommand::RecordStop));
+        assert!(matches!(cmds[3], DevToolsCommand::RecordClear));
     }
 }

@@ -1,0 +1,1080 @@
+//! Iced 0.14 test recorder integration: input event tracking, non-blocking GPU pointer trail
+//! and click ripple overlay canvas, and zero-permission GPU framebuffer screenshot capture.
+
+use std::time::{Duration, Instant};
+
+use draki_devtools::{DevToolsHub, LivePointerTrailState, PointerButton};
+use iced::widget::canvas;
+
+const SCROLL_LINE_PIXELS: f32 = 24.0;
+const TRAIL_LIFETIME_MS: f32 = draki_devtools::recorder::TRAIL_LIFETIME_MS as f32;
+const RIPPLE_LIFETIME_MS: f32 = draki_devtools::recorder::RIPPLE_LIFETIME_MS as f32;
+const KEY_HUD_LIFETIME_MS: f32 = draki_devtools::recorder::KEY_BADGE_LIFETIME_MS as f32;
+
+const COLOR_CYAN: iced::Color = iced::Color::from_rgb(0x38 as f32 / 255.0, 0xbd as f32 / 255.0, 0xf8 as f32 / 255.0);
+const COLOR_AMBER: iced::Color = iced::Color::from_rgb(0xf5 as f32 / 255.0, 0x9e as f32 / 255.0, 0x0b as f32 / 255.0);
+const COLOR_VIOLET: iced::Color = iced::Color::from_rgb(0xa7 as f32 / 255.0, 0x8b as f32 / 255.0, 0xfa as f32 / 255.0);
+const COLOR_EMERALD: iced::Color = iced::Color::from_rgb(0x34 as f32 / 255.0, 0xd3 as f32 / 255.0, 0x99 as f32 / 255.0);
+const COLOR_REC_RED: iced::Color = iced::Color::from_rgb(0xef as f32 / 255.0, 0x44 as f32 / 255.0, 0x44 as f32 / 255.0);
+const COLOR_HUD_BG: iced::Color = iced::Color::from_rgb(0x0f as f32 / 255.0, 0x17 as f32 / 255.0, 0x2a as f32 / 255.0);
+const COLOR_HUD_CHIP: iced::Color = iced::Color::from_rgb(0x1e as f32 / 255.0, 0x29 as f32 / 255.0, 0x3b as f32 / 255.0);
+const COLOR_HUD_BORDER: iced::Color = iced::Color::from_rgb(0x94 as f32 / 255.0, 0xa3 as f32 / 255.0, 0xb8 as f32 / 255.0);
+const COLOR_HUD_TEXT: iced::Color = iced::Color::from_rgb(0xf8 as f32 / 255.0, 0xfa as f32 / 255.0, 0xfc as f32 / 255.0);
+
+/// Tracks the latest cursor position and active keyboard modifiers across Iced runtime events
+/// so mouse button clicks, wheel scrolls, and key presses carry complete context.
+#[derive(Debug, Default, Clone)]
+pub struct IcedInputTracker {
+    last_cursor: (f32, f32),
+    modifiers: iced::keyboard::Modifiers,
+}
+
+impl IcedInputTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn last_cursor(&self) -> (f32, f32) {
+        self.last_cursor
+    }
+
+    pub fn modifiers(&self) -> iced::keyboard::Modifiers {
+        self.modifiers
+    }
+}
+
+fn map_mouse_button(button: iced::mouse::Button) -> PointerButton {
+    match button {
+        iced::mouse::Button::Left => PointerButton::Left,
+        iced::mouse::Button::Right => PointerButton::Right,
+        iced::mouse::Button::Middle => PointerButton::Middle,
+        iced::mouse::Button::Back
+        | iced::mouse::Button::Forward
+        | iced::mouse::Button::Other(_) => PointerButton::Other,
+    }
+}
+
+fn format_modifiers(modifiers: iced::keyboard::Modifiers) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    if modifiers.logo() {
+        out.push("Cmd".to_string());
+    }
+    if modifiers.control() {
+        out.push("Ctrl".to_string());
+    }
+    if modifiers.alt() {
+        out.push("Alt".to_string());
+    }
+    if modifiers.shift() {
+        out.push("Shift".to_string());
+    }
+    out
+}
+
+fn format_iced_key(key: &iced::keyboard::Key) -> Option<String> {
+    match key {
+        iced::keyboard::Key::Named(named) => {
+            use iced::keyboard::key::Named;
+            let label = match named {
+                Named::Super | Named::Meta => "Cmd".to_string(),
+                Named::Control => "Ctrl".to_string(),
+                other => format!("{other:?}"),
+            };
+            Some(label)
+        }
+        iced::keyboard::Key::Character(ch) => match ch.as_str() {
+            " " => Some("Space".to_string()),
+            "\r" | "\n" => Some("Enter".to_string()),
+            "\t" => Some("Tab".to_string()),
+            "\u{1b}" => Some("Escape".to_string()),
+            "\u{8}" | "\u{7f}" => Some("Backspace".to_string()),
+            raw if raw.chars().any(|c| !c.is_control()) => Some(raw.to_string()),
+            _ => None,
+        },
+        iced::keyboard::Key::Unidentified => None,
+    }
+}
+
+/// Records a raw [`iced::Event`] into `hub` while keeping `tracker`'s cursor and modifier state
+/// synchronized.
+///
+/// Returns `true` when the event is a tracked mouse or keyboard input event and recording or the
+/// live pointer overlay is active.
+pub fn record_iced_event(
+    tracker: &mut IcedInputTracker,
+    event: &iced::Event,
+    hub: &DevToolsHub,
+) -> bool {
+    let active = hub.is_recording() || hub.is_overlay_enabled();
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            if !position.x.is_finite() || !position.y.is_finite() {
+                return false;
+            }
+            tracker.last_cursor = (position.x, position.y);
+            if active {
+                hub.record_pointer_move(position.x, position.y);
+                true
+            } else {
+                false
+            }
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button)) => {
+            if !active {
+                return false;
+            }
+            let (x, y) = tracker.last_cursor;
+            hub.record_pointer_down(x, y, map_mouse_button(*button), None);
+            true
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(button)) => {
+            if !active {
+                return false;
+            }
+            let (x, y) = tracker.last_cursor;
+            hub.record_pointer_up(x, y, map_mouse_button(*button));
+            true
+        }
+        iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
+            if !active {
+                return false;
+            }
+            let (dx, dy) = match *delta {
+                iced::mouse::ScrollDelta::Lines { x, y } => {
+                    (x * SCROLL_LINE_PIXELS, y * SCROLL_LINE_PIXELS)
+                }
+                iced::mouse::ScrollDelta::Pixels { x, y } => (x, y),
+            };
+            let (x, y) = tracker.last_cursor;
+            hub.record_pointer_scroll(x, y, dx, dy);
+            true
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
+            tracker.modifiers = *modifiers;
+            false
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            // Preserve modifiers previously set via ModifiersChanged when the key event omits them.
+            let effective_modifiers = if modifiers.is_empty() {
+                tracker.modifiers
+            } else {
+                tracker.modifiers = *modifiers;
+                *modifiers
+            };
+            if !active {
+                return false;
+            }
+            if let Some(label) = format_iced_key(key) {
+                hub.record_key_down(label, format_modifiers(effective_modifiers));
+                true
+            } else {
+                false
+            }
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyReleased { key, .. }) => {
+            if !hub.is_recording() {
+                return false;
+            }
+            if let Some(label) = format_iced_key(key) {
+                hub.record_key_up(label);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Non-blocking GPU canvas overlay that renders fading pointer trails, expanding click ripples
+/// with `#N` badges, a subtle cursor halo, a top-right `REC` badge, and a bottom-center keypress
+/// HUD pill without consuming any pointer or keyboard interaction.
+#[derive(Debug, Clone)]
+pub struct PointerOverlayProgram {
+    pub state: LivePointerTrailState,
+}
+
+fn ripple_color(button: PointerButton) -> iced::Color {
+    match button {
+        PointerButton::Left => COLOR_CYAN,
+        PointerButton::Right => COLOR_AMBER,
+        PointerButton::Middle => COLOR_VIOLET,
+        PointerButton::Other => COLOR_EMERALD,
+    }
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> canvas::Path {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    canvas::Path::new(|b| {
+        b.move_to(iced::Point::new(x + r, y));
+        b.line_to(iced::Point::new(x + w - r, y));
+        b.bezier_curve_to(
+            iced::Point::new(x + w, y),
+            iced::Point::new(x + w, y),
+            iced::Point::new(x + w, y + r),
+        );
+        b.line_to(iced::Point::new(x + w, y + h - r));
+        b.bezier_curve_to(
+            iced::Point::new(x + w, y + h),
+            iced::Point::new(x + w, y + h),
+            iced::Point::new(x + w - r, y + h),
+        );
+        b.line_to(iced::Point::new(x + r, y + h));
+        b.bezier_curve_to(
+            iced::Point::new(x, y + h),
+            iced::Point::new(x, y + h),
+            iced::Point::new(x, y + h - r),
+        );
+        b.line_to(iced::Point::new(x, y + r));
+        b.bezier_curve_to(
+            iced::Point::new(x, y),
+            iced::Point::new(x, y),
+            iced::Point::new(x + r, y),
+        );
+        b.close();
+    })
+}
+
+fn bold_font() -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Bold,
+        ..iced::Font::DEFAULT
+    }
+}
+
+fn draw_trail(frame: &mut canvas::Frame, state: &LivePointerTrailState) {
+    if state.trail.len() < 2 {
+        return;
+    }
+    for pair in state.trail.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        if !p0.x.is_finite() || !p0.y.is_finite() || !p1.x.is_finite() || !p1.y.is_finite() {
+            continue;
+        }
+        let avg_age = (p0.age_ms.saturating_add(p1.age_ms)) as f32 * 0.5;
+        if avg_age > TRAIL_LIFETIME_MS {
+            continue;
+        }
+        let life = (1.0 - avg_age / TRAIL_LIFETIME_MS).clamp(0.0, 1.0);
+        let width = 1.0 + 3.0 * life;
+        let alpha = life * life * 0.85;
+        let seg = canvas::Path::line(iced::Point::new(p0.x, p0.y), iced::Point::new(p1.x, p1.y));
+        frame.stroke(
+            &seg,
+            canvas::Stroke::default()
+                .with_color(COLOR_CYAN.scale_alpha(alpha))
+                .with_width(width)
+                .with_line_cap(canvas::LineCap::Round)
+                .with_line_join(canvas::LineJoin::Round),
+        );
+    }
+}
+
+fn draw_ripples(frame: &mut canvas::Frame, size: iced::Size, state: &LivePointerTrailState) {
+    for ripple in &state.ripples {
+        if !ripple.x.is_finite()
+            || !ripple.y.is_finite()
+            || ripple.age_ms as f32 > RIPPLE_LIFETIME_MS
+        {
+            continue;
+        }
+        let progress = (ripple.age_ms as f32 / RIPPLE_LIFETIME_MS).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let fade = 1.0 - progress;
+        let color = ripple_color(ripple.button);
+        let center = iced::Point::new(ripple.x, ripple.y);
+
+        let outer_radius = 6.0 + 26.0 * eased;
+        let ring_path = canvas::Path::circle(center, outer_radius);
+        frame.fill(&ring_path, color.scale_alpha(0.14 * fade));
+        frame.stroke(
+            &ring_path,
+            canvas::Stroke::default()
+                .with_color(color.scale_alpha(0.92 * fade))
+                .with_width(2.6 * (1.0 - 0.35 * progress)),
+        );
+
+        let dot_radius = 4.5 * (1.0 - 0.45 * progress);
+        let dot_path = canvas::Path::circle(center, dot_radius);
+        frame.fill(&dot_path, color.scale_alpha(0.95 * fade));
+
+        let label = format!("#{}", ripple.click_index);
+        let badge_w = (label.len() as f32 * 6.4 + 10.0).max(24.0);
+        let badge_h = 16.0;
+        let bx = (ripple.x + 12.0).clamp(4.0, (size.width - badge_w - 4.0).max(4.0));
+        let by = (ripple.y - 20.0).clamp(4.0, (size.height - badge_h - 4.0).max(4.0));
+        let pill = rounded_rect_path(bx, by, badge_w, badge_h, 8.0);
+        frame.fill(&pill, COLOR_HUD_BG.scale_alpha(0.86 * fade));
+        frame.stroke(
+            &pill,
+            canvas::Stroke::default()
+                .with_color(color.scale_alpha(0.85 * fade))
+                .with_width(1.0),
+        );
+        frame.fill_text(canvas::Text {
+            content: label,
+            position: iced::Point::new(bx + badge_w * 0.5, by + badge_h * 0.5),
+            color: COLOR_HUD_TEXT.scale_alpha(fade),
+            size: 10.0.into(),
+            font: bold_font(),
+            align_x: iced::alignment::Horizontal::Center.into(),
+            align_y: iced::alignment::Vertical::Center,
+            ..Default::default()
+        });
+    }
+}
+
+fn draw_cursor_halo(frame: &mut canvas::Frame, state: &LivePointerTrailState) {
+    let Some((cx, cy)) = state.cursor else {
+        return;
+    };
+    if !cx.is_finite() || !cy.is_finite() {
+        return;
+    }
+    let center = iced::Point::new(cx, cy);
+    let halo = canvas::Path::circle(center, 11.0);
+    frame.fill(&halo, COLOR_CYAN.scale_alpha(0.12));
+    frame.stroke(
+        &halo,
+        canvas::Stroke::default()
+            .with_color(COLOR_CYAN.scale_alpha(0.65))
+            .with_width(1.5),
+    );
+    let dot = canvas::Path::circle(center, 2.2);
+    frame.fill(&dot, COLOR_HUD_TEXT.scale_alpha(0.85));
+}
+
+fn draw_rec_pill(frame: &mut canvas::Frame, size: iced::Size) {
+    let pill_w = 58.0;
+    let pill_h = 24.0;
+    let margin = 12.0;
+    let px = (size.width - pill_w - margin).max(4.0);
+    let py = margin.min((size.height - pill_h - 4.0).max(4.0));
+    let pill = rounded_rect_path(px, py, pill_w, pill_h, 12.0);
+    frame.fill(&pill, COLOR_HUD_BG.scale_alpha(0.88));
+    frame.stroke(
+        &pill,
+        canvas::Stroke::default()
+            .with_color(COLOR_REC_RED.scale_alpha(0.82))
+            .with_width(1.2),
+    );
+    let dot = canvas::Path::circle(iced::Point::new(px + 13.0, py + pill_h * 0.5), 4.0);
+    frame.fill(&dot, COLOR_REC_RED);
+    frame.fill_text(canvas::Text {
+        content: "REC".to_string(),
+        position: iced::Point::new(px + 22.0, py + pill_h * 0.5),
+        color: COLOR_HUD_TEXT,
+        size: 11.0.into(),
+        font: bold_font(),
+        align_y: iced::alignment::Vertical::Center,
+        ..Default::default()
+    });
+}
+
+fn draw_key_hud(frame: &mut canvas::Frame, size: iced::Size, state: &LivePointerTrailState) {
+    let active_keys: Vec<(&str, f32)> = state
+        .recent_keys
+        .iter()
+        .filter_map(|k| {
+            let trimmed = k.label.trim();
+            if trimmed.is_empty() || k.age_ms as f32 > KEY_HUD_LIFETIME_MS {
+                return None;
+            }
+            let alpha = (1.0 - k.age_ms as f32 / KEY_HUD_LIFETIME_MS).clamp(0.0, 1.0);
+            Some((trimmed, alpha))
+        })
+        .collect();
+    if active_keys.is_empty() {
+        return;
+    }
+
+    let container_alpha = active_keys
+        .iter()
+        .map(|(_, a)| *a)
+        .fold(0.0_f32, f32::max);
+    let gap = 6.0;
+    let pad_x = 8.0;
+    let chip_widths: Vec<f32> = active_keys
+        .iter()
+        .map(|(label, _)| (label.chars().count() as f32 * 7.2 + 16.0).max(28.0))
+        .collect();
+    let content_w: f32 =
+        chip_widths.iter().sum::<f32>() + gap * (active_keys.len().saturating_sub(1)) as f32;
+    let max_pill_w = (size.width - 16.0).max(40.0);
+    let pill_w = (content_w + pad_x * 2.0).min(max_pill_w);
+    let pill_h = 32.0;
+    let px = ((size.width - pill_w) * 0.5).max(8.0);
+    let py = (size.height - pill_h - 18.0).max(8.0);
+
+    let outer = rounded_rect_path(px, py, pill_w, pill_h, 10.0);
+    frame.fill(&outer, COLOR_HUD_BG.scale_alpha(0.84 * container_alpha));
+    frame.stroke(
+        &outer,
+        canvas::Stroke::default()
+            .with_color(COLOR_HUD_BORDER.scale_alpha(0.32 * container_alpha))
+            .with_width(1.0),
+    );
+
+    let mut cx = px + pad_x;
+    let right_limit = px + pill_w - pad_x;
+    for ((label, alpha), chip_w) in active_keys.iter().zip(chip_widths) {
+        if cx + chip_w > right_limit + 0.5 {
+            break;
+        }
+        let chip = rounded_rect_path(cx, py + 5.0, chip_w, 22.0, 6.0);
+        frame.fill(&chip, COLOR_HUD_CHIP.scale_alpha(0.92 * alpha));
+        frame.stroke(
+            &chip,
+            canvas::Stroke::default()
+                .with_color(COLOR_HUD_BORDER.scale_alpha(0.45 * alpha))
+                .with_width(1.0),
+        );
+        frame.fill_text(canvas::Text {
+            content: (*label).to_string(),
+            position: iced::Point::new(cx + chip_w * 0.5, py + pill_h * 0.5),
+            color: COLOR_HUD_TEXT.scale_alpha(*alpha),
+            size: 11.5.into(),
+            font: bold_font(),
+            align_x: iced::alignment::Horizontal::Center.into(),
+            align_y: iced::alignment::Vertical::Center,
+            ..Default::default()
+        });
+        cx += chip_w + gap;
+    }
+}
+
+impl<Message> canvas::Program<Message> for PointerOverlayProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return Vec::new();
+        }
+        let size = bounds.size();
+        let mut frame = canvas::Frame::new(renderer, size);
+
+        if self.state.overlay_enabled {
+            draw_trail(&mut frame, &self.state);
+            draw_ripples(&mut frame, size, &self.state);
+            draw_cursor_halo(&mut frame, &self.state);
+            draw_key_hud(&mut frame, size, &self.state);
+        }
+        if self.state.recording {
+            draw_rec_pill(&mut frame, size);
+        }
+
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        _bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> iced::mouse::Interaction {
+        iced::mouse::Interaction::None
+    }
+}
+
+/// Stacks a non-blocking [`PointerOverlayProgram`] canvas over `content` while recording or the
+/// live pointer overlay is active. Returns `content` untouched (zero widget overhead) otherwise.
+pub fn wrap_with_pointer_overlay<'a, M: 'a>(
+    content: iced::Element<'a, M>,
+    hub: &DevToolsHub,
+) -> iced::Element<'a, M> {
+    if !hub.is_overlay_enabled() && !hub.is_recording() {
+        return content;
+    }
+    let state = hub.live_pointer_overlay();
+    iced::widget::stack![
+        content,
+        iced::widget::canvas(PointerOverlayProgram { state })
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+    ]
+    .into()
+}
+
+/// Returns `true` when window frame ticks should stay subscribed so recording captures at full
+/// cadence or active pointer trail/ripple/key-HUD fade animations remain smooth.
+pub fn needs_overlay_redraw(hub: &DevToolsHub) -> bool {
+    if hub.is_recording() {
+        return true;
+    }
+    if !hub.is_overlay_enabled() {
+        return false;
+    }
+    let state = hub.live_pointer_overlay();
+    !state.trail.is_empty() || !state.ripples.is_empty() || !state.recent_keys.is_empty()
+}
+
+/// Creates a zero-permission GPU framebuffer screenshot [`iced::Task`] via
+/// [`iced::window::screenshot`], falling back to [`iced::window::oldest`] when `primary_window`
+/// is `None`.
+pub fn capture_frame_task<M: Send + 'static>(
+    primary_window: Option<iced::window::Id>,
+    map: fn(iced::window::Screenshot) -> M,
+) -> iced::Task<M> {
+    match primary_window {
+        Some(id) => iced::window::screenshot(id).map(map),
+        None => iced::window::oldest().then(move |opt| match opt {
+            Some(id) => iced::window::screenshot(id).map(map),
+            None => iced::Task::none(),
+        }),
+    }
+}
+
+/// Encodes and appends an [`iced::window::Screenshot`] RGBA framebuffer into `hub`.
+pub fn record_screenshot(shot: &iced::window::Screenshot, hub: &DevToolsHub) {
+    hub.record_frame_rgba(shot.size.width, shot.size.height, &shot.rgba);
+}
+
+/// Returns `true` when enough time has elapsed since `last_capture` to capture the next frame at
+/// `fps` (clamped to `1..=60`).
+pub fn should_capture_next_frame(last_capture: Option<Instant>, fps: u32, now: Instant) -> bool {
+    let clamped_fps = fps.clamp(1, 60);
+    let interval = Duration::from_millis((1000 / clamped_fps) as u64);
+    match last_capture {
+        None => true,
+        Some(last) => now.saturating_duration_since(last) >= interval,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use draki_devtools::{
+        RecordedInputKind, RecorderConfig, decode_png_to_rgba,
+    };
+    use iced::keyboard::key::{Code, Named, Physical};
+
+    fn key_pressed_event(
+        key: iced::keyboard::Key,
+        modifiers: iced::keyboard::Modifiers,
+    ) -> iced::Event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(Code::KeyA),
+            location: iced::keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    fn key_released_event(key: iced::keyboard::Key) -> iced::Event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyReleased {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(Code::KeyA),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn record_iced_event_tracks_mouse_buttons_scroll_modifiers_and_keys() {
+        let hub = DevToolsHub::new("iced", "Recorder Unit", "{}");
+        let mut tracker = IcedInputTracker::new();
+
+        // While disabled, tracker still updates cursor & modifiers but returns false and records nothing.
+        assert!(!record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: iced::Point::new(42.0, 84.0),
+            }),
+            &hub,
+        ));
+        assert_eq!(tracker.last_cursor(), (42.0, 84.0));
+        assert!(!record_iced_event(
+            &mut tracker,
+            &iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                iced::keyboard::Modifiers::SHIFT,
+            )),
+            &hub,
+        ));
+        assert_eq!(tracker.modifiers(), iced::keyboard::Modifiers::SHIFT);
+        assert_eq!(hub.recorder_status().event_count, 0);
+
+        // Start recording and exercise every supported input event.
+        hub.start_recording(RecorderConfig::default());
+
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: iced::Point::new(120.0, 240.0),
+            }),
+            &hub,
+        ));
+        assert_eq!(tracker.last_cursor(), (120.0, 240.0));
+
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right)),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Middle)),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Forward,
+            )),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Other(9),
+            )),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+            &hub,
+        ));
+
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Lines { x: 1.0, y: -2.0 },
+            }),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Pixels { x: 10.0, y: -30.0 },
+            }),
+            &hub,
+        ));
+
+        // ModifiersChanged updates tracker and is preserved when KeyPressed has explicit or empty modifiers.
+        assert!(!record_iced_event(
+            &mut tracker,
+            &iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                iced::keyboard::Modifiers::LOGO | iced::keyboard::Modifiers::ALT,
+            )),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &key_pressed_event(
+                iced::keyboard::Key::Character("s".into()),
+                iced::keyboard::Modifiers::NONE,
+            ),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &key_pressed_event(
+                iced::keyboard::Key::Named(Named::Enter),
+                iced::keyboard::Modifiers::CTRL | iced::keyboard::Modifiers::SHIFT,
+            ),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &key_released_event(iced::keyboard::Key::Named(Named::Enter)),
+            &hub,
+        ));
+
+        // Non-finite cursor coordinates and irrelevant events are rejected without corrupting state.
+        assert!(!record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: iced::Point::new(f32::NAN, 10.0),
+            }),
+            &hub,
+        ));
+        assert_eq!(tracker.last_cursor(), (120.0, 240.0));
+        assert!(!record_iced_event(
+            &mut tracker,
+            &iced::Event::Mouse(iced::mouse::Event::CursorEntered),
+            &hub,
+        ));
+        assert!(!record_iced_event(
+            &mut tracker,
+            &key_pressed_event(
+                iced::keyboard::Key::Unidentified,
+                iced::keyboard::Modifiers::NONE,
+            ),
+            &hub,
+        ));
+
+        let bundle = hub.stop_recording();
+        assert_eq!(bundle.events.len(), 13);
+        assert_eq!(
+            bundle.events[0].event,
+            RecordedInputKind::PointerMove { x: 120.0, y: 240.0 }
+        );
+        assert_eq!(
+            bundle.events[1].event,
+            RecordedInputKind::PointerDown {
+                x: 120.0,
+                y: 240.0,
+                button: PointerButton::Left,
+                click_index: 1,
+            }
+        );
+        assert_eq!(
+            bundle.events[2].event,
+            RecordedInputKind::PointerDown {
+                x: 120.0,
+                y: 240.0,
+                button: PointerButton::Right,
+                click_index: 2,
+            }
+        );
+        assert_eq!(
+            bundle.events[3].event,
+            RecordedInputKind::PointerDown {
+                x: 120.0,
+                y: 240.0,
+                button: PointerButton::Middle,
+                click_index: 3,
+            }
+        );
+        assert_eq!(
+            bundle.events[4].event,
+            RecordedInputKind::PointerDown {
+                x: 120.0,
+                y: 240.0,
+                button: PointerButton::Other,
+                click_index: 4,
+            }
+        );
+        assert_eq!(
+            bundle.events[5].event,
+            RecordedInputKind::PointerDown {
+                x: 120.0,
+                y: 240.0,
+                button: PointerButton::Other,
+                click_index: 5,
+            }
+        );
+        assert_eq!(
+            bundle.events[6].event,
+            RecordedInputKind::PointerDown {
+                x: 120.0,
+                y: 240.0,
+                button: PointerButton::Other,
+                click_index: 6,
+            }
+        );
+        assert_eq!(
+            bundle.events[7].event,
+            RecordedInputKind::PointerUp {
+                x: 120.0,
+                y: 240.0,
+                button: PointerButton::Left,
+            }
+        );
+        assert_eq!(
+            bundle.events[8].event,
+            RecordedInputKind::PointerScroll {
+                x: 120.0,
+                y: 240.0,
+                dx: SCROLL_LINE_PIXELS,
+                dy: -2.0 * SCROLL_LINE_PIXELS,
+            }
+        );
+        assert_eq!(
+            bundle.events[9].event,
+            RecordedInputKind::PointerScroll {
+                x: 120.0,
+                y: 240.0,
+                dx: 10.0,
+                dy: -30.0,
+            }
+        );
+        assert_eq!(
+            bundle.events[10].event,
+            RecordedInputKind::KeyDown {
+                key: "s".into(),
+                modifiers: vec!["Cmd".into(), "Alt".into()],
+            }
+        );
+        assert_eq!(
+            bundle.events[11].event,
+            RecordedInputKind::KeyDown {
+                key: "Enter".into(),
+                modifiers: vec!["Ctrl".into(), "Shift".into()],
+            }
+        );
+        assert_eq!(
+            bundle.events[12].event,
+            RecordedInputKind::KeyUp {
+                key: "Enter".into(),
+            }
+        );
+
+        // Overlay-only mode (not recording) updates live trail/ripples/keys without recording trace events.
+        let overlay_hub = DevToolsHub::new("iced", "Overlay Only", "{}");
+        overlay_hub.set_pointer_overlay(true);
+        let mut overlay_tracker = IcedInputTracker::new();
+        assert!(record_iced_event(
+            &mut overlay_tracker,
+            &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: iced::Point::new(15.0, 25.0),
+            }),
+            &overlay_hub,
+        ));
+        assert!(record_iced_event(
+            &mut overlay_tracker,
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            &overlay_hub,
+        ));
+        assert!(record_iced_event(
+            &mut overlay_tracker,
+            &key_pressed_event(
+                iced::keyboard::Key::Named(Named::Escape),
+                iced::keyboard::Modifiers::NONE,
+            ),
+            &overlay_hub,
+        ));
+        assert!(!record_iced_event(
+            &mut overlay_tracker,
+            &key_released_event(iced::keyboard::Key::Named(Named::Escape)),
+            &overlay_hub,
+        ));
+        assert_eq!(overlay_hub.recorder_status().event_count, 0);
+        let live = overlay_hub.live_pointer_overlay();
+        assert_eq!(live.cursor, Some((15.0, 25.0)));
+        assert_eq!(live.ripples.len(), 1);
+        assert_eq!(live.recent_keys.len(), 1);
+        assert_eq!(live.recent_keys[0].label, "Escape");
+    }
+
+    #[test]
+    fn should_capture_next_frame_enforces_clamped_fps_intervals() {
+        let t0 = Instant::now();
+
+        // First capture always triggers immediately.
+        assert!(should_capture_next_frame(None, 15, t0));
+        assert!(should_capture_next_frame(None, 0, t0));
+
+        // At 15 FPS: 1000 / 15 = 66ms interval.
+        assert!(!should_capture_next_frame(
+            Some(t0),
+            15,
+            t0 + Duration::from_millis(65)
+        ));
+        assert!(should_capture_next_frame(
+            Some(t0),
+            15,
+            t0 + Duration::from_millis(66)
+        ));
+
+        // FPS clamps to [1, 60]: 0 -> 1 FPS (1000ms), 240 -> 60 FPS (16ms).
+        assert!(!should_capture_next_frame(
+            Some(t0),
+            0,
+            t0 + Duration::from_millis(999)
+        ));
+        assert!(should_capture_next_frame(
+            Some(t0),
+            0,
+            t0 + Duration::from_millis(1000)
+        ));
+        assert!(!should_capture_next_frame(
+            Some(t0),
+            240,
+            t0 + Duration::from_millis(15)
+        ));
+        assert!(should_capture_next_frame(
+            Some(t0),
+            240,
+            t0 + Duration::from_millis(16)
+        ));
+
+        // Clock skew / reversed instants never panic and wait for interval.
+        let later = t0 + Duration::from_millis(50);
+        assert!(!should_capture_next_frame(Some(later), 60, t0));
+    }
+
+    #[test]
+    fn wrap_with_pointer_overlay_passes_through_when_disabled_and_stacks_when_enabled() {
+        let hub = DevToolsHub::new("iced", "Overlay Wrap Test", "{}");
+        assert!(!needs_overlay_redraw(&hub));
+
+        // Disabled fast-path returns the exact original widget instance untouched.
+        let el: iced::Element<'_, ()> = iced::widget::Space::new()
+            .width(iced::Length::Fixed(300.0))
+            .height(iced::Length::Fixed(200.0))
+            .into();
+        let orig_ptr = el.as_widget() as *const _ as *const ();
+        let passthrough = wrap_with_pointer_overlay(el, &hub);
+        assert_eq!(passthrough.as_widget() as *const _ as *const (), orig_ptr);
+
+        // Overlay enabled stacks PointerOverlayProgram on top while preserving base size.
+        hub.set_pointer_overlay(true);
+        assert!(!needs_overlay_redraw(&hub)); // Still idle until input arrives.
+        hub.record_pointer_down(50.0, 60.0, PointerButton::Left, None);
+        assert!(needs_overlay_redraw(&hub));
+
+        let el2: iced::Element<'_, ()> = iced::widget::Space::new()
+            .width(iced::Length::Fixed(300.0))
+            .height(iced::Length::Fixed(200.0))
+            .into();
+        let orig_ptr2 = el2.as_widget() as *const _ as *const ();
+        let stacked = wrap_with_pointer_overlay(el2, &hub);
+        assert_ne!(stacked.as_widget() as *const _ as *const (), orig_ptr2);
+        assert_eq!(
+            stacked.as_widget().size(),
+            iced::Size::new(iced::Length::Shrink, iced::Length::Shrink)
+        );
+
+        let fill_el: iced::Element<'_, ()> = iced::widget::Space::new()
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .into();
+        let fill_ptr = fill_el.as_widget() as *const _ as *const ();
+        let stacked_fill = wrap_with_pointer_overlay(fill_el, &hub);
+        assert_ne!(stacked_fill.as_widget() as *const _ as *const (), fill_ptr);
+        assert_eq!(
+            stacked_fill.as_widget().size(),
+            iced::Size::new(iced::Length::Fill, iced::Length::Fill)
+        );
+
+        // Recording enabled with overlay disabled still stacks so the REC pill can draw.
+        hub.start_recording(RecorderConfig {
+            show_overlay: false,
+            ..RecorderConfig::default()
+        });
+        assert!(needs_overlay_redraw(&hub));
+        let el3: iced::Element<'_, ()> = iced::widget::text("root").into();
+        let orig_ptr3 = el3.as_widget() as *const _ as *const ();
+        let stacked_rec = wrap_with_pointer_overlay(el3, &hub);
+        assert_ne!(stacked_rec.as_widget() as *const _ as *const (), orig_ptr3);
+
+        // PointerOverlayProgram never intercepts mouse interaction or consumes events.
+        let program = PointerOverlayProgram {
+            state: hub.live_pointer_overlay(),
+        };
+        let bounds = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(800.0, 600.0));
+        let cursor = iced::mouse::Cursor::Available(iced::Point::new(50.0, 60.0));
+        assert_eq!(
+            <PointerOverlayProgram as canvas::Program<()>>::mouse_interaction(
+                &program,
+                &(),
+                bounds,
+                cursor,
+            ),
+            iced::mouse::Interaction::None
+        );
+        let click_ev = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+            iced::mouse::Button::Left,
+        ));
+        assert!(
+            <PointerOverlayProgram as canvas::Program<()>>::update(
+                &program,
+                &mut (),
+                &click_ev,
+                bounds,
+                cursor,
+            )
+            .is_none()
+        );
+    }
+
+    fn decode_standard_base64(input: &str) -> Vec<u8> {
+        fn val(b: u8) -> Option<u8> {
+            match b {
+                b'A'..=b'Z' => Some(b - b'A'),
+                b'a'..=b'z' => Some(b - b'a' + 26),
+                b'0'..=b'9' => Some(b - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let clean: Vec<u8> = input
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        assert_eq!(clean.len() % 4, 0, "base64 length must be multiple of 4");
+        let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+        for &[c0, c1, c2, c3] in clean.as_chunks::<4>().0 {
+            let a = val(c0).expect("valid base64 char 0");
+            let b = val(c1).expect("valid base64 char 1");
+            out.push((a << 2) | (b >> 4));
+            if c2 != b'=' {
+                let c = val(c2).expect("valid base64 char 2");
+                out.push((b << 4) | (c >> 2));
+                if c3 != b'=' {
+                    let d = val(c3).expect("valid base64 char 3");
+                    out.push((c << 6) | d);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn record_screenshot_pushes_valid_png_frame_into_hub_and_capture_task_builds() {
+        let hub = DevToolsHub::new("iced", "Screenshot Test", "{}");
+        hub.start_recording(RecorderConfig::default());
+
+        // Build a synthetic 4x3 RGBA framebuffer with distinct pixel values.
+        let width = 4u32;
+        let height = 3u32;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&[(x * 60) as u8, (y * 80) as u8, 0xab, 0xff]);
+            }
+        }
+        let shot = iced::window::Screenshot::new(rgba.clone(), iced::Size::new(width, height), 2.0);
+        record_screenshot(&shot, &hub);
+
+        let bundle = hub.stop_recording();
+        assert_eq!(bundle.frames.len(), 1);
+        let frame = &bundle.frames[0];
+        assert_eq!(frame.width, width);
+        assert_eq!(frame.height, height);
+        assert_eq!(frame.seq, 1);
+
+        let png_bytes = decode_standard_base64(&frame.png_base64);
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let (dw, dh, decoded_rgba) = decode_png_to_rgba(&png_bytes).expect("valid png");
+        assert_eq!((dw, dh), (width, height));
+        assert_eq!(decoded_rgba, rgba);
+
+        // Verify capture_frame_task produces active task units for both Some(id) and None.
+        let task_some: iced::Task<iced::window::Screenshot> =
+            capture_frame_task(Some(iced::window::Id::unique()), |s| s);
+        let task_none: iced::Task<iced::window::Screenshot> = capture_frame_task(None, |s| s);
+        assert!(
+            task_some.units() >= 1,
+            "capture_frame_task(Some(id)) should produce an active screenshot task unit"
+        );
+        assert!(
+            task_none.units() >= 1,
+            "capture_frame_task(None) should produce an active oldest()-fallback task unit"
+        );
+    }
+}

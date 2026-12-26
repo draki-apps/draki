@@ -1,0 +1,1106 @@
+//! Software RGBA pointer overlay compositor, PNG codec helpers, and FFmpeg MP4/GIF video export.
+
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+use crate::recorder::{
+    DrakiTraceBundle, LivePointerTrailState, PointerButton, RIPPLE_LIFETIME_MS, TRAIL_LIFETIME_MS,
+    build_overlay_at_time,
+};
+
+const MAX_EXPORT_VIDEO_FRAMES: usize = 3_600;
+const MAX_EXPORT_VIDEO_DIM: u32 = 16_384;
+const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
+const TRAIL_COLOR: (u8, u8, u8) = (0x38, 0xbd, 0xf8); // #38bdf8 cyan
+const LEFT_RIPPLE_COLOR: (u8, u8, u8) = (0x38, 0xbd, 0xf8); // #38bdf8 cyan
+const RIGHT_RIPPLE_COLOR: (u8, u8, u8) = (0xf5, 0x9e, 0x0b); // #f59e0b amber
+const MIDDLE_RIPPLE_COLOR: (u8, u8, u8) = (0xa7, 0x8b, 0xfa); // #a78bfa violet
+const OTHER_RIPPLE_COLOR: (u8, u8, u8) = (0x34, 0xd3, 0x99); // #34d399 emerald
+const CURSOR_OUTLINE_COLOR: (u8, u8, u8) = (0x0f, 0x17, 0x2a);
+const CURSOR_FILL_COLOR: (u8, u8, u8) = (0xf8, 0xfa, 0xfc);
+
+static FFMPEG_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+/// Output container/codec formats supported by FFmpeg video export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFormat {
+    Mp4,
+    Gif,
+}
+
+impl VideoFormat {
+    pub fn from_str_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "mp4" | "h264" => Some(Self::Mp4),
+            "gif" => Some(Self::Gif),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Gif => "gif",
+        }
+    }
+}
+
+fn checked_rgba_len(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err("RGBA dimensions must be greater than zero".to_string());
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| format!("RGBA dimensions {width}x{height} overflow buffer size"))
+}
+
+/// Encodes an RGBA8888 pixel buffer into PNG bytes.
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let expected_len = checked_rgba_len(width, height)?;
+    if rgba.len() != expected_len {
+        return Err(format!(
+            "RGBA buffer size mismatch: expected {expected_len} bytes for {width}x{height}, got {}",
+            rgba.len()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(rgba.len() / 4);
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| format!("failed to write PNG header: {err}"))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|err| format!("failed to write PNG data: {err}"))?;
+    }
+    Ok(out)
+}
+
+/// Decodes PNG bytes (RGB, RGBA, Grayscale, Grayscale+Alpha, or Palette) into normalized RGBA8888.
+pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("failed to read PNG header: {err}"))?;
+
+    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut raw)
+        .map_err(|err| format!("failed to decode PNG frame: {err}"))?;
+    let bytes = &raw[..info.buffer_size()];
+
+    let expected_len = checked_rgba_len(info.width, info.height)?;
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(expected_len);
+            for &[r, g, b] in bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(expected_len);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(expected_len);
+            for &[g, a] in bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&[g, g, g, a]);
+            }
+            out
+        }
+        other => {
+            return Err(format!("unsupported decoded PNG color type: {other:?}"));
+        }
+    };
+
+    if rgba.len() != expected_len {
+        return Err(format!(
+            "decoded PNG RGBA size mismatch: expected {expected_len} bytes for {}x{}, got {}",
+            info.width,
+            info.height,
+            rgba.len()
+        ));
+    }
+
+    Ok((info.width, info.height, rgba))
+}
+
+/// Probes whether `ffmpeg` is executable on `PATH`, caching the result for process lifetime.
+pub fn is_ffmpeg_available() -> bool {
+    *FFMPEG_AVAILABLE.get_or_init(|| {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// Draws the fading mouse trail, expanding click ripples, and crisp pointer cursor onto an RGBA buffer.
+pub fn composite_pointer_overlay(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    overlay: &LivePointerTrailState,
+) {
+    let expected = match (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    {
+        Some(len) if len > 0 && rgba.len() >= len => len,
+        _ => return,
+    };
+
+    let mut canvas = RgbaCanvas {
+        rgba: &mut rgba[..expected],
+        width,
+        height,
+    };
+
+    draw_mouse_trail(&mut canvas, overlay);
+    draw_click_ripples(&mut canvas, overlay);
+    if let Some((x, y)) = overlay.cursor
+        && x.is_finite()
+        && y.is_finite()
+    {
+        canvas.draw_cursor(x, y);
+    }
+}
+
+struct FfmpegChildGuard {
+    child: Option<Child>,
+}
+
+impl FfmpegChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.as_mut().and_then(|c| c.stdin.take())
+    }
+
+    fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.as_mut().and_then(|c| c.stderr.take())
+    }
+
+    fn wait(mut self) -> std::io::Result<ExitStatus> {
+        let mut child = self.child.take().expect("ffmpeg child already waited");
+        child.wait()
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for FfmpegChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+enum WriteFailure {
+    Decode(String),
+    Pipe(String),
+}
+
+fn drain_bounded_stderr(mut stderr: ChildStderr) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < MAX_FFMPEG_STDERR_BYTES {
+                    let keep = (MAX_FFMPEG_STDERR_BYTES - captured.len()).min(n);
+                    captured.extend_from_slice(&chunk[..keep]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+/// Resamples `trace` onto a fixed-FPS timeline and pipes raw RGBA frames into `ffmpeg` to produce MP4 or GIF.
+pub fn export_video_with_ffmpeg(
+    trace: &DrakiTraceBundle,
+    output_path: &Path,
+    format: VideoFormat,
+    draw_cursor: bool,
+) -> Result<PathBuf, String> {
+    if !is_ffmpeg_available() {
+        return Err("ffmpeg executable not found on PATH".to_string());
+    }
+    if trace.frames.is_empty() {
+        return Err("cannot export video: trace contains no recorded frames".to_string());
+    }
+
+    let first_decoded = decode_recorded_frame(&trace.frames[0])?;
+    let base_w = if trace.viewport.0 > 0 {
+        trace.viewport.0
+    } else {
+        first_decoded.0
+    };
+    let base_h = if trace.viewport.1 > 0 {
+        trace.viewport.1
+    } else {
+        first_decoded.1
+    };
+    if base_w == 0 || base_h == 0 {
+        return Err("cannot export video: invalid zero frame dimensions".to_string());
+    }
+
+    // Pad odd dimensions by 1px so H.264 yuv420p encoding never fails.
+    let out_w = if base_w % 2 == 1 {
+        base_w
+            .checked_add(1)
+            .ok_or_else(|| "cannot export video: frame width overflow".to_string())?
+    } else {
+        base_w
+    };
+    let out_h = if base_h % 2 == 1 {
+        base_h
+            .checked_add(1)
+            .ok_or_else(|| "cannot export video: frame height overflow".to_string())?
+    } else {
+        base_h
+    };
+    if out_w > MAX_EXPORT_VIDEO_DIM || out_h > MAX_EXPORT_VIDEO_DIM {
+        return Err(format!(
+            "cannot export video: dimensions {out_w}x{out_h} exceed maximum {MAX_EXPORT_VIDEO_DIM}x{MAX_EXPORT_VIDEO_DIM}"
+        ));
+    }
+    let _ = checked_rgba_len(out_w, out_h)?;
+
+    let mut cached_rgba = fit_rgba_to_canvas(
+        &first_decoded.2,
+        first_decoded.0,
+        first_decoded.1,
+        out_w,
+        out_h,
+    )?;
+
+    let fps = trace.fps.clamp(1, 60);
+    let max_frame_t = trace.frames.last().map_or(0, |f| f.t_ms);
+    let max_event_t = trace.events.last().map_or(0, |e| e.t_ms);
+    let total_ms = trace.duration_ms.max(max_frame_t).max(max_event_t);
+    let raw_ticks = (((total_ms as f64 * fps as f64) / 1000.0).ceil() as usize).saturating_add(1);
+    let total_ticks = raw_ticks.clamp(1, MAX_EXPORT_VIDEO_FRAMES);
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create export directory: {err}"))?;
+    }
+
+    let mut cmd = build_ffmpeg_command(out_w, out_h, fps, output_path, format);
+    let mut guard = FfmpegChildGuard::new(
+        cmd.spawn()
+            .map_err(|err| format!("failed to spawn ffmpeg: {err}"))?,
+    );
+    let stdin = guard
+        .take_stdin()
+        .ok_or_else(|| "failed to open ffmpeg stdin pipe".to_string())?;
+    let stderr = guard
+        .take_stderr()
+        .ok_or_else(|| "failed to open ffmpeg stderr pipe".to_string())?;
+
+    let mut cached_idx: usize = 0;
+    let mut frame_buf = Vec::with_capacity(cached_rgba.len());
+    let mut frame_cursor: usize = 0;
+
+    std::thread::scope(|scope| {
+        // Drain stderr concurrently so ffmpeg never deadlocks waiting on a full OS stderr pipe.
+        let stderr_handle = scope.spawn(move || drain_bounded_stderr(stderr));
+
+        let write_result: Result<(), WriteFailure> = {
+            let mut stdin = stdin;
+            (|| {
+                for tick in 0..total_ticks {
+                    let t_ms = ((tick as u64) * 1000) / (fps as u64);
+                    while frame_cursor + 1 < trace.frames.len()
+                        && trace.frames[frame_cursor + 1].t_ms <= t_ms
+                    {
+                        frame_cursor += 1;
+                    }
+
+                    if frame_cursor != cached_idx {
+                        let (fw, fh, rgba) = decode_recorded_frame(&trace.frames[frame_cursor])
+                            .map_err(WriteFailure::Decode)?;
+                        cached_rgba = fit_rgba_to_canvas(&rgba, fw, fh, out_w, out_h)
+                            .map_err(WriteFailure::Decode)?;
+                        cached_idx = frame_cursor;
+                    }
+
+                    let slice_to_write: &[u8] = if draw_cursor {
+                        frame_buf.clear();
+                        frame_buf.extend_from_slice(&cached_rgba);
+                        let overlay = build_overlay_at_time(&trace.events, t_ms);
+                        composite_pointer_overlay(&mut frame_buf, out_w, out_h, &overlay);
+                        &frame_buf
+                    } else {
+                        &cached_rgba
+                    };
+
+                    if let Err(err) = stdin.write_all(slice_to_write) {
+                        return Err(WriteFailure::Pipe(format!(
+                            "failed writing frame {tick} to ffmpeg: {err}"
+                        )));
+                    }
+                }
+                stdin
+                    .flush()
+                    .map_err(|err| WriteFailure::Pipe(format!("failed flushing ffmpeg stdin: {err}")))
+            })()
+        };
+
+        if let Err(WriteFailure::Decode(decode_err)) = write_result {
+            guard.kill_and_wait();
+            let _ = stderr_handle.join();
+            let _ = std::fs::remove_file(output_path);
+            return Err(decode_err);
+        }
+
+        let status = match guard.wait() {
+            Ok(status) => status,
+            Err(err) => {
+                let _ = stderr_handle.join();
+                let _ = std::fs::remove_file(output_path);
+                return Err(format!("failed waiting on ffmpeg process: {err}"));
+            }
+        };
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+        if !status.success() {
+            let _ = std::fs::remove_file(output_path);
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            return Err(format!(
+                "ffmpeg exited with {status}: {}",
+                stderr_text.trim()
+            ));
+        }
+
+        if let Err(WriteFailure::Pipe(pipe_err)) = write_result {
+            let _ = std::fs::remove_file(output_path);
+            return Err(pipe_err);
+        }
+
+        Ok(output_path.to_path_buf())
+    })
+}
+
+fn build_ffmpeg_command(
+    width: u32,
+    height: u32,
+    fps: u32,
+    output_path: &Path,
+    format: VideoFormat,
+) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &format!("{width}x{height}"),
+        "-r",
+        &fps.to_string(),
+        "-i",
+        "-",
+    ]);
+
+    match format {
+        VideoFormat::Mp4 => {
+            cmd.args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+        }
+        VideoFormat::Gif => {
+            cmd.args([
+                "-vf",
+                "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer",
+            ]);
+        }
+    }
+
+    cmd.arg(output_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn decode_recorded_frame(
+    frame: &crate::recorder::RecordedFrame,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let png_bytes = BASE64_STANDARD
+        .decode(frame.png_base64.trim())
+        .map_err(|err| format!("invalid base64 in frame #{}: {err}", frame.seq))?;
+    decode_png_to_rgba(&png_bytes)
+}
+
+fn fit_rgba_to_canvas(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>, String> {
+    let src_len = checked_rgba_len(src_w, src_h)?;
+    if src.len() < src_len {
+        return Err(format!(
+            "source RGBA buffer too small: expected at least {src_len} bytes for {src_w}x{src_h}, got {}",
+            src.len()
+        ));
+    }
+    let dst_len = checked_rgba_len(dst_w, dst_h)?;
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src[..dst_len].to_vec());
+    }
+    let mut out = vec![0u8; dst_len];
+    for px in out.as_chunks_mut::<4>().0 {
+        *px = [13, 16, 22, 255];
+    }
+    let copy_w = src_w.min(dst_w) as usize;
+    let copy_h = src_h.min(dst_h) as usize;
+    let src_stride = (src_w as usize) * 4;
+    let dst_stride = (dst_w as usize) * 4;
+    let row_bytes = copy_w * 4;
+    for y in 0..copy_h {
+        let s0 = y * src_stride;
+        let d0 = y * dst_stride;
+        out[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+    }
+    Ok(out)
+}
+
+fn draw_mouse_trail(canvas: &mut RgbaCanvas<'_>, overlay: &LivePointerTrailState) {
+    if overlay.trail.len() < 2 {
+        return;
+    }
+    for pair in overlay.trail.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        if !p0.x.is_finite() || !p0.y.is_finite() || !p1.x.is_finite() || !p1.y.is_finite() {
+            continue;
+        }
+        let avg_age = (p0.age_ms.saturating_add(p1.age_ms)) / 2;
+        if avg_age > TRAIL_LIFETIME_MS {
+            continue;
+        }
+        let life = 1.0 - (avg_age as f32 / TRAIL_LIFETIME_MS as f32).clamp(0.0, 1.0);
+        let alpha = life * life * 0.85;
+        let radius = 1.5 * (0.45 + 0.55 * life);
+        canvas.draw_aa_segment((p0.x, p0.y), (p1.x, p1.y), radius, TRAIL_COLOR, alpha);
+    }
+}
+
+fn draw_click_ripples(canvas: &mut RgbaCanvas<'_>, overlay: &LivePointerTrailState) {
+    for ripple in &overlay.ripples {
+        if !ripple.x.is_finite() || !ripple.y.is_finite() || ripple.age_ms > RIPPLE_LIFETIME_MS {
+            continue;
+        }
+        let progress = (ripple.age_ms as f32 / RIPPLE_LIFETIME_MS as f32).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let color = match ripple.button {
+            PointerButton::Left => LEFT_RIPPLE_COLOR,
+            PointerButton::Right => RIGHT_RIPPLE_COLOR,
+            PointerButton::Middle => MIDDLE_RIPPLE_COLOR,
+            PointerButton::Other => OTHER_RIPPLE_COLOR,
+        };
+
+        let outer_radius = 6.0 + 26.0 * eased;
+        let outer_stroke = 2.6 * (1.0 - 0.35 * progress);
+        let outer_alpha = 0.9 * (1.0 - progress);
+        canvas.draw_ring(ripple.x, ripple.y, outer_radius, outer_stroke, color, outer_alpha);
+
+        let inner_radius = 4.5 * (1.0 - 0.55 * progress);
+        let inner_alpha = 0.95 * (1.0 - progress);
+        canvas.draw_filled_circle(ripple.x, ripple.y, inner_radius, color, inner_alpha);
+    }
+}
+
+struct RgbaCanvas<'a> {
+    rgba: &'a mut [u8],
+    width: u32,
+    height: u32,
+}
+
+impl RgbaCanvas<'_> {
+    fn blend_pixel(&mut self, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
+        if x < 0 || y < 0 || (x as u32) >= self.width || (y as u32) >= self.height {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.001 {
+            return;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let inv = 1.0 - a;
+        let dst_r = self.rgba[idx] as f32;
+        let dst_g = self.rgba[idx + 1] as f32;
+        let dst_b = self.rgba[idx + 2] as f32;
+        let dst_a = self.rgba[idx + 3] as f32 / 255.0;
+
+        self.rgba[idx] = (color.0 as f32 * a + dst_r * inv).round().clamp(0.0, 255.0) as u8;
+        self.rgba[idx + 1] = (color.1 as f32 * a + dst_g * inv).round().clamp(0.0, 255.0) as u8;
+        self.rgba[idx + 2] = (color.2 as f32 * a + dst_b * inv).round().clamp(0.0, 255.0) as u8;
+        self.rgba[idx + 3] = ((a + dst_a * inv) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+
+    fn bounds(&self, min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> (i32, i32, i32, i32) {
+        let max_col = i32::try_from(self.width).unwrap_or(i32::MAX) - 1;
+        let max_row = i32::try_from(self.height).unwrap_or(i32::MAX) - 1;
+        let x0 = (min_x.floor() as i32).max(0);
+        let x1 = (max_x.ceil() as i32).min(max_col);
+        let y0 = (min_y.floor() as i32).max(0);
+        let y1 = (max_y.ceil() as i32).min(max_row);
+        (x0, x1, y0, y1)
+    }
+
+    fn draw_aa_segment(
+        &mut self,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        radius: f32,
+        color: (u8, u8, u8),
+        alpha: f32,
+    ) {
+        if alpha <= 0.001 || radius <= 0.0 {
+            return;
+        }
+        let (x0, y0) = p0;
+        let (x1, y1) = p1;
+        let pad = radius + 1.0;
+        let (bx0, bx1, by0, by1) = self.bounds(
+            x0.min(x1) - pad,
+            x0.max(x1) + pad,
+            y0.min(y1) - pad,
+            y0.max(y1) + pad,
+        );
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len_sq = dx * dx + dy * dy;
+
+        for py in by0..=by1 {
+            let cy = py as f32 + 0.5;
+            for px in bx0..=bx1 {
+                let cx = px as f32 + 0.5;
+                let t = if len_sq > 1e-6 {
+                    (((cx - x0) * dx + (cy - y0) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let proj_x = x0 + t * dx;
+                let proj_y = y0 + t * dy;
+                let dist = ((cx - proj_x).powi(2) + (cy - proj_y).powi(2)).sqrt();
+                let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn draw_filled_circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        color: (u8, u8, u8),
+        alpha: f32,
+    ) {
+        if alpha <= 0.001 || radius <= 0.0 {
+            return;
+        }
+        let pad = radius + 1.0;
+        let (bx0, bx1, by0, by1) = self.bounds(cx - pad, cx + pad, cy - pad, cy + pad);
+        for py in by0..=by1 {
+            let y = py as f32 + 0.5;
+            for px in bx0..=bx1 {
+                let x = px as f32 + 0.5;
+                let dist = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+                let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn draw_ring(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke: f32,
+        color: (u8, u8, u8),
+        alpha: f32,
+    ) {
+        if alpha <= 0.001 || stroke <= 0.0 {
+            return;
+        }
+        let half = stroke * 0.5;
+        let pad = radius + half + 1.0;
+        let (bx0, bx1, by0, by1) = self.bounds(cx - pad, cx + pad, cy - pad, cy + pad);
+        for py in by0..=by1 {
+            let y = py as f32 + 0.5;
+            for px in bx0..=bx1 {
+                let x = px as f32 + 0.5;
+                let dist = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+                let ring_dist = (dist - radius).abs();
+                let cov = (half + 0.5 - ring_dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn draw_cursor(&mut self, x: f32, y: f32) {
+        // Subtle halo around hotspot for instant visual tracking.
+        self.draw_ring(x, y, 10.5, 1.6, TRAIL_COLOR, 0.55);
+
+        // Crisp pointer triangle with dark outline and bright fill anchored at (x, y).
+        let tip = (x, y);
+        let left_tail = (x + 1.0, y + 15.0);
+        let right_wing = (x + 11.5, y + 10.5);
+        self.draw_triangle_with_outline(tip, left_tail, right_wing);
+    }
+
+    fn draw_triangle_with_outline(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) {
+        let min_x = p0.0.min(p1.0).min(p2.0) - 3.0;
+        let max_x = p0.0.max(p1.0).max(p2.0) + 3.0;
+        let min_y = p0.1.min(p1.1).min(p2.1) - 3.0;
+        let max_y = p0.1.max(p1.1).max(p2.1) + 3.0;
+        let (bx0, bx1, by0, by1) = self.bounds(min_x, max_x, min_y, max_y);
+
+        for py in by0..=by1 {
+            let cy = py as f32 + 0.5;
+            for px in bx0..=bx1 {
+                let cx = px as f32 + 0.5;
+                let inside = point_in_triangle((cx, cy), p0, p1, p2);
+                let edge_dist = dist_to_segment((cx, cy), p0, p1)
+                    .min(dist_to_segment((cx, cy), p1, p2))
+                    .min(dist_to_segment((cx, cy), p2, p0));
+                let signed_dist = if inside { -edge_dist } else { edge_dist };
+
+                // Dark outline extends ~1.6px outside the triangle edge.
+                let outline_cov = (1.6 - signed_dist).clamp(0.0, 1.0);
+                if outline_cov > 0.0 {
+                    self.blend_pixel(px, py, CURSOR_OUTLINE_COLOR, 0.92 * outline_cov);
+                }
+                // Crisp light interior fill.
+                let fill_cov = (0.35 - signed_dist).clamp(0.0, 1.0);
+                if fill_cov > 0.0 {
+                    self.blend_pixel(px, py, CURSOR_FILL_COLOR, 0.98 * fill_cov);
+                }
+            }
+        }
+    }
+}
+
+fn point_in_triangle(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
+    let cross = |u: (f32, f32), v: (f32, f32), w: (f32, f32)| -> f32 {
+        (u.0 - w.0) * (v.1 - w.1) - (v.0 - w.0) * (u.1 - w.1)
+    };
+    let d1 = cross(p, a, b);
+    let d2 = cross(p, b, c);
+    let d3 = cross(p, c, a);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
+fn dist_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 1e-6 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let proj_x = a.0 + t * dx;
+    let proj_y = a.1 + t * dy;
+    ((p.0 - proj_x).powi(2) + (p.1 - proj_y).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recorder::{
+        ClickRipple, RecordedFrame, RecordedInputEvent, RecordedInputKind, TRACE_BUNDLE_VERSION,
+        TrailPoint,
+    };
+    use crate::test_support::TempDirGuard;
+
+    fn make_solid_rgba(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for _ in 0..(width * height) {
+            buf.extend_from_slice(&color);
+        }
+        buf
+    }
+
+    fn encode_png_with_color_type(
+        width: u32,
+        height: u32,
+        color_type: png::ColorType,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, width, height);
+            enc.set_color(color_type);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("png header");
+            writer.write_image_data(data).expect("png data");
+        }
+        out
+    }
+
+    #[test]
+    fn png_encode_and_decode_roundtrip_normalizes_color_types_and_validates_inputs() {
+        let mut rgba = make_solid_rgba(16, 12, [18, 24, 38, 255]);
+        let idx = (3 * 16 + 5) * 4;
+        rgba[idx..idx + 4].copy_from_slice(&[56, 189, 248, 200]);
+
+        let encoded = encode_rgba_to_png(16, 12, &rgba).expect("encode png");
+        assert!(encoded.starts_with(&[0x89, b'P', b'N', b'G']));
+
+        let (w, h, decoded) = decode_png_to_rgba(&encoded).expect("decode png");
+        assert_eq!((w, h), (16, 12));
+        assert_eq!(decoded, rgba);
+
+        // RGB, Grayscale, and GrayscaleAlpha normalize cleanly to RGBA8888.
+        let rgb_png = encode_png_with_color_type(2, 1, png::ColorType::Rgb, &[10, 20, 30, 40, 50, 60]);
+        assert_eq!(
+            decode_png_to_rgba(&rgb_png).expect("decode rgb"),
+            (2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255])
+        );
+
+        let gray_png = encode_png_with_color_type(2, 1, png::ColorType::Grayscale, &[77, 199]);
+        assert_eq!(
+            decode_png_to_rgba(&gray_png).expect("decode gray"),
+            (2, 1, vec![77, 77, 77, 255, 199, 199, 199, 255])
+        );
+
+        let ga_png = encode_png_with_color_type(1, 1, png::ColorType::GrayscaleAlpha, &[88, 128]);
+        assert_eq!(
+            decode_png_to_rgba(&ga_png).expect("decode gray-alpha"),
+            (1, 1, vec![88, 88, 88, 128])
+        );
+
+        // Specific error causes for invalid inputs.
+        let zero_w = encode_rgba_to_png(0, 10, &[]).expect_err("zero width");
+        assert!(zero_w.contains("greater than zero"), "unexpected: {zero_w}");
+        let zero_h = encode_rgba_to_png(10, 0, &[]).expect_err("zero height");
+        assert!(zero_h.contains("greater than zero"), "unexpected: {zero_h}");
+        let mismatch = encode_rgba_to_png(4, 4, &[0u8; 12]).expect_err("size mismatch");
+        assert!(mismatch.contains("buffer size mismatch"), "unexpected: {mismatch}");
+        let corrupt = decode_png_to_rgba(b"not-a-png").expect_err("corrupt png");
+        assert!(corrupt.contains("failed to read PNG header"), "unexpected: {corrupt}");
+
+        // VideoFormat label parsing & extension.
+        assert_eq!(VideoFormat::from_str_label("MP4"), Some(VideoFormat::Mp4));
+        assert_eq!(VideoFormat::from_str_label("h264"), Some(VideoFormat::Mp4));
+        assert_eq!(VideoFormat::from_str_label("gif"), Some(VideoFormat::Gif));
+        assert_eq!(VideoFormat::from_str_label("avi"), None);
+        assert_eq!(VideoFormat::Mp4.extension(), "mp4");
+        assert_eq!(VideoFormat::Gif.extension(), "gif");
+    }
+
+    #[test]
+    fn composite_pointer_overlay_draws_trail_ripple_and_cursor_safely_on_edges_and_odd_sizes() {
+        let bg = [15u8, 20, 30, 255];
+        let mut rgba = make_solid_rgba(63, 47, bg); // Odd dimensions.
+        let overlay = LivePointerTrailState {
+            overlay_enabled: true,
+            recording: true,
+            cursor: Some((30.0, 22.0)),
+            trail: vec![
+                TrailPoint { x: 8.0, y: 10.0, age_ms: 200 },
+                TrailPoint { x: 20.0, y: 16.0, age_ms: 80 },
+                TrailPoint { x: 30.0, y: 22.0, age_ms: 10 },
+            ],
+            ripples: vec![
+                // Isolated Right-click amber ripple away from the trail so it cannot be masked.
+                ClickRipple {
+                    x: 48.0,
+                    y: 12.0,
+                    button: PointerButton::Right,
+                    click_index: 1,
+                    age_ms: 80,
+                },
+                // Edge-clipped ripple should never panic out-of-bounds.
+                ClickRipple {
+                    x: 62.0,
+                    y: 46.0,
+                    button: PointerButton::Middle,
+                    click_index: 2,
+                    age_ms: 50,
+                },
+            ],
+            recent_keys: Vec::new(),
+        };
+
+        composite_pointer_overlay(&mut rgba, 63, 47, &overlay);
+
+        let pixel_at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 63 + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Cursor interior near (32, 26) should render bright opaque fill.
+        let cursor_px = pixel_at(32, 26);
+        assert!(
+            cursor_px[0] > 200 && cursor_px[1] > 200 && cursor_px[2] > 200 && cursor_px[3] == 255,
+            "expected bright cursor interior fill, got {cursor_px:?}"
+        );
+
+        // Trail midpoint near (14, 13) should be tinted by cyan trail (B boosted over R).
+        let trail_px = pixel_at(14, 13);
+        assert!(
+            trail_px[2] > bg[2] && trail_px[2] > trail_px[0] && trail_px[3] == 255,
+            "expected cyan trail pixel at (14, 13), got {trail_px:?}"
+        );
+
+        // Isolated Right-click amber ripple at (48, 12) should boost R above B.
+        let ripple_px = pixel_at(48, 12);
+        assert!(
+            ripple_px[0] > bg[0] && ripple_px[0] > ripple_px[2] && ripple_px[3] == 255,
+            "expected amber right-click ripple at (48, 12), got {ripple_px:?}"
+        );
+
+        // Far corner (0, 46) remains untouched.
+        assert_eq!(pixel_at(0, 46), bg);
+
+        // Edge-clipped diagonal trail on a tiny 3x3 canvas must blend onto center (1, 1) safely.
+        let mut tiny = make_solid_rgba(3, 3, bg);
+        let edge_overlay = LivePointerTrailState {
+            overlay_enabled: true,
+            recording: false,
+            cursor: Some((-5.0, 10.0)),
+            trail: vec![
+                TrailPoint { x: -10.0, y: -10.0, age_ms: 20 },
+                TrailPoint { x: 10.0, y: 10.0, age_ms: 10 },
+            ],
+            ripples: vec![],
+            recent_keys: vec![],
+        };
+        composite_pointer_overlay(&mut tiny, 3, 3, &edge_overlay);
+        let c = (3 + 1) * 4;
+        assert!(
+            tiny[c + 2] > bg[2] && tiny[c + 3] == 255,
+            "expected clipped trail to tint (1, 1), got {:?}",
+            &tiny[c..c + 4]
+        );
+    }
+
+    #[test]
+    fn composite_pointer_overlay_ignores_zero_undersized_and_nan_inputs() {
+        let bg = [20u8, 25, 35, 255];
+        let mut short = vec![0xAAu8; 4];
+        let nan_overlay = LivePointerTrailState {
+            overlay_enabled: true,
+            recording: false,
+            cursor: Some((f32::NAN, 10.0)),
+            trail: vec![
+                TrailPoint { x: f32::NAN, y: 5.0, age_ms: 10 },
+                TrailPoint { x: 10.0, y: f32::INFINITY, age_ms: 5 },
+            ],
+            ripples: vec![ClickRipple {
+                x: f32::NAN,
+                y: f32::NAN,
+                button: PointerButton::Left,
+                click_index: 1,
+                age_ms: 20,
+            }],
+            recent_keys: vec![],
+        };
+
+        // Zero-size and undersized buffers must return cleanly without mutation or panic.
+        composite_pointer_overlay(&mut short, 0, 4, &nan_overlay);
+        composite_pointer_overlay(&mut short, 4, 0, &nan_overlay);
+        composite_pointer_overlay(&mut short, 4, 4, &nan_overlay);
+        assert_eq!(short, vec![0xAAu8; 4]);
+
+        // Valid buffer with NaN/Inf coordinates must remain completely untouched.
+        let mut buf = make_solid_rgba(8, 8, bg);
+        let original = buf.clone();
+        composite_pointer_overlay(&mut buf, 8, 8, &nan_overlay);
+        assert_eq!(buf, original);
+
+        // fit_rgba_to_canvas rejects undersized source buffers.
+        let fit_err = fit_rgba_to_canvas(&[0u8; 4], 4, 4, 4, 4).expect_err("undersized src");
+        assert!(fit_err.contains("too small"), "unexpected error: {fit_err}");
+    }
+
+    #[test]
+    fn ffmpeg_exports_valid_mp4_and_gif_from_synthetic_trace() {
+        let dir = TempDirGuard::new("ffmpeg-export");
+
+        // Empty frame bundle must always fail cleanly with the expected cause.
+        let empty_trace = DrakiTraceBundle {
+            version: TRACE_BUNDLE_VERSION,
+            engine: "iced".into(),
+            app_title: "Empty".into(),
+            fps: 10,
+            duration_ms: 0,
+            viewport: (0, 0),
+            events: Vec::new(),
+            actions: Vec::new(),
+            frames: Vec::new(),
+        };
+        let empty_err =
+            export_video_with_ffmpeg(&empty_trace, &dir.path().join("empty.mp4"), VideoFormat::Mp4, true)
+                .expect_err("empty trace must fail");
+        if is_ffmpeg_available() {
+            assert!(
+                empty_err.contains("no recorded frames"),
+                "expected no recorded frames error, got: {empty_err}"
+            );
+        } else {
+            assert!(
+                empty_err.contains("ffmpeg"),
+                "expected missing ffmpeg error, got: {empty_err}"
+            );
+            return;
+        }
+
+        // Use odd dimensions (65x49) to exercise even-padding for H.264 yuv420p.
+        let width = 65u32;
+        let height = 49u32;
+        let colors = [
+            [18u8, 24, 38, 255],
+            [24, 34, 54, 255],
+            [30, 42, 68, 255],
+            [16, 28, 44, 255],
+        ];
+        let mut frames = Vec::new();
+        for (i, color) in colors.iter().enumerate() {
+            let rgba = make_solid_rgba(width, height, *color);
+            let png = encode_rgba_to_png(width, height, &rgba).expect("encode synthetic frame");
+            frames.push(RecordedFrame {
+                seq: (i + 1) as u64,
+                t_ms: (i as u64) * 150,
+                width,
+                height,
+                route: "/".into(),
+                png_base64: BASE64_STANDARD.encode(png),
+            });
+        }
+
+        let trace = DrakiTraceBundle {
+            version: TRACE_BUNDLE_VERSION,
+            engine: "iced".into(),
+            app_title: "FFmpeg Test".into(),
+            fps: 10,
+            duration_ms: 500,
+            viewport: (width, height),
+            events: vec![
+                RecordedInputEvent {
+                    t_ms: 50,
+                    event: RecordedInputKind::PointerMove { x: 12.0, y: 12.0 },
+                    route: "/".into(),
+                    target_node: None,
+                },
+                RecordedInputEvent {
+                    t_ms: 150,
+                    event: RecordedInputKind::PointerMove { x: 32.0, y: 24.0 },
+                    route: "/".into(),
+                    target_node: None,
+                },
+                RecordedInputEvent {
+                    t_ms: 200,
+                    event: RecordedInputKind::PointerDown {
+                        x: 32.0,
+                        y: 24.0,
+                        button: PointerButton::Left,
+                        click_index: 1,
+                    },
+                    route: "/".into(),
+                    target_node: Some("btn-ok".into()),
+                },
+            ],
+            actions: Vec::new(),
+            frames,
+        };
+
+        let mp4_path = dir.path().join("out.mp4");
+        let saved_mp4 = export_video_with_ffmpeg(&trace, &mp4_path, VideoFormat::Mp4, true)
+            .expect("export mp4");
+        let mp4_bytes = std::fs::read(&saved_mp4).expect("read mp4");
+        assert!(mp4_bytes.len() > 128, "mp4 unexpectedly tiny: {}", mp4_bytes.len());
+        assert!(
+            mp4_bytes.windows(4).take(16).any(|w| w == b"ftyp"),
+            "expected MP4 ftyp box header"
+        );
+        assert!(
+            mp4_bytes.windows(4).any(|w| w == b"moov"),
+            "expected finalized MP4 moov atom"
+        );
+
+        let gif_path = dir.path().join("out.gif");
+        let saved_gif = export_video_with_ffmpeg(&trace, &gif_path, VideoFormat::Gif, true)
+            .expect("export gif");
+        let gif_bytes = std::fs::read(&saved_gif).expect("read gif");
+        assert!(gif_bytes.len() > 64, "gif unexpectedly tiny: {}", gif_bytes.len());
+        assert!(gif_bytes.starts_with(b"GIF89a"), "expected GIF89a header");
+        assert_eq!(gif_bytes.last(), Some(&0x3B), "expected GIF trailer byte");
+
+        // Oversized viewport dimensions exceed MAX_EXPORT_VIDEO_DIM cleanly before spawn.
+        let mut huge_trace = trace.clone();
+        huge_trace.viewport = (MAX_EXPORT_VIDEO_DIM + 2, 16);
+        let huge_err = export_video_with_ffmpeg(
+            &huge_trace,
+            &dir.path().join("huge.mp4"),
+            VideoFormat::Mp4,
+            false,
+        )
+        .expect_err("oversized viewport must fail");
+        assert!(huge_err.contains("exceed maximum"), "unexpected: {huge_err}");
+
+        // Mid-stream decode error must kill/reap ffmpeg, surface decode error, and remove output.
+        let mut corrupt_trace = trace;
+        corrupt_trace.frames[1].png_base64 = "!!!not-base64!!!".into();
+        let corrupt_out = dir.path().join("corrupt.mp4");
+        let decode_err = export_video_with_ffmpeg(&corrupt_trace, &corrupt_out, VideoFormat::Mp4, false)
+            .expect_err("corrupt second frame must fail");
+        assert!(
+            decode_err.contains("invalid base64 in frame #2"),
+            "expected mid-stream decode error, got: {decode_err}"
+        );
+        assert!(
+            !corrupt_out.exists(),
+            "truncated output file must be removed on mid-stream decode failure"
+        );
+    }
+}

@@ -72,7 +72,13 @@ export function emitRouterAndThemeRuntime(
     "    WindowOpened(iced::window::Id),",
     "    WindowCloseRequested(iced::window::Id),",
     "    Noop,",
-    ...(devtools ? ["    DevToolsPoll,"] : []),
+    ...(devtools
+      ? [
+          "    DevToolsPoll,",
+          "    DevToolsInput(iced::Event),",
+          "    DevToolsFrame(iced::window::Screenshot),",
+        ]
+      : []),
     ...appMsgVariants,
     "}",
   ];

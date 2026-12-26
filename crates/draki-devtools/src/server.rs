@@ -3,10 +3,13 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use serde::Deserialize;
 
 use crate::hub::DevToolsHub;
 use crate::protocol::DevToolsCommand;
@@ -162,6 +165,15 @@ impl Drop for SubscriptionGuard<'_> {
     }
 }
 
+#[derive(Deserialize)]
+struct TraceExportRequest {
+    format: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    draw_cursor: Option<bool>,
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     port: u16,
@@ -170,7 +182,7 @@ fn handle_connection(
 ) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IO_POLL_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let req = match read_http_request(&mut stream, &shutdown) {
         Ok(Some(r)) => r,
@@ -216,6 +228,64 @@ fn handle_connection(
                 "application/json; charset=utf-8",
                 body.as_bytes(),
             );
+        }
+        ("GET", "/api/trace") => {
+            let body = serde_json::to_string(&hub.export_trace_bundle())
+                .unwrap_or_else(|_| "{}".to_string());
+            let _ = write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+        }
+        ("POST", "/api/trace/export") => {
+            match serde_json::from_slice::<TraceExportRequest>(&req.body) {
+                Ok(export_req) => {
+                    let res = hub.export_recording(
+                        &export_req.format,
+                        export_req.path.as_deref().map(Path::new),
+                        export_req.draw_cursor.unwrap_or(true),
+                    );
+                    match res {
+                        Ok(saved) => {
+                            let body = serde_json::json!({
+                                "ok": true,
+                                "path": saved.display().to_string(),
+                            })
+                            .to_string();
+                            let _ = write_http_response(
+                                &mut stream,
+                                200,
+                                "OK",
+                                "application/json; charset=utf-8",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            let body = serde_json::json!({ "error": err }).to_string();
+                            let _ = write_http_response(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                "application/json; charset=utf-8",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    let body = serde_json::json!({ "error": err.to_string() }).to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                    );
+                }
+            }
         }
         ("POST", "/api/command") => match serde_json::from_slice::<DevToolsCommand>(&req.body) {
             Ok(cmd) => {
@@ -724,6 +794,117 @@ mod tests {
         let close = ws::encode_client_frame(0x8, &1000u16.to_be_bytes(), [1, 2, 3, 4]);
         let _ = stream.write_all(&close);
         drop(stream);
+        drop(server);
+    }
+
+    #[test]
+    fn http_trace_get_and_export_endpoints_work_and_validate_format() {
+        use crate::recorder::{DrakiTraceBundle, PointerButton, RecorderConfig};
+        use crate::test_support::TempDirGuard;
+
+        let dir = TempDirGuard::new("server-trace-export");
+        let hub = DevToolsHub::new("iced", "Trace API App", "{}");
+        hub.start_recording(RecorderConfig {
+            fps: 10,
+            show_overlay: true,
+            ..RecorderConfig::default()
+        });
+        hub.record_pointer_move(10.0, 20.0);
+        hub.record_pointer_down(15.0, 25.0, PointerButton::Left, Some("go-btn".into()));
+        hub.record_frame_rgba(8, 8, &vec![0x44u8; 8 * 8 * 4]);
+
+        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
+        let port = server.port();
+
+        // GET /api/trace returns the live trace bundle.
+        let (status, trace_body) = http_exchange(
+            port,
+            &format!("GET /api/trace HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        let trace: DrakiTraceBundle = serde_json::from_str(&trace_body).expect("parse trace json");
+        assert_eq!(trace.app_title, "Trace API App");
+        assert_eq!(trace.viewport, (8, 8));
+        assert_eq!(trace.frames.len(), 1);
+        assert_eq!(trace.events.len(), 2);
+
+        // POST /api/trace/export writes a .draki-trace.json to requested path.
+        let out_path = dir.path().join("exported.draki-trace.json");
+        let payload = serde_json::json!({
+            "format": "trace",
+            "path": out_path.display().to_string(),
+            "draw_cursor": true
+        })
+        .to_string();
+        let req = format!(
+            "POST /api/trace/export HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {payload}",
+            payload.len()
+        );
+        let (status, resp_body) = http_exchange(port, &req);
+        assert_eq!(status, 200);
+        let resp: serde_json::Value = serde_json::from_str(&resp_body).expect("export resp json");
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["path"], out_path.display().to_string());
+        let loaded = DrakiTraceBundle::load_from_path(&out_path).expect("load exported trace");
+        assert_eq!(loaded.app_title, "Trace API App");
+        assert_eq!(loaded.viewport, (8, 8));
+        assert_eq!(loaded.frames.len(), 1);
+        assert_eq!(loaded.events.len(), 2);
+        assert_eq!(
+            hub.recorder_status().last_export_path.as_deref(),
+            Some(out_path.to_string_lossy().as_ref())
+        );
+
+        // Unknown format returns 400 and records last_export_error.
+        let bad_fmt = r#"{"format":"avi"}"#;
+        let bad_req = format!(
+            "POST /api/trace/export HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {bad_fmt}",
+            bad_fmt.len()
+        );
+        let (status, err_body) = http_exchange(port, &bad_req);
+        assert_eq!(status, 400);
+        let err_json: serde_json::Value = serde_json::from_str(&err_body).expect("400 json");
+        assert!(
+            err_json["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("unsupported export format"))
+        );
+        assert!(
+            hub.recorder_status()
+                .last_export_error
+                .as_deref()
+                .is_some_and(|s| s.contains("unsupported export format"))
+        );
+
+        // Malformed JSON returns 400 with structured error.
+        let bad_json = "{not json";
+        let malformed_req = format!(
+            "POST /api/trace/export HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {bad_json}",
+            bad_json.len()
+        );
+        let (status, bad_body) = http_exchange(port, &malformed_req);
+        assert_eq!(status, 400);
+        let bad_err: serde_json::Value = serde_json::from_str(&bad_body).expect("malformed json");
+        assert!(bad_err["error"].as_str().is_some_and(|s| !s.is_empty()));
+
         drop(server);
     }
 }

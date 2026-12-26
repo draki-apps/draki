@@ -339,12 +339,14 @@ pub fn resolve_node_meta_from_id_path<'a>(
     None
 }
 
-/// GPUI application DevTools controller owning an optional live HTTP+WebSocket [`DevToolsSession`]
-/// and always keeping an in-memory [`DevToolsHub`] registered for the native GPUI Inspector.
+/// GPUI application DevTools controller owning an optional live HTTP+WebSocket [`DevToolsSession`],
+/// an in-memory [`DevToolsHub`] registered for the native GPUI Inspector, and a lazy background
+/// window frame capturer for test recording.
 pub struct GpuiDevTools {
     session: Option<DevToolsSession>,
     active_hub: Arc<DevToolsHub>,
     node_index: Arc<HashMap<String, NodeDebugMeta>>,
+    capturer: crate::recorder::GpuiFrameCapturer,
 }
 
 impl GpuiDevTools {
@@ -359,10 +361,12 @@ impl GpuiDevTools {
         };
         let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
         register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
+        let capturer = crate::recorder::GpuiFrameCapturer::new(Arc::clone(&active_hub), app_title);
         Self {
             session,
             active_hub,
             node_index,
+            capturer,
         }
     }
 
@@ -373,11 +377,20 @@ impl GpuiDevTools {
         let active_hub = Arc::clone(session.hub());
         let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
         register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
+        let capturer = crate::recorder::GpuiFrameCapturer::new(Arc::clone(&active_hub), app_title);
         Ok(Self {
             session: Some(session),
             active_hub,
             node_index,
+            capturer,
         })
+    }
+
+    /// Synchronizes the background window frame capturer with the current recording state and
+    /// active window title.
+    pub fn sync_recorder(&self, window_title: &str) {
+        self.capturer.set_window_title(window_title);
+        self.capturer.sync();
     }
 
     /// Returns the shared [`DevToolsHub`] used by both Web DevTools and the native GPUI Inspector.
@@ -413,6 +426,7 @@ impl GpuiDevTools {
 
 impl Drop for GpuiDevTools {
     fn drop(&mut self) {
+        self.capturer.stop();
         if let Some(slot) = ACTIVE_DEVTOOLS.get() {
             let mut guard = slot.write().expect("ACTIVE_DEVTOOLS lock poisoned");
             if guard
@@ -536,7 +550,12 @@ pub fn map_command(cmd: DevToolsCommand) -> GpuiDevToolsAction {
         | DevToolsCommand::AnimReplay
         | DevToolsCommand::AnimReset
         | DevToolsCommand::ChartSetOverride { .. }
-        | DevToolsCommand::ChartClearOverride { .. } => GpuiDevToolsAction::Refresh,
+        | DevToolsCommand::ChartClearOverride { .. }
+        | DevToolsCommand::RecordStart { .. }
+        | DevToolsCommand::RecordStop
+        | DevToolsCommand::RecordClear
+        | DevToolsCommand::RecordToggleOverlay { .. }
+        | DevToolsCommand::RecordExport { .. } => GpuiDevToolsAction::Refresh,
     }
 }
 
@@ -762,6 +781,33 @@ mod tests {
         );
         assert_eq!(
             map_command(DevToolsCommand::ToggleLayoutExplain { enabled: true }),
+            GpuiDevToolsAction::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordStart {
+                fps: Some(30),
+                show_overlay: Some(true),
+            }),
+            GpuiDevToolsAction::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordStop),
+            GpuiDevToolsAction::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordClear),
+            GpuiDevToolsAction::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordToggleOverlay { enabled: false }),
+            GpuiDevToolsAction::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RecordExport {
+                format: "mp4".into(),
+                path: None,
+                draw_cursor: Some(true),
+            }),
             GpuiDevToolsAction::Refresh
         );
     }

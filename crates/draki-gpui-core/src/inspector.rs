@@ -41,7 +41,7 @@ mod detail {
         v_flex,
     };
 
-    use crate::color::rgba_f32;
+    use crate::color::{rgb_u8, rgba_f32};
     use crate::devtools::{
         ManifestRouteInfo, NodeDebugMeta, active_hub, active_node_index, extract_manifest_routes,
         resolve_node_meta_from_global_id,
@@ -115,6 +115,10 @@ mod detail {
                     .when_some(
                         hub.as_ref().zip(snapshot.as_ref()),
                         |this, (h, snap)| this.child(render_router_section(h, snap, cx)),
+                    )
+                    .when_some(
+                        hub.as_ref().zip(snapshot.as_ref()),
+                        |this, (h, snap)| this.child(render_recorder_section(h, snap, cx)),
                     )
                     .child(render_controls_section(hub.as_ref(), snapshot.as_ref(), cx))
                     .when_some(
@@ -483,6 +487,173 @@ mod detail {
                                 .child("Registered Routes"),
                         )
                         .child(h_flex().flex_wrap().gap_1().children(route_buttons)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_recorder_section(
+        hub: &Arc<DevToolsHub>,
+        snap: &DevToolsSnapshot,
+        cx: &Context<Inspector>,
+    ) -> AnyElement {
+        let rec = &snap.recorder;
+        let toggle_hub = Arc::clone(hub);
+        let is_recording = rec.recording;
+        let mut toggle_btn = Button::new("draki-rec-toggle")
+            .label(if is_recording { "Stop Rec" } else { "Start Rec" })
+            .xsmall()
+            .on_click(move |_, window, _| {
+                if is_recording {
+                    toggle_hub.apply_command(DevToolsCommand::RecordStop);
+                } else {
+                    toggle_hub.apply_command(DevToolsCommand::RecordStart {
+                        fps: None,
+                        show_overlay: None,
+                    });
+                }
+                window.refresh();
+            });
+        toggle_btn = if is_recording {
+            toggle_btn.danger()
+        } else {
+            toggle_btn.primary()
+        };
+
+        let overlay_hub = Arc::clone(hub);
+        let next_overlay = !rec.overlay_enabled;
+        let mut overlay_btn = Button::new("draki-rec-overlay")
+            .label("Pointer Overlay")
+            .xsmall()
+            .on_click(move |_, window, _| {
+                overlay_hub.apply_command(DevToolsCommand::RecordToggleOverlay {
+                    enabled: next_overlay,
+                });
+                window.refresh();
+            });
+        overlay_btn = if rec.overlay_enabled {
+            overlay_btn.primary()
+        } else {
+            overlay_btn.outline()
+        };
+
+        let trace_hub = Arc::clone(hub);
+        let has_data = rec.frame_count > 0 || rec.event_count > 0;
+        let export_trace_btn = Button::new("draki-rec-export-trace")
+            .label("Export Trace")
+            .xsmall()
+            .outline()
+            .disabled(!has_data)
+            .on_click(move |_, window, _| {
+                trace_hub.apply_command(DevToolsCommand::RecordExport {
+                    format: "trace".to_string(),
+                    path: None,
+                    draw_cursor: Some(true),
+                });
+                window.refresh();
+            });
+
+        let mp4_hub = Arc::clone(hub);
+        let export_mp4_btn = Button::new("draki-rec-export-mp4")
+            .label("Export MP4")
+            .xsmall()
+            .outline()
+            .disabled(rec.frame_count == 0 || !rec.ffmpeg_available)
+            .on_click(move |_, window, _| {
+                mp4_hub.apply_command(DevToolsCommand::RecordExport {
+                    format: "mp4".to_string(),
+                    path: None,
+                    draw_cursor: Some(true),
+                });
+                window.refresh();
+            });
+
+        let status_badge = if rec.recording {
+            Some(
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .bg(rgba_f32(239, 68, 68, 0.16))
+                    .border_1()
+                    .border_color(rgba_f32(239, 68, 68, 0.45))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb_u8(248, 113, 113))
+                    .child(format!(
+                        "REC • {}f • {} clicks",
+                        rec.frame_count, rec.click_count
+                    ))
+                    .into_any_element(),
+            )
+        } else if has_data {
+            Some(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{}f • {} clicks",
+                        rec.frame_count, rec.click_count
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let export_path = rec.last_export_path.clone().map(SharedString::new);
+        let export_error = rec.last_export_error.clone().map(SharedString::new);
+
+        section_card(cx)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_x_2()
+                    .child(section_heading("Recorder", cx))
+                    .children(status_badge),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(toggle_btn)
+                    .child(overlay_btn)
+                    .child(export_trace_btn)
+                    .child(export_mp4_btn),
+            )
+            .when_some(export_path, |this, path| {
+                this.child(
+                    h_flex()
+                        .gap_x_2()
+                        .items_center()
+                        .p_1p5()
+                        .rounded(px(6.0))
+                        .bg(rgba_f32(34, 197, 94, 0.10))
+                        .border_1()
+                        .border_color(rgba_f32(34, 197, 94, 0.30))
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .truncate()
+                                .child(path.clone()),
+                        )
+                        .child(Clipboard::new("draki-copy-rec-export").value(path)),
+                )
+            })
+            .when_some(export_error, |this, err| {
+                this.child(
+                    div()
+                        .p_1p5()
+                        .rounded(px(6.0))
+                        .bg(rgba_f32(239, 68, 68, 0.12))
+                        .border_1()
+                        .border_color(rgba_f32(239, 68, 68, 0.35))
+                        .text_xs()
+                        .text_color(rgb_u8(248, 113, 113))
+                        .child(err),
                 )
             })
             .into_any_element()

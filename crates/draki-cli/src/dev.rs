@@ -15,9 +15,48 @@ use crate::runner::{resolve_abs_path, run_codegen, spawn_cargo_with_env};
 
 /// Default port for the Draki Chrome-like DevTools server.
 pub const DEFAULT_DEVTOOLS_PORT: u16 = 9229;
+/// Minimum supported frame capture rate for DevTools session recording.
+pub const MIN_RECORD_FPS: u32 = 1;
+/// Maximum supported frame capture rate for DevTools session recording.
+pub const MAX_RECORD_FPS: u32 = 60;
+/// Default frame capture rate when `--record-fps` is not specified.
+pub const DEFAULT_RECORD_FPS: u32 = 15;
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 const WATCH_CHANNEL_CAPACITY: usize = 64;
+
+/// Optional DevTools session recording settings forwarded via environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordEnvConfig {
+    pub record: bool,
+    pub record_out: Option<PathBuf>,
+    pub record_fps: Option<u32>,
+    pub pointer_overlay: bool,
+}
+
+impl RecordEnvConfig {
+    /// Returns `true` when session recording should auto-start on launch (`--record` or `--record-out`).
+    pub fn recording_enabled(&self) -> bool {
+        self.record || self.record_out.is_some()
+    }
+
+    /// Returns `true` when the live pointer trail and click ripple overlay should be enabled.
+    pub fn overlay_enabled(&self) -> bool {
+        self.pointer_overlay || self.recording_enabled()
+    }
+
+    /// Returns `true` when any recording or overlay setting requires DevTools to be active.
+    pub fn implies_devtools(&self) -> bool {
+        self.overlay_enabled()
+    }
+
+    /// Returns the effective capture FPS clamped to `1..=60`, defaulting to `15`.
+    pub fn effective_fps(&self) -> u32 {
+        self.record_fps
+            .unwrap_or(DEFAULT_RECORD_FPS)
+            .clamp(MIN_RECORD_FPS, MAX_RECORD_FPS)
+    }
+}
 
 /// Configuration for [`run_dev_loop`].
 #[derive(Debug, Clone)]
@@ -27,6 +66,7 @@ pub struct DevOptions {
     pub iced_debug: bool,
     pub time_travel: bool,
     pub codegen_only: bool,
+    pub record: RecordEnvConfig,
 }
 
 /// Returns `true` for source files that should trigger a live codegen/rebuild pass,
@@ -114,6 +154,44 @@ pub fn build_devtools_env(devtools: bool, port: Option<u16>) -> Vec<(String, Str
     ]
 }
 
+/// Builds DevTools environment variables including optional session recording and
+/// pointer overlay settings (`DRAKI_DEVTOOLS_RECORD*` and `DRAKI_DEVTOOLS_OVERLAY`).
+///
+/// Enabling recording (`record` / `record_out`) or `pointer_overlay` automatically
+/// implies DevTools is active.
+pub fn build_devtools_env_with_recording(
+    devtools: bool,
+    port: Option<u16>,
+    record: &RecordEnvConfig,
+) -> Vec<(String, String)> {
+    let effective_devtools = devtools || record.implies_devtools();
+    let mut env = build_devtools_env(effective_devtools, port);
+    if !effective_devtools {
+        return env;
+    }
+
+    if record.recording_enabled() {
+        env.push(("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()));
+    }
+    if let Some(out_path) = &record.record_out {
+        env.push((
+            "DRAKI_DEVTOOLS_RECORD_OUT".to_string(),
+            out_path.to_string_lossy().into_owned(),
+        ));
+    }
+    if record.record_fps.is_some() {
+        env.push((
+            "DRAKI_DEVTOOLS_RECORD_FPS".to_string(),
+            record.effective_fps().to_string(),
+        ));
+    }
+    if record.overlay_enabled() {
+        env.push(("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()));
+    }
+
+    env
+}
+
 /// Formats the debug & DevTools shortcut banner for display at app launch.
 pub fn format_debug_banner(
     engine: Engine,
@@ -155,6 +233,33 @@ pub fn format_debug_banner(
     out
 }
 
+/// Formats the debug & DevTools shortcut banner including active recording or overlay status.
+pub fn format_debug_banner_with_recording(
+    engine: Engine,
+    devtools_port: Option<u16>,
+    iced_debug: bool,
+    time_travel: bool,
+    record: &RecordEnvConfig,
+) -> String {
+    let mut out = format_debug_banner(engine, devtools_port, iced_debug, time_travel);
+    if record.recording_enabled() {
+        let fps = record.effective_fps();
+        if let Some(out_path) = &record.record_out {
+            out.push_str(&format!(
+                "  • Recording:       Active ({fps} fps -> {}, pointer overlay on)\n",
+                out_path.display()
+            ));
+        } else {
+            out.push_str(&format!(
+                "  • Recording:       Active ({fps} fps, pointer overlay on)\n"
+            ));
+        }
+    } else if record.pointer_overlay {
+        out.push_str("  • Pointer Overlay: Active (live cursor trail & click ripples)\n");
+    }
+    out
+}
+
 /// Prints the debug & DevTools shortcut banner to stdout.
 pub fn print_debug_banner(
     engine: Engine,
@@ -165,6 +270,20 @@ pub fn print_debug_banner(
     print!(
         "{}",
         format_debug_banner(engine, devtools_port, iced_debug, time_travel)
+    );
+}
+
+/// Prints the debug & DevTools shortcut banner with active recording or overlay status to stdout.
+pub fn print_debug_banner_with_recording(
+    engine: Engine,
+    devtools_port: Option<u16>,
+    iced_debug: bool,
+    time_travel: bool,
+    record: &RecordEnvConfig,
+) {
+    print!(
+        "{}",
+        format_debug_banner_with_recording(engine, devtools_port, iced_debug, time_travel, record)
     );
 }
 
@@ -197,13 +316,14 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         iced_debug: opts.iced_debug,
         time_travel: opts.time_travel,
     });
-    let env_vars = build_devtools_env(true, Some(opts.devtools_port));
+    let env_vars = build_devtools_env_with_recording(true, Some(opts.devtools_port), &opts.record);
 
-    print_debug_banner(
+    print_debug_banner_with_recording(
         engine,
         Some(opts.devtools_port),
         opts.iced_debug,
         opts.time_travel,
+        &opts.record,
     );
 
     run_codegen(&project_dir, &abs_config, true)?;
@@ -571,6 +691,216 @@ mod tests {
                 ("DRAKI_DEVTOOLS_PORT".to_string(), "9444".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn build_devtools_env_with_recording_handles_flags_and_fps_clamping() {
+        let none = RecordEnvConfig::default();
+        assert!(build_devtools_env_with_recording(false, None, &none).is_empty());
+        assert_eq!(
+            build_devtools_env_with_recording(true, Some(9333), &none),
+            vec![
+                ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_PORT".to_string(), "9333".to_string()),
+            ]
+        );
+
+        let record_only = RecordEnvConfig {
+            record: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_devtools_env_with_recording(false, None, &record_only),
+            vec![
+                ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_PORT".to_string(), "9229".to_string()),
+                ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+            ]
+        );
+
+        let record_out_with_fps = RecordEnvConfig {
+            record: false,
+            record_out: Some(PathBuf::from("trace.mp4")),
+            record_fps: Some(30),
+            pointer_overlay: false,
+        };
+        assert_eq!(
+            build_devtools_env_with_recording(false, Some(9555), &record_out_with_fps),
+            vec![
+                ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_PORT".to_string(), "9555".to_string()),
+                ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                (
+                    "DRAKI_DEVTOOLS_RECORD_OUT".to_string(),
+                    "trace.mp4".to_string(),
+                ),
+                ("DRAKI_DEVTOOLS_RECORD_FPS".to_string(), "30".to_string()),
+                ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+            ]
+        );
+
+        let overlay_only = RecordEnvConfig {
+            pointer_overlay: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_devtools_env_with_recording(false, None, &overlay_only),
+            vec![
+                ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_PORT".to_string(), "9229".to_string()),
+                ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+            ]
+        );
+
+        let record_and_overlay = RecordEnvConfig {
+            record: true,
+            pointer_overlay: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_devtools_env_with_recording(false, None, &record_and_overlay),
+            vec![
+                ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_PORT".to_string(), "9229".to_string()),
+                ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+            ]
+        );
+
+        let fps_only = RecordEnvConfig {
+            record_fps: Some(30),
+            ..Default::default()
+        };
+        assert!(build_devtools_env_with_recording(false, None, &fps_only).is_empty());
+        assert_eq!(
+            build_devtools_env_with_recording(true, Some(9333), &fps_only),
+            vec![
+                ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_PORT".to_string(), "9333".to_string()),
+                ("DRAKI_DEVTOOLS_RECORD_FPS".to_string(), "30".to_string()),
+            ]
+        );
+
+        for (input_fps, expected_fps) in [
+            (0, "1"),
+            (1, "1"),
+            (60, "60"),
+            (120, "60"),
+            (u32::MAX, "60"),
+        ] {
+            let cfg = RecordEnvConfig {
+                record: true,
+                record_fps: Some(input_fps),
+                ..Default::default()
+            };
+            assert_eq!(
+                build_devtools_env_with_recording(false, None, &cfg),
+                vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                    ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_RECORD_FPS".to_string(),
+                        expected_fps.to_string(),
+                    ),
+                    ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn format_debug_banner_with_recording_displays_recording_and_overlay_status() {
+        let iced_base = format_debug_banner(Engine::Iced, Some(9229), false, false);
+        let gpui_base = format_debug_banner(Engine::Gpui, Some(9229), false, false);
+        assert_eq!(
+            format_debug_banner_with_recording(
+                Engine::Iced,
+                Some(9229),
+                false,
+                false,
+                &RecordEnvConfig::default(),
+            ),
+            iced_base
+        );
+
+        let recording = format_debug_banner_with_recording(
+            Engine::Iced,
+            Some(9229),
+            false,
+            false,
+            &RecordEnvConfig {
+                record: true,
+                ..Default::default()
+            },
+        );
+        let rec_suffix = recording
+            .strip_prefix(&iced_base)
+            .expect("recording banner should preserve base banner");
+        assert_eq!(rec_suffix.lines().count(), 1);
+        assert!(rec_suffix.contains("Recording:"));
+        assert!(rec_suffix.contains("Active (15 fps, pointer overlay on)"));
+        assert!(!rec_suffix.contains("->"));
+        assert!(!rec_suffix.contains("Pointer Overlay:"));
+
+        let recording_low_fps_with_overlay = format_debug_banner_with_recording(
+            Engine::Iced,
+            Some(9229),
+            false,
+            false,
+            &RecordEnvConfig {
+                record: true,
+                record_fps: Some(0),
+                pointer_overlay: true,
+                ..Default::default()
+            },
+        );
+        let low_suffix = recording_low_fps_with_overlay
+            .strip_prefix(&iced_base)
+            .expect("recording banner should preserve base banner");
+        assert_eq!(low_suffix.lines().count(), 1);
+        assert!(low_suffix.contains("Active (1 fps, pointer overlay on)"));
+        assert!(!low_suffix.contains("Pointer Overlay:"));
+
+        let recording_out = format_debug_banner_with_recording(
+            Engine::Gpui,
+            Some(9229),
+            false,
+            false,
+            &RecordEnvConfig {
+                record_out: Some(PathBuf::from("demo.mp4")),
+                record_fps: Some(120),
+                ..Default::default()
+            },
+        );
+        let out_suffix = recording_out
+            .strip_prefix(&gpui_base)
+            .expect("gpui recording banner should preserve base banner");
+        assert_eq!(out_suffix.lines().count(), 1);
+        assert!(out_suffix.contains("Recording:"));
+        assert!(out_suffix.contains("Active (60 fps -> demo.mp4, pointer overlay on)"));
+        assert!(!out_suffix.contains("Pointer Overlay:"));
+
+        let overlay_only = format_debug_banner_with_recording(
+            Engine::Iced,
+            Some(9229),
+            false,
+            false,
+            &RecordEnvConfig {
+                pointer_overlay: true,
+                ..Default::default()
+            },
+        );
+        let overlay_suffix = overlay_only
+            .strip_prefix(&iced_base)
+            .expect("overlay banner should preserve base banner");
+        assert_eq!(overlay_suffix.lines().count(), 1);
+        assert!(overlay_suffix.contains("Pointer Overlay: Active"));
+        assert!(!overlay_suffix.contains("Recording:"));
     }
 
     #[test]

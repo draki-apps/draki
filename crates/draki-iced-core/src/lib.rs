@@ -20,6 +20,9 @@ pub mod lottie;
 pub mod devtools;
 
 #[cfg(feature = "devtools")]
+pub mod recorder;
+
+#[cfg(feature = "devtools")]
 pub use draki_devtools;
 
 #[cfg(test)]

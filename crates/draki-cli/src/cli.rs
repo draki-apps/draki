@@ -7,8 +7,8 @@ use draki_runtime::BundleFormat;
 use crate::bundle::{BundleCliArgs, CliBuildRunner, cmd_bundle, cmd_targets};
 use crate::config::{DrakiConfig, Engine};
 use crate::dev::{
-    CargoDebugArgs, DEFAULT_DEVTOOLS_PORT, DevOptions, build_cargo_debug_args, build_devtools_env,
-    print_debug_banner, run_dev_loop,
+    CargoDebugArgs, DEFAULT_DEVTOOLS_PORT, DevOptions, RecordEnvConfig, build_cargo_debug_args,
+    build_devtools_env_with_recording, print_debug_banner_with_recording, run_dev_loop,
 };
 use crate::manifest::{
     extract_package_name, is_draki_package_name, plan_packages_sync, plan_project_sync,
@@ -114,6 +114,18 @@ pub enum Commands {
         /// Enable Iced time-travel debugging (`--features iced/time-travel`).
         #[arg(long)]
         time_travel: bool,
+        /// Auto-start DevTools trace/video recording on launch (implies `--devtools` and enables live pointer trail / click ripple overlay).
+        #[arg(long)]
+        record: bool,
+        /// Output file path to auto-export on exit (`.draki-trace.json`, `.mp4`, or `.gif`; implies `--record`).
+        #[arg(long)]
+        record_out: Option<PathBuf>,
+        /// Target frame capture FPS (`1..=60`, default `15`).
+        #[arg(long)]
+        record_fps: Option<u32>,
+        /// Show real-time mouse trail & click ripple overlay in the native window (implies `--devtools`).
+        #[arg(long)]
+        pointer_overlay: bool,
     },
 
     /// Start interactive dev mode: watch TSX/Rust sources, auto-regenerate, and launch with DevTools enabled.
@@ -133,6 +145,18 @@ pub enum Commands {
         /// Only watch and run TSX->Rust codegen without launching/restarting the native app.
         #[arg(long)]
         codegen_only: bool,
+        /// Auto-start DevTools trace/video recording on launch (implies `--devtools` and enables live pointer trail / click ripple overlay).
+        #[arg(long)]
+        record: bool,
+        /// Output file path to auto-export on exit (`.draki-trace.json`, `.mp4`, or `.gif`; implies `--record`).
+        #[arg(long)]
+        record_out: Option<PathBuf>,
+        /// Target frame capture FPS (`1..=60`, default `15`).
+        #[arg(long)]
+        record_fps: Option<u32>,
+        /// Show real-time mouse trail & click ripple overlay in the native window (implies `--devtools`).
+        #[arg(long)]
+        pointer_overlay: bool,
     },
 
     /// Show supported target platforms and bundle formats per rendering engine.
@@ -284,6 +308,10 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             devtools_port,
             iced_debug,
             time_travel,
+            record,
+            record_out,
+            record_fps,
+            pointer_overlay,
         } => cmd_run(&RunOptions {
             config,
             release,
@@ -292,6 +320,12 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             devtools_port,
             iced_debug,
             time_travel,
+            record: RecordEnvConfig {
+                record,
+                record_out,
+                record_fps,
+                pointer_overlay,
+            },
         }),
         Commands::Dev {
             config,
@@ -299,12 +333,22 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             iced_debug,
             time_travel,
             codegen_only,
+            record,
+            record_out,
+            record_fps,
+            pointer_overlay,
         } => run_dev_loop(&DevOptions {
             config,
             devtools_port,
             iced_debug,
             time_travel,
             codegen_only,
+            record: RecordEnvConfig {
+                record,
+                record_out,
+                record_fps,
+                pointer_overlay,
+            },
         }),
         Commands::Targets { engine, json } => cmd_targets(engine, json),
         Commands::Bundle {
@@ -446,6 +490,7 @@ struct RunOptions {
     devtools_port: Option<u16>,
     iced_debug: bool,
     time_travel: bool,
+    record: RecordEnvConfig,
 }
 
 fn cmd_build(config_path: &Path, codegen_only: bool, release: bool, devtools: bool) -> Result<()> {
@@ -479,7 +524,10 @@ struct RunLaunchPlan {
 }
 
 fn plan_run_launch(opts: &RunOptions, cfg: Option<&DrakiConfig>) -> RunLaunchPlan {
-    let effective_devtools = opts.debug || opts.devtools || cfg.is_some_and(|c| c.devtools);
+    let effective_devtools = opts.debug
+        || opts.devtools
+        || opts.record.implies_devtools()
+        || cfg.is_some_and(|c| c.devtools);
     let engine = cfg.map(|c| c.engine).unwrap_or(Engine::Iced);
     let cargo_args = build_cargo_debug_args(&CargoDebugArgs {
         subcommand: "run",
@@ -489,7 +537,8 @@ fn plan_run_launch(opts: &RunOptions, cfg: Option<&DrakiConfig>) -> RunLaunchPla
         iced_debug: opts.iced_debug,
         time_travel: opts.time_travel,
     });
-    let env_vars = build_devtools_env(effective_devtools, opts.devtools_port);
+    let env_vars =
+        build_devtools_env_with_recording(effective_devtools, opts.devtools_port, &opts.record);
     let show_banner = effective_devtools || opts.debug || opts.iced_debug || opts.time_travel;
     let banner_port =
         effective_devtools.then(|| opts.devtools_port.unwrap_or(DEFAULT_DEVTOOLS_PORT));
@@ -510,7 +559,13 @@ fn cmd_run(opts: &RunOptions) -> Result<()> {
 
     run_codegen(&project_dir, &abs_config, plan.effective_devtools)?;
     if plan.show_banner {
-        print_debug_banner(plan.engine, plan.banner_port, opts.iced_debug, opts.time_travel);
+        print_debug_banner_with_recording(
+            plan.engine,
+            plan.banner_port,
+            opts.iced_debug,
+            opts.time_travel,
+            &opts.record,
+        );
     }
 
     run_cargo_with_env(&project_dir, &plan.cargo_args, &plan.env_vars)
@@ -600,6 +655,10 @@ mod tests {
                 devtools_port,
                 iced_debug,
                 time_travel,
+                record,
+                record_out,
+                record_fps,
+                pointer_overlay,
             } => {
                 assert_eq!(config, PathBuf::from("draki.json"));
                 assert!(!release);
@@ -608,6 +667,10 @@ mod tests {
                 assert_eq!(devtools_port, Some(9333));
                 assert!(!iced_debug);
                 assert!(!time_travel);
+                assert!(!record);
+                assert_eq!(record_out, None);
+                assert_eq!(record_fps, None);
+                assert!(!pointer_overlay);
             }
             other => panic!("expected Run subcommand, got {other:?}"),
         }
@@ -657,12 +720,20 @@ mod tests {
                 iced_debug,
                 time_travel,
                 codegen_only,
+                record,
+                record_out,
+                record_fps,
+                pointer_overlay,
             } => {
                 assert_eq!(config, PathBuf::from("examples/demo/draki.json"));
                 assert_eq!(devtools_port, 9444);
                 assert!(!iced_debug);
                 assert!(!time_travel);
                 assert!(codegen_only);
+                assert!(!record);
+                assert_eq!(record_out, None);
+                assert_eq!(record_fps, None);
+                assert!(!pointer_overlay);
             }
             other => panic!("expected Dev subcommand, got {other:?}"),
         }
@@ -680,14 +751,139 @@ mod tests {
                 iced_debug,
                 time_travel,
                 codegen_only,
+                record,
+                record_out,
+                record_fps,
+                pointer_overlay,
             } => {
                 assert_eq!(config, PathBuf::from("draki.json"));
                 assert_eq!(devtools_port, 9229);
                 assert!(iced_debug);
                 assert!(time_travel);
                 assert!(!codegen_only);
+                assert!(!record);
+                assert_eq!(record_out, None);
+                assert_eq!(record_fps, None);
+                assert!(!pointer_overlay);
             }
             other => panic!("expected Dev subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_run_and_dev_with_recording_and_overlay_flags() {
+        let run_cli = Cli::try_parse_from([
+            "draki",
+            "run",
+            "--record",
+            "--record-out",
+            "out.mp4",
+            "--record-fps",
+            "24",
+        ])
+        .expect("`draki run` with recording flags should parse");
+
+        match run_cli.command {
+            Commands::Run {
+                record,
+                record_out,
+                record_fps,
+                pointer_overlay,
+                devtools,
+                ..
+            } => {
+                assert!(record);
+                assert_eq!(record_out, Some(PathBuf::from("out.mp4")));
+                assert_eq!(record_fps, Some(24));
+                assert!(!pointer_overlay);
+                assert!(!devtools);
+            }
+            other => panic!("expected Run subcommand, got {other:?}"),
+        }
+
+        let run_overlay = Cli::try_parse_from(["draki", "run", "--pointer-overlay"])
+            .expect("`draki run --pointer-overlay` should parse");
+        match run_overlay.command {
+            Commands::Run {
+                record,
+                record_out,
+                record_fps,
+                pointer_overlay,
+                devtools,
+                ..
+            } => {
+                assert!(!record);
+                assert_eq!(record_out, None);
+                assert_eq!(record_fps, None);
+                assert!(pointer_overlay);
+                assert!(!devtools);
+            }
+            other => panic!("expected Run subcommand, got {other:?}"),
+        }
+
+        let dev_cli = Cli::try_parse_from(["draki", "dev", "--record", "--pointer-overlay"])
+            .expect("`draki dev` with recording and overlay flags should parse");
+
+        match dev_cli.command {
+            Commands::Dev {
+                record,
+                record_out,
+                record_fps,
+                pointer_overlay,
+                ..
+            } => {
+                assert!(record);
+                assert_eq!(record_out, None);
+                assert_eq!(record_fps, None);
+                assert!(pointer_overlay);
+            }
+            other => panic!("expected Dev subcommand, got {other:?}"),
+        }
+
+        let dev_full = Cli::try_parse_from([
+            "draki",
+            "dev",
+            "--record",
+            "--record-out",
+            "session.gif",
+            "--record-fps",
+            "60",
+            "--pointer-overlay",
+        ])
+        .expect("`draki dev` with all recording and overlay flags should parse");
+        match dev_full.command {
+            Commands::Dev {
+                record,
+                record_out,
+                record_fps,
+                pointer_overlay,
+                ..
+            } => {
+                assert!(record);
+                assert_eq!(record_out, Some(PathBuf::from("session.gif")));
+                assert_eq!(record_fps, Some(60));
+                assert!(pointer_overlay);
+            }
+            other => panic!("expected Dev subcommand, got {other:?}"),
+        }
+
+        for bad_args in [
+            vec!["draki", "run", "--record-fps", "fast"],
+            vec!["draki", "dev", "--record-fps", "4294967296"],
+            vec!["draki", "run", "--record-fps=-5"],
+        ] {
+            let err =
+                Cli::try_parse_from(bad_args).expect_err("invalid --record-fps must be rejected");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+
+        for missing_val_args in [
+            vec!["draki", "run", "--record-fps"],
+            vec!["draki", "dev", "--record-out"],
+        ] {
+            let err = Cli::try_parse_from(missing_val_args)
+                .expect_err("missing recording option value must be rejected");
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
         }
     }
 
@@ -715,6 +911,7 @@ mod tests {
             devtools_port: None,
             iced_debug: false,
             time_travel: false,
+            record: RecordEnvConfig::default(),
         }
     }
 
@@ -829,6 +1026,191 @@ mod tests {
                     ("DRAKI_DEVTOOLS_PORT".to_string(), "9555".to_string()),
                 ],
                 banner_port: Some(9555),
+                show_banner: true,
+            }
+        );
+    }
+
+    #[test]
+    fn plan_run_launch_auto_enables_devtools_for_record_and_pointer_overlay() {
+        let iced_cfg = DrakiConfig::for_engine(Engine::Iced);
+        let gpui_cfg = DrakiConfig::for_engine(Engine::Gpui);
+
+        let record_iced = RunOptions {
+            record: RecordEnvConfig {
+                record: true,
+                record_out: Some(PathBuf::from("out.mp4")),
+                record_fps: Some(24),
+                pointer_overlay: false,
+            },
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&record_iced, Some(&iced_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "draki-iced-core/devtools".to_string(),
+                ],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                    ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_RECORD_OUT".to_string(),
+                        "out.mp4".to_string(),
+                    ),
+                    ("DRAKI_DEVTOOLS_RECORD_FPS".to_string(), "24".to_string()),
+                    ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                ],
+                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                show_banner: true,
+            }
+        );
+
+        let record_out_only_iced = RunOptions {
+            record: RecordEnvConfig {
+                record_out: Some(PathBuf::from("session.draki-trace.json")),
+                ..Default::default()
+            },
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&record_out_only_iced, Some(&iced_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "draki-iced-core/devtools".to_string(),
+                ],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                    ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_RECORD_OUT".to_string(),
+                        "session.draki-trace.json".to_string(),
+                    ),
+                    ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                ],
+                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                show_banner: true,
+            }
+        );
+
+        let overlay_iced = RunOptions {
+            record: RecordEnvConfig {
+                pointer_overlay: true,
+                ..Default::default()
+            },
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&overlay_iced, Some(&iced_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "draki-iced-core/devtools".to_string(),
+                ],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                    ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                ],
+                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                show_banner: true,
+            }
+        );
+
+        let record_custom_port_and_iced_debug = RunOptions {
+            devtools_port: Some(9777),
+            iced_debug: true,
+            record: RecordEnvConfig {
+                record: true,
+                ..Default::default()
+            },
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&record_custom_port_and_iced_debug, Some(&iced_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "draki-iced-core/devtools,iced/debug".to_string(),
+                ],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    ("DRAKI_DEVTOOLS_PORT".to_string(), "9777".to_string()),
+                    ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                    ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                ],
+                banner_port: Some(9777),
+                show_banner: true,
+            }
+        );
+
+        let fps_only_without_devtools = RunOptions {
+            record: RecordEnvConfig {
+                record_fps: Some(30),
+                ..Default::default()
+            },
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&fps_only_without_devtools, Some(&iced_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: false,
+                cargo_args: vec!["run".to_string()],
+                env_vars: Vec::new(),
+                banner_port: None,
+                show_banner: false,
+            }
+        );
+
+        let record_gpui = RunOptions {
+            record: RecordEnvConfig {
+                record: true,
+                ..Default::default()
+            },
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&record_gpui, Some(&gpui_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: true,
+                cargo_args: vec!["run".to_string()],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                    ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                    ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                ],
+                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
                 show_banner: true,
             }
         );
