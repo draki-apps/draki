@@ -74,3 +74,52 @@ jobs:
         run: cargo test --workspace
       - name: Run Rust clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  website-and-wasm:
+    name: GPUI WASM Examples & Website Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpui-wasm
+      - name: Install wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.131
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Lint draki-gpui-core on wasm32-unknown-unknown
+        run: cargo clippy --target wasm32-unknown-unknown -p draki-gpui-core --features motion,chart -- -D warnings
+      - name: Compile GPUI WASM examples
+        run: pnpm build:wasm-examples
+      - name: Typecheck & build Astro documentation website
+        env:
+          SITE_URL: https://draki-apps.github.io
+          BASE_PATH: /draki
+        run: |
+          pnpm website:check
+          pnpm website:build
+      - name: Verify built website, Pagefind index, and GPUI WASM assets
+        run: |
+          test -f website/dist/index.html
+          test -f website/dist/docs/index.html
+          test -f website/dist/examples/index.html
+          test -f website/dist/pagefind/pagefind.js
+          test -f website/dist/.nojekyll
+          for slug in counter charts studio; do
+            test -f "website/dist/wasm-examples/${slug}/index.html"
+            test -f "website/dist/wasm-examples/${slug}/app.js"
+            test -s "website/dist/wasm-examples/${slug}/app_bg.wasm"
+          done
