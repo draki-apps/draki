@@ -1,20 +1,24 @@
 //! End-to-end headless Ratatui `TestBackend`, focus, routing, modal, plugin, and RAII tests for `draki-tui-core`.
 
+use std::borrow::Cow;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use draki_tui_core::crossterm::event::{KeyCode, KeyModifiers};
 use draki_tui_core::{
-    AppCommand, BootContext, DrakiPlugin, DrakiRoute, HostWindowConfig, Location, PluginError,
-    PluginEvent, RawModeGuard, Router, RouterMessage, SystemEvent, TargetPlatform,
+    AppCommand, AppLifecycle, BootContext, DrakiPlugin, DrakiRoute, EngineKind, HostWindowConfig,
+    Location, MAX_CONCURRENT_SPAWNS, MAX_MESSAGES_PER_PUMP, MAX_PENDING_PLUGIN_RESULTS,
+    PluginError, PluginEvent, RawModeGuard, Router, RouterMessage, SystemEvent, TargetPlatform,
     TerminalLifecycleOps, ThemeMessage, ThemeMode, TuiAlign, TuiAppBuilder, TuiAppConfig,
     TuiApplication, TuiBorder, TuiChartKind, TuiColor, TuiEffect, TuiError, TuiEvent,
-    TuiEventListener, TuiLength, TuiNode, TuiPadding, TuiSpan, TuiTestDriver, button, chart,
-    checkbox, column, container, divider, empty, grid, input, markdown, mouse_area, opaque,
-    progress, radio, rich_text, row, scroll_area, select, slider, spacer, stack, switch, table,
-    text, text_editor, tooltip, tui_box, tui_gauge, tui_list, tui_sparkline, tui_status_bar,
+    TuiEventListener, TuiLength, TuiNode, TuiPadding, TuiSpan, TuiStyle, TuiTestDriver, button,
+    chart, checkbox, column, container, divider, empty, grid, input, markdown, mouse_area,
+    normalized_ratio, opaque, progress, radio, rich_text, row, sanitize_terminal_text, scroll_area,
+    select, slider, spacer, stack, switch, table, text, text_editor, tooltip, tui_box, tui_gauge,
+    tui_list, tui_sparkline, tui_status_bar,
 };
 
 fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -1362,6 +1366,10 @@ fn lifecycle_plugins_listeners_host_commands_errors_and_async_effects_work_end_t
         }),
         "async spawn effect did not deliver within 2s"
     );
+    assert!(
+        wait_until(Duration::from_secs(2), || ad.active_spawns() == 0),
+        "completed async spawn must decrement active_spawns back to 0"
+    );
 
     ad.send_key(KeyCode::Tab, KeyModifiers::NONE).unwrap();
     ad.send_key(KeyCode::Enter, KeyModifiers::NONE).unwrap();
@@ -1402,4 +1410,540 @@ fn lifecycle_plugins_listeners_host_commands_errors_and_async_effects_work_end_t
         .unwrap();
     err_driver.pump().unwrap();
     assert_eq!(err_driver.app().status, "keep");
+    assert_eq!(
+        err_driver.pending_plugin_results(),
+        0,
+        "plugin error reply must evict pending result callback"
+    );
+}
+
+#[test]
+fn non_finite_and_inverted_bounds_on_gauge_progress_and_slider_never_panic() {
+    assert_eq!(normalized_ratio(f32::NAN, 0.0, 100.0), 0.0);
+    assert_eq!(normalized_ratio(50.0, f32::NAN, 100.0), 0.0);
+    assert_eq!(normalized_ratio(50.0, 0.0, f32::NAN), 0.0);
+    assert_eq!(normalized_ratio(f32::INFINITY, 0.0, 100.0), 0.0);
+    assert_eq!(normalized_ratio(f32::NEG_INFINITY, 0.0, 100.0), 0.0);
+    assert_eq!(normalized_ratio(50.0, 100.0, 0.0), 0.0);
+    assert_eq!(normalized_ratio(50.0, 50.0, 50.0), 0.0);
+    assert_eq!(normalized_ratio(0.0, -f32::MAX, f32::MAX), 0.5);
+
+    struct NumericEdgeApp {
+        slider_b_val: f32,
+        slider_c_val: f32,
+        last_slider_a: Option<f32>,
+        last_slider_b: Option<f32>,
+        last_slider_c: Option<f32>,
+    }
+
+    #[derive(Debug, Clone)]
+    enum NumMsg {
+        SliderA(f32),
+        SliderB(f32),
+        SliderC(f32),
+    }
+
+    impl TuiApplication for NumericEdgeApp {
+        type Message = NumMsg;
+        fn title(&self) -> String {
+            "NumericEdge".to_string()
+        }
+        fn update(&mut self, msg: NumMsg) -> TuiEffect<NumMsg> {
+            match msg {
+                NumMsg::SliderA(v) => self.last_slider_a = Some(v),
+                NumMsg::SliderB(v) => {
+                    self.slider_b_val = v;
+                    self.last_slider_b = Some(v);
+                }
+                NumMsg::SliderC(v) => {
+                    self.slider_c_val = v;
+                    self.last_slider_c = Some(v);
+                }
+            }
+            TuiEffect::None
+        }
+        fn view(&self) -> TuiNode<NumMsg> {
+            column(vec![
+                tui_gauge(f64::NAN, None),
+                tui_gauge(f64::INFINITY, None),
+                tui_gauge(f64::NEG_INFINITY, None),
+                progress(f32::NAN, 0.0, 100.0),
+                progress(50.0, 100.0, 0.0),
+                slider(
+                    f32::NAN,
+                    100.0,
+                    0.0,
+                    f32::NAN,
+                    Some(Arc::new(NumMsg::SliderA)),
+                ),
+                // Direct enum variant bypassing slider() constructor with inverted/NaN bounds
+                TuiNode::Slider {
+                    value: self.slider_b_val,
+                    min: 50.0,
+                    max: 10.0,
+                    step: -5.0,
+                    on_change: Some(Arc::new(NumMsg::SliderB)),
+                    style: TuiStyle::default(),
+                },
+                // Overflow guard: f32::MAX + f32::MAX must clamp to f32::MAX, not Inf/NaN
+                slider(
+                    self.slider_c_val,
+                    0.0,
+                    f32::MAX,
+                    f32::MAX,
+                    Some(Arc::new(NumMsg::SliderC)),
+                ),
+            ])
+        }
+    }
+
+    let mut driver = TuiTestDriver::new(NumericEdgeApp {
+        slider_b_val: f32::NAN,
+        slider_c_val: f32::MAX,
+        last_slider_a: None,
+        last_slider_b: None,
+        last_slider_c: None,
+    });
+    driver.render(80, 20).unwrap();
+    let buf = driver.buffer_text();
+    assert_eq!(
+        buf.matches("0%").count(),
+        5,
+        "all 5 non-finite/inverted gauges & progress bars must render 0%:\n{buf}"
+    );
+    assert!(
+        !buf.contains("NaN") && !buf.contains("inf") && !buf.contains("Inf"),
+        "buffer must never contain NaN or Inf:\n{buf}"
+    );
+
+    // Focus slider A (index 0): sanitized (value=0, lo=0, hi=100, step=1) -> Right emits 1.0
+    driver.send_key(KeyCode::Tab, KeyModifiers::NONE).unwrap();
+    driver.app_mut().last_slider_a.take();
+    driver.send_key(KeyCode::Right, KeyModifiers::NONE).unwrap();
+    assert_eq!(driver.app_mut().last_slider_a.take(), Some(1.0));
+
+    // Focus raw inverted/NaN slider B (index 1): sanitized (value=10, lo=10, hi=50, step=1)
+    driver.send_key(KeyCode::Tab, KeyModifiers::NONE).unwrap();
+    driver.app_mut().last_slider_b.take();
+    driver.send_key(KeyCode::Right, KeyModifiers::NONE).unwrap();
+    assert_eq!(driver.app_mut().last_slider_b.take(), Some(11.0));
+    driver.send_key(KeyCode::Left, KeyModifiers::NONE).unwrap();
+    assert_eq!(driver.app_mut().last_slider_b.take(), Some(10.0));
+
+    // Focus overflow slider C (index 2): f32::MAX + f32::MAX clamps to f32::MAX; Left steps to 0.0
+    driver.send_key(KeyCode::Tab, KeyModifiers::NONE).unwrap();
+    driver.app_mut().last_slider_c.take();
+    driver.send_key(KeyCode::Right, KeyModifiers::NONE).unwrap();
+    assert_eq!(driver.app_mut().last_slider_c.take(), Some(f32::MAX));
+    driver.send_key(KeyCode::Left, KeyModifiers::NONE).unwrap();
+    assert_eq!(driver.app_mut().last_slider_c.take(), Some(0.0));
+}
+
+#[test]
+fn terminal_escape_injection_is_stripped_across_all_widgets_and_input_rejects_controls() {
+    // Fast-path clean text (including compound ZWJ + variation-selector emoji) stays borrowed.
+    assert!(matches!(
+        sanitize_terminal_text("Clean UTF-8 世界 🚀 👨‍👩‍👧‍👦 ⚠️", false),
+        Cow::Borrowed("Clean UTF-8 世界 🚀 👨‍👩‍👧‍👦 ⚠️")
+    ));
+    assert!(matches!(
+        sanitize_terminal_text("Line 1\nLine 2", true),
+        Cow::Borrowed("Line 1\nLine 2")
+    ));
+
+    // Strip OSC 52 (BEL, 7-bit ST, 8-bit ST), 8-bit OSC, 7-bit & 8-bit CSI, DCS/APC/PM/SOS, 2-byte ESC, C0, DEL, C1.
+    assert_eq!(
+        sanitize_terminal_text("A\x1b]52;c;ZXZpbA==\x07B", false),
+        "AB"
+    );
+    assert_eq!(
+        sanitize_terminal_text("A\x1b]52;c;ZXZpbA==\x1b\\B", false),
+        "AB"
+    );
+    assert_eq!(
+        sanitize_terminal_text("A\x1b]0;title\u{009c}B", false),
+        "AB"
+    );
+    assert_eq!(
+        sanitize_terminal_text("A\u{009d}52;c;ZXZpbA==\x07B", false),
+        "AB"
+    );
+    assert_eq!(
+        sanitize_terminal_text("\x1b[2J\x1b[31;1mSafe\x1b[0m\u{009b}32mText", false),
+        "SafeText"
+    );
+    assert_eq!(
+        sanitize_terminal_text(
+            "1\x1bPdcs\x1b\\2\x1b_Gapc\x1b\\3\x1b^pm\x1b\\4\x1bXsos\x1b\\5\x1bc6\x1b(B7",
+            false
+        ),
+        "1234567"
+    );
+    assert_eq!(
+        sanitize_terminal_text("ok\0\x07\x08\r\x7f\u{0085}done", false),
+        "okdone"
+    );
+    assert_eq!(
+        sanitize_terminal_text("row1\r\nrow2\tcol", true),
+        "row1\nrow2    col"
+    );
+    assert_eq!(sanitize_terminal_text("row1\r\nrow2", false), "row1 row2");
+
+    // Unicode BiDi overrides/isolates/marks, invisible format chars, and U+2028/U+2029 line/paragraph separators.
+    assert_eq!(
+        sanitize_terminal_text(
+            "A\u{061c}B\u{200e}C\u{200f}D\u{202a}\u{202e}E\u{2066}\u{2069}F\u{200b}G\u{2060}H\u{feff}I",
+            false
+        ),
+        "ABCDEFGHI"
+    );
+    assert_eq!(
+        sanitize_terminal_text("p1\u{2028}p2\u{2029}p3", true),
+        "p1\np2\np3"
+    );
+    assert_eq!(
+        sanitize_terminal_text("p1\u{2028}p2\u{2029}p3", false),
+        "p1 p2 p3"
+    );
+
+    // CAN (\x18) / SUB (\x1a) abort control strings & CSI; unterminated OSC recovers on \x1b[31m and \u{009b}31m; lone trailing ESC.
+    assert_eq!(
+        sanitize_terminal_text("X\x1b]0;aborted\x18Y\x1b[31\x1aZ", false),
+        "XYZ"
+    );
+    assert_eq!(
+        sanitize_terminal_text("\x1b]0;unterminated\x1b[31mvisible", false),
+        "visible"
+    );
+    assert_eq!(
+        sanitize_terminal_text("\x1b]0;unterminated\u{009b}31mvisible", false),
+        "visible"
+    );
+    assert_eq!(sanitize_terminal_text("trailing\x1b", false), "trailing");
+
+    // Masked TuiNode::Input::plain_text() must never leak secret plaintext.
+    let masked_node = input::<()>("pwd", "s3cr3t", "Password", None, None).masked(true);
+    let plain = masked_node.plain_text();
+    assert_eq!(plain, "••••••");
+    assert!(!plain.contains("s3cr3t"));
+
+    struct EscapeApp {
+        input_val: String,
+    }
+    #[derive(Debug, Clone)]
+    enum EscMsg {
+        SetInput(String),
+        Noop,
+    }
+    impl TuiApplication for EscapeApp {
+        type Message = EscMsg;
+        fn title(&self) -> String {
+            "EscapeTest".to_string()
+        }
+        fn update(&mut self, msg: EscMsg) -> TuiEffect<EscMsg> {
+            if let EscMsg::SetInput(v) = msg {
+                self.input_val = v;
+            }
+            TuiEffect::None
+        }
+        fn view(&self) -> TuiNode<EscMsg> {
+            let osc = "\x1b]52;c;ZXZpbA==\x07";
+            let csi = "\x1b[31m";
+            let c1 = "\u{009b}2J";
+            column(vec![
+                text(format!("{osc}TextSafe{csi}")),
+                rich_text(vec![TuiSpan::new(format!("{csi}SpanSafe{osc}"))]),
+                button(format!("{osc}BtnSafe{c1}"), Some(EscMsg::Noop)),
+                input(
+                    "in",
+                    self.input_val.clone(),
+                    format!("{osc}PlaceSafe"),
+                    Some(Arc::new(EscMsg::SetInput)),
+                    None,
+                ),
+                checkbox(format!("{osc}ChkSafe"), true, None),
+                switch(format!("{csi}SwSafe"), false, None),
+                select(
+                    vec![format!("{osc}OptSafe")],
+                    Some(format!("{osc}OptSafe")),
+                    None,
+                ),
+                radio(format!("{c1}RadSafe"), "v", true, None),
+                table(
+                    vec![format!("{osc}HdrSafe")],
+                    vec![vec![format!("{csi}CellSafe")]],
+                )
+                .height(TuiLength::Fixed(3)),
+                markdown(format!(
+                    "# {osc}MdHead\n- {csi}MdBullet\n```\n{osc}MdCode\n```"
+                ))
+                .height(TuiLength::Fixed(4)),
+                text_editor("ed", format!("{osc}EdValSafe{csi}"), None)
+                    .title(format!("{csi}EdTitle"))
+                    .height(TuiLength::Fixed(3)),
+                tooltip(text("TipChild"), format!("{osc}TipSafe")),
+                chart(
+                    Some(format!("{osc}ChartTitle")),
+                    TuiChartKind::Bar,
+                    vec![format!("{csi}B1A")],
+                    vec![5],
+                )
+                .height(TuiLength::Fixed(5)),
+                tui_box(
+                    Some(format!("{osc}BoxTitle")),
+                    TuiBorder::Plain,
+                    tui_gauge(0.5, Some(format!("{csi}GaugeLbl")))
+                        .title(format!("{osc}GaugeTitle")),
+                )
+                .height(TuiLength::Fixed(5)),
+                tui_list(vec![format!("{osc}ListItem")], Some(0), None)
+                    .title(format!("{csi}ListTitle"))
+                    .highlight_symbol(format!("{osc}> "))
+                    .height(TuiLength::Fixed(3)),
+                tui_sparkline(Some(format!("{osc}SparkTitle")), vec![1, 4, 2])
+                    .height(TuiLength::Fixed(4)),
+                tui_status_bar(
+                    format!("{osc}LeftSafe"),
+                    format!("{csi}MidSafe"),
+                    format!("{c1}RightSafe"),
+                ),
+            ])
+        }
+    }
+
+    let mut driver = TuiTestDriver::new(EscapeApp {
+        input_val: String::new(),
+    });
+    driver.render(100, 56).unwrap();
+
+    // Verify no raw control or escape characters leaked into any cell of the terminal buffer.
+    let raw = driver.raw_buffer();
+    for y in raw.area.y..raw.area.y + raw.area.height {
+        for x in raw.area.x..raw.area.x + raw.area.width {
+            if let Some(cell) = raw.cell((x, y)) {
+                for ch in cell.symbol().chars() {
+                    assert!(
+                        !ch.is_control(),
+                        "control char {ch:?} leaked into cell ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+    let rendered = driver.buffer_text();
+    for forbidden in ["ZXZpbA==", "[31m", "2J", "]52;"] {
+        assert!(
+            !rendered.contains(forbidden),
+            "escape residue {forbidden:?} must be completely stripped:\n{rendered}"
+        );
+    }
+    for expected in [
+        "TextSafe",
+        "SpanSafe",
+        "BtnSafe",
+        "PlaceSafe",
+        "ChkSafe",
+        "SwSafe",
+        "OptSafe",
+        "RadSafe",
+        "HdrSafe",
+        "CellSafe",
+        "MdHead",
+        "MdBullet",
+        "MdCode",
+        "EdValSafe",
+        "EdTitle",
+        "TipSafe",
+        "ChartTitle",
+        "B1A",
+        "BoxTitle",
+        "GaugeTitle",
+        "GaugeLbl",
+        "ListTitle",
+        "ListItem",
+        "SparkTitle",
+        "LeftSafe",
+        "MidSafe",
+        "RightSafe",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "expected sanitized text {expected:?} in buffer:\n{rendered}"
+        );
+    }
+
+    // Focus Input (index 1) and attempt to type ESC / BEL / NUL / C1 control characters -> rejected.
+    driver.send_key(KeyCode::Tab, KeyModifiers::NONE).unwrap();
+    driver.send_key(KeyCode::Tab, KeyModifiers::NONE).unwrap();
+    driver.send_text("ok").unwrap();
+    for ctrl in ['\x1b', '\x07', '\0', '\r', '\u{009b}'] {
+        driver
+            .send_key(KeyCode::Char(ctrl), KeyModifiers::NONE)
+            .unwrap();
+    }
+    assert_eq!(driver.app().input_val, "ok");
+}
+
+#[test]
+fn bounded_pending_plugin_results_pump_channels_and_spawn_concurrency_with_shutdown_cleanup() {
+    // 1. Bounded pending_plugin_results: 300 unanswered effects -> capped at MAX_PENDING_PLUGIN_RESULTS (256),
+    //    evicting the oldest 44 so the next reply delivers callback #44.
+    struct QueueBoundApp {
+        next_id: usize,
+        replied_ids: Vec<usize>,
+        host_cmd_count: usize,
+        spawn_drop_counter: Arc<AtomicUsize>,
+    }
+
+    #[derive(Debug, Clone)]
+    enum BoundMsg {
+        FirePlugins(usize),
+        PluginReply(usize),
+        SpawnPending(usize),
+    }
+
+    struct DropCounterFuture(Arc<AtomicUsize>);
+    impl Drop for DropCounterFuture {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl std::future::Future for DropCounterFuture {
+        type Output = BoundMsg;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl TuiApplication for QueueBoundApp {
+        type Message = BoundMsg;
+        fn title(&self) -> String {
+            "Bound".to_string()
+        }
+        fn view(&self) -> TuiNode<BoundMsg> {
+            column(vec![
+                button("FirePlugins", Some(BoundMsg::FirePlugins(300))),
+                button("SpawnPending", Some(BoundMsg::SpawnPending(80))),
+            ])
+        }
+        fn update(&mut self, msg: BoundMsg) -> TuiEffect<BoundMsg> {
+            match msg {
+                BoundMsg::FirePlugins(n) => {
+                    let mut effects = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        effects.push(TuiEffect::PluginEffect {
+                            event: PluginEvent::new("slow-plugin", "req", "{}"),
+                            on_result: Some(Box::new(move |_| BoundMsg::PluginReply(id))),
+                        });
+                    }
+                    TuiEffect::Batch(effects)
+                }
+                BoundMsg::PluginReply(id) => {
+                    self.replied_ids.push(id);
+                    TuiEffect::None
+                }
+                BoundMsg::SpawnPending(n) => {
+                    let mut effects = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        effects.push(TuiEffect::Spawn(Box::pin(DropCounterFuture(Arc::clone(
+                            &self.spawn_drop_counter,
+                        )))));
+                    }
+                    TuiEffect::Batch(effects)
+                }
+            }
+        }
+        fn on_host_command(&mut self, cmd: AppCommand) -> TuiEffect<BoundMsg> {
+            if matches!(cmd, AppCommand::Theme(_)) {
+                self.host_cmd_count += 1;
+            }
+            TuiEffect::None
+        }
+    }
+
+    let mut lifecycle = AppLifecycle::with_target_and_capacity(
+        "BoundApp",
+        "dev.draki.bound",
+        EngineKind::Tui,
+        TargetPlatform::current(),
+        512,
+    );
+    lifecycle.boot().unwrap();
+    let handle = lifecycle.handle();
+    let shared_lc = Arc::new(Mutex::new(lifecycle));
+    let dropped_futures = Arc::new(AtomicUsize::new(0));
+
+    let mut driver = TuiTestDriver::with_config_and_lifecycle(
+        QueueBoundApp {
+            next_id: 0,
+            replied_ids: Vec::new(),
+            host_cmd_count: 0,
+            spawn_drop_counter: Arc::clone(&dropped_futures),
+        },
+        TuiAppConfig::default(),
+        Some(shared_lc),
+        Vec::new(),
+        60,
+        10,
+    );
+    driver.render(60, 10).unwrap();
+
+    // Trigger 300 unanswered PluginEffects via button 0.
+    driver.send_key(KeyCode::Tab, KeyModifiers::NONE).unwrap();
+    driver.send_key(KeyCode::Enter, KeyModifiers::NONE).unwrap();
+    assert_eq!(driver.pending_plugin_results(), MAX_PENDING_PLUGIN_RESULTS);
+
+    // Send 1 reply -> oldest surviving callback (#44, since 0..44 were evicted) runs.
+    driver
+        .dispatch_host_command(AppCommand::Plugin(PluginEvent::new(
+            "slow-plugin",
+            "result",
+            "\"ok\"",
+        )))
+        .unwrap();
+    assert_eq!(
+        driver.app().replied_ids,
+        vec![300 - MAX_PENDING_PLUGIN_RESULTS]
+    );
+    assert_eq!(
+        driver.pending_plugin_results(),
+        MAX_PENDING_PLUGIN_RESULTS - 1
+    );
+
+    // 2. Bounded pump_channels: enqueue 350 host commands -> one pump() drains strictly MAX_MESSAGES_PER_PUMP (256),
+    //    remaining 94 drain on the next pump().
+    for _ in 0..350 {
+        handle.set_theme(ThemeMessage::Toggle).unwrap();
+    }
+    driver.pump().unwrap();
+    assert_eq!(driver.app().host_cmd_count, MAX_MESSAGES_PER_PUMP);
+    driver.pump().unwrap();
+    assert_eq!(driver.app().host_cmd_count, 350);
+
+    // 3. Bounded TuiEffect::Spawn concurrency: requesting 80 pending futures caps active_spawns at 64
+    //    (and drops the 16 excess futures immediately); dispatching AppCommand::Exit signals shutdown
+    //    so all 64 workers exit cleanly while driver remains inspectable.
+    driver.send_key(KeyCode::Tab, KeyModifiers::NONE).unwrap();
+    driver.send_key(KeyCode::Enter, KeyModifiers::NONE).unwrap();
+    assert_eq!(driver.active_spawns(), MAX_CONCURRENT_SPAWNS);
+    assert_eq!(
+        dropped_futures.load(Ordering::Acquire),
+        80 - MAX_CONCURRENT_SPAWNS
+    );
+
+    driver.dispatch_host_command(AppCommand::Exit).unwrap();
+    assert!(driver.is_exited());
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            dropped_futures.load(Ordering::Acquire) == 80 && driver.active_spawns() == 0
+        }),
+        "all 64 spawned worker threads must observe shutdown, drop futures, and decrement active_spawns (dropped={}, active={})",
+        dropped_futures.load(Ordering::Acquire),
+        driver.active_spawns()
+    );
 }

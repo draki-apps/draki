@@ -6,7 +6,51 @@ import {
   type LocalStateOp,
   type LocalWidgetActionBinding,
 } from "@draki/core";
-import { escapeRustString, formatFloat } from "./emit/primitives.ts";
+import { assertIdent, escapeRustString, formatFloat } from "./emit/primitives.ts";
+
+type I18nArgHint = "str" | "int" | "num" | "float" | "bool";
+
+function parseI18nTypedKey(rawKey: string): { name: string; hint?: I18nArgHint } {
+  const colonIdx = rawKey.lastIndexOf(":");
+  if (colonIdx > 0) {
+    const suffix = rawKey.slice(colonIdx + 1);
+    if (
+      suffix === "str" ||
+      suffix === "int" ||
+      suffix === "num" ||
+      suffix === "float" ||
+      suffix === "bool"
+    ) {
+      return { name: rawKey.slice(0, colonIdx), hint: suffix };
+    }
+  }
+  return { name: rawKey };
+}
+
+function escapeRustFormatBraces(raw: string): string {
+  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
+}
+
+function emitJsonNumberLiteralExpr(value: number): string {
+  if (!Number.isFinite(value)) {
+    return `super::__draki_json_string(${escapeRustString(String(value))})`;
+  }
+  if (Number.isSafeInteger(value)) {
+    if (value >= -2_147_483_648 && value <= 2_147_483_647) {
+      return Object.is(value, -0) ? "0" : String(value);
+    }
+    return `${value}_i64`;
+  }
+  const s = String(value);
+  return `${s.includes(".") || s.includes("e") || s.includes("E") ? s : `${s}.0`}_f64`;
+}
+
+function formatSetterTemplate(template: string): string {
+  return template
+    .split("{}")
+    .map((part) => part.replace(/\{/g, "{{").replace(/\}/g, "}}"))
+    .join("{v}");
+}
 
 export interface EmittedMsgVariant {
   variantName: string;
@@ -72,10 +116,16 @@ export class AutoMessageCollector {
   public updateNeedsPathname = false;
   public hasAsyncOps = false;
 
+  private readonly messageType: string;
+
   constructor(
     public readonly decls: readonly LocalStateDecl[],
-    private readonly messageType = "Message",
+    messageType = "Message",
   ) {
+    this.messageType = assertIdent(messageType, "message enum");
+    for (const d of decls) {
+      assertIdent(d.id, "state field");
+    }
     this.declMap = new Map(decls.map((d) => [d.id, d]));
   }
 
@@ -101,9 +151,10 @@ export class AutoMessageCollector {
   }
 
   private getDecl(field: string): LocalStateDecl {
-    const decl = this.declMap.get(field);
+    const ident = assertIdent(field, "state field");
+    const decl = this.declMap.get(ident);
     if (!decl) {
-      throw new StaticEvalError(`Action references unknown useUiState field "${field}".`);
+      throw new StaticEvalError(`Action references unknown useUiState field "${ident}".`);
     }
     return decl;
   }
@@ -113,20 +164,23 @@ export class AutoMessageCollector {
       case "string":
         return `${escapeRustString(arg.value)}.to_string()`;
       case "number":
-        return Number.isInteger(arg.value) ? String(arg.value) : formatFloat(arg.value);
+        return emitJsonNumberLiteralExpr(arg.value);
       case "boolean":
         return String(arg.value);
       case "state": {
-        const decl = this.getDecl(arg.field);
+        const field = assertIdent(arg.field, "state field");
+        const decl = this.getDecl(field);
         if (decl.kind === "string" || decl.kind === "string_list") {
-          return `self.${arg.field}.clone()`;
+          return `self.${field}.clone()`;
         }
-        if (decl.kind === "text_editor") return `self.${arg.field}.text().to_string()`;
-        return `self.${arg.field}.to_string()`;
+        if (decl.kind === "text_editor") return `self.${field}.text().to_string()`;
+        return `self.${field}`;
       }
-      case "param":
-        this.updateParamSet.add(arg.name);
-        return `param_${arg.name}.to_string()`;
+      case "param": {
+        const name = assertIdent(arg.name, "route param");
+        this.updateParamSet.add(name);
+        return `param_${name}.to_string()`;
+      }
       case "route_pathname":
         this.updateNeedsPathname = true;
         return `route_pathname.to_string()`;
@@ -142,31 +196,34 @@ export class AutoMessageCollector {
       case "boolean":
         return `${escapeRustString(String(arg.value))}.to_string()`;
       case "state": {
-        const decl = this.getDecl(arg.field);
+        const field = assertIdent(arg.field, "state field");
+        const decl = this.getDecl(field);
         switch (decl.kind) {
           case "string":
           case "markdown_items":
           case "qr_data":
-            return `self.${arg.field}.clone()`;
+            return `self.${field}.clone()`;
           case "text_editor":
-            return `self.${arg.field}.text().to_string()`;
+            return `self.${field}.text().to_string()`;
           case "string_list":
           case "combo_box":
-            return `self.${arg.field}.join(",")`;
+            return `self.${field}.join(",")`;
           case "bool":
           case "int":
           case "float":
           case "pane_grid":
-            return `self.${arg.field}.to_string()`;
+            return `self.${field}.to_string()`;
           default: {
             const _exhaustive: never = decl;
             throw new StaticEvalError(`Unsupported state kind: ${String(_exhaustive)}`);
           }
         }
       }
-      case "param":
-        this.updateParamSet.add(arg.name);
-        return `param_${arg.name}.to_string()`;
+      case "param": {
+        const name = assertIdent(arg.name, "route param");
+        this.updateParamSet.add(name);
+        return `param_${name}.to_string()`;
+      }
       case "route_pathname":
         this.updateNeedsPathname = true;
         return `route_pathname.to_string()`;
@@ -190,7 +247,196 @@ export class AutoMessageCollector {
     return `&${raw}`;
   }
 
+  private emitI18nJsonValueExpr(
+    arg: EffectArgExpr,
+    hint: I18nArgHint | undefined,
+  ): { expr: string; nativeTypeMatchesHint: boolean } {
+    if (hint === "str") {
+      return {
+        expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg)})`,
+        nativeTypeMatchesHint: true,
+      };
+    }
+    if (hint === "bool") {
+      if (arg.kind === "boolean") {
+        return { expr: String(arg.value), nativeTypeMatchesHint: true };
+      }
+      if (arg.kind === "state") {
+        const field = assertIdent(arg.field, "state field");
+        if (this.getDecl(field).kind === "bool") {
+          return { expr: `self.${field}`, nativeTypeMatchesHint: true };
+        }
+      }
+      return {
+        expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg)})`,
+        nativeTypeMatchesHint: false,
+      };
+    }
+    if (hint === "num" || hint === "int" || hint === "float") {
+      if (arg.kind === "number") {
+        return { expr: emitJsonNumberLiteralExpr(arg.value), nativeTypeMatchesHint: true };
+      }
+      if (arg.kind === "state") {
+        const field = assertIdent(arg.field, "state field");
+        const decl = this.getDecl(field);
+        if (decl.kind === "int") {
+          return { expr: `self.${field}`, nativeTypeMatchesHint: true };
+        }
+        if (decl.kind === "float") {
+          return {
+            expr: `if self.${field}.is_finite() { self.${field}.to_string() } else { super::__draki_json_string(&self.${field}.to_string()) }`,
+            nativeTypeMatchesHint: true,
+          };
+        }
+      }
+      return {
+        expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg)})`,
+        nativeTypeMatchesHint: false,
+      };
+    }
+    if (arg.kind === "boolean") {
+      return { expr: String(arg.value), nativeTypeMatchesHint: true };
+    }
+    if (arg.kind === "number") {
+      return { expr: emitJsonNumberLiteralExpr(arg.value), nativeTypeMatchesHint: true };
+    }
+    if (arg.kind === "state") {
+      const field = assertIdent(arg.field, "state field");
+      const decl = this.getDecl(field);
+      if (decl.kind === "bool" || decl.kind === "int") {
+        return { expr: `self.${field}`, nativeTypeMatchesHint: true };
+      }
+      if (decl.kind === "float") {
+        return {
+          expr: `if self.${field}.is_finite() { self.${field}.to_string() } else { super::__draki_json_string(&self.${field}.to_string()) }`,
+          nativeTypeMatchesHint: true,
+        };
+      }
+    }
+    return {
+      expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg)})`,
+      nativeTypeMatchesHint: true,
+    };
+  }
+
+  private emitI18nPayloadExpr(
+    op: Extract<LocalStateOp, { op: "plugin_effect" }>,
+  ): string | null {
+    if (op.command === "set_locale" && op.args.length >= 1) {
+      return `format!("{{\\"locale\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}))`;
+    }
+    if (op.command === "clear_overrides") {
+      if (op.args.length === 0) return '"{}".to_string()';
+      return `format!("{{\\"locale\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}))`;
+    }
+    if (op.command === "load_json" && op.args.length >= 2) {
+      return `format!("{{\\"locale\\":{},\\"json\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}))`;
+    }
+    if (op.command === "load_file" && op.args.length >= 2) {
+      return `format!("{{\\"locale\\":{},\\"path\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}))`;
+    }
+    if (op.command === "set_override" && op.args.length >= 3) {
+      return `format!("{{\\"locale\\":{},\\"key\\":{},\\"template\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!)}))`;
+    }
+    if (op.command === "remove_override" && op.args.length >= 2) {
+      return `format!("{{\\"locale\\":{},\\"key\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}))`;
+    }
+    if (op.command === "resolve" && op.args.length >= 1 && (op.args.length - 1) % 2 === 0) {
+      const keyExpr = `super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)})`;
+      if (op.args.length === 1) {
+        return `format!("{{\\"key\\":{}}}", ${keyExpr})`;
+      }
+      const pairs: Array<{
+        keyArg: EffectArgExpr;
+        valArg: EffectArgExpr;
+        parsedKey?: { name: string; hint?: I18nArgHint };
+        val: { expr: string; nativeTypeMatchesHint: boolean };
+      }> = [];
+      const seenKeys = new Set<string>();
+      let useObject = true;
+      for (let i = 1; i < op.args.length; i += 2) {
+        const keyArg = op.args[i]!;
+        const valArg = op.args[i + 1]!;
+        if (keyArg.kind === "string") {
+          const parsedKey = parseI18nTypedKey(keyArg.value);
+          const val = this.emitI18nJsonValueExpr(valArg, parsedKey.hint);
+          if (!val.nativeTypeMatchesHint || seenKeys.has(parsedKey.name)) {
+            useObject = false;
+          }
+          seenKeys.add(parsedKey.name);
+          pairs.push({ keyArg, valArg, parsedKey, val });
+        } else {
+          useObject = false;
+          const val = this.emitI18nJsonValueExpr(valArg, undefined);
+          pairs.push({ keyArg, valArg, val });
+        }
+      }
+
+      const fmtArgs: string[] = [keyExpr];
+      if (useObject) {
+        const entries: string[] = [];
+        for (const pair of pairs) {
+          entries.push(`${escapeRustFormatBraces(JSON.stringify(pair.parsedKey!.name))}:{}`);
+          fmtArgs.push(pair.val.expr);
+        }
+        const fmt = `{{"key":{},"args":{{${entries.join(",")}}}}}`;
+        return `format!(${escapeRustString(fmt)}, ${fmtArgs.join(", ")})`;
+      }
+
+      const entries: string[] = [];
+      for (const pair of pairs) {
+        entries.push("[{},{}]");
+        fmtArgs.push(`super::__draki_json_string(${this.emitEffectArgAsStrRef(pair.keyArg)})`);
+        fmtArgs.push(pair.val.expr);
+      }
+      const fmt = `{{"key":{},"args":[${entries.join(",")}]}}`;
+      return `format!(${escapeRustString(fmt)}, ${fmtArgs.join(", ")})`;
+    }
+    return null;
+  }
+
+  private emitMultiWindowPayloadExpr(
+    op: Extract<LocalStateOp, { op: "plugin_effect" }>,
+  ): string | null {
+    if (op.command === "open" && op.args.length >= 9) {
+      return `format!("{{\\"label\\":{},\\"route\\":{},\\"title\\":{},\\"width\\":{},\\"height\\":{},\\"decorations\\":{},\\"resizable\\":{},\\"alwaysOnTop\\":{},\\"focusIfExists\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!)}), ${this.emitEffectArgExpr(op.args[3]!)}, ${this.emitEffectArgExpr(op.args[4]!)}, ${this.emitEffectArgExpr(op.args[5]!)}, ${this.emitEffectArgExpr(op.args[6]!)}, ${this.emitEffectArgExpr(op.args[7]!)}, ${this.emitEffectArgExpr(op.args[8]!)})`;
+    }
+    if (op.command === "navigate" && op.args.length >= 2) {
+      return `format!("{{\\"label\\":{},\\"route\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}))`;
+    }
+    if (op.command === "set_title" && op.args.length >= 2) {
+      return `format!("{{\\"label\\":{},\\"title\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}))`;
+    }
+    if (op.command === "set_size" && op.args.length >= 3) {
+      return `format!("{{\\"label\\":{},\\"width\\":{},\\"height\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), ${this.emitEffectArgExpr(op.args[1]!)}, ${this.emitEffectArgExpr(op.args[2]!)})`;
+    }
+    if (op.command === "set_position" && op.args.length >= 3) {
+      return `format!("{{\\"label\\":{},\\"x\\":{},\\"y\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), ${this.emitEffectArgExpr(op.args[1]!)}, ${this.emitEffectArgExpr(op.args[2]!)})`;
+    }
+    if (op.command === "set_visible" && op.args.length >= 2) {
+      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), ${this.emitEffectArgExpr(op.args[1]!)})`;
+    }
+    if (op.command === "set_always_on_top" && op.args.length >= 2) {
+      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), ${this.emitEffectArgExpr(op.args[1]!)})`;
+    }
+    if (op.command === "broadcast" && op.args.length >= 3) {
+      return `format!("{{\\"from\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!)}))`;
+    }
+    if (op.command === "send_message" && op.args.length >= 4) {
+      return `format!("{{\\"from\\":{},\\"to\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[3]!)}))`;
+    }
+    return null;
+  }
+
   private emitPluginPayloadExpr(op: Extract<LocalStateOp, { op: "plugin_effect" }>): string {
+    if (op.plugin === "i18n") {
+      const i18nExpr = this.emitI18nPayloadExpr(op);
+      if (i18nExpr !== null) return i18nExpr;
+    }
+    if (op.plugin === "multi-window") {
+      const mwExpr = this.emitMultiWindowPayloadExpr(op);
+      if (mwExpr !== null) return mwExpr;
+    }
     if (op.plugin === "notification" && op.command === "send") {
       if (op.args.length === 0) return '"{}".to_string()';
       if (op.args.length === 1) {
@@ -207,122 +453,144 @@ export class AutoMessageCollector {
   }
 
   private ensureClipboardReadVariant(targetField: string): string {
-    const existing = this.clipReadVariantByField.get(targetField);
+    const fieldIdent = assertIdent(targetField, "state field");
+    const existing = this.clipReadVariantByField.get(fieldIdent);
     if (existing) return existing;
 
-    this.getDecl(targetField);
-    const variantName = this.allocateVariantName(`Clipboard_${targetField}`);
+    this.getDecl(fieldIdent);
+    const variantName = this.allocateVariantName(`Clipboard_${fieldIdent}`);
     this.variants.push({
       variantName,
       payloadType: "Option<String>",
-      bodyLines: ["if let Some(text) = v {", `    self.${targetField} = text;`, "}"],
+      bodyLines: ["if let Some(text) = v {", `    self.${fieldIdent} = text;`, "}"],
       effectExprs: [],
     });
-    this.clipReadVariantByField.set(targetField, variantName);
+    this.clipReadVariantByField.set(fieldIdent, variantName);
     return variantName;
   }
 
   private ensurePluginResultVariant(targetField: string): string {
-    const existing = this.pluginResultVariantByField.get(targetField);
+    const fieldIdent = assertIdent(targetField, "state field");
+    const existing = this.pluginResultVariantByField.get(fieldIdent);
     if (existing) return existing;
 
-    this.getDecl(targetField);
-    const variantName = this.allocateVariantName(`Plugin_result_${targetField}`);
+    this.getDecl(fieldIdent);
+    const variantName = this.allocateVariantName(`Plugin_result_${fieldIdent}`);
     this.variants.push({
       variantName,
       payloadType: "Option<String>",
-      bodyLines: ["if let Some(value) = v {", `    self.${targetField} = value;`, "}"],
+      bodyLines: ["if let Some(value) = v {", `    self.${fieldIdent} = value;`, "}"],
       effectExprs: [],
     });
-    this.pluginResultVariantByField.set(targetField, variantName);
+    this.pluginResultVariantByField.set(fieldIdent, variantName);
     return variantName;
   }
 
   private emitSingleOp(op: LocalStateOp): { bodyLines: string[]; effectExpr?: string } {
     switch (op.op) {
-      case "set_bool":
-        return { bodyLines: [`self.${op.field} = ${op.value};`] };
-      case "toggle":
-        return { bodyLines: [`self.${op.field} = !self.${op.field};`] };
+      case "set_bool": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field} = ${op.value};`] };
+      }
+      case "toggle": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field} = !self.${field};`] };
+      }
       case "set_number": {
-        const decl = this.getDecl(op.field);
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
         const lit = decl.kind === "float" ? formatFloat(op.value) : `${Math.round(op.value)}`;
-        return { bodyLines: [`self.${op.field} = ${lit};`] };
+        return { bodyLines: [`self.${field} = ${lit};`] };
       }
       case "inc": {
-        const decl = this.getDecl(op.field);
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
         const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
-        return { bodyLines: [`self.${op.field} += ${lit};`] };
+        return { bodyLines: [`self.${field} += ${lit};`] };
       }
       case "dec": {
-        const decl = this.getDecl(op.field);
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
         const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
-        return { bodyLines: [`self.${op.field} -= ${lit};`] };
+        return { bodyLines: [`self.${field} -= ${lit};`] };
       }
-      case "set_string":
-        return { bodyLines: [`self.${op.field} = ${escapeRustString(op.value)}.to_string();`] };
-      case "clear_string":
-        return { bodyLines: [`self.${op.field}.clear();`] };
+      case "set_string": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field} = ${escapeRustString(op.value)}.to_string();`] };
+      }
+      case "clear_string": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field}.clear();`] };
+      }
       case "cycle_string": {
+        const field = assertIdent(op.field, "state field");
         if (op.options.length === 0) {
-          throw new StaticEvalError(`cycle_string on "${op.field}" requires at least one option.`);
+          throw new StaticEvalError(`cycle_string on "${field}" requires at least one option.`);
         }
         const list = op.options.map(escapeRustString).join(", ");
         return {
           bodyLines: [
             `let options: &[&str] = &[${list}];`,
-            `let next_idx = options.iter().position(|&s| s == self.${op.field}.as_str()).map_or(0, |i| (i + 1) % options.len());`,
-            `self.${op.field} = options[next_idx].to_string();`,
+            `let next_idx = options.iter().position(|&s| s == self.${field}.as_str()).map_or(0, |i| (i + 1) % options.len());`,
+            `self.${field} = options[next_idx].to_string();`,
           ],
         };
       }
-      case "push_literal":
+      case "push_literal": {
+        const field = assertIdent(op.field, "state field");
         return {
-          bodyLines: [`self.${op.field}.push(${escapeRustString(op.value)}.to_string());`],
+          bodyLines: [`self.${field}.push(${escapeRustString(op.value)}.to_string());`],
         };
+      }
       case "push_from": {
+        const field = assertIdent(op.field, "state field");
+        const sourceField = assertIdent(op.source_field, "state field");
         const lines: string[] = [];
         if (op.trim) {
-          lines.push(`let trimmed = self.${op.source_field}.trim();`);
+          lines.push(`let trimmed = self.${sourceField}.trim();`);
           if (op.skip_empty) {
             lines.push("if !trimmed.is_empty() {");
-            lines.push(`    self.${op.field}.push(trimmed.to_string());`);
+            lines.push(`    self.${field}.push(trimmed.to_string());`);
             lines.push("}");
           } else {
-            lines.push(`self.${op.field}.push(trimmed.to_string());`);
+            lines.push(`self.${field}.push(trimmed.to_string());`);
           }
         } else {
-          lines.push(`self.${op.field}.push(self.${op.source_field}.clone());`);
+          lines.push(`self.${field}.push(self.${sourceField}.clone());`);
         }
         return { bodyLines: lines };
       }
-      case "clear_list":
-        return { bodyLines: [`self.${op.field}.clear();`] };
+      case "clear_list": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field}.clear();`] };
+      }
       case "remove_at": {
+        const field = assertIdent(op.field, "state field");
         if (op.index_literal !== undefined) {
           const idx = Math.max(0, Math.trunc(op.index_literal));
           return {
             bodyLines: [
-              `if ${idx} < self.${op.field}.len() {`,
-              `    self.${op.field}.remove(${idx});`,
+              `if ${idx} < self.${field}.len() {`,
+              `    self.${field}.remove(${idx});`,
               "}",
             ],
           };
         }
         throw new StaticEvalError(
-          `Indexed removeAt(idx) on "${op.field}" cannot be batched inside a unit action.`,
+          `Indexed removeAt(idx) on "${field}" cannot be batched inside a unit action.`,
         );
       }
       case "clipboard_write": {
         this.hasAsyncOps = true;
         return {
           bodyLines: [],
-          effectExpr: `draki_tui_core::TuiEffect::ClipboardWrite(${this.emitEffectArgExpr(op.value)})`,
+          effectExpr: `draki_tui_core::TuiEffect::ClipboardWrite(${this.emitEffectArgAsString(op.value)})`,
         };
       }
       case "clipboard_read": {
         this.hasAsyncOps = true;
-        const variant = this.ensureClipboardReadVariant(op.target_field);
+        const targetField = assertIdent(op.target_field, "state field");
+        const variant = this.ensureClipboardReadVariant(targetField);
         return {
           bodyLines: [],
           effectExpr: `draki_tui_core::TuiEffect::ClipboardRead(Box::new(${this.messageType}::${variant}))`,
@@ -337,7 +605,7 @@ export class AutoMessageCollector {
         this.hasAsyncOps = true;
         const payloadExpr = this.emitPluginPayloadExpr(op);
         const onResultExpr = op.target_field
-          ? `Some(Box::new(${this.messageType}::${this.ensurePluginResultVariant(op.target_field)}))`
+          ? `Some(Box::new(${this.messageType}::${this.ensurePluginResultVariant(assertIdent(op.target_field, "state field"))}))`
           : "None";
         return {
           bodyLines: [],
@@ -368,43 +636,49 @@ export class AutoMessageCollector {
   }
 
   public registerSetter(field: string, formatTemplate?: string): string {
-    const key = `setter:${field}:${formatTemplate ?? ""}`;
+    const fieldIdent = assertIdent(field, "state field");
+    const hasTemplate = formatTemplate !== undefined;
+    const key = hasTemplate
+      ? `setter:${fieldIdent}:fmt:${formatTemplate}`
+      : `setter:${fieldIdent}:raw`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
-    const decl = this.getDecl(field);
+    const decl = this.getDecl(fieldIdent);
     let payloadType: string;
     let bodyLines: string[];
 
     if (decl.kind === "bool") {
       payloadType = "bool";
-      bodyLines = [`self.${field} = v;`];
+      bodyLines = [`self.${fieldIdent} = v;`];
     } else if (decl.kind === "float") {
       payloadType = "f32";
-      bodyLines = [`self.${field} = v;`];
+      bodyLines = [`self.${fieldIdent} = v;`];
     } else if (decl.kind === "int") {
       payloadType = "i32";
-      bodyLines = [`self.${field} = v;`];
+      bodyLines = [`self.${fieldIdent} = v;`];
     } else if (decl.kind === "string") {
       payloadType = "String";
-      if (formatTemplate !== undefined) {
+      if (hasTemplate) {
         bodyLines = formatTemplate.includes("{}")
-          ? [`self.${field} = format!(${escapeRustString(formatTemplate.replaceAll("{}", "{v}"))});`]
-          : [`let _ = v;`, `self.${field} = ${escapeRustString(formatTemplate)}.to_string();`];
+          ? [
+              `self.${fieldIdent} = format!(${escapeRustString(formatSetterTemplate(formatTemplate))});`,
+            ]
+          : [`let _ = v;`, `self.${fieldIdent} = ${escapeRustString(formatTemplate)}.to_string();`];
       } else {
-        bodyLines = [`self.${field} = v;`];
+        bodyLines = [`self.${fieldIdent} = v;`];
       }
     } else if (decl.kind === "text_editor") {
       payloadType = "String";
-      bodyLines = [`self.${field}.set_text(v);`];
+      bodyLines = [`self.${fieldIdent}.set_text(v);`];
     } else {
       throw new StaticEvalError(
-        `State field "${field}" (${decl.kind}) cannot be used directly as a payload setter.`,
+        `State field "${fieldIdent}" (${decl.kind}) cannot be used directly as a payload setter.`,
       );
     }
 
     const variantName = this.allocateVariantName(
-      formatTemplate ? `Format_${field}` : `Set_${field}`,
+      hasTemplate ? `Format_${fieldIdent}` : `Set_${fieldIdent}`,
     );
     this.variants.push({ variantName, payloadType, bodyLines, effectExprs: [] });
     this.dedupKeyToVariant.set(key, variantName);
@@ -417,16 +691,21 @@ export class AutoMessageCollector {
     syncMarkdownField?: string,
     dirtyField?: string,
   ): string {
-    const key = `widget:${widgetKind}:${field}:${syncMarkdownField ?? ""}:${dirtyField ?? ""}`;
+    const fieldIdent = assertIdent(field, "state field");
+    const syncMdIdent = syncMarkdownField
+      ? assertIdent(syncMarkdownField, "state field")
+      : undefined;
+    const dirtyIdent = dirtyField ? assertIdent(dirtyField, "state field") : undefined;
+    const key = `widget:${widgetKind}:${fieldIdent}:${syncMdIdent ?? ""}:${dirtyIdent ?? ""}`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
     if (widgetKind === "pane_grid_resize") {
-      const variantName = this.allocateVariantName(`Resize_${field}`);
+      const variantName = this.allocateVariantName(`Resize_${fieldIdent}`);
       this.variants.push({
         variantName,
         payloadType: "f32",
-        bodyLines: [`self.${field} = v.clamp(0.1, 0.9);`],
+        bodyLines: [`self.${fieldIdent} = v.clamp(0.1, 0.9);`],
         effectExprs: [],
       });
       this.dedupKeyToVariant.set(key, variantName);
@@ -434,7 +713,7 @@ export class AutoMessageCollector {
     }
 
     if (widgetKind === "pane_grid_drag") {
-      const variantName = this.allocateVariantName(`Drag_${field}`);
+      const variantName = this.allocateVariantName(`Drag_${fieldIdent}`);
       this.variants.push({
         variantName,
         payloadType: "()",
@@ -445,13 +724,13 @@ export class AutoMessageCollector {
       return variantName;
     }
 
-    const variantName = this.allocateVariantName(`Edit_${field}`);
+    const variantName = this.allocateVariantName(`Edit_${fieldIdent}`);
     const bodyLines = [
-      `self.${field}.set_text(v);`,
-      ...(syncMarkdownField
-        ? [`self.${syncMarkdownField} = self.${field}.text().to_string();`]
+      `self.${fieldIdent}.set_text(v);`,
+      ...(syncMdIdent
+        ? [`self.${syncMdIdent} = self.${fieldIdent}.text().to_string();`]
         : []),
-      ...(dirtyField ? [`self.${dirtyField} = true;`] : []),
+      ...(dirtyIdent ? [`self.${dirtyIdent} = true;`] : []),
     ];
     this.variants.push({
       variantName,
@@ -464,16 +743,17 @@ export class AutoMessageCollector {
   }
 
   public registerIndexedRemove(field: string): string {
-    const key = `remove_at_idx:${field}`;
+    const fieldIdent = assertIdent(field, "state field");
+    const key = `remove_at_idx:${fieldIdent}`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
-    this.getDecl(field);
-    const variantName = this.allocateVariantName(`Remove_${field}`);
+    this.getDecl(fieldIdent);
+    const variantName = this.allocateVariantName(`Remove_${fieldIdent}`);
     this.variants.push({
       variantName,
       payloadType: "usize",
-      bodyLines: [`if v < self.${field}.len() {`, `    self.${field}.remove(v);`, "}"],
+      bodyLines: [`if v < self.${fieldIdent}.len() {`, `    self.${fieldIdent}.remove(v);`, "}"],
       effectExprs: [],
     });
     this.dedupKeyToVariant.set(key, variantName);
@@ -515,62 +795,66 @@ export function emitAutoStateModule(
   messageType: string,
   collector: AutoMessageCollector,
 ): EmittedAutoStateModule {
+  const modIdent = assertIdent(moduleName, "state module");
+  const stateIdent = assertIdent(stateType, "state struct");
+  const msgIdent = assertIdent(messageType, "message enum");
   const fields: string[] = [];
   const defaults: string[] = [];
 
   for (const decl of collector.decls) {
+    const fieldIdent = assertIdent(decl.id, "state field");
     switch (decl.kind) {
       case "bool":
-        fields.push(`    pub ${decl.id}: bool,`);
-        defaults.push(`            ${decl.id}: ${decl.initial},`);
+        fields.push(`    pub ${fieldIdent}: bool,`);
+        defaults.push(`            ${fieldIdent}: ${decl.initial},`);
         break;
       case "int":
-        fields.push(`    pub ${decl.id}: i32,`);
-        defaults.push(`            ${decl.id}: ${Math.round(decl.initial)},`);
+        fields.push(`    pub ${fieldIdent}: i32,`);
+        defaults.push(`            ${fieldIdent}: ${Math.round(decl.initial)},`);
         break;
       case "float":
-        fields.push(`    pub ${decl.id}: f32,`);
-        defaults.push(`            ${decl.id}: ${formatFloat(decl.initial)},`);
+        fields.push(`    pub ${fieldIdent}: f32,`);
+        defaults.push(`            ${fieldIdent}: ${formatFloat(decl.initial)},`);
         break;
       case "string":
-        fields.push(`    pub ${decl.id}: String,`);
-        defaults.push(`            ${decl.id}: ${escapeRustString(decl.initial)}.to_string(),`);
+        fields.push(`    pub ${fieldIdent}: String,`);
+        defaults.push(`            ${fieldIdent}: ${escapeRustString(decl.initial)}.to_string(),`);
         break;
       case "string_list": {
-        fields.push(`    pub ${decl.id}: Vec<String>,`);
+        fields.push(`    pub ${fieldIdent}: Vec<String>,`);
         const items = decl.initial.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
-        defaults.push(`            ${decl.id}: vec![${items}],`);
+        defaults.push(`            ${fieldIdent}: vec![${items}],`);
         break;
       }
       case "markdown_items":
-        fields.push(`    pub ${decl.id}: String,`);
-        defaults.push(`            ${decl.id}: ${escapeRustString(decl.source)}.to_string(),`);
+        fields.push(`    pub ${fieldIdent}: String,`);
+        defaults.push(`            ${fieldIdent}: ${escapeRustString(decl.source)}.to_string(),`);
         break;
       case "qr_data":
-        fields.push(`    pub ${decl.id}: String,`);
-        defaults.push(`            ${decl.id}: ${escapeRustString(decl.payload)}.to_string(),`);
+        fields.push(`    pub ${fieldIdent}: String,`);
+        defaults.push(`            ${fieldIdent}: ${escapeRustString(decl.payload)}.to_string(),`);
         break;
       case "text_editor":
-        fields.push(`    pub ${decl.id}: draki_tui_core::TextBuffer,`);
+        fields.push(`    pub ${fieldIdent}: draki_tui_core::TextBuffer,`);
         defaults.push(
-          `            ${decl.id}: draki_tui_core::TextBuffer::with_text(${escapeRustString(decl.initial)}),`,
+          `            ${fieldIdent}: draki_tui_core::TextBuffer::with_text(${escapeRustString(decl.initial)}),`,
         );
         break;
       case "combo_box": {
-        fields.push(`    pub ${decl.id}: Vec<String>,`);
+        fields.push(`    pub ${fieldIdent}: Vec<String>,`);
         const items = decl.options.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
-        defaults.push(`            ${decl.id}: vec![${items}],`);
+        defaults.push(`            ${fieldIdent}: vec![${items}],`);
         break;
       }
       case "pane_grid":
-        fields.push(`    pub ${decl.id}: f32,`);
-        defaults.push(`            ${decl.id}: ${formatFloat(decl.ratio)},`);
+        fields.push(`    pub ${fieldIdent}: f32,`);
+        defaults.push(`            ${fieldIdent}: ${formatFloat(decl.ratio)},`);
         break;
     }
   }
 
   const hasMsg = collector.variants.length > 0;
-  const updateParams = collector.updateParams;
+  const updateParams = collector.updateParams.map((p) => assertIdent(p, "route param"));
   const updateNeedsPathname = collector.updateNeedsPathname;
 
   const msgEnumLines: string[] = [];
@@ -580,7 +864,7 @@ export function emitAutoStateModule(
     msgEnumLines.push(
       "    #[derive(Debug, Clone)]",
       "    #[allow(dead_code, clippy::enum_variant_names)]",
-      `    pub enum ${messageType} {`,
+      `    pub enum ${msgIdent} {`,
       ...collector.variants.map((v) =>
         v.payloadType ? `        ${v.variantName}(${v.payloadType}),` : `        ${v.variantName},`,
       ),
@@ -590,8 +874,8 @@ export function emitAutoStateModule(
     const arms: string[] = [];
     for (const v of collector.variants) {
       const pat = v.payloadType
-        ? `${messageType}::${v.variantName}(v)`
-        : `${messageType}::${v.variantName}`;
+        ? `${msgIdent}::${v.variantName}(v)`
+        : `${msgIdent}::${v.variantName}`;
       if (collector.hasAsyncOps) {
         const retExpr =
           v.effectExprs.length === 0
@@ -616,12 +900,12 @@ export function emitAutoStateModule(
 
     const updateArgs = [
       "&mut self",
-      `msg: ${messageType}`,
+      `msg: ${msgIdent}`,
       ...updateParams.map((p) => `param_${p}: &str`),
       ...(updateNeedsPathname ? ["route_pathname: &str"] : []),
     ];
     const updateSig = collector.hasAsyncOps
-      ? `        pub fn update(${updateArgs.join(", ")}) -> draki_tui_core::TuiEffect<${messageType}> {`
+      ? `        pub fn update(${updateArgs.join(", ")}) -> draki_tui_core::TuiEffect<${msgIdent}> {`
       : `        pub fn update(${updateArgs.join(", ")}) {`;
     implMethods.push(updateSig, "            match msg {", ...arms, "            }", "        }");
   }
@@ -646,16 +930,16 @@ export function emitAutoStateModule(
 
   const modLines = [
     "#[allow(dead_code)]",
-    `pub mod ${moduleName} {`,
+    `pub mod ${modIdent} {`,
     `    #[derive(Debug${canDeriveDefault ? ", Default" : ""})]`,
-    `    pub struct ${stateType} {`,
+    `    pub struct ${stateIdent} {`,
     ...fields.map((f) => `    ${f}`),
     "    }",
     ...(canDeriveDefault
       ? []
       : [
           "",
-          `    impl Default for ${stateType} {`,
+          `    impl Default for ${stateIdent} {`,
           "        fn default() -> Self {",
           "            Self {",
           ...defaults.map((d) => `    ${d}`),
@@ -664,7 +948,7 @@ export function emitAutoStateModule(
           "    }",
         ]),
     ...(hasMsg
-      ? ["", ...msgEnumLines, "", `    impl ${stateType} {`, ...implMethods, "    }"]
+      ? ["", ...msgEnumLines, "", `    impl ${stateIdent} {`, ...implMethods, "    }"]
       : []),
     "}",
   ];

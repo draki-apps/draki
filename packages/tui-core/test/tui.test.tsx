@@ -41,6 +41,7 @@ import {
   TextEditor,
   Tooltip,
   batch,
+  clipboard,
   createContractAction,
   createContractModelProxy,
   createStateProxy,
@@ -59,6 +60,7 @@ import {
   useUiState,
   useWindowTitle,
   validateAndLowerNode,
+  windows,
   type AppIrTree,
   type RustContractSpec,
 } from "@draki/core";
@@ -71,10 +73,18 @@ import {
   TuiStatusBar,
   ViewIdCounter,
   emitTuiNode,
+  formatRustCode,
   generateTuiAppRs,
   tui,
   tuiTarget,
 } from "../src/index.ts";
+import { allocWidgetIdExpr } from "../src/emit/context.ts";
+import { emitAppMessageExpr } from "../src/emit/actions.ts";
+import { emitIrBoolExpr, emitIrExpr } from "../src/emit/expr.ts";
+import { createViewHoistPool } from "../src/emit/hoist.ts";
+import { emitAsStrExpr, emitBoolExpr, emitFloatValueExpr } from "../src/emit/messages.ts";
+import { assertIdent, escapeRustString, formatF64, formatFloat } from "../src/emit/primitives.ts";
+import { AutoMessageCollector, emitAutoStateModule } from "../src/state_emit.ts";
 
 function assertValidRustSyntax(code: string): void {
   const res = spawnSync("rustfmt", ["--edition", "2024"], {
@@ -1003,5 +1013,963 @@ describe("@draki/tui-core TUI primitives and codegen", () => {
         ),
       (err) => err instanceof StaticEvalError && /layout\.tsx/.test(err.message),
     );
+  });
+
+  test("hardens escapeRustString, assertIdent (52 Rust 2024 keywords), allocWidgetIdExpr, and state_emit ident validation", () => {
+    // Control chars use Rust \u{..} syntax (never JSON \u00xx), lone surrogates -> \u{fffd}, valid emoji preserved
+    assert.equal(escapeRustString('a\\b"c\n\r\t\0'), '"a\\\\b\\"c\\n\\r\\t\\0"');
+    assert.equal(escapeRustString("\x01\x07\x1b\x7f"), '"\\u{01}\\u{07}\\u{1b}\\u{7f}"');
+    assert.equal(escapeRustString("\uD800"), '"\\u{fffd}"');
+    assert.equal(escapeRustString("\uDC00"), '"\\u{fffd}"');
+    assert.equal(escapeRustString("🚀"), '"🚀"');
+
+    // All 9 BiDi override/isolate codepoints are escaped
+    const bidi = "\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069";
+    assert.equal(
+      escapeRustString(bidi),
+      '"\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}"',
+    );
+    assertValidRustSyntax(
+      `fn _s() { let _ = (${escapeRustString("\x01\x1b\uD800\uDC00" + bidi)}, ${escapeRustString("🚀")}); }`,
+    );
+
+    // allocWidgetIdExpr uses escapeRustString and escapes braces inside loop format strings
+    assert.equal(
+      allocWidgetIdExpr("input", "id\x1b\u202E", { mode: { kind: "routed_page", pages: [] } }),
+      '"id\\u{1b}\\u{202e}"',
+    );
+    const loopWidgetId = allocWidgetIdExpr("input", "row{x}\x1b", {
+      mode: { kind: "routed_page", pages: [] },
+      loopIndexVars: ["index"],
+    });
+    assert.equal(loopWidgetId, 'format!("row{{x}}\\u{1b}_{}", index)');
+    assertValidRustSyntax(`fn _id(index: usize) { let _ = ${loopWidgetId}; }`);
+
+    // assertIdent rejects "_", invalid patterns, and all 52 Rust 2024 keywords
+    const rust2024Keywords = [
+      "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+      "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod",
+      "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+      "true", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do",
+      "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
+    ];
+    assert.equal(rust2024Keywords.length, 52);
+    for (const kw of rust2024Keywords) {
+      assert.throws(
+        () => assertIdent(kw, "field"),
+        (err) => err instanceof StaticEvalError && /reserved Rust 2024 keyword/.test(err.message),
+        `expected keyword "${kw}" to be rejected`,
+      );
+    }
+    for (const bad of ["", "_", "1foo", "a-b", "a b", "foo;bar"]) {
+      assert.throws(() => assertIdent(bad), StaticEvalError);
+    }
+    assert.equal(assertIdent("valid_field_1"), "valid_field_1");
+
+    // state_emit validates moduleName, stateType, messageType, decl.id, op.field, op.source_field, targetField, arg.name
+    const isKeywordErr = (err: unknown) =>
+      err instanceof StaticEvalError && /reserved Rust 2024 keyword/.test(err.message);
+    const makeCollector = () =>
+      new AutoMessageCollector([{ id: "name", kind: "string", initial: "" }]);
+
+    assert.throws(
+      () => new AutoMessageCollector([{ id: "match", kind: "bool", initial: false }]),
+      isKeywordErr,
+    );
+    assert.throws(() => new AutoMessageCollector([], "Self"), isKeywordErr);
+    assert.throws(
+      () => emitAutoStateModule("async", "State", "Message", makeCollector()),
+      isKeywordErr,
+    );
+    assert.throws(
+      () => emitAutoStateModule("page_ok", "struct", "Message", makeCollector()),
+      isKeywordErr,
+    );
+    assert.throws(
+      () => emitAutoStateModule("page_ok", "State", "type", makeCollector()),
+      isKeywordErr,
+    );
+    assert.throws(
+      () => makeCollector().registerAction([{ op: "set_bool", field: "gen", value: true }]),
+      isKeywordErr,
+    );
+    assert.throws(
+      () =>
+        makeCollector().registerAction([
+          { op: "push_from", field: "name", source_field: "ref", trim: false, skip_empty: false },
+        ]),
+      isKeywordErr,
+    );
+    assert.throws(
+      () =>
+        makeCollector().registerAction([{ op: "clipboard_read", target_field: "loop" }]),
+      isKeywordErr,
+    );
+    assert.throws(
+      () =>
+        makeCollector().registerAction([
+          { op: "clipboard_write", value: { kind: "param", name: "yield" } },
+        ]),
+      isKeywordErr,
+    );
+
+    // formatFloat / formatF64 handle NaN, ±Infinity, -0, scientific notation, and normal floats
+    assert.equal(formatFloat(NaN), "f32::NAN");
+    assert.equal(formatFloat(Infinity), "f32::INFINITY");
+    assert.equal(formatFloat(-Infinity), "f32::NEG_INFINITY");
+    assert.equal(formatFloat(-0), "0.0_f32");
+    assert.equal(formatFloat(1e21), "1e+21_f32");
+    assert.equal(formatFloat(2.5), "2.5_f32");
+    assert.equal(formatFloat(5), "5.0_f32");
+    assert.equal(formatF64(NaN), "f64::NAN");
+    assert.equal(formatF64(Infinity), "f64::INFINITY");
+    assert.equal(formatF64(-Infinity), "f64::NEG_INFINITY");
+    assert.equal(formatF64(-0), "0.0_f64");
+    assert.equal(formatF64(1e21), "1e+21_f64");
+    assertValidRustSyntax(
+      `fn _f() { let _ = (${formatFloat(NaN)}, ${formatFloat(Infinity)}, ${formatFloat(-Infinity)}, ${formatFloat(-0)}, ${formatFloat(1e21)}, ${formatF64(1e21)}); }`,
+    );
+
+    // emitChartValuesU64 sanitizes non-finite, negative, and overflowing values into valid u64 literals
+    const chartRust = emitTuiNode(
+      {
+        tag: "Chart",
+        props: {
+          chart_spec: {
+            kind: "chart_spec",
+            chart_type: "bar",
+            labels: ["a", "b", "c", "d", "e", "f", "g"],
+            series: [{ label: "S", values: [NaN, Infinity, -Infinity, -5, 1e21, 12.6, null] }],
+          },
+        },
+        children: [],
+      },
+      { mode: { kind: "routed_page", pages: [] } },
+    );
+    assertValidRustSyntax(`fn _chart() { let _ = ${chartRust}; }`);
+    assert.ok(
+      chartRust.includes("vec![0u64, 0u64, 0u64, 0u64, 9007199254740991u64, 13u64, 0u64]"),
+      `unexpected chart values:\n${chartRust}`,
+    );
+  });
+
+  test("emits router_action bindings (clear_error, set_loading, set_error) including payload callback passthrough", () => {
+    const evalDoc = runWithEvalContext({}, (ctx) => {
+      const route = useRoute();
+      const [val] = useUiState("", "val");
+      const [checked] = useUiState(false, "checked");
+
+      const root = validateAndLowerNode(
+        <Column>
+          <Button onClick={route.clearError}>Clear</Button>
+          <Button onClick={route.setLoading(true)}>Start Loading</Button>
+          <Button onClick={route.setLoading(false)}>Stop Loading</Button>
+          <Button onClick={route.setError("network\x1b[31m fail")}>Fail</Button>
+          <Button onClick={route.setError(null)}>Reset Err</Button>
+          <Input value={val} onChange={route.clearError} />
+          <Checkbox label="Toggle" checked={checked} onToggle={route.setLoading(true)} />
+          <Select options={["a", "b"]} value={val} onChange={route.setError("picked")} />
+          <RichText onLinkClick={route.clearError}>
+            <Span href="/target">Go</Span>
+          </RichText>
+        </Column>,
+      );
+      return { root, decls: ctx.localStates.decls };
+    });
+
+    const rust = generateTuiAppRs(
+      {
+        appDir: "/tmp/router-act/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/router-act/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              local_states: evalDoc.decls,
+              root: evalDoc.root,
+            },
+          },
+        ],
+      },
+      "/tmp/router-act/src/generated",
+    );
+    assertValidRustSyntax(rust);
+    assert.ok(rust.includes("AppMessage::Router(RouterMessage::ClearError)"));
+    assert.ok(rust.includes("AppMessage::Router(RouterMessage::SetLoading(true))"));
+    assert.ok(rust.includes("AppMessage::Router(RouterMessage::SetLoading(false))"));
+    assert.ok(
+      rust.includes('AppMessage::Router(RouterMessage::SetError(Some("network\\u{1b}[31m fail".to_string())))'),
+    );
+    assert.ok(rust.includes("AppMessage::Router(RouterMessage::SetError(None))"));
+    // Verify exact payload callback passthrough for Input, Checkbox, Select, and RichText onLinkClick
+    assert.ok(
+      rust.includes(
+        "Some({ let __msg = AppMessage::Router(RouterMessage::ClearError); std::sync::Arc::new(move |_val: String| __msg.clone()) })",
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        "Some({ let __msg = AppMessage::Router(RouterMessage::SetLoading(true)); std::sync::Arc::new(move |_val: bool| __msg.clone()) })",
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        'Some({ let __msg = AppMessage::Router(RouterMessage::SetError(Some("picked".to_string()))); std::sync::Arc::new(move |_val: String| __msg.clone()) })',
+      ),
+    );
+    assert.ok(
+      rust.includes('draki_tui_core::TuiSpan::new("Go").on_press(AppMessage::Router(RouterMessage::ClearError))'),
+    );
+
+    // Contract action args convert &str route/param/theme expressions to owned String via .to_string()
+    const contractCtx = {
+      mode: {
+        kind: "routed_page" as const,
+        pages: [],
+        msgPath: "page_home_msg::Message",
+        appMsgVariant: "PageHome",
+      },
+    };
+    assert.equal(
+      emitAppMessageExpr(
+        {
+          kind: "contract_action",
+          variant: "LogMeta",
+          args: [
+            { kind: "param", name: "id" },
+            { kind: "route_pathname" },
+            { kind: "route_hash" },
+            { kind: "route_query", key: "q" },
+            { kind: "route_error_message" },
+            { kind: "theme_name" },
+          ],
+        },
+        "Button",
+        "onClick",
+        contractCtx,
+      ),
+      'AppMessage::PageHome(page_home_msg::Message::LogMeta(params.id.to_string(), router.pathname().to_string(), router.hash().unwrap_or("").to_string(), router.query("q").unwrap_or("").to_string(), router.error().unwrap_or("").to_string(), theme_mode.as_str().to_string()))',
+    );
+    // emitAsStrExpr supports route_error_message
+    assert.equal(
+      emitAsStrExpr({ kind: "route_error_message" }, contractCtx),
+      'router.error().unwrap_or("")',
+    );
+  });
+
+  test("dereferences borrowed Vec<bool>, numeric scalars, is_list/route bools, and hoisted Copy op_calls cleanly", () => {
+    const collector = new AutoMessageCollector([
+      { id: "combo", kind: "combo_box", options: ["a"] },
+      { id: "md", kind: "markdown_items", source: "# hi" },
+      { id: "qr", kind: "qr_data", payload: "data" },
+      { id: "split", kind: "pane_grid", ratio: 0.5 },
+    ]);
+    const baseCtx = {
+      autoMessages: collector,
+      mode: { kind: "routed_page" as const, pages: [] },
+    };
+
+    // Borrowed loop_item (&bool) vs owned loop_item (bool)
+    assert.equal(
+      emitBoolExpr({ kind: "loop_item", var_name: "item", path: [] }, baseCtx, "checked"),
+      "*item",
+    );
+    assert.equal(
+      emitBoolExpr(
+        { kind: "loop_item", var_name: "item", path: [] },
+        { ...baseCtx, loopItemOwned: true },
+        "checked",
+      ),
+      "item",
+    );
+    assert.equal(
+      emitBoolExpr({ kind: "loop_item", var_name: "item", path: ["active"] }, baseCtx, "checked"),
+      "item.active",
+    );
+    // op_var (&bool) inside filter/any/all predicate
+    assert.equal(
+      emitBoolExpr({ kind: "expr", expr: { kind: "op_var", name: "flag" } }, baseCtx, "when"),
+      "*flag",
+    );
+    assert.equal(
+      emitBoolExpr(
+        { kind: "expr", expr: { kind: "op_var", name: "item", path: ["done"] } },
+        baseCtx,
+        "when",
+      ),
+      "item.done",
+    );
+
+    // State kinds & string-returning route/theme/param expressions & is_list op_call/method_call in emitIrBoolExpr
+    assert.equal(emitIrBoolExpr({ kind: "state", path: ["combo"] }, baseCtx), "!state.combo.is_empty()");
+    assert.equal(emitIrBoolExpr({ kind: "state", path: ["md"] }, baseCtx), "!state.md.is_empty()");
+    assert.equal(emitIrBoolExpr({ kind: "state", path: ["qr"] }, baseCtx), "!state.qr.is_empty()");
+    assert.equal(emitIrBoolExpr({ kind: "state", path: ["split"] }, baseCtx), "state.split != 0.0_f32");
+    assert.equal(emitIrBoolExpr({ kind: "param", name: "slug" }, baseCtx), "!params.slug.is_empty()");
+    assert.equal(emitIrBoolExpr({ kind: "route_pathname" }, baseCtx), "!router.pathname().is_empty()");
+    assert.equal(emitIrBoolExpr({ kind: "route_hash" }, baseCtx), '!router.hash().unwrap_or("").is_empty()');
+    assert.equal(emitIrBoolExpr({ kind: "route_query", key: "k" }, baseCtx), '!router.query("k").unwrap_or("").is_empty()');
+    assert.equal(emitIrBoolExpr({ kind: "route_error_message" }, baseCtx), '!router.error().unwrap_or("").is_empty()');
+    assert.equal(emitIrBoolExpr({ kind: "theme_name" }, baseCtx), "!theme_mode.as_str().is_empty()");
+    assert.equal(
+      emitIrBoolExpr(
+        { kind: "op_call", op: "filter", args: [{ kind: "state", path: ["items"] }, { kind: "op_lambda", params: ["x"], body: { kind: "literal_bool", value: true } }], is_list: true },
+        baseCtx,
+      ),
+      "!draki_ops::filter(&state.items, |x| true).is_empty()",
+    );
+    assert.equal(
+      emitIrBoolExpr(
+        { kind: "method_call", method: "visible_rows", args: [], is_list: true },
+        baseCtx,
+      ),
+      "!state.visible_rows().is_empty()",
+    );
+
+    // emitCallArg passes hoisted COPY_RETURN_OPS by value and non-Copy String ops by '&' ref
+    const lenExpr = { kind: "op_call" as const, op: "len", args: [{ kind: "state" as const, path: ["items"] }] };
+    const trimExpr = { kind: "op_call" as const, op: "str_trim", args: [{ kind: "state" as const, path: ["title"] }] };
+    const callWithHoisted = {
+      tag: "Column" as const,
+      props: {},
+      children: [
+        { kind: "node" as const, node: { tag: "Text" as const, props: {}, children: [{ kind: "expr" as const, expr: lenExpr }] } },
+        { kind: "node" as const, node: { tag: "Text" as const, props: {}, children: [{ kind: "expr" as const, expr: trimExpr }] } },
+        { kind: "node" as const, node: { tag: "Text" as const, props: {}, children: [{ kind: "expr" as const, expr: { kind: "method_call" as const, method: "describe", args: [lenExpr, trimExpr] } }] } },
+      ],
+    };
+    const hoistPool = createViewHoistPool(callWithHoisted);
+    const hoistCtx = { ...baseCtx, hoistPool };
+    const hoistedLen = emitIrExpr(lenExpr, hoistCtx);
+    const hoistedTrim = emitIrExpr(trimExpr, hoistCtx);
+    assert.equal(hoistedLen, "__draki_c0");
+    assert.equal(hoistedTrim, "__draki_c1");
+    const callCode = emitIrExpr(
+      { kind: "method_call", method: "describe", args: [lenExpr, trimExpr] },
+      hoistCtx,
+    );
+    assert.equal(callCode, "state.describe(__draki_c0, &__draki_c1)");
+
+    // Borrowed numeric scalars in emitFloatValueExpr
+    assert.equal(
+      emitFloatValueExpr({ kind: "loop_item", var_name: "item", path: [] }, baseCtx),
+      "(*item) as f32",
+    );
+    assert.equal(
+      emitFloatValueExpr(
+        { kind: "loop_item", var_name: "item", path: [] },
+        { ...baseCtx, loopItemOwned: true },
+      ),
+      "(item) as f32",
+    );
+    assert.equal(
+      emitFloatValueExpr({ kind: "expr", expr: { kind: "op_var", name: "n" } }, baseCtx),
+      "(*n) as f32",
+    );
+    assert.equal(
+      emitFloatValueExpr({ kind: "loop_item", var_name: "item", path: ["score"] }, baseCtx),
+      "(item.score) as f32",
+    );
+
+    // End-to-end JSX emission with Vec<bool> & Vec<i32>
+    const state = createStateProxy<{ flags: boolean[]; scores: number[] }>();
+    const node = validateAndLowerNode(
+      <Column>
+        <For each={state.flags}>
+          {(flag) => <Checkbox label="Flag" checked={flag} />}
+        </For>
+        <For each={state.scores}>
+          {(score) => <Progress value={score} min={0} max={100} />}
+        </For>
+      </Column>,
+    );
+    const rust = emitTuiNode(node, baseCtx);
+    assertValidRustSyntax(`fn _check(state: &S) { let _ = ${rust}; }`);
+    assert.ok(rust.includes('draki_tui_core::checkbox("Flag", *item, None)'));
+    assert.ok(rust.includes("draki_tui_core::progress((*item) as f32, 0.0_f32, 100.0_f32)"));
+  });
+
+  test("honors spec.rows_state_source and camelCase rows_state fallback on <Table> in combined pages", () => {
+    const collector = new AutoMessageCollector([
+      { id: "rows", kind: "string_list", initial: ["ui_row"] },
+      { id: "table_rows", kind: "string_list", initial: ["camel_ui_row"] },
+    ]);
+    const combinedCtx = {
+      dataReceiver: "state.data",
+      uiReceiver: "state.ui",
+      autoMessages: collector,
+      mode: { kind: "routed_page" as const, pages: [] },
+    };
+
+    const dataTableNode = {
+      tag: "Table" as const,
+      props: {
+        table_spec: {
+          kind: "table_spec" as const,
+          rows_state: ["rows"],
+          rows_state_source: "data" as const,
+          columns: [
+            {
+              header_text: "Name",
+              cell: {
+                tag: "Text" as const,
+                props: {},
+                children: [{ kind: "loop_item" as const, var_name: "row", path: [] }],
+              },
+            },
+          ],
+        },
+      },
+      children: [],
+    };
+    const uiTableNode = {
+      ...dataTableNode,
+      props: {
+        table_spec: {
+          ...dataTableNode.props.table_spec,
+          rows_state_source: "ui" as const,
+        },
+      },
+    };
+    const camelFallbackNode = {
+      ...dataTableNode,
+      props: {
+        table_spec: {
+          kind: "table_spec" as const,
+          rows_state: ["tableRows"],
+          columns: dataTableNode.props.table_spec.columns,
+        },
+      },
+    };
+
+    const dataRust = emitTuiNode(dataTableNode, combinedCtx);
+    const uiRust = emitTuiNode(uiTableNode, combinedCtx);
+    const camelRust = emitTuiNode(camelFallbackNode, combinedCtx);
+    assert.ok(dataRust.includes("state.data.rows.iter()"), `expected state.data.rows.iter(), got:\n${dataRust}`);
+    assert.ok(!dataRust.includes("state.ui.rows.iter()"));
+    assert.ok(uiRust.includes("state.ui.rows.iter()"), `expected state.ui.rows.iter(), got:\n${uiRust}`);
+    assert.ok(
+      camelRust.includes("state.ui.table_rows.iter()"),
+      `expected camelCase rows_state fallback to resolve ui table_rows, got:\n${camelRust}`,
+    );
+  });
+
+  test("extracts catch-all parallel slot params without segments[-1], prevents param shadowing, and rejects keyword route params", () => {
+    const slotCatchAllIr = runWithEvalContext({}, (ctx) => {
+      const [open] = useUiState(true, "open");
+      const params = useParams<{ slug: string }>();
+      const root = validateAndLowerNode(
+        <Show when={open}>
+          <Text>Slug: {params.slug}</Text>
+        </Show>,
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/@drawer/docs/[...slug]/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const slotOptCatchAllIr = runWithEvalContext({}, (ctx) => {
+      const [flag] = useUiState(false, "flag");
+      const params = useParams<{ segments: string; router: string }>();
+      const root = validateAndLowerNode(
+        <Text>
+          {params.segments}/{params.router}/{flag}
+        </Text>,
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/@drawer/[segments]/[[...router]]/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const slotRootCatchAllIr = runWithEvalContext({}, (ctx) => {
+      const [ready] = useUiState(true, "ready");
+      const params = useParams<{ path: string }>();
+      const root = validateAndLowerNode(
+        <Show when={ready}>
+          <Text>RootCatchAll: {params.path}</Text>
+        </Show>,
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/@drawer/[...path]/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const layoutIr = {
+      version: 1 as const,
+      kind: "layout" as const,
+      source: "app/layout.tsx",
+      local_states: [],
+      root: {
+        tag: "Row" as const,
+        props: {},
+        children: [
+          { kind: "node" as const, node: { tag: "Slot" as const, props: { name: { kind: "string" as const, value: "drawer" } }, children: [] } },
+          { kind: "node" as const, node: { tag: "Slot" as const, props: { name: { kind: "string" as const, value: "children" } }, children: [] } },
+        ],
+      },
+    };
+    const homeIr = runWithEvalContext({}, () => ({
+      version: 1 as const,
+      kind: "page" as const,
+      source: "app/page.tsx",
+      local_states: [],
+      root: validateAndLowerNode(<Text>Home</Text>),
+    }));
+    const scoped404Ir = runWithEvalContext({}, () => {
+      const params = useParams<{ segments: string; router: string }>();
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/[segments]/[router]/not-found.tsx",
+        local_states: [],
+        root: validateAndLowerNode(<Text>Missing {params.segments}/{params.router}</Text>),
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/slot-catchall/app",
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "/tmp/slot-catchall/app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: ["drawer"],
+          parallelSlotIndices: [0],
+          ir: layoutIr,
+        },
+      ],
+      parallelSlots: [
+        {
+          name: "drawer",
+          layoutIndex: 0,
+          baseSegments: [],
+          pascalId: "RootDrawer",
+          fieldName: "root_drawer",
+          pages: [
+            {
+              segments: [{ kind: "catch_all", name: "path" }],
+              tsxPath: "/tmp/slot-catchall/app/@drawer/[...path]/page.tsx",
+              variantName: "RootPath",
+              moduleName: "slot_root_path",
+              appMsgVariant: "SlotRootPath",
+              viewFnName: "view_slot_root_path",
+              params: ["path"],
+              ir: slotRootCatchAllIr,
+            },
+            {
+              segments: [
+                { kind: "dynamic", name: "segments" },
+                { kind: "optional_catch_all", name: "router" },
+              ],
+              tsxPath: "/tmp/slot-catchall/app/@drawer/[segments]/[[...router]]/page.tsx",
+              variantName: "SegmentsRouter",
+              moduleName: "slot_segments_router",
+              appMsgVariant: "SlotSegmentsRouter",
+              viewFnName: "view_slot_segments_router",
+              params: ["segments", "router"],
+              ir: slotOptCatchAllIr,
+            },
+            {
+              segments: [
+                { kind: "static", name: "docs" },
+                { kind: "catch_all", name: "slug" },
+              ],
+              tsxPath: "/tmp/slot-catchall/app/@drawer/docs/[...slug]/page.tsx",
+              variantName: "DocsSlug",
+              moduleName: "slot_docs_slug",
+              appMsgVariant: "SlotDocsSlug",
+              viewFnName: "view_slot_docs_slug",
+              params: ["slug"],
+              ir: slotCatchAllIr,
+            },
+          ],
+        },
+      ],
+      notFoundEntries: [
+        {
+          kind: "not_found",
+          segments: [
+            { kind: "dynamic", name: "segments" },
+            { kind: "dynamic", name: "router" },
+          ],
+          tsxPath: "/tmp/slot-catchall/app/[segments]/[router]/not-found.tsx",
+          moduleName: "nf_segments_router",
+          fieldName: "nf_segments_router",
+          appMsgVariant: "NfSegmentsRouter",
+          viewFnName: "view_nf_segments_router",
+          params: ["segments", "router"],
+          layoutIndices: [0],
+          ir: scoped404Ir,
+        },
+      ],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/tmp/slot-catchall/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [0],
+          ir: homeIr,
+        },
+      ],
+    };
+
+    const rust = generateTuiAppRs(tree, "/tmp/slot-catchall/src/generated", {
+      window: { title: "Title\x1b\u202E" },
+    });
+    assertValidRustSyntax(rust);
+    assert.ok(!rust.includes("segments[-1]"), "must never emit invalid segments[-1]");
+
+    // Slice from_pathname body strictly inside RootDrawerSlotState to verify specificity order & guards
+    const slotImplStart = rust.indexOf("impl RootDrawerSlotState");
+    assert.notEqual(slotImplStart, -1, "missing impl RootDrawerSlotState");
+    const fromPathStart = rust.indexOf("pub fn from_pathname", slotImplStart);
+    assert.ok(fromPathStart > slotImplStart, "missing pub fn from_pathname");
+    const onMountStart = rust.indexOf("pub fn on_mount", fromPathStart);
+    assert.ok(onMountStart > fromPathStart, "missing pub fn on_mount");
+    const fromPathBody = rust.slice(fromPathStart, onMountStart);
+    assert.ok(fromPathBody.includes('segments.len() > 1 && segments[0] == "docs"'));
+    assert.ok(fromPathBody.includes('let __draki_p_slug = segments[1..].join("/");'));
+    assert.ok(fromPathBody.includes("!segments.is_empty()"));
+    assert.ok(
+      fromPathBody.includes(
+        'let __draki_p_segments = segments[0].to_string(); let __draki_p_router = segments[1..].join("/");',
+      ),
+      `expected hygiene-prefixed param bindings to prevent shadowing segments/router:\n${fromPathBody}`,
+    );
+    assert.ok(
+      fromPathBody.includes('let __draki_p_path = segments.join("/");'),
+      `expected root catch-all slot extraction segments.join("/"):\n${fromPathBody}`,
+    );
+    const docsIdx = fromPathBody.indexOf("Self::DocsSlug");
+    const segRouterIdx = fromPathBody.indexOf("Self::SegmentsRouter");
+    const rootPathIdx = fromPathBody.indexOf("Self::RootPath");
+    assert.ok(
+      docsIdx >= 0 && segRouterIdx >= 0 && rootPathIdx >= 0 && docsIdx < segRouterIdx && segRouterIdx < rootPathIdx,
+      "expected specificity order DocsSlug < SegmentsRouter < RootPath in from_pathname",
+    );
+    // Scoped not-found also uses hygiene-prefixed bindings so router/segments aren't shadowed
+    assert.ok(rust.includes("let __draki_p_segments = segments[0];"));
+    assert.ok(rust.includes("let __draki_p_router = segments[1];"));
+    // Window title uses hardened escapeRustString
+    assert.ok(rust.includes('"Title\\u{1b}\\u{202e}"'));
+
+    // Rejects Rust keyword route param (e.g. "type") with StaticEvalError
+    const badKeywordTree: AppIrTree = {
+      appDir: "/tmp/bad-param/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [{ kind: "dynamic", name: "type" }],
+          tsxPath: "/tmp/bad-param/app/[type]/page.tsx",
+          variantName: "TypePage",
+          moduleName: "page_type",
+          appMsgVariant: "PageType",
+          viewFnName: "view_page_type",
+          params: ["type"],
+          layoutIndices: [],
+          ir: homeIr,
+        },
+      ],
+    };
+    assert.throws(
+      () => generateTuiAppRs(badKeywordTree, "/tmp/bad-param/src/generated"),
+      (err) => err instanceof StaticEvalError && /reserved Rust 2024 keyword/.test(err.message),
+    );
+  });
+
+  test("hardens clipboard_write string coercion, formatSetterTemplate brace escaping, multi-window & i18n JSON payloads, and formatRustCode stderr reporting", (t) => {
+    const evalDoc = runWithEvalContext({}, (ctx) => {
+      const [count] = useUiState(42, "count");
+      const [enabled] = useUiState(true, "enabled");
+      const [ratio] = useUiState(1.5, "ratio");
+      const [tags] = useUiState(["a", "b"], "tags");
+      const [note] = useUiState("line1\nline2", "note");
+      const [out, setOut] = useUiState("", "out");
+
+      const root = validateAndLowerNode(
+        <Column>
+          <Button onClick={clipboard.write(count as unknown as string)}>ClipNum</Button>
+          <Button onClick={clipboard.write(enabled as unknown as string)}>ClipBool</Button>
+          <Button onClick={clipboard.write(tags as unknown as string)}>ClipList</Button>
+          <Button onClick={windows.open({ label: "prefs", route: "/prefs", title: "Prefs", width: 800, height: 600 }, setOut)}>WinOpen</Button>
+          <Button onClick={windows.navigate("prefs", "/next")}>WinNav</Button>
+          <Button onClick={windows.setTitle("prefs", "New Title")}>WinTitle</Button>
+          <Button onClick={windows.setSize("prefs", 640, 480)}>WinSize</Button>
+          <Button onClick={pluginEffect("multi-window", "set_position", ["prefs", 100, 200])}>WinPos</Button>
+          <Button onClick={pluginEffect("multi-window", "set_visible", ["prefs", true])}>WinVis</Button>
+          <Button onClick={pluginEffect("multi-window", "set_always_on_top", ["prefs", false])}>WinTop</Button>
+          <Button onClick={windows.broadcast("sync", note)}>WinBroadcast</Button>
+          <Button onClick={windows.send("prefs", "msg", note)}>WinSend</Button>
+          <Button onClick={pluginEffect("i18n", "set_locale", ["fr"])}>I18nSetLocale</Button>
+          <Button onClick={pluginEffect("i18n", "clear_overrides", [])}>I18nClearAll</Button>
+          <Button onClick={pluginEffect("i18n", "clear_overrides", ["fr"])}>I18nClearOne</Button>
+          <Button onClick={pluginEffect("i18n", "load_json", ["en", note])}>I18nLoadJson</Button>
+          <Button onClick={pluginEffect("i18n", "load_file", ["en", "/tmp/en.json"])}>I18nLoadFile</Button>
+          <Button onClick={pluginEffect("i18n", "set_override", ["en", "k", note])}>I18nSetOverride</Button>
+          <Button onClick={pluginEffect("i18n", "remove_override", ["en", "k"])}>I18nRemoveOverride</Button>
+          <Button onClick={pluginEffect("i18n", "resolve", ["simple.key"], setOut)}>I18nResolveZero</Button>
+          <Button
+            onClick={pluginEffect(
+              "i18n",
+              "resolve",
+              [
+                "greeting",
+                "name:str", note,
+                "count:num", count,
+                "active:bool", enabled,
+                "rate:num", ratio,
+                "big:int", 3_000_000_000,
+                "frac:float", 2.5,
+                "negzero:num", -0,
+              ],
+              setOut,
+            )}
+          >
+            I18nResolveTyped
+          </Button>
+          <Button
+            onClick={pluginEffect("i18n", "resolve", ["mismatch", "count:num", note], setOut)}
+          >
+            I18nResolveMismatchHint
+          </Button>
+          <Button
+            onClick={pluginEffect("i18n", "resolve", ["dup", "x:str", "a", "x:str", "b"], setOut)}
+          >
+            I18nResolveDupKey
+          </Button>
+          <Text>{out}</Text>
+        </Column>,
+      );
+      return { root, decls: ctx.localStates.decls };
+    });
+
+    // Test formatSetterTemplate brace escaping, empty template vs raw setter, and direct IR NaN/dynamic-key i18n resolve
+    const collector = new AutoMessageCollector([
+      { id: "status", kind: "string", initial: "" },
+      { id: "dyn_key", kind: "string", initial: "k" },
+    ]);
+    const rawVariant = collector.registerSetter("status");
+    const emptyTplVariant = collector.registerSetter("status", "");
+    const bracedTplVariant = collector.registerSetter("status", "{prefix}: {} [done]");
+    assert.notEqual(rawVariant, emptyTplVariant, "empty formatTemplate must not collide with raw setter");
+    assert.notEqual(bracedTplVariant, rawVariant);
+    assert.notEqual(bracedTplVariant, emptyTplVariant);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "resolve",
+        args: [
+          { kind: "string", value: "edge" },
+          { kind: "string", value: "bad:num" },
+          { kind: "number", value: NaN },
+        ],
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "resolve",
+        args: [
+          { kind: "string", value: "dyn" },
+          { kind: "state", field: "dyn_key" },
+          { kind: "number", value: 7 },
+        ],
+      },
+    ]);
+    const autoMod = emitAutoStateModule("page_fmt", "State", "Message", collector);
+    assertValidRustSyntax(autoMod.code);
+    assert.ok(autoMod.code.includes('self.status = format!("{{prefix}}: {v} [done]");'));
+    assert.ok(autoMod.code.includes('self.status = "".to_string();'));
+    assert.ok(autoMod.code.includes("self.status = v;"));
+    assert.ok(
+      autoMod.code.includes(
+        'format!("{{\\"key\\":{},\\"args\\":{{\\"bad\\":{}}}}}", super::__draki_json_string("edge"), super::__draki_json_string("NaN"))',
+      ),
+    );
+    assert.ok(
+      autoMod.code.includes(
+        'format!("{{\\"key\\":{},\\"args\\":[[{},{}]]}}", super::__draki_json_string("dyn"), super::__draki_json_string(&self.dyn_key), 7)',
+      ),
+    );
+
+    const rust = generateTuiAppRs(
+      {
+        appDir: "/tmp/effects-json/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/effects-json/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              local_states: evalDoc.decls,
+              root: evalDoc.root,
+            },
+          },
+        ],
+      },
+      "/tmp/effects-json/src/generated",
+    );
+    assertValidRustSyntax(rust);
+
+    // ClipboardWrite converts non-string state fields to String
+    assert.ok(rust.includes("TuiEffect::ClipboardWrite(self.count.to_string())"));
+    assert.ok(rust.includes("TuiEffect::ClipboardWrite(self.enabled.to_string())"));
+    assert.ok(rust.includes('TuiEffect::ClipboardWrite(self.tags.join(","))'));
+
+    // multi-window JSON payloads verified with full JSON object boundaries
+    assert.ok(
+      rust.includes(
+        'format!("{{\\"label\\":{},\\"route\\":{},\\"title\\":{},\\"width\\":{},\\"height\\":{},\\"decorations\\":{},\\"resizable\\":{},\\"alwaysOnTop\\":{},\\"focusIfExists\\":{}}}"',
+      ),
+    );
+    assert.ok(rust.includes('format!("{{\\"label\\":{},\\"route\\":{}}}"'));
+    assert.ok(rust.includes('format!("{{\\"label\\":{},\\"title\\":{}}}"'));
+    assert.ok(rust.includes('format!("{{\\"label\\":{},\\"width\\":{},\\"height\\":{}}}"'));
+    assert.ok(rust.includes('format!("{{\\"label\\":{},\\"x\\":{},\\"y\\":{}}}"'));
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("multi-window", "set_visible", format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string("prefs"), true))',
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("multi-window", "set_always_on_top", format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string("prefs"), false))',
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("multi-window", "broadcast", format!("{{\\"from\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string("main"), super::__draki_json_string("sync"), super::__draki_json_string(&self.note)))',
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("multi-window", "send_message", format!("{{\\"from\\":{},\\"to\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string("main"), super::__draki_json_string("prefs"), super::__draki_json_string("msg"), super::__draki_json_string(&self.note)))',
+      ),
+    );
+
+    // i18n JSON payloads verified with full object/array boundaries and escaped arguments
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("i18n", "set_locale", format!("{{\\"locale\\":{}}}", super::__draki_json_string("fr")))',
+      ),
+    );
+    assert.ok(rust.includes('PluginEvent::new("i18n", "clear_overrides", "{}".to_string())'));
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("i18n", "clear_overrides", format!("{{\\"locale\\":{}}}", super::__draki_json_string("fr")))',
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("i18n", "load_json", format!("{{\\"locale\\":{},\\"json\\":{}}}", super::__draki_json_string("en"), super::__draki_json_string(&self.note)))',
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("i18n", "load_file", format!("{{\\"locale\\":{},\\"path\\":{}}}", super::__draki_json_string("en"), super::__draki_json_string("/tmp/en.json")))',
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("i18n", "set_override", format!("{{\\"locale\\":{},\\"key\\":{},\\"template\\":{}}}", super::__draki_json_string("en"), super::__draki_json_string("k"), super::__draki_json_string(&self.note)))',
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        'PluginEvent::new("i18n", "remove_override", format!("{{\\"locale\\":{},\\"key\\":{}}}", super::__draki_json_string("en"), super::__draki_json_string("k")))',
+      ),
+    );
+    assert.ok(rust.includes('format!("{{\\"key\\":{}}}", super::__draki_json_string("simple.key"))'));
+    // Typed object resolve includes safe i64, f64, -0 -> 0, and finite float check
+    assert.ok(rust.includes("3000000000_i64, 2.5_f64, 0)"));
+    assert.ok(rust.includes("self.ratio.is_finite()"));
+    assert.ok(
+      rust.includes(
+        '\\"name\\":{},\\"count\\":{},\\"active\\":{},\\"rate\\":{},\\"big\\":{},\\"frac\\":{},\\"negzero\\":{}}}',
+      ),
+    );
+    // Mismatched hint and duplicate key both fall back to JSON [[key, val], ...] pair array
+    assert.ok(
+      rust.includes(
+        'format!("{{\\"key\\":{},\\"args\\":[[{},{}]]}}", super::__draki_json_string("mismatch"), super::__draki_json_string("count:num"), super::__draki_json_string(&self.note))',
+      ),
+    );
+    assert.ok(
+      rust.includes(
+        'format!("{{\\"key\\":{},\\"args\\":[[{},{}],[{},{}]]}}", super::__draki_json_string("dup"), super::__draki_json_string("x:str"), super::__draki_json_string("a"), super::__draki_json_string("x:str"), super::__draki_json_string("b"))',
+      ),
+    );
+    assert.ok(
+      !rust.includes("{}\\n{}"),
+      "i18n/multi-window payloads must never fall back to newline-delimited format",
+    );
+
+    // formatRustCode reformats valid code and reports rustfmt syntax failures to stderr
+    const unformatted = "fn main(){let x=1;}";
+    const formatted = formatRustCode(unformatted);
+    assert.notEqual(formatted, unformatted);
+    assert.ok(formatted.includes("let x = 1;"));
+
+    let capturedStderr = "";
+    const stderrMock = t.mock.method(
+      process.stderr,
+      "write",
+      (chunk: string | Uint8Array) => {
+        capturedStderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      },
+    );
+    try {
+      const broken = "fn broken( {{{";
+      const fallback = formatRustCode(broken);
+      assert.equal(fallback, broken);
+    } finally {
+      stderrMock.mock.restore();
+    }
+    assert.match(capturedStderr, /\[draki\] rustfmt failed/);
   });
 });

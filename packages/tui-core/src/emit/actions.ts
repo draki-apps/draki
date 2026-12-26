@@ -76,6 +76,16 @@ function emitContractActionArg(
   if (arg.kind === "loop_item") {
     return `${loopItemExpr(arg.var_name, arg.path)}.clone()`;
   }
+  if (
+    arg.kind === "param" ||
+    arg.kind === "route_pathname" ||
+    arg.kind === "route_hash" ||
+    arg.kind === "route_query" ||
+    arg.kind === "route_error_message" ||
+    arg.kind === "theme_name"
+  ) {
+    return `${emitIrExpr(arg, ctx)}.to_string()`;
+  }
   const code = emitIrExpr(arg, ctx);
   if (
     ctx.hoistPool?.isHoistedIdent(code) &&
@@ -134,24 +144,15 @@ export function emitAppMessageExpr(
   ctx: EmitViewContext,
 ): string {
   if (val.kind === "router_action") {
-    switch (val.action) {
-      case "back":
-        return "AppMessage::Router(RouterMessage::Back)";
-      case "forward":
-        return "AppMessage::Router(RouterMessage::Forward)";
-      case "push":
-        return `AppMessage::Router(RouterMessage::Push(Location::parse(${escapeRustString(val.href ?? "/")})))`;
-      case "replace":
-        return `AppMessage::Router(RouterMessage::Replace(Location::parse(${escapeRustString(val.href ?? "/")})))`;
-      case "set_loading":
-        return `AppMessage::Router(RouterMessage::SetLoading(${Boolean(val.loading)}))`;
-      case "set_error":
-        return val.message != null
-          ? `AppMessage::Router(RouterMessage::SetError(Some(${escapeRustString(val.message)}.to_string())))`
-          : "AppMessage::Router(RouterMessage::SetError(None))";
-      case "clear_error":
-        return "AppMessage::Router(RouterMessage::ClearError)";
-    }
+    const routerVariant =
+      val.action === "clear_error"
+        ? "RouterMessage::ClearError"
+        : val.action === "set_loading"
+          ? `RouterMessage::SetLoading(${val.value})`
+          : val.message === null
+            ? "RouterMessage::SetError(None)"
+            : `RouterMessage::SetError(Some(${escapeRustString(val.message)}.to_string()))`;
+    return `AppMessage::Router(${routerVariant})`;
   }
   if (val.kind === "route_action") {
     switch (val.action) {
@@ -207,7 +208,7 @@ export function emitAppMessageExpr(
     );
   }
   throw new StaticEvalError(
-    `<${tag} ${propName}> expected contract action, useUiState() action, or theme action binding.`,
+    `<${tag} ${propName}> expected contract action, useUiState() action, router action (useRoute()), or theme action binding.`,
   );
 }
 

@@ -210,18 +210,23 @@ export function emitTable(
     const innerCtx: EmitViewContext = {
       ...ctx,
       loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
+      loopItemOwned: false,
+      loopItemLocalBorrow: false,
     };
     const cellExprs = spec.columns.map((col) =>
       col.cell
         ? `draki_tui_core::TuiNode::<AppMessage>::plain_text(&(${emitNode(col.cell, innerCtx)}))`
         : "String::new()",
     );
+    const rowsRoot = toSnakeCase(spec.rows_state[0] ?? "");
     const rowsSource =
-      spec.rows_state.length === 1 && ctx.autoMessages?.decls.some((d) => d.id === spec.rows_state![0])
+      spec.rows_state_source ??
+      (spec.rows_state.length === 1 &&
+      ctx.autoMessages?.decls.some((d) => toSnakeCase(d.id) === rowsRoot)
         ? "ui"
         : ctx.dataReceiver
           ? "data"
-          : undefined;
+          : undefined);
     const iter = `${statePathExpr(spec.rows_state, ctx, rowsSource)}.iter()`;
     rowsExpr = `{ let mut __rows: Vec<Vec<String>> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, row) in (${iter}).enumerate() { __rows.push(vec![${cellExprs.join(", ")}]); } __rows }`;
   } else {
@@ -312,9 +317,10 @@ function emitChartValuesU64(
   let valuesExpr = "Vec::new()";
   if (firstSeries) {
     if (firstSeries.values) {
-      const nums = firstSeries.values.map((v) =>
-        v === null ? "0u64" : `${Math.max(0, Math.round(v))}u64`,
-      );
+      const nums = firstSeries.values.map((v) => {
+        if (v === null || !Number.isFinite(v) || v <= 0) return "0u64";
+        return `${Math.min(Number.MAX_SAFE_INTEGER, Math.round(v))}u64`;
+      });
       valuesExpr = `vec![${nums.join(", ")}]`;
     } else if (firstSeries.values_expr) {
       const e = emitIrExpr(firstSeries.values_expr, ctx);

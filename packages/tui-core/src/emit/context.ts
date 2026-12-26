@@ -1,6 +1,7 @@
 import type { IrNode, PageIrEntry } from "@draki/core";
 import type { AutoMessageCollector } from "../state_emit.ts";
 import type { ViewHoistPool } from "./hoist.ts";
+import { assertIdent, escapeRustString } from "./primitives.ts";
 
 export type ViewMode =
   | {
@@ -56,8 +57,10 @@ export function allocWidgetIdExpr(
   const base = explicitId ?? (ctx.idCounter ? ctx.idCounter.next(prefix) : `draki_${prefix}`);
   const indices = ctx.loopIndexVars ?? [];
   if (indices.length === 0) {
-    return JSON.stringify(base);
+    return escapeRustString(base);
   }
-  const fmt = `${base}_${indices.map(() => "{}").join("_")}`;
-  return `format!(${JSON.stringify(fmt)}, ${indices.join(", ")})`;
+  const safeBase = base.replace(/\{/g, "{{").replace(/\}/g, "}}");
+  const fmt = `${safeBase}_${indices.map(() => "{}").join("_")}`;
+  const safeIndices = indices.map((v) => assertIdent(v, "loop index"));
+  return `format!(${escapeRustString(fmt)}, ${safeIndices.join(", ")})`;
 }

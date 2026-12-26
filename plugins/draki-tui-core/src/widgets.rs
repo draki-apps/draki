@@ -314,10 +314,15 @@ impl<M> TuiNode<M> {
                 .or_else(|| child.as_deref().map(Self::plain_text))
                 .unwrap_or_default(),
             Self::Input {
-                value, placeholder, ..
+                value,
+                placeholder,
+                masked,
+                ..
             } => {
                 if value.is_empty() {
                     placeholder.clone()
+                } else if *masked {
+                    "•".repeat(value.chars().count())
                 } else {
                     value.clone()
                 }
@@ -336,7 +341,10 @@ impl<M> TuiNode<M> {
                 placeholder,
                 ..
             } => selected.clone().unwrap_or_else(|| placeholder.clone()),
-            Self::Slider { value, .. } => format!("{value:.0}"),
+            Self::Slider { value, .. } => {
+                let safe = if value.is_finite() { *value } else { 0.0 };
+                format!("{safe:.0}")
+            }
             Self::Progress {
                 value, min, max, ..
             } => {
@@ -365,9 +373,14 @@ impl<M> TuiNode<M> {
                 title.clone().unwrap_or_default()
             }
             Self::TuiList { items, .. } => items.join(", "),
-            Self::TuiGauge { ratio, label, .. } => label
-                .clone()
-                .unwrap_or_else(|| format!("{:.0}%", ratio.clamp(0.0, 1.0) * 100.0)),
+            Self::TuiGauge { ratio, label, .. } => label.clone().unwrap_or_else(|| {
+                let safe_ratio = if ratio.is_finite() {
+                    ratio.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                format!("{:.0}%", safe_ratio * 100.0)
+            }),
             Self::TuiStatusBar {
                 left,
                 center,
@@ -696,13 +709,50 @@ impl<M> TuiNode<M> {
 }
 
 /// Normalizes `value` within `[min, max]` into `[0.0, 1.0]`.
+/// Returns `0.0` when any input is non-finite or `max - min <= f64::EPSILON`.
 #[inline]
 pub fn normalized_ratio(value: f32, min: f32, max: f32) -> f64 {
-    let span = f64::from(max - min);
-    if span <= f64::EPSILON {
+    if !value.is_finite() || !min.is_finite() || !max.is_finite() {
         return 0.0;
     }
-    ((f64::from(value) - f64::from(min)) / span).clamp(0.0, 1.0)
+    let span = f64::from(max) - f64::from(min);
+    if !span.is_finite() || span <= f64::EPSILON {
+        return 0.0;
+    }
+    let ratio = (f64::from(value) - f64::from(min)) / span;
+    if !ratio.is_finite() {
+        return 0.0;
+    }
+    ratio.clamp(0.0, 1.0)
+}
+
+/// Sanitizes slider `(value, min, max, step)` so `lo <= hi`, all components are finite,
+/// `value` is clamped into `[lo, hi]`, and `step > 0.0`.
+#[inline]
+pub(crate) fn sanitize_slider_params(
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+) -> (f32, f32, f32, f32) {
+    let raw_min = if min.is_finite() { min } else { 0.0 };
+    let raw_max = if max.is_finite() { max } else { raw_min };
+    let (lo, hi) = if raw_min <= raw_max {
+        (raw_min, raw_max)
+    } else {
+        (raw_max, raw_min)
+    };
+    let safe_value = if value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        lo
+    };
+    let safe_step = if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        1.0
+    };
+    (safe_value, lo, hi, safe_step)
 }
 
 pub fn empty<M>() -> TuiNode<M> {
@@ -854,11 +904,12 @@ pub fn slider<M>(
     step: f32,
     on_change: Option<ValueCallback<f32, M>>,
 ) -> TuiNode<M> {
+    let (safe_value, lo, hi, safe_step) = sanitize_slider_params(value, min, max, step);
     TuiNode::Slider {
-        value,
-        min,
-        max,
-        step: if step > 0.0 { step } else { 1.0 },
+        value: safe_value,
+        min: lo,
+        max: hi,
+        step: safe_step,
         on_change,
         style: TuiStyle::default(),
     }

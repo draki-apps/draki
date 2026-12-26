@@ -72,7 +72,7 @@ export function emitCombinedStateModule(
   const uiHasMsg = opts.autoMod.hasMsg;
   const hasMsg = contractHasMsg || uiHasMsg;
   const hasAnyEffect = opts.contractMod.hasAsync || opts.uiHasAsyncOps;
-  const routeParams = opts.routeParams ?? [];
+  const routeParams = (opts.routeParams ?? []).map((p) => assertIdent(p, "route param"));
   const hasNewCtor = Boolean(opts.dataHasNewConstructor && routeParams.length > 0);
   const canDeriveDefault = !hasNewCtor;
   const hasOnMount = Boolean(opts.dataHasOnMount && contractHasMsg);

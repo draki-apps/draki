@@ -3,12 +3,15 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::renderer::sanitize_terminal_text;
+
 /// Converts Markdown source text into styled Ratatui lines for terminal display.
 pub fn markdown_to_lines(source: &str, base_style: Style) -> Vec<Line<'static>> {
+    let clean_source = sanitize_terminal_text(source, true);
     let mut lines = Vec::new();
     let mut in_code_block = false;
 
-    for raw in source.lines() {
+    for raw in clean_source.lines() {
         let trimmed = raw.trim();
         if trimmed.starts_with("```") {
             in_code_block = !in_code_block;

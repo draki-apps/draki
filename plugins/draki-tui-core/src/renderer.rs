@@ -1,5 +1,6 @@
 //! Ratatui layout engine, frame renderer, focus ring registrar, and mouse hit-test map.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ratatui::Frame;
@@ -14,7 +15,143 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::markdown::markdown_to_lines;
 use crate::style::{TuiAlign, TuiBorder, TuiColor, TuiLength, TuiPadding, TuiStyle};
-use crate::widgets::{TuiChartKind, TuiNode, TuiSpan, ValueCallback, normalized_ratio};
+use crate::widgets::{
+    TuiChartKind, TuiNode, TuiSpan, ValueCallback, normalized_ratio, sanitize_slider_params,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SanitizeState {
+    Ground,
+    Esc,
+    EscIntermediate,
+    Csi,
+    ControlString,
+    ControlStringEsc,
+}
+
+#[inline]
+fn is_stripped_format_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        // BiDi marks, embeddings, overrides, and isolates
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        // Invisible zero-width / BOM format characters (preserving U+200D ZWJ & variation selectors)
+        | '\u{200b}' | '\u{2060}' | '\u{feff}'
+    )
+}
+
+#[inline]
+fn is_c1_control_string_introducer(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}'
+    )
+}
+
+#[inline]
+fn emit_ground_char(out: &mut String, ch: char, preserve_newlines: bool) {
+    match ch {
+        '\n' | '\u{2028}' | '\u{2029}' => {
+            out.push(if preserve_newlines { '\n' } else { ' ' });
+        }
+        '\t' => out.push_str("    "),
+        c if c.is_control() || is_stripped_format_or_bidi(c) => {}
+        c => out.push(c),
+    }
+}
+
+/// Strips ANSI/VT escape sequences (7-bit & 8-bit CSI, OSC, DCS, SOS, PM, APC, and 2-byte/nF ESC),
+/// C0/C1/DEL control characters, Unicode BiDi overrides/isolates/marks, and invisible format
+/// characters (`U+200B`, `U+2060`, `U+FEFF`) using a flat non-recursive O(n) ECMA-48 / VT500
+/// state machine before rendering to a terminal frame.
+///
+/// Preserves `U+200D` (ZWJ) and variation selectors so compound emoji render intact.
+/// When `preserve_newlines` is `true`, `'\n'` is kept (and `U+2028`/`U+2029` normalize to `'\n'`);
+/// otherwise line separators become a single space. Tabs (`'\t'`) expand to four spaces.
+/// Clean text is returned borrowed without allocating.
+pub fn sanitize_terminal_text(input: &str, preserve_newlines: bool) -> Cow<'_, str> {
+    let needs_sanitize = input.chars().any(|ch| {
+        (ch.is_control() && !(preserve_newlines && ch == '\n'))
+            || is_stripped_format_or_bidi(ch)
+            || matches!(ch, '\u{2028}' | '\u{2029}')
+    });
+    if !needs_sanitize {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut state = SanitizeState::Ground;
+
+    for ch in input.chars() {
+        match state {
+            SanitizeState::Ground => match ch {
+                '\x1b' => state = SanitizeState::Esc,
+                '\u{009b}' => state = SanitizeState::Csi,
+                c if is_c1_control_string_introducer(c) => state = SanitizeState::ControlString,
+                c => emit_ground_char(&mut out, c, preserve_newlines),
+            },
+            SanitizeState::Esc => match ch {
+                '[' => state = SanitizeState::Csi,
+                ']' | 'P' | 'X' | '^' | '_' => state = SanitizeState::ControlString,
+                '\x20'..='\x2f' => state = SanitizeState::EscIntermediate,
+                '\x30'..='\x7e' | '\x18' | '\x1a' => state = SanitizeState::Ground,
+                '\x1b' => state = SanitizeState::Esc,
+                '\u{009b}' => state = SanitizeState::Csi,
+                c if is_c1_control_string_introducer(c) => state = SanitizeState::ControlString,
+                c => {
+                    state = SanitizeState::Ground;
+                    emit_ground_char(&mut out, c, preserve_newlines);
+                }
+            },
+            SanitizeState::EscIntermediate => match ch {
+                '\x20'..='\x2f' => {}
+                '\x30'..='\x7e' | '\x18' | '\x1a' => state = SanitizeState::Ground,
+                '\x1b' => state = SanitizeState::Esc,
+                '\u{009b}' => state = SanitizeState::Csi,
+                c if is_c1_control_string_introducer(c) => state = SanitizeState::ControlString,
+                c => {
+                    state = SanitizeState::Ground;
+                    emit_ground_char(&mut out, c, preserve_newlines);
+                }
+            },
+            SanitizeState::Csi => match ch {
+                '\x20'..='\x3f' => {}
+                '\x40'..='\x7e' | '\x18' | '\x1a' => state = SanitizeState::Ground,
+                '\x1b' => state = SanitizeState::Esc,
+                '\u{009b}' => state = SanitizeState::Csi,
+                c if is_c1_control_string_introducer(c) => state = SanitizeState::ControlString,
+                c if c.is_control() => {}
+                c => {
+                    state = SanitizeState::Ground;
+                    emit_ground_char(&mut out, c, preserve_newlines);
+                }
+            },
+            SanitizeState::ControlString => match ch {
+                '\x07' | '\u{009c}' | '\x18' | '\x1a' => state = SanitizeState::Ground,
+                '\x1b' => state = SanitizeState::ControlStringEsc,
+                '\u{009b}' => state = SanitizeState::Csi,
+                c if is_c1_control_string_introducer(c) => state = SanitizeState::ControlString,
+                _ => {}
+            },
+            SanitizeState::ControlStringEsc => match ch {
+                '\\' | '\x18' | '\x1a' => state = SanitizeState::Ground,
+                '[' => state = SanitizeState::Csi,
+                ']' | 'P' | 'X' | '^' | '_' => state = SanitizeState::ControlString,
+                '\x20'..='\x2f' => state = SanitizeState::EscIntermediate,
+                '\x30'..='\x7e' => state = SanitizeState::Ground,
+                '\x1b' => state = SanitizeState::Esc,
+                '\u{009b}' => state = SanitizeState::Csi,
+                c if is_c1_control_string_introducer(c) => state = SanitizeState::ControlString,
+                c => {
+                    state = SanitizeState::Ground;
+                    emit_ground_char(&mut out, c, preserve_newlines);
+                }
+            },
+        }
+    }
+
+    Cow::Owned(out)
+}
 
 /// Persistent UI interaction state preserved across rendered frames.
 #[derive(Debug, Default, Clone)]
@@ -471,7 +608,8 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
     fn render_text(&mut self, content: &str, style: &TuiStyle, area: Rect) {
         let inner = self.apply_box_chrome(area, style, false);
         let align = style.align_x.unwrap_or(TuiAlign::Start).to_ratatui();
-        let para = Paragraph::new(content)
+        let clean = sanitize_terminal_text(content, true);
+        let para = Paragraph::new(clean.as_ref())
             .style(style.to_ratatui_style())
             .alignment(align)
             .wrap(Wrap { trim: false });
@@ -486,8 +624,9 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
 
         for span in spans {
             let mut s_style = base_style.patch(span.style.to_ratatui_style());
+            let clean_text = sanitize_terminal_text(&span.text, false);
             let width =
-                UnicodeWidthStr::width(span.text.as_str()).min(usize::from(u16::MAX)) as u16;
+                UnicodeWidthStr::width(clean_text.as_ref()).min(usize::from(u16::MAX)) as u16;
             if let Some(msg) = &span.on_press {
                 let focus_idx = self.next_focus_index();
                 let focused = self.is_focused(focus_idx);
@@ -509,7 +648,7 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
                 );
             }
             x_cursor = x_cursor.saturating_add(width);
-            ratatui_spans.push(Span::styled(span.text.clone(), s_style));
+            ratatui_spans.push(Span::styled(clean_text.into_owned(), s_style));
         }
 
         let align = style.align_x.unwrap_or(TuiAlign::Start).to_ratatui();
@@ -545,10 +684,11 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
             false
         };
 
-        let text_label = label
+        let raw_label = label
             .clone()
             .or_else(|| child.as_deref().map(TuiNode::plain_text))
             .unwrap_or_default();
+        let text_label = sanitize_terminal_text(&raw_label, false);
 
         let mut btn_style = style.to_ratatui_style();
         if *disabled {
@@ -607,15 +747,17 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
 
         let (display, text_style) = if value.is_empty() {
             let cursor = if focused { "▏" } else { "" };
+            let clean_placeholder = sanitize_terminal_text(placeholder, false);
             (
-                format!("{cursor}{placeholder}"),
+                format!("{cursor}{clean_placeholder}"),
                 style.to_ratatui_style().fg(Color::DarkGray),
             )
         } else {
+            let clean_val = sanitize_terminal_text(value, false);
             let shown = if *masked {
-                "•".repeat(value.chars().count())
+                "•".repeat(clean_val.chars().count())
             } else {
-                value.clone()
+                clean_val.into_owned()
             };
             let mut s = style.to_ratatui_style();
             if focused {
@@ -672,10 +814,11 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
         };
 
         let glyph = if checked { on_glyph } else { off_glyph };
-        let text = if label.is_empty() {
+        let clean_label = sanitize_terminal_text(label, false);
+        let text = if clean_label.is_empty() {
             glyph.to_string()
         } else {
-            format!("{glyph} {label}")
+            format!("{glyph} {clean_label}")
         };
         let mut s = style.to_ratatui_style();
         if disabled {
@@ -700,27 +843,28 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
         else {
             return;
         };
+        let (safe_value, lo, hi, safe_step) = sanitize_slider_params(*value, *min, *max, *step);
         let idx = self.register_focusable(
             area,
             FocusAction::Slider {
-                value: *value,
-                min: *min,
-                max: *max,
-                step: *step,
+                value: safe_value,
+                min: lo,
+                max: hi,
+                step: safe_step,
                 on_change: on_change.clone(),
             },
             None,
         );
         let focused = self.is_focused(idx);
         let inner = self.apply_box_chrome(area, style, focused);
-        let ratio = normalized_ratio(*value, *min, *max);
+        let ratio = normalized_ratio(safe_value, lo, hi);
         let bar_len = usize::from(inner.width.saturating_sub(10)).max(6);
         let filled = ((ratio * bar_len as f64).round() as usize).min(bar_len);
         let bar = format!(
             "[{}{}] {:.0}",
             "=".repeat(filled),
             "-".repeat(bar_len - filled),
-            value
+            safe_value
         );
         let mut s = style.to_ratatui_style();
         if focused {
@@ -758,7 +902,8 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(placeholder.as_str());
-        let label = format!("▾ {current}");
+        let clean_current = sanitize_terminal_text(current, false);
+        let label = format!("▾ {clean_current}");
         let mut s = style.to_ratatui_style();
         if focused {
             s = s.add_modifier(Modifier::REVERSED);
@@ -790,12 +935,15 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
         let focused = self.is_focused(idx);
         let inner = self.apply_box_chrome(area, style, focused);
         let glyph = if *selected { "(•)" } else { "( )" };
+        let clean_label = sanitize_terminal_text(label, false);
         let mut s = style.to_ratatui_style();
         if focused {
             s = s.add_modifier(Modifier::REVERSED);
         }
-        self.frame
-            .render_widget(Paragraph::new(format!("{glyph} {label}")).style(s), inner);
+        self.frame.render_widget(
+            Paragraph::new(format!("{glyph} {clean_label}")).style(s),
+            inner,
+        );
     }
 
     fn render_table(
@@ -811,13 +959,18 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
             .max(rows.iter().map(Vec::len).max().unwrap_or(0))
             .max(1);
         let widths = vec![Constraint::Ratio(1, col_count as u32); col_count];
-        let header_row =
-            Row::new(headers.iter().map(|h| {
-                Cell::from(h.as_str()).style(Style::default().add_modifier(Modifier::BOLD))
-            }));
+        let header_row = Row::new(headers.iter().map(|h| {
+            Cell::from(sanitize_terminal_text(h, false).into_owned())
+                .style(Style::default().add_modifier(Modifier::BOLD))
+        }));
         let body_rows: Vec<Row<'_>> = rows
             .iter()
-            .map(|r| Row::new(r.iter().map(|c| Cell::from(c.as_str()))))
+            .map(|r| {
+                Row::new(
+                    r.iter()
+                        .map(|c| Cell::from(sanitize_terminal_text(c, false).into_owned())),
+                )
+            })
             .collect();
         let table_widget = Table::new(body_rows, widths)
             .header(header_row)
@@ -867,11 +1020,14 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
         }
         let inner = self.apply_box_chrome(area, &effective, focused);
         let content = if value.is_empty() {
-            placeholder.clone()
-        } else if focused {
-            format!("{value}_")
+            sanitize_terminal_text(placeholder, true).into_owned()
         } else {
-            value.clone()
+            let clean_val = sanitize_terminal_text(value, true);
+            if focused {
+                format!("{clean_val}_")
+            } else {
+                clean_val.into_owned()
+            }
         };
         let para = Paragraph::new(content)
             .style(style.to_ratatui_style())
@@ -881,14 +1037,16 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
 
     fn render_tooltip(&mut self, child: &TuiNode<M>, tip: &str, style: &TuiStyle, area: Rect) {
         let inner = self.apply_box_chrome(area, style, false);
-        if inner.height >= 2 && !tip.is_empty() {
+        let clean_tip = sanitize_terminal_text(tip, false);
+        if inner.height >= 2 && !clean_tip.is_empty() {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(1), Constraint::Length(1)])
                 .split(inner);
             self.render_node(child, chunks[0]);
             self.frame.render_widget(
-                Paragraph::new(format!("({tip})")).style(Style::default().fg(Color::DarkGray)),
+                Paragraph::new(format!("({clean_tip})"))
+                    .style(Style::default().fg(Color::DarkGray)),
                 chunks[1],
             );
         } else {
@@ -920,8 +1078,9 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
                     .iter()
                     .enumerate()
                     .map(|(idx, &val)| {
-                        let lbl = labels.get(idx).map(String::as_str).unwrap_or("");
-                        Bar::default().value(val).label(Line::from(lbl))
+                        let raw_lbl = labels.get(idx).map(String::as_str).unwrap_or("");
+                        let clean_lbl = sanitize_terminal_text(raw_lbl, false).into_owned();
+                        Bar::default().value(val).label(Line::from(clean_lbl))
                     })
                     .collect();
                 let chart_widget = BarChart::default()
@@ -993,7 +1152,7 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
 
         let list_items: Vec<ListItem<'_>> = items
             .iter()
-            .map(|item| ListItem::new(item.as_str()))
+            .map(|item| ListItem::new(sanitize_terminal_text(item, false).into_owned()))
             .collect();
         let highlight_style = if focused {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
@@ -1002,10 +1161,11 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD)
         };
+        let clean_sym = sanitize_terminal_text(highlight_symbol, false);
 
         let list = List::new(list_items)
             .style(style.to_ratatui_style())
-            .highlight_symbol(highlight_symbol.as_str())
+            .highlight_symbol(clean_sym.as_ref())
             .highlight_style(highlight_style);
         let mut list_state = ListState::default();
         if !items.is_empty() {
@@ -1023,7 +1183,11 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
         style: &TuiStyle,
         area: Rect,
     ) {
-        let clamped = ratio.clamp(0.0, 1.0);
+        let clamped = if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let mut merged = style.clone();
         if let Some(t) = title {
             merged.title = Some(t.to_string());
@@ -1033,7 +1197,7 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
         }
         let inner = self.apply_box_chrome(area, &merged, false);
         let label_text = label
-            .map(ToOwned::to_owned)
+            .map(|l| sanitize_terminal_text(l, false).into_owned())
             .unwrap_or_else(|| format!("{:.0}%", clamped * 100.0));
         let gauge_style = Style::default()
             .fg(style.fg.map_or(Color::Cyan, |c| c.to_ratatui()))
@@ -1070,16 +1234,21 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
                 Constraint::Fill(1),
             ])
             .split(bar_area);
-        self.frame
-            .render_widget(Paragraph::new(left).style(bar_style), chunks[0]);
+        let clean_left = sanitize_terminal_text(left, false);
+        let clean_center = sanitize_terminal_text(center, false);
+        let clean_right = sanitize_terminal_text(right, false);
         self.frame.render_widget(
-            Paragraph::new(center)
+            Paragraph::new(clean_left.as_ref()).style(bar_style),
+            chunks[0],
+        );
+        self.frame.render_widget(
+            Paragraph::new(clean_center.as_ref())
                 .style(bar_style)
                 .alignment(ratatui::layout::Alignment::Center),
             chunks[1],
         );
         self.frame.render_widget(
-            Paragraph::new(right)
+            Paragraph::new(clean_right.as_ref())
                 .style(bar_style)
                 .alignment(ratatui::layout::Alignment::Right),
             chunks[2],
@@ -1136,7 +1305,8 @@ impl<'a, 'f, M: Clone> FrameRenderer<'a, 'f, M> {
                 }
             }
             if let Some(title) = &style.title {
-                block = block.title(title.as_str());
+                let clean_title = sanitize_terminal_text(title, false).into_owned();
+                block = block.title(clean_title);
             }
             let inner = block.inner(area);
             self.frame.render_widget(block, area);
@@ -1285,7 +1455,8 @@ fn measure_vertical_constraint<M>(node: &TuiNode<M>) -> Constraint {
         }
         | TuiNode::TuiStatusBar { .. } => Constraint::Length(1),
         TuiNode::Text { content, .. } => {
-            let lines = content.lines().count().max(1) as u16;
+            let clean = sanitize_terminal_text(content, true);
+            let lines = clean.lines().count().max(1).min(usize::from(u16::MAX)) as u16;
             Constraint::Length(lines.saturating_add(chrome_v))
         }
         TuiNode::RichText { .. }
@@ -1370,7 +1541,8 @@ fn measure_horizontal_constraint<M>(node: &TuiNode<M>) -> Constraint {
         TuiNode::Spacer { .. } => Constraint::Fill(1),
         TuiNode::Divider { vertical: true, .. } => Constraint::Length(1),
         TuiNode::Text { content, .. } => {
-            let w = content
+            let clean = sanitize_terminal_text(content, true);
+            let w = clean
                 .lines()
                 .map(UnicodeWidthStr::width)
                 .max()
@@ -1381,20 +1553,23 @@ fn measure_horizontal_constraint<M>(node: &TuiNode<M>) -> Constraint {
         TuiNode::Button { label, child, .. } => {
             let text_len = label.as_ref().map_or_else(
                 || {
-                    child
-                        .as_deref()
-                        .map_or(0, |c| UnicodeWidthStr::width(c.plain_text().as_str()))
+                    child.as_deref().map_or(0, |c| {
+                        let raw = c.plain_text();
+                        UnicodeWidthStr::width(sanitize_terminal_text(&raw, false).as_ref())
+                    })
                 },
-                |s| UnicodeWidthStr::width(s.as_str()),
+                |s| UnicodeWidthStr::width(sanitize_terminal_text(s, false).as_ref()),
             );
             Constraint::Length((text_len.min(usize::from(u16::MAX)) as u16).saturating_add(6))
         }
         TuiNode::Checkbox { label, .. } | TuiNode::Radio { label, .. } => {
-            let w = UnicodeWidthStr::width(label.as_str()).min(usize::from(u16::MAX)) as u16;
+            let clean = sanitize_terminal_text(label, false);
+            let w = UnicodeWidthStr::width(clean.as_ref()).min(usize::from(u16::MAX)) as u16;
             Constraint::Length(w.saturating_add(5))
         }
         TuiNode::Switch { label, .. } => {
-            let w = UnicodeWidthStr::width(label.as_str()).min(usize::from(u16::MAX)) as u16;
+            let clean = sanitize_terminal_text(label, false);
+            let w = UnicodeWidthStr::width(clean.as_ref()).min(usize::from(u16::MAX)) as u16;
             Constraint::Length(w.saturating_add(6))
         }
         _ => Constraint::Fill(1),

@@ -27,11 +27,20 @@ import {
   emitTuiNode,
 } from "./emit.ts";
 import type { ViewHoistPool } from "./emit/hoist.ts";
+import { assertIdent, escapeRustString } from "./emit/primitives.ts";
 import {
   AutoMessageCollector,
   emitAutoStateModule,
   emitTuiEffectRuntime,
 } from "./state_emit.ts";
+
+function safeParamNames(params: readonly string[]): string[] {
+  return params.map((p) => assertIdent(p, "route param"));
+}
+
+function paramBindingVar(param: string): string {
+  return `__draki_p_${assertIdent(param, "route param")}`;
+}
 
 function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/");
@@ -67,8 +76,10 @@ function irHasLocalActions(node: IrNode): boolean {
 function emitSegmentMatchCondition(segments: RouteSegment[]): {
   cond: string;
   extracts: string[];
+  paramExprs: Map<string, string>;
 } {
-  if (segments.length === 0) return { cond: "segments.is_empty()", extracts: [] };
+  const paramExprs = new Map<string, string>();
+  if (segments.length === 0) return { cond: "segments.is_empty()", extracts: [], paramExprs };
 
   const last = segments[segments.length - 1]!;
   if (isCatchAllSegment(last)) {
@@ -85,16 +96,22 @@ function emitSegmentMatchCondition(segments: RouteSegment[]): {
     for (let i = 0; i < prefixLen; i++) {
       const seg = segments[i]!;
       if (seg.kind === "static") {
-        checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+        checks.push(`segments[${i}] == ${escapeRustString(seg.name)}`);
       } else {
+        const paramName = assertIdent(seg.name, "route param");
         checks.push(`!segments[${i}].is_empty()`);
-        extracts.push(`${seg.name}: segments[${i}].to_string()`);
+        const expr = `segments[${i}].to_string()`;
+        extracts.push(`${paramName}: ${expr}`);
+        paramExprs.set(paramName, expr);
       }
     }
     const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
     checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
-    extracts.push(`${last.name}: ${tailSlice}.join("/")`);
-    return { cond: checks.join(" && "), extracts };
+    const lastParam = assertIdent(last.name, "route param");
+    const tailExpr = `${tailSlice}.join("/")`;
+    extracts.push(`${lastParam}: ${tailExpr}`);
+    paramExprs.set(lastParam, tailExpr);
+    return { cond: checks.join(" && "), extracts, paramExprs };
   }
 
   const checks = [`segments.len() == ${segments.length}`];
@@ -102,13 +119,16 @@ function emitSegmentMatchCondition(segments: RouteSegment[]): {
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     if (seg.kind === "static") {
-      checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+      checks.push(`segments[${i}] == ${escapeRustString(seg.name)}`);
     } else {
+      const paramName = assertIdent(seg.name, "route param");
       checks.push(`!segments[${i}].is_empty()`);
-      extracts.push(`${seg.name}: segments[${i}].to_string()`);
+      const expr = `segments[${i}].to_string()`;
+      extracts.push(`${paramName}: ${expr}`);
+      paramExprs.set(paramName, expr);
     }
   }
-  return { cond: checks.join(" && "), extracts };
+  return { cond: checks.join(" && "), extracts, paramExprs };
 }
 
 function emitPrefixMatchCondition(segments: RouteSegment[]): {
@@ -132,17 +152,19 @@ function emitPrefixMatchCondition(segments: RouteSegment[]): {
     for (let i = 0; i < prefixLen; i++) {
       const seg = segments[i]!;
       if (seg.kind === "static") {
-        checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+        checks.push(`segments[${i}] == ${escapeRustString(seg.name)}`);
       } else {
+        const paramName = assertIdent(seg.name, "route param");
         checks.push(`!segments[${i}].is_empty()`);
-        paramBindings.push(`let ${seg.name} = segments[${i}];`);
+        paramBindings.push(`let ${paramBindingVar(paramName)} = segments[${i}];`);
       }
     }
     const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
     checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
+    const lastParam = assertIdent(last.name, "route param");
     paramBindings.push(
-      `let __draki_${last.name}_owned = ${tailSlice}.join("/");`,
-      `let ${last.name} = __draki_${last.name}_owned.as_str();`,
+      `let __draki_${lastParam}_owned = ${tailSlice}.join("/");`,
+      `let ${paramBindingVar(lastParam)} = __draki_${lastParam}_owned.as_str();`,
     );
     return { cond: checks.join(" && "), paramBindings };
   }
@@ -151,13 +173,18 @@ function emitPrefixMatchCondition(segments: RouteSegment[]): {
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     if (seg.kind === "static") {
-      checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+      checks.push(`segments[${i}] == ${escapeRustString(seg.name)}`);
     } else {
+      const paramName = assertIdent(seg.name, "route param");
       checks.push(`!segments[${i}].is_empty()`);
-      paramBindings.push(`let ${seg.name} = segments[${i}];`);
+      paramBindings.push(`let ${paramBindingVar(paramName)} = segments[${i}];`);
     }
   }
   return { cond: checks.join(" && "), paramBindings };
+}
+
+function escapeRustFormatLiteral(raw: string): string {
+  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
 }
 
 function emitRouteToPathnameArm(
@@ -166,28 +193,35 @@ function emitRouteToPathnameArm(
   if (page.segments.length === 0) {
     return `            Route::${page.variantName} => "/".to_string(),`;
   }
-  if (page.params.length === 0) {
+  const params = safeParamNames(page.params);
+  if (params.length === 0) {
     const literalPath = "/" + page.segments.map((s) => s.name).join("/");
-    return `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`;
+    return `            Route::${page.variantName} => ${escapeRustString(literalPath)}.to_string(),`;
   }
   const last = page.segments[page.segments.length - 1]!;
-  const bindings = page.params.join(", ");
+  const patBindings = params.map((p) => `${p}: ${paramBindingVar(p)}`).join(", ");
   if (isCatchAllSegment(last)) {
+    const lastParam = assertIdent(last.name, "route param");
+    const lastVar = paramBindingVar(lastParam);
     const prefix = page.segments.slice(0, -1);
-    const prefixParams = prefix.filter(isParamSegment).map((s) => s.name);
+    const prefixParams = prefix.filter(isParamSegment).map((s) => assertIdent(s.name, "route param"));
     if (prefix.length === 0) {
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
+      return `            Route::${page.variantName} { ${patBindings} } => { let __draki_rest = ${lastVar}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
     }
     if (prefixParams.length === 0) {
       const prefixLiteral = "/" + prefix.map((s) => s.name).join("/");
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixLiteral}/{}`)}, __draki_rest) } }`;
+      const prefixFmtLiteral = escapeRustFormatLiteral(prefixLiteral);
+      return `            Route::${page.variantName} { ${patBindings} } => { let __draki_rest = ${lastVar}.trim_matches('/'); if __draki_rest.is_empty() { ${escapeRustString(prefixLiteral)}.to_string() } else { format!(${escapeRustString(`${prefixFmtLiteral}/{}`)}, __draki_rest) } }`;
     }
-    const prefixFmt = "/" + prefix.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
-    const prefixArgs = prefixParams.join(", ");
-    return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
+    const prefixFmt =
+      "/" + prefix.map((s) => (s.kind === "static" ? escapeRustFormatLiteral(s.name) : "{}")).join("/");
+    const prefixArgs = prefixParams.map(paramBindingVar).join(", ");
+    return `            Route::${page.variantName} { ${patBindings} } => { let __draki_rest = ${lastVar}.trim_matches('/'); if __draki_rest.is_empty() { format!(${escapeRustString(prefixFmt)}, ${prefixArgs}) } else { format!(${escapeRustString(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
   }
-  const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
-  return `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`;
+  const fmt =
+    "/" + page.segments.map((s) => (s.kind === "static" ? escapeRustFormatLiteral(s.name) : "{}")).join("/");
+  const varArgs = params.map(paramBindingVar).join(", ");
+  return `            Route::${page.variantName} { ${patBindings} } => format!(${escapeRustString(fmt)}, ${varArgs}),`;
 }
 
 function emitInitialUrl(segments: RouteSegment[]): string {
@@ -225,16 +259,19 @@ function formatDynamicStatePattern(
   neededParams: readonly string[],
 ): string {
   if (neededParams.length === 0) return "{ state, .. }";
+  const bindings = neededParams
+    .map((p) => `${assertIdent(p, "route param")}: ${paramBindingVar(p)}`)
+    .join(", ");
   return neededParams.length >= allParams.length
-    ? `{ state, ${neededParams.join(", ")} }`
-    : `{ state, ${neededParams.join(", ")}, .. }`;
+    ? `{ state, ${bindings} }`
+    : `{ state, ${bindings}, .. }`;
 }
 
 function formatUpdateCallArgs(
   updateParams: readonly string[],
   updateNeedsPathname: boolean,
 ): string {
-  const args = ["msg", ...updateParams.map((p) => `${p}.as_str()`)];
+  const args = ["msg", ...updateParams.map((p) => `${paramBindingVar(p)}.as_str()`)];
   if (updateNeedsPathname) args.push("self.router.pathname()");
   return args.join(", ");
 }
@@ -348,7 +385,7 @@ function emitUnit(
   if (isCombined && contract && contractMod && autoMessages && combinedFields) {
     if (rsPath) {
       col.modDecls.push(
-        `#[path = ${JSON.stringify(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`,
+        `#[path = ${escapeRustString(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`,
       );
     }
     if (contractMod.code.length > 0) col.modDecls.push(contractMod.code);
@@ -380,7 +417,7 @@ function emitUnit(
   } else if (contract) {
     if (rsPath) {
       col.modDecls.push(
-        `#[path = ${JSON.stringify(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`,
+        `#[path = ${escapeRustString(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`,
       );
     }
     if (contractMod && contractMod.code.length > 0) col.modDecls.push(contractMod.code);
@@ -433,7 +470,11 @@ function emitParallelSlot(
   const viewArms: string[] = [];
   const mountArms: string[] = [];
 
-  for (const page of slot.pages) {
+  const sortedSlotPages = [...slot.pages].sort((a, b) =>
+    compareRouteSpecificity(a.segments, b.segments),
+  );
+  for (const page of sortedSlotPages) {
+    const safeParams = safeParamNames(page.params);
     const unit = emitUnit(
       {
         moduleName: page.moduleName,
@@ -442,21 +483,21 @@ function emitParallelSlot(
         ir: page.ir,
         modeKind: "routed_page",
         appMsgVariant: page.appMsgVariant,
-        routeParams: page.params,
+        routeParams: safeParams,
         pages: tree.pages,
       },
       col,
     );
 
     const paramsType =
-      page.params.length > 0 ? `${slot.pascalId}${page.variantName}Params` : undefined;
+      safeParams.length > 0 ? `${slot.pascalId}${page.variantName}Params` : undefined;
     if (paramsType) {
       col.paramsStructs.push(
         [
           "#[derive(Debug, Clone, Copy)]",
           "#[allow(dead_code)]",
           `pub struct ${paramsType}<'a> {`,
-          ...page.params.map((p) => `    pub ${p}: &'a str,`),
+          ...safeParams.map((p) => `    pub ${p}: &'a str,`),
           "}",
         ].join("\n"),
       );
@@ -465,19 +506,20 @@ function emitParallelSlot(
       col.appMsgVariants.push(`    ${page.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`);
     }
 
-    if (!unit.hasState && page.params.length === 0) {
+    if (!unit.hasState && safeParams.length === 0) {
       variants.push(`    ${page.variantName},`);
-      keyArms.push(`            Self::${page.variantName} => ${JSON.stringify(page.variantName)}.to_string(),`);
+      keyArms.push(`            Self::${page.variantName} => ${escapeRustString(page.variantName)}.to_string(),`);
     } else if (!unit.hasState) {
-      const fields = page.params.map((p) => `${p}: String`).join(", ");
-      const bindings = page.params.join(", ");
+      const fields = safeParams.map((p) => `${p}: String`).join(", ");
+      const patBindings = safeParams.map((p) => `${p}: ${paramBindingVar(p)}`).join(", ");
+      const fmtArgs = safeParams.map(paramBindingVar).join(", ");
       variants.push(`    ${page.variantName} { ${fields} },`);
       keyArms.push(
-        `            Self::${page.variantName} { ${bindings} } => format!(${JSON.stringify(`${page.variantName}:${page.params.map(() => "{}").join("/")}`)}, ${bindings}),`,
+        `            Self::${page.variantName} { ${patBindings} } => format!(${escapeRustString(`${page.variantName}:${safeParams.map(() => "{}").join("/")}`)}, ${fmtArgs}),`,
       );
-    } else if (page.params.length === 0) {
+    } else if (safeParams.length === 0) {
       variants.push(`    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`);
-      keyArms.push(`            Self::${page.variantName}(_) => ${JSON.stringify(page.variantName)}.to_string(),`);
+      keyArms.push(`            Self::${page.variantName}(_) => ${escapeRustString(page.variantName)}.to_string(),`);
       if (unit.hasMsg) {
         const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
         col.updateArms.push(
@@ -498,14 +540,15 @@ function emitParallelSlot(
         }
       }
     } else {
-      const fields = page.params.map((p) => `${p}: String`).join(", ");
-      const bindings = page.params.join(", ");
+      const fields = safeParams.map((p) => `${p}: String`).join(", ");
+      const patBindings = safeParams.map((p) => `${p}: ${paramBindingVar(p)}`).join(", ");
+      const fmtArgs = safeParams.map(paramBindingVar).join(", ");
       variants.push(`    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`);
       keyArms.push(
-        `            Self::${page.variantName} { ${bindings}, .. } => format!(${JSON.stringify(`${page.variantName}:${page.params.map(() => "{}").join("/")}`)}, ${bindings}),`,
+        `            Self::${page.variantName} { ${patBindings}, .. } => format!(${escapeRustString(`${page.variantName}:${safeParams.map(() => "{}").join("/")}`)}, ${fmtArgs}),`,
       );
       if (unit.hasMsg) {
-        const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
+        const uPat = formatDynamicStatePattern(safeParams, unit.updateParams);
         const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
         col.updateArms.push(
           [
@@ -519,7 +562,7 @@ function emitParallelSlot(
           ].join("\n"),
         );
         if (unit.hasOnMount) {
-          const mPat = formatDynamicStatePattern(page.params, []);
+          const mPat = formatDynamicStatePattern(safeParams, []);
           mountArms.push(
             `            Self::${page.variantName} ${mPat} => state.on_mount().into_tui_effect(AppMessage::${page.appMsgVariant}),`,
           );
@@ -527,26 +570,24 @@ function emitParallelSlot(
       }
     }
 
-    const { cond, extracts } = emitSegmentMatchCondition(page.segments);
+    const { cond, extracts, paramExprs } = emitSegmentMatchCondition(page.segments);
     let constructExpr: string;
-    if (!unit.hasState && page.params.length === 0) {
+    if (!unit.hasState && safeParams.length === 0) {
       constructExpr = `Self::${page.variantName}`;
     } else if (!unit.hasState) {
       constructExpr = `Self::${page.variantName} { ${extracts.join(", ")} }`;
-    } else if (page.params.length === 0) {
+    } else if (safeParams.length === 0) {
       constructExpr = `Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default())`;
     } else {
-      const initArgs = page.params.map((p) => `${p}.clone()`).join(", ");
+      const initArgs = safeParams.map((p) => `${paramBindingVar(p)}.clone()`).join(", ");
       const stateInit = unit.hasNewConstructor
         ? `${unit.stateModName}::${unit.stateType}::new(${initArgs})`
         : `${unit.stateModName}::${unit.stateType}::default()`;
-      const bindings = page.params
-        .map((p) => {
-          const segIdx = page.segments.findIndex((s) => s.kind === "dynamic" && s.name === p);
-          return `let ${p} = segments[${segIdx}].to_string();`;
-        })
+      const bindings = safeParams
+        .map((p) => `let ${paramBindingVar(p)} = ${paramExprs.get(p) ?? "String::new()"};`)
         .join(" ");
-      constructExpr = `{ ${bindings} Self::${page.variantName} { state: ${stateInit}, ${page.params.join(", ")} } }`;
+      const fieldAssigns = safeParams.map((p) => `${p}: ${paramBindingVar(p)}`).join(", ");
+      constructExpr = `{ ${bindings} Self::${page.variantName} { state: ${stateInit}, ${fieldAssigns} } }`;
     }
     matchBlocks.push(`        if ${cond} {\n            return ${constructExpr};\n        }`);
 
@@ -569,18 +610,21 @@ function emitParallelSlot(
     const callArgs: string[] = [];
     if (unit.hasState) callArgs.push("state");
     if (paramsType) {
-      callArgs.push(`${paramsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`);
+      callArgs.push(
+        `${paramsType} { ${safeParams.map((p) => `${p}: ${paramBindingVar(p)}.as_str()`).join(", ")} }`,
+      );
     }
     callArgs.push("router", "theme_mode");
 
+    const patBindings = safeParams.map((p) => `${p}: ${paramBindingVar(p)}`).join(", ");
     const pat =
-      !unit.hasState && page.params.length === 0
+      !unit.hasState && safeParams.length === 0
         ? `${enumName}::${page.variantName}`
         : !unit.hasState
-          ? `${enumName}::${page.variantName} { ${page.params.join(", ")} }`
-          : page.params.length === 0
+          ? `${enumName}::${page.variantName} { ${patBindings} }`
+          : safeParams.length === 0
             ? `${enumName}::${page.variantName}(state)`
-            : `${enumName}::${page.variantName} { state, ${page.params.join(", ")} }`;
+            : `${enumName}::${page.variantName} { state, ${patBindings} }`;
     viewArms.push(`        ${pat} => ${page.viewFnName}(${callArgs.join(", ")}),`);
   }
 
@@ -766,15 +810,16 @@ export function generateTuiAppRs(
       },
       col,
     );
+    const layoutParams = safeParamNames(layout.params);
     const layoutParamsType =
-      layout.params.length > 0 ? `${layout.appMsgVariant}Params` : undefined;
+      layoutParams.length > 0 ? `${layout.appMsgVariant}Params` : undefined;
     if (layoutParamsType) {
       col.paramsStructs.push(
         [
           "#[derive(Debug, Clone, Copy)]",
           "#[allow(dead_code)]",
           `pub struct ${layoutParamsType}<'a> {`,
-          ...layout.params.map((p) => `    pub ${p}: &'a str,`),
+          ...layoutParams.map((p) => `    pub ${p}: &'a str,`),
           "}",
         ].join("\n"),
       );
@@ -863,6 +908,7 @@ export function generateTuiAppRs(
         `Route boundary contract "${entry.rsPath}" cannot define a parameterized constructor new(...); boundary states must implement Default.`,
       );
     }
+    const entryParams = safeParamNames(entry.params);
     const unit = emitUnit(
       {
         moduleName: entry.moduleName,
@@ -871,7 +917,7 @@ export function generateTuiAppRs(
         ir: entry.ir,
         modeKind: "routed_page",
         appMsgVariant: entry.appMsgVariant,
-        routeParams: entry.params,
+        routeParams: entryParams,
         pages: tree.pages,
       },
       col,
@@ -881,14 +927,14 @@ export function generateTuiAppRs(
         `Route boundary "${entry.tsxPath}" cannot bind route params (${unit.updateParams.join(", ")}) inside stateful effects; move parameterized stateful effects into page.tsx or read params directly in JSX.`,
       );
     }
-    const paramsType = entry.params.length > 0 ? `${entry.appMsgVariant}Params` : undefined;
+    const paramsType = entryParams.length > 0 ? `${entry.appMsgVariant}Params` : undefined;
     if (paramsType) {
       col.paramsStructs.push(
         [
           "#[derive(Debug, Clone, Copy)]",
           "#[allow(dead_code)]",
           `pub struct ${paramsType}<'a> {`,
-          ...entry.params.map((p) => `    pub ${p}: &'a str,`),
+          ...entryParams.map((p) => `    pub ${p}: &'a str,`),
           "}",
         ].join("\n"),
       );
@@ -943,8 +989,12 @@ export function generateTuiAppRs(
     const args: string[] = [];
     if (meta.hasState) args.push(`&boundaries.${meta.entry.fieldName}`);
     if (meta.paramsType) {
-      const fields = meta.entry.params
-        .map((p) => (paramRefMode === "owned" ? `${p}: ${p}.as_str()` : p))
+      const fields = safeParamNames(meta.entry.params)
+        .map((p) =>
+          paramRefMode === "owned"
+            ? `${p}: ${paramBindingVar(p)}.as_str()`
+            : `${p}: ${paramBindingVar(p)}`,
+        )
         .join(", ");
       args.push(`${meta.paramsType} { ${fields} }`);
     }
@@ -971,9 +1021,14 @@ export function generateTuiAppRs(
       }
       const callArgs: string[] = [];
       if (col.layoutHasState[layoutIdx]) callArgs.push(`&layouts.${layout.fieldName}`);
-      if (layout.params.length > 0) {
-        const fields = layout.params
-          .map((p) => (paramRefMode === "owned" ? `${p}: ${p}.as_str()` : p))
+      const layoutParams = safeParamNames(layout.params);
+      if (layoutParams.length > 0) {
+        const fields = layoutParams
+          .map((p) =>
+            paramRefMode === "owned"
+              ? `${p}: ${paramBindingVar(p)}.as_str()`
+              : `${p}: ${paramBindingVar(p)}`,
+          )
           .join(", ");
         callArgs.push(`${layout.appMsgVariant}Params { ${fields} }`);
       }
@@ -1059,6 +1114,7 @@ export function generateTuiAppRs(
   }
 
   for (const page of tree.pages) {
+    const safeParams = safeParamNames(page.params);
     const unit = emitUnit(
       {
         moduleName: page.moduleName,
@@ -1067,20 +1123,20 @@ export function generateTuiAppRs(
         ir: page.ir,
         modeKind: "routed_page",
         appMsgVariant: page.appMsgVariant,
-        routeParams: page.params,
+        routeParams: safeParams,
         pages: tree.pages,
       },
       col,
     );
 
-    const pageParamsType = page.params.length > 0 ? `${page.variantName}Params` : undefined;
+    const pageParamsType = safeParams.length > 0 ? `${page.variantName}Params` : undefined;
     if (pageParamsType) {
       col.paramsStructs.push(
         [
           "#[derive(Debug, Clone, Copy)]",
           "#[allow(dead_code)]",
           `pub struct ${pageParamsType}<'a> {`,
-          ...page.params.map((p) => `    pub ${p}: &'a str,`),
+          ...safeParams.map((p) => `    pub ${p}: &'a str,`),
           "}",
         ].join("\n"),
       );
@@ -1088,7 +1144,7 @@ export function generateTuiAppRs(
 
     col.routeToPathArms.push(emitRouteToPathnameArm(page));
 
-    if (page.params.length === 0) {
+    if (safeParams.length === 0) {
       col.routeVariants.push(`    ${page.variantName},`);
       if (unit.hasState) {
         col.pageStateVariants.push(
@@ -1128,10 +1184,10 @@ export function generateTuiAppRs(
         col.fromRouteArms.push(`            Route::${page.variantName} => Self::${page.variantName},`);
       }
     } else {
-      const fields = page.params.map((p) => `${p}: String`).join(", ");
-      const bindings = page.params.join(", ");
-      const clones = page.params.map((p) => `${p}.clone()`).join(", ");
-      const paramAssigns = page.params.map((p) => `${p}: ${p}.clone()`).join(", ");
+      const fields = safeParams.map((p) => `${p}: String`).join(", ");
+      const patBindings = safeParams.map((p) => `${p}: ${paramBindingVar(p)}`).join(", ");
+      const clones = safeParams.map((p) => `${paramBindingVar(p)}.clone()`).join(", ");
+      const paramAssigns = safeParams.map((p) => `${p}: ${paramBindingVar(p)}.clone()`).join(", ");
 
       col.routeVariants.push(`    ${page.variantName} { ${fields} },`);
       if (unit.hasState) {
@@ -1142,10 +1198,10 @@ export function generateTuiAppRs(
           `    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`,
         );
         col.fromRouteArms.push(
-          `            Route::${page.variantName} { ${bindings} } => Self::${page.variantName} { state: ${stateInit}, ${paramAssigns} },`,
+          `            Route::${page.variantName} { ${patBindings} } => Self::${page.variantName} { state: ${stateInit}, ${paramAssigns} },`,
         );
         if (unit.hasMsg) {
-          const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
+          const uPat = formatDynamicStatePattern(safeParams, unit.updateParams);
           const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
           const bodyLines =
             tree.pages.length === 1
@@ -1166,7 +1222,7 @@ export function generateTuiAppRs(
             ),
           );
           if (unit.hasOnMount) {
-            const mPat = formatDynamicStatePattern(page.params, []);
+            const mPat = formatDynamicStatePattern(safeParams, []);
             col.pageMountArms.push(
               `            Self::${page.variantName} ${mPat} => state.on_mount().into_tui_effect(AppMessage::${page.appMsgVariant}),`,
             );
@@ -1175,7 +1231,7 @@ export function generateTuiAppRs(
       } else {
         col.pageStateVariants.push(`    ${page.variantName} { ${fields} },`);
         col.fromRouteArms.push(
-          `            Route::${page.variantName} { ${bindings} } => Self::${page.variantName} { ${paramAssigns} },`,
+          `            Route::${page.variantName} { ${patBindings} } => Self::${page.variantName} { ${paramAssigns} },`,
         );
       }
     }
@@ -1207,7 +1263,7 @@ export function generateTuiAppRs(
     if (unit.hasState) pageCallArgs.push("state");
     if (pageParamsType) {
       pageCallArgs.push(
-        `${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
+        `${pageParamsType} { ${safeParams.map((p) => `${p}: ${paramBindingVar(p)}.as_str()`).join(", ")} }`,
       );
     }
     pageCallArgs.push("router", "theme_ctx");
@@ -1227,14 +1283,15 @@ export function generateTuiAppRs(
 
     const wrapExpr = wrapTuiInLayouts(innerExpr, page.layoutIndices, "owned");
 
+    const patBindings = safeParams.map((p) => `${p}: ${paramBindingVar(p)}`).join(", ");
     const pat =
-      !unit.hasState && page.params.length === 0
+      !unit.hasState && safeParams.length === 0
         ? `PageState::${page.variantName}`
         : !unit.hasState
-          ? `PageState::${page.variantName} { ${page.params.join(", ")} }`
-          : page.params.length === 0
+          ? `PageState::${page.variantName} { ${patBindings} }`
+          : safeParams.length === 0
             ? `PageState::${page.variantName}(state)`
-            : `PageState::${page.variantName} { state, ${page.params.join(", ")} }`;
+            : `PageState::${page.variantName} { state, ${patBindings} }`;
     col.viewArms.push(`            ${pat} => ${wrapExpr},`);
 
     if (page.ir.window_title && page.ir.window_title.length > 0) {
@@ -1245,18 +1302,19 @@ export function generateTuiAppRs(
       });
       const titleStrExpr = titleRaw.startsWith("format!(") ? titleRaw : `(${titleRaw}).to_string()`;
       const paramBind = pageParamsType
-        ? `let params = ${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }; `
+        ? `let params = ${pageParamsType} { ${safeParams.map((p) => `${p}: ${paramBindingVar(p)}.as_str()`).join(", ")} }; `
         : "";
       col.titleArms.push(`            ${pat} => { ${paramBind}${titleStrExpr} }`);
     }
   }
 
   const initialPage = tree.pages[0]!;
+  const initialPageParams = safeParamNames(initialPage.params);
   const initialUrl = emitInitialUrl(initialPage.segments);
   const initialFallbackRoute =
-    initialPage.params.length === 0
+    initialPageParams.length === 0
       ? `Route::${initialPage.variantName}`
-      : `Route::${initialPage.variantName} { ${initialPage.params.map((p) => `${p}: String::new()`).join(", ")} }`;
+      : `Route::${initialPage.variantName} { ${initialPageParams.map((p) => `${p}: String::new()`).join(", ")} }`;
 
   const initThemePref =
     defaultTheme === "light"
@@ -1269,7 +1327,7 @@ export function generateTuiAppRs(
   const hasExhaustiveTitleArms = col.titleArms.length === tree.pages.length;
   const defaultTitleExpr =
     windowTitle !== undefined
-      ? `${JSON.stringify(windowTitle)}.to_string()`
+      ? `${escapeRustString(windowTitle)}.to_string()`
       : (col.defaultTitleExpr ?? '"Draki TUI App".to_string()');
 
   const slotStateFields = slotMeta.map((s) => `    pub ${s.fieldName}: ${s.enumName},`);
@@ -1447,7 +1505,7 @@ export function generateTuiAppRs(
     "#[allow(dead_code)]",
     "impl AppState {",
     "    pub fn new() -> (Self, draki_tui_core::TuiEffect<AppMessage>) {",
-    `        let router = Router::new(Location::parse(${JSON.stringify(initialUrl)}));`,
+    `        let router = Router::new(Location::parse(${escapeRustString(initialUrl)}));`,
     `        let initial_route = router.current_route::<Route>().unwrap_or(${initialFallbackRoute});`,
     "        let pathname = router.pathname().to_string();",
     "        let mut layouts = LayoutStates::default();",
@@ -1605,7 +1663,7 @@ export function generateTuiAppRs(
     `            .tick_rate(std::time::Duration::from_millis(${tickRateMs}));`,
     "        Self {",
     "            inner,",
-    `            title_override: ${windowTitle !== undefined ? `Some(${JSON.stringify(windowTitle)}.to_string())` : "None"},`,
+    `            title_override: ${windowTitle !== undefined ? `Some(${escapeRustString(windowTitle)}.to_string())` : "None"},`,
     "        }",
     "    }",
     "}",

@@ -3,6 +3,7 @@ import {
   matchHrefToRoute,
   parseHrefUrl,
   type IrChild,
+  type IrExpr,
   type IrNode,
   type IrValue,
   type PrimitiveTag,
@@ -126,7 +127,9 @@ export function emitBoolExpr(
   if (val.kind === "state") {
     return emitIrBoolExpr({ kind: "state", path: val.path, source: val.source }, ctx);
   }
-  if (val.kind === "loop_item") return loopItemExpr(val.var_name, val.path);
+  if (val.kind === "loop_item") {
+    return emitIrBoolExpr({ kind: "loop_item", var_name: val.var_name, path: val.path }, ctx);
+  }
   if (val.kind === "boolean") return String(val.value);
 
   switch (val.kind) {
@@ -198,6 +201,7 @@ export function emitAsStrExpr(
     val.kind === "route_pathname" ||
     val.kind === "route_hash" ||
     val.kind === "route_query" ||
+    val.kind === "route_error_message" ||
     val.kind === "theme_name"
   ) {
     return emitRouteTextExpr(val);
@@ -215,6 +219,13 @@ export function emitOwnedStringExpr(
   return `${emitAsStrExpr(val, ctx, fallback)}.to_string()`;
 }
 
+function isBorrowedScalarExpr(expr: IrExpr, ctx: EmitViewContext): boolean {
+  return (
+    (expr.kind === "op_var" && (!expr.path || expr.path.length === 0)) ||
+    (expr.kind === "loop_item" && !ctx.loopItemOwned && expr.path.length === 0)
+  );
+}
+
 export function emitFloatValueExpr(
   val: IrValue | undefined,
   ctx: EmitViewContext,
@@ -223,7 +234,13 @@ export function emitFloatValueExpr(
   if (!val) return fallback;
   if (val.kind === "number") return formatFloat(val.value);
   if (val.kind === "state") return `(${statePathExpr(val.path, ctx, val.source)}) as f32`;
-  if (val.kind === "loop_item") return `(${loopItemExpr(val.var_name, val.path)}) as f32`;
-  if (val.kind === "expr") return `(${emitIrExpr(val.expr, ctx)}) as f32`;
+  if (val.kind === "loop_item") {
+    const code = loopItemExpr(val.var_name, val.path);
+    return !ctx.loopItemOwned && val.path.length === 0 ? `(*${code}) as f32` : `(${code}) as f32`;
+  }
+  if (val.kind === "expr") {
+    const code = emitIrExpr(val.expr, ctx);
+    return isBorrowedScalarExpr(val.expr, ctx) ? `(*${code}) as f32` : `(${code}) as f32`;
+  }
   throw new StaticEvalError(`Expected numeric value or state binding, got "${val.kind}".`);
 }

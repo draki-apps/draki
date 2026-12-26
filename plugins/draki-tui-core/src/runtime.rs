@@ -1,7 +1,9 @@
 //! TUI application runtime, focus/input dispatcher, host lifecycle bridge, and headless `TestBackend` driver.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
@@ -26,13 +28,22 @@ use crate::renderer::{
     FocusAction, RenderFrameState, UiRuntimeState, next_option, prev_option, render_tree,
 };
 use crate::terminal::TerminalGuard;
-use crate::widgets::TuiNode;
+use crate::widgets::{TuiNode, sanitize_slider_params};
 
 /// Canonical plugin identifier for the external TUI rendering engine.
 pub const TUI_ENGINE_NAME: &str = "tui";
 
 /// Default bounded capacity for asynchronous TUI message queues.
 pub const DEFAULT_TUI_EVENT_CAPACITY: usize = DEFAULT_COMMAND_CAPACITY;
+
+/// Maximum number of unanswered plugin result callbacks retained before evicting the oldest.
+pub const MAX_PENDING_PLUGIN_RESULTS: usize = 256;
+
+/// Maximum number of queued messages or host commands drained per frame pump.
+pub const MAX_MESSAGES_PER_PUMP: usize = 256;
+
+/// Maximum number of concurrent background tasks spawned by [`TuiEffect::Spawn`].
+pub const MAX_CONCURRENT_SPAWNS: usize = 64;
 
 /// Runtime events emitted by the TUI loop to [`TuiEventListener`] observers.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,11 +186,19 @@ struct TuiController<A: TuiApplication> {
     lifecycle: Option<Arc<Mutex<AppLifecycle>>>,
     listeners: Vec<Arc<dyn TuiEventListener>>,
     clipboard: Option<String>,
-    pending_plugin_results: Vec<(String, PendingPluginCb<A::Message>)>,
+    pending_plugin_results: VecDeque<(String, PendingPluginCb<A::Message>)>,
     async_tx: flume::Sender<A::Message>,
     async_rx: flume::Receiver<A::Message>,
+    active_spawns: Arc<AtomicUsize>,
+    shutdown_flag: Arc<AtomicBool>,
     exited: bool,
     mounted: bool,
+}
+
+impl<A: TuiApplication> Drop for TuiController<A> {
+    fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+    }
 }
 
 impl<A: TuiApplication> TuiController<A> {
@@ -204,12 +223,19 @@ impl<A: TuiApplication> TuiController<A> {
             lifecycle,
             listeners: effective_listeners,
             clipboard: None,
-            pending_plugin_results: Vec::new(),
+            pending_plugin_results: VecDeque::new(),
             async_tx,
             async_rx,
+            active_spawns: Arc::new(AtomicUsize::new(0)),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
             exited: false,
             mounted: false,
         }
+    }
+
+    fn mark_exited(&mut self) {
+        self.exited = true;
+        self.shutdown_flag.store(true, Ordering::Release);
     }
 
     fn ensure_mounted(&mut self) {
@@ -237,6 +263,13 @@ impl<A: TuiApplication> TuiController<A> {
     fn render_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), TuiError> {
         self.ensure_mounted();
         self.pump_channels();
+        if self.exited {
+            return Ok(());
+        }
+        self.draw_frame(terminal)
+    }
+
+    fn draw_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), TuiError> {
         let tree = self.app.view();
         let mut next_state = RenderFrameState::default();
         let ui_snapshot = &self.ui;
@@ -261,19 +294,31 @@ impl<A: TuiApplication> TuiController<A> {
     }
 
     fn pump_channels(&mut self) {
-        while let Ok(msg) = self.async_rx.try_recv() {
+        for _ in 0..MAX_MESSAGES_PER_PUMP {
+            if self.exited {
+                break;
+            }
+            let Ok(msg) = self.async_rx.try_recv() else {
+                break;
+            };
             self.dispatch_message(msg);
+        }
+        if self.exited {
+            return;
         }
         let commands: Vec<AppCommand> = if let Some(lifecycle) = &self.lifecycle {
             let rx = {
                 let guard = lifecycle.lock().expect("tui app lifecycle mutex poisoned");
                 guard.command_receiver()
             };
-            rx.try_iter().collect()
+            rx.try_iter().take(MAX_MESSAGES_PER_PUMP).collect()
         } else {
             Vec::new()
         };
         for cmd in commands {
+            if self.exited {
+                break;
+            }
             self.handle_host_command(cmd);
         }
     }
@@ -317,16 +362,55 @@ impl<A: TuiApplication> TuiController<A> {
             }
             TuiEffect::PluginEffect { event, on_result } => {
                 if let Some(cb) = on_result {
-                    self.pending_plugin_results.push((event.plugin.clone(), cb));
+                    while self.pending_plugin_results.len() >= MAX_PENDING_PLUGIN_RESULTS {
+                        self.pending_plugin_results.pop_front();
+                    }
+                    self.pending_plugin_results
+                        .push_back((event.plugin.clone(), cb));
                 }
                 self.notify_lifecycle(&SystemEvent::Plugin(event));
             }
             TuiEffect::Spawn(fut) => {
+                if self.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let reserved = self
+                    .active_spawns
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        (cur < MAX_CONCURRENT_SPAWNS).then_some(cur + 1)
+                    })
+                    .is_ok();
+                if !reserved {
+                    return;
+                }
+                let active = Arc::clone(&self.active_spawns);
+                let shutdown = Arc::clone(&self.shutdown_flag);
                 let tx = self.async_tx.clone();
-                thread::spawn(move || {
-                    let result = block_on_simple(fut);
-                    let _ = tx.send(result);
-                });
+                let spawn_res = thread::Builder::new()
+                    .name("draki-tui-spawn".to_string())
+                    .spawn(move || {
+                        let _guard = scopeguard::guard(active, |counter| {
+                            counter.fetch_sub(1, Ordering::AcqRel);
+                        });
+                        let Some(result) = block_on_simple(fut, &shutdown) else {
+                            return;
+                        };
+                        let mut pending = Some(result);
+                        while let Some(msg) = pending.take() {
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            match tx.send_timeout(msg, Duration::from_millis(25)) {
+                                Ok(()) | Err(flume::SendTimeoutError::Disconnected(_)) => break,
+                                Err(flume::SendTimeoutError::Timeout(retry)) => {
+                                    pending = Some(retry);
+                                }
+                            }
+                        }
+                    });
+                if spawn_res.is_err() {
+                    self.active_spawns.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             TuiEffect::Batch(items) => {
                 for item in items {
@@ -340,7 +424,7 @@ impl<A: TuiApplication> TuiController<A> {
         self.emit_tui_event(&TuiEvent::HostCommand(cmd.clone()));
         match cmd {
             AppCommand::Exit | AppCommand::Window(WindowCommand::Close) => {
-                self.exited = true;
+                self.mark_exited();
             }
             AppCommand::Plugin(reply) => {
                 if is_plugin_result_kind(&reply.kind) {
@@ -348,8 +432,8 @@ impl<A: TuiApplication> TuiController<A> {
                         .pending_plugin_results
                         .iter()
                         .position(|(plugin, _)| plugin == &reply.plugin)
+                        && let Some((_, cb)) = self.pending_plugin_results.remove(pos)
                     {
-                        let (_, cb) = self.pending_plugin_results.remove(pos);
                         let next_msg = cb(parse_plugin_result_payload(&reply.payload));
                         self.dispatch_message(next_msg);
                         return;
@@ -386,7 +470,7 @@ impl<A: TuiApplication> TuiController<A> {
 
         // Ctrl+C always exits cleanly regardless of focused input.
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.exited = true;
+            self.mark_exited();
             return;
         }
 
@@ -413,7 +497,7 @@ impl<A: TuiApplication> TuiController<A> {
         }
 
         if self.config.quit_on_q && key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
-            self.exited = true;
+            self.mark_exited();
             return;
         }
 
@@ -553,8 +637,17 @@ impl<A: TuiApplication> TuiController<A> {
                 step,
                 on_change,
             } => {
-                let delta = if dir < 0 { -*step } else { *step };
-                let next = (*value + delta).clamp(*min, *max);
+                let (safe_value, lo, hi, safe_step) =
+                    sanitize_slider_params(*value, *min, *max, *step);
+                let delta = if dir < 0 { -safe_step } else { safe_step };
+                let candidate = safe_value + delta;
+                let next = if candidate.is_finite() {
+                    candidate.clamp(lo, hi)
+                } else if dir < 0 {
+                    lo
+                } else {
+                    hi
+                };
                 on_change.as_ref().map(|cb| cb(next))
             }
             FocusAction::Select {
@@ -803,11 +896,13 @@ impl<A: TuiApplication> TuiTestDriver<A> {
         Ok(self)
     }
 
-    /// Drains queued [`AppLifecycle`] and async task messages and re-renders.
+    /// Drains up to [`MAX_MESSAGES_PER_PUMP`] queued [`AppLifecycle`] commands and async task
+    /// messages and re-renders.
     pub fn pump(&mut self) -> Result<&mut Self, TuiError> {
+        self.controller.ensure_mounted();
         self.controller.pump_channels();
         if !self.controller.exited {
-            self.controller.render_frame(&mut self.terminal)?;
+            self.controller.draw_frame(&mut self.terminal)?;
         }
         Ok(self)
     }
@@ -851,6 +946,16 @@ impl<A: TuiApplication> TuiTestDriver<A> {
 
     pub fn clipboard(&self) -> Option<&str> {
         self.controller.clipboard.as_deref()
+    }
+
+    /// Number of currently active background `TuiEffect::Spawn` tasks.
+    pub fn active_spawns(&self) -> usize {
+        self.controller.active_spawns.load(Ordering::Acquire)
+    }
+
+    /// Number of unanswered plugin result callbacks currently queued.
+    pub fn pending_plugin_results(&self) -> usize {
+        self.controller.pending_plugin_results.len()
     }
 }
 
@@ -899,46 +1004,44 @@ impl TuiApp {
 
         let shutdown_lifecycle = Arc::clone(&lifecycle);
         scopeguard::defer! {
-            let mut guard = shutdown_lifecycle
-                .lock()
-                .expect("tui app lifecycle mutex poisoned");
-            guard.shutdown();
-        }
-
-        let mut terminal_guard = TerminalGuard::enter(config.mouse_capture)?;
-        {
-            let mut guard = lifecycle.lock().expect("tui app lifecycle mutex poisoned");
-            guard.notify_window_ready(&WindowHandleRef::headless("tui-main"))?;
+            shutdown_lifecycle_safely(&shutdown_lifecycle);
         }
 
         let tick_rate = config.tick_rate;
+        let mouse_capture = config.mouse_capture;
         let mut controller =
             TuiController::new(app, config, Some(Arc::clone(&lifecycle)), listeners);
-        controller.emit_tui_event(&TuiEvent::Started);
 
-        let res = (|| -> Result<(), TuiError> {
-            while !controller.exited {
-                controller.render_frame(terminal_guard.terminal_mut())?;
-                if controller.exited {
-                    break;
-                }
-                if event::poll(tick_rate)? {
-                    match event::read()? {
-                        Event::Key(key) => controller.handle_key(key),
-                        Event::Mouse(mouse) => controller.handle_mouse(mouse),
-                        Event::Resize(w, h) => {
-                            controller.emit_tui_event(&TuiEvent::Resize(w, h));
+        let res = {
+            let mut terminal_guard = TerminalGuard::enter(mouse_capture)?;
+            {
+                let mut guard = lifecycle.lock().expect("tui app lifecycle mutex poisoned");
+                guard.notify_window_ready(&WindowHandleRef::headless("tui-main"))?;
+            }
+            controller.emit_tui_event(&TuiEvent::Started);
+
+            (|| -> Result<(), TuiError> {
+                while !controller.exited {
+                    controller.render_frame(terminal_guard.terminal_mut())?;
+                    if controller.exited {
+                        break;
+                    }
+                    if event::poll(tick_rate)? {
+                        match event::read()? {
+                            Event::Key(key) => controller.handle_key(key),
+                            Event::Mouse(mouse) => controller.handle_mouse(mouse),
+                            Event::Resize(w, h) => {
+                                controller.emit_tui_event(&TuiEvent::Resize(w, h));
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
-                controller.pump_channels();
-            }
-            Ok(())
-        })();
+                Ok(())
+            })()
+        };
 
         controller.emit_tui_event(&TuiEvent::Exited);
-        drop(terminal_guard);
         res
     }
 }
@@ -1226,25 +1329,58 @@ impl TuiAppBuilder {
     }
 }
 
-struct ThreadWaker(thread::Thread);
+struct ThreadWaker {
+    thread: thread::Thread,
+    notified: AtomicBool,
+}
 
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
+impl ThreadWaker {
+    fn new(thread: thread::Thread) -> Self {
+        Self {
+            thread,
+            notified: AtomicBool::new(true),
+        }
     }
 }
 
-fn block_on_simple<F: Future + ?Sized>(mut fut: Pin<Box<F>>) -> F::Output {
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.notified.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notified.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+fn shutdown_lifecycle_safely(lifecycle: &Mutex<AppLifecycle>) {
+    match lifecycle.lock() {
+        Ok(mut guard) => guard.shutdown(),
+        Err(_) if thread::panicking() => {}
+        Err(err) => panic!("tui app lifecycle mutex poisoned: {err}"),
+    }
+}
+
+fn block_on_simple<F: Future + ?Sized>(
+    mut fut: Pin<Box<F>>,
+    shutdown: &AtomicBool,
+) -> Option<F::Output> {
+    let state = Arc::new(ThreadWaker::new(thread::current()));
+    let waker = Waker::from(Arc::clone(&state));
     let mut cx = Context::from_waker(&waker);
     loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => thread::park(),
+        if shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        if state.notified.swap(false, Ordering::AcqRel)
+            && let Poll::Ready(output) = fut.as_mut().poll(&mut cx)
+        {
+            return Some(output);
+        }
+        if !state.notified.load(Ordering::Acquire) {
+            thread::park_timeout(Duration::from_millis(50));
         }
     }
 }
@@ -1260,7 +1396,8 @@ fn is_plugin_error_kind(kind: &str) -> bool {
 fn apply_text_edit(value: &str, key: KeyEvent, allow_newline: bool) -> Option<String> {
     match key.code {
         KeyCode::Char(ch)
-            if !key.modifiers.contains(KeyModifiers::CONTROL)
+            if !ch.is_control()
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
                 && !key.modifiers.contains(KeyModifiers::ALT)
                 && !key.modifiers.contains(KeyModifiers::SUPER) =>
         {
@@ -1345,4 +1482,267 @@ fn parse_plugin_result_payload(payload: &str) -> Option<String> {
         return Some(out);
     }
     Some(payload.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::AtomicBool;
+
+    fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+        payload
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>")
+    }
+
+    #[test]
+    fn shutdown_lifecycle_safely_avoids_double_panic_abort_when_unwinding_with_poisoned_mutex() {
+        let lifecycle = Arc::new(Mutex::new(AppLifecycle::new(
+            "PoisonTest",
+            "dev.draki.poison",
+            EngineKind::Tui,
+        )));
+
+        let lc = Arc::clone(&lifecycle);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let shutdown_lc = Arc::clone(&lc);
+            scopeguard::defer! {
+                shutdown_lifecycle_safely(&shutdown_lc);
+            }
+            let _guard = lc.lock().unwrap();
+            panic!("panic while holding lifecycle mutex");
+        }));
+
+        let err = result.expect_err("outer panic must unwind cleanly instead of aborting");
+        assert_eq!(panic_message(&*err), "panic while holding lifecycle mutex");
+        assert!(lifecycle.is_poisoned());
+
+        // Outside a panic unwind, a poisoned mutex must NOT be silently swallowed.
+        let non_unwinding = catch_unwind(AssertUnwindSafe(|| {
+            shutdown_lifecycle_safely(&lifecycle);
+        }));
+        let err2 = non_unwinding.expect_err("non-unwinding poisoned lock must panic");
+        assert!(
+            panic_message(&*err2).contains("tui app lifecycle mutex poisoned"),
+            "unexpected panic payload: {}",
+            panic_message(&*err2)
+        );
+    }
+
+    #[test]
+    fn shutdown_lifecycle_safely_runs_on_shutdown_normally_and_during_unpoisoned_panic_unwind() {
+        let shutdown_ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown_ran);
+        let mut lc = AppLifecycle::new("CleanShutdown", "dev.draki.clean", EngineKind::Tui);
+        lc.on_shutdown(move |_| {
+            flag.store(true, Ordering::Release);
+        });
+        lc.boot().unwrap();
+        let shared = Arc::new(Mutex::new(lc));
+        shutdown_lifecycle_safely(&shared);
+        assert!(shutdown_ran.load(Ordering::Acquire));
+
+        // Panic unwind when mutex is NOT poisoned still runs on_shutdown cleanly.
+        let unwind_shutdown = Arc::new(AtomicBool::new(false));
+        let flag2 = Arc::clone(&unwind_shutdown);
+        let mut lc2 = AppLifecycle::new("UnwindShutdown", "dev.draki.unwind", EngineKind::Tui);
+        lc2.on_shutdown(move |_| {
+            flag2.store(true, Ordering::Release);
+        });
+        lc2.boot().unwrap();
+        let shared2 = Arc::new(Mutex::new(lc2));
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            let s = Arc::clone(&shared2);
+            scopeguard::defer! {
+                shutdown_lifecycle_safely(&s);
+            }
+            panic!("unpoisoned unwind panic");
+        }))
+        .expect_err("panic must unwind");
+        assert_eq!(panic_message(&*err), "unpoisoned unwind panic");
+        assert!(unwind_shutdown.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn apply_text_edit_rejects_control_characters_and_modifiers_while_preserving_shift_and_utf8() {
+        for ctrl in [
+            '\0', '\x07', '\x08', '\t', '\n', '\r', '\x1b', '\x7f', '\u{0085}', '\u{009b}',
+        ] {
+            let key = KeyEvent::new(KeyCode::Char(ctrl), KeyModifiers::NONE);
+            assert_eq!(
+                apply_text_edit("abc", key, false),
+                None,
+                "control char {ctrl:?} must be rejected in single-line input"
+            );
+            assert_eq!(
+                apply_text_edit("abc", key, true),
+                None,
+                "control char {ctrl:?} must be rejected in multiline editor"
+            );
+        }
+
+        // CONTROL / ALT / SUPER modified printable chars must be rejected, while SHIFT is accepted.
+        for blocked_mod in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+        ] {
+            assert_eq!(
+                apply_text_edit("abc", KeyEvent::new(KeyCode::Char('a'), blocked_mod), false),
+                None
+            );
+        }
+        assert_eq!(
+            apply_text_edit(
+                "abc",
+                KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+                false
+            ),
+            Some("abcD".to_string())
+        );
+
+        // Backspace on empty string and multi-byte UTF-8 (CJK + emoji).
+        assert_eq!(
+            apply_text_edit(
+                "",
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                false
+            ),
+            Some(String::new())
+        );
+        assert_eq!(
+            apply_text_edit(
+                "a你🚀",
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                false
+            ),
+            Some("a你".to_string())
+        );
+
+        assert_eq!(
+            apply_text_edit(
+                "abc",
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                true
+            ),
+            Some("abc\n".to_string())
+        );
+        assert_eq!(
+            apply_text_edit(
+                "abc",
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn block_on_simple_avoids_spurious_repolls_wakes_on_waker_and_exits_on_shutdown() {
+        use std::sync::mpsc;
+
+        struct WakerGatedFuture {
+            polls: Arc<AtomicUsize>,
+            ready: Arc<AtomicBool>,
+            waker_tx: Option<mpsc::SyncSender<Waker>>,
+        }
+        impl Future for WakerGatedFuture {
+            type Output = u32;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+                self.polls.fetch_add(1, Ordering::AcqRel);
+                if self.ready.load(Ordering::Acquire) {
+                    return Poll::Ready(42);
+                }
+                if let Some(tx) = self.waker_tx.take() {
+                    let _ = tx.send(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+        }
+
+        // 1. Synchronize on poll #1, verify zero spurious re-polls across >= 2 park_timeout cycles,
+        //    then wake via ThreadWaker::wake and verify ready delivery.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (waker_tx, waker_rx) = mpsc::sync_channel(1);
+
+        let fut = WakerGatedFuture {
+            polls: Arc::clone(&polls),
+            ready: Arc::clone(&ready),
+            waker_tx: Some(waker_tx),
+        };
+        let shutdown_worker = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || block_on_simple(Box::pin(fut), &shutdown_worker));
+
+        let waker = waker_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must execute poll #1 and send waker");
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            polls.load(Ordering::Acquire),
+            1,
+            "idle future must not be spuriously re-polled across park_timeout wakeups"
+        );
+
+        ready.store(true, Ordering::Release);
+        waker.wake();
+        assert_eq!(handle.join().unwrap(), Some(42));
+        assert_eq!(polls.load(Ordering::Acquire), 2);
+
+        // 2. Shutdown exit on an idle future synchronized on poll #1 exits cleanly without re-polling.
+        let idle_polls = Arc::new(AtomicUsize::new(0));
+        let idle_ready = Arc::new(AtomicBool::new(false));
+        let idle_shutdown = Arc::new(AtomicBool::new(false));
+        let (tx2, rx2) = mpsc::sync_channel(1);
+
+        let fut2 = WakerGatedFuture {
+            polls: Arc::clone(&idle_polls),
+            ready: idle_ready,
+            waker_tx: Some(tx2),
+        };
+        let shutdown_worker2 = Arc::clone(&idle_shutdown);
+        let handle2 = thread::spawn(move || block_on_simple(Box::pin(fut2), &shutdown_worker2));
+
+        let _waker2 = rx2
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker 2 must execute poll #1");
+        idle_shutdown.store(true, Ordering::Release);
+        assert_eq!(handle2.join().unwrap(), None);
+        assert_eq!(idle_polls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn pump_channels_bounds_async_channel_drain_per_frame() {
+        struct CountApp(usize);
+        impl TuiApplication for CountApp {
+            type Message = ();
+            fn title(&self) -> String {
+                "Count".to_string()
+            }
+            fn view(&self) -> TuiNode<()> {
+                crate::widgets::empty()
+            }
+            fn update(&mut self, _msg: ()) -> TuiEffect<()> {
+                self.0 += 1;
+                TuiEffect::None
+            }
+        }
+
+        let cfg = TuiAppConfig {
+            event_capacity: 512,
+            ..TuiAppConfig::default()
+        };
+        let mut controller = TuiController::new(CountApp(0), cfg, None, Vec::new());
+        for _ in 0..300 {
+            controller.async_tx.try_send(()).unwrap();
+        }
+        controller.pump_channels();
+        assert_eq!(controller.app.0, MAX_MESSAGES_PER_PUMP);
+        controller.pump_channels();
+        assert_eq!(controller.app.0, 300);
+    }
 }
