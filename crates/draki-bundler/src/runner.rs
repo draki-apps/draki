@@ -230,8 +230,42 @@ pub fn resolve_built_binary_path(spec: &BuildCommandSpec, binary_name: &str) -> 
     spec.expected_binary_path.clone()
 }
 
+const CARGO_ENCODED_RUSTFLAGS_ENV: &str = "CARGO_ENCODED_RUSTFLAGS";
+const RUSTFLAGS_ENV: &str = "RUSTFLAGS";
+const CARGO_BUILD_TARGET_ENV: &str = "CARGO_BUILD_TARGET";
+
+fn build_step_command(
+    project_dir: &Path,
+    spec: &BuildCommandSpec,
+    envs: &[(String, String)],
+) -> Command {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args).current_dir(project_dir);
+    if !spec.args.iter().any(|arg| arg == "--target") {
+        // Host-target plans expect outputs under `<target_dir>/<profile>/<bin>`; clear any
+        // ambient `CARGO_BUILD_TARGET` that would silently redirect output into a triple subdir.
+        cmd.env_remove(CARGO_BUILD_TARGET_ENV);
+    }
+    if envs.iter().any(|(key, _)| key == CARGO_ENCODED_RUSTFLAGS_ENV) {
+        cmd.env_remove(RUSTFLAGS_ENV);
+    }
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd
+}
+
 /// Executes a planned [`BuildCommandSpec`] in `project_dir`.
 pub fn execute_build_step(project_dir: &Path, spec: &BuildCommandSpec) -> Result<()> {
+    execute_build_step_with_env(project_dir, spec, &[])
+}
+
+/// Executes a planned [`BuildCommandSpec`] in `project_dir` with extra environment variables.
+pub fn execute_build_step_with_env(
+    project_dir: &Path,
+    spec: &BuildCommandSpec,
+    envs: &[(String, String)],
+) -> Result<()> {
     match spec.runner {
         BuildRunner::Cross if !tool_exists("cross") => {
             return Err(BundlerError::MissingExternalTool {
@@ -251,9 +285,7 @@ pub fn execute_build_step(project_dir: &Path, spec: &BuildCommandSpec) -> Result
         _ => {}
     }
 
-    let output = Command::new(&spec.program)
-        .args(&spec.args)
-        .current_dir(project_dir)
+    let output = build_step_command(project_dir, spec, envs)
         .output()
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -313,4 +345,123 @@ fn find_tool_in_dirs<'a>(tool: &str, dirs: impl IntoIterator<Item = &'a Path>) -
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn build_step_command_sets_encoded_rustflags_and_clears_ambient_rustflags() {
+        let spec = BuildCommandSpec {
+            runner: BuildRunner::Cargo,
+            program: "cargo".to_string(),
+            args: vec!["build".to_string(), "--release".to_string()],
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            expected_binary_path: PathBuf::from("/proj/target/release/demo"),
+        };
+
+        let empty_cmd = build_step_command(Path::new("/proj"), &spec, &[]);
+        assert_eq!(empty_cmd.get_program(), "cargo");
+        assert_eq!(empty_cmd.get_current_dir(), Some(Path::new("/proj")));
+        assert_eq!(
+            empty_cmd
+                .get_args()
+                .map(|a| a.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["build", "--release"]
+        );
+        let empty_envs: BTreeMap<_, _> = empty_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|s| s.to_str())))
+            .collect();
+        assert_eq!(empty_envs.len(), 1);
+        assert_eq!(empty_envs.get("CARGO_BUILD_TARGET"), Some(&None));
+
+        let plain_cmd = build_step_command(
+            Path::new("/proj"),
+            &spec,
+            &[("DRAKI_TEST".to_string(), "1".to_string())],
+        );
+        let plain_envs: BTreeMap<_, _> = plain_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|s| s.to_str())))
+            .collect();
+        assert_eq!(plain_envs.len(), 2);
+        assert_eq!(plain_envs.get("DRAKI_TEST"), Some(&Some("1")));
+        assert_eq!(plain_envs.get("CARGO_BUILD_TARGET"), Some(&None));
+        assert!(!plain_envs.contains_key("RUSTFLAGS"));
+
+        let cfg_cmd = build_step_command(
+            Path::new("/proj"),
+            &spec,
+            &[
+                ("DRAKI_TEST".to_string(), "1".to_string()),
+                (
+                    "CARGO_ENCODED_RUSTFLAGS".to_string(),
+                    "--cfg\x1ficed".to_string(),
+                ),
+            ],
+        );
+        let cfg_envs: BTreeMap<_, _> = cfg_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|s| s.to_str())))
+            .collect();
+        assert_eq!(cfg_envs.len(), 4);
+        assert_eq!(cfg_envs.get("DRAKI_TEST"), Some(&Some("1")));
+        assert_eq!(
+            cfg_envs.get("CARGO_ENCODED_RUSTFLAGS"),
+            Some(&Some("--cfg\x1ficed"))
+        );
+        assert_eq!(cfg_envs.get("RUSTFLAGS"), Some(&None));
+        assert_eq!(cfg_envs.get("CARGO_BUILD_TARGET"), Some(&None));
+
+        let cross_spec = BuildCommandSpec {
+            args: vec![
+                "build".to_string(),
+                "--target".to_string(),
+                "wasm32-unknown-unknown".to_string(),
+            ],
+            ..spec
+        };
+        let cross_cmd = build_step_command(Path::new("/proj"), &cross_spec, &[]);
+        assert_eq!(cross_cmd.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn execute_build_step_with_env_reports_missing_tool_and_command_failure() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let missing_spec = BuildCommandSpec {
+            runner: BuildRunner::Cargo,
+            program: "draki-nonexistent-build-tool-xyz".to_string(),
+            args: vec!["build".to_string()],
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            expected_binary_path: tmp.path().join("demo"),
+        };
+        let missing_err = execute_build_step_with_env(tmp.path(), &missing_spec, &[])
+            .expect_err("missing program must return MissingExternalTool");
+        assert!(matches!(
+            missing_err,
+            BundlerError::MissingExternalTool { ref tool, .. }
+                if tool == "draki-nonexistent-build-tool-xyz"
+        ));
+
+        let failing_spec = BuildCommandSpec {
+            runner: BuildRunner::Cargo,
+            program: "cargo".to_string(),
+            args: vec!["--definitely-invalid-draki-flag".to_string()],
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            expected_binary_path: tmp.path().join("demo"),
+        };
+        let fail_err = execute_build_step_with_env(tmp.path(), &failing_spec, &[])
+            .expect_err("failing cargo invocation must return CommandFailed");
+        assert!(matches!(
+            fail_err,
+            BundlerError::CommandFailed { ref stderr, .. } if !stderr.is_empty()
+        ));
+    }
 }

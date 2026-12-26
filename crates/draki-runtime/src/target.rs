@@ -159,6 +159,9 @@ impl BundleFormat {
     }
 }
 
+/// ASCII Unit Separator (`0x1F`) used by Cargo to delimit arguments in `CARGO_ENCODED_RUSTFLAGS`.
+pub const CARGO_ENCODED_RUSTFLAGS_SEP: char = '\x1f';
+
 /// Supported native rendering engines for Draki applications.
 #[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[display("{}", self.as_str())]
@@ -178,6 +181,11 @@ pub struct EngineCapabilities {
 }
 
 impl EngineKind {
+    /// Returns all supported rendering engines in canonical display order.
+    pub const fn all() -> &'static [Self] {
+        &[Self::Iced, Self::Gpui]
+    }
+
     /// Returns the official npm target package for this engine.
     pub const fn package_name(self) -> &'static str {
         match self {
@@ -259,6 +267,122 @@ impl EngineKind {
             TargetPlatform::Wasm => &[BundleFormat::Wasm],
         }
     }
+
+    /// Returns the `rustc` `--cfg` and `--check-cfg` arguments for this engine.
+    ///
+    /// Enables both `#[cfg(engine = "<engine>")]` and bare `#[cfg(<engine>)]` while
+    /// declaring all known engines via `--check-cfg` so Rust's `unexpected_cfgs` lint
+    /// remains silent for inactive engines and still catches typos.
+    pub fn rustc_cfg_flags(self) -> Vec<String> {
+        let name = self.as_str();
+        let all = Self::all();
+        let mut flags = Vec::with_capacity(6 + all.len() * 2);
+        flags.push("--cfg".to_string());
+        flags.push(format!("engine=\"{name}\""));
+        flags.push("--cfg".to_string());
+        flags.push(name.to_string());
+        flags.push("--check-cfg".to_string());
+        flags.push(managed_engine_values_check_cfg());
+        for &engine in all {
+            flags.push("--check-cfg".to_string());
+            flags.push(format!("cfg({})", engine.as_str()));
+        }
+        flags
+    }
+
+    /// Merges this engine's `rustc` cfg flags with optional ambient
+    /// `CARGO_ENCODED_RUSTFLAGS` / `RUSTFLAGS` values into a single
+    /// `CARGO_ENCODED_RUSTFLAGS` string.
+    ///
+    /// Follows Cargo's precedence (`CARGO_ENCODED_RUSTFLAGS` overrides `RUSTFLAGS`),
+    /// preserves all unrelated user flags, and replaces any previously injected
+    /// Draki engine cfg/check-cfg flags so nested or engine-switched invocations
+    /// stay idempotent and conflict-free.
+    pub fn merge_cargo_encoded_rustflags(
+        self,
+        existing_encoded: Option<&str>,
+        existing_rustflags: Option<&str>,
+    ) -> String {
+        let base_flags: Vec<String> = match existing_encoded {
+            Some("") => Vec::new(),
+            Some(encoded) => encoded
+                .split(CARGO_ENCODED_RUSTFLAGS_SEP)
+                .filter(|flag| !flag.is_empty())
+                .map(ToString::to_string)
+                .collect(),
+            None => existing_rustflags
+                .map(|raw| raw.split_whitespace().map(ToString::to_string).collect())
+                .unwrap_or_default(),
+        };
+
+        let mut merged = strip_managed_engine_cfg_flags(&base_flags);
+        merged.extend(self.rustc_cfg_flags());
+        merged.join(&CARGO_ENCODED_RUSTFLAGS_SEP.to_string())
+    }
+}
+
+fn managed_engine_values_check_cfg() -> String {
+    let all_values = EngineKind::all()
+        .iter()
+        .map(|engine| format!("\"{}\"", engine.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("cfg(engine,values({all_values}))")
+}
+
+fn strip_managed_engine_cfg_flags(flags: &[String]) -> Vec<String> {
+    let managed_values_check = managed_engine_values_check_cfg();
+    let is_managed_cfg = |value: &str| {
+        EngineKind::all().iter().any(|engine| {
+            let name = engine.as_str();
+            value == name || value == format!("engine=\"{name}\"")
+        })
+    };
+    let is_managed_check_cfg = |value: &str| {
+        if EngineKind::all()
+            .iter()
+            .any(|engine| value == format!("cfg({})", engine.as_str()))
+        {
+            return true;
+        }
+        let compact: String = value.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        compact == managed_values_check
+    };
+
+    let mut out = Vec::with_capacity(flags.len());
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = &flags[i];
+        if flag == "--cfg"
+            && let Some(next) = flags.get(i + 1)
+            && is_managed_cfg(next)
+        {
+            i += 2;
+            continue;
+        }
+        if flag == "--check-cfg"
+            && let Some(next) = flags.get(i + 1)
+            && is_managed_check_cfg(next)
+        {
+            i += 2;
+            continue;
+        }
+        if let Some(val) = flag.strip_prefix("--cfg=")
+            && is_managed_cfg(val)
+        {
+            i += 1;
+            continue;
+        }
+        if let Some(val) = flag.strip_prefix("--check-cfg=")
+            && is_managed_check_cfg(val)
+        {
+            i += 1;
+            continue;
+        }
+        out.push(flag.clone());
+        i += 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -315,5 +439,232 @@ mod tests {
         assert_eq!(BundleFormat::Rpm.platform(), TargetPlatform::Linux);
         assert_eq!(BundleFormat::Nsis.platform(), TargetPlatform::Windows);
         assert_eq!(BundleFormat::Wasm.platform(), TargetPlatform::Wasm);
+    }
+
+    #[test]
+    fn engine_rustc_cfg_flags_emit_both_kv_and_bare_cfg_with_check_cfg() {
+        assert_eq!(EngineKind::all(), &[EngineKind::Iced, EngineKind::Gpui]);
+
+        assert_eq!(
+            EngineKind::Iced.rustc_cfg_flags(),
+            vec![
+                "--cfg",
+                "engine=\"iced\"",
+                "--cfg",
+                "iced",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+            ]
+        );
+        assert_eq!(
+            EngineKind::Gpui.rustc_cfg_flags(),
+            vec![
+                "--cfg",
+                "engine=\"gpui\"",
+                "--cfg",
+                "gpui",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_cargo_encoded_rustflags_respects_precedence_preserves_user_flags_and_deduplicates() {
+        let sep = CARGO_ENCODED_RUSTFLAGS_SEP;
+
+        // Ambient empty -> only engine cfg flags, no leading separator.
+        let bare = EngineKind::Iced.merge_cargo_encoded_rustflags(None, None);
+        assert!(!bare.starts_with(sep));
+        let bare_parts: Vec<&str> = bare.split(sep).collect();
+        assert_eq!(bare_parts, EngineKind::Iced.rustc_cfg_flags());
+
+        // RUSTFLAGS used when CARGO_ENCODED_RUSTFLAGS is unset.
+        let from_rustflags = EngineKind::Gpui.merge_cargo_encoded_rustflags(
+            None,
+            Some("-C target-cpu=native -D warnings --cfg custom_flag"),
+        );
+        let mut expected_from_rustflags = vec![
+            "-C",
+            "target-cpu=native",
+            "-D",
+            "warnings",
+            "--cfg",
+            "custom_flag",
+        ];
+        let gpui_flags = EngineKind::Gpui.rustc_cfg_flags();
+        expected_from_rustflags.extend(gpui_flags.iter().map(String::as_str));
+        assert_eq!(
+            from_rustflags.split(sep).collect::<Vec<_>>(),
+            expected_from_rustflags
+        );
+
+        // CARGO_ENCODED_RUSTFLAGS takes precedence over RUSTFLAGS and preserves internal spaces.
+        let encoded_in = ["-C", "link-arg=/my path/libfoo.a", "--cfg", "tokio_unstable"]
+            .join(&sep.to_string());
+        let from_encoded = EngineKind::Iced
+            .merge_cargo_encoded_rustflags(Some(&encoded_in), Some("-D ignored"));
+        let mut expected_from_encoded = vec![
+            "-C",
+            "link-arg=/my path/libfoo.a",
+            "--cfg",
+            "tokio_unstable",
+        ];
+        let iced_flags = EngineKind::Iced.rustc_cfg_flags();
+        expected_from_encoded.extend(iced_flags.iter().map(String::as_str));
+        assert_eq!(
+            from_encoded.split(sep).collect::<Vec<_>>(),
+            expected_from_encoded
+        );
+
+        // Empty CARGO_ENCODED_RUSTFLAGS overrides RUSTFLAGS without creating an empty arg.
+        let from_empty_encoded =
+            EngineKind::Iced.merge_cargo_encoded_rustflags(Some(""), Some("-D ignored"));
+        assert!(!from_empty_encoded.starts_with(sep));
+        assert_eq!(
+            from_empty_encoded.split(sep).collect::<Vec<_>>(),
+            iced_flags.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        // Replacing previous engine flags (including `=` forms & spaced check-cfg) is idempotent
+        // and preserves custom user cfgs and custom engine check-cfg values.
+        let switched_in = [
+            "--cfg",
+            "engine=\"iced\"",
+            "--cfg=iced",
+            "--check-cfg",
+            "cfg(engine, values(\"iced\", \"gpui\"))",
+            "--check-cfg=cfg(iced)",
+            "--check-cfg",
+            "cfg(gpui)",
+            "--cfg",
+            "user_flag",
+            "--check-cfg",
+            "cfg(engine, values(\"custom\"))",
+        ]
+        .join(&sep.to_string());
+        let switched = EngineKind::Gpui.merge_cargo_encoded_rustflags(Some(&switched_in), None);
+        let mut expected_switched = vec![
+            "--cfg",
+            "user_flag",
+            "--check-cfg",
+            "cfg(engine, values(\"custom\"))",
+        ];
+        expected_switched.extend(gpui_flags.iter().map(String::as_str));
+        assert_eq!(
+            switched.split(sep).collect::<Vec<_>>(),
+            expected_switched
+        );
+
+        // Merging twice for the same engine is idempotent.
+        let twice = EngineKind::Gpui.merge_cargo_encoded_rustflags(Some(&switched), None);
+        assert_eq!(twice, switched);
+
+        // Empty and whitespace-only RUSTFLAGS produce no empty segments.
+        for blank in ["", "  \t\n "] {
+            assert_eq!(
+                EngineKind::Iced
+                    .merge_cargo_encoded_rustflags(None, Some(blank))
+                    .split(sep)
+                    .collect::<Vec<_>>(),
+                iced_flags.iter().map(String::as_str).collect::<Vec<_>>()
+            );
+        }
+
+        // Leading, trailing, and repeated 0x1F separators are filtered out;
+        // separator-only CARGO_ENCODED_RUSTFLAGS still overrides RUSTFLAGS.
+        assert_eq!(
+            EngineKind::Iced
+                .merge_cargo_encoded_rustflags(Some("\x1f\x1f"), Some("-D ignored"))
+                .split(sep)
+                .collect::<Vec<_>>(),
+            iced_flags.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            EngineKind::Iced
+                .merge_cargo_encoded_rustflags(Some("\x1f-D\x1f\x1fwarnings\x1f"), None)
+                .split(sep)
+                .collect::<Vec<_>>(),
+            ["-D", "warnings"]
+                .into_iter()
+                .chain(iced_flags.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+        );
+
+        // Dangling `--cfg` / `--check-cfg` at end of input are preserved safely.
+        assert_eq!(
+            EngineKind::Iced
+                .merge_cargo_encoded_rustflags(None, Some("-D warnings --cfg"))
+                .split(sep)
+                .collect::<Vec<_>>(),
+            ["-D", "warnings", "--cfg"]
+                .into_iter()
+                .chain(iced_flags.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            EngineKind::Iced
+                .merge_cargo_encoded_rustflags(Some("--check-cfg"), None)
+                .split(sep)
+                .collect::<Vec<_>>(),
+            ["--check-cfg"]
+                .into_iter()
+                .chain(iced_flags.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+        );
+
+        // `=` forms for engine kv/values check-cfg are stripped while lookalikes are kept;
+        // stale engine flags in ambient RUSTFLAGS are also stripped on engine switch.
+        let lookalikes_and_eq = [
+            "--cfg=engine=\"iced\"",
+            "--check-cfg=cfg(engine,values(\"iced\",\"gpui\"))",
+            "--cfg",
+            "iced_custom",
+            "--cfg=iced_custom",
+            "--cfg",
+            "engine=\"custom\"",
+            "--check-cfg",
+            "cfg(iced_custom)",
+        ]
+        .join(&sep.to_string());
+        assert_eq!(
+            EngineKind::Gpui
+                .merge_cargo_encoded_rustflags(Some(&lookalikes_and_eq), None)
+                .split(sep)
+                .collect::<Vec<_>>(),
+            [
+                "--cfg",
+                "iced_custom",
+                "--cfg=iced_custom",
+                "--cfg",
+                "engine=\"custom\"",
+                "--check-cfg",
+                "cfg(iced_custom)",
+            ]
+            .into_iter()
+            .chain(gpui_flags.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            EngineKind::Gpui
+                .merge_cargo_encoded_rustflags(
+                    None,
+                    Some("--cfg iced --cfg=engine=\"iced\" -D warnings"),
+                )
+                .split(sep)
+                .collect::<Vec<_>>(),
+            ["-D", "warnings"]
+                .into_iter()
+                .chain(gpui_flags.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+        );
     }
 }

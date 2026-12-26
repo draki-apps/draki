@@ -75,6 +75,21 @@ impl Engine {
     pub fn default_bundles(self, target: TargetPlatform) -> &'static [BundleFormat] {
         self.kind().default_bundles(target)
     }
+
+    /// Returns the `rustc` `--cfg` and `--check-cfg` arguments for this engine.
+    pub fn rustc_cfg_flags(self) -> Vec<String> {
+        self.kind().rustc_cfg_flags()
+    }
+
+    /// Merges this engine's `rustc` cfg flags into a `CARGO_ENCODED_RUSTFLAGS` string.
+    pub fn merge_cargo_encoded_rustflags(
+        self,
+        existing_encoded: Option<&str>,
+        existing_rustflags: Option<&str>,
+    ) -> String {
+        self.kind()
+            .merge_cargo_encoded_rustflags(existing_encoded, existing_rustflags)
+    }
 }
 
 impl From<Engine> for EngineKind {

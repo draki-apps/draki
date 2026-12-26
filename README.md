@@ -42,6 +42,8 @@ draki run
 draki eval --entry app/page.tsx --xml
 ```
 
+During `draki build`, `draki run`, `draki dev`, and `draki bundle`, the CLI automatically injects `rustc` `--cfg` and `--check-cfg` flags for the active `draki.json` engine via `CARGO_ENCODED_RUSTFLAGS` (preserving any existing `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`), so Rust code can branch cleanly using either `#[cfg(engine = "iced")]` / `#[cfg(engine = "gpui")]` or the shorthand `#[cfg(iced)]` / `#[cfg(gpui)]` (as well as `cfg!(...)`) without `unexpected_cfgs` warnings.
+
 To avoid scanning all of `node_modules`, `draki add` / `draki sync` inspects **only** Draki-prefixed packages (`@draki/*` official packages, `draki-*` unscoped third-party packages, and `@<scope>/draki-*` scoped third-party packages) for a `"draki"` manifest in their `package.json`:
 
 ```json

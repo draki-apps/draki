@@ -15,8 +15,8 @@ use crate::manifest::{
 };
 use crate::pm::detect_package_manager;
 use crate::runner::{
-    apply_cargo_actions, invoke_ts_runner, resolve_abs_path, run_cargo, run_cargo_with_env,
-    run_codegen,
+    AmbientRustflags, apply_cargo_actions, build_engine_cfg_env, invoke_ts_runner,
+    resolve_abs_path, run_cargo_with_env, run_codegen,
 };
 use crate::scaffold::init_project;
 
@@ -493,22 +493,48 @@ struct RunOptions {
     record: RecordEnvConfig,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct BuildLaunchPlan {
+    engine: Engine,
+    effective_devtools: bool,
+    cargo_args: Vec<String>,
+    env_vars: Vec<(String, String)>,
+}
+
+fn plan_build_launch(
+    cfg: Option<&DrakiConfig>,
+    release: bool,
+    devtools: bool,
+    ambient: &AmbientRustflags,
+) -> BuildLaunchPlan {
+    let effective_devtools = devtools || cfg.is_some_and(|c| c.devtools);
+    let engine = cfg.map(|c| c.engine).unwrap_or(Engine::Iced);
+    let cargo_args = build_cargo_debug_args(&CargoDebugArgs {
+        subcommand: "build",
+        engine,
+        release,
+        devtools: effective_devtools,
+        iced_debug: false,
+        time_travel: false,
+    });
+    let env_vars = vec![build_engine_cfg_env(engine, ambient)];
+
+    BuildLaunchPlan {
+        engine,
+        effective_devtools,
+        cargo_args,
+        env_vars,
+    }
+}
+
 fn cmd_build(config_path: &Path, codegen_only: bool, release: bool, devtools: bool) -> Result<()> {
     let (project_dir, abs_config, cfg) = prepare_codegen_config(config_path)?;
-    let effective_devtools = devtools || cfg.as_ref().is_some_and(|c| c.devtools);
-    let engine = cfg.as_ref().map(|c| c.engine).unwrap_or(Engine::Iced);
-    run_codegen(&project_dir, &abs_config, effective_devtools)?;
+    let ambient = AmbientRustflags::from_env();
+    let plan = plan_build_launch(cfg.as_ref(), release, devtools, &ambient);
+    run_codegen(&project_dir, &abs_config, plan.effective_devtools)?;
 
     if !codegen_only {
-        let cargo_args = build_cargo_debug_args(&CargoDebugArgs {
-            subcommand: "build",
-            engine,
-            release,
-            devtools: effective_devtools,
-            iced_debug: false,
-            time_travel: false,
-        });
-        run_cargo(&project_dir, &cargo_args)?;
+        run_cargo_with_env(&project_dir, &plan.cargo_args, &plan.env_vars)?;
     }
     Ok(())
 }
@@ -523,7 +549,11 @@ struct RunLaunchPlan {
     show_banner: bool,
 }
 
-fn plan_run_launch(opts: &RunOptions, cfg: Option<&DrakiConfig>) -> RunLaunchPlan {
+fn plan_run_launch(
+    opts: &RunOptions,
+    cfg: Option<&DrakiConfig>,
+    ambient: &AmbientRustflags,
+) -> RunLaunchPlan {
     let effective_devtools = opts.debug
         || opts.devtools
         || opts.record.implies_devtools()
@@ -537,8 +567,9 @@ fn plan_run_launch(opts: &RunOptions, cfg: Option<&DrakiConfig>) -> RunLaunchPla
         iced_debug: opts.iced_debug,
         time_travel: opts.time_travel,
     });
-    let env_vars =
+    let mut env_vars =
         build_devtools_env_with_recording(effective_devtools, opts.devtools_port, &opts.record);
+    env_vars.push(build_engine_cfg_env(engine, ambient));
     let show_banner = effective_devtools || opts.debug || opts.iced_debug || opts.time_travel;
     let banner_port =
         effective_devtools.then(|| opts.devtools_port.unwrap_or(DEFAULT_DEVTOOLS_PORT));
@@ -555,7 +586,8 @@ fn plan_run_launch(opts: &RunOptions, cfg: Option<&DrakiConfig>) -> RunLaunchPla
 
 fn cmd_run(opts: &RunOptions) -> Result<()> {
     let (project_dir, abs_config, cfg) = prepare_codegen_config(&opts.config)?;
-    let plan = plan_run_launch(opts, cfg.as_ref());
+    let ambient = AmbientRustflags::from_env();
+    let plan = plan_run_launch(opts, cfg.as_ref(), &ambient);
 
     run_codegen(&project_dir, &abs_config, plan.effective_devtools)?;
     if plan.show_banner {
@@ -916,12 +948,126 @@ mod tests {
     }
 
     #[test]
-    fn plan_run_launch_respects_config_devtools_and_cli_flags() {
+    fn plan_build_launch_injects_engine_cfg_and_merges_ambient_rustflags() {
+        let empty = AmbientRustflags::default();
+        let iced_cfg = DrakiConfig::for_engine(Engine::Iced);
         let mut gpui_cfg = DrakiConfig::for_engine(Engine::Gpui);
         gpui_cfg.devtools = true;
 
+        let iced_plan = plan_build_launch(Some(&iced_cfg), true, false, &empty);
+        assert_eq!(iced_plan.engine, Engine::Iced);
+        assert!(!iced_plan.effective_devtools);
+        assert_eq!(iced_plan.cargo_args, vec!["build", "--release"]);
+        assert_eq!(iced_plan.env_vars.len(), 1);
+        assert_eq!(iced_plan.env_vars[0].0, "CARGO_ENCODED_RUSTFLAGS");
         assert_eq!(
-            plan_run_launch(&base_run_options(), Some(&gpui_cfg)),
+            iced_plan.env_vars[0].1.split('\x1f').collect::<Vec<_>>(),
+            vec![
+                "--cfg",
+                "engine=\"iced\"",
+                "--cfg",
+                "iced",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+            ]
+        );
+
+        let gpui_from_rustflags = plan_build_launch(
+            Some(&gpui_cfg),
+            false,
+            false,
+            &AmbientRustflags {
+                encoded: None,
+                rustflags: Some("-C target-cpu=native".to_string()),
+            },
+        );
+        assert_eq!(gpui_from_rustflags.engine, Engine::Gpui);
+        assert!(gpui_from_rustflags.effective_devtools);
+        assert_eq!(gpui_from_rustflags.cargo_args, vec!["build"]);
+        assert_eq!(gpui_from_rustflags.env_vars.len(), 1);
+        assert_eq!(gpui_from_rustflags.env_vars[0].0, "CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(
+            gpui_from_rustflags.env_vars[0]
+                .1
+                .split('\x1f')
+                .collect::<Vec<_>>(),
+            vec![
+                "-C",
+                "target-cpu=native",
+                "--cfg",
+                "engine=\"gpui\"",
+                "--cfg",
+                "gpui",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+            ]
+        );
+
+        let gpui_from_encoded = plan_build_launch(
+            Some(&gpui_cfg),
+            false,
+            false,
+            &AmbientRustflags {
+                encoded: Some("--cfg\x1ficed\x1f-C\x1flink-arg=/my path/a.o".to_string()),
+                rustflags: Some("-D ignored-rustflags".to_string()),
+            },
+        );
+        assert_eq!(gpui_from_encoded.env_vars.len(), 1);
+        assert_eq!(gpui_from_encoded.env_vars[0].0, "CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(
+            gpui_from_encoded.env_vars[0]
+                .1
+                .split('\x1f')
+                .collect::<Vec<_>>(),
+            vec![
+                "-C",
+                "link-arg=/my path/a.o",
+                "--cfg",
+                "engine=\"gpui\"",
+                "--cfg",
+                "gpui",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+            ]
+        );
+
+        assert_eq!(
+            plan_build_launch(None, false, true, &empty),
+            BuildLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "build".to_string(),
+                    "--features".to_string(),
+                    "draki-iced-core/devtools".to_string(),
+                ],
+                env_vars: vec![build_engine_cfg_env(Engine::Iced, &empty)],
+            }
+        );
+    }
+
+    #[test]
+    fn plan_run_launch_respects_config_devtools_and_cli_flags() {
+        let empty = AmbientRustflags::default();
+        let mut gpui_cfg = DrakiConfig::for_engine(Engine::Gpui);
+        gpui_cfg.devtools = true;
+        let gpui_cfg_env = build_engine_cfg_env(Engine::Gpui, &empty);
+        let iced_cfg_env = build_engine_cfg_env(Engine::Iced, &empty);
+
+        assert_eq!(
+            plan_run_launch(&base_run_options(), Some(&gpui_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Gpui,
                 effective_devtools: true,
@@ -932,6 +1078,7 @@ mod tests {
                         "DRAKI_DEVTOOLS_PORT".to_string(),
                         DEFAULT_DEVTOOLS_PORT.to_string(),
                     ),
+                    gpui_cfg_env.clone(),
                 ],
                 banner_port: Some(DEFAULT_DEVTOOLS_PORT),
                 show_banner: true,
@@ -940,12 +1087,12 @@ mod tests {
 
         let iced_cfg = DrakiConfig::for_engine(Engine::Iced);
         assert_eq!(
-            plan_run_launch(&base_run_options(), Some(&iced_cfg)),
+            plan_run_launch(&base_run_options(), Some(&iced_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: false,
                 cargo_args: vec!["run".to_string()],
-                env_vars: Vec::new(),
+                env_vars: vec![iced_cfg_env.clone()],
                 banner_port: None,
                 show_banner: false,
             }
@@ -957,7 +1104,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&legacy_devtools, None),
+            plan_run_launch(&legacy_devtools, None, &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: true,
@@ -969,6 +1116,7 @@ mod tests {
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
                     ("DRAKI_DEVTOOLS_PORT".to_string(), "9666".to_string()),
+                    iced_cfg_env.clone(),
                 ],
                 banner_port: Some(9666),
                 show_banner: true,
@@ -980,7 +1128,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&iced_debug_only, Some(&iced_cfg)),
+            plan_run_launch(&iced_debug_only, Some(&iced_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: false,
@@ -989,7 +1137,7 @@ mod tests {
                     "--features".to_string(),
                     "iced/debug".to_string(),
                 ],
-                env_vars: Vec::new(),
+                env_vars: vec![iced_cfg_env.clone()],
                 banner_port: None,
                 show_banner: true,
             }
@@ -1001,7 +1149,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&gpui_ignores_iced_flags, Some(&gpui_cfg)).cargo_args,
+            plan_run_launch(&gpui_ignores_iced_flags, Some(&gpui_cfg), &empty).cargo_args,
             vec!["run"]
         );
 
@@ -1012,7 +1160,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&debug_iced, Some(&iced_cfg)),
+            plan_run_launch(&debug_iced, Some(&iced_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: true,
@@ -1024,17 +1172,49 @@ mod tests {
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
                     ("DRAKI_DEVTOOLS_PORT".to_string(), "9555".to_string()),
+                    iced_cfg_env,
                 ],
                 banner_port: Some(9555),
                 show_banner: true,
             }
         );
+
+        let encoded_run = plan_run_launch(
+            &base_run_options(),
+            Some(&gpui_cfg),
+            &AmbientRustflags {
+                encoded: Some("--cfg\x1fengine=\"iced\"\x1f-D\x1fwarnings".to_string()),
+                rustflags: Some("-C ignored".to_string()),
+            },
+        );
+        assert_eq!(encoded_run.env_vars.len(), 3);
+        assert_eq!(encoded_run.env_vars[2].0, "CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(
+            encoded_run.env_vars[2].1.split('\x1f').collect::<Vec<_>>(),
+            vec![
+                "-D",
+                "warnings",
+                "--cfg",
+                "engine=\"gpui\"",
+                "--cfg",
+                "gpui",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+            ]
+        );
     }
 
     #[test]
     fn plan_run_launch_auto_enables_devtools_for_record_and_pointer_overlay() {
+        let empty = AmbientRustflags::default();
         let iced_cfg = DrakiConfig::for_engine(Engine::Iced);
         let gpui_cfg = DrakiConfig::for_engine(Engine::Gpui);
+        let iced_cfg_env = build_engine_cfg_env(Engine::Iced, &empty);
+        let gpui_cfg_env = build_engine_cfg_env(Engine::Gpui, &empty);
 
         let record_iced = RunOptions {
             record: RecordEnvConfig {
@@ -1046,7 +1226,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&record_iced, Some(&iced_cfg)),
+            plan_run_launch(&record_iced, Some(&iced_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: true,
@@ -1068,6 +1248,7 @@ mod tests {
                     ),
                     ("DRAKI_DEVTOOLS_RECORD_FPS".to_string(), "24".to_string()),
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                    iced_cfg_env.clone(),
                 ],
                 banner_port: Some(DEFAULT_DEVTOOLS_PORT),
                 show_banner: true,
@@ -1082,7 +1263,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&record_out_only_iced, Some(&iced_cfg)),
+            plan_run_launch(&record_out_only_iced, Some(&iced_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: true,
@@ -1103,6 +1284,7 @@ mod tests {
                         "session.draki-trace.json".to_string(),
                     ),
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                    iced_cfg_env.clone(),
                 ],
                 banner_port: Some(DEFAULT_DEVTOOLS_PORT),
                 show_banner: true,
@@ -1117,7 +1299,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&overlay_iced, Some(&iced_cfg)),
+            plan_run_launch(&overlay_iced, Some(&iced_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: true,
@@ -1133,6 +1315,7 @@ mod tests {
                         DEFAULT_DEVTOOLS_PORT.to_string(),
                     ),
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                    iced_cfg_env.clone(),
                 ],
                 banner_port: Some(DEFAULT_DEVTOOLS_PORT),
                 show_banner: true,
@@ -1149,7 +1332,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&record_custom_port_and_iced_debug, Some(&iced_cfg)),
+            plan_run_launch(&record_custom_port_and_iced_debug, Some(&iced_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: true,
@@ -1163,6 +1346,7 @@ mod tests {
                     ("DRAKI_DEVTOOLS_PORT".to_string(), "9777".to_string()),
                     ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                    iced_cfg_env.clone(),
                 ],
                 banner_port: Some(9777),
                 show_banner: true,
@@ -1177,12 +1361,12 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&fps_only_without_devtools, Some(&iced_cfg)),
+            plan_run_launch(&fps_only_without_devtools, Some(&iced_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: false,
                 cargo_args: vec!["run".to_string()],
-                env_vars: Vec::new(),
+                env_vars: vec![iced_cfg_env],
                 banner_port: None,
                 show_banner: false,
             }
@@ -1196,7 +1380,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&record_gpui, Some(&gpui_cfg)),
+            plan_run_launch(&record_gpui, Some(&gpui_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Gpui,
                 effective_devtools: true,
@@ -1209,6 +1393,7 @@ mod tests {
                     ),
                     ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                    gpui_cfg_env,
                 ],
                 banner_port: Some(DEFAULT_DEVTOOLS_PORT),
                 show_banner: true,

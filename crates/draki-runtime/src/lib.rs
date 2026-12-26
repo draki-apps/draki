@@ -30,6 +30,7 @@ pub use plugin::{
 };
 pub use router::{DrakiRoute, Location, RouteEvent, Router, RouterMessage};
 pub use target::{
-    ALL_TARGETS, BundleFormat, DESKTOP_TARGETS, EngineCapabilities, EngineKind, TargetPlatform,
+    ALL_TARGETS, BundleFormat, CARGO_ENCODED_RUSTFLAGS_SEP, DESKTOP_TARGETS, EngineCapabilities,
+    EngineKind, TargetPlatform,
 };
 pub use theme::{ThemeContext, ThemeMessage, ThemeMode, ThemePreference};

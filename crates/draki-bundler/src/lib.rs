@@ -28,9 +28,9 @@ pub use config::{
 pub use error::{BundlerError, Result};
 pub use rsyncable::{RsyncableDeflateWriter, RsyncableGzipWriter};
 pub use runner::{
-    BuildCommandSpec, BuildPlanInput, arch_from_triple, execute_build_step, find_tool,
-    host_target_triple, plan_build_command, resolve_built_binary_path, resolve_runner,
-    resolve_target_triple,
+    BuildCommandSpec, BuildPlanInput, arch_from_triple, execute_build_step,
+    execute_build_step_with_env, find_tool, host_target_triple, plan_build_command,
+    resolve_built_binary_path, resolve_runner, resolve_target_triple,
 };
 pub use updater::{UpdateArtifactEntry, UpdateManifest, sha256_bytes, sha256_file};
 pub use updater_plus::{BlockMap, BlockMapArtifact, ChunkerConfig, DownloadPlan, PlanOptions};

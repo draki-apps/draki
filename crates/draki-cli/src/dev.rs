@@ -11,8 +11,8 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::config::{DrakiConfig, Engine};
 use crate::runner::{
-    canonicalize_clean, resolve_abs_path, run_codegen, spawn_cargo_with_env,
-    strip_windows_verbatim_prefix,
+    AmbientRustflags, build_engine_cfg_env, canonicalize_clean, resolve_abs_path, run_codegen,
+    spawn_cargo_with_env, strip_windows_verbatim_prefix,
 };
 
 /// Default port for the Draki Chrome-like DevTools server.
@@ -289,6 +289,19 @@ pub fn print_debug_banner_with_recording(
     );
 }
 
+/// Builds the complete Cargo environment for `draki dev`, combining DevTools/recording
+/// settings with engine `rustc` `--cfg` / `--check-cfg` flags.
+pub fn build_dev_cargo_env(
+    engine: Engine,
+    devtools_port: u16,
+    record: &RecordEnvConfig,
+    ambient: &AmbientRustflags,
+) -> Vec<(String, String)> {
+    let mut env = build_devtools_env_with_recording(true, Some(devtools_port), record);
+    env.push(build_engine_cfg_env(engine, ambient));
+    env
+}
+
 /// Runs the interactive `draki dev` loop: initial DevTools codegen, optional native app launch,
 /// debounced file watching, automatic regeneration, and clean child-process restarts.
 pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
@@ -318,7 +331,13 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         iced_debug: opts.iced_debug,
         time_travel: opts.time_travel,
     });
-    let env_vars = build_devtools_env_with_recording(true, Some(opts.devtools_port), &opts.record);
+    let ambient_rustflags = AmbientRustflags::from_env();
+    let mut env_vars = build_dev_cargo_env(
+        engine,
+        opts.devtools_port,
+        &opts.record,
+        &ambient_rustflags,
+    );
 
     print_debug_banner_with_recording(
         engine,
@@ -363,6 +382,12 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
                 iced_debug: opts.iced_debug,
                 time_travel: opts.time_travel,
             });
+            env_vars = build_dev_cargo_env(
+                engine,
+                opts.devtools_port,
+                &opts.record,
+                &ambient_rustflags,
+            );
         }
 
         if let Err(err) = run_codegen(&project_dir, &abs_config, true) {
@@ -1110,5 +1135,87 @@ mod tests {
         fs::write(&json_cfg, "{ broken").unwrap();
         assert!(load_optional_json_config(&json_cfg).is_err());
         assert_eq!(reload_engine_if_json(&json_cfg), None);
+    }
+
+    #[test]
+    fn build_dev_cargo_env_includes_devtools_and_switches_engine_cfg() {
+        let record = RecordEnvConfig {
+            record: true,
+            record_fps: Some(30),
+            ..Default::default()
+        };
+
+        let iced_env = build_dev_cargo_env(
+            Engine::Iced,
+            9333,
+            &record,
+            &AmbientRustflags {
+                encoded: None,
+                rustflags: Some("-D warnings".to_string()),
+            },
+        );
+        assert_eq!(iced_env.len(), 6);
+        assert_eq!(
+            &iced_env[..5],
+            &[
+                ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_PORT".to_string(), "9333".to_string()),
+                ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                ("DRAKI_DEVTOOLS_RECORD_FPS".to_string(), "30".to_string()),
+                ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+            ]
+        );
+        assert_eq!(iced_env[5].0, "CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(
+            iced_env[5].1.split('\x1f').collect::<Vec<_>>(),
+            vec![
+                "-D",
+                "warnings",
+                "--cfg",
+                "engine=\"iced\"",
+                "--cfg",
+                "iced",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+            ]
+        );
+
+        let gpui_env = build_dev_cargo_env(
+            Engine::Gpui,
+            9333,
+            &RecordEnvConfig::default(),
+            &AmbientRustflags {
+                encoded: Some(iced_env[5].1.clone()),
+                rustflags: Some("-C ignored".to_string()),
+            },
+        );
+        assert_eq!(gpui_env.len(), 3);
+        assert_eq!(gpui_env[0], ("DRAKI_DEVTOOLS".to_string(), "1".to_string()));
+        assert_eq!(
+            gpui_env[1],
+            ("DRAKI_DEVTOOLS_PORT".to_string(), "9333".to_string())
+        );
+        assert_eq!(gpui_env[2].0, "CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(
+            gpui_env[2].1.split('\x1f').collect::<Vec<_>>(),
+            vec![
+                "-D",
+                "warnings",
+                "--cfg",
+                "engine=\"gpui\"",
+                "--cfg",
+                "gpui",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+            ]
+        );
     }
 }

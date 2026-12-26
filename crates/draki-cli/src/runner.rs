@@ -4,8 +4,43 @@ use std::process::{Child, Command};
 
 use anyhow::{Context, Result, bail};
 
+use crate::config::Engine;
 use crate::manifest::CargoAddAction;
 use crate::pm::{PackageManager, detect_package_manager};
+
+/// Environment variable read by Cargo with highest precedence for `rustc` flags.
+pub const CARGO_ENCODED_RUSTFLAGS_ENV: &str = "CARGO_ENCODED_RUSTFLAGS";
+/// Standard whitespace-delimited `rustc` flags environment variable.
+pub const RUSTFLAGS_ENV: &str = "RUSTFLAGS";
+
+/// Ambient Cargo rustflags captured from the process environment or supplied explicitly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AmbientRustflags {
+    pub encoded: Option<String>,
+    pub rustflags: Option<String>,
+}
+
+impl AmbientRustflags {
+    /// Captures `CARGO_ENCODED_RUSTFLAGS` and `RUSTFLAGS` from the current process environment.
+    pub fn from_env() -> Self {
+        Self {
+            encoded: std::env::var(CARGO_ENCODED_RUSTFLAGS_ENV).ok(),
+            rustflags: std::env::var(RUSTFLAGS_ENV).ok(),
+        }
+    }
+}
+
+/// Builds the `CARGO_ENCODED_RUSTFLAGS` environment entry for `engine`, merging
+/// any `ambient` rustflags according to Cargo precedence rules.
+pub fn build_engine_cfg_env(engine: Engine, ambient: &AmbientRustflags) -> (String, String) {
+    (
+        CARGO_ENCODED_RUSTFLAGS_ENV.to_string(),
+        engine.merge_cargo_encoded_rustflags(
+            ambient.encoded.as_deref(),
+            ambient.rustflags.as_deref(),
+        ),
+    )
+}
 
 /// Locates `@draki/core`'s `runner.ts` starting from `project_dir` and walking up ancestors.
 pub fn find_runner_script(project_dir: &Path) -> Result<PathBuf> {
@@ -169,6 +204,9 @@ fn build_cargo_command(
 ) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args(args).current_dir(project_dir);
+    if envs.iter().any(|(key, _)| key == CARGO_ENCODED_RUSTFLAGS_ENV) {
+        cmd.env_remove(RUSTFLAGS_ENV);
+    }
     for (key, value) in envs {
         cmd.env(key, value);
     }
@@ -295,6 +333,152 @@ mod tests {
         assert_eq!(actual_envs.get("DRAKI_DEVTOOLS"), Some(&Some("1")));
         assert_eq!(actual_envs.get("DRAKI_DEVTOOLS_PORT"), Some(&Some("9333")));
         assert_eq!(actual_envs.len(), 2);
+
+        let engine_env = vec![build_engine_cfg_env(
+            Engine::Iced,
+            &AmbientRustflags {
+                encoded: None,
+                rustflags: Some("-D warnings".to_string()),
+            },
+        )];
+        let cfg_cmd = build_cargo_command(Path::new("/proj"), &args, &engine_env);
+        let cfg_envs: BTreeMap<_, _> = cfg_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|s| s.to_str())))
+            .collect();
+        assert_eq!(cfg_envs.len(), 2);
+        assert_eq!(
+            cfg_envs.get("CARGO_ENCODED_RUSTFLAGS"),
+            Some(&Some(engine_env[0].1.as_str()))
+        );
+        assert_eq!(cfg_envs.get("RUSTFLAGS"), Some(&None));
+    }
+
+    #[test]
+    fn cargo_compiles_engine_kv_and_bare_cfg_with_check_cfg_and_user_rustflags() {
+        let tmp = tempfile::tempdir().expect("create temp crate dir");
+        let target_dir = tmp.path().join("target");
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            r#"[workspace]
+
+[package]
+name = "engine-cfg-e2e"
+version = "0.1.0"
+edition = "2024"
+"#,
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("src")).unwrap();
+        fs::write(
+            tmp.path().join("src/main.rs"),
+            r#"#![deny(unexpected_cfgs)]
+
+fn main() {
+    #[cfg(engine = "iced")]
+    let kv = "iced";
+    #[cfg(engine = "gpui")]
+    let kv = "gpui";
+
+    #[cfg(iced)]
+    let bare = "iced";
+    #[cfg(gpui)]
+    let bare = "gpui";
+
+    #[cfg(user_extra)]
+    let extra = "yes";
+    #[cfg(not(user_extra))]
+    let extra = "no";
+
+    assert_eq!(kv == "iced", cfg!(engine = "iced"));
+    assert_eq!(bare == "iced", cfg!(iced));
+    assert_eq!(kv == "gpui", cfg!(engine = "gpui"));
+    assert_eq!(bare == "gpui", cfg!(gpui));
+
+    println!("{kv}:{bare}:{extra}");
+}
+"#,
+        )
+        .unwrap();
+
+        let run_isolated = |args: &[String], envs: &[(String, String)]| {
+            let mut cmd = build_cargo_command(tmp.path(), args, envs);
+            cmd.env("CARGO_TARGET_DIR", &target_dir)
+                .env("CARGO_INCREMENTAL", "0")
+                .env_remove("CARGO_BUILD_TARGET");
+            cmd.output().expect("run isolated cargo")
+        };
+
+        let run_args = vec!["run".to_string(), "--quiet".to_string()];
+
+        // 1. Iced + merged ambient RUSTFLAGS
+        let iced_env = vec![build_engine_cfg_env(
+            Engine::Iced,
+            &AmbientRustflags {
+                encoded: None,
+                rustflags: Some("--cfg user_extra --check-cfg cfg(user_extra)".to_string()),
+            },
+        )];
+        let iced_out = run_isolated(&run_args, &iced_env);
+        assert!(
+            iced_out.status.success(),
+            "iced build failed: {}",
+            String::from_utf8_lossy(&iced_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&iced_out.stdout).trim(),
+            "iced:iced:yes"
+        );
+
+        // 2. Switching to GPUI via ambient CARGO_ENCODED_RUSTFLAGS from previous Iced run.
+        // Passing an invalid rustc flag in `rustflags` proves CARGO_ENCODED_RUSTFLAGS takes
+        // precedence (leaking `rustflags` would fail rustc immediately).
+        let gpui_env = vec![build_engine_cfg_env(
+            Engine::Gpui,
+            &AmbientRustflags {
+                encoded: Some(iced_env[0].1.clone()),
+                rustflags: Some("--not-a-valid-rustc-flag-must-be-ignored".to_string()),
+            },
+        )];
+        let gpui_out = run_isolated(&run_args, &gpui_env);
+        assert!(
+            gpui_out.status.success(),
+            "gpui build failed: {}",
+            String::from_utf8_lossy(&gpui_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&gpui_out.stdout).trim(),
+            "gpui:gpui:yes"
+        );
+
+        // 3. Unknown engine value still caught by `--check-cfg` under `#![deny(unexpected_cfgs)]`.
+        fs::write(
+            tmp.path().join("src/main.rs"),
+            r#"#![deny(unexpected_cfgs)]
+fn main() {
+    #[cfg(engine = "gtk")]
+    println!("bogus");
+}
+"#,
+        )
+        .unwrap();
+        let check_args = vec!["check".to_string()];
+        let bad_env = vec![build_engine_cfg_env(
+            Engine::Iced,
+            &AmbientRustflags::default(),
+        )];
+        let bad_out = run_isolated(&check_args, &bad_env);
+        assert!(
+            !bad_out.status.success(),
+            "unknown engine cfg value must be rejected by unexpected_cfgs"
+        );
+        let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+        assert!(
+            bad_stderr.contains("unexpected_cfgs")
+                && bad_stderr.contains("gtk")
+                && bad_stderr.contains("engine"),
+            "expected unexpected_cfgs diagnostic for engine=\"gtk\", got: {bad_stderr}"
+        );
     }
 
     #[test]

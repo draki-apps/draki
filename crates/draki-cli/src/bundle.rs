@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use clap::ValueEnum;
 use draki_bundler::{
-    BuildRunner, BundleConfig, BundleOptions, BundlePlan, BundlePlanRequest, bundle_project,
-    execute_build_step, host_target_triple, plan_bundle,
+    BuildCommandSpec, BuildRunner, BundleConfig, BundleOptions, BundlePlan, BundlePlanRequest,
+    bundle_project, execute_build_step_with_env, host_target_triple, plan_bundle,
 };
 use draki_runtime::{BundleFormat, PluginBundleMetadata, TargetPlatform};
 use serde::Serialize;
 
 use crate::config::{DrakiConfig, Engine};
 use crate::manifest::{is_draki_package_name, read_package_json};
-use crate::runner::{invoke_ts_runner, resolve_abs_path};
+use crate::runner::{AmbientRustflags, build_engine_cfg_env, invoke_ts_runner, resolve_abs_path};
 
 /// CLI-facing wrapper around [`draki_bundler::BuildRunner`] implementing [`clap::ValueEnum`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -170,6 +170,13 @@ pub fn cmd_targets(engine_filter: Option<Engine>, as_json: bool) -> Result<()> {
 /// Resolves config, Cargo metadata, plugin bundle metadata, and validated [`BundlePlan`]
 /// without executing compilation or packaging.
 pub fn resolve_bundle_execution(args: &BundleCliArgs) -> Result<ResolvedBundleExecution> {
+    resolve_bundle_execution_with_target_dir(args, None)
+}
+
+fn resolve_bundle_execution_with_target_dir(
+    args: &BundleCliArgs,
+    target_dir_override: Option<PathBuf>,
+) -> Result<ResolvedBundleExecution> {
     let abs_config = resolve_abs_path(&args.config)?;
     let config = DrakiConfig::load(&abs_config)?;
     let project_dir = abs_config
@@ -215,7 +222,7 @@ pub fn resolve_bundle_execution(args: &BundleCliArgs) -> Result<ResolvedBundleEx
         None => None,
     };
 
-    let target_dir = resolve_cargo_target_dir(&project_dir);
+    let target_dir = target_dir_override.unwrap_or_else(|| resolve_cargo_target_dir(&project_dir));
     let out_dir = match &args.out_dir {
         Some(dir) => Some(resolve_abs_path(dir)?),
         None => None,
@@ -250,6 +257,22 @@ pub fn resolve_bundle_execution(args: &BundleCliArgs) -> Result<ResolvedBundleEx
     })
 }
 
+fn execute_bundle_build_step(
+    resolved: &ResolvedBundleExecution,
+    build_spec: &BuildCommandSpec,
+    ambient: &AmbientRustflags,
+    extra_envs: &[(String, String)],
+) -> Result<PathBuf> {
+    let mut cargo_env = Vec::with_capacity(1 + extra_envs.len());
+    cargo_env.push(build_engine_cfg_env(resolved.config.engine, ambient));
+    cargo_env.extend(extra_envs.iter().cloned());
+    execute_build_step_with_env(&resolved.project_dir, build_spec, &cargo_env)?;
+    Ok(draki_bundler::runner::resolve_built_binary_path(
+        build_spec,
+        &resolved.binary_name,
+    ))
+}
+
 /// Runs `draki bundle`: validates engine/target/bundle capabilities, runs optional TSX codegen
 /// and Cargo/cross/cargo-xwin build, then invokes `draki-bundler`.
 pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
@@ -260,7 +283,7 @@ pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
         return Ok(());
     }
 
-    let mut binary_path = resolved.plan.binary_path;
+    let mut binary_path = resolved.plan.binary_path.clone();
     if let Some(build_spec) = &resolved.plan.build_command {
         if !args.skip_codegen {
             let runner_args = vec![
@@ -271,9 +294,8 @@ pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
             invoke_ts_runner(&resolved.project_dir, &runner_args)?;
         }
         println!("Running: {}", build_spec.display_command());
-        execute_build_step(&resolved.project_dir, build_spec)?;
-        binary_path =
-            draki_bundler::runner::resolve_built_binary_path(build_spec, &resolved.binary_name);
+        let ambient = AmbientRustflags::from_env();
+        binary_path = execute_bundle_build_step(&resolved, build_spec, &ambient, &[])?;
     }
 
     let options = BundleOptions {
@@ -321,6 +343,10 @@ fn print_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) 
                 resolved.abs_config.display()
             );
         }
+        println!(
+            "[dry-run] cfg: engine=\"{}\", {}",
+            resolved.config.engine, resolved.config.engine
+        );
         println!("[dry-run] compile: {}", build_spec.display_command());
     } else {
         println!(
@@ -441,7 +467,7 @@ fn resolve_cargo_target_dir(project_dir: &Path) -> PathBuf {
     if let Some(env_dir) = std::env::var_os("CARGO_TARGET_DIR") {
         let path = PathBuf::from(env_dir);
         if !path.as_os_str().is_empty() {
-            return path;
+            return resolve_abs_path(&path).unwrap_or(path);
         }
     }
 
@@ -778,5 +804,103 @@ edition = "2024"
                 ..
             }) if package == "@draki/plugin-screenshot"
         ));
+    }
+
+    #[test]
+    fn bundle_build_step_injects_engine_cfg_flags_end_to_end() {
+        let tmp = TempDir::new().expect("temp dir");
+        let project = tmp.path().join("bundle-cfg-app");
+        let target_dir = tmp.path().join("target");
+        fs::create_dir_all(project.join("src")).unwrap();
+
+        fs::write(
+            project.join("Cargo.toml"),
+            r#"[workspace]
+
+[package]
+name = "bundle-cfg-app"
+version = "0.1.0"
+edition = "2024"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            project.join("src/main.rs"),
+            r#"#![deny(unexpected_cfgs)]
+
+#[cfg(all(
+    engine = "gpui",
+    gpui,
+    not(engine = "iced"),
+    not(iced),
+    bundle_user_flag,
+))]
+fn main() {
+    println!("bundle-gpui-ok");
+}
+"#,
+        )
+        .unwrap();
+        fs::write(project.join("draki.json"), r#"{"engine": "gpui"}"#).unwrap();
+
+        let resolved = resolve_bundle_execution_with_target_dir(
+            &BundleCliArgs {
+                config: project.join("draki.json"),
+                target: None,
+                bundles: None,
+                runner: CliBuildRunner::Cargo,
+                out_dir: Some(tmp.path().join("dist")),
+                binary: None,
+                skip_codegen: true,
+                debug: true,
+                no_sign: true,
+                updater: false,
+                dry_run: false,
+            },
+            Some(target_dir.clone()),
+        )
+        .expect("resolve bundle execution");
+
+        let build_spec = resolved
+            .plan
+            .build_command
+            .as_ref()
+            .expect("build command planned");
+        let built_bin = execute_bundle_build_step(
+            &resolved,
+            build_spec,
+            &AmbientRustflags {
+                encoded: None,
+                rustflags: Some(
+                    "--cfg bundle_user_flag --check-cfg cfg(bundle_user_flag)".to_string(),
+                ),
+            },
+            &[
+                (
+                    "CARGO_TARGET_DIR".to_string(),
+                    target_dir.to_string_lossy().into_owned(),
+                ),
+                ("CARGO_INCREMENTAL".to_string(), "0".to_string()),
+            ],
+        )
+        .expect("bundler compile with engine cfg flags should succeed");
+
+        assert!(
+            built_bin.is_file(),
+            "expected compiled binary at {}",
+            built_bin.display()
+        );
+        let run_out = std::process::Command::new(&built_bin)
+            .output()
+            .expect("execute compiled bundle binary");
+        assert!(
+            run_out.status.success(),
+            "compiled binary failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout).trim(),
+            "bundle-gpui-ok"
+        );
     }
 }
