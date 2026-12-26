@@ -1,0 +1,271 @@
+import type { AppIrTree, ParallelSlotEntry } from "@draki/core";
+import {
+  emitSegmentMatchCondition,
+  formatDynamicStatePattern,
+  formatUpdateCallArgs,
+  type EmittedSlotMeta,
+  type RouterEmitCollector,
+} from "./helpers.ts";
+import { emitSlotFallback } from "./slot_fallback_emit.ts";
+import { emitRoutedUnitViewAndState } from "./unit_state_emit.ts";
+
+export function emitParallelSlotCode(
+  slot: ParallelSlotEntry,
+  tree: AppIrTree,
+  col: RouterEmitCollector,
+): EmittedSlotMeta {
+  const enumName = `${slot.pascalId}SlotState`;
+  const renderFnName = `render_slot_${slot.fieldName}`;
+
+  const variants: string[] = [];
+  const keyArms: string[] = [];
+  const matchBlocks: string[] = [];
+  const viewArms: string[] = [];
+  const mountArms: string[] = [];
+  const animatedVariantPatterns: string[] = [];
+
+  for (const page of slot.pages) {
+    const unit = emitRoutedUnitViewAndState({
+      moduleName: page.moduleName,
+      rsPath: page.rsPath,
+      contract: page.contract,
+      ir: page.ir,
+      modeKind: "routed_page",
+      routeParams: page.params,
+      pages: tree.pages,
+      col,
+    });
+
+    const paramsType =
+      page.params.length > 0 ? `${slot.pascalId}${page.variantName}Params` : undefined;
+    if (paramsType) {
+      const fields = page.params.map((p) => `    pub ${p}: &'a str,`).join("\n");
+      col.paramsStructs.push(
+        [
+          "#[derive(Debug, Clone, Copy)]",
+          "#[allow(dead_code)]",
+          `pub struct ${paramsType}<'a> {`,
+          fields,
+          "}",
+        ].join("\n"),
+      );
+    }
+
+    if (unit.hasMsg) {
+      col.appMsgVariants.push(
+        `    ${page.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
+      );
+    }
+
+    if (!unit.hasState && page.params.length === 0) {
+      variants.push(`    ${page.variantName},`);
+      keyArms.push(`            Self::${page.variantName} => ${JSON.stringify(page.variantName)}.to_string(),`);
+    } else if (!unit.hasState && page.params.length > 0) {
+      const fields = page.params.map((p) => `${p}: String`).join(", ");
+      const bindings = page.params.join(", ");
+      variants.push(`    ${page.variantName} { ${fields} },`);
+      keyArms.push(
+        `            Self::${page.variantName} { ${bindings} } => format!(${JSON.stringify(
+          `${page.variantName}:${page.params.map(() => "{}").join("/")}`,
+        )}, ${bindings}),`,
+      );
+    } else if (unit.hasState && page.params.length === 0) {
+      variants.push(`    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`);
+      keyArms.push(`            Self::${page.variantName}(_) => ${JSON.stringify(page.variantName)}.to_string(),`);
+      if (unit.hasMsg) {
+        const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
+        col.updateArms.push(
+          [
+            `            AppMessage::${page.appMsgVariant}(msg) => {`,
+            `                if let ${enumName}::${page.variantName}(state) = &mut self.slots.${slot.fieldName} {`,
+            `                    state.update(${uArgs}).into_app_task(AppMessage::${page.appMsgVariant})`,
+            "                } else {",
+            "                    iced::Task::none()",
+            "                }",
+            "            }",
+          ].join("\n"),
+        );
+        if (unit.hasOnMount) {
+          mountArms.push(
+            `            Self::${page.variantName}(state) => state.on_mount().into_app_task(AppMessage::${page.appMsgVariant}),`,
+          );
+        }
+      }
+    } else {
+      const fields = page.params.map((p) => `${p}: String`).join(", ");
+      const bindings = page.params.join(", ");
+      variants.push(
+        `    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`,
+      );
+      keyArms.push(
+        `            Self::${page.variantName} { ${bindings}, .. } => format!(${JSON.stringify(
+          `${page.variantName}:${page.params.map(() => "{}").join("/")}`,
+        )}, ${bindings}),`,
+      );
+      if (unit.hasMsg) {
+        const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
+        const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
+        col.updateArms.push(
+          [
+            `            AppMessage::${page.appMsgVariant}(msg) => {`,
+            `                if let ${enumName}::${page.variantName} ${uPat} = &mut self.slots.${slot.fieldName} {`,
+            `                    state.update(${uArgs}).into_app_task(AppMessage::${page.appMsgVariant})`,
+            "                } else {",
+            "                    iced::Task::none()",
+            "                }",
+            "            }",
+          ].join("\n"),
+        );
+        if (unit.hasOnMount) {
+          const mPat = formatDynamicStatePattern(page.params, []);
+          mountArms.push(
+            `            Self::${page.variantName} ${mPat} => state.on_mount().into_app_task(AppMessage::${page.appMsgVariant}),`,
+          );
+        }
+      }
+    }
+
+    const { cond, extracts } = emitSegmentMatchCondition(page.segments);
+    let constructExpr: string;
+    if (!unit.hasState && page.params.length === 0) {
+      constructExpr = `Self::${page.variantName}`;
+    } else if (!unit.hasState) {
+      constructExpr = `Self::${page.variantName} { ${extracts.join(", ")} }`;
+    } else if (page.params.length === 0) {
+      constructExpr = `Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default())`;
+    } else {
+      const initArgs = page.params.map((p) => `${p}.clone()`).join(", ");
+      const stateInit = unit.hasNewConstructor
+        ? `${unit.stateModName}::${unit.stateType}::new(${initArgs})`
+        : `${unit.stateModName}::${unit.stateType}::default()`;
+      const bindings = page.params
+        .map((p) => {
+          const segIdx = page.segments.findIndex((s) => s.kind === "dynamic" && s.name === p);
+          return `let ${p} = segments[${segIdx}].to_string();`;
+        })
+        .join(" ");
+      constructExpr = `{ ${bindings} Self::${page.variantName} { state: ${stateInit}, ${page.params.join(", ")} } }`;
+    }
+
+    matchBlocks.push(`        if ${cond} {\n            return ${constructExpr};\n        }`);
+
+    const msgType = unit.hasMsg ? `${unit.msgModName}::${unit.messageType}` : "()";
+    const fnParams: string[] = [];
+    if (unit.hasState) fnParams.push(`    state: &'a ${unit.stateModName}::${unit.stateType},`);
+    if (paramsType) fnParams.push(`    params: ${paramsType}<'a>,`);
+    fnParams.push("    router: &'a Router,", "    theme_mode: ThemeContext,", "    anim: AnimClock,");
+
+    col.viewFns.push(
+      [
+        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
+        "#[allow(clippy::unnecessary_cast)]",
+        `fn ${page.viewFnName}<'a>(`,
+        ...fnParams,
+        `) -> iced::Element<'a, RouteEvent<${msgType}>> {`,
+        ...unit.hoistPool.emitLetStatements("    "),
+        `    (${unit.body}).into()`,
+        "}",
+      ].join("\n"),
+    );
+
+    const mapClosure = unit.hasMsg
+      ? `|event| match event { RouteEvent::Local(msg) => AppMessage::${page.appMsgVariant}(msg), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`
+      : `|event| match event { RouteEvent::Local(()) => unreachable!(), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`;
+
+    const callArgs: string[] = [];
+    if (unit.hasState) callArgs.push("state");
+    if (paramsType) {
+      callArgs.push(`${paramsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`);
+    }
+    callArgs.push("router", "theme_mode", "anim");
+
+    let pat: string;
+    let animPat: string;
+    if (!unit.hasState && page.params.length === 0) {
+      pat = `${enumName}::${page.variantName}`;
+      animPat = pat;
+    } else if (!unit.hasState) {
+      pat = `${enumName}::${page.variantName} { ${page.params.join(", ")} }`;
+      animPat = `${enumName}::${page.variantName} { .. }`;
+    } else if (page.params.length === 0) {
+      pat = `${enumName}::${page.variantName}(state)`;
+      animPat = `${enumName}::${page.variantName}(_)`;
+    } else {
+      pat = `${enumName}::${page.variantName} { state, ${page.params.join(", ")} }`;
+      animPat = `${enumName}::${page.variantName} { .. }`;
+    }
+    if (unit.anim.hasContinuousAnim) animatedVariantPatterns.push(animPat);
+    viewArms.push(
+      `        ${pat} => ${page.viewFnName}(${callArgs.join(", ")}).map(${mapClosure}),`,
+    );
+  }
+
+  const fb = emitSlotFallback(slot, enumName, tree, col);
+  variants.push(...fb.variants);
+  keyArms.push(...fb.keyArms);
+  viewArms.push(...fb.viewArms);
+  mountArms.push(...fb.mountArms);
+  animatedVariantPatterns.push(...fb.animatedVariantPatterns);
+
+  const enumDef = [
+    "#[derive(Debug)]",
+    "#[allow(clippy::large_enum_variant)]",
+    `pub enum ${enumName} {`,
+    ...variants,
+    "}",
+    "",
+    `impl ${enumName} {`,
+    "    fn route_key(&self) -> String {",
+    "        match self {",
+    ...keyArms,
+    "        }",
+    "    }",
+    "",
+    "    pub fn from_pathname(pathname: &str) -> Self {",
+    "        let trimmed = pathname.trim_matches('/');",
+    "        let segments: Vec<&str> = if trimmed.is_empty() {",
+    "            Vec::new()",
+    "        } else {",
+    "            trimmed.split('/').collect()",
+    "        };",
+    ...matchBlocks,
+    `        ${fb.fallbackConstruct}`,
+    "    }",
+    "",
+    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    pub fn on_mount(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
+    ...(mountArms.length > 0
+      ? ["        match self {", ...mountArms, "            _ => iced::Task::none(),", "        }"]
+      : ["        iced::Task::none()"]),
+    "    }",
+    "",
+    "    pub fn sync_for_pathname(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
+    "        let next = Self::from_pathname(pathname);",
+    "        if self.route_key() != next.route_key() {",
+    "            *self = next;",
+    "            self.on_mount(pathname)",
+    "        } else {",
+    "            iced::Task::none()",
+    "        }",
+    "    }",
+    "}",
+  ].join("\n");
+
+  const renderFnDef = [
+    "#[allow(unused_variables)]",
+    `fn ${renderFnName}<'a>(slot: &'a ${enumName}, router: &'a Router, theme_mode: ThemeContext, anim: AnimClock) -> iced::Element<'a, AppMessage> {`,
+    "    match slot {",
+    ...viewArms,
+    "    }",
+    "}",
+  ].join("\n");
+
+  return {
+    fieldName: slot.fieldName,
+    enumName,
+    enumDef,
+    renderFnName,
+    renderFnDef,
+    animatedVariantPatterns,
+  };
+}

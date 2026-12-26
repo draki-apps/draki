@@ -1,0 +1,214 @@
+import {
+  StaticEvalError,
+  type IrNode,
+  type ResolvedMotionPose,
+} from "@draki/core";
+import {
+  hasColorTransition,
+  internImage,
+  internSvg,
+  type EmitViewContext,
+  type NodeEmitter,
+} from "./context.ts";
+import {
+  emitDataStyleConds,
+  emitSvgDataStyleMutations,
+  wrapWithDataConds,
+} from "./data_style.ts";
+import { emitBoolExpr } from "./messages.ts";
+import {
+  colorsEqual,
+  emitColor,
+  emitLength,
+  formatFloat,
+  readColor,
+  readLength,
+  readNumber,
+  readString,
+  statePathExpr,
+} from "./primitives.ts";
+import { emitSingleOrColumnChildren } from "./widgets_basic.ts";
+
+export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
+  const xml = readString(node.props, "content", "Svg");
+  if (!xml) throw new StaticEvalError(`<Svg> requires a static "content" SVG string.`);
+  const bytesExpr = internSvg(xml, ctx);
+  let expr = `iced::widget::svg(iced::widget::svg::Handle::from_memory(${bytesExpr}))`;
+
+  const width = readLength(node.props, "width", "Svg");
+  if (width) expr += `.width(${emitLength(width)})`;
+
+  const height = readLength(node.props, "height", "Svg");
+  if (height) expr += `.height(${emitLength(height)})`;
+
+  const color = readColor(node.props, "color", "Svg");
+  const rawDarkColor = node.dark?.props ? readColor(node.dark.props, "color", "Svg") : undefined;
+  const darkColor =
+    rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
+  const colorTransition = hasColorTransition(node) && Boolean(color && darkColor);
+  const dataRules = node.data_styles ?? [];
+  const dataConds = dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
+  const dataMut = dataConds
+    ? emitSvgDataStyleMutations(dataRules, dataConds.vars, "style")
+    : null;
+  const hasDataColor = Boolean(dataMut && dataMut.stmts.length > 0);
+
+  const usedDataIndices = new Set<number>(dataMut?.usedIndices ?? []);
+  const opacityStmts: string[] = [];
+  if (dataConds) {
+    for (let i = 0; i < dataRules.length; i++) {
+      const rule = dataRules[i]!;
+      const op = rule.props ? readNumber(rule.props, "opacity", "Svg") : undefined;
+      if (op !== undefined) {
+        opacityStmts.push(`if ${dataConds.vars[i]} { __draki_op = ${formatFloat(op)}; }`);
+        usedDataIndices.add(i);
+      }
+    }
+  }
+
+  if (hasDataColor && dataMut) {
+    const needsIsDark = dataMut.needsIsDark || (Boolean(darkColor) && !colorTransition);
+    const baseNeedsTheme = !color && !colorTransition;
+    const needsTheme = needsIsDark || baseNeedsTheme;
+    const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
+    const lines: string[] = [];
+    if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
+    if (colorTransition && color && darkColor) {
+      lines.push(
+        `let mut style = iced::widget::svg::Style { color: Some(draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t)) };`,
+      );
+    } else if (darkColor) {
+      const lightExpr = color ? emitColor(color) : "theme.palette().text";
+      lines.push(
+        `let mut style = iced::widget::svg::Style { color: Some(if is_dark { ${emitColor(darkColor)} } else { ${lightExpr} }) };`,
+      );
+    } else if (color) {
+      lines.push(`let mut style = iced::widget::svg::Style { color: Some(${emitColor(color)}) };`);
+    } else {
+      lines.push("let mut style = iced::widget::svg::Style { color: Some(theme.palette().text) };");
+    }
+    lines.push(...dataMut.stmts);
+    lines.push("style");
+    expr += `.style(move |${themeParam}, _status| { ${lines.join(" ")} })`;
+  } else if (colorTransition && color && darkColor) {
+    expr += `.style(move |_theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t)) })`;
+  } else if (darkColor) {
+    const lightExpr = color ? emitColor(color) : "theme.palette().text";
+    expr += `.style(|theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(if theme.extended_palette().is_dark { ${emitColor(darkColor)} } else { ${lightExpr} }) })`;
+  } else if (color) {
+    expr += `.style(|_theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(${emitColor(color)}) })`;
+  } else {
+    expr += `.style(|theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(theme.palette().text) })`;
+  }
+
+  const animate = readString(node.props, "animate", "Svg");
+  if (animate === "spin") {
+    expr += `.rotation(iced::Rotation::Floating(iced::Radians(anim.spin_radians())))`;
+  }
+
+  const baseOpacity = readNumber(node.props, "opacity", "Svg");
+  if (opacityStmts.length > 0) {
+    const opExpr = animate === "pulse" ? "__draki_op * anim.pulse()" : "__draki_op";
+    expr += `.opacity(${opExpr})`;
+    const activeLets = dataConds!.lets.filter((_, idx) => usedDataIndices.has(idx));
+    return `{ ${activeLets.join(" ")} let mut __draki_op: f32 = ${formatFloat(baseOpacity ?? 1)}; ${opacityStmts.join(" ")} ${expr} }`;
+  }
+  if (animate === "pulse") {
+    const factor =
+      baseOpacity !== undefined && baseOpacity !== 1
+        ? `${formatFloat(baseOpacity)} * anim.pulse()`
+        : "anim.pulse()";
+    expr += `.opacity(${factor})`;
+  } else if (baseOpacity !== undefined && baseOpacity !== 1) {
+    expr += `.opacity(${formatFloat(baseOpacity)})`;
+  }
+
+  return dataConds && usedDataIndices.size > 0
+    ? wrapWithDataConds(expr, dataConds.lets, usedDataIndices)
+    : expr;
+}
+
+function internMotionCurve(samples: number[], ctx: EmitViewContext): string {
+  const key = samples.map((n) => formatFloat(n)).join(", ");
+  if (!ctx.motionCurves) return `&[${key}]`;
+  const existing = ctx.motionCurves.get(key);
+  if (existing) return `&${existing}`;
+  const name = `MOTION_CURVE_${ctx.motionCurves.size}`;
+  ctx.motionCurves.set(key, name);
+  return `&${name}`;
+}
+
+function emitMotionPose(pose: ResolvedMotionPose): string {
+  return `draki_iced_core::motion::DrakiMotionPose { x: ${formatFloat(pose.x)}, y: ${formatFloat(pose.y)}, scale: ${formatFloat(pose.scale)} }`;
+}
+
+function internMotionTrack(poses: ResolvedMotionPose[], ctx: EmitViewContext): string {
+  const key = poses.map((p) => emitMotionPose(p)).join(", ");
+  if (!ctx.motionTracks) return `&[${key}]`;
+  const existing = ctx.motionTracks.get(key);
+  if (existing) return `&${existing}`;
+  const name = `MOTION_TRACK_${ctx.motionTracks.size}`;
+  ctx.motionTracks.set(key, name);
+  return `&${name}`;
+}
+
+export function emitMotion(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const spec = node.props.motion;
+  if (!spec || spec.kind !== "motion") {
+    throw new StaticEvalError(`<Motion> missing compiled motion specification.`);
+  }
+  const child = emitSingleOrColumnChildren(node.children, "Motion", ctx, emitNode);
+  if (spec.orchestrator_only) return child;
+
+  const curveRef = internMotionCurve(spec.curve, ctx);
+  const keyframesExpr = spec.keyframes ? `Some(${internMotionTrack(spec.keyframes, ctx)})` : "None";
+  const whileHoverExpr = spec.while_hover ? `Some(${emitMotionPose(spec.while_hover)})` : "None";
+  const whileTapExpr = spec.while_tap ? `Some(${emitMotionPose(spec.while_tap)})` : "None";
+  const activeWhenExpr = node.props.when ? emitBoolExpr(node.props.when, ctx, "when") : "true";
+
+  const configExpr = `draki_iced_core::motion::DrakiMotionConfig { initial: ${emitMotionPose(spec.initial)}, animate: ${emitMotionPose(spec.animate)}, while_hover: ${whileHoverExpr}, while_tap: ${whileTapExpr}, duration: ${formatFloat(spec.duration)}, delay: ${formatFloat(spec.delay)}, repeat: ${spec.repeat}, reverse: ${spec.repeat_type === "reverse"}, curve: ${curveRef}, keyframes: ${keyframesExpr} }`;
+  return `draki_iced_core::motion::DrakiMotion::new(${child}, ${configExpr}, ${activeWhenExpr})`;
+}
+
+export function emitImage(node: IrNode, ctx: EmitViewContext): string {
+  const srcProp = node.props.src;
+  const handleProp = node.props.handle;
+  let handleExpr: string;
+  if (srcProp?.kind === "image_asset") {
+    handleExpr = internImage(srcProp.file_name, ctx);
+  } else if (handleProp?.kind === "state") {
+    handleExpr = `${statePathExpr(handleProp.path, ctx, handleProp.source)}.clone()`;
+  } else {
+    throw new StaticEvalError(
+      `<Image> requires either a static "src" image path/localImage() or a "handle" state binding.`,
+    );
+  }
+
+  let expr = `iced::widget::image(${handleExpr})`;
+  const width = readLength(node.props, "width", "Image");
+  if (width) expr += `.width(${emitLength(width)})`;
+  const height = readLength(node.props, "height", "Image");
+  if (height) expr += `.height(${emitLength(height)})`;
+
+  const fit = readString(node.props, "content_fit", "Image");
+  if (fit) {
+    const fitMap: Record<string, string> = {
+      contain: "Contain",
+      cover: "Cover",
+      fill: "Fill",
+      none: "None",
+      "scale-down": "ScaleDown",
+    };
+    expr += `.content_fit(iced::ContentFit::${fitMap[fit] ?? "Contain"})`;
+  }
+
+  const opacity = readNumber(node.props, "opacity", "Image");
+  if (opacity !== undefined && opacity !== 1) expr += `.opacity(${formatFloat(opacity)})`;
+  const scale = readNumber(node.props, "scale", "Image");
+  if (scale !== undefined) expr += `.scale(${formatFloat(scale)})`;
+  return expr;
+}

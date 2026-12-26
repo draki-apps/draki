@@ -1,0 +1,374 @@
+import type { IrMotionSpec, PrimitiveTag, RawHNode } from "./base.ts";
+import type { IrChartSpec } from "./chart.ts";
+import type { ExprBinding, IrExpr, LoopIndexBinding, StateSource } from "./expr.ts";
+import type { IrLottieAssetValue } from "./lottie.ts";
+
+export interface StateBinding {
+  kind: "state";
+  path: string[];
+  source?: StateSource;
+}
+
+export interface LoopItemBinding {
+  kind: "loop_item";
+  varName: string;
+  path: string[];
+}
+
+export interface ParamBinding {
+  kind: "param";
+  name: string;
+}
+
+export interface RoutePathnameBinding {
+  kind: "route_pathname";
+}
+
+export interface RouteHashBinding {
+  kind: "route_hash";
+}
+
+export interface RouteQueryBinding {
+  kind: "route_query";
+  key: string;
+}
+
+export interface RouteQueryHasBinding {
+  kind: "route_query_has";
+  key: string;
+}
+
+export interface RouteIsBinding {
+  kind: "route_is";
+  href: string;
+}
+
+export interface RouteStartsWithBinding {
+  kind: "route_starts_with";
+  prefix: string;
+}
+
+export interface RouteCanGoBackBinding {
+  kind: "route_can_go_back";
+}
+
+export interface RouteCanGoForwardBinding {
+  kind: "route_can_go_forward";
+}
+
+export interface ThemeIsDarkBinding {
+  kind: "theme_is_dark";
+}
+
+export interface ThemeIsLightBinding {
+  kind: "theme_is_light";
+}
+
+export interface ThemeIsSystemBinding {
+  kind: "theme_is_system";
+}
+
+export interface ThemeNameBinding {
+  kind: "theme_name";
+}
+
+export interface ThemeActionBinding {
+  kind: "theme_action";
+  action: "toggle" | "set_light" | "set_dark" | "set_system";
+}
+
+export type RouteExprBinding =
+  | RoutePathnameBinding
+  | RouteHashBinding
+  | RouteQueryBinding
+  | RouteQueryHasBinding
+  | RouteIsBinding
+  | RouteStartsWithBinding
+  | RouteCanGoBackBinding
+  | RouteCanGoForwardBinding;
+
+export type ThemeExprBinding =
+  | ThemeIsDarkBinding
+  | ThemeIsLightBinding
+  | ThemeIsSystemBinding
+  | ThemeNameBinding
+  | ThemeActionBinding;
+
+export type LocalStateDecl =
+  | { id: string; kind: "bool"; initial: boolean }
+  | { id: string; kind: "int"; initial: number }
+  | { id: string; kind: "float"; initial: number }
+  | { id: string; kind: "string"; initial: string }
+  | { id: string; kind: "string_list"; initial: string[] }
+  | { id: string; kind: "markdown_items"; source: string }
+  | { id: string; kind: "qr_data"; payload: string }
+  | { id: string; kind: "text_editor"; initial: string }
+  | { id: string; kind: "combo_box"; options: string[] }
+  | {
+      id: string;
+      kind: "pane_grid";
+      axis: "horizontal" | "vertical";
+      ratio: number;
+      paneCount: number;
+    };
+
+export type EffectArgExpr =
+  | { kind: "string"; value: string }
+  | { kind: "number"; value: number }
+  | { kind: "boolean"; value: boolean }
+  | { kind: "state"; field: string }
+  | { kind: "param"; name: string }
+  | { kind: "route_pathname" };
+
+export type LocalStateOp =
+  | { op: "set_bool"; field: string; value: boolean }
+  | { op: "toggle"; field: string }
+  | { op: "set_number"; field: string; value: number }
+  | { op: "inc"; field: string; by: number }
+  | { op: "dec"; field: string; by: number }
+  | { op: "set_string"; field: string; value: string }
+  | { op: "cycle_string"; field: string; options: string[] }
+  | { op: "push_literal"; field: string; value: string }
+  | {
+      op: "push_from";
+      field: string;
+      source_field: string;
+      trim: boolean;
+      skip_empty: boolean;
+    }
+  | { op: "clear_list"; field: string }
+  | { op: "remove_at"; field: string; index_var?: string; index_literal?: number }
+  | { op: "clear_string"; field: string }
+  | { op: "clipboard_write"; value: EffectArgExpr }
+  | { op: "clipboard_read"; target_field: string }
+  | { op: "widget_focus"; target_id: string }
+  | { op: "widget_focus_next" }
+  | { op: "widget_focus_previous" }
+  | { op: "widget_snap_to_end"; target_id: string };
+
+export interface LocalActionBinding {
+  kind: "local_action";
+  ops: LocalStateOp[];
+}
+
+export interface LocalSetterBinding {
+  kind: "local_setter";
+  field: string;
+  valueKind: "bool" | "number" | "string" | "string_list";
+  formatTemplate?: string;
+}
+
+export interface LocalWidgetActionBinding {
+  kind: "local_widget_action";
+  field: string;
+  widgetKind: "text_editor" | "pane_grid_resize" | "pane_grid_drag";
+  syncMarkdownField?: string;
+  dirtyField?: string;
+}
+
+export interface ContractActionBinding {
+  kind: "contract_action";
+  /** PascalCase variant name on the generated Rust Message enum (e.g. "OpenFilteredFile"). */
+  variant: string;
+  /** Bound arguments passed at the TSX call site (literals, loop_index, state, etc.). */
+  args?: IrExpr[];
+  /** True when the handler is passed directly as a payload receiver (`onChange={actions.setQuery}`). */
+  acceptsPayload?: boolean;
+  /** When single arg is a `#[draki_enum]`, records the Rust enum type name (e.g. "ViewMode"). */
+  enumType?: string;
+}
+
+export interface CombinedActionBinding {
+  kind: "combined_action";
+  actions: Array<ContractActionBinding | LocalActionBinding>;
+}
+
+export interface IrDataStyleRule {
+  /** Data attribute suffix (e.g. "active" for `data-active`). */
+  attr: string;
+  /** Optional equality value for `data-[attr=value]:...`; omitted for boolean presence `data-[attr]:...`. */
+  value?: string;
+  /** Lowered dynamic binding from the element's `data-<attr>` prop. */
+  cond: IrValue;
+  props?: Record<string, IrValue>;
+  states?: Partial<Record<InteractionState, Record<string, IrValue>>>;
+  dark_props?: Record<string, IrValue>;
+  dark_states?: Partial<Record<InteractionState, Record<string, IrValue>>>;
+}
+
+export interface IrTableColumn {
+  header_text?: string;
+  header_node?: IrNode;
+  cell?: IrNode;
+  static_cells?: IrNode[];
+  width?: Extract<IrValue, { kind: "length" }>;
+  align_x?: import("./base.ts").Alignment;
+  align_y?: import("./base.ts").Alignment;
+}
+
+export interface IrTableSpec {
+  kind: "table_spec";
+  rows_state?: string[];
+  static_row_count?: number;
+  columns: IrTableColumn[];
+}
+
+export interface IrPaneGridSpec {
+  kind: "pane_grid_spec";
+  panes: Array<{ title?: string; body: IrNode }>;
+}
+
+export type DrakiBinding =
+  | StateBinding
+  | LoopItemBinding
+  | LoopIndexBinding
+  | ExprBinding
+  | ParamBinding
+  | RouteExprBinding
+  | ThemeExprBinding
+  | LocalActionBinding
+  | LocalSetterBinding
+  | LocalWidgetActionBinding
+  | ContractActionBinding
+  | CombinedActionBinding;
+
+export type IrValue =
+  | { kind: "string"; value: string }
+  | { kind: "string_list"; values: string[] }
+  | { kind: "number"; value: number }
+  | { kind: "boolean"; value: boolean }
+  | { kind: "color"; r: number; g: number; b: number; a?: number }
+  | { kind: "gradient"; angle_deg: number; stops: import("./base.ts").IrGradientStop[] }
+  | { kind: "image_asset"; file_name: string }
+  | { kind: "length"; mode: "fill" | "shrink" }
+  | { kind: "length"; mode: "fixed"; value: number }
+  | { kind: "length"; mode: "portion"; value: number }
+  | {
+      kind: "padding";
+      top: number;
+      right: number;
+      bottom: number;
+      left: number;
+    }
+  | {
+      kind: "radius";
+      top_left: number;
+      top_right: number;
+      bottom_right: number;
+      bottom_left: number;
+    }
+  | {
+      kind: "shadow";
+      r: number;
+      g: number;
+      b: number;
+      a: number;
+      offset_x: number;
+      offset_y: number;
+      blur_radius: number;
+    }
+  | { kind: "state"; path: string[]; source?: StateSource }
+  | { kind: "loop_item"; var_name: string; path: string[] }
+  | { kind: "loop_index"; var_name: string }
+  | { kind: "expr"; expr: IrExpr }
+  | { kind: "param"; name: string }
+  | { kind: "route_pathname" }
+  | { kind: "route_hash" }
+  | { kind: "route_query"; key: string }
+  | { kind: "route_query_has"; key: string }
+  | { kind: "route_is"; href: string }
+  | { kind: "route_starts_with"; prefix: string }
+  | { kind: "route_can_go_back" }
+  | { kind: "route_can_go_forward" }
+  | { kind: "theme_is_dark" }
+  | { kind: "theme_is_light" }
+  | { kind: "theme_is_system" }
+  | { kind: "theme_name" }
+  | { kind: "theme_action"; action: "toggle" | "set_light" | "set_dark" | "set_system" }
+  | LocalActionBinding
+  | LocalSetterBinding
+  | LocalWidgetActionBinding
+  | ContractActionBinding
+  | CombinedActionBinding
+  | IrMotionSpec
+  | IrTableSpec
+  | IrPaneGridSpec
+  | IrChartSpec
+  | IrLottieAssetValue
+  | { kind: "node"; node: IrNode };
+
+export type IrChild =
+  | { kind: "node"; node: IrNode }
+  | { kind: "text"; value: string }
+  | { kind: "state"; path: string[]; source?: StateSource }
+  | { kind: "loop_item"; var_name: string; path: string[] }
+  | { kind: "loop_index"; var_name: string }
+  | { kind: "expr"; expr: IrExpr }
+  | { kind: "param"; name: string }
+  | { kind: "route_pathname" }
+  | { kind: "route_hash" }
+  | { kind: "route_query"; key: string }
+  | { kind: "theme_name" };
+
+export type InteractionState = "hovered" | "pressed" | "disabled";
+
+export interface DarkStyleOverrides {
+  props?: Record<string, IrValue>;
+  states?: Partial<Record<InteractionState, Record<string, IrValue>>>;
+}
+
+export interface IrNode {
+  tag: PrimitiveTag;
+  props: Record<string, IrValue>;
+  states?: Partial<Record<InteractionState, Record<string, IrValue>>>;
+  dark?: DarkStyleOverrides;
+  data_styles?: IrDataStyleRule[];
+  children: IrChild[];
+}
+
+export interface IrDocument {
+  version: 1;
+  kind: "page" | "layout";
+  source: string;
+  local_states?: LocalStateDecl[];
+  window_title?: IrChild[];
+  root: IrNode;
+}
+
+export type SymbolicParams<
+  TParams extends Record<string, string> = Record<string, never>,
+> = {
+  readonly [K in keyof TParams]: string;
+};
+
+export interface SymbolicSearchParams {
+  get(key: string): string;
+  has(key: string): boolean;
+}
+
+export interface SymbolicRoute {
+  readonly pathname: string;
+  readonly hash: string;
+  readonly canGoBack: boolean;
+  readonly canGoForward: boolean;
+  is(href: string): boolean;
+  startsWith(prefix: string): boolean;
+}
+
+export interface SymbolicTheme {
+  readonly isDark: boolean;
+  readonly isLight: boolean;
+  readonly isSystem: boolean;
+  readonly current: string;
+  readonly toggle: ThemeActionBinding;
+  readonly setLight: ThemeActionBinding;
+  readonly setDark: ThemeActionBinding;
+  readonly setSystem: ThemeActionBinding;
+  set(mode: "light" | "dark" | "system"): ThemeActionBinding;
+}
+
+export type LayoutProps<
+  TSlots extends Record<string, RawHNode> = Record<never, RawHNode>,
+> = {
+  children: RawHNode;
+} & TSlots;

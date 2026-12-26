@@ -1,0 +1,391 @@
+import { isRawFragment, isRawHNode } from "./guard/source_guard.ts";
+import { extractBinding } from "./proxy.ts";
+import { isReactElementLike, tryLowerReactIconElement } from "./svg.ts";
+import {
+  StaticEvalError,
+  DRAKI_BINDING_SYMBOL,
+  DRAKI_HNODE_SYMBOL,
+  type IrExpr,
+  type PrimitiveSpec,
+  type RawFragment,
+  type RawHNode,
+  type DrakiBinding,
+  type DrakiChild,
+} from "./types.ts";
+
+export const DRAKI_EXPR_KIND_SYMBOL = Symbol.for("draki.expr-kind");
+
+export type ListElemKind = "str" | "num" | "bool";
+export type ExprSource = DrakiBinding | IrExpr;
+
+export type BoolInput = boolean | BoolExpr;
+export type StrInput<T extends string = string> = T | StrExpr<T> | StrExpr<string>;
+export type NumInput = number | NumExpr;
+export type ListInput<T> = readonly T[] | ListExpr<T>;
+
+export type ExprOf<T> = [T] extends [boolean]
+  ? BoolExpr
+  : [T] extends [string]
+    ? StrExpr<T>
+    : [T] extends [number]
+      ? NumExpr
+      : [T] extends [readonly (infer U)[]]
+        ? ListExpr<U>
+        : StrExpr;
+
+export type UnwrapExpr<E> = E extends BoolExpr | boolean
+  ? boolean
+  : E extends NumExpr | number
+    ? number
+    : E extends StrExpr<infer S>
+      ? S
+      : E extends string
+        ? string
+        : string;
+
+export interface BoolExpr {
+  readonly [DRAKI_BINDING_SYMBOL]: DrakiBinding;
+  readonly [DRAKI_EXPR_KIND_SYMBOL]: "bool";
+  not(): BoolExpr;
+  and(other: BoolInput): BoolExpr;
+  or(other: BoolInput): BoolExpr;
+  select(whenTrue: StrInput, whenFalse: StrInput): StrExpr;
+  branch(whenTrue: DrakiChild, whenFalse?: DrakiChild): RawHNode | null;
+}
+
+export interface StrExpr<T extends string = string> {
+  readonly [DRAKI_BINDING_SYMBOL]: DrakiBinding;
+  readonly [DRAKI_EXPR_KIND_SYMBOL]: "str";
+  readonly __strBrand?: T;
+  eq(other: StrInput<T>): BoolExpr;
+  ne(other: StrInput<T>): BoolExpr;
+  contains(needle: StrInput): BoolExpr;
+  containsCi(needle: StrInput): BoolExpr;
+  toLower(): StrExpr;
+  toUpper(): StrExpr;
+  trim(): StrExpr;
+  isEmpty(): BoolExpr;
+  len(): NumExpr;
+  concat(other: StrInput): StrExpr;
+}
+
+export interface NumExpr {
+  readonly [DRAKI_BINDING_SYMBOL]: DrakiBinding;
+  readonly [DRAKI_EXPR_KIND_SYMBOL]: "num";
+  eq(other: NumInput): BoolExpr;
+  ne(other: NumInput): BoolExpr;
+  gt(other: NumInput): BoolExpr;
+  gte(other: NumInput): BoolExpr;
+  lt(other: NumInput): BoolExpr;
+  lte(other: NumInput): BoolExpr;
+  format(suffix?: StrInput): StrExpr;
+  wrapText(prefix: StrInput, suffix: StrInput): StrExpr;
+}
+
+export interface ListExpr<T = string> {
+  readonly [DRAKI_BINDING_SYMBOL]: DrakiBinding;
+  readonly [DRAKI_EXPR_KIND_SYMBOL]: "list";
+  readonly __listBrand?: T;
+  filter(pred: (item: ExprOf<T>) => BoolInput): ListExpr<T>;
+  map<R extends BoolInput | StrInput | NumInput>(
+    fn: (item: ExprOf<T>) => R,
+  ): ListExpr<UnwrapExpr<R>>;
+  find(pred: (item: ExprOf<T>) => BoolInput): OptionExpr<T>;
+  any(pred: (item: ExprOf<T>) => BoolInput): BoolExpr;
+  all(pred: (item: ExprOf<T>) => BoolInput): BoolExpr;
+  count(pred: (item: ExprOf<T>) => BoolInput): NumExpr;
+  reverse(): ListExpr<T>;
+  len(): NumExpr;
+  isEmpty(): BoolExpr;
+  get(idx: NumInput): OptionExpr<T>;
+  each(render: (item: ExprOf<T>, idx: NumExpr) => RawHNode | RawFragment): RawHNode;
+}
+
+export interface OptionExpr<T = string> {
+  readonly [DRAKI_BINDING_SYMBOL]: DrakiBinding;
+  readonly [DRAKI_EXPR_KIND_SYMBOL]: "option";
+  readonly __optionBrand?: T;
+  isSome(): BoolExpr;
+  isNone(): BoolExpr;
+  unwrapOr(fallback: StrInput): StrExpr;
+  eq(other: StrInput): BoolExpr;
+}
+
+const SHOW_SPEC: PrimitiveSpec = { tag: "Show", allowedProps: new Set(["when", "fallback"]) };
+const FOR_SPEC: PrimitiveSpec = { tag: "For", allowedProps: new Set(["each"]) };
+const DIRECT_BINDINGS = new Set([
+  "param",
+  "route_pathname",
+  "route_hash",
+  "route_query",
+  "route_query_has",
+  "route_is",
+  "route_starts_with",
+  "route_can_go_back",
+  "route_can_go_forward",
+  "theme_is_dark",
+  "theme_is_light",
+  "theme_is_system",
+  "theme_name",
+]);
+
+let lambdaVarCounter = 0;
+const nextLambdaVar = () => `__u${lambdaVarCounter++}`;
+const isEmptyBranch = (v: unknown) => v === null || v === undefined || v === false;
+
+function makeRawNode(
+  tag: string,
+  spec: PrimitiveSpec,
+  rawProps: Record<string, unknown>,
+  rawChildren: unknown[],
+): RawHNode {
+  return { [DRAKI_HNODE_SYMBOL]: true, tag, spec, rawProps, rawChildren };
+}
+
+function toSingleFallbackNode(val: unknown): RawHNode {
+  if (isRawHNode(val)) return val;
+  if (isReactElementLike(val)) {
+    const lowered = tryLowerReactIconElement(val);
+    if (lowered) return lowered;
+  }
+  if (isRawFragment(val)) {
+    const nonEmpty = val.children.filter((c) => !isEmptyBranch(c));
+    if (nonEmpty.length === 1) return toSingleFallbackNode(nonEmpty[0]);
+  }
+  throw new StaticEvalError(
+    `BoolExpr.branch() fallback must evaluate to a single widget node (or null/undefined/false). Wrap multiple nodes in a <Column> or <Container>.`,
+  );
+}
+
+function normalizeBinding(src: ExprSource): DrakiBinding {
+  if (src.kind === "expr" || src.kind === "state") return src;
+  if (src.kind === "loop_item") {
+    return "varName" in src ? src : { kind: "loop_item", varName: src.var_name, path: src.path };
+  }
+  if (src.kind === "loop_index") {
+    return "varName" in src ? src : { kind: "loop_index", varName: src.var_name };
+  }
+  if (DIRECT_BINDINGS.has(src.kind)) return src as DrakiBinding;
+  return { kind: "expr", expr: src as IrExpr };
+}
+
+function attachCoercionGuard<T extends object>(obj: T, label: string): T {
+  const fail = () => {
+    throw new StaticEvalError(
+      `Illegal compile-time JS coercion on symbolic ${label} expression. Use fluent methods (.eq(), .and(), .select(), .format(), .concat()) or pass directly to JSX.`,
+    );
+  };
+  Object.defineProperties(obj, {
+    [Symbol.toPrimitive]: { value: fail, enumerable: false },
+    valueOf: { value: fail, enumerable: false },
+    toString: { value: fail, enumerable: false },
+  });
+  return Object.freeze(obj);
+}
+
+function opCall(op: string, args: readonly unknown[], isList?: boolean): IrExpr {
+  return {
+    kind: "op_call",
+    op,
+    args: args.map((a) => toIrExpr(a)),
+    ...(isList ? { is_list: true } : {}),
+  };
+}
+
+export function toIrExpr(value: unknown): IrExpr {
+  if (typeof value === "boolean") return { kind: "literal_bool", value };
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return { kind: "literal_number", value };
+  }
+  if (typeof value === "string") return { kind: "literal_string", value };
+
+  const binding = extractBinding(value);
+  if (!binding) {
+    throw new StaticEvalError(
+      `Unsupported operand in symbolic expression: expected literal or symbolic state/route/theme/param value.`,
+    );
+  }
+  switch (binding.kind) {
+    case "expr":
+      return binding.expr;
+    case "state":
+      return {
+        kind: "state",
+        path: binding.path,
+        ...(binding.source ? { source: binding.source } : {}),
+      };
+    case "loop_item":
+      return { kind: "loop_item", var_name: binding.varName, path: binding.path };
+    case "loop_index":
+      return { kind: "loop_index", var_name: binding.varName };
+    case "param":
+      return { kind: "param", name: binding.name };
+    case "route_pathname":
+    case "route_hash":
+    case "route_query":
+    case "route_query_has":
+    case "route_is":
+    case "route_starts_with":
+    case "route_can_go_back":
+    case "route_can_go_forward":
+    case "theme_is_dark":
+    case "theme_is_light":
+    case "theme_is_system":
+    case "theme_name":
+      return binding;
+    default:
+      throw new StaticEvalError(
+        `Binding kind "${binding.kind}" cannot be used inside a symbolic expression.`,
+      );
+  }
+}
+
+function makeElemExpr(src: ExprSource, elemKind: ListElemKind): BoolExpr | NumExpr | StrExpr {
+  if (elemKind === "bool") return makeBoolExpr(src);
+  if (elemKind === "num") return makeNumExpr(src);
+  return makeStrExpr(src);
+}
+
+function inferElemKind(value: unknown): ListElemKind {
+  if (typeof value === "boolean") return "bool";
+  if (typeof value === "number") return "num";
+  if (typeof value === "object" && value !== null) {
+    const k = (value as Record<symbol, unknown>)[DRAKI_EXPR_KIND_SYMBOL];
+    if (k === "bool" || k === "num") return k;
+  }
+  return "str";
+}
+
+export function makeBoolExpr(source: ExprSource): BoolExpr {
+  const binding = normalizeBinding(source);
+  const self: BoolExpr = {
+    [DRAKI_BINDING_SYMBOL]: binding,
+    [DRAKI_EXPR_KIND_SYMBOL]: "bool",
+    not: () => makeBoolExpr(opCall("not", [self])),
+    and: (other) => makeBoolExpr(opCall("and", [self, other])),
+    or: (other) => makeBoolExpr(opCall("or", [self, other])),
+    select: (whenTrue, whenFalse) => makeStrExpr(opCall("select_str", [self, whenTrue, whenFalse])),
+    branch(whenTrue, whenFalse) {
+      const trueEmpty = isEmptyBranch(whenTrue);
+      const falseEmpty = isEmptyBranch(whenFalse);
+      if (trueEmpty && falseEmpty) return null;
+      if (falseEmpty) {
+        return makeRawNode("Show", SHOW_SPEC, { when: self }, Array.isArray(whenTrue) ? whenTrue : [whenTrue]);
+      }
+      if (trueEmpty) {
+        return makeRawNode("Show", SHOW_SPEC, { when: self.not() }, Array.isArray(whenFalse) ? whenFalse : [whenFalse]);
+      }
+      return makeRawNode(
+        "Show",
+        SHOW_SPEC,
+        { when: self, fallback: toSingleFallbackNode(whenFalse) },
+        Array.isArray(whenTrue) ? whenTrue : [whenTrue],
+      );
+    },
+  };
+  return attachCoercionGuard(self, "BoolExpr");
+}
+
+export function makeStrExpr<T extends string = string>(source: ExprSource): StrExpr<T> {
+  const binding = normalizeBinding(source);
+  const self: StrExpr<T> = {
+    [DRAKI_BINDING_SYMBOL]: binding,
+    [DRAKI_EXPR_KIND_SYMBOL]: "str",
+    eq: (other) => makeBoolExpr(opCall("str_eq", [self, other])),
+    ne: (other) => makeBoolExpr(opCall("str_ne", [self, other])),
+    contains: (needle) => makeBoolExpr(opCall("str_contains", [self, needle])),
+    containsCi: (needle) => makeBoolExpr(opCall("str_contains_ci", [self, needle])),
+    toLower: () => makeStrExpr(opCall("str_to_lower", [self])),
+    toUpper: () => makeStrExpr(opCall("str_to_upper", [self])),
+    trim: () => makeStrExpr(opCall("str_trim", [self])),
+    isEmpty: () => makeBoolExpr(opCall("str_is_empty", [self])),
+    len: () => makeNumExpr(opCall("str_len", [self])),
+    concat: (other) => makeStrExpr(opCall("str_concat", [self, other])),
+  };
+  return attachCoercionGuard(self, "StrExpr");
+}
+
+export function makeNumExpr(source: ExprSource): NumExpr {
+  const binding = normalizeBinding(source);
+  const self: NumExpr = {
+    [DRAKI_BINDING_SYMBOL]: binding,
+    [DRAKI_EXPR_KIND_SYMBOL]: "num",
+    eq: (other) => makeBoolExpr(opCall("num_eq", [self, other])),
+    ne: (other) => makeBoolExpr(opCall("num_ne", [self, other])),
+    gt: (other) => makeBoolExpr(opCall("num_gt", [self, other])),
+    gte: (other) => makeBoolExpr(opCall("num_gte", [self, other])),
+    lt: (other) => makeBoolExpr(opCall("num_lt", [self, other])),
+    lte: (other) => makeBoolExpr(opCall("num_lte", [self, other])),
+    format: (suffix = "") => makeStrExpr(opCall("num_fmt", [self, suffix])),
+    wrapText: (prefix, suffix) => makeStrExpr(opCall("str_fmt", [prefix, self, suffix])),
+  };
+  return attachCoercionGuard(self, "NumExpr");
+}
+
+export function makeOptionExpr<T = string>(source: ExprSource): OptionExpr<T> {
+  const binding = normalizeBinding(source);
+  const self: OptionExpr<T> = {
+    [DRAKI_BINDING_SYMBOL]: binding,
+    [DRAKI_EXPR_KIND_SYMBOL]: "option",
+    isSome: () => makeBoolExpr(opCall("is_some", [self])),
+    isNone: () => makeBoolExpr(opCall("is_none", [self])),
+    unwrapOr: (fallback) => makeStrExpr(opCall("unwrap_or_str", [self, fallback])),
+    eq: (other) => makeBoolExpr(opCall("opt_str_eq", [self, other])),
+  };
+  return attachCoercionGuard(self, "OptionExpr");
+}
+
+export function makeListExpr<T = string>(
+  source: ExprSource,
+  elemKind: ListElemKind = "str",
+): ListExpr<T> {
+  const binding = normalizeBinding(source);
+  const buildLambda = (fn: (item: ExprOf<T>) => unknown): { lambda: IrExpr; result: unknown } => {
+    const v = nextLambdaVar();
+    const result = fn(makeElemExpr({ kind: "op_var", name: v }, elemKind) as ExprOf<T>);
+    return { lambda: { kind: "op_lambda", params: [v], body: toIrExpr(result) }, result };
+  };
+
+  const self: ListExpr<T> = {
+    [DRAKI_BINDING_SYMBOL]: binding,
+    [DRAKI_EXPR_KIND_SYMBOL]: "list",
+    filter(pred) {
+      const { lambda } = buildLambda(pred);
+      return makeListExpr<T>(
+        { kind: "op_call", op: "filter", args: [toIrExpr(self), lambda], is_list: true },
+        elemKind,
+      );
+    },
+    map<R extends BoolInput | StrInput | NumInput>(fn: (item: ExprOf<T>) => R) {
+      const { lambda, result } = buildLambda(fn);
+      return makeListExpr<UnwrapExpr<R>>(
+        { kind: "op_call", op: "map", args: [toIrExpr(self), lambda], is_list: true },
+        inferElemKind(result),
+      );
+    },
+    find: (pred) => makeOptionExpr<T>({ kind: "op_call", op: "find", args: [toIrExpr(self), buildLambda(pred).lambda] }),
+    any: (pred) => makeBoolExpr({ kind: "op_call", op: "any", args: [toIrExpr(self), buildLambda(pred).lambda] }),
+    all: (pred) => makeBoolExpr({ kind: "op_call", op: "all", args: [toIrExpr(self), buildLambda(pred).lambda] }),
+    count: (pred) => makeNumExpr({ kind: "op_call", op: "count", args: [toIrExpr(self), buildLambda(pred).lambda] }),
+    reverse: () => makeListExpr<T>(opCall("reverse", [self], true), elemKind),
+    len: () => makeNumExpr(opCall("len", [self])),
+    isEmpty: () => makeBoolExpr(opCall("is_empty", [self])),
+    get: (idx) => makeOptionExpr<T>(opCall("get", [self, idx])),
+    each(render) {
+      return makeRawNode("For", FOR_SPEC, { each: self }, [
+        (rawItem: unknown, rawIdx: number) => {
+          const itemBinding = extractBinding(rawItem);
+          const idxBinding = extractBinding(rawIdx);
+          const itemExpr = itemBinding
+            ? (makeElemExpr(itemBinding, elemKind) as ExprOf<T>)
+            : (rawItem as ExprOf<T>);
+          const idxExpr = idxBinding
+            ? makeNumExpr(idxBinding)
+            : makeNumExpr({ kind: "literal_number", value: rawIdx });
+          return render(itemExpr, idxExpr);
+        },
+      ]);
+    },
+  };
+  return attachCoercionGuard(self, "ListExpr");
+}

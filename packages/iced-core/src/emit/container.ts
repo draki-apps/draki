@@ -1,0 +1,273 @@
+import type { IrNode, IrValue } from "@draki/core";
+import {
+  hasColorTransition,
+  isPulseAnimated,
+  type EmitViewContext,
+  type NodeEmitter,
+} from "./context.ts";
+import {
+  emitContainerDataStyleMutations,
+  emitDataStyleConds,
+  wrapWithDataConds,
+} from "./data_style.ts";
+import {
+  diffDarkProps,
+  emitBackgroundExpr,
+  emitBorder,
+  emitColor,
+  emitHorizontalAlign,
+  emitLength,
+  emitPadding,
+  emitRadius,
+  emitShadow,
+  emitVerticalAlign,
+  formatFloat,
+  readBool,
+  readColor,
+  readGradient,
+  readLength,
+  readNumber,
+  readPadding,
+  readRadius,
+  readShadow,
+  readString,
+} from "./primitives.ts";
+import { emitSingleOrColumnChildren } from "./widgets_basic.ts";
+
+function emitContainerStyleStruct(
+  props: Record<string, IrValue>,
+  fallback: string,
+  borderFallback: string,
+): string | null {
+  const textColor = readColor(props, "color", "Container");
+  const bg = readColor(props, "bg", "Container");
+  const gradient = readGradient(props, "gradient", "Container");
+  const borderColor = readColor(props, "border_color", "Container");
+  const borderWidth = readNumber(props, "border_width", "Container");
+  const radius = readRadius(props, "radius", "Container");
+  const shadow = readShadow(props, "shadow", "Container");
+
+  const fields: string[] = [];
+  if (textColor) fields.push(`text_color: Some(${emitColor(textColor)})`);
+  const bgExpr = emitBackgroundExpr(bg, gradient);
+  if (bgExpr) fields.push(`background: Some(${bgExpr})`);
+  if (borderColor || borderWidth !== undefined || radius !== undefined) {
+    fields.push(`border: ${emitBorder(borderColor, borderWidth, radius, borderFallback)}`);
+  }
+  if (shadow) fields.push(`shadow: ${emitShadow(shadow)}`);
+  if (fields.length === 0) return null;
+  return `iced::widget::container::Style { ${fields.join(", ")}, ..${fallback} }`;
+}
+
+export function emitContainer(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const content = emitSingleOrColumnChildren(node.children, "Container", ctx, emitNode);
+  let expr = `iced::widget::container(${content})`;
+
+  const padding = readPadding(node.props, "padding", "Container");
+  if (padding) expr += `.padding(${emitPadding(padding)})`;
+
+  const width = readLength(node.props, "width", "Container");
+  if (width) expr += `.width(${emitLength(width)})`;
+
+  const height = readLength(node.props, "height", "Container");
+  if (height) expr += `.height(${emitLength(height)})`;
+
+  const maxWidth = readNumber(node.props, "max_width", "Container");
+  if (maxWidth !== undefined) expr += `.max_width(${formatFloat(maxWidth)})`;
+
+  const maxHeight = readNumber(node.props, "max_height", "Container");
+  if (maxHeight !== undefined) expr += `.max_height(${formatFloat(maxHeight)})`;
+
+  const alignX = readString(node.props, "align_x", "Container");
+  if (alignX) expr += `.align_x(${emitHorizontalAlign(alignX, "Container")})`;
+
+  const alignY = readString(node.props, "align_y", "Container");
+  if (alignY) expr += `.align_y(${emitVerticalAlign(alignY, "Container")})`;
+
+  const clip = readBool(node.props, "clip", "Container");
+  if (clip !== undefined) expr += `.clip(${clip})`;
+
+  const baseStyle = emitContainerStyleStruct(
+    node.props,
+    "Default::default()",
+    "Default::default()",
+  );
+  const effectiveDarkProps = diffDarkProps(node.props, node.dark?.props);
+  const darkStyle = effectiveDarkProps
+    ? emitContainerStyleStruct(effectiveDarkProps, "base", "base.border")
+    : null;
+  const pulse = isPulseAnimated(node);
+  const colorTransition = hasColorTransition(node) && Boolean(effectiveDarkProps);
+  const dataRules = node.data_styles ?? [];
+  const dataConds = dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
+  const dataMut = dataConds
+    ? emitContainerDataStyleMutations(dataRules, dataConds.vars, "style")
+    : null;
+  const hasDataStyles = Boolean(dataMut && dataMut.stmts.length > 0);
+  const pulseApply =
+    "let alpha = anim.pulse(); style.background = style.background.map(|bg| bg.scale_alpha(alpha)); style.text_color = style.text_color.map(|tc| tc.scale_alpha(alpha)); style.border.color = style.border.color.scale_alpha(alpha);";
+
+  if (colorTransition && effectiveDarkProps) {
+    const lightText = readColor(node.props, "color", "Container");
+    const darkText = readColor(effectiveDarkProps, "color", "Container");
+    const lightBg = readColor(node.props, "bg", "Container");
+    const darkBg = readColor(effectiveDarkProps, "bg", "Container");
+    const lightGrad = readGradient(node.props, "gradient", "Container");
+    const darkGrad = readGradient(effectiveDarkProps, "gradient", "Container");
+    const lightBorder = readColor(node.props, "border_color", "Container");
+    const darkBorder = readColor(effectiveDarkProps, "border_color", "Container");
+    const borderWidth =
+      readNumber(effectiveDarkProps, "border_width", "Container") ??
+      readNumber(node.props, "border_width", "Container");
+    const radius =
+      readRadius(effectiveDarkProps, "radius", "Container") ??
+      readRadius(node.props, "radius", "Container");
+
+    let needsTheme = false;
+    const fields: string[] = [];
+
+    if (lightText && darkText) {
+      fields.push(
+        `text_color: Some(draki_lerp_color(${emitColor(lightText)}, ${emitColor(darkText)}, anim.dark_t))`,
+      );
+    } else if (darkText) {
+      needsTheme = true;
+      fields.push(
+        `text_color: if theme.extended_palette().is_dark { Some(${emitColor(darkText)}) } else { None }`,
+      );
+    } else if (lightText) {
+      fields.push(`text_color: Some(${emitColor(lightText)})`);
+    }
+
+    if (lightGrad && darkGrad && lightGrad.stops.length === darkGrad.stops.length) {
+      const angleExpr =
+        lightGrad.angle_deg === darkGrad.angle_deg
+          ? formatFloat(lightGrad.angle_deg)
+          : `${formatFloat(lightGrad.angle_deg)} + (${formatFloat(darkGrad.angle_deg - lightGrad.angle_deg)}) * anim.dark_t`;
+      const stopsExpr = lightGrad.stops
+        .map((ls, idx) => {
+          const ds = darkGrad.stops[idx]!;
+          return `.add_stop(${formatFloat(ls.offset)}, draki_lerp_color(${emitColor(ls)}, ${emitColor(ds)}, anim.dark_t))`;
+        })
+        .join("");
+      fields.push(
+        `background: Some(iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Degrees(${angleExpr}))${stopsExpr})))`,
+      );
+    } else if (lightGrad || darkGrad) {
+      const lExpr = emitBackgroundExpr(lightBg, lightGrad);
+      const dExpr = emitBackgroundExpr(darkBg, darkGrad) ?? lExpr;
+      if (lExpr && dExpr && lExpr !== dExpr) {
+        needsTheme = true;
+        fields.push(
+          `background: if theme.extended_palette().is_dark { Some(${dExpr}) } else { Some(${lExpr}) }`,
+        );
+      } else if (dExpr && !lExpr) {
+        needsTheme = true;
+        fields.push(
+          `background: if theme.extended_palette().is_dark { Some(${dExpr}) } else { None }`,
+        );
+      } else if (lExpr) {
+        fields.push(`background: Some(${lExpr})`);
+      }
+    } else if (lightBg && darkBg) {
+      fields.push(
+        `background: Some(draki_lerp_color(${emitColor(lightBg)}, ${emitColor(darkBg)}, anim.dark_t).into())`,
+      );
+    } else if (darkBg) {
+      needsTheme = true;
+      fields.push(
+        `background: if theme.extended_palette().is_dark { Some(${emitColor(darkBg)}.into()) } else { None }`,
+      );
+    } else if (lightBg) {
+      fields.push(`background: Some(${emitColor(lightBg)}.into())`);
+    }
+
+    if (lightBorder || darkBorder || borderWidth !== undefined || radius !== undefined) {
+      const bFields: string[] = [];
+      if (lightBorder && darkBorder) {
+        bFields.push(
+          `color: draki_lerp_color(${emitColor(lightBorder)}, ${emitColor(darkBorder)}, anim.dark_t)`,
+        );
+      } else if (darkBorder) {
+        needsTheme = true;
+        bFields.push(
+          `color: if theme.extended_palette().is_dark { ${emitColor(darkBorder)} } else { iced::Color::TRANSPARENT }`,
+        );
+      } else if (lightBorder) {
+        bFields.push(`color: ${emitColor(lightBorder)}`);
+      }
+      if (borderWidth !== undefined) bFields.push(`width: ${formatFloat(borderWidth)}`);
+      if (radius !== undefined) bFields.push(`radius: ${emitRadius(radius)}`);
+      const borderExpr =
+        bFields.length === 3
+          ? `iced::Border { ${bFields.join(", ")} }`
+          : `iced::Border { ${bFields.join(", ")}, ..Default::default() }`;
+      fields.push(`border: ${borderExpr}`);
+    }
+
+    const lightShadow = readShadow(node.props, "shadow", "Container");
+    const darkShadow = readShadow(effectiveDarkProps, "shadow", "Container");
+    if (lightShadow && darkShadow) {
+      needsTheme = true;
+      fields.push(
+        `shadow: if theme.extended_palette().is_dark { ${emitShadow(darkShadow)} } else { ${emitShadow(lightShadow)} }`,
+      );
+    } else if (darkShadow) {
+      needsTheme = true;
+      fields.push(
+        `shadow: if theme.extended_palette().is_dark { ${emitShadow(darkShadow)} } else { iced::Shadow::default() }`,
+      );
+    } else if (lightShadow) {
+      fields.push(`shadow: ${emitShadow(lightShadow)}`);
+    }
+
+    const themeParam = needsTheme || Boolean(dataMut?.needsIsDark) ? "theme: &iced::Theme" : "_theme";
+    const styleStruct = `iced::widget::container::Style { ${fields.join(", ")}, ..Default::default() }`;
+    if (hasDataStyles && dataMut) {
+      const lines: string[] = [];
+      if (dataMut.needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
+      lines.push(`let mut style = ${styleStruct};`);
+      lines.push(...dataMut.stmts);
+      if (pulse) lines.push(pulseApply);
+      lines.push("style");
+      expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+    } else if (pulse) {
+      expr += `.style(move |${themeParam}| { let mut style = ${styleStruct}; ${pulseApply} style })`;
+    } else {
+      expr += `.style(move |${themeParam}| ${styleStruct})`;
+    }
+  } else if (hasDataStyles && dataMut) {
+    const needsIsDark = dataMut.needsIsDark || Boolean(darkStyle);
+    const themeParam = needsIsDark ? "theme: &iced::Theme" : "_theme";
+    const baseInit = baseStyle ?? "iced::widget::container::Style::default()";
+    const styleInit = darkStyle
+      ? `{ let base = ${baseInit}; if is_dark { ${darkStyle} } else { base } }`
+      : baseInit;
+    const lines: string[] = [];
+    if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
+    lines.push(`let mut style = ${styleInit};`);
+    lines.push(...dataMut.stmts);
+    if (pulse) lines.push(pulseApply);
+    lines.push("style");
+    expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+  } else if (pulse) {
+    const styleInit = darkStyle
+      ? `{ let base = ${baseStyle ?? "iced::widget::container::Style::default()"}; if theme.extended_palette().is_dark { ${darkStyle} } else { base } }`
+      : (baseStyle ?? "iced::widget::container::Style::default()");
+    const themeParam = darkStyle ? "theme: &iced::Theme" : "_theme";
+    expr += `.style(move |${themeParam}| { let mut style = ${styleInit}; ${pulseApply} style })`;
+  } else if (darkStyle) {
+    const baseInit = baseStyle ?? "iced::widget::container::Style::default()";
+    expr += `.style(|theme: &iced::Theme| { let base = ${baseInit}; if theme.extended_palette().is_dark { ${darkStyle} } else { base } })`;
+  } else if (baseStyle) {
+    expr += `.style(|_theme| ${baseStyle})`;
+  }
+
+  return dataConds && hasDataStyles && dataMut
+    ? wrapWithDataConds(expr, dataConds.lets, dataMut.usedIndices)
+    : expr;
+}

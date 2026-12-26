@@ -1,0 +1,391 @@
+import { desugarTailwindClasses, type DesugaredDataRule } from "./desugar.ts";
+import { lowerChartSpec } from "./guard/chart_lower.ts";
+import { lowerPaneGridSpec, lowerTableSpec } from "./guard/complex_widgets.ts";
+import {
+  DARK_VISUAL_PROPS, EXPLICIT_STATE_PROP_MAP, PROP_ALIASES,
+  lowerExplicitProp, lowerExplicitStateStyle, type ValidationContext,
+} from "./guard/prop_lower.ts";
+import {
+  assertNoDynamicStateBranching,
+  describeInvalidValue, isRawFragment, isRawHNode,
+} from "./guard/source_guard.ts";
+import { applyAutoWidgetStateAndInvariants } from "./guard/widget_state.ts";
+import { applyStaggerToMotionChildren, lowerMotionProps, type StaggerConfig } from "./motion.ts";
+import { createLoopIndexProxy, createLoopItemProxy, extractBinding } from "./proxy.ts";
+import { isReactElementLike, tryLowerReactIconElement } from "./svg.ts";
+import {
+  StaticEvalError, type InteractionState, type IrChild,
+  type IrDataStyleRule, type IrNode, type IrValue, type PrimitiveSpec, type DrakiBinding,
+} from "./types.ts";
+
+export { assertNoDynamicStateBranching };
+
+const CHART_SKIP_PROPS = new Set([
+  "chartType", "type", "data", "labels", "labelKey", "series", "smooth",
+  "grid", "axes", "legend", "tooltip", "animate", "donutRatio", "barRadius",
+]);
+
+const DATA_PASSTHROUGH_BINDINGS = new Set([
+  "route_pathname", "route_hash", "route_query", "route_query_has",
+  "route_is", "route_starts_with", "route_can_go_back", "route_can_go_forward",
+  "theme_is_dark", "theme_is_light", "theme_is_system", "theme_name",
+]);
+
+const MOTION_ALLOWED_KEYS = new Set([
+  "initial", "animate", "whileHover", "whileTap", "transition", "when",
+]);
+
+function lowerDataAttrValue(tag: string, rawKey: string, value: unknown): IrValue {
+  if (typeof value === "boolean") return { kind: "boolean", value };
+  if (typeof value === "string") return { kind: "string", value };
+  if (typeof value === "number" && Number.isFinite(value)) return { kind: "number", value };
+  const binding = extractBinding(value);
+  if (binding) {
+    if (binding.kind === "state") {
+      if (binding.path.length === 0) {
+        throw new StaticEvalError(`Cannot pass root "state" proxy directly to <${tag} ${rawKey}={...}>; access a concrete field.`, { tag, prop: rawKey });
+      }
+      return {
+        kind: "state",
+        path: binding.path,
+        ...(binding.source ? { source: binding.source } : {}),
+      };
+    }
+    if (binding.kind === "expr") return { kind: "expr", expr: binding.expr };
+    if (binding.kind === "loop_item") return { kind: "loop_item", var_name: binding.varName, path: binding.path };
+    if (binding.kind === "param") return { kind: "param", name: binding.name };
+    if (DATA_PASSTHROUGH_BINDINGS.has(binding.kind)) return binding as IrValue;
+  }
+  throw new StaticEvalError(
+    `Unsupported value for <${tag} ${rawKey}={...}>: found ${describeInvalidValue(value)}. Expected boolean, string, number, or symbolic state/expr/loop/route/theme binding.`,
+    { tag, prop: rawKey },
+  );
+}
+
+function assertVisualProps(spec: PrimitiveSpec, propsObj: Record<string, IrValue>, variantLabel: string): void {
+  for (const k of Object.keys(propsObj)) {
+    if (!spec.allowedProps.has(k) || !DARK_VISUAL_PROPS.has(k)) {
+      throw new StaticEvalError(
+        `Tailwind "${variantLabel}" variant on <${spec.tag}> cannot override prop "${k}". "${variantLabel}" supports visual style props only.`,
+        { tag: spec.tag, prop: "class" },
+      );
+    }
+  }
+}
+
+function validateAndCopyStates(
+  spec: PrimitiveSpec,
+  source: Partial<Record<InteractionState, Record<string, IrValue>>>,
+  target: Partial<Record<InteractionState, Record<string, IrValue>>> | null,
+  prefix: string,
+): void {
+  for (const [stateKey, stateProps] of Object.entries(source)) {
+    if (!stateProps) continue;
+    if (!spec.interactiveStyleProps || spec.interactiveStyleProps.size === 0) {
+      throw new StaticEvalError(`Interactive pseudo-class "${prefix}${stateKey}" is not supported on <${spec.tag}>.`, { tag: spec.tag, prop: "class" });
+    }
+    const bucket = target ? (target[stateKey as InteractionState] ??= {}) : null;
+    for (const [k, v] of Object.entries(stateProps)) {
+      if (!spec.interactiveStyleProps.has(k)) {
+        throw new StaticEvalError(`Interactive pseudo-class "${prefix}${stateKey}" on <${spec.tag}> cannot override layout prop "${k}".`, { tag: spec.tag, prop: "class" });
+      }
+      if (bucket) bucket[k] = v;
+    }
+  }
+}
+
+function matchesStaticDataAttr(
+  attrVal: Extract<IrValue, { kind: "boolean" | "string" | "number" }>,
+  ruleValue: string | undefined,
+): boolean {
+  if (ruleValue !== undefined) return String(attrVal.value) === ruleValue;
+  if (attrVal.kind === "boolean") return attrVal.value;
+  if (attrVal.kind === "string") return attrVal.value.length > 0;
+  return attrVal.value !== 0;
+}
+
+function foldStaticDataRule(
+  rule: DesugaredDataRule,
+  props: Record<string, IrValue>,
+  darkProps: Record<string, IrValue>,
+  states: Partial<Record<InteractionState, Record<string, IrValue>>>,
+  darkStates: Partial<Record<InteractionState, Record<string, IrValue>>>,
+): void {
+  for (const [k, v] of Object.entries(rule.props)) {
+    props[k] = v;
+    if (!(k in rule.darkProps)) delete darkProps[k];
+  }
+  Object.assign(darkProps, rule.darkProps);
+  for (const [sk, sp] of Object.entries(rule.states)) {
+    if (!sp) continue;
+    const sKey = sk as InteractionState;
+    const bucket = (states[sKey] ??= {});
+    const darkRuleSp = rule.darkStates[sKey];
+    for (const [k, v] of Object.entries(sp)) {
+      bucket[k] = v;
+      if (darkStates[sKey] && !(darkRuleSp && k in darkRuleSp)) {
+        delete darkStates[sKey]![k];
+        if (Object.keys(darkStates[sKey]!).length === 0) delete darkStates[sKey];
+      }
+    }
+  }
+  for (const [sk, sp] of Object.entries(rule.darkStates)) {
+    if (sp) Object.assign((darkStates[sk as InteractionState] ??= {}), sp);
+  }
+}
+
+function lowerBindingChild(binding: DrakiBinding, tag: string, allowStateChild: boolean): IrChild {
+  const ensureText = (label: string) => {
+    if (!allowStateChild) throw new StaticEvalError(`${label} cannot be placed directly inside <${tag}>. Wrap it in a text primitive.`, { tag });
+  };
+  if (binding.kind === "param") { ensureText(`Symbolic route param "params.${binding.name}"`); return { kind: "param", name: binding.name }; }
+  if (binding.kind === "route_pathname" || binding.kind === "route_hash" || binding.kind === "route_query" || binding.kind === "theme_name") {
+    ensureText(`Symbolic route/theme value "${binding.kind}"`);
+    return binding;
+  }
+  if (binding.kind === "loop_item") { ensureText(`Symbolic loop item "${binding.varName}"`); return { kind: "loop_item", var_name: binding.varName, path: binding.path }; }
+  if (binding.kind === "loop_index") { ensureText(`Symbolic loop index "${binding.varName}"`); return { kind: "loop_index", var_name: binding.varName }; }
+  if (binding.kind === "expr") { ensureText("Symbolic expression"); return { kind: "expr", expr: binding.expr }; }
+  if (binding.kind !== "state") {
+    throw new StaticEvalError(`Boolean route expression "${binding.kind}" cannot be rendered as text child of <${tag}>; pass it to <Show when={...}>.`, { tag });
+  }
+  if (binding.path.length === 0) throw new StaticEvalError(`Cannot render root "state" proxy directly inside <${tag}>; access a concrete field.`, { tag });
+  ensureText(`Symbolic state binding "state.${binding.path.join(".")}"`);
+  return {
+    kind: "state",
+    path: binding.path,
+    ...(binding.source ? { source: binding.source } : {}),
+  };
+}
+
+function flattenChildren(rawChildren: unknown[], out: unknown[] = []): unknown[] {
+  for (const child of rawChildren) {
+    if (child === null || child === undefined || typeof child === "boolean") continue;
+    if (Array.isArray(child)) { flattenChildren(child, out); continue; }
+    if (isRawFragment(child)) { flattenChildren(child.children, out); continue; }
+    out.push(child);
+  }
+  return out;
+}
+
+export interface ValidateOptions {
+  allowSlot?: boolean;
+  /** Expected named slots when validating a layout (defaults to ["children"] when allowSlot is true). */
+  expectedSlots?: readonly string[];
+}
+
+export function validateAndLowerNode(raw: unknown, options: ValidateOptions = {}): IrNode {
+  const allowSlot = options.allowSlot ?? false;
+  const expectedSlots = allowSlot ? (options.expectedSlots ?? ["children"]) : [];
+  const ctx: ValidationContext = {
+    allowSlot,
+    allowedSlots: new Set(expectedSlots),
+    seenSlots: new Map(),
+  };
+  const root = validateNodeInner(raw, ctx);
+  if (ctx.allowSlot) {
+    for (const slotName of expectedSlots) {
+      if ((ctx.seenSlots.get(slotName) ?? 0) === 0) {
+        throw new StaticEvalError(
+          `Layout component must render its {${slotName}} slot exactly once, but no {${slotName}} slot was found.`,
+          { tag: "Slot" },
+        );
+      }
+    }
+  }
+  return root;
+}
+
+function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
+  if (!isRawHNode(raw) && isReactElementLike(raw)) {
+    const lowered = tryLowerReactIconElement(raw);
+    if (lowered) return validateNodeInner(lowered, ctx);
+  }
+  if (!isRawHNode(raw)) {
+    throw new StaticEvalError(
+      `Expected a primitive H-Tree node at root, got ${describeInvalidValue(raw)}.`,
+    );
+  }
+
+  const { tag, spec, rawProps, rawChildren } = raw;
+
+  if (tag === "Slot") {
+    const slotName = typeof rawProps.name === "string" && rawProps.name.length > 0 ? rawProps.name : "children";
+    if (!ctx.allowSlot) throw new StaticEvalError(`{${slotName}} slot is only allowed inside layout.tsx components.`, { tag: "Slot" });
+    if (!ctx.allowedSlots.has(slotName)) throw new StaticEvalError(`Unexpected slot "{${slotName}}" in layout.tsx.`, { tag: "Slot" });
+    const count = (ctx.seenSlots.get(slotName) ?? 0) + 1;
+    ctx.seenSlots.set(slotName, count);
+    if (count > 1) throw new StaticEvalError(`Layout component rendered {${slotName}} more than once. Child Element ownership can only be placed in one slot.`, { tag: "Slot" });
+    return { tag: "Slot", props: { name: { kind: "string", value: slotName } }, children: [] };
+  }
+
+  // 1. Collect Tailwind `class` / `className` sugar and `data-*` attributes.
+  const classParts: string[] = [];
+  for (const key of ["class", "className"] as const) {
+    const val = rawProps[key];
+    if (val === undefined) continue;
+    if (typeof val !== "string") throw new StaticEvalError(`Expected static string for <${tag} ${key}={...}>, got ${describeInvalidValue(val)}.`, { tag, prop: key });
+    const trimmed = val.trim();
+    if (trimmed.length > 0) classParts.push(trimmed);
+  }
+  const dataAttrs: Record<string, IrValue> = {};
+  for (const [rawKey, value] of Object.entries(rawProps)) {
+    if (!rawKey.startsWith("data-") || value === undefined) continue;
+    const attr = rawKey.slice(5);
+    if (attr.length === 0) throw new StaticEvalError(`Empty data attribute name "data-" on <${tag}>.`, { tag, prop: rawKey });
+    dataAttrs[attr] = lowerDataAttrValue(tag, rawKey, value);
+  }
+
+  // 2. Desugar Tailwind classes into canonical props, interactive states, dark-mode, and data-* overrides.
+  const props: Record<string, IrValue> = {};
+  const states: Partial<Record<InteractionState, Record<string, IrValue>>> = {};
+  const darkProps: Record<string, IrValue> = {};
+  const darkStates: Partial<Record<InteractionState, Record<string, IrValue>>> = {};
+  const dataStyles: IrDataStyleRule[] = [];
+
+  if (classParts.length > 0) {
+    const desugared = desugarTailwindClasses(classParts.join(" "), tag, spec.crossAxisProp ?? "align_x");
+    for (const [k, v] of Object.entries(desugared.props)) {
+      if (!spec.allowedProps.has(k)) {
+        throw new StaticEvalError(`Tailwind class on <${tag}> resolved to unsupported prop "${k}".`, { tag, prop: "class" });
+      }
+      props[k] = v;
+    }
+    assertVisualProps(spec, desugared.darkProps, "dark:");
+    Object.assign(darkProps, desugared.darkProps);
+    validateAndCopyStates(spec, desugared.states, states, "");
+    validateAndCopyStates(spec, desugared.darkStates, darkStates, "dark:");
+
+    for (const rule of desugared.dataRules) {
+      const label = rule.value !== undefined ? `data-[${rule.attr}=${rule.value}]:` : `data-[${rule.attr}]:`;
+      assertVisualProps(spec, rule.props, label);
+      assertVisualProps(spec, rule.darkProps, `dark:${label}`);
+      validateAndCopyStates(spec, rule.states, null, label);
+      validateAndCopyStates(spec, rule.darkStates, null, `dark:${label}`);
+
+      const attrVal = dataAttrs[rule.attr];
+      if (attrVal === undefined) continue;
+      if (attrVal.kind === "boolean" || attrVal.kind === "string" || attrVal.kind === "number") {
+        if (matchesStaticDataAttr(attrVal, rule.value)) {
+          foldStaticDataRule(rule, props, darkProps, states, darkStates);
+        }
+      } else {
+        dataStyles.push({
+          attr: rule.attr,
+          ...(rule.value !== undefined ? { value: rule.value } : {}),
+          cond: attrVal,
+          ...(Object.keys(rule.props).length > 0 ? { props: rule.props } : {}),
+          ...(Object.keys(rule.states).length > 0 ? { states: rule.states } : {}),
+          ...(Object.keys(rule.darkProps).length > 0 ? { dark_props: rule.darkProps } : {}),
+          ...(Object.keys(rule.darkStates).length > 0 ? { dark_states: rule.darkStates } : {}),
+        });
+      }
+    }
+  }
+
+  // 3. Apply explicit props on top (explicit props always take precedence over `class` sugar).
+  let pendingStagger: StaggerConfig | undefined;
+  if (tag === "Motion") {
+    for (const rawKey of Object.keys(rawProps)) {
+      if (rawProps[rawKey] !== undefined && !MOTION_ALLOWED_KEYS.has(rawKey)) {
+        throw new StaticEvalError(
+          `Unsupported prop "${rawKey}" on <Motion>. Supported props: initial, animate, whileHover, whileTap, transition, when.`,
+          { tag: "Motion", prop: rawKey },
+        );
+      }
+    }
+    const loweredMotion = lowerMotionProps(rawProps);
+    props.motion = loweredMotion.spec;
+    pendingStagger = loweredMotion.stagger;
+    if (rawProps.when !== undefined) {
+      props.when = lowerExplicitProp(spec, "when", "when", rawProps.when, ctx, validateNodeInner);
+    }
+  } else {
+    for (const [rawKey, value] of Object.entries(rawProps)) {
+      if (value === undefined || rawKey === "class" || rawKey === "className" || rawKey.startsWith("data-")) continue;
+      if (tag === "Table" && (rawKey === "rows" || rawKey === "columns")) continue;
+      if (tag === "PaneGrid" && rawKey === "panes") continue;
+      if (tag === "Chart" && CHART_SKIP_PROPS.has(rawKey)) continue;
+      const explicitState = EXPLICIT_STATE_PROP_MAP[rawKey];
+      if (explicitState) {
+        const loweredState = lowerExplicitStateStyle(spec, rawKey, value, ctx, validateNodeInner);
+        states[explicitState] = { ...(states[explicitState] ?? {}), ...loweredState };
+        continue;
+      }
+      const canonicalKey = PROP_ALIASES[rawKey] ?? rawKey;
+      props[canonicalKey] = lowerExplicitProp(spec, rawKey, canonicalKey, value, ctx, validateNodeInner);
+    }
+    if (tag === "Table") props.table_spec = lowerTableSpec(rawProps, ctx, validateNodeInner);
+    if (tag === "PaneGrid") props.pane_grid_spec = lowerPaneGridSpec(rawProps, props, ctx, validateNodeInner);
+    if (tag === "Chart") props.chart_spec = lowerChartSpec(rawProps);
+  }
+
+  // 4. Core primitive invariants & compiler-managed widget internal state.
+  applyAutoWidgetStateAndInvariants(tag, props);
+
+  if (tag === "For") {
+    if (!("each" in props)) {
+      throw new StaticEvalError(`<For> requires an "each" prop (e.g. each={state.items}).`, { tag: "For", prop: "each" });
+    }
+    const flatForChildren = flattenChildren(rawChildren);
+    if (flatForChildren.length !== 1 || typeof flatForChildren[0] !== "function") {
+      throw new StaticEvalError(`<For> expects a single render function child: <For each={state.items}>{(item) => ...}</For>.`, { tag: "For" });
+    }
+    const rendered = (flatForChildren[0] as (item: unknown, index: number) => unknown)(
+      createLoopItemProxy("item"),
+      createLoopIndexProxy("index"),
+    );
+    return { tag: "For", props, children: [{ kind: "node", node: validateNodeInner(rendered, ctx) }] };
+  }
+
+  // 5. Lower & validate children recursively.
+  const children: IrChild[] = [];
+  const allowWidgetChild = spec.allowWidgetChild ?? true;
+  const allowStateChild = spec.allowStateChild ?? false;
+
+  for (const child of flattenChildren(rawChildren)) {
+    if (typeof child === "string" || typeof child === "number") {
+      if (typeof child === "number" && !Number.isFinite(child)) {
+        throw new StaticEvalError(`Invalid non-finite number child inside <${tag}>.`, { tag });
+      }
+      children.push({ kind: "text", value: String(child) });
+      continue;
+    }
+    const binding = extractBinding(child);
+    if (binding) { children.push(lowerBindingChild(binding, tag, allowStateChild)); continue; }
+    if (isRawHNode(child)) {
+      if (!allowWidgetChild) {
+        throw new StaticEvalError(`<${tag}> cannot contain nested widget node <${child.tag}>; only strings, numbers, and state bindings are supported.`, { tag });
+      }
+      children.push({ kind: "node", node: validateNodeInner(child, ctx) });
+      continue;
+    }
+    if (isReactElementLike(child)) {
+      const lowered = tryLowerReactIconElement(child);
+      if (lowered) {
+        if (!allowWidgetChild) throw new StaticEvalError(`<${tag}> cannot contain nested icon/SVG node.`, { tag });
+        children.push({ kind: "node", node: validateNodeInner(lowered, ctx) });
+        continue;
+      }
+    }
+    throw new StaticEvalError(
+      `Invalid child inside <${tag}>: found ${describeInvalidValue(child)}. Only primitive nodes, text literals, and symbolic state bindings are allowed.`,
+      { tag },
+    );
+  }
+
+  if (pendingStagger) applyStaggerToMotionChildren(children, pendingStagger);
+
+  const node: IrNode = { tag, props, children };
+  if (Object.keys(states).length > 0) node.states = states;
+  const hasDarkProps = Object.keys(darkProps).length > 0;
+  const hasDarkStates = Object.keys(darkStates).length > 0;
+  if (hasDarkProps || hasDarkStates) {
+    node.dark = {
+      ...(hasDarkProps ? { props: darkProps } : {}),
+      ...(hasDarkStates ? { states: darkStates } : {}),
+    };
+  }
+  if (dataStyles.length > 0) node.data_styles = dataStyles;
+  return node;
+}

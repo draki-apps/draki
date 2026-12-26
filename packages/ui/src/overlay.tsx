@@ -1,0 +1,134 @@
+/** @jsxRuntime automatic */
+/** @jsxImportSource @draki/core */
+import {
+  Motion,
+  type BoolInput,
+  type StrInput,
+  type DrakiChild } from "@draki/core";
+import {
+  Column,
+  Container,
+  Modal,
+  Row,
+  ScrollArea,
+  Text,
+  Tooltip,
+  type EventHandler,
+  type TooltipProps,
+} from "@draki/core";
+import { cn } from "./utils.ts";
+
+export interface DialogProps {
+  open: BoolInput;
+  onClose?: EventHandler;
+  title: StrInput;
+  description?: StrInput;
+  footer?: DrakiChild;
+  className?: string;
+  children?: DrakiChild;
+}
+
+/** Shadcn-style native Modal Dialog with smooth entrance Motion animation. */
+export function Dialog({
+  open,
+  onClose,
+  title,
+  description,
+  footer,
+  className,
+  children,
+}: DialogProps) {
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      cardClass={cn(
+        "w-full max-w-md p-6 rounded-xl bg-white border border-zinc-200 shadow-2xl dark:bg-zinc-950 dark:border-zinc-800",
+        className,
+      )}
+    >
+      <Motion
+        initial={{ y: 8, scale: 0.97 }}
+        animate={{ y: 0, scale: 1 }}
+        transition={{ duration: 0.2, ease: "easeOut" }}
+      >
+        <Column class="w-full gap-4">
+          <Column class="w-full gap-1">
+            <Text class="text-base font-semibold text-zinc-950 dark:text-zinc-50">
+              {title}
+            </Text>
+            {description ? (
+              <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+                {description}
+              </Text>
+            ) : null}
+          </Column>
+          <Column class="w-full gap-3">{children}</Column>
+          {footer ? (
+            <Row class="w-full gap-2 items-center">{footer}</Row>
+          ) : null}
+        </Column>
+      </Motion>
+    </Modal>
+  );
+}
+
+export function UiTooltip({
+  position = "top",
+  gap = 6,
+  ...rest
+}: TooltipProps) {
+  return <Tooltip position={position} gap={gap} {...rest} />;
+}
+
+export function EmptyState({
+  icon,
+  title,
+  description,
+  action,
+  className,
+}: {
+  icon?: DrakiChild;
+  title: StrInput;
+  description?: StrInput;
+  action?: DrakiChild;
+  className?: string;
+}) {
+  return (
+    <Container
+      class={cn(
+        "w-full p-8 rounded-xl border border-zinc-200 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-900/50",
+        className,
+      )}
+    >
+      <Column class="w-full gap-3 items-center">
+        {icon ? icon : null}
+        <Text class="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+          {title}
+        </Text>
+        {description ? (
+          <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+            {description}
+          </Text>
+        ) : null}
+        {action ? action : null}
+      </Column>
+    </Container>
+  );
+}
+
+export function ScrollPanel({
+  id,
+  className,
+  children,
+}: {
+  id?: string;
+  className?: string;
+  children?: DrakiChild;
+}) {
+  return (
+    <ScrollArea id={id} class={cn("w-full h-full", className)}>
+      {children}
+    </ScrollArea>
+  );
+}

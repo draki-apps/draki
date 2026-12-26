@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/draki-contract",
+    "crates/draki-ops",
+    "crates/draki-runtime",
+    "crates/draki-iced-core",
+    "examples/profile-demo",
+    "examples/app-router-demo",
+    "examples/markdown-editor",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"

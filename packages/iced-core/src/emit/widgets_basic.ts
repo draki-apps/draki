@@ -1,0 +1,396 @@
+import {
+  StaticEvalError,
+  type IrChild,
+  type IrNode,
+  type PrimitiveTag,
+} from "@draki/core";
+import {
+  hasColorTransition,
+  isPulseAnimated,
+  type EmitViewContext,
+  type NodeEmitter,
+} from "./context.ts";
+import {
+  emitDataStyleConds,
+  emitTextDataStyleMutations,
+  wrapWithDataConds,
+} from "./data_style.ts";
+import { emitIrExpr, exprUsesLoopIndex, exprUsesLoopItem } from "./expr.ts";
+import { emitShowCondition, emitTextChildren } from "./messages.ts";
+import {
+  colorsEqual, emitColor, emitFontStruct, emitHorizontalAlign, emitLength, emitPadding,
+  emitTextAlign, emitTextWrapping, emitVerticalAlign, escapeRustString, formatFloat,
+  formatIntOrFloat, readBool, readColor, readLength, readNumber, readPadding, readString,
+  statePathExpr,
+} from "./primitives.ts";
+import {
+  emitInput, emitProgress, emitRadio, emitSelect, emitSlider, emitToggleControl,
+} from "./widgets_form.ts";
+import { emitScrollAreaStyle } from "./widgets_style.ts";
+
+export { emitInput, emitProgress, emitRadio, emitSelect, emitSlider, emitToggleControl };
+
+export function emitChildAsWidget(
+  child: IrChild,
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  if (child.kind === "node") return emitNode(child.node, ctx);
+  if (child.kind === "text") return `iced::widget::text(${escapeRustString(child.value)})`;
+  throw new StaticEvalError(`State binding inside <${parentTag}> must be wrapped in <Text>.`);
+}
+
+export function emitSingleOrColumnChildren(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  if (children.length === 0) return "iced::widget::Space::new()";
+  if (children.length === 1) return emitChildAsWidget(children[0]!, parentTag, ctx, emitNode);
+  let expr = "iced::widget::Column::new()";
+  for (const child of children) {
+    expr += `.push(${emitChildAsWidget(child, parentTag, ctx, emitNode)})`;
+  }
+  return expr;
+}
+
+function scanLoopUsage(node: IrNode): { usesIndex: boolean; usesItem: boolean } {
+  let usesIndex = false;
+  let usesItem = false;
+
+  function scanLocalAction(val: Extract<IrNode["props"][string], { kind: "local_action" }>): void {
+    if (val.ops.some((op) => op.op === "remove_at" && op.index_var !== undefined)) {
+      usesIndex = true;
+    }
+  }
+
+  function scanContractAction(
+    val: Extract<IrNode["props"][string], { kind: "contract_action" }>,
+  ): void {
+    if (val.args) {
+      for (const arg of val.args) {
+        if (exprUsesLoopIndex(arg)) usesIndex = true;
+        if (exprUsesLoopItem(arg)) usesItem = true;
+      }
+    }
+  }
+
+  function visit(n: IrNode): void {
+    for (const val of Object.values(n.props)) {
+      if (val.kind === "loop_index") usesIndex = true;
+      else if (val.kind === "loop_item") usesItem = true;
+      else if (val.kind === "expr") {
+        if (exprUsesLoopIndex(val.expr)) usesIndex = true;
+        if (exprUsesLoopItem(val.expr)) usesItem = true;
+      } else if (val.kind === "local_action") {
+        scanLocalAction(val);
+      } else if (val.kind === "contract_action") {
+        scanContractAction(val);
+      } else if (val.kind === "combined_action") {
+        for (const act of val.actions) {
+          if (act.kind === "local_action") scanLocalAction(act);
+          else scanContractAction(act);
+        }
+      } else if (val.kind === "node") {
+        visit(val.node);
+      }
+    }
+    if (n.data_styles) {
+      for (const rule of n.data_styles) {
+        if (rule.cond.kind === "loop_index") usesIndex = true;
+        else if (rule.cond.kind === "loop_item") usesItem = true;
+        else if (rule.cond.kind === "expr") {
+          if (exprUsesLoopIndex(rule.cond.expr)) usesIndex = true;
+          if (exprUsesLoopItem(rule.cond.expr)) usesItem = true;
+        }
+      }
+    }
+    for (const child of n.children) {
+      if (child.kind === "loop_index") usesIndex = true;
+      else if (child.kind === "loop_item") usesItem = true;
+      else if (child.kind === "expr") {
+        if (exprUsesLoopIndex(child.expr)) usesIndex = true;
+        if (exprUsesLoopItem(child.expr)) usesItem = true;
+      } else if (child.kind === "node") {
+        visit(child.node);
+      }
+    }
+  }
+
+  visit(node);
+  return { usesIndex, usesItem };
+}
+
+export function emitForIterExpr(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const each = node.props.each;
+  if (!each || (each.kind !== "state" && each.kind !== "expr")) {
+    throw new StaticEvalError(`<For> requires each={state.items} or a computed expression.`);
+  }
+  const bodyChild = node.children[0];
+  if (!bodyChild || bodyChild.kind !== "node") {
+    throw new StaticEvalError(`<For> requires a body widget node.`);
+  }
+  const isOwned = each.kind === "expr";
+  const exprCode = isOwned ? emitIrExpr(each.expr, ctx) : "";
+  const isHoisted = isOwned && Boolean(ctx.hoistPool?.isHoistedIdent(exprCode));
+  const iterPrefix = isOwned
+    ? isHoisted
+      ? `${exprCode}.iter()`
+      : each.expr.kind === "method_call" || each.expr.kind === "op_call"
+        ? `${exprCode}.into_iter()`
+        : `(${exprCode}).into_iter()`
+    : `${statePathExpr(each.path, ctx, each.source)}.iter()`;
+  const innerCtx = isOwned
+    ? isHoisted
+      ? { ...ctx, loopItemOwned: false, loopItemLocalBorrow: true }
+      : { ...ctx, loopItemOwned: true, loopItemLocalBorrow: false }
+    : ctx;
+  const bodyExpr = emitNode(bodyChild.node, innerCtx);
+  const { usesIndex, usesItem } = scanLoopUsage(bodyChild.node);
+  const itemPat = usesItem ? "item" : "_item";
+  if (usesIndex) {
+    return `${iterPrefix}.enumerate().map(|(index, ${itemPat})| iced::Element::from(${bodyExpr}))`;
+  }
+  return `${iterPrefix}.map(|${itemPat}| iced::Element::from(${bodyExpr}))`;
+}
+
+export function appendCollectionChildren(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  let out = "";
+  for (const child of children) {
+    if (child.kind === "node" && child.node.tag === "Show") {
+      const show = child.node;
+      const cond = emitShowCondition(show, ctx);
+      const thenIsFor =
+        show.children.length === 1 &&
+        show.children[0]?.kind === "node" &&
+        show.children[0].node.tag === "For";
+      const fallback = show.props.fallback;
+      const elseIsFor = fallback?.kind === "node" && fallback.node.tag === "For";
+
+      if (thenIsFor || elseIsFor) {
+        const thenVec = thenIsFor
+          ? `${emitForIterExpr((show.children[0] as { kind: "node"; node: IrNode }).node, ctx, emitNode)}.collect::<Vec<_>>()`
+          : show.children.length === 0
+            ? "Vec::new()"
+            : `vec![${show.children.map((c) => `iced::Element::from(${emitChildAsWidget(c, "Show", ctx, emitNode)})`).join(", ")}]`;
+        const elseVec = elseIsFor
+          ? `${emitForIterExpr(fallback.node, ctx, emitNode)}.collect::<Vec<_>>()`
+          : fallback && fallback.kind === "node"
+            ? `vec![iced::Element::from(${emitNode(fallback.node, ctx)})]`
+            : "Vec::new()";
+        out += `.extend(if ${cond} { ${thenVec} } else { ${elseVec} })`;
+      } else if (fallback && fallback.kind === "node") {
+        const thenExpr = emitSingleOrColumnChildren(show.children, "Show", ctx, emitNode);
+        const elseExpr = emitNode(fallback.node, ctx);
+        out += `.push(if ${cond} { iced::Element::from(${thenExpr}) } else { iced::Element::from(${elseExpr}) })`;
+      } else {
+        const thenExpr = emitSingleOrColumnChildren(show.children, "Show", ctx, emitNode);
+        out += `.extend(if ${cond} { Some(iced::Element::from(${thenExpr})) } else { None })`;
+      }
+    } else if (child.kind === "node" && child.node.tag === "For") {
+      out += `.extend(${emitForIterExpr(child.node, ctx, emitNode)})`;
+    } else {
+      out += `.push(${emitChildAsWidget(child, parentTag, ctx, emitNode)})`;
+    }
+  }
+  return out;
+}
+
+export function emitShowStandalone(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const cond = emitShowCondition(node, ctx);
+  const thenExpr = emitSingleOrColumnChildren(node.children, "Show", ctx, emitNode);
+  const fallback = node.props.fallback;
+  if (fallback && fallback.kind === "node") {
+    const elseExpr = emitNode(fallback.node, ctx);
+    return `if ${cond} { iced::Element::from(${thenExpr}) } else { iced::Element::from(${elseExpr}) }`;
+  }
+  return `if ${cond} { iced::Element::from(${thenExpr}) } else { iced::widget::Space::new().into() }`;
+}
+
+export function emitStack(
+  node: IrNode,
+  kind: "Column" | "Row",
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  let expr = `iced::widget::${kind}::new()${appendCollectionChildren(node.children, kind, ctx, emitNode)}`;
+
+  const spacing = readNumber(node.props, "spacing", kind);
+  if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
+
+  const padding = readPadding(node.props, "padding", kind);
+  if (padding) expr += `.padding(${emitPadding(padding)})`;
+
+  const width = readLength(node.props, "width", kind);
+  if (width) expr += `.width(${emitLength(width)})`;
+
+  const height = readLength(node.props, "height", kind);
+  if (height) expr += `.height(${emitLength(height)})`;
+
+  if (kind === "Column") {
+    const maxWidth = readNumber(node.props, "max_width", kind);
+    if (maxWidth !== undefined) expr += `.max_width(${formatFloat(maxWidth)})`;
+    const alignX = readString(node.props, "align_x", kind);
+    if (alignX) expr += `.align_x(${emitHorizontalAlign(alignX, kind)})`;
+  } else {
+    const alignY = readString(node.props, "align_y", kind);
+    if (alignY) expr += `.align_y(${emitVerticalAlign(alignY, kind)})`;
+  }
+
+  const clip = readBool(node.props, "clip", kind);
+  if (clip !== undefined) expr += `.clip(${clip})`;
+
+  // `.wrap()` consumes `Row` and returns `Wrapping`, so it MUST be chained last.
+  if (kind === "Row" && readBool(node.props, "wrap", kind) === true) {
+    expr += ".wrap()";
+  }
+
+  return expr;
+}
+
+export function emitText(node: IrNode, ctx: EmitViewContext): string {
+  const arg = emitTextChildren(node.children, "Text", ctx);
+  let expr = `iced::widget::text(${arg})`;
+
+  const size = readNumber(node.props, "size", "Text");
+  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+
+  const lineHeight = readNumber(node.props, "line_height", "Text");
+  if (lineHeight !== undefined) expr += `.line_height(${formatFloat(lineHeight)})`;
+
+  const wrapping = readString(node.props, "wrapping", "Text");
+  if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "Text")})`;
+
+  const fontExpr = emitFontStruct(node.props, "Text");
+  if (fontExpr) expr += `.font(${fontExpr})`;
+
+  const color = readColor(node.props, "color", "Text");
+  const rawDarkColor = node.dark?.props ? readColor(node.dark.props, "color", "Text") : undefined;
+  const darkColor =
+    rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
+  const pulse = isPulseAnimated(node);
+  const colorTransition = hasColorTransition(node) && Boolean(color && darkColor);
+  const dataRules = node.data_styles ?? [];
+  const dataConds = dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
+  const dataMut = dataConds
+    ? emitTextDataStyleMutations(dataRules, dataConds.vars, "style")
+    : null;
+  const hasDataStyles = Boolean(dataMut && dataMut.stmts.length > 0);
+
+  if (hasDataStyles && dataMut) {
+    const needsIsDark = dataMut.needsIsDark || (Boolean(darkColor) && !colorTransition);
+    const needsTheme = needsIsDark || pulse;
+    const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
+    const lines: string[] = [];
+    if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
+    if (colorTransition && color && darkColor) {
+      lines.push(
+        `let mut style = iced::widget::text::Style { color: Some(draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t)) };`,
+      );
+    } else if (darkColor) {
+      const lightOpt = color ? `Some(${emitColor(color)})` : "None";
+      lines.push(
+        `let mut style = iced::widget::text::Style { color: if is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } };`,
+      );
+    } else if (color) {
+      lines.push(`let mut style = iced::widget::text::Style { color: Some(${emitColor(color)}) };`);
+    } else {
+      lines.push("let mut style = iced::widget::text::Style::default();");
+    }
+    lines.push(...dataMut.stmts);
+    if (pulse) {
+      lines.push(
+        "style.color = Some(style.color.unwrap_or_else(|| theme.palette().text).scale_alpha(anim.pulse()));",
+      );
+    }
+    lines.push("style");
+    expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+  } else if (colorTransition && color && darkColor) {
+    const cExpr = pulse
+      ? `draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t).scale_alpha(anim.pulse())`
+      : `draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t)`;
+    expr += `.style(move |_theme: &iced::Theme| iced::widget::text::Style { color: Some(${cExpr}) })`;
+  } else if (pulse) {
+    if (darkColor) {
+      const lightExpr = color ? emitColor(color) : "theme.palette().text";
+      expr += `.style(move |theme: &iced::Theme| iced::widget::text::Style { color: Some((if theme.extended_palette().is_dark { ${emitColor(darkColor)} } else { ${lightExpr} }).scale_alpha(anim.pulse())) })`;
+    } else if (color) {
+      expr += `.style(move |_theme: &iced::Theme| iced::widget::text::Style { color: Some(${emitColor(color)}.scale_alpha(anim.pulse())) })`;
+    } else {
+      expr += `.style(move |theme: &iced::Theme| iced::widget::text::Style { color: Some(theme.palette().text.scale_alpha(anim.pulse())) })`;
+    }
+  } else if (darkColor) {
+    const lightOpt = color ? `Some(${emitColor(color)})` : "None";
+    const darkOpt = `Some(${emitColor(darkColor)})`;
+    expr += `.style(|theme: &iced::Theme| iced::widget::text::Style { color: if theme.extended_palette().is_dark { ${darkOpt} } else { ${lightOpt} } })`;
+  } else if (color) {
+    expr += `.color(${emitColor(color)})`;
+  }
+
+  const width = readLength(node.props, "width", "Text");
+  if (width) expr += `.width(${emitLength(width)})`;
+
+  const height = readLength(node.props, "height", "Text");
+  if (height) expr += `.height(${emitLength(height)})`;
+
+  const alignX = readString(node.props, "align_x", "Text");
+  if (alignX) expr += `.align_x(${emitTextAlign(alignX, "Text")})`;
+
+  const alignY = readString(node.props, "align_y", "Text");
+  if (alignY) expr += `.align_y(${emitVerticalAlign(alignY, "Text")})`;
+
+  return dataConds && hasDataStyles && dataMut
+    ? wrapWithDataConds(expr, dataConds.lets, dataMut.usedIndices)
+    : expr;
+}
+
+export function emitScrollArea(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const content = emitSingleOrColumnChildren(node.children, "ScrollArea", ctx, emitNode);
+  let expr = `iced::widget::scrollable(${content})`;
+  const widgetId = readString(node.props, "id", "ScrollArea");
+  if (widgetId) expr += `.id(iced::widget::Id::new(${escapeRustString(widgetId)}))`;
+  const width = readLength(node.props, "width", "ScrollArea");
+  if (width) expr += `.width(${emitLength(width)})`;
+  const height = readLength(node.props, "height", "ScrollArea");
+  if (height) expr += `.height(${emitLength(height)})`;
+  expr += emitScrollAreaStyle(node);
+  return expr;
+}
+
+export function emitSpacer(node: IrNode): string {
+  let expr = "iced::widget::Space::new()";
+  const width = readLength(node.props, "width", "Spacer");
+  const height = readLength(node.props, "height", "Spacer");
+  if (!width && !height) {
+    expr += ".width(iced::Length::Fill)";
+  } else {
+    if (width) expr += `.width(${emitLength(width)})`;
+    if (height) expr += `.height(${emitLength(height)})`;
+  }
+  return expr;
+}
+
+export function emitDivider(node: IrNode): string {
+  const orientation = readString(node.props, "orientation", "Divider") ?? "horizontal";
+  const thickness = readNumber(node.props, "thickness", "Divider") ?? 1;
+  return `iced::widget::rule::${orientation === "vertical" ? "vertical" : "horizontal"}(${formatIntOrFloat(thickness)})`;
+}

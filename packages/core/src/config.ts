@@ -1,0 +1,76 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { discoverAndEvaluateAppTree } from "./router.ts";
+import {
+  StaticEvalError,
+  type BuildResult,
+  type GeneratedFile,
+  type DrakiConfig,
+  type DrakiTarget,
+} from "./types.ts";
+
+export function defineConfig(config: DrakiConfig): DrakiConfig {
+  return config;
+}
+
+function normalizeTargets(target: DrakiTarget | DrakiTarget[]): DrakiTarget[] {
+  return Array.isArray(target) ? target : [target];
+}
+
+export async function loadDrakiConfig(configPath: string): Promise<DrakiConfig> {
+  const absPath = resolve(configPath);
+  const url = `${pathToFileURL(absPath).href}?t=${Date.now()}`;
+  const mod = (await import(url)) as { default?: unknown };
+
+  if (!mod.default || typeof mod.default !== "object") {
+    throw new StaticEvalError(
+      `Config file "${absPath}" must default-export defineConfig({ ... }).`,
+    );
+  }
+  return mod.default as DrakiConfig;
+}
+
+export async function buildProject(
+  config: DrakiConfig,
+  projectDir: string,
+): Promise<BuildResult> {
+  const absProjectDir = resolve(projectDir);
+  const targets = normalizeTargets(config.target);
+
+  if (targets.length === 0) {
+    throw new StaticEvalError(`draki.config.ts must specify at least one target.`);
+  }
+  if (!config.appDir) {
+    throw new StaticEvalError(`draki.config.ts must specify "appDir".`);
+  }
+
+  const absAppDir = resolve(absProjectDir, config.appDir);
+  const tree = await discoverAndEvaluateAppTree(absAppDir);
+  const writtenFiles: GeneratedFile[] = [];
+
+  for (const target of targets) {
+    const files = await target.emitAppRouter(tree, {
+      projectDir: absProjectDir,
+    });
+    for (const file of files) {
+      await writeGeneratedFile(file);
+      writtenFiles.push(file);
+    }
+  }
+
+  return {
+    projectDir: absProjectDir,
+    targets: targets.map((t) => t.name),
+    files: writtenFiles,
+  };
+}
+
+async function writeGeneratedFile(file: GeneratedFile): Promise<void> {
+  await mkdir(dirname(file.path), { recursive: true });
+  if (typeof file.content === "string") {
+    await writeFile(file.path, file.content, "utf8");
+  } else {
+    await writeFile(file.path, file.content);
+  }
+}

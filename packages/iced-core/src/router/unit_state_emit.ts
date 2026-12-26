@@ -1,0 +1,197 @@
+import { relative } from "node:path";
+import {
+  StaticEvalError,
+  type AppIrTree,
+  type IrDocument,
+  type RustContractSpec,
+} from "@draki/core";
+import { emitContractRustModule } from "../contract_emit.ts";
+import {
+  analyzeNodeAnimations,
+  createViewHoistPool,
+  emitNode,
+  type TreeAnimAnalysis,
+} from "../emit.ts";
+import type { ViewHoistPool } from "../emit/hoist.ts";
+import { AutoMessageCollector, emitAutoStateModule } from "../state_emit.ts";
+import { buildCombinedViewFields, emitCombinedStateModule } from "./combined_emit.ts";
+import { toPosixPath, type RouterEmitCollector } from "./helpers.ts";
+
+export interface EmitRoutedUnitOptions {
+  moduleName: string;
+  rsPath?: string;
+  contract?: RustContractSpec;
+  ir: IrDocument;
+  modeKind: "routed_page" | "routed_layout";
+  appMsgVariant?: string;
+  routeParams?: readonly string[];
+  pages: AppIrTree["pages"];
+  col: RouterEmitCollector;
+}
+
+export interface EmittedRoutedUnit {
+  body: string;
+  hoistPool: ViewHoistPool;
+  autoMessages?: AutoMessageCollector;
+  anim: TreeAnimAnalysis;
+  isCombined: boolean;
+  stateModName: string;
+  stateType?: string;
+  msgModName: string;
+  messageType?: string;
+  hasState: boolean;
+  hasMsg: boolean;
+  hasOnMount: boolean;
+  hasNewConstructor: boolean;
+  updateParams: string[];
+  updateNeedsPathname: boolean;
+}
+
+/**
+ * Unified state + view emission for routed pages, layouts, parallel slot pages,
+ * and parallel slot fallbacks. Supports pure `#[draki_model]` contracts, pure-TSX
+ * `useUiState()` auto-state, combined `State { data, ui }`, and stateless views.
+ */
+export function emitRoutedUnitViewAndState(
+  opts: EmitRoutedUnitOptions,
+): EmittedRoutedUnit {
+  const { moduleName, rsPath, contract, ir, modeKind, appMsgVariant, routeParams, pages, col } = opts;
+  const localStates = ir.local_states ?? [];
+
+  if (rsPath && !contract) {
+    throw new StaticEvalError(
+      `Rust module "${rsPath}" must annotate its state struct with #[draki_model] (or remove the .rs file to use pure-TSX useUiState()).`,
+    );
+  }
+
+  const isCombined = Boolean(contract) && localStates.length > 0;
+  const isAutoState = !contract && localStates.length > 0;
+  const autoMessages = isCombined
+    ? new AutoMessageCollector(localStates, "UiMessage")
+    : isAutoState
+      ? new AutoMessageCollector(localStates)
+      : undefined;
+  const contractMod = contract
+    ? emitContractRustModule(moduleName, contract)
+    : undefined;
+  const combinedFields =
+    isCombined && contractMod
+      ? buildCombinedViewFields(moduleName, contractMod)
+      : undefined;
+  const tentativeMsgPath = combinedFields
+    ? `${combinedFields.combinedModName}::Message`
+    : isAutoState
+      ? `${moduleName}::Message`
+      : contractMod?.hasMsg
+        ? `${contractMod.msgModName}::${contractMod.messageType}`
+        : undefined;
+
+  const anim = analyzeNodeAnimations(ir.root);
+  col.recordTransitionConfig(anim);
+
+  const hoistPool = createViewHoistPool(ir.root);
+  const body = emitNode(ir.root, {
+    ...(combinedFields ? combinedFields.ctxFields : {}),
+    mode:
+      modeKind === "routed_layout"
+        ? {
+            kind: "routed_layout",
+            pages,
+            msgPath: tentativeMsgPath,
+            appMsgVariant: tentativeMsgPath ? appMsgVariant : undefined,
+            ...(contract ? { stateModPath: moduleName } : {}),
+          }
+        : {
+            kind: "routed_page",
+            pages,
+            msgPath: tentativeMsgPath,
+            ...(contract ? { stateModPath: moduleName } : {}),
+          },
+    svgPool: col.svgPool,
+    imagePool: col.imagePool,
+    motionCurves: col.motionCurves,
+    motionTracks: col.motionTracks,
+    lottiePool: col.lottiePool,
+    hoistPool,
+    autoMessages,
+  });
+
+  let stateModName = moduleName;
+  let stateType = contract?.structName;
+  let msgModName = contractMod ? contractMod.msgModName : moduleName;
+  let messageType = contractMod?.hasMsg ? contractMod.messageType : undefined;
+  const dataHasOnMount = Boolean(contractMod?.hasOnMount);
+  const dataHasNewConstructor = Boolean(contract?.hasNewConstructor);
+  let hasOnMount = dataHasOnMount;
+  let updateParams: string[] = [];
+  let updateNeedsPathname = false;
+
+  if (isCombined && contract && contractMod && autoMessages && combinedFields) {
+    if (rsPath) {
+      const rel = toPosixPath(relative(col.outDir, rsPath));
+      col.modDecls.push(`#[path = ${JSON.stringify(rel)}]\npub mod ${moduleName};`);
+    }
+    if (contractMod.code.length > 0) {
+      col.modDecls.push(contractMod.code);
+    }
+    const autoMod = emitAutoStateModule(
+      combinedFields.uiModName,
+      "UiState",
+      "UiMessage",
+      autoMessages,
+    );
+    col.modDecls.push(autoMod.code);
+    const combinedMod = emitCombinedStateModule({
+      moduleName,
+      contract,
+      contractMod,
+      autoMod,
+      uiHasAsyncOps: autoMessages.hasAsyncOps,
+      dataHasOnMount,
+      dataHasNewConstructor,
+      routeParams,
+    });
+    col.modDecls.push(combinedMod.code);
+    stateModName = combinedMod.combinedModName;
+    msgModName = combinedMod.combinedModName;
+    stateType = "State";
+    messageType = combinedMod.hasMsg ? "Message" : undefined;
+    hasOnMount = combinedMod.hasOnMount;
+    updateParams = autoMod.updateParams;
+    updateNeedsPathname = autoMod.updateNeedsPathname;
+  } else if (contract) {
+    if (rsPath) {
+      const rel = toPosixPath(relative(col.outDir, rsPath));
+      col.modDecls.push(`#[path = ${JSON.stringify(rel)}]\npub mod ${moduleName};`);
+    }
+    if (contractMod && contractMod.code.length > 0) {
+      col.modDecls.push(contractMod.code);
+    }
+  } else if (autoMessages) {
+    const autoMod = emitAutoStateModule(moduleName, "State", "Message", autoMessages);
+    col.modDecls.push(autoMod.code);
+    stateType = "State";
+    messageType = autoMod.hasMsg ? "Message" : undefined;
+    hasOnMount = false;
+    updateParams = autoMod.updateParams;
+    updateNeedsPathname = autoMod.updateNeedsPathname;
+  }
+
+  return {
+    body,
+    hoistPool,
+    autoMessages,
+    anim,
+    isCombined,
+    stateModName,
+    stateType,
+    msgModName,
+    messageType,
+    hasState: Boolean(stateType),
+    hasMsg: Boolean(messageType),
+    hasOnMount,
+    hasNewConstructor: dataHasNewConstructor,
+    updateParams,
+    updateNeedsPathname,
+  };
+}

@@ -1,0 +1,10 @@
+{
+  "name": "profile-demo-ui",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@draki/core": "workspace:*",
+    "@draki/iced-core": "workspace:*",
+    "@draki/ui": "workspace:*"
+  }
+}

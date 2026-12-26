@@ -1,0 +1,2074 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import {
+  StaticEvalError,
+  localLottie,
+  type AppIrTree,
+  type IrDocument,
+  type RustContractSpec,
+} from "@draki/core";
+import { emitContractRustModule } from "../src/contract_emit.ts";
+import { formatRustCode, generateAppRouterRs } from "../src/index.ts";
+
+function emitSinglePageApp(
+  doc: IrDocument,
+  contractOrNames?: RustContractSpec | { structName: string; messageName: string },
+): string {
+  const effectiveContract: RustContractSpec | undefined =
+    contractOrNames && "methods" in contractOrNames
+      ? contractOrNames
+      : !doc.local_states || doc.local_states.length === 0
+        ? {
+            rsPath: "app/page.rs",
+            genTsPath: "app/.draki/page.gen.ts",
+            structName: contractOrNames?.structName ?? "State",
+            messageName: contractOrNames?.messageName ?? "Message",
+            enums: [],
+            fields: [],
+            methods: [{ name: "noop", kind: "action", params: [] }],
+          }
+        : undefined;
+  const tree: AppIrTree = {
+    appDir: "/tmp/app",
+    layouts: [],
+    parallelSlots: [],
+    pages: [
+      {
+        segments: [],
+        tsxPath: doc.source,
+        variantName: "Home",
+        moduleName: "page_home",
+        appMsgVariant: "PageHome",
+        viewFnName: "view_page_home",
+        params: [],
+        layoutIndices: [],
+        ...(effectiveContract ? { contract: effectiveContract } : {}),
+        ir: doc,
+      },
+    ],
+  };
+  return formatRustCode(generateAppRouterRs(tree, "/tmp/out"));
+}
+
+describe("@draki/iced-core codegen", () => {
+  test("emits Section 5.3 native iced Rust view with disabled & clip", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/profile/page.tsx",
+      root: {
+        tag: "Container",
+        props: {
+          padding: { kind: "padding", top: 24, right: 24, bottom: 24, left: 24 },
+          width: { kind: "length", mode: "fill" },
+          radius: { kind: "number", value: 6 },
+          border_width: { kind: "number", value: 1 },
+          bg: { kind: "color", r: 23, g: 23, b: 23 },
+          border_color: { kind: "color", r: 38, g: 38, b: 38 },
+          clip: { kind: "boolean", value: true },
+        },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Column",
+              props: { spacing: { kind: "number", value: 12 } },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {
+                      size: { kind: "number", value: 20 },
+                      weight: { kind: "string", value: "bold" },
+                    },
+                    children: [{ kind: "state", path: ["username"] }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Show",
+                    props: { when: { kind: "state", path: ["isEditing"] } },
+                    children: [
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Button",
+                          props: {
+                            on_press: {
+                              kind: "contract_action",
+                              variant: "Save",
+                            },
+                            disabled: { kind: "state", path: ["isBusy"] },
+                          },
+                          children: [{ kind: "text", value: "保存修改" }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc, { structName: "ProfileState", messageName: "ProfileMsg" });
+    assert.match(code, /fn view_page_home<'a>\(\s*state: &'a page_home::ProfileState/);
+    assert.match(code, /iced::widget::text\(&state\.username\)/);
+    assert.match(code, /\.size\(20\)/);
+    assert.match(code, /iced::font::Weight::Bold/);
+    assert.match(code, /\.extend\(/);
+    assert.match(code, /if state\.is_editing/);
+    assert.match(
+      code,
+      /\.on_press_maybe\(\s*\(!state\.is_busy\)\s*\.then_some\(\s*RouteEvent::Local\(\s*page_home_msg::ProfileMsg::Save,?\s*\),?\s*\),?\s*\)/,
+    );
+    assert.match(code, /\.clip\(true\)/);
+    assert.match(code, /iced::Color::from_rgb8\(23, 23, 23\)/);
+  });
+
+  test("emits iced button::Status match for hover, pressed, and disabled pseudo-classes", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Button",
+        props: {
+          on_press: { kind: "contract_action", variant: "Submit" },
+          bg: { kind: "color", r: 37, g: 99, b: 235 },
+          color: { kind: "color", r: 255, g: 255, b: 255 },
+          radius: { kind: "number", value: 6 },
+        },
+        states: {
+          hovered: {
+            bg: { kind: "color", r: 59, g: 130, b: 246 },
+            border_color: { kind: "color", r: 147, g: 197, b: 253 },
+          },
+          pressed: {
+            bg: { kind: "color", r: 29, g: 78, b: 216 },
+          },
+          disabled: {
+            bg: { kind: "color", r: 64, g: 64, b: 64 },
+          },
+        },
+        children: [{ kind: "text", value: "Submit" }],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /match status/);
+    assert.match(code, /iced::widget::button::Status::Hovered/);
+    assert.match(code, /iced::widget::button::Status::Pressed/);
+    assert.match(code, /iced::widget::button::Status::Disabled/);
+    assert.match(code, /\.\.base\.border/);
+    assert.match(code, /\.\.base/);
+  });
+
+  test("emits theme.extended_palette().is_dark branches for dark: and dark:hover: overrides", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Container",
+        props: {
+          bg: { kind: "color", r: 255, g: 255, b: 255 },
+        },
+        dark: {
+          props: {
+            bg: { kind: "color", r: 23, g: 23, b: 23 },
+          },
+        },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: { color: { kind: "color", r: 23, g: 23, b: 23 } },
+              dark: {
+                props: { color: { kind: "color", r: 255, g: 255, b: 255 } },
+              },
+              children: [{ kind: "text", value: "Hello" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: { kind: "contract_action", variant: "Submit" },
+                bg: { kind: "color", r: 245, g: 245, b: 245 },
+              },
+              states: {
+                hovered: { bg: { kind: "color", r: 229, g: 229, b: 229 } },
+              },
+              dark: {
+                props: { bg: { kind: "color", r: 38, g: 38, b: 38 } },
+                states: {
+                  hovered: { bg: { kind: "color", r: 64, g: 64, b: 64 } },
+                },
+              },
+              children: [{ kind: "text", value: "Click" }],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /theme\.extended_palette\(\)\.is_dark/);
+    assert.match(code, /iced::widget::text::Style/);
+    assert.match(code, /iced::widget::button::Status::Hovered/);
+    assert.match(code, /if is_dark/);
+  });
+
+  test("emits deduplicated Svg constants, animate-spin/pulse/bounce, and transition-colors interpolation", () => {
+    const svgXml =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /></svg>';
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Container",
+        props: {
+          bg: { kind: "color", r: 255, g: 255, b: 255 },
+          transition: { kind: "string", value: "colors" },
+          duration: { kind: "number", value: 200 },
+        },
+        dark: {
+          props: {
+            bg: { kind: "color", r: 23, g: 23, b: 23 },
+          },
+        },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Svg",
+              props: {
+                content: { kind: "string", value: svgXml },
+                width: { kind: "length", mode: "fixed", value: 16 },
+                height: { kind: "length", mode: "fixed", value: 16 },
+                animate: { kind: "string", value: "spin" },
+              },
+              children: [],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {
+                animate: { kind: "string", value: "bounce" },
+              },
+              children: [{ kind: "text", value: "Bounce" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {
+                color: { kind: "color", r: 16, g: 185, b: 129 },
+                animate: { kind: "string", value: "pulse" },
+              },
+              children: [{ kind: "text", value: "Pulse" }],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /const SVG_ICON_0: &\[u8\]/);
+    assert.match(code, /iced::widget::svg::Handle::from_memory\(SVG_ICON_0\)/);
+    assert.match(code, /anim\.spin_radians\(\)/);
+    assert.match(code, /anim\.bounce_offset\(\)/);
+    assert.match(code, /anim\.pulse\(\)/);
+    assert.match(code, /draki_lerp_color/);
+  });
+
+  test("emits iced::font::Family::Name with weight and italic style", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Text",
+        props: {
+          font_family: { kind: "string", value: "JetBrains Mono" },
+          weight: { kind: "string", value: "bold" },
+          font_style: { kind: "string", value: "italic" },
+        },
+        children: [{ kind: "text", value: "code" }],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /iced::font::Family::Name\("JetBrains Mono"\)/);
+    assert.match(code, /iced::font::Weight::Bold/);
+    assert.match(code, /iced::font::Style::Italic/);
+  });
+
+  test("emits DrakiMotion widget and deduplicated MOTION_CURVE_0 LUT for <Motion>", () => {
+    const linearCurve = Array.from({ length: 65 }, (_, i) => i / 64);
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Motion",
+              props: {
+                motion: {
+                  kind: "motion",
+                  initial: { x: 0, y: 16, scale: 0.96 },
+                  animate: { x: 0, y: 0, scale: 1 },
+                  while_hover: { x: 0, y: -2, scale: 1.03 },
+                  while_tap: { x: 0, y: 0, scale: 0.97 },
+                  duration: 0.45,
+                  delay: 0,
+                  repeat: 0,
+                  repeat_type: "loop",
+                  curve: linearCurve,
+                },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {},
+                    children: [{ kind: "text", value: "Animated A" }],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Motion",
+              props: {
+                motion: {
+                  kind: "motion",
+                  initial: { x: 0, y: 8, scale: 1 },
+                  animate: { x: 0, y: 0, scale: 1 },
+                  duration: 0.3,
+                  delay: 0,
+                  repeat: 0,
+                  repeat_type: "loop",
+                  curve: linearCurve,
+                },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {},
+                    children: [{ kind: "text", value: "Animated B" }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /const MOTION_CURVE_0: \[f32; 65\]/);
+    assert.doesNotMatch(code, /MOTION_CURVE_1/);
+    assert.doesNotMatch(code, /struct DrakiMotion<'a, Message>/);
+    assert.equal((code.match(/draki_iced_core::motion::DrakiMotion::new\(/g) ?? []).length, 2);
+    assert.match(code, /draki_iced_core::motion::DrakiMotionConfig/);
+    assert.match(code, /duration:\s*0\.45_f32/);
+    assert.match(code, /scale:\s*1\.03_f32/);
+    assert.match(code, /curve:\s*&MOTION_CURVE_0/);
+  });
+
+  test("emits MOTION_TRACK_0 for keyframe arrays and elides pure stagger orchestrator <Motion>", () => {
+    const linearCurve = Array.from({ length: 65 }, (_, i) => i / 64);
+    const track = Array.from({ length: 65 }, (_, i) => ({
+      x: i,
+      y: 0,
+      scale: 1,
+    }));
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Motion",
+        props: {
+          motion: {
+            kind: "motion",
+            initial: { x: 0, y: 0, scale: 1 },
+            animate: { x: 0, y: 0, scale: 1 },
+            duration: 0.35,
+            delay: 0,
+            repeat: 0,
+            repeat_type: "loop",
+            curve: linearCurve,
+            orchestrator_only: true,
+          },
+        },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Motion",
+              props: {
+                motion: {
+                  kind: "motion",
+                  initial: { x: 0, y: 0, scale: 1 },
+                  animate: { x: 64, y: 0, scale: 1 },
+                  duration: 1,
+                  delay: 0.1,
+                  repeat: -1,
+                  repeat_type: "loop",
+                  curve: linearCurve,
+                  keyframes: track,
+                },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {},
+                    children: [{ kind: "text", value: "Keyframed" }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(
+      code,
+      /const MOTION_TRACK_0: \[draki_iced_core::motion::DrakiMotionPose; 65\]/,
+    );
+    assert.match(code, /keyframes: Some\(&MOTION_TRACK_0\)/);
+    assert.match(code, /delay: 0\.1_f32/);
+    // Orchestrator wrapper was elided -> only ONE DrakiMotion::new call!
+    const newMatches = code.match(/draki_iced_core::motion::DrakiMotion::new\(/g) ?? [];
+    assert.equal(newMatches.length, 1);
+  });
+
+  test("emits Iced native Input, Checkbox, Switch, Slider, Progress, Select, Radio, Divider, Spacer, ScrollArea and <For>", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/widgets/page.tsx",
+      root: {
+        tag: "ScrollArea",
+        props: { width: { kind: "length", mode: "fill" } },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Input",
+                    props: {
+                      placeholder: { kind: "string", value: "Type..." },
+                      value: { kind: "state", path: ["query"] },
+                      on_change: { kind: "contract_action", variant: "SetQuery", acceptsPayload: true },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Checkbox",
+                    props: {
+                      label: { kind: "string", value: "Agree" },
+                      checked: { kind: "state", path: ["agree"] },
+                      on_toggle: { kind: "contract_action", variant: "ToggleAgree", acceptsPayload: true },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Switch",
+                    props: {
+                      label: { kind: "string", value: "Notify" },
+                      checked: { kind: "state", path: ["notify"] },
+                      on_toggle: { kind: "contract_action", variant: "ToggleNotify", acceptsPayload: true },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Slider",
+                    props: {
+                      min: { kind: "number", value: 0 },
+                      max: { kind: "number", value: 100 },
+                      value: { kind: "state", path: ["volume"] },
+                      on_change: { kind: "contract_action", variant: "SetVolume", acceptsPayload: true },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Progress",
+                    props: {
+                      min: { kind: "number", value: 0 },
+                      max: { kind: "number", value: 100 },
+                      value: { kind: "state", path: ["volume"] },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Select",
+                    props: {
+                      options: { kind: "string_list", values: ["Rust", "Go"] },
+                      value: { kind: "state", path: ["lang"] },
+                      on_change: { kind: "contract_action", variant: "SetLang", acceptsPayload: true },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Radio",
+                    props: {
+                      label: { kind: "string", value: "Compact" },
+                      value: { kind: "string", value: "compact" },
+                      selected: { kind: "state", path: ["density"] },
+                      on_select: { kind: "contract_action", variant: "SetDensity", acceptsPayload: true },
+                    },
+                    children: [],
+                  },
+                },
+                { kind: "node", node: { tag: "Divider", props: {}, children: [] } },
+                { kind: "node", node: { tag: "Spacer", props: {}, children: [] } },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "For",
+                    props: { each: { kind: "state", path: ["items"] } },
+                    children: [
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Text",
+                          props: {},
+                          children: [{ kind: "loop_item", var_name: "item", path: [] }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /iced::widget::scrollable\(/);
+    assert.match(code, /iced::widget::text_input\(/);
+    assert.match(code, /iced::widget::checkbox\(/);
+    assert.match(code, /iced::widget::toggler\(/);
+    assert.match(code, /iced::widget::slider\(/);
+    assert.match(code, /iced::widget::progress_bar\(/);
+    assert.match(code, /iced::widget::pick_list\(/);
+    assert.match(code, /iced::widget::radio\(/);
+    assert.match(code, /iced::widget::rule::horizontal\(/);
+    assert.match(code, /iced::widget::Space::new\(\)\.width\(iced::Length::Fill\)/);
+    assert.match(code, /state\s*\.items[\s\S]*?\.iter\(\)[\s\S]*?\.map\(/);
+  });
+
+  test("emits iced::Shadow for container and button shadow / hover:shadow / dark:shadow", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Container",
+        props: {
+          bg: { kind: "color", r: 255, g: 255, b: 255 },
+          shadow: {
+            kind: "shadow",
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0.18,
+            offset_x: 0,
+            offset_y: 4,
+            blur_radius: 8,
+          },
+        },
+        dark: {
+          props: {
+            shadow: {
+              kind: "shadow",
+              r: 0,
+              g: 0,
+              b: 0,
+              a: 0.3,
+              offset_x: 0,
+              offset_y: 12,
+              blur_radius: 24,
+            },
+          },
+        },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                bg: { kind: "color", r: 37, g: 99, b: 235 },
+                shadow: {
+                  kind: "shadow",
+                  r: 0,
+                  g: 0,
+                  b: 0,
+                  a: 0.08,
+                  offset_x: 0,
+                  offset_y: 1,
+                  blur_radius: 2,
+                },
+              },
+              states: {
+                hovered: {
+                  shadow: {
+                    kind: "shadow",
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0.24,
+                    offset_x: 0,
+                    offset_y: 8,
+                    blur_radius: 16,
+                  },
+                },
+              },
+              children: [{ kind: "text", value: "Shadow" }],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /iced::Shadow \{/);
+    assert.match(code, /blur_radius: 8\.0_f32/);
+    assert.match(code, /blur_radius: 24\.0_f32/);
+    assert.match(code, /blur_radius: 16\.0_f32/);
+  });
+
+  test("emits linear gradient backgrounds and all extended native Iced widgets", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Container",
+        props: {
+          gradient: {
+            kind: "gradient",
+            angle_deg: 90,
+            stops: [
+              { offset: 0, r: 37, g: 99, b: 235 },
+              { offset: 0.5, r: 79, g: 70, b: 229 },
+              { offset: 1, r: 147, g: 51, b: 234 },
+            ],
+          },
+        },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Tooltip",
+                    props: {
+                      content: { kind: "string", value: "Hint" },
+                      position: { kind: "string", value: "right" },
+                    },
+                    children: [
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Text",
+                          props: {},
+                          children: [{ kind: "text", value: "Target" }],
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Image",
+                    props: {
+                      src: { kind: "image_asset", file_name: "demo-1234.png" },
+                      content_fit: { kind: "string", value: "cover" },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Markdown",
+                    props: {
+                      items: { kind: "state", path: ["md"] },
+                      on_link_click: { kind: "contract_action", variant: "OpenUrl", acceptsPayload: true },
+                      size: { kind: "number", value: 14 },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Stack",
+                    props: {},
+                    children: [
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Pin",
+                          props: { x: { kind: "number", value: 10 }, y: { kind: "number", value: 8 } },
+                          children: [],
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Grid",
+                    props: { columns: { kind: "number", value: 3 }, spacing: { kind: "number", value: 8 } },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "MouseArea",
+                    props: {
+                      on_press: { kind: "contract_action", variant: "Click" },
+                      on_right_press: { kind: "contract_action", variant: "RightClick" },
+                      cursor: { kind: "string", value: "pointer" },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "VerticalSlider",
+                    props: {
+                      min: { kind: "number", value: 0 },
+                      max: { kind: "number", value: 100 },
+                      value: { kind: "state", path: ["level"] },
+                      on_change: { kind: "contract_action", variant: "SetLevel", acceptsPayload: true },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "QrCode",
+                    props: { data: { kind: "state", path: ["qr"] }, cell_size: { kind: "number", value: 4 } },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "TextEditor",
+                    props: {
+                      content: { kind: "state", path: ["editor"] },
+                      on_action: { kind: "contract_action", variant: "Edit", acceptsPayload: true },
+                    },
+                    children: [],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "ComboBox",
+                    props: {
+                      state: { kind: "state", path: ["combo"] },
+                      value: { kind: "state", path: ["selected"] },
+                      on_select: { kind: "contract_action", variant: "Select", acceptsPayload: true },
+                    },
+                    children: [],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /iced::Background::Gradient\(iced::Gradient::Linear\(/);
+    assert.match(code, /iced::Degrees\(90\.0_f32\)/);
+    assert.match(code, /static IMG_ASSET_0: std::sync::LazyLock<iced::widget::image::Handle>/);
+    assert.match(code, /iced::widget::tooltip\(/);
+    assert.match(code, /iced::widget::image\(IMG_ASSET_0\.clone\(\)\)/);
+    assert.match(code, /iced::widget::markdown::view\(/);
+    assert.match(code, /iced::widget::Stack::new\(\)/);
+    assert.match(code, /iced::widget::pin\(/);
+    assert.match(code, /iced::widget::Grid::new\(\)/);
+    assert.match(code, /iced::widget::mouse_area\(/);
+    assert.match(code, /iced::widget::vertical_slider\(/);
+    assert.match(code, /iced::widget::qr_code\(/);
+    assert.match(code, /iced::widget::text_editor\(/);
+    assert.match(code, /iced::widget::combo_box\(/);
+  });
+
+  test("emits auto-generated State, Message, and update() for useUiState + auto-managed widget state", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/auto/page.tsx",
+      local_states: [
+        { id: "open", kind: "bool", initial: true },
+        { id: "count", kind: "int", initial: 0 },
+        { id: "volume", kind: "float", initial: 50 },
+        { id: "w0", kind: "markdown_items", source: "# Hi" },
+        { id: "w1", kind: "text_editor", initial: "fn main() {}" },
+      ],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    { op: "toggle", field: "open" },
+                    { op: "inc", field: "count", by: 1 },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Go" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Slider",
+              props: {
+                min: { kind: "number", value: 0 },
+                max: { kind: "number", value: 100 },
+                value: { kind: "state", path: ["volume"] },
+                on_change: { kind: "local_setter", field: "volume", valueKind: "number" },
+              },
+              children: [],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "TextEditor",
+              props: {
+                content: { kind: "state", path: ["w1"] },
+                on_action: {
+                  kind: "local_widget_action",
+                  field: "w1",
+                  widgetKind: "text_editor",
+                },
+              },
+              children: [],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /pub mod page_home \{/);
+    assert.match(code, /pub open: bool,/);
+    assert.match(code, /pub count: i32,/);
+    assert.match(code, /pub volume: f32,/);
+    assert.match(code, /pub w0: Vec<iced::widget::markdown::Item>,/);
+    assert.match(code, /pub w1: iced::widget::text_editor::Content,/);
+    assert.match(code, /self\.open = !self\.open;/);
+    assert.match(code, /self\.count \+= 1;/);
+    assert.match(code, /self\.w1\.perform\(v\);/);
+  });
+
+  test("emits iced::clipboard write/read tasks in auto UI state modules", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/clipboard/page.tsx",
+      local_states: [{ id: "title", kind: "string", initial: "Note" }],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    { op: "clipboard_write", value: { kind: "state", field: "title" } },
+                    { op: "clipboard_read", target_field: "title" },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Clipboard" }],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /iced::clipboard::write\(self\.title\.clone\(\)\)/);
+    assert.match(code, /iced::clipboard::read\(\)\.map\(/);
+  });
+
+  test("emits alpha colors, per-corner radius, FillPortion, max_width/max_height, Row::wrap, and Text line_height/wrapping", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/settings/[section]/page.tsx",
+      local_states: [{ id: "description", kind: "string", initial: "" }],
+      root: {
+        tag: "Container",
+        props: {
+          width: { kind: "length", mode: "portion", value: 2 },
+          max_width: { kind: "number", value: 512 },
+          max_height: { kind: "number", value: 420 },
+          bg: { kind: "color", r: 59, g: 130, b: 246, a: 0.2 },
+          border_color: { kind: "color", r: 0, g: 0, b: 0, a: 0 },
+          radius: { kind: "radius", top_left: 12, top_right: 12, bottom_right: 0, bottom_left: 0 },
+        },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Row",
+              props: {
+                wrap: { kind: "boolean", value: true },
+                clip: { kind: "boolean", value: true },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {
+                      line_height: { kind: "number", value: 1.625 },
+                      wrapping: { kind: "string", value: "word-or-glyph" },
+                      align_y: { kind: "string", value: "center" },
+                    },
+                    children: [{ kind: "state", path: ["description"] }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /iced::Length::FillPortion\(2\)/);
+    assert.match(code, /\.max_width\(512\.0_f32\)/);
+    assert.match(code, /\.max_height\(420\.0_f32\)/);
+    assert.match(code, /iced::Color::from_rgba8\(59, 130, 246, 0\.2_f32\)/);
+    assert.match(code, /iced::Color::TRANSPARENT/);
+    assert.match(code, /iced::border::Radius \{/);
+    assert.match(code, /\.clip\(true\)\s*\.wrap\(\)/);
+    assert.match(code, /\.line_height\(1\.625_f32\)/);
+    assert.match(code, /\.wrapping\(iced::widget::text::Wrapping::WordOrGlyph\)/);
+    assert.match(code, /\.align_y\(iced::alignment::Vertical::Center\)/);
+  });
+
+  test("emits native Iced 0.14 Table, PaneGrid, Opaque, Float, focus ops, and styled Input/Progress", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/native/page.tsx",
+      local_states: [
+        { id: "query", kind: "string", initial: "" },
+        { id: "w0", kind: "pane_grid", axis: "vertical", ratio: 0.45, paneCount: 2 },
+      ],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Input",
+              props: {
+                id: { kind: "string", value: "search-box" },
+                value: { kind: "state", path: ["query"] },
+                on_change: { kind: "local_setter", field: "query", valueKind: "string" },
+                bg: { kind: "color", r: 255, g: 255, b: 255 },
+                border_color: { kind: "color", r: 59, g: 130, b: 246 },
+                radius: { kind: "number", value: 6 },
+              },
+              children: [],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    { op: "widget_focus", target_id: "search-box" },
+                    { op: "widget_focus_next" },
+                    { op: "widget_snap_to_end", target_id: "feed" },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Focus" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Table",
+              props: {
+                padding_x: { kind: "number", value: 8 },
+                separator: { kind: "number", value: 1 },
+                table_spec: {
+                  kind: "table_spec",
+                  static_row_count: 1,
+                  columns: [
+                    {
+                      header_text: "Col",
+                      static_cells: [{ tag: "Text", props: {}, children: [{ kind: "text", value: "Val" }] }],
+                    },
+                  ],
+                },
+              },
+              children: [],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "PaneGrid",
+              props: {
+                state: { kind: "state", path: ["w0"] },
+                on_resize: { kind: "local_widget_action", field: "w0", widgetKind: "pane_grid_resize" },
+                on_drag: { kind: "local_widget_action", field: "w0", widgetKind: "pane_grid_drag" },
+                pane_grid_spec: {
+                  kind: "pane_grid_spec",
+                  panes: [
+                    { title: "Left", body: { tag: "Text", props: {}, children: [{ kind: "text", value: "A" }] } },
+                    { title: "Right", body: { tag: "Text", props: {}, children: [{ kind: "text", value: "B" }] } },
+                  ],
+                },
+              },
+              children: [],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Float",
+              props: { scale: { kind: "number", value: 1.05 }, translate_x: { kind: "number", value: 4 } },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Opaque",
+                    props: {},
+                    children: [{ kind: "text", value: "Overlay" }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /iced::widget::Id::new\("search-box"\)/);
+    assert.match(code, /iced::widget::text_input::default\(theme, status\)/);
+    assert.match(code, /iced::widget::operation::focus\(iced::widget::Id::new\("search-box"\)\)/);
+    assert.match(code, /iced::widget::operation::focus_next\(\)/);
+    assert.match(code, /iced::widget::operation::snap_to_end\(iced::widget::Id::new\("feed"\)\)/);
+    assert.match(code, /iced::widget::table\(/);
+    assert.match(code, /iced::widget::pane_grid\(/);
+    assert.match(code, /iced::widget::pane_grid::State::with_configuration\(/);
+    assert.match(code, /self\.w0\.resize\(v\.split, v\.ratio\);/);
+    assert.match(code, /self\.w0\.drop\(pane, target\);/);
+    assert.match(code, /iced::widget::float\(/);
+    assert.match(code, /iced::widget::opaque\(/);
+  });
+
+  test("emits idiomatic zero-warning Rust for draki_ops expressions, loop index, and removeAt(idx)", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/ops/page.tsx",
+      local_states: [
+        { id: "loading", kind: "bool", initial: false },
+        { id: "title", kind: "string", initial: "" },
+        { id: "volume", kind: "float", initial: 80 },
+        { id: "items", kind: "string_list", initial: ["a", "b"] },
+      ],
+      root: {
+        tag: "Column",
+        props: { spacing: { kind: "number", value: 8 } },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {},
+              children: [
+                { kind: "text", value: "Count: " },
+                { kind: "expr", expr: { kind: "op_call", op: "len", args: [{ kind: "state", path: ["items"] }] } },
+              ],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Show",
+              props: {
+                when: {
+                  kind: "expr",
+                  expr: {
+                    kind: "op_call",
+                    op: "num_gte",
+                    args: [
+                      { kind: "state", path: ["volume"] },
+                      { kind: "literal_number", value: 80 },
+                    ],
+                  },
+                },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: {
+                      disabled: {
+                        kind: "expr",
+                        expr: {
+                          kind: "op_call",
+                          op: "or",
+                          args: [
+                            { kind: "state", path: ["loading"] },
+                            { kind: "op_call", op: "str_is_empty", args: [{ kind: "state", path: ["title"] }] },
+                          ],
+                        },
+                      },
+                      on_press: {
+                        kind: "local_action",
+                        ops: [{ op: "toggle", field: "loading" }],
+                      },
+                    },
+                    children: [{ kind: "text", value: "Loud" }],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Show",
+              props: {
+                when: {
+                  kind: "expr",
+                  expr: { kind: "op_call", op: "is_empty", args: [{ kind: "state", path: ["items"] }] },
+                },
+                fallback: {
+                  kind: "node",
+                  node: {
+                    tag: "For",
+                    props: { each: { kind: "state", path: ["items"] } },
+                    children: [
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Row",
+                          props: {},
+                          children: [
+                            {
+                              kind: "node",
+                              node: {
+                                tag: "Text",
+                                props: {},
+                                children: [
+                                  { kind: "text", value: "#" },
+                                  { kind: "loop_index", var_name: "index" },
+                                  { kind: "text", value: " " },
+                                  { kind: "loop_item", var_name: "item", path: [] },
+                                ],
+                              },
+                            },
+                            {
+                              kind: "node",
+                              node: {
+                                tag: "Button",
+                                props: {
+                                  on_press: {
+                                    kind: "local_action",
+                                    ops: [{ op: "remove_at", field: "items", index_var: "index" }],
+                                  },
+                                },
+                                children: [{ kind: "text", value: "x" }],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {},
+                    children: [{ kind: "text", value: "Empty" }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /format!\(\s*"Count: \{\}",\s*draki_ops::len\(&state\.items\)\s*\)/);
+    assert.match(code, /if draki_ops::num_gte\(\(state\.volume\) as f64, 80\.0_f64\)/);
+    assert.match(code, /!draki_ops::or\(state\.loading, draki_ops::str_is_empty\(&state\.title\)\)/);
+    assert.match(code, /if draki_ops::is_empty\(&state\.items\)/);
+    assert.match(code, /\.iter\(\)\s*\.enumerate\(\)\s*\.map\(\|\(index, item\)\|/);
+    assert.match(code, /RouteEvent::Local\(page_home::Message::RemoveItems\(index\)\)/);
+    assert.match(code, /RemoveItems\(usize\)/);
+    assert.match(code, /if v < self\.items\.len\(\) \{/);
+    assert.match(code, /self\.items\.remove\(v\);/);
+  });
+
+  test("emits highlighted TextEditor with cached text shadow, live preview sync, and draki_ops filter iteration", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/editor/page.tsx",
+      local_states: [
+        { id: "query", kind: "string", initial: "" },
+        { id: "files", kind: "string_list", initial: ["README.md"] },
+        { id: "dirty", kind: "bool", initial: false },
+        { id: "hl_theme", kind: "string", initial: "base16-ocean" },
+        { id: "editor", kind: "text_editor", initial: "# Hi" },
+        { id: "preview", kind: "markdown_items", source: "# Hi" },
+      ],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {},
+              children: [
+                {
+                  kind: "expr",
+                  expr: {
+                    kind: "op_call",
+                    op: "str_len",
+                    args: [{ kind: "state", path: ["editor"] }],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "For",
+              props: {
+                each: {
+                  kind: "expr",
+                  expr: {
+                    kind: "op_call",
+                    op: "filter",
+                    is_list: true,
+                    args: [
+                      { kind: "state", path: ["files"] },
+                      {
+                        kind: "op_lambda",
+                        params: ["f"],
+                        body: {
+                          kind: "op_call",
+                          op: "str_contains_ci",
+                          args: [
+                            { kind: "op_var", name: "f" },
+                            { kind: "state", path: ["query"] },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {},
+                    children: [{ kind: "loop_item", var_name: "item", path: [] }],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "TextEditor",
+              props: {
+                content: { kind: "state", path: ["editor"] },
+                highlight: { kind: "string", value: "md" },
+                highlight_theme: { kind: "state", path: ["hl_theme"] },
+                on_action: {
+                  kind: "local_widget_action",
+                  field: "editor",
+                  widgetKind: "text_editor",
+                  syncMarkdownField: "preview",
+                  dirtyField: "dirty",
+                },
+              },
+              children: [],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(code, /pub __draki_text_editor: String/);
+    assert.match(code, /draki_ops::str_len\(&state\.__draki_text_editor\)/);
+    assert.match(
+      code,
+      /draki_ops::filter\(\s*&state\.files,\s*\|f\|\s*(?:draki_ops::str_contains_ci\(f,\s*&state\.query\)|\{\s*draki_ops::str_contains_ci\(f,\s*&state\.query\)\s*\}),?\s*\)\s*\.into_iter\(\)/,
+    );
+    assert.match(code, /\.highlight\(\s*"md"/);
+    assert.match(code, /iced::highlighter::Theme::SolarizedDark/);
+    assert.match(code, /self\.__draki_text_editor = self\.editor\.text\(\);/);
+    assert.match(code, /self\.preview =\s*iced::widget::markdown::parse\(&self\.__draki_text_editor\)\.collect\(\);/);
+    assert.match(code, /self\.dirty = true;/);
+  });
+
+  test("emits native Iced GPU Canvas DrakiChartProgram for static and dynamic contract getter charts", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/charts/page.tsx",
+      local_states: [{ id: "projects", kind: "string_list", initial: ["a", "b"] }],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Chart",
+              props: {
+                height: { kind: "length", mode: "fixed", value: 210 },
+                chart_spec: {
+                  kind: "chart_spec",
+                  chart_type: "bar",
+                  labels_expr: { kind: "state", path: ["projects"] },
+                  series: [
+                    {
+                      label: "Words",
+                      values_expr: {
+                        kind: "method_call",
+                        method: "word_counts",
+                        args: [],
+                      },
+                      color: { r: 99, g: 102, b: 241 },
+                      dark_color: { r: 129, g: 140, b: 248 },
+                    },
+                  ],
+                  show_grid: true,
+                  show_axes: true,
+                  show_tooltip: true,
+                  animate: true,
+                  bar_radius: 5,
+                },
+              },
+              children: [],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Chart",
+              props: {
+                chart_spec: {
+                  kind: "chart_spec",
+                  chart_type: "donut",
+                  labels: ["Rust", "TSX"],
+                  series: [
+                    {
+                      label: "LOC",
+                      values: [70, 30],
+                      color: { r: 16, g: 185, b: 129 },
+                    },
+                  ],
+                  donut_ratio: 0.62,
+                  show_legend: true,
+                  show_tooltip: true,
+                  animate: false,
+                },
+              },
+              children: [],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.doesNotMatch(code, /struct DrakiChartProgram/);
+    assert.match(code, /draki_iced_core::chart::DrakiChartProgram/);
+    assert.match(code, /draki_iced_core::chart::DrakiChartSeries/);
+    assert.match(code, /draki_iced_core::chart::DrakiChartKind::Bar/);
+    assert.match(code, /draki_iced_core::chart::DrakiChartKind::Donut/);
+    assert.match(code, /bar_radius:\s*5(?:\.0)?_f32/);
+    assert.match(code, /donut_ratio:\s*0\.62_f32/);
+    assert.match(code, /show_legend:\s*true/);
+    assert.match(code, /state\.word_counts\(\)/);
+    assert.doesNotMatch(code, /elapsed: anim\.elapsed/);
+  });
+
+  test("emits zero-JSON-runtime LOTTIE_ASSET_0 and DrakiLottieProgram GPU Canvas player", () => {
+    const baked = localLottie({
+      v: "5.7.4",
+      fr: 30,
+      ip: 0,
+      op: 15,
+      w: 80,
+      h: 80,
+      layers: [
+        {
+          ind: 1,
+          ty: 4,
+          ks: { o: { a: 0, k: 100 }, r: { a: 0, k: 0 }, p: { a: 0, k: [40, 40, 0] }, a: { a: 0, k: [0, 0, 0] }, s: { a: 0, k: [100, 100, 100] } },
+          shapes: [
+            {
+              ty: "gr",
+              it: [
+                { ty: "rc", p: { a: 0, k: [0, 0] }, s: { a: 0, k: [40, 40] }, r: { a: 0, k: 8 } },
+                { ty: "fl", c: { a: 0, k: [0.3, 0.4, 0.95, 1] }, o: { a: 0, k: 100 } },
+                { ty: "tr", p: { a: 0, k: [0, 0] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] }, r: { a: 0, k: 0 }, o: { a: 0, k: 100 } },
+              ],
+            },
+          ],
+          ip: 0,
+          op: 15,
+        },
+      ],
+    });
+
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/lottie/page.tsx",
+      local_states: [{ id: "playing", kind: "bool", initial: true }],
+      root: {
+        tag: "Lottie",
+        props: {
+          src: { kind: "lottie_asset", asset_id: baked.assetId },
+          width: { kind: "length", mode: "fixed", value: 96 },
+          height: { kind: "length", mode: "fixed", value: 96 },
+          loop: { kind: "boolean", value: true },
+          speed: { kind: "number", value: 1.2 },
+          playing: { kind: "state", path: ["playing"] },
+        },
+        children: [],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(
+      code,
+      /const LOTTIE_ASSET_0: draki_iced_core::lottie::DrakiLottieSpec/,
+    );
+    assert.doesNotMatch(code, /struct DrakiLottieProgram/);
+    assert.match(code, /draki_iced_core::lottie::DrakiLottieProgram/);
+    assert.match(code, /spec:\s*&LOTTIE_ASSET_0/);
+    assert.match(code, /looping:\s*true/);
+    assert.match(code, /fps:\s*30(?:\.0)?_f32/);
+    assert.match(code, /playing: state\.playing/);
+    assert.match(code, /speed: 1\.2_f32/);
+    assert.doesNotMatch(code, /elapsed: anim\.elapsed/);
+  });
+
+  test("hoists repeated draki_ops op_call expressions once per view() via CSE let bindings", () => {
+    const filterExpr = {
+      kind: "op_call" as const,
+      op: "filter",
+      is_list: true,
+      args: [
+        { kind: "state" as const, path: ["items"] },
+        {
+          kind: "op_lambda" as const,
+          params: ["it"],
+          body: {
+            kind: "op_call" as const,
+            op: "str_contains_ci",
+            args: [
+              { kind: "op_var" as const, name: "it" },
+              { kind: "state" as const, path: ["query"] },
+            ],
+          },
+        },
+      ],
+    };
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/cse/page.tsx",
+      local_states: [
+        { id: "items", kind: "string_list", initial: ["a", "b"] },
+        { id: "query", kind: "string", initial: "" },
+      ],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {},
+              children: [{ kind: "expr", expr: { kind: "op_call", op: "len", args: [filterExpr] } }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Show",
+              props: {
+                when: {
+                  kind: "expr",
+                  expr: { kind: "op_call", op: "is_empty", args: [filterExpr] },
+                },
+                fallback: {
+                  kind: "node",
+                  node: {
+                    tag: "For",
+                    props: { each: { kind: "expr", expr: filterExpr } },
+                    children: [
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Text",
+                          props: {},
+                          children: [{ kind: "loop_item", var_name: "item", path: [] }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {},
+                    children: [{ kind: "text", value: "Empty" }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.match(
+      code,
+      /let __draki_c0 = draki_ops::filter\(&state\.items, \|it\|\s*\{?\s*draki_ops::str_contains_ci\(it, &state\.query\)\s*\}?\);/,
+    );
+    assert.equal(code.match(/draki_ops::filter\(/g)?.length, 1);
+    assert.match(code, /draki_ops::is_empty\(&__draki_c0\)/);
+    assert.match(code, /__draki_c0\s*\.iter\(\)/);
+  });
+
+  test("emits data_styles conditional overrides, method_call CSE hoisting, and Rust contract Message/update()", () => {
+    const visibleCall = {
+      kind: "method_call" as const,
+      method: "visible_files",
+      args: [],
+      is_list: true,
+    };
+
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                bg: { kind: "color", r: 244, g: 244, b: 245 },
+                on_press: {
+                  kind: "contract_action",
+                  variant: "SetViewMode",
+                  args: [{ kind: "literal_string", value: "split" }],
+                  enumType: "ViewMode",
+                },
+              },
+              data_styles: [
+                {
+                  attr: "active",
+                  cond: {
+                    kind: "expr",
+                    expr: { kind: "method_call", method: "is_split", args: [] },
+                  },
+                  props: { bg: { kind: "color", r: 255, g: 255, b: 255 } },
+                  dark_props: { bg: { kind: "color", r: 39, g: 39, b: 42 } },
+                },
+                {
+                  attr: "mode",
+                  value: "split",
+                  cond: { kind: "state", path: ["view_mode"] },
+                  props: { border_color: { kind: "color", r: 79, g: 70, b: 229 } },
+                },
+              ],
+              children: [{ kind: "text", value: "Split" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {},
+              children: [{ kind: "expr", expr: { kind: "op_call", op: "len", args: [visibleCall] } }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "For",
+              props: { each: { kind: "expr", expr: visibleCall } },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: {
+                      on_press: {
+                        kind: "contract_action",
+                        variant: "OpenFile",
+                        args: [{ kind: "loop_index", var_name: "index" }],
+                      },
+                    },
+                    data_styles: [
+                      {
+                        attr: "active",
+                        cond: {
+                          kind: "expr",
+                          expr: {
+                            kind: "method_call",
+                            method: "is_active_file",
+                            args: [{ kind: "loop_index", var_name: "index" }],
+                          },
+                        },
+                        props: { bg: { kind: "color", r: 79, g: 70, b: 229 } },
+                      },
+                    ],
+                    children: [{ kind: "loop_item", var_name: "item", path: [] }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const viewCode = emitSinglePageApp(doc);
+    assert.match(viewCode, /let __draki_c0 = state\.visible_files\(\);/);
+    assert.equal(viewCode.match(/state\.visible_files\(\)/g)?.length, 1);
+    assert.match(viewCode, /let __draki_d0: bool = state\.is_split\(\);/);
+    assert.match(viewCode, /AsRef::<str>::as_ref\(&state\.view_mode\) == "split"/);
+    assert.match(
+      viewCode,
+      /RouteEvent::Local\(page_home_msg::Message::SetViewMode\(\s*page_home::ViewMode::Split,?\s*\)\)/,
+    );
+    assert.match(viewCode, /\.enumerate\(\)/);
+    assert.match(viewCode, /RouteEvent::Local\(page_home_msg::Message::OpenFile\(index\)\)/);
+
+    const spec: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [
+        {
+          name: "ViewMode",
+          variants: [
+            { name: "Editor", value: "editor" },
+            { name: "Split", value: "split" },
+          ],
+        },
+      ],
+      fields: [
+        { name: "sidebar_open", rustType: "bool", tsType: "boolean", autoSet: true, autoToggle: true },
+        { name: "view_mode", rustType: "ViewMode", tsType: "ViewMode", autoSet: true, autoToggle: false, enumName: "ViewMode" },
+      ],
+      methods: [
+        { name: "copy_all", kind: "action", params: [], returnsTask: true },
+        { name: "save", kind: "async_action", params: [], thenMethod: "on_saved", thenPayloadRustType: "Result<String, String>", onMount: true },
+        { name: "on_saved", kind: "callback", params: [{ name: "res", rustType: "Result<String, String>", tsType: "unknown" }] },
+      ],
+    };
+
+    const emitted = emitContractRustModule("page_home", spec);
+    assert.equal(emitted.hasMsg, true);
+    assert.equal(emitted.hasOnMount, true);
+    assert.equal(emitted.msgModName, "page_home_msg");
+    assert.match(emitted.code, /pub fn on_mount\(&mut self\) -> iced::Task<page_home_msg::Message>/);
+    assert.match(emitted.code, /self\.update\(page_home_msg::Message::Save\)/);
+    assert.match(emitted.code, /impl AsRef<str> for page_home::ViewMode/);
+    assert.match(emitted.code, /SetViewMode\(super::page_home::ViewMode\)/);
+    assert.match(emitted.code, /self\.sidebar_open = !self\.sidebar_open;/);
+    assert.match(emitted.code, /self\.copy_all\(\)\.discard\(\)/);
+    assert.match(emitted.code, /iced::Task::perform\(self\.save\(\), page_home_msg::Message::OnSaved\)/);
+  });
+
+  test("emits 1-to-1 draki_ops::* calls with CSE hoisting and data/ui source routing", () => {
+    const filterExpr = {
+      kind: "op_call" as const,
+      op: "filter",
+      is_list: true,
+      args: [
+        { kind: "state" as const, path: ["files"], source: "data" as const },
+        {
+          kind: "op_lambda" as const,
+          params: ["__u0"],
+          body: {
+            kind: "op_call" as const,
+            op: "str_contains_ci",
+            args: [
+              { kind: "op_var" as const, name: "__u0" },
+              { kind: "state" as const, path: ["query"], source: "ui" as const },
+            ],
+          },
+        },
+      ],
+    };
+
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/ops/page.tsx",
+      local_states: [{ id: "query", kind: "string", initial: "" }],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {},
+              children: [
+                {
+                  kind: "expr",
+                  expr: {
+                    kind: "op_call",
+                    op: "select_str",
+                    args: [
+                      { kind: "state", path: ["dirty"], source: "data" },
+                      { kind: "literal_string", value: "Unsaved" },
+                      { kind: "literal_string", value: "Saved" },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Show",
+              props: {
+                when: {
+                  kind: "expr",
+                  expr: { kind: "op_call", op: "is_empty", args: [filterExpr] },
+                },
+                fallback: {
+                  kind: "node",
+                  node: {
+                    tag: "For",
+                    props: { each: { kind: "expr", expr: filterExpr } },
+                    children: [
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Text",
+                          props: {},
+                          children: [{ kind: "loop_item", var_name: "item", path: [] }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+              children: [],
+            },
+          },
+        ],
+      },
+    };
+
+    const contract: RustContractSpec = {
+      rsPath: "app/ops/page.rs",
+      genTsPath: "app/ops/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [
+        { name: "files", rustType: "Vec<String>", tsType: "readonly string[]", autoSet: false, autoToggle: false },
+        { name: "dirty", rustType: "bool", tsType: "boolean", autoSet: false, autoToggle: false },
+      ],
+      methods: [],
+    };
+
+    const code = emitSinglePageApp(doc, contract);
+    assert.match(
+      code,
+      /let __draki_c0 = draki_ops::filter\(&state\.data\.files, \|__u0\|\s*\{?\s*draki_ops::str_contains_ci\(__u0, &state\.ui\.query\)\s*\}?\);/,
+    );
+    assert.equal(code.match(/draki_ops::filter\(/g)?.length, 1);
+    assert.match(code, /draki_ops::select_str\(\s*state\.data\.dirty,\s*"Unsaved",\s*"Saved",?\s*\)/);
+    assert.match(code, /draki_ops::is_empty\(&__draki_c0\)/);
+    assert.match(code, /__draki_c0\s*\.iter\(\)/);
+  });
+
+  test("emits combined #[draki_model] + useUiState modules for parallel slots and rejects unannotated .rs", () => {
+    const slotContract: RustContractSpec = {
+      rsPath: "/tmp/app/@inspector/page.rs",
+      genTsPath: "/tmp/app/@inspector/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [{ name: "status", rustType: "String", tsType: "string", autoSet: false, autoToggle: false }],
+      methods: [
+        {
+          name: "load",
+          kind: "async_action",
+          params: [],
+          thenMethod: "on_loaded",
+          thenPayloadRustType: "String",
+          onMount: true,
+        },
+        {
+          name: "on_loaded",
+          kind: "callback",
+          params: [{ name: "s", rustType: "String", tsType: "string" }],
+        },
+      ],
+    };
+    const tree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "/tmp/app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: ["inspector"],
+          parallelSlotIndices: [0],
+          ir: {
+            version: 1,
+            kind: "layout",
+            source: "/tmp/app/layout.tsx",
+            root: {
+              tag: "Row",
+              props: {},
+              children: [
+                { kind: "node", node: { tag: "Slot", props: { name: { kind: "string", value: "children" } }, children: [] } },
+                { kind: "node", node: { tag: "Slot", props: { name: { kind: "string", value: "inspector" } }, children: [] } },
+              ],
+            },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/tmp/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/app/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Home" }] },
+          },
+        },
+      ],
+      parallelSlots: [
+        {
+          name: "inspector",
+          layoutIndex: 0,
+          baseSegments: [],
+          pascalId: "RootInspector",
+          fieldName: "root_inspector",
+          pages: [
+            {
+              segments: [],
+              tsxPath: "/tmp/app/@inspector/page.tsx",
+              rsPath: "/tmp/app/@inspector/page.rs",
+              variantName: "Home",
+              moduleName: "slot_root_inspector_home",
+              appMsgVariant: "SlotRootInspectorHome",
+              viewFnName: "view_slot_root_inspector_home",
+              params: [],
+              contract: slotContract,
+              ir: {
+                version: 1,
+                kind: "page",
+                source: "/tmp/app/@inspector/page.tsx",
+                local_states: [{ id: "expanded", kind: "bool", initial: false }],
+                root: {
+                  tag: "Column",
+                  props: {},
+                  children: [
+                    {
+                      kind: "node",
+                      node: {
+                        tag: "Text",
+                        props: {},
+                        children: [{ kind: "state", path: ["status"], source: "data" }],
+                      },
+                    },
+                    {
+                      kind: "node",
+                      node: {
+                        tag: "Button",
+                        props: {
+                          on_press: {
+                            kind: "local_action",
+                            ops: [{ op: "toggle", field: "expanded" }],
+                          },
+                        },
+                        children: [{ kind: "text", value: "Toggle" }],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out"));
+    assert.match(code, /pub mod slot_root_inspector_home_msg \{/);
+    assert.match(code, /pub mod slot_root_inspector_home_ui \{/);
+    assert.match(code, /pub mod slot_root_inspector_home_combined \{/);
+    assert.match(code, /Home\(slot_root_inspector_home_combined::State\)/);
+    assert.match(code, /state\s*\.on_mount\(\)\s*\.into_app_task\(AppMessage::SlotRootInspectorHome\)/);
+    assert.match(code, /iced::widget::text\(&state\.data\.status\)/);
+
+    const legacyTree: AppIrTree = {
+      ...tree,
+      parallelSlots: [],
+      layouts: [],
+      pages: [
+        {
+          ...tree.pages[0]!,
+          rsPath: "/tmp/app/page.rs",
+          layoutIndices: [],
+        },
+      ],
+    };
+    assert.throws(
+      () => generateAppRouterRs(legacyTree, "/tmp/out"),
+      (err: unknown) =>
+        err instanceof StaticEvalError && err.message.includes("#[draki_model]"),
+    );
+  });
+});

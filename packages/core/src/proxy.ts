@@ -1,0 +1,220 @@
+import {
+  createLoopIndexProxy,
+  createLoopItemProxy,
+  createStateProxy,
+  extractBinding,
+} from "./proxy/state_proxy.ts";
+import {
+  StaticEvalError,
+  DRAKI_BINDING_SYMBOL,
+  type ParamBinding,
+  type RouteExprBinding,
+  type SymbolicRoute,
+  type SymbolicSearchParams,
+  type SymbolicTheme,
+  type ThemeActionBinding,
+  type ThemeExprBinding,
+} from "./types.ts";
+
+export {
+  createLoopIndexProxy,
+  createLoopItemProxy,
+  createStateProxy,
+  extractBinding,
+};
+
+function toSnakeSegment(input: string): string {
+  return input
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/-/g, "_")
+    .toLowerCase();
+}
+
+function createParamValueProxy(name: string): string {
+  const binding: ParamBinding = { kind: "param", name };
+
+  return new Proxy(Object.create(null), {
+    get(_target, prop) {
+      if (prop === DRAKI_BINDING_SYMBOL) return binding;
+      if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
+        return () => {
+          throw new StaticEvalError(
+            `Illegal compile-time operation on symbolic route param "params.${name}". ` +
+              `Pass params.${name} directly inside <Text> (e.g. <Text>Session: {params.${name}}</Text>).`,
+          );
+        };
+      }
+      if (prop === Symbol.iterator) {
+        throw new StaticEvalError(
+          `Cannot iterate symbolic route param "params.${name}" during compile-time evaluation.`,
+        );
+      }
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      throw new StaticEvalError(
+        `Cannot access property "${String(prop)}" on symbolic route param "params.${name}". Route params are flat strings.`,
+      );
+    },
+    set() {
+      throw new StaticEvalError(`Cannot mutate symbolic route param "params.${name}".`);
+    },
+  }) as unknown as string;
+}
+
+export function createParamsProxy<
+  TParams extends Record<string, string> = Record<string, string>,
+>(allowedParams?: readonly string[]): TParams {
+  const allowedSet = allowedParams ? new Set(allowedParams) : null;
+
+  return new Proxy(Object.create(null), {
+    get(_target, prop) {
+      if (prop === DRAKI_BINDING_SYMBOL) {
+        throw new StaticEvalError(
+          `Cannot bind root "params" object directly. Access a dynamic segment such as "params.session".`,
+        );
+      }
+      if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
+        return () => {
+          throw new StaticEvalError(`Illegal compile-time coercion on root "params" proxy.`);
+        };
+      }
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+
+      const canonical = toSnakeSegment(prop);
+      if (allowedSet && !allowedSet.has(canonical)) {
+        const available =
+          allowedParams && allowedParams.length > 0
+            ? allowedParams.map((p) => `[${p}]`).join(", ")
+            : "(none)";
+        throw new StaticEvalError(
+          `Unknown dynamic route parameter "params.${prop}". Available dynamic segments on this route: ${available}.`,
+        );
+      }
+      return createParamValueProxy(canonical);
+    },
+    set() {
+      throw new StaticEvalError(`Cannot mutate symbolic "params" proxy.`);
+    },
+  }) as TParams;
+}
+
+function createRouteValueProxy<T>(
+  binding: RouteExprBinding | ThemeExprBinding,
+  label: string,
+): T {
+  return new Proxy(Object.create(null), {
+    get(_target, prop) {
+      if (prop === DRAKI_BINDING_SYMBOL) return binding;
+      if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
+        return () => {
+          throw new StaticEvalError(
+            `Illegal compile-time coercion/operation on symbolic route value "${label}". ` +
+              `Pass it directly into <Text> or <Show when={...}> instead of performing JS operations.`,
+          );
+        };
+      }
+      if (prop === Symbol.iterator) {
+        throw new StaticEvalError(
+          `Cannot iterate symbolic route value "${label}" during compile-time evaluation.`,
+        );
+      }
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      throw new StaticEvalError(
+        `Cannot access property "${String(prop)}" on symbolic route value "${label}".`,
+      );
+    },
+    set() {
+      throw new StaticEvalError(`Cannot mutate symbolic route value "${label}".`);
+    },
+  }) as unknown as T;
+}
+
+export function createSearchParamsProxy(): SymbolicSearchParams {
+  return {
+    get(key: string): string {
+      if (typeof key !== "string" || key.length === 0) {
+        throw new StaticEvalError(`useSearchParams().get(key) requires a non-empty static string key.`);
+      }
+      return createRouteValueProxy<string>({ kind: "route_query", key }, `searchParams.get("${key}")`);
+    },
+    has(key: string): boolean {
+      if (typeof key !== "string" || key.length === 0) {
+        throw new StaticEvalError(`useSearchParams().has(key) requires a non-empty static string key.`);
+      }
+      return createRouteValueProxy<boolean>({ kind: "route_query_has", key }, `searchParams.has("${key}")`);
+    },
+  };
+}
+
+export function createRouteProxy(): SymbolicRoute {
+  return {
+    get pathname(): string {
+      return createRouteValueProxy<string>({ kind: "route_pathname" }, "route.pathname");
+    },
+    get hash(): string {
+      return createRouteValueProxy<string>({ kind: "route_hash" }, "route.hash");
+    },
+    get canGoBack(): boolean {
+      return createRouteValueProxy<boolean>({ kind: "route_can_go_back" }, "route.canGoBack");
+    },
+    get canGoForward(): boolean {
+      return createRouteValueProxy<boolean>({ kind: "route_can_go_forward" }, "route.canGoForward");
+    },
+    is(href: string): boolean {
+      if (typeof href !== "string" || !href.startsWith("/")) {
+        throw new StaticEvalError(`route.is(href) requires a static route string starting with "/".`);
+      }
+      return createRouteValueProxy<boolean>({ kind: "route_is", href }, `route.is("${href}")`);
+    },
+    startsWith(prefix: string): boolean {
+      if (typeof prefix !== "string" || !prefix.startsWith("/")) {
+        throw new StaticEvalError(`route.startsWith(prefix) requires a static route prefix starting with "/".`);
+      }
+      return createRouteValueProxy<boolean>(
+        { kind: "route_starts_with", prefix },
+        `route.startsWith("${prefix}")`,
+      );
+    },
+  };
+}
+
+export function createThemeProxy(): SymbolicTheme {
+  return {
+    get isDark(): boolean {
+      return createRouteValueProxy<boolean>({ kind: "theme_is_dark" }, "theme.isDark");
+    },
+    get isLight(): boolean {
+      return createRouteValueProxy<boolean>({ kind: "theme_is_light" }, "theme.isLight");
+    },
+    get isSystem(): boolean {
+      return createRouteValueProxy<boolean>({ kind: "theme_is_system" }, "theme.isSystem");
+    },
+    get current(): string {
+      return createRouteValueProxy<string>({ kind: "theme_name" }, "theme.current");
+    },
+    get toggle(): ThemeActionBinding {
+      return createRouteValueProxy<ThemeActionBinding>({ kind: "theme_action", action: "toggle" }, "theme.toggle");
+    },
+    get setLight(): ThemeActionBinding {
+      return createRouteValueProxy<ThemeActionBinding>({ kind: "theme_action", action: "set_light" }, "theme.setLight");
+    },
+    get setDark(): ThemeActionBinding {
+      return createRouteValueProxy<ThemeActionBinding>({ kind: "theme_action", action: "set_dark" }, "theme.setDark");
+    },
+    get setSystem(): ThemeActionBinding {
+      return createRouteValueProxy<ThemeActionBinding>({ kind: "theme_action", action: "set_system" }, "theme.setSystem");
+    },
+    set(mode: "light" | "dark" | "system"): ThemeActionBinding {
+      if (mode !== "light" && mode !== "dark" && mode !== "system") {
+        throw new StaticEvalError(
+          `theme.set(mode) requires "light", "dark", or "system", got "${String(mode)}".`,
+        );
+      }
+      const action =
+        mode === "dark" ? "set_dark" : mode === "system" ? "set_system" : "set_light";
+      return createRouteValueProxy<ThemeActionBinding>(
+        { kind: "theme_action", action },
+        `theme.set("${mode}")`,
+      );
+    },
+  };
+}

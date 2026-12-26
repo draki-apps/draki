@@ -1,0 +1,345 @@
+import {
+  StaticEvalError,
+  toSnakeCase,
+  type IrValue,
+  type PrimitiveTag,
+} from "@draki/core";
+import type { EmitViewContext } from "./context.ts";
+
+export interface RgbaColor {
+  r: number;
+  g: number;
+  b: number;
+  a?: number;
+}
+
+export type RadiusValue =
+  | number
+  | { top_left: number; top_right: number; bottom_right: number; bottom_left: number };
+
+export function escapeRustString(str: string): string {
+  return JSON.stringify(str);
+}
+
+export function assertIdent(name: string, label = "identifier"): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw new StaticEvalError(`Invalid Rust ${label} "${name}".`);
+  }
+  return name;
+}
+
+export function formatFloat(n: number): string {
+  return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
+}
+
+export function formatIntOrFloat(n: number): string {
+  if (Number.isInteger(n) && n >= 0 && n <= 65535) return String(n);
+  return formatFloat(n);
+}
+
+export type StateSource = "data" | "ui";
+
+export function statePathExpr(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+): string {
+  const segments = path.map((seg) => assertIdent(toSnakeCase(seg), "field"));
+  const recv =
+    source === "data"
+      ? (ctx.dataReceiver ?? "state")
+      : source === "ui"
+        ? (ctx.uiReceiver ?? "state")
+        : "state";
+  return `${recv}.${segments.join(".")}`;
+}
+
+export function loopItemExpr(varName: string, path: string[]): string {
+  const ident = assertIdent(varName, "loop variable");
+  if (path.length === 0) return ident;
+  const segments = path.map((seg) => assertIdent(toSnakeCase(seg), "field"));
+  return `${ident}.${segments.join(".")}`;
+}
+
+export function readNumber(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): number | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "number") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected number.`);
+  }
+  return val.value;
+}
+
+export function readBool(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): boolean | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "boolean") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected boolean.`);
+  }
+  return val.value;
+}
+
+export function readString(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): string | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "string") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected string.`);
+  }
+  return val.value;
+}
+
+export function readColor(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): RgbaColor | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "color") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected color.`);
+  }
+  return val.a !== undefined
+    ? { r: val.r, g: val.g, b: val.b, a: val.a }
+    : { r: val.r, g: val.g, b: val.b };
+}
+
+export function readRadius(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): RadiusValue | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind === "number") return val.value;
+  if (val.kind === "radius") {
+    return {
+      top_left: val.top_left,
+      top_right: val.top_right,
+      bottom_right: val.bottom_right,
+      bottom_left: val.bottom_left,
+    };
+  }
+  throw new StaticEvalError(`<${tag}> prop "${key}" expected radius.`);
+}
+
+export function readLength(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): Extract<IrValue, { kind: "length" }> | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "length") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected length.`);
+  }
+  return val;
+}
+
+export function readPadding(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): Extract<IrValue, { kind: "padding" }> | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "padding") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected padding.`);
+  }
+  return val;
+}
+
+export function readShadow(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): Extract<IrValue, { kind: "shadow" }> | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "shadow") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected shadow.`);
+  }
+  return val;
+}
+
+export function readGradient(
+  props: Record<string, IrValue>,
+  key: string,
+  tag: PrimitiveTag,
+): Extract<IrValue, { kind: "gradient" }> | undefined {
+  const val = props[key];
+  if (!val) return undefined;
+  if (val.kind !== "gradient") {
+    throw new StaticEvalError(`<${tag}> prop "${key}" expected gradient.`);
+  }
+  return val;
+}
+
+export function colorsEqual(a: RgbaColor, b: RgbaColor): boolean {
+  return a.r === b.r && a.g === b.g && a.b === b.b && (a.a ?? 1) === (b.a ?? 1);
+}
+
+export function emitColor(c: RgbaColor): string {
+  if (c.a === 0) return "iced::Color::TRANSPARENT";
+  if (c.a !== undefined && c.a < 1) {
+    return `iced::Color::from_rgba8(${c.r}, ${c.g}, ${c.b}, ${formatFloat(c.a)})`;
+  }
+  return `iced::Color::from_rgb8(${c.r}, ${c.g}, ${c.b})`;
+}
+
+export function emitRadius(r: RadiusValue): string {
+  if (typeof r === "number") {
+    return `${formatFloat(r)}.into()`;
+  }
+  if (
+    r.top_left === r.top_right &&
+    r.top_right === r.bottom_right &&
+    r.bottom_right === r.bottom_left
+  ) {
+    return `${formatFloat(r.top_left)}.into()`;
+  }
+  return `iced::border::Radius { top_left: ${formatFloat(r.top_left)}, top_right: ${formatFloat(r.top_right)}, bottom_right: ${formatFloat(r.bottom_right)}, bottom_left: ${formatFloat(r.bottom_left)} }`;
+}
+
+export function emitGradient(grad: Extract<IrValue, { kind: "gradient" }>): string {
+  const stops = grad.stops
+    .map((s) => `.add_stop(${formatFloat(s.offset)}, ${emitColor(s)})`)
+    .join("");
+  return `iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Degrees(${formatFloat(grad.angle_deg)}))${stops}))`;
+}
+
+export function emitBackgroundExpr(
+  bg: RgbaColor | undefined,
+  gradient: Extract<IrValue, { kind: "gradient" }> | undefined,
+): string | null {
+  if (gradient) return emitGradient(gradient);
+  if (bg) return `${emitColor(bg)}.into()`;
+  return null;
+}
+
+export function emitShadow(s: Extract<IrValue, { kind: "shadow" }>): string {
+  if (s.a <= 0 || (s.blur_radius === 0 && s.offset_x === 0 && s.offset_y === 0)) {
+    return "iced::Shadow::default()";
+  }
+  return `iced::Shadow { color: iced::Color::from_rgb8(${s.r}, ${s.g}, ${s.b}).scale_alpha(${formatFloat(s.a)}), offset: iced::Vector::new(${formatFloat(s.offset_x)}, ${formatFloat(s.offset_y)}), blur_radius: ${formatFloat(s.blur_radius)} }`;
+}
+
+export function emitLength(len: Extract<IrValue, { kind: "length" }>): string {
+  if (len.mode === "fill") return "iced::Length::Fill";
+  if (len.mode === "shrink") return "iced::Length::Shrink";
+  if (len.mode === "portion") return `iced::Length::FillPortion(${len.value})`;
+  return `iced::Length::Fixed(${formatFloat(len.value)})`;
+}
+
+export function emitPadding(pad: Extract<IrValue, { kind: "padding" }>): string {
+  const { top: t, right: r, bottom: b, left: l } = pad;
+  if (t === r && r === b && b === l) return formatIntOrFloat(t);
+  if (t === b && l === r) return `[${formatFloat(t)}, ${formatFloat(l)}]`;
+  return `iced::Padding { top: ${formatFloat(t)}, right: ${formatFloat(r)}, bottom: ${formatFloat(b)}, left: ${formatFloat(l)} }`;
+}
+
+export function emitBorder(
+  color: RgbaColor | undefined,
+  width: number | undefined,
+  radius: RadiusValue | undefined,
+  fallback = "Default::default()",
+): string {
+  const fields: string[] = [];
+  if (color) fields.push(`color: ${emitColor(color)}`);
+  if (width !== undefined) fields.push(`width: ${formatFloat(width)}`);
+  if (radius !== undefined) fields.push(`radius: ${emitRadius(radius)}`);
+  if (fields.length === 3) return `iced::Border { ${fields.join(", ")} }`;
+  return `iced::Border { ${fields.join(", ")}, ..${fallback} }`;
+}
+
+export function emitFontWeight(weight: string, tag: PrimitiveTag): string {
+  const map: Record<string, string> = {
+    thin: "Thin",
+    extralight: "ExtraLight",
+    light: "Light",
+    normal: "Normal",
+    medium: "Medium",
+    semibold: "Semibold",
+    bold: "Bold",
+    extrabold: "ExtraBold",
+    black: "Black",
+  };
+  const variant = map[weight];
+  if (!variant) throw new StaticEvalError(`Unknown font weight "${weight}" on <${tag}>.`);
+  return `iced::font::Weight::${variant}`;
+}
+
+export function emitFontStruct(
+  props: Record<string, IrValue>,
+  tag: PrimitiveTag,
+): string | null {
+  const family = readString(props, "font_family", tag);
+  const weight = readString(props, "weight", tag);
+  const style = readString(props, "font_style", tag);
+
+  const fields: string[] = [];
+  if (family) fields.push(`family: iced::font::Family::Name(${escapeRustString(family)})`);
+  if (weight) fields.push(`weight: ${emitFontWeight(weight, tag)}`);
+  if (style) {
+    fields.push(`style: iced::font::Style::${style === "italic" ? "Italic" : "Normal"}`);
+  }
+  if (fields.length === 0) return null;
+  return `iced::Font { ${fields.join(", ")}, ..iced::Font::DEFAULT }`;
+}
+
+export function emitHorizontalAlign(align: string, tag: PrimitiveTag): string {
+  if (align === "start") return "iced::alignment::Horizontal::Left";
+  if (align === "center") return "iced::alignment::Horizontal::Center";
+  if (align === "end") return "iced::alignment::Horizontal::Right";
+  throw new StaticEvalError(`Unknown align_x "${align}" on <${tag}>.`);
+}
+
+export function emitVerticalAlign(align: string, tag: PrimitiveTag): string {
+  if (align === "start") return "iced::alignment::Vertical::Top";
+  if (align === "center") return "iced::alignment::Vertical::Center";
+  if (align === "end") return "iced::alignment::Vertical::Bottom";
+  throw new StaticEvalError(`Unknown align_y "${align}" on <${tag}>.`);
+}
+
+export function emitTextAlign(align: string, tag: PrimitiveTag): string {
+  if (align === "start") return "iced::widget::text::Alignment::Left";
+  if (align === "center") return "iced::widget::text::Alignment::Center";
+  if (align === "end") return "iced::widget::text::Alignment::Right";
+  throw new StaticEvalError(`Unknown text align_x "${align}" on <${tag}>.`);
+}
+
+export function emitTextWrapping(wrapping: string, tag: PrimitiveTag): string {
+  if (wrapping === "none") return "iced::widget::text::Wrapping::None";
+  if (wrapping === "word") return "iced::widget::text::Wrapping::Word";
+  if (wrapping === "glyph") return "iced::widget::text::Wrapping::Glyph";
+  if (wrapping === "word-or-glyph") return "iced::widget::text::Wrapping::WordOrGlyph";
+  throw new StaticEvalError(`Unknown wrapping "${wrapping}" on <${tag}>.`);
+}
+
+export function isSameIrValue(a: IrValue | undefined, b: IrValue | undefined): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function diffDarkProps(
+  lightProps: Record<string, IrValue>,
+  darkProps: Record<string, IrValue> | undefined,
+): Record<string, IrValue> | undefined {
+  if (!darkProps) return undefined;
+  const out: Record<string, IrValue> = {};
+  for (const [k, v] of Object.entries(darkProps)) {
+    if (!isSameIrValue(lightProps[k], v)) out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}

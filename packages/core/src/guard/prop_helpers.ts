@@ -1,0 +1,229 @@
+import { isImageRef, registerImageFromPath } from "../images.ts";
+import { isLottieRef, localLottie } from "../lottie/bake.ts";
+import { extractBinding } from "../proxy.ts";
+import {
+  StaticEvalError,
+  type InteractionState,
+  type IrNode,
+  type IrValue,
+  type StateSource,
+} from "../types.ts";
+import { describeInvalidValue, isRawHNode } from "./source_guard.ts";
+
+export interface ValidationContext {
+  allowSlot: boolean;
+  allowedSlots: Set<string>;
+  seenSlots: Map<string, number>;
+}
+
+export type ChildNodeValidator = (raw: unknown, ctx: ValidationContext) => IrNode;
+
+export const PROP_ALIASES: Record<string, string> = {
+  onClick: "on_press",
+  onPress: "on_press",
+  onRelease: "on_release",
+  onDoubleClick: "on_double_click",
+  onRightClick: "on_right_press",
+  onRightPress: "on_right_press",
+  onMiddleClick: "on_middle_press",
+  onMiddlePress: "on_middle_press",
+  onEnter: "on_enter",
+  onExit: "on_exit",
+  onChange: "on_change",
+  onInput: "on_change",
+  onQueryChange: "on_query_change",
+  onToggle: "on_toggle",
+  onSelect: "on_select",
+  onSubmit: "on_submit",
+  onAction: "on_action",
+  onLinkClick: "on_link_click",
+  onResize: "on_resize",
+  onDrag: "on_drag",
+  paddingX: "padding_x",
+  paddingY: "padding_y",
+  separatorX: "separator_x",
+  separatorY: "separator_y",
+  translateX: "translate_x",
+  translateY: "translate_y",
+  contentFit: "content_fit",
+  cellSize: "cell_size",
+  totalSize: "total_size",
+  initialValue: "initial_value",
+  maxWidth: "max_width",
+  maxHeight: "max_height",
+  lineHeight: "line_height",
+  borderColor: "border_color",
+  borderWidth: "border_width",
+  textColor: "color",
+  textSize: "size",
+  fontWeight: "weight",
+  font: "font_family",
+  fontFamily: "font_family",
+  fontStyle: "font_style",
+  alignX: "align_x",
+  alignY: "align_y",
+  highlightTheme: "highlight_theme",
+  syncPreview: "sync_preview",
+  dirtyFlag: "dirty_flag",
+};
+
+export const DARK_VISUAL_PROPS = new Set([
+  "bg",
+  "gradient",
+  "color",
+  "border_color",
+  "border_width",
+  "radius",
+  "opacity",
+  "shadow",
+]);
+
+export const EXPLICIT_STATE_PROP_MAP: Record<string, InteractionState> = {
+  hover: "hovered",
+  active: "pressed",
+  disabledStyle: "disabled",
+};
+
+export function stateBindingToIr(binding: {
+  path: string[];
+  source?: StateSource;
+}): IrValue {
+  return {
+    kind: "state",
+    path: binding.path,
+    ...(binding.source ? { source: binding.source } : {}),
+  };
+}
+
+export function lowerEventHandler(tag: string, rawKey: string, value: unknown): IrValue {
+  const binding = extractBinding(value);
+  if (
+    binding?.kind === "theme_action" ||
+    binding?.kind === "local_action" ||
+    binding?.kind === "local_setter" ||
+    binding?.kind === "local_widget_action" ||
+    binding?.kind === "contract_action" ||
+    binding?.kind === "combined_action"
+  ) {
+    return binding;
+  }
+  throw new StaticEvalError(
+    `Non-statically-evaluable value in <${tag} ${rawKey}={...}>: found ${describeInvalidValue(value)}. ` +
+      `Event handlers must bind to a contract action (actions.*), useUiState() setter/action, or theme action.`,
+    { tag, prop: rawKey },
+  );
+}
+
+export function lowerBoolOrBinding(tag: string, rawKey: string, value: unknown): IrValue {
+  if (typeof value === "boolean") return { kind: "boolean", value };
+  const binding = extractBinding(value);
+  if (binding?.kind === "state") {
+    if (binding.path.length === 0) {
+      throw new StaticEvalError(
+        `Cannot pass root "state" proxy directly to <${tag} ${rawKey}={...}>; access a concrete field.`,
+        { tag, prop: rawKey },
+      );
+    }
+    return stateBindingToIr(binding);
+  }
+  if (binding?.kind === "loop_item") {
+    return { kind: "loop_item", var_name: binding.varName, path: binding.path };
+  }
+  if (binding?.kind === "expr") {
+    return { kind: "expr", expr: binding.expr };
+  }
+  if (
+    binding?.kind === "route_is" ||
+    binding?.kind === "route_starts_with" ||
+    binding?.kind === "route_query_has" ||
+    binding?.kind === "route_can_go_back" ||
+    binding?.kind === "route_can_go_forward" ||
+    binding?.kind === "theme_is_dark" ||
+    binding?.kind === "theme_is_light" ||
+    binding?.kind === "theme_is_system"
+  ) {
+    return binding;
+  }
+  throw new StaticEvalError(
+    `<${tag} ${rawKey}={...}> must receive a symbolic state/route/theme boolean or boolean literal, got ${describeInvalidValue(value)}.`,
+    { tag, prop: rawKey },
+  );
+}
+
+export function lowerContentProp(
+  tag: string,
+  rawKey: string,
+  value: unknown,
+  ctx: ValidationContext,
+  validateNode: ChildNodeValidator,
+): IrValue {
+  if (tag === "Tooltip") {
+    if (isRawHNode(value)) return { kind: "node", node: validateNode(value, ctx) };
+    if (typeof value === "string") return { kind: "string", value };
+    const binding = extractBinding(value);
+    if (binding?.kind === "state" && binding.path.length > 0) {
+      return stateBindingToIr(binding);
+    }
+    if (binding?.kind === "loop_item") {
+      return { kind: "loop_item", var_name: binding.varName, path: binding.path };
+    }
+    if (binding?.kind === "expr") {
+      return { kind: "expr", expr: binding.expr };
+    }
+    throw new StaticEvalError(
+      `<Tooltip content={...}> must receive a string, state binding, or widget node, got ${describeInvalidValue(value)}.`,
+      { tag, prop: rawKey },
+    );
+  }
+  if (tag === "Markdown") {
+    if (typeof value === "string") return { kind: "string", value };
+    throw new StaticEvalError(
+      `<Markdown content={...}> expects a static Markdown string (or use items={state.md} for Rust state).`,
+      { tag, prop: rawKey },
+    );
+  }
+  if (tag === "TextEditor") {
+    const binding = extractBinding(value);
+    if (binding?.kind === "state" && binding.path.length > 0) {
+      return stateBindingToIr(binding);
+    }
+    throw new StaticEvalError(
+      `<TextEditor content={...}> must bind to a Rust state text_editor::Content field (or use initialValue="..." for auto-managed state).`,
+      { tag, prop: rawKey },
+    );
+  }
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new StaticEvalError(
+      `Expected non-empty SVG XML string for <${tag} ${rawKey}={...}>.`,
+      { tag, prop: rawKey },
+    );
+  }
+  return { kind: "string", value };
+}
+
+export function lowerSrcProp(tag: string, rawKey: string, value: unknown): IrValue {
+  if (tag === "Lottie") {
+    if (isLottieRef(value)) return { kind: "lottie_asset", asset_id: value.assetId };
+    if (
+      (typeof value === "string" && value.trim().length > 0) ||
+      (typeof value === "object" && value !== null && !Array.isArray(value))
+    ) {
+      const ref = localLottie(
+        typeof value === "string" ? value.trim() : (value as Record<string, unknown>),
+      );
+      return { kind: "lottie_asset", asset_id: ref.assetId };
+    }
+    throw new StaticEvalError(
+      `Expected LottieRef (from localLottie()), .json path, or inline Lottie JSON for <Lottie src={...}>, got ${describeInvalidValue(value)}.`,
+      { tag, prop: rawKey },
+    );
+  }
+  if (isImageRef(value)) return { kind: "image_asset", file_name: value.fileName };
+  if (typeof value === "string" && value.trim().length > 0) {
+    return { kind: "image_asset", file_name: registerImageFromPath(value.trim()).fileName };
+  }
+  throw new StaticEvalError(
+    `Expected ImageRef (from localImage()) or local file path string for <${tag} ${rawKey}={...}>, got ${describeInvalidValue(value)}.`,
+    { tag, prop: rawKey },
+  );
+}

@@ -1,0 +1,133 @@
+import { StaticEvalError, type IrNode } from "@draki/core";
+import { emitChart } from "./chart_emit.ts";
+import { emitButton, emitLink } from "./emit/button.ts";
+import { emitContainer } from "./emit/container.ts";
+import {
+  analyzeNodeAnimations,
+  collectReferencedFontAssets,
+  collectReferencedImageAssets,
+  emitColorLerpHelper,
+  emitImagePoolConstants,
+  emitSvgPoolConstants,
+  type EmitViewContext,
+  type TreeAnimAnalysis,
+  type ViewMode,
+} from "./emit/context.ts";
+import { createViewHoistPool } from "./emit/hoist.ts";
+import { emitTextChildren } from "./emit/messages.ts";
+import { assertIdent, readString } from "./emit/primitives.ts";
+import {
+  emitDivider,
+  emitForIterExpr,
+  emitInput,
+  emitProgress,
+  emitRadio,
+  emitScrollArea,
+  emitSelect,
+  emitShowStandalone,
+  emitSlider,
+  emitSpacer,
+  emitStack,
+  emitText,
+  emitToggleControl,
+} from "./emit/widgets_basic.ts";
+import {
+  emitFloat,
+  emitOpaque,
+  emitPaneGrid,
+  emitTable,
+} from "./emit/widgets_native.ts";
+import {
+  emitComboBox,
+  emitGrid,
+  emitImage,
+  emitMarkdown,
+  emitMotion,
+  emitMouseArea,
+  emitPin,
+  emitQrCode,
+  emitStackOverlay,
+  emitSvg,
+  emitTextEditor,
+  emitTooltip,
+  emitVerticalSlider,
+} from "./emit/widgets_rich.ts";
+import { emitLottie } from "./lottie_emit.ts";
+
+export {
+  analyzeNodeAnimations,
+  collectReferencedFontAssets,
+  collectReferencedImageAssets,
+  createViewHoistPool,
+  emitColorLerpHelper,
+  emitImagePoolConstants,
+  emitSvgPoolConstants,
+  emitTextChildren,
+  type EmitViewContext,
+  type TreeAnimAnalysis,
+  type ViewMode,
+};
+
+export function emitNode(node: IrNode, ctx: EmitViewContext): string {
+  let expr: string;
+  switch (node.tag) {
+    case "Container": expr = emitContainer(node, ctx, emitNode); break;
+    case "Column": expr = emitStack(node, "Column", ctx, emitNode); break;
+    case "Row": expr = emitStack(node, "Row", ctx, emitNode); break;
+    case "Text": expr = emitText(node, ctx); break;
+    case "Button": expr = emitButton(node, ctx, emitNode); break;
+    case "Svg": expr = emitSvg(node, ctx); break;
+    case "Motion": expr = emitMotion(node, ctx, emitNode); break;
+    case "ScrollArea": expr = emitScrollArea(node, ctx, emitNode); break;
+    case "Spacer": expr = emitSpacer(node); break;
+    case "Divider": expr = emitDivider(node); break;
+    case "Input": expr = emitInput(node, ctx); break;
+    case "Checkbox": expr = emitToggleControl(node, "Checkbox", ctx); break;
+    case "Switch": expr = emitToggleControl(node, "Switch", ctx); break;
+    case "Slider": expr = emitSlider(node, ctx); break;
+    case "Progress": expr = emitProgress(node, ctx); break;
+    case "Select": expr = emitSelect(node, ctx); break;
+    case "Radio": expr = emitRadio(node, ctx); break;
+    case "Tooltip": expr = emitTooltip(node, ctx, emitNode); break;
+    case "Image": expr = emitImage(node, ctx); break;
+    case "Markdown": expr = emitMarkdown(node, ctx); break;
+    case "Stack": expr = emitStackOverlay(node, ctx, emitNode); break;
+    case "Grid": expr = emitGrid(node, ctx, emitNode); break;
+    case "Pin": expr = emitPin(node, ctx, emitNode); break;
+    case "VerticalSlider": expr = emitVerticalSlider(node, ctx); break;
+    case "MouseArea": expr = emitMouseArea(node, ctx, emitNode); break;
+    case "QrCode": expr = emitQrCode(node, ctx); break;
+    case "TextEditor": expr = emitTextEditor(node, ctx); break;
+    case "ComboBox": expr = emitComboBox(node, ctx); break;
+    case "Opaque": expr = emitOpaque(node, ctx, emitNode); break;
+    case "Float": expr = emitFloat(node, ctx, emitNode); break;
+    case "Table": expr = emitTable(node, ctx, emitNode); break;
+    case "PaneGrid": expr = emitPaneGrid(node, ctx, emitNode); break;
+    case "Chart": expr = emitChart(node, ctx); break;
+    case "Lottie": expr = emitLottie(node, ctx); break;
+    case "For":
+      expr = `iced::widget::Column::new().extend(${emitForIterExpr(node, ctx, emitNode)})`;
+      break;
+    case "Show": expr = emitShowStandalone(node, ctx, emitNode); break;
+    case "Link": expr = emitLink(node, ctx, emitNode); break;
+    case "Slot": {
+      if (ctx.mode.kind !== "routed_layout") {
+        throw new StaticEvalError(`{children} slot is only supported inside layout.tsx.`);
+      }
+      const slotName = readString(node.props, "name", "Slot") ?? "children";
+      expr = assertIdent(slotName, "slot name");
+      break;
+    }
+    default:
+      throw new StaticEvalError(
+        `Primitive <${node.tag}> is not supported by @draki/iced-core. ` +
+          `Use standard widgets from "@draki/core" or Iced-specific widgets from "@draki/iced-core".`,
+        { tag: node.tag },
+      );
+  }
+
+  if (node.props.animate?.kind === "string" && node.props.animate.value === "bounce") {
+    return `iced::widget::container(${expr}).padding(iced::Padding { top: 6.0 - anim.bounce_offset(), bottom: anim.bounce_offset(), left: 0.0, right: 0.0 })`;
+  }
+  return expr;
+}

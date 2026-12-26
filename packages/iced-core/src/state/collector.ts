@@ -1,0 +1,249 @@
+import {
+  StaticEvalError,
+  toPascalCase,
+  type EffectArgExpr,
+  type LocalStateDecl,
+  type LocalStateOp,
+  type LocalWidgetActionBinding,
+} from "@draki/core";
+import {
+  emitSingleLocalOp,
+  escapeRustString,
+  formatFloat,
+  preferredActionVariantName,
+} from "./ops_emit.ts";
+
+export { escapeRustString, formatFloat };
+
+export interface EmittedMsgVariant {
+  variantName: string;
+  payloadType?: string;
+  bodyLines: string[];
+  taskExprs: string[];
+  textEditorEdit?: {
+    field: string;
+    syncMarkdownField?: string;
+    dirtyField?: string;
+  };
+}
+
+export class AutoMessageCollector {
+  private readonly declMap: Map<string, LocalStateDecl>;
+  public readonly variants: EmittedMsgVariant[] = [];
+  private readonly dedupKeyToVariant = new Map<string, string>();
+  private readonly usedNames = new Set<string>();
+  private readonly clipReadVariantByField = new Map<string, string>();
+  private readonly updateParamSet = new Set<string>();
+  public updateNeedsPathname = false;
+  public hasAsyncOps = false;
+  public readonly cachedTextEditors = new Set<string>();
+
+  constructor(
+    public readonly decls: readonly LocalStateDecl[],
+    private readonly messageType = "Message",
+  ) {
+    this.declMap = new Map(decls.map((d) => [d.id, d]));
+  }
+
+  public get updateParams(): string[] {
+    return Array.from(this.updateParamSet);
+  }
+
+  public markTextEditorCached(field: string): string {
+    this.cachedTextEditors.add(field);
+    return `__draki_text_${field}`;
+  }
+
+  private allocateVariantName(preferred: string): string {
+    const clean = toPascalCase(preferred) || "Action";
+    if (!this.usedNames.has(clean)) {
+      this.usedNames.add(clean);
+      return clean;
+    }
+    let idx = 2;
+    while (this.usedNames.has(`${clean}${idx}`)) idx += 1;
+    const name = `${clean}${idx}`;
+    this.usedNames.add(name);
+    return name;
+  }
+
+  private getDecl(field: string): LocalStateDecl {
+    const decl = this.declMap.get(field);
+    if (!decl) {
+      throw new StaticEvalError(`Action references unknown useUiState field "${field}".`);
+    }
+    return decl;
+  }
+
+  private emitEffectArgExpr(arg: EffectArgExpr): string {
+    switch (arg.kind) {
+      case "string":
+        return `${escapeRustString(arg.value)}.to_string()`;
+      case "number":
+        return Number.isInteger(arg.value) ? String(arg.value) : formatFloat(arg.value);
+      case "boolean":
+        return String(arg.value);
+      case "state": {
+        const decl = this.getDecl(arg.field);
+        if (decl.kind === "string" || decl.kind === "string_list") {
+          return `self.${arg.field}.clone()`;
+        }
+        if (decl.kind === "text_editor") return `self.${arg.field}.text()`;
+        return `self.${arg.field}`;
+      }
+      case "param":
+        this.updateParamSet.add(arg.name);
+        return `param_${arg.name}.to_string()`;
+      case "route_pathname":
+        this.updateNeedsPathname = true;
+        return `route_pathname.to_string()`;
+    }
+  }
+
+  private ensureClipboardReadVariant(targetField: string): string {
+    const existing = this.clipReadVariantByField.get(targetField);
+    if (existing) return existing;
+
+    const variantName = this.allocateVariantName(`Clipboard_${targetField}`);
+    this.variants.push({
+      variantName,
+      payloadType: "Option<String>",
+      bodyLines: ["if let Some(text) = v {", `    self.${targetField} = text;`, "}"],
+      taskExprs: [],
+    });
+    this.clipReadVariantByField.set(targetField, variantName);
+    return variantName;
+  }
+
+  public registerAction(ops: readonly LocalStateOp[]): string {
+    const key = `action:${JSON.stringify(ops)}`;
+    const existing = this.dedupKeyToVariant.get(key);
+    if (existing) return existing;
+
+    const preferred = preferredActionVariantName(ops, this.variants.length);
+    const variantName = this.allocateVariantName(preferred);
+    const bodyLines: string[] = [];
+    const taskExprs: string[] = [];
+    const cb = {
+      getDecl: (f: string) => this.getDecl(f),
+      emitEffectArgExpr: (a: EffectArgExpr) => this.emitEffectArgExpr(a),
+      ensureClipboardReadVariant: (f: string) => this.ensureClipboardReadVariant(f),
+      messageType: this.messageType,
+      markAsync: () => {
+        this.hasAsyncOps = true;
+      },
+    };
+    for (const op of ops) {
+      const emitted = emitSingleLocalOp(op, cb);
+      bodyLines.push(...emitted.bodyLines);
+      if (emitted.taskExpr) taskExprs.push(emitted.taskExpr);
+    }
+    this.variants.push({ variantName, bodyLines, taskExprs });
+    this.dedupKeyToVariant.set(key, variantName);
+    return variantName;
+  }
+
+  public registerSetter(field: string, formatTemplate?: string): string {
+    const key = `setter:${field}:${formatTemplate ?? ""}`;
+    const existing = this.dedupKeyToVariant.get(key);
+    if (existing) return existing;
+
+    const decl = this.getDecl(field);
+    let payloadType: string;
+    let bodyLines: string[];
+
+    if (decl.kind === "bool") {
+      payloadType = "bool";
+      bodyLines = [`self.${field} = v;`];
+    } else if (decl.kind === "float") {
+      payloadType = "f32";
+      bodyLines = [`self.${field} = v;`];
+    } else if (decl.kind === "int") {
+      payloadType = "i32";
+      bodyLines = [`self.${field} = v;`];
+    } else if (decl.kind === "string") {
+      payloadType = "String";
+      bodyLines = formatTemplate
+        ? [`self.${field} = format!(${escapeRustString(formatTemplate.replace("{}", "{v}"))});`]
+        : [`self.${field} = v;`];
+    } else {
+      throw new StaticEvalError(
+        `State field "${field}" (${decl.kind}) cannot be used directly as a payload setter.`,
+      );
+    }
+
+    const variantName = this.allocateVariantName(formatTemplate ? `Format_${field}` : `Set_${field}`);
+    this.variants.push({ variantName, payloadType, bodyLines, taskExprs: [] });
+    this.dedupKeyToVariant.set(key, variantName);
+    return variantName;
+  }
+
+  public registerWidgetAction(
+    field: string,
+    widgetKind: LocalWidgetActionBinding["widgetKind"],
+    syncMarkdownField?: string,
+    dirtyField?: string,
+  ): string {
+    const key = `widget:${widgetKind}:${field}:${syncMarkdownField ?? ""}:${dirtyField ?? ""}`;
+    const existing = this.dedupKeyToVariant.get(key);
+    if (existing) return existing;
+
+    let preferred: string;
+    let payloadType: string;
+    let bodyLines: string[];
+
+    if (widgetKind === "pane_grid_resize") {
+      preferred = `Resize_${field}`;
+      payloadType = "iced::widget::pane_grid::ResizeEvent";
+      bodyLines = [`self.${field}.resize(v.split, v.ratio);`];
+    } else if (widgetKind === "pane_grid_drag") {
+      preferred = `Drag_${field}`;
+      payloadType = "iced::widget::pane_grid::DragEvent";
+      bodyLines = [
+        "if let iced::widget::pane_grid::DragEvent::Dropped { pane, target } = v {",
+        `    self.${field}.drop(pane, target);`,
+        "}",
+      ];
+    } else {
+      preferred = `Edit_${field}`;
+      payloadType = "iced::widget::text_editor::Action";
+      bodyLines = [`self.${field}.perform(v);`];
+      const variantName = this.allocateVariantName(preferred);
+      this.variants.push({
+        variantName,
+        payloadType,
+        bodyLines,
+        taskExprs: [],
+        textEditorEdit: { field, syncMarkdownField, dirtyField },
+      });
+      this.dedupKeyToVariant.set(key, variantName);
+      return variantName;
+    }
+
+    const variantName = this.allocateVariantName(preferred);
+    this.variants.push({ variantName, payloadType, bodyLines, taskExprs: [] });
+    this.dedupKeyToVariant.set(key, variantName);
+    return variantName;
+  }
+
+  public registerIndexedRemove(field: string): string {
+    const key = `remove_at_idx:${field}`;
+    const existing = this.dedupKeyToVariant.get(key);
+    if (existing) return existing;
+
+    this.getDecl(field);
+    const variantName = this.allocateVariantName(`Remove_${field}`);
+    this.variants.push({
+      variantName,
+      payloadType: "usize",
+      bodyLines: [
+        `if v < self.${field}.len() {`,
+        `    self.${field}.remove(v);`,
+        "}",
+      ],
+      taskExprs: [],
+    });
+    this.dedupKeyToVariant.set(key, variantName);
+    return variantName;
+  }
+}

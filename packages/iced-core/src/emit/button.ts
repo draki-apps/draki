@@ -1,0 +1,379 @@
+import {
+  StaticEvalError,
+  matchHrefToRoute,
+  type InteractionState,
+  type IrNode,
+  type IrValue,
+  type PrimitiveTag,
+} from "@draki/core";
+import {
+  hasColorTransition,
+  isPulseAnimated,
+  type EmitViewContext,
+  type NodeEmitter,
+} from "./context.ts";
+import {
+  emitButtonDataStyleMutations,
+  emitButtonStateDataMutations,
+  emitDataStyleConds,
+  wrapWithDataConds,
+} from "./data_style.ts";
+import { emitNegatedBoolExpr, emitTextChildren, emitUnitMessageExpr } from "./messages.ts";
+import {
+  diffDarkProps, emitBackgroundExpr, emitBorder, emitColor, emitFontStruct, emitGradient,
+  emitLength, emitPadding, emitRadius, emitShadow, escapeRustString, formatFloat,
+  formatIntOrFloat, readBool, readColor, readGradient, readLength, readNumber, readPadding,
+  readRadius, readShadow, readString,
+} from "./primitives.ts";
+import { emitSingleOrColumnChildren } from "./widgets_basic.ts";
+
+function emitButtonStateOverride(
+  tag: PrimitiveTag,
+  stateProps: Record<string, IrValue>,
+): string {
+  const bg = readColor(stateProps, "bg", tag);
+  const gradient = readGradient(stateProps, "gradient", tag);
+  const textColor = readColor(stateProps, "color", tag);
+  const borderColor = readColor(stateProps, "border_color", tag);
+  const borderWidth = readNumber(stateProps, "border_width", tag);
+  const radius = readRadius(stateProps, "radius", tag);
+  const shadow = readShadow(stateProps, "shadow", tag);
+
+  const fields: string[] = [];
+  const bgExpr = emitBackgroundExpr(bg, gradient);
+  if (bgExpr) fields.push(`background: Some(${bgExpr})`);
+  if (textColor) fields.push(`text_color: ${emitColor(textColor)}`);
+  if (borderColor || borderWidth !== undefined || radius !== undefined) {
+    fields.push(`border: ${emitBorder(borderColor, borderWidth, radius, "base.border")}`);
+  }
+  if (shadow) fields.push(`shadow: ${emitShadow(shadow)}`);
+
+  if (fields.length === 0) return "base";
+  return `iced::widget::button::Style { ${fields.join(", ")}, ..base }`;
+}
+
+function emitButtonLike(
+  node: IrNode,
+  onPressExpr: string | undefined,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const hasOnlyTextOrState =
+    node.children.length > 0 &&
+    node.children.every((c) => c.kind !== "node");
+
+  let content: string;
+  if (hasOnlyTextOrState) {
+    const arg = emitTextChildren(node.children, node.tag, ctx);
+    content = `iced::widget::text(${arg})`;
+    const size = readNumber(node.props, "size", node.tag);
+    if (size !== undefined) content += `.size(${formatIntOrFloat(size)})`;
+    const fontExpr = emitFontStruct(node.props, node.tag);
+    if (fontExpr) content += `.font(${fontExpr})`;
+  } else {
+    content = emitSingleOrColumnChildren(node.children, node.tag, ctx, emitNode);
+  }
+
+  let expr = `iced::widget::button(${content})`;
+
+  if (onPressExpr) {
+    const disabled = node.props.disabled;
+    if (!disabled || (disabled.kind === "boolean" && !disabled.value)) {
+      expr += `.on_press(${onPressExpr})`;
+    } else if (disabled.kind === "boolean" && disabled.value) {
+      // Omitting `.on_press` puts the iced button in its disabled state.
+    } else {
+      const negated = emitNegatedBoolExpr(disabled, ctx, "disabled");
+      expr += `.on_press_maybe((${negated}).then_some(${onPressExpr}))`;
+    }
+  }
+
+  const padding = readPadding(node.props, "padding", node.tag);
+  if (padding) expr += `.padding(${emitPadding(padding)})`;
+
+  const width = readLength(node.props, "width", node.tag);
+  if (width) expr += `.width(${emitLength(width)})`;
+
+  const height = readLength(node.props, "height", node.tag);
+  if (height) expr += `.height(${emitLength(height)})`;
+
+  const clip = readBool(node.props, "clip", node.tag);
+  if (clip !== undefined) expr += `.clip(${clip})`;
+
+  const bg = readColor(node.props, "bg", node.tag);
+  const gradient = readGradient(node.props, "gradient", node.tag);
+  const textColor = readColor(node.props, "color", node.tag);
+  const borderColor = readColor(node.props, "border_color", node.tag);
+  const borderWidth = readNumber(node.props, "border_width", node.tag);
+  const radius = readRadius(node.props, "radius", node.tag);
+  const shadow = readShadow(node.props, "shadow", node.tag);
+
+  const hasBaseStyle = Boolean(
+    bg ||
+      gradient ||
+      textColor ||
+      borderColor ||
+      borderWidth !== undefined ||
+      radius !== undefined ||
+      shadow,
+  );
+  const lightStates = node.states ?? {};
+  const darkBaseProps = diffDarkProps(node.props, node.dark?.props);
+  const darkStates = node.dark?.states ?? {};
+  const hasDarkBase = Boolean(darkBaseProps && Object.keys(darkBaseProps).length > 0);
+  const dataRules = node.data_styles ?? [];
+  const dataConds = dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
+  const baseData = dataConds
+    ? emitButtonDataStyleMutations(dataRules, dataConds.vars, node.tag, "base")
+    : null;
+  const usedDataIndices = new Set<number>(baseData?.usedIndices ?? []);
+
+  const stateKeySet = new Set<InteractionState>([
+    ...(Object.keys(lightStates) as InteractionState[]),
+    ...(Object.keys(darkStates) as InteractionState[]),
+  ]);
+  for (const rule of dataRules) {
+    if (rule.states) {
+      for (const k of Object.keys(rule.states) as InteractionState[]) stateKeySet.add(k);
+    }
+    if (rule.dark_states) {
+      for (const k of Object.keys(rule.dark_states) as InteractionState[]) stateKeySet.add(k);
+    }
+  }
+
+  const statusMap: Record<InteractionState, string> = {
+    hovered: "iced::widget::button::Status::Hovered",
+    pressed: "iced::widget::button::Status::Pressed",
+    disabled: "iced::widget::button::Status::Disabled",
+  };
+
+  let stateArmsNeedIsDark = false;
+  const compiledArms: string[] = [];
+  for (const stateKey of stateKeySet) {
+    const lightOverride = lightStates[stateKey];
+    const darkOverride = darkStates[stateKey];
+    const hasLight = Boolean(lightOverride && Object.keys(lightOverride).length > 0);
+    const hasDark = Boolean(darkOverride && Object.keys(darkOverride).length > 0);
+    const stateData = dataConds
+      ? emitButtonStateDataMutations(dataRules, dataConds.vars, node.tag, stateKey, "s")
+      : null;
+    const hasStateData = Boolean(stateData && stateData.stmts.length > 0);
+    if (!hasLight && !hasDark && !hasStateData) continue;
+
+    let staticArmBody: string;
+    if (hasLight && hasDark) {
+      const lightExpr = emitButtonStateOverride(node.tag, lightOverride!);
+      const darkExpr = emitButtonStateOverride(node.tag, darkOverride!);
+      if (lightExpr === darkExpr) {
+        staticArmBody = lightExpr;
+      } else {
+        stateArmsNeedIsDark = true;
+        staticArmBody = `if is_dark { ${darkExpr} } else { ${lightExpr} }`;
+      }
+    } else if (hasDark) {
+      const darkExpr = emitButtonStateOverride(node.tag, darkOverride!);
+      if (darkExpr === "base") {
+        staticArmBody = "base";
+      } else {
+        stateArmsNeedIsDark = true;
+        staticArmBody = `if is_dark { ${darkExpr} } else { base }`;
+      }
+    } else if (hasLight) {
+      staticArmBody = emitButtonStateOverride(node.tag, lightOverride!);
+    } else {
+      staticArmBody = "base";
+    }
+
+    let armBody = staticArmBody;
+    if (hasStateData && stateData) {
+      for (const idx of stateData.usedIndices) usedDataIndices.add(idx);
+      if (stateData.needsIsDark) stateArmsNeedIsDark = true;
+      armBody = `{ let mut s = ${staticArmBody}; ${stateData.stmts.join(" ")} s }`;
+    }
+    compiledArms.push(`${statusMap[stateKey]} => ${armBody}`);
+  }
+
+  const hasBaseData = Boolean(baseData && baseData.stmts.length > 0);
+  const hasDataStyles = usedDataIndices.size > 0;
+  const hasAnyDark = hasDarkBase || stateArmsNeedIsDark || Boolean(baseData?.needsIsDark);
+  const pulse = isPulseAnimated(node);
+  const colorTransition = hasColorTransition(node) && hasDarkBase;
+
+  if (hasBaseStyle || compiledArms.length > 0 || hasAnyDark || pulse || hasDataStyles) {
+    let lightBaseExpr: string;
+    if (hasBaseStyle) {
+      const fields: string[] = [];
+      const bgExpr = emitBackgroundExpr(bg, gradient);
+      if (bgExpr) fields.push(`background: Some(${bgExpr})`);
+      if (textColor) fields.push(`text_color: ${emitColor(textColor)}`);
+      if (borderColor || borderWidth !== undefined || radius !== undefined) {
+        fields.push(`border: ${emitBorder(borderColor, borderWidth, radius)}`);
+      }
+      if (shadow) fields.push(`shadow: ${emitShadow(shadow)}`);
+      lightBaseExpr = `iced::widget::button::Style { ${fields.join(", ")}, ..Default::default() }`;
+    } else {
+      lightBaseExpr = "iced::widget::button::primary(theme, status)";
+    }
+
+    if (compiledArms.length === 0 && !hasAnyDark && !pulse && !hasDataStyles) {
+      expr += `.style(|_theme, _status| ${lightBaseExpr})`;
+    } else {
+      const needsIsDark =
+        (hasDarkBase && !colorTransition) ||
+        stateArmsNeedIsDark ||
+        Boolean(baseData?.needsIsDark);
+      const needsTheme = !hasBaseStyle || needsIsDark;
+      const needsStatus = !hasBaseStyle || compiledArms.length > 0;
+      const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme";
+      const statusParam = needsStatus ? "status" : "_status";
+      const closurePrefix = pulse || colorTransition || hasDataStyles ? "move " : "";
+
+      const lines: string[] = [];
+      if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
+
+      let baseExprStmt: string;
+      if (colorTransition && darkBaseProps) {
+        const darkBg = readColor(darkBaseProps, "bg", node.tag);
+        const darkGrad = readGradient(darkBaseProps, "gradient", node.tag);
+        const darkText = readColor(darkBaseProps, "color", node.tag);
+        const darkBorder = readColor(darkBaseProps, "border_color", node.tag);
+        const darkBorderW = readNumber(darkBaseProps, "border_width", node.tag);
+        const darkRadius = readRadius(darkBaseProps, "radius", node.tag);
+        const darkShadow = readShadow(darkBaseProps, "shadow", node.tag);
+
+        const tFields: string[] = [];
+        if (darkGrad) {
+          tFields.push(
+            `background: if anim.dark_t >= 0.5 { Some(${emitGradient(darkGrad)}) } else { base.background }`,
+          );
+        } else if (bg && darkBg) {
+          tFields.push(
+            `background: Some(draki_lerp_color(${emitColor(bg)}, ${emitColor(darkBg)}, anim.dark_t).into())`,
+          );
+        } else if (darkBg) {
+          tFields.push(`background: Some(${emitColor(darkBg)}.into())`);
+        }
+        if (textColor && darkText) {
+          tFields.push(
+            `text_color: draki_lerp_color(${emitColor(textColor)}, ${emitColor(darkText)}, anim.dark_t)`,
+          );
+        } else if (darkText) {
+          tFields.push(`text_color: ${emitColor(darkText)}`);
+        }
+        if (darkBorder || darkBorderW !== undefined || darkRadius !== undefined) {
+          const bFields: string[] = [];
+          if (borderColor && darkBorder) {
+            bFields.push(
+              `color: draki_lerp_color(${emitColor(borderColor)}, ${emitColor(darkBorder)}, anim.dark_t)`,
+            );
+          } else if (darkBorder) {
+            bFields.push(`color: ${emitColor(darkBorder)}`);
+          }
+          if (darkBorderW !== undefined) bFields.push(`width: ${formatFloat(darkBorderW)}`);
+          if (darkRadius !== undefined) bFields.push(`radius: ${emitRadius(darkRadius)}`);
+          const bExpr =
+            bFields.length === 3
+              ? `iced::Border { ${bFields.join(", ")} }`
+              : `iced::Border { ${bFields.join(", ")}, ..base.border }`;
+          tFields.push(`border: ${bExpr}`);
+        }
+        if (darkShadow) {
+          tFields.push(
+            `shadow: if anim.dark_t >= 0.5 { ${emitShadow(darkShadow)} } else { base.shadow }`,
+          );
+        }
+        baseExprStmt =
+          tFields.length > 0
+            ? `{ let base = ${lightBaseExpr}; iced::widget::button::Style { ${tFields.join(", ")}, ..base } }`
+            : lightBaseExpr;
+      } else if (hasDarkBase && darkBaseProps) {
+        const darkBaseOverride = emitButtonStateOverride(node.tag, darkBaseProps);
+        baseExprStmt = `{ let base = ${lightBaseExpr}; if is_dark { ${darkBaseOverride} } else { base } }`;
+      } else {
+        baseExprStmt = lightBaseExpr;
+      }
+
+      if (compiledArms.length === 0 && !pulse && !hasBaseData) {
+        if (hasDarkBase && !colorTransition && darkBaseProps) {
+          const darkBaseOverride = emitButtonStateOverride(node.tag, darkBaseProps);
+          lines.push(`let base = ${lightBaseExpr};`);
+          lines.push(`if is_dark { ${darkBaseOverride} } else { base }`);
+        } else {
+          lines.push(baseExprStmt);
+        }
+      } else {
+        if (hasBaseData && baseData) {
+          lines.push(`let mut base = ${baseExprStmt}; ${baseData.stmts.join(" ")}`);
+        } else {
+          lines.push(`let base = ${baseExprStmt};`);
+        }
+        const finalExpr =
+          compiledArms.length === 0
+            ? "base"
+            : `match status { ${compiledArms.join(", ")}, _ => base }`;
+        if (pulse) {
+          lines.push(
+            `let mut style = ${finalExpr}; let alpha = anim.pulse(); style.background = style.background.map(|bg| bg.scale_alpha(alpha)); style.text_color = style.text_color.scale_alpha(alpha); style.border.color = style.border.color.scale_alpha(alpha); style`,
+          );
+        } else {
+          lines.push(finalExpr);
+        }
+      }
+
+      expr += `.style(${closurePrefix}|${themeParam}, ${statusParam}| { ${lines.join(" ")} })`;
+    }
+  }
+
+  return dataConds && hasDataStyles
+    ? wrapWithDataConds(expr, dataConds.lets, usedDataIndices)
+    : expr;
+}
+
+export function emitButton(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const onPress = node.props.on_press;
+  const onPressExpr = onPress
+    ? emitUnitMessageExpr(onPress, "Button", "onClick", ctx)
+    : undefined;
+  return emitButtonLike(node, onPressExpr, ctx, emitNode);
+}
+
+export function emitLink(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const isBack = readBool(node.props, "back", "Link") ?? false;
+  const isForward = readBool(node.props, "forward", "Link") ?? false;
+  const isReplace = readBool(node.props, "replace", "Link") ?? false;
+
+  let routerMsg: string;
+  if (isBack) {
+    routerMsg = "RouterMessage::Back";
+  } else if (isForward) {
+    routerMsg = "RouterMessage::Forward";
+  } else {
+    const href = readString(node.props, "href", "Link");
+    if (!href) {
+      throw new StaticEvalError(`<Link> requires href="/...", back={true}, or forward={true}.`);
+    }
+    const matched = matchHrefToRoute(href, ctx.mode.pages);
+    if (!matched) {
+      throw new StaticEvalError(`<Link href="${href}"> does not match any route in app/.`);
+    }
+    const locExpr = `Location::parse(${escapeRustString(href)})`;
+    routerMsg = isReplace
+      ? `RouterMessage::Replace(${locExpr})`
+      : `RouterMessage::Push(${locExpr})`;
+  }
+
+  const wrappedMsg =
+    ctx.mode.kind === "routed_page"
+      ? `RouteEvent::Router(${routerMsg})`
+      : `AppMessage::Router(${routerMsg})`;
+
+  return emitButtonLike(node, wrappedMsg, ctx, emitNode);
+}

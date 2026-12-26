@@ -1,0 +1,20 @@
+# Rust
+/target
+Cargo.lock
+
+# Generated target outputs (rebuilt automatically by `draki build` / `build.rs`)
+**/src/generated/
+**/.draki/
+
+# JavaScript / pnpm
+node_modules/
+
+# Temp dumps
+*.generated.rs
+*.ir.json
+*.ir.xml
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

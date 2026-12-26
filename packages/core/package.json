@@ -1,0 +1,20 @@
+{
+  "name": "@draki/core",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "draki": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./jsx-runtime": "./src/jsx-runtime.ts",
+    "./jsx-dev-runtime": "./src/jsx-dev-runtime.ts",
+    "./eval": "./src/eval.ts",
+    "./cli": "./src/cli.ts"
+  },
+  "devDependencies": {
+    "class-variance-authority": "^0.7.1",
+    "tailwind-merge": "^3.0.1",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@draki/iced-core",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./primitives": "./src/primitives.ts"
+  },
+  "dependencies": {
+    "@draki/core": "workspace:*"
+  }
+}

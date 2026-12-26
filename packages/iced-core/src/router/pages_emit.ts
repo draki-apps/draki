@@ -1,0 +1,265 @@
+import type { AppIrTree } from "@draki/core";
+import { emitTextChildren } from "../emit.ts";
+import {
+  emitSegmentMatchCondition,
+  formatDynamicStatePattern,
+  formatUpdateCallArgs,
+  type EmittedSlotMeta,
+  type RouterEmitCollector,
+} from "./helpers.ts";
+import { emitRoutedUnitViewAndState } from "./unit_state_emit.ts";
+
+export function emitPagesCode(
+  tree: AppIrTree,
+  slotMeta: readonly EmittedSlotMeta[],
+  col: RouterEmitCollector,
+): void {
+  const pagesForMatching = [...tree.pages].sort((a, b) => {
+    const aStatic = a.segments.filter((s) => s.kind === "static").length;
+    const bStatic = b.segments.filter((s) => s.kind === "static").length;
+    return bStatic - aStatic || b.segments.length - a.segments.length;
+  });
+
+  for (const page of pagesForMatching) {
+    const { cond, extracts } = emitSegmentMatchCondition(page.segments);
+    const ctor =
+      page.params.length === 0
+        ? `Route::${page.variantName}`
+        : `Route::${page.variantName} { ${extracts.join(", ")} }`;
+    col.routeMatchBlocks.push(`        if ${cond} {\n            return Some(${ctor});\n        }`);
+  }
+
+  for (const page of tree.pages) {
+    const unit = emitRoutedUnitViewAndState({
+      moduleName: page.moduleName,
+      rsPath: page.rsPath,
+      contract: page.contract,
+      ir: page.ir,
+      modeKind: "routed_page",
+      routeParams: page.params,
+      pages: tree.pages,
+      col,
+    });
+
+    const pageParamsType = page.params.length > 0 ? `${page.variantName}Params` : undefined;
+    if (pageParamsType) {
+      const fields = page.params.map((p) => `    pub ${p}: &'a str,`).join("\n");
+      col.paramsStructs.push(
+        [
+          "#[derive(Debug, Clone, Copy)]",
+          "#[allow(dead_code)]",
+          `pub struct ${pageParamsType}<'a> {`,
+          fields,
+          "}",
+        ].join("\n"),
+      );
+    }
+
+    if (page.segments.length === 0) {
+      col.routeToPathArms.push(`            Route::${page.variantName} => "/".to_string(),`);
+    } else if (page.params.length === 0) {
+      const literalPath = "/" + page.segments.map((s) => s.name).join("/");
+      col.routeToPathArms.push(
+        `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`,
+      );
+    } else {
+      const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
+      const bindings = page.params.join(", ");
+      col.routeToPathArms.push(
+        `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`,
+      );
+    }
+
+    if (page.params.length === 0) {
+      col.routeVariants.push(`    ${page.variantName},`);
+      if (unit.hasState) {
+        col.pageStateVariants.push(
+          `    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`,
+        );
+        col.fromRouteArms.push(
+          `            Route::${page.variantName} => Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default()),`,
+        );
+        if (unit.hasMsg) {
+          const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
+          const bodyLines =
+            tree.pages.length === 1
+              ? [
+                  `                let PageState::${page.variantName}(state) = &mut self.page;`,
+                  `                state.update(${uArgs}).into_app_task(AppMessage::${page.appMsgVariant})`,
+                ]
+              : [
+                  `                if let PageState::${page.variantName}(state) = &mut self.page {`,
+                  `                    state.update(${uArgs}).into_app_task(AppMessage::${page.appMsgVariant})`,
+                  "                } else {",
+                  "                    iced::Task::none()",
+                  "                }",
+                ];
+          col.updateArms.push(
+            [
+              `            AppMessage::${page.appMsgVariant}(msg) => {`,
+              ...bodyLines,
+              "            }",
+            ].join("\n"),
+          );
+          if (unit.hasOnMount) {
+            col.pageMountArms.push(
+              `            Self::${page.variantName}(state) => state.on_mount().into_app_task(AppMessage::${page.appMsgVariant}),`,
+            );
+          }
+        }
+      } else {
+        col.pageStateVariants.push(`    ${page.variantName},`);
+        col.fromRouteArms.push(
+          `            Route::${page.variantName} => Self::${page.variantName},`,
+        );
+      }
+    } else {
+      const fields = page.params.map((p) => `${p}: String`).join(", ");
+      const bindings = page.params.join(", ");
+      const clones = page.params.map((p) => `${p}.clone()`).join(", ");
+      const paramAssigns = page.params.map((p) => `${p}: ${p}.clone()`).join(", ");
+
+      col.routeVariants.push(`    ${page.variantName} { ${fields} },`);
+      if (unit.hasState) {
+        const stateInit = unit.hasNewConstructor
+          ? `${unit.stateModName}::${unit.stateType}::new(${clones})`
+          : `${unit.stateModName}::${unit.stateType}::default()`;
+        col.pageStateVariants.push(
+          `    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`,
+        );
+        col.fromRouteArms.push(
+          `            Route::${page.variantName} { ${bindings} } => Self::${page.variantName} { state: ${stateInit}, ${paramAssigns} },`,
+        );
+        if (unit.hasMsg) {
+          const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
+          const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
+          const bodyLines =
+            tree.pages.length === 1
+              ? [
+                  `                let PageState::${page.variantName} ${uPat} = &mut self.page;`,
+                  `                state.update(${uArgs}).into_app_task(AppMessage::${page.appMsgVariant})`,
+                ]
+              : [
+                  `                if let PageState::${page.variantName} ${uPat} = &mut self.page {`,
+                  `                    state.update(${uArgs}).into_app_task(AppMessage::${page.appMsgVariant})`,
+                  "                } else {",
+                  "                    iced::Task::none()",
+                  "                }",
+                ];
+          col.updateArms.push(
+            [
+              `            AppMessage::${page.appMsgVariant}(msg) => {`,
+              ...bodyLines,
+              "            }",
+            ].join("\n"),
+          );
+          if (unit.hasOnMount) {
+            const mPat = formatDynamicStatePattern(page.params, []);
+            col.pageMountArms.push(
+              `            Self::${page.variantName} ${mPat} => state.on_mount().into_app_task(AppMessage::${page.appMsgVariant}),`,
+            );
+          }
+        }
+      } else {
+        col.pageStateVariants.push(`    ${page.variantName} { ${fields} },`);
+        col.fromRouteArms.push(
+          `            Route::${page.variantName} { ${bindings} } => Self::${page.variantName} { ${paramAssigns} },`,
+        );
+      }
+    }
+
+    if (unit.hasMsg) {
+      col.appMsgVariants.push(
+        `    ${page.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
+      );
+    }
+
+    const msgType = unit.hasMsg ? `${unit.msgModName}::${unit.messageType}` : "()";
+    const fnParams: string[] = [];
+    if (unit.hasState) fnParams.push(`    state: &'a ${unit.stateModName}::${unit.stateType},`);
+    if (pageParamsType) fnParams.push(`    params: ${pageParamsType}<'a>,`);
+    fnParams.push("    router: &'a Router,", "    theme_mode: ThemeContext,", "    anim: AnimClock,");
+
+    col.viewFns.push(
+      [
+        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
+        "#[allow(clippy::unnecessary_cast)]",
+        `fn ${page.viewFnName}<'a>(`,
+        ...fnParams,
+        `) -> iced::Element<'a, RouteEvent<${msgType}>> {`,
+        ...unit.hoistPool.emitLetStatements("    "),
+        `    (${unit.body}).into()`,
+        "}",
+      ].join("\n"),
+    );
+
+    const mapClosure = unit.hasMsg
+      ? `|event| match event { RouteEvent::Local(msg) => AppMessage::${page.appMsgVariant}(msg), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`
+      : `|event| match event { RouteEvent::Local(()) => unreachable!(), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`;
+
+    const pageCallArgs: string[] = [];
+    if (unit.hasState) pageCallArgs.push("state");
+    if (pageParamsType) {
+      pageCallArgs.push(
+        `${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
+      );
+    }
+    pageCallArgs.push("&self.router", "theme_ctx", "anim");
+
+    let wrapExpr = `${page.viewFnName}(${pageCallArgs.join(", ")}).map(${mapClosure})`;
+
+    let pageTreeHasContinuousAnim = unit.anim.hasContinuousAnim;
+    for (let i = page.layoutIndices.length - 1; i >= 0; i--) {
+      const layoutIdx = page.layoutIndices[i]!;
+      const layout = tree.layouts[layoutIdx]!;
+      if (col.layoutHasContinuousAnim[layoutIdx]) pageTreeHasContinuousAnim = true;
+      const callArgs: string[] = [];
+      if (col.layoutHasState[layoutIdx]) callArgs.push(`&self.layouts.${layout.fieldName}`);
+      if (layout.params.length > 0) {
+        callArgs.push(
+          `${layout.appMsgVariant}Params { ${layout.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
+        );
+      }
+      callArgs.push("&self.router", "theme_ctx", "anim", wrapExpr);
+      for (const slotIdx of layout.parallelSlotIndices) {
+        const sm = slotMeta[slotIdx]!;
+        callArgs.push(
+          `${sm.renderFnName}(&self.slots.${sm.fieldName}, &self.router, theme_ctx, anim)`,
+        );
+      }
+      wrapExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
+    }
+
+    let pat: string;
+    let animPat: string;
+    if (!unit.hasState && page.params.length === 0) {
+      pat = `PageState::${page.variantName}`;
+      animPat = pat;
+    } else if (!unit.hasState) {
+      pat = `PageState::${page.variantName} { ${page.params.join(", ")} }`;
+      animPat = `PageState::${page.variantName} { .. }`;
+    } else if (page.params.length === 0) {
+      pat = `PageState::${page.variantName}(state)`;
+      animPat = `PageState::${page.variantName}(_)`;
+    } else {
+      pat = `PageState::${page.variantName} { state, ${page.params.join(", ")} }`;
+      animPat = `PageState::${page.variantName} { .. }`;
+    }
+
+    if (pageTreeHasContinuousAnim) col.animatedPagePatterns.push(animPat);
+    col.viewArms.push(`            ${pat} => ${wrapExpr},`);
+
+    if (page.ir.window_title && page.ir.window_title.length > 0) {
+      const titleRaw = emitTextChildren(page.ir.window_title, "Text", {
+        ...(unit.isCombined ? { dataReceiver: "state.data", uiReceiver: "state.ui" } : {}),
+        mode: { kind: "routed_page", pages: tree.pages },
+        autoMessages: unit.autoMessages,
+      });
+      const titleStrExpr = titleRaw.startsWith("format!(") ? titleRaw : `(${titleRaw}).to_string()`;
+      const paramBind = pageParamsType
+        ? `let params = ${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }; `
+        : "";
+      col.titleArms.push(`            ${pat} => { ${paramBind}${titleStrExpr} }`);
+    }
+  }
+}

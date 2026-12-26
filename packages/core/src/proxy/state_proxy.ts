@@ -1,0 +1,109 @@
+import {
+  StaticEvalError,
+  DRAKI_BINDING_SYMBOL,
+  type LoopIndexBinding,
+  type LoopItemBinding,
+  type StateBinding,
+  type StateSource,
+  type DrakiBinding,
+} from "../types.ts";
+
+export function extractBinding(value: unknown): DrakiBinding | null {
+  if ((typeof value !== "object" && typeof value !== "function") || value === null) {
+    return null;
+  }
+  const binding = (value as Record<symbol, unknown>)[DRAKI_BINDING_SYMBOL];
+  if (binding && typeof binding === "object") {
+    return binding as DrakiBinding;
+  }
+  return null;
+}
+
+function formatStatePath(path: string[]): string {
+  return path.length === 0 ? "state" : `state.${path.join(".")}`;
+}
+
+export function createLoopIndexProxy(varName = "index"): number {
+  const binding: LoopIndexBinding = { kind: "loop_index", varName };
+  return new Proxy(Object.create(null), {
+    get(_target, prop) {
+      if (prop === DRAKI_BINDING_SYMBOL) return binding;
+      if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
+        return () => {
+          throw new StaticEvalError(
+            `Forbidden implicit JS coercion on symbolic loop index "${varName}". Pass it directly into <Text> or setList.removeAt(${varName}).`,
+          );
+        };
+      }
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      throw new StaticEvalError(
+        `Cannot access property "${String(prop)}" on symbolic loop index "${varName}".`,
+      );
+    },
+  }) as unknown as number;
+}
+
+export function createLoopItemProxy<T = Record<string, unknown>>(
+  varName = "item",
+  path: string[] = [],
+): T {
+  const binding: LoopItemBinding = { kind: "loop_item", varName, path };
+  return new Proxy(Object.create(null), {
+    get(_target, prop) {
+      if (prop === DRAKI_BINDING_SYMBOL) return binding;
+      if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
+        const expr = path.length > 0 ? `${varName}.${path.join(".")}` : varName;
+        throw new StaticEvalError(
+          `Forbidden implicit JS coercion on symbolic loop item "${expr}". ` +
+            `Pass loop items directly as JSX children or props (e.g. <Text>{${expr}}</Text>).`,
+        );
+      }
+      if (typeof prop === "symbol") return undefined;
+      return createLoopItemProxy(varName, [...path, prop]);
+    },
+  }) as T;
+}
+
+export function createStateProxy<T = Record<string, unknown>>(
+  path: string[] = [],
+  options?: { source?: StateSource },
+): T {
+  const source = options?.source;
+  const binding: StateBinding = {
+    kind: "state",
+    path,
+    ...(source ? { source } : {}),
+  };
+
+  return new Proxy(Object.create(null), {
+    get(_target, prop) {
+      if (prop === DRAKI_BINDING_SYMBOL) return binding;
+      if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
+        return () => {
+          throw new StaticEvalError(
+            `Illegal compile-time operation on symbolic state "${formatStatePath(path)}". ` +
+              `Use fluent draki_ops methods (.eq(), .and(), .branch(), .each()) or pass directly to JSX.`,
+          );
+        };
+      }
+      if (prop === Symbol.iterator) {
+        throw new StaticEvalError(
+          `Cannot iterate symbolic state "${formatStatePath(path)}" in JS during compile-time evaluation. ` +
+            `Use list.each(...) or <For> instead.`,
+        );
+      }
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      return createStateProxy([...path, prop], source ? { source } : undefined);
+    },
+    set(_target, prop) {
+      throw new StaticEvalError(
+        `Cannot mutate symbolic state "${formatStatePath([...path, String(prop)])}" during view evaluation.`,
+      );
+    },
+    has() {
+      throw new StaticEvalError(
+        `Cannot use 'in' operator on symbolic state "${formatStatePath(path)}" during compile-time evaluation.`,
+      );
+    },
+  }) as T;
+}

@@ -1,0 +1,250 @@
+import type { AppIrTree } from "@draki/core";
+import { emitLottiePoolConstants } from "./lottie_emit.ts";
+import {
+  collectReferencedFontAssets,
+  emitColorLerpHelper,
+  emitImagePoolConstants,
+  emitSvgPoolConstants,
+  type TreeAnimAnalysis,
+} from "./emit.ts";
+import {
+  emitMotionCurveConstants,
+  emitMotionTrackConstants,
+} from "./motion_emit.ts";
+import { emitAppStructAndImpl } from "./router/app_emit.ts";
+import { emitInitialUrl, type RouterEmitCollector } from "./router/helpers.ts";
+import { emitLayoutsCode } from "./router/layouts_emit.ts";
+import { emitPagesCode } from "./router/pages_emit.ts";
+import { emitRouterAndThemeRuntime } from "./router/runtime_emit.ts";
+import { emitParallelSlotCode } from "./router/slots_emit.ts";
+import { emitAppTaskTrait } from "./state_emit.ts";
+
+export function generateAppRouterRs(
+  tree: AppIrTree,
+  outDir: string,
+  defaultTheme: "light" | "dark" | "system" = "dark",
+): string {
+  let themeTransitionMs = 200;
+  let themeTransitionEase = "in-out";
+  let sawTransitionConfig = false;
+
+  const col: RouterEmitCollector = {
+    outDir,
+    modDecls: [],
+    paramsStructs: [],
+    routeVariants: [],
+    routeMatchBlocks: [],
+    routeToPathArms: [],
+    appMsgVariants: [],
+    layoutStateFields: [],
+    layoutMountExprs: [],
+    layoutHasState: [],
+    layoutHasContinuousAnim: [],
+    pageStateVariants: [],
+    fromRouteArms: [],
+    pageMountArms: [],
+    animatedPagePatterns: [],
+    updateArms: [],
+    viewArms: [],
+    titleArms: [],
+    viewFns: [],
+    svgPool: new Map<string, string>(),
+    imagePool: new Map<string, string>(),
+    motionCurves: new Map<string, string>(),
+    motionTracks: new Map<string, string>(),
+    lottiePool: new Map<string, string>(),
+    recordTransitionConfig(info: TreeAnimAnalysis) {
+      if (!sawTransitionConfig && info.hasColorTransition) {
+        if (info.transitionDurationMs !== undefined) themeTransitionMs = info.transitionDurationMs;
+        if (info.transitionEase !== undefined) themeTransitionEase = info.transitionEase;
+        sawTransitionConfig = true;
+      }
+    },
+  };
+
+  const slotStateFields: string[] = [];
+  const slotInitFields: string[] = [];
+  const slotSyncExprs: string[] = [];
+  const slotMountExprs: string[] = [];
+  const slotEnumDefs: string[] = [];
+  const slotRenderFnDefs: string[] = [];
+
+  // 1. Parallel slots
+  const slotMeta = tree.parallelSlots.map((slot) => {
+    const emitted = emitParallelSlotCode(slot, tree, col);
+    slotEnumDefs.push(emitted.enumDef);
+    slotRenderFnDefs.push(emitted.renderFnDef);
+    slotStateFields.push(`    pub ${slot.fieldName}: ${emitted.enumName},`);
+    slotInitFields.push(`            ${slot.fieldName}: ${emitted.enumName}::from_pathname(pathname),`);
+    slotSyncExprs.push(`self.${slot.fieldName}.sync_for_pathname(pathname)`);
+    slotMountExprs.push(`self.${slot.fieldName}.on_mount(pathname)`);
+    return emitted;
+  });
+
+  // 2. Layouts & 3. Pages
+  emitLayoutsCode(tree, col);
+  emitPagesCode(tree, slotMeta, col);
+
+  const initialPage = tree.pages[0]!;
+  const initialUrl = emitInitialUrl(initialPage.segments);
+  const initialFallbackState =
+    initialPage.params.length === 0
+      ? `Route::${initialPage.variantName}`
+      : `Route::${initialPage.variantName} { ${initialPage.params
+          .map((p) => `${p}: String::new()`)
+          .join(", ")} }`;
+
+  const hasAnySlot = slotMeta.length > 0;
+  const svgConsts = emitSvgPoolConstants(col.svgPool);
+  const imageConsts = emitImagePoolConstants(col.imagePool);
+  const motionConsts = emitMotionCurveConstants(col.motionCurves);
+  const motionTrackConsts = emitMotionTrackConstants(col.motionTracks);
+
+  const allIrRoots = [
+    ...tree.layouts.map((l) => l.ir.root),
+    ...tree.pages.map((p) => p.ir.root),
+    ...tree.parallelSlots.flatMap((s) => [
+      ...s.pages.map((p) => p.ir.root),
+      ...(s.fallback ? [s.fallback.ir.root] : []),
+    ]),
+  ];
+  const fontIncludeLines = collectReferencedFontAssets(allIrRoots).map(
+    (asset) =>
+      `            std::borrow::Cow::Borrowed(include_bytes!(${JSON.stringify(`fonts/${asset.fileName}`)}).as_slice()),`,
+  );
+  const lottieConsts = emitLottiePoolConstants(col.lottiePool);
+
+  const easingVariantMap: Record<string, string> = {
+    linear: "Linear",
+    in: "EaseIn",
+    out: "EaseOut",
+    "in-out": "EaseInOut",
+  };
+  const themeEasingVariant = easingVariantMap[themeTransitionEase] ?? "EaseInOut";
+
+  const animCheckExprs: string[] = ["self.theme_anim.is_animating(self.now)"];
+  if (col.animatedPagePatterns.length > 0) {
+    animCheckExprs.push(`matches!(&self.page, ${col.animatedPagePatterns.join(" | ")})`);
+  }
+  for (const sm of slotMeta) {
+    if (sm.animatedVariantPatterns.length > 0) {
+      animCheckExprs.push(
+        `matches!(&self.slots.${sm.fieldName}, ${sm.animatedVariantPatterns.join(" | ")})`,
+      );
+    }
+  }
+  const hasActiveAnimExpr = animCheckExprs.join(" || ");
+
+  return [
+    "// @generated by @draki/iced-core (URL Router + Parallel Routes) — DO NOT EDIT.",
+    "",
+    ...svgConsts,
+    ...(svgConsts.length > 0 ? [""] : []),
+    ...imageConsts,
+    ...(imageConsts.length > 0 ? [""] : []),
+    ...motionConsts,
+    ...(motionConsts.length > 0 ? [""] : []),
+    ...motionTrackConsts,
+    ...(motionTrackConsts.length > 0 ? [""] : []),
+    ...lottieConsts,
+    ...(lottieConsts.length > 0 ? [""] : []),
+    ...emitColorLerpHelper(),
+    "",
+    ...emitAppTaskTrait(),
+    "",
+    ...col.modDecls,
+    "",
+    ...col.paramsStructs,
+    "",
+    ...emitRouterAndThemeRuntime(
+      col.routeVariants,
+      col.routeMatchBlocks,
+      col.routeToPathArms,
+      col.appMsgVariants,
+    ),
+    "",
+    "#[derive(Debug, Default)]",
+    "pub struct LayoutStates {",
+    ...col.layoutStateFields,
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl LayoutStates {",
+    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    pub fn on_mount(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
+    ...(col.layoutMountExprs.length > 0
+      ? [`        iced::Task::batch([${col.layoutMountExprs.join(", ")}])`]
+      : ["        iced::Task::none()"]),
+    "    }",
+    "}",
+    "",
+    ...slotEnumDefs,
+    "",
+    "#[derive(Debug)]",
+    "pub struct ParallelSlotStates {",
+    ...slotStateFields,
+    "}",
+    "",
+    "#[allow(unused_variables, dead_code)]",
+    "impl ParallelSlotStates {",
+    "    pub fn from_pathname(pathname: &str) -> Self {",
+    "        Self {",
+    ...slotInitFields,
+    "        }",
+    "    }",
+    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    pub fn on_mount(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
+    ...(slotMountExprs.length > 0
+      ? [`        iced::Task::batch([${slotMountExprs.join(", ")}])`]
+      : ["        iced::Task::none()"]),
+    "    }",
+    "    pub fn sync_for_pathname(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
+    ...(slotSyncExprs.length > 0
+      ? [`        iced::Task::batch([${slotSyncExprs.join(", ")}])`]
+      : ["        iced::Task::none()"]),
+    "    }",
+    "}",
+    "",
+    "#[derive(Debug)]",
+    "#[allow(clippy::large_enum_variant)]",
+    "pub enum PageState {",
+    ...col.pageStateVariants,
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl PageState {",
+    "    pub fn from_route(route: &Route) -> Self {",
+    "        match route {",
+    ...col.fromRouteArms,
+    "        }",
+    "    }",
+    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    pub fn on_mount(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
+    ...(col.pageMountArms.length > 0
+      ? ["        match self {", ...col.pageMountArms, "            _ => iced::Task::none(),", "        }"]
+      : ["        iced::Task::none()"]),
+    "    }",
+    "}",
+    "",
+    ...emitAppStructAndImpl({
+      hasAnySlot,
+      initialUrl,
+      initialFallbackState,
+      defaultTheme,
+      themeTransitionMs,
+      themeEasingVariant,
+      fontIncludeLines,
+      hasActiveAnimExpr,
+      updateArms: col.updateArms,
+      viewArms: col.viewArms,
+      titleArms: col.titleArms,
+      hasExhaustiveTitleArms: col.titleArms.length === tree.pages.length,
+      defaultTitleExpr: col.defaultTitleExpr ?? '"Draki App".to_string()',
+    }),
+    "",
+    ...slotRenderFnDefs,
+    "",
+    ...col.viewFns,
+    "",
+  ].join("\n");
+}
