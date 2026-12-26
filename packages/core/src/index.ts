@@ -44,6 +44,13 @@ export {
   type RadiusInput,
   type RawFragment,
   type RawHNode,
+  type CubicBezierTuple,
+  type MotionEase,
+  type MotionKeyframePose,
+  type MotionPose,
+  type MotionSpringSpec,
+  type MotionTransition,
+  type MotionVariants,
   type ResolvedMotionPose,
   type RouteSegment,
   type RustContractSpec,
@@ -103,6 +110,12 @@ export {
   type FontRef,
 } from "./fonts.ts";
 export { validateAndLowerNode } from "./guard.ts";
+export {
+  MOTION_CURVE_SAMPLES,
+  bakeSpringCurve,
+  evaluateCubicBezier,
+  springParamsFromBounce,
+} from "./motion.ts";
 export {
   localImage,
   resolveRegisteredImage,
@@ -247,4 +260,36 @@ export {
   type StringSetter,
   type UiStateExpr,
 } from "./state.ts";
+export {
+  CSS_STYLE_IR_PROPS,
+  clearStylePluginCache,
+  evaluateCssNumeric,
+  findNearestProjectDir,
+  getActiveStylePlugin,
+  isDrakiPackageName,
+  normalizeInlineStyleToDeclarations,
+  parseCssAlignment,
+  parseCssColor,
+  parseCssLength,
+  parseCssPx,
+  parseHexColor,
+  prepareStylePluginForProject,
+  resolveCssVars,
+  setActiveStylePlugin,
+  transformStylesToIr,
+  withStylePlugin,
+  type CompiledStyleRule,
+  type CssDeclaration,
+  type CssRuleSelector,
+  type DrakiStyleObject,
+  type LoweredDataRule,
+  type PrepareStylePluginOptions,
+  type ResolvedClassStyles,
+  type RgbaColor,
+  type StylePlugin,
+  type StylePluginInitOptions,
+  type StylePluginModule,
+  type StyleResolveContext,
+  type TransformedNodeStyles,
+} from "./style/index.ts";
 export { renderIrToXml } from "./xml.ts";

@@ -104,6 +104,19 @@ export interface DrakiTarget {
   ): Promise<GeneratedFile[]> | GeneratedFile[];
 }
 
+export interface DrakiWindowConfig {
+  title?: string;
+  width?: number;
+  height?: number;
+  minWidth?: number;
+  minHeight?: number;
+  decorations?: boolean;
+  resizable?: boolean;
+  alwaysOnTop?: boolean;
+  transparentTitlebar?: boolean;
+  blurredBackground?: boolean;
+}
+
 export interface DrakiMdxConfig {
   prose?: {
     size?: "sm" | "base" | "lg";
@@ -124,6 +137,10 @@ export interface DrakiConfig {
   devtools?: boolean;
   plugins?: string[];
   mdx?: DrakiMdxConfig;
+  /** Optional stylesheet entry passed to the installed style plugin (e.g. `./app/globals.css`). */
+  css?: string;
+  /** Optional explicit style plugin package name when multiple style plugins are installed. */
+  stylePlugin?: string;
 }
 
 export interface BuildResult {

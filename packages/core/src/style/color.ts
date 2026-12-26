@@ -339,15 +339,20 @@ function parseColorMix(inner: string): RgbaColor | null {
   const c2 = parseColorMixArg(args[2]!);
   if (!c1 || !c2) return null;
 
-  let p1 = c1.pct;
-  let p2 = c2.pct;
-  if (p1 === undefined && p2 === undefined) {
+  let p1: number;
+  let p2: number;
+  if (c1.pct === undefined && c2.pct === undefined) {
     p1 = 50;
     p2 = 50;
-  } else if (p1 === undefined) {
-    p1 = 100 - p2!;
-  } else if (p2 === undefined) {
+  } else if (c1.pct === undefined) {
+    p2 = c2.pct!;
+    p1 = 100 - p2;
+  } else if (c2.pct === undefined) {
+    p1 = c1.pct;
     p2 = 100 - p1;
+  } else {
+    p1 = c1.pct;
+    p2 = c2.pct;
   }
 
   let alphaMultiplier = 1;

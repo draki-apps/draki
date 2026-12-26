@@ -3,28 +3,14 @@ import {
   definePrimitive,
   type BaseStyleSugarProps,
 } from "../primitives.ts";
-import type { FontRef } from "../fonts.ts";
 import type { BoolInput } from "../ops.ts";
 import type { BoolSetter, NumberSetter, StringSetter } from "../state.ts";
 import type {
-  Alignment,
-  AnimationKind,
   CombinedActionBinding,
   ContractActionBinding,
-  EasingKind,
-  FontStyle,
-  FontWeight,
-  GradientInput,
-  InteractiveStyleProps,
-  LengthInput,
   LocalActionBinding,
   LocalSetterBinding,
-  PaddingInput,
-  RadiusInput,
-  ShadowInput,
-  TextWrapping,
   ThemeActionBinding,
-  TransitionKind,
 } from "../types.ts";
 
 export type EventHandler =
@@ -38,99 +24,18 @@ export type EventHandler =
   | NumberSetter
   | StringSetter;
 
-export interface ContainerProps extends BaseStyleSugarProps {
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  maxWidth?: number;
-  maxHeight?: number;
-  alignX?: Alignment;
-  alignY?: Alignment;
-  bg?: string;
-  gradient?: GradientInput;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  shadow?: ShadowInput;
-  clip?: boolean;
-  animate?: AnimationKind;
-  transition?: TransitionKind;
-  duration?: number;
-  ease?: EasingKind;
-}
+export interface ContainerProps extends BaseStyleSugarProps {}
 
-export interface ColumnProps extends BaseStyleSugarProps {
-  spacing?: number;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  maxWidth?: number;
-  alignX?: Alignment;
-  clip?: boolean;
-  animate?: AnimationKind;
-}
+export interface ColumnProps extends BaseStyleSugarProps {}
 
-export interface RowProps extends BaseStyleSugarProps {
-  spacing?: number;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  alignY?: Alignment;
-  clip?: boolean;
-  wrap?: boolean;
-  animate?: AnimationKind;
-}
+export interface RowProps extends BaseStyleSugarProps {}
 
-export interface TextProps extends BaseStyleSugarProps {
-  size?: number;
-  lineHeight?: number;
-  wrapping?: TextWrapping;
-  weight?: FontWeight;
-  font?: FontRef | string;
-  fontFamily?: FontRef | string;
-  fontStyle?: FontStyle;
-  color?: string;
-  textColor?: string;
-  width?: LengthInput;
-  height?: LengthInput;
-  alignX?: Alignment;
-  alignY?: Alignment;
-  animate?: AnimationKind;
-  transition?: TransitionKind;
-  duration?: number;
-  ease?: EasingKind;
-}
+export interface TextProps extends BaseStyleSugarProps {}
 
 export interface ButtonProps extends BaseStyleSugarProps {
   onClick?: EventHandler;
   onPress?: EventHandler;
   disabled?: BoolInput;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  bg?: string;
-  gradient?: GradientInput;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  shadow?: ShadowInput;
-  size?: number;
-  weight?: FontWeight;
-  font?: FontRef | string;
-  fontFamily?: FontRef | string;
-  fontStyle?: FontStyle;
-  clip?: boolean;
-  animate?: AnimationKind;
-  transition?: TransitionKind;
-  duration?: number;
-  ease?: EasingKind;
-  hover?: InteractiveStyleProps;
-  active?: InteractiveStyleProps;
-  disabledStyle?: InteractiveStyleProps;
 }
 
 export const Container = definePrimitive<ContainerProps>({
@@ -253,12 +158,6 @@ export const Button = definePrimitive<ButtonProps>({
 
 export interface ScrollAreaProps extends BaseStyleSugarProps {
   id?: string;
-  width?: LengthInput;
-  height?: LengthInput;
-  bg?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
 }
 
 export const ScrollArea = definePrimitive<ScrollAreaProps>({
@@ -278,10 +177,7 @@ export const ScrollArea = definePrimitive<ScrollAreaProps>({
   ]),
 });
 
-export interface SpacerProps extends BaseStyleSugarProps {
-  width?: LengthInput;
-  height?: LengthInput;
-}
+export interface SpacerProps extends BaseStyleSugarProps {}
 
 export const Spacer = definePrimitive<SpacerProps>({
   tag: "Spacer",
@@ -300,11 +196,7 @@ export const Divider = definePrimitive<DividerProps>({
   allowWidgetChild: false,
 });
 
-export interface StackProps extends BaseStyleSugarProps {
-  width?: LengthInput;
-  height?: LengthInput;
-  clip?: boolean;
-}
+export interface StackProps extends BaseStyleSugarProps {}
 
 export const Stack = definePrimitive<StackProps>({
   tag: "Stack",
@@ -316,9 +208,6 @@ export interface GridProps extends BaseStyleSugarProps {
   columns?: number;
   /** Responsive max cell width in px (auto-computes column count). */
   fluid?: number;
-  spacing?: number;
-  width?: LengthInput;
-  height?: LengthInput;
 }
 
 export const Grid = definePrimitive<GridProps>({

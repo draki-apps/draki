@@ -358,5 +358,5 @@ export function Modal({
   return jsx(Show, {
     when: open,
     children: jsx(Opaque, { children: interactiveBackdrop }),
-  });
+  }) as RawHNode;
 }

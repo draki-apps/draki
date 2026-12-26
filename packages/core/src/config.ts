@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { tryPrepareMdxProject } from "./mdx_hook.ts";
 import { discoverAndEvaluateAppTree } from "./router.ts";
+import { prepareStylePluginForProject } from "./style/loader.ts";
 import {
   StaticEvalError,
   type BuildResult,
@@ -56,6 +57,10 @@ export async function buildProject(
       }),
     );
   await tryPrepareMdxProject(absProjectDir, config.mdx, explicitMdx);
+  await prepareStylePluginForProject(absProjectDir, {
+    ...(config.css ? { cssPath: config.css } : {}),
+    ...(config.stylePlugin ? { stylePlugin: config.stylePlugin } : {}),
+  });
 
   const tree = await discoverAndEvaluateAppTree(absAppDir);
   const writtenFiles: GeneratedFile[] = [];

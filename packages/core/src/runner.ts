@@ -7,11 +7,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildProject, loadDrakiConfig } from "./config.ts";
 import { evaluatePageFile } from "./eval.ts";
 import { tryPrepareMdxFile, tryPrepareMdxProject } from "./mdx_hook.ts";
+import { findNearestProjectDir, prepareStylePluginForProject } from "./style/loader.ts";
 import {
   StaticEvalError,
   type DrakiConfig,
   type DrakiMdxConfig,
   type DrakiTarget,
+  type DrakiWindowConfig,
 } from "./types.ts";
 import { renderIrToXml } from "./xml.ts";
 
@@ -26,8 +28,11 @@ export interface ResolvedDrakiJson {
   fileName: string;
   format: boolean;
   devtools: boolean;
+  window?: DrakiWindowConfig;
   plugins?: string[];
   mdx?: DrakiMdxConfig;
+  css?: string;
+  stylePlugin?: string;
 }
 
 export interface EngineTargetOptions {
@@ -36,8 +41,11 @@ export interface EngineTargetOptions {
   fileName: string;
   format: boolean;
   devtools: boolean;
+  window?: DrakiWindowConfig;
   plugins?: string[];
   mdx?: DrakiMdxConfig;
+  css?: string;
+  stylePlugin?: string;
 }
 
 type TargetFactory = (options: EngineTargetOptions) => DrakiTarget;
@@ -56,6 +64,60 @@ function isEngine(value: unknown): value is DrakiEngine {
 
 function isThemeMode(value: unknown): value is ThemeMode {
   return value === "light" || value === "dark" || value === "system";
+}
+
+function parseWindowConfig(raw: unknown, absConfig: string): DrakiWindowConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new StaticEvalError(`Config "${absConfig}" has invalid "window"; expected object.`);
+  }
+  const w = raw as Record<string, unknown>;
+  const out: DrakiWindowConfig = {};
+
+  if (w.title !== undefined) {
+    if (typeof w.title !== "string" || w.title.length === 0) {
+      throw new StaticEvalError(`Config "${absConfig}" has invalid "window.title"; expected non-empty string.`);
+    }
+    out.title = w.title;
+  }
+
+  for (const key of ["width", "height", "minWidth", "minHeight"] as const) {
+    const val = w[key];
+    if (val !== undefined) {
+      if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
+        throw new StaticEvalError(
+          `Config "${absConfig}" has invalid "window.${key}"; expected positive number.`,
+        );
+      }
+      out[key] = val;
+    }
+  }
+
+  if ((out.minWidth !== undefined) !== (out.minHeight !== undefined)) {
+    throw new StaticEvalError(
+      `Config "${absConfig}" must specify both "window.minWidth" and "window.minHeight" together.`,
+    );
+  }
+
+  for (const key of [
+    "decorations",
+    "resizable",
+    "alwaysOnTop",
+    "transparentTitlebar",
+    "blurredBackground",
+  ] as const) {
+    const val = w[key];
+    if (val !== undefined) {
+      if (typeof val !== "boolean") {
+        throw new StaticEvalError(
+          `Config "${absConfig}" has invalid "window.${key}"; expected boolean.`,
+        );
+      }
+      out[key] = val;
+    }
+  }
+
+  return out;
 }
 
 export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJson> {
@@ -92,8 +154,8 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
   const outDir = obj.outDir ?? "./src/generated";
   const defaultTheme = obj.defaultTheme ?? "dark";
   const fileName = obj.fileName ?? "mod.rs";
-  const format = obj.format ?? true;
-  const devtools = obj.devtools ?? false;
+  const format = obj.format === undefined ? true : obj.format;
+  const devtools = obj.devtools === undefined ? false : obj.devtools;
 
   if (typeof appDir !== "string" || appDir.length === 0) {
     throw new StaticEvalError(`Config "${absConfig}" has invalid "appDir".`);
@@ -116,12 +178,18 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
     throw new StaticEvalError(`Config "${absConfig}" has invalid "devtools"; expected boolean.`);
   }
 
+  const window = parseWindowConfig(obj.window, absConfig);
   const plugins = Array.isArray(obj.plugins)
     ? obj.plugins.filter((p): p is string => typeof p === "string")
     : undefined;
   const mdx =
     obj.mdx && typeof obj.mdx === "object" && !Array.isArray(obj.mdx)
       ? (obj.mdx as DrakiMdxConfig)
+      : undefined;
+  const css = typeof obj.css === "string" && obj.css.trim().length > 0 ? obj.css.trim() : undefined;
+  const stylePlugin =
+    typeof obj.stylePlugin === "string" && obj.stylePlugin.trim().length > 0
+      ? obj.stylePlugin.trim()
       : undefined;
 
   return {
@@ -132,8 +200,11 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
     fileName,
     format,
     devtools,
+    ...(window ? { window } : {}),
     ...(plugins ? { plugins } : {}),
     ...(mdx ? { mdx } : {}),
+    ...(css ? { css } : {}),
+    ...(stylePlugin ? { stylePlugin } : {}),
   };
 }
 
@@ -243,6 +314,7 @@ async function loadJsonConfig(
     fileName: jsonCfg.fileName,
     format: jsonCfg.format,
     devtools,
+    ...(jsonCfg.window ? { window: jsonCfg.window } : {}),
   });
 
   return {
@@ -251,6 +323,8 @@ async function loadJsonConfig(
     ...(devtools ? { devtools: true } : {}),
     ...(jsonCfg.plugins ? { plugins: jsonCfg.plugins } : {}),
     ...(jsonCfg.mdx ? { mdx: jsonCfg.mdx } : {}),
+    ...(jsonCfg.css ? { css: jsonCfg.css } : {}),
+    ...(jsonCfg.stylePlugin ? { stylePlugin: jsonCfg.stylePlugin } : {}),
   };
 }
 
@@ -309,11 +383,13 @@ async function runEval(rest: string[]): Promise<void> {
   }
 
   const absEntry = resolve(entry);
+  const projectDir = findNearestProjectDir(absEntry);
   if (absEntry.toLowerCase().endsWith(".mdx")) {
-    await tryPrepareMdxFile(absEntry, dirname(absEntry));
+    await tryPrepareMdxFile(absEntry, projectDir);
   } else {
-    await tryPrepareMdxProject(dirname(absEntry));
+    await tryPrepareMdxProject(projectDir);
   }
+  await prepareStylePluginForProject(projectDir);
 
   const doc = await evaluatePageFile({ entry, kind });
   console.log(xml ? renderIrToXml(doc.root) : JSON.stringify(doc, null, 2));

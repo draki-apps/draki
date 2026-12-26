@@ -164,11 +164,11 @@ function evalCalcExpr(expr: string): CalcValue | null {
       const right = parseAtom();
       if (!right) return null;
       if (op === "*") {
-        const unit = left.unit !== "none" ? left.unit : right.unit;
+        const unit: CalcValue["unit"] = left.unit !== "none" ? left.unit : right.unit;
         left = { value: left.value * right.value, unit };
       } else {
         if (right.value === 0) return null;
-        const unit = left.unit === right.unit ? "none" : left.unit;
+        const unit: CalcValue["unit"] = left.unit === right.unit ? "none" : left.unit;
         left = { value: left.value / right.value, unit };
       }
     }
@@ -185,7 +185,7 @@ function evalCalcExpr(expr: string): CalcValue | null {
       pos++;
       const right = parseMulDiv();
       if (!right) return null;
-      const unit = left.unit !== "none" ? left.unit : right.unit;
+      const unit: CalcValue["unit"] = left.unit !== "none" ? left.unit : right.unit;
       left = { value: op === "+" ? left.value + right.value : left.value - right.value, unit };
     }
     return left;
