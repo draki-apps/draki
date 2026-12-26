@@ -1,0 +1,1189 @@
+//! Web application runtime, effect dispatcher, lifecycle host, and headless test driver.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use draki_runtime::{
+    AppCommand, AppHandle, AppLifecycle, BootContext, DEFAULT_COMMAND_CAPACITY, DrakiPlugin,
+    EngineKind, HostWindowConfig, PluginError, PluginEvent, PluginMetadata, SystemEvent,
+    SystemEventListener, TargetPlatform, ThemeMode, WindowCommand, WindowHandleRef,
+    WindowOpenOptions,
+};
+
+use crate::error::WebError;
+use crate::node::{WebKeyEvent, WebNode, WebPointerEvent};
+use crate::render::{RenderedElement, RenderedTree, render_document_html, render_tree_with_theme};
+
+/// Canonical engine identifier for the Draki Web rendering engine.
+pub const WEB_ENGINE_NAME: &str = "web";
+
+/// Default bounded capacity for asynchronous Web message queues.
+pub const DEFAULT_WEB_EVENT_CAPACITY: usize = DEFAULT_COMMAND_CAPACITY;
+
+/// Runtime events emitted by the Web controller to [`WebEventListener`] observers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebEvent {
+    Mounted { selector: String },
+    Rendered { element_count: usize },
+    TitleChanged(String),
+    Navigated(String),
+    HostCommand(AppCommand),
+    SecondaryWindowOpened(String),
+    SecondaryWindowClosed(String),
+    Unmounted,
+}
+
+/// Observer interface for monitoring Web runtime lifecycle and DOM events.
+pub trait WebEventListener: Send + Sync {
+    fn on_web_event(&self, event: &WebEvent);
+}
+
+/// Null Object implementation of [`WebEventListener`] that discards all events.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DummyWebEventListener;
+
+impl WebEventListener for DummyWebEventListener {
+    fn on_web_event(&self, _event: &WebEvent) {}
+}
+
+/// Deferred side effects returned by [`WebApplication::update`].
+pub enum WebEffect<M> {
+    None,
+    Message(M),
+    ClipboardWrite(String),
+    ClipboardRead(Box<dyn FnOnce(Option<String>) -> M>),
+    Navigate(String),
+    SetTitle(String),
+    PluginEffect {
+        event: PluginEvent,
+        on_result: Option<Box<dyn FnOnce(Option<String>) -> M>>,
+    },
+    Spawn(Pin<Box<dyn Future<Output = M> + Send + 'static>>),
+    Batch(Vec<WebEffect<M>>),
+}
+
+impl<M: 'static> WebEffect<M> {
+    /// Transforms the message produced by this effect using `f`.
+    pub fn map<U: 'static>(self, f: fn(M) -> U) -> WebEffect<U> {
+        match self {
+            Self::None => WebEffect::None,
+            Self::Message(msg) => WebEffect::Message(f(msg)),
+            Self::ClipboardWrite(text) => WebEffect::ClipboardWrite(text),
+            Self::ClipboardRead(cb) => WebEffect::ClipboardRead(Box::new(move |v| f(cb(v)))),
+            Self::Navigate(url) => WebEffect::Navigate(url),
+            Self::SetTitle(title) => WebEffect::SetTitle(title),
+            Self::PluginEffect { event, on_result } => WebEffect::PluginEffect {
+                event,
+                on_result: on_result.map(|cb| -> Box<dyn FnOnce(Option<String>) -> U> {
+                    Box::new(move |v| f(cb(v)))
+                }),
+            },
+            Self::Spawn(fut) => WebEffect::Spawn(Box::pin(async move { f(fut.await) })),
+            Self::Batch(items) => {
+                WebEffect::Batch(items.into_iter().map(|item| item.map(f)).collect())
+            }
+        }
+    }
+}
+
+/// Trait implemented by Draki-generated and custom Web applications.
+pub trait WebApplication {
+    type Message: Clone + Send + 'static;
+
+    /// Returns the current document title.
+    fn title(&self) -> String;
+
+    /// Builds the declarative [`WebNode`] tree for the current state.
+    fn view(&self) -> WebNode<Self::Message>;
+
+    /// Applies an application message and returns any deferred side effects.
+    fn update(&mut self, msg: Self::Message) -> WebEffect<Self::Message>;
+
+    /// Handles a host-level [`AppCommand`] injected via [`AppHandle`] or plugins.
+    fn on_host_command(&mut self, cmd: AppCommand) -> WebEffect<Self::Message> {
+        let _ = cmd;
+        WebEffect::None
+    }
+
+    /// Optional initial effect run once when the application mounts.
+    fn on_mount(&mut self) -> WebEffect<Self::Message> {
+        WebEffect::None
+    }
+
+    /// Returns the current theme mode.
+    fn theme_mode(&self) -> ThemeMode {
+        ThemeMode::Dark
+    }
+
+    /// Optional current route pathname used for browser URL synchronization.
+    fn pathname(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Configuration for running or mounting a [`WebApp`].
+#[derive(Debug, Clone)]
+pub struct WebAppConfig {
+    pub app_name: String,
+    pub app_id: String,
+    pub title: Option<String>,
+    pub mount_selector: String,
+    pub sync_browser_history: bool,
+    pub use_hash_routing: bool,
+    pub sync_system_theme: bool,
+    pub event_capacity: usize,
+}
+
+impl Default for WebAppConfig {
+    fn default() -> Self {
+        Self {
+            app_name: "Draki Web App".to_string(),
+            app_id: "dev.draki.web".to_string(),
+            title: None,
+            mount_selector: "#draki-app".to_string(),
+            sync_browser_history: true,
+            use_hash_routing: false,
+            sync_system_theme: true,
+            event_capacity: DEFAULT_WEB_EVENT_CAPACITY,
+        }
+    }
+}
+
+impl WebAppConfig {
+    /// Adapts an engine-agnostic [`HostWindowConfig`] into a [`WebAppConfig`].
+    pub fn from_host_config(host: &HostWindowConfig, fallback_title: impl Into<String>) -> Self {
+        Self {
+            title: Some(host.title.clone().unwrap_or_else(|| fallback_title.into())),
+            ..Self::default()
+        }
+    }
+
+    pub fn mount_id(&self) -> &str {
+        self.mount_selector
+            .trim()
+            .strip_prefix('#')
+            .filter(|s| !s.is_empty())
+            .unwrap_or("draki-app")
+    }
+}
+
+type PendingPluginCb<M> = Box<dyn FnOnce(Option<String>) -> M>;
+
+/// Core controller coordinating virtual DOM rendering, events, effects, plugins, and motion.
+pub struct WebController<A: WebApplication> {
+    app: A,
+    config: WebAppConfig,
+    lifecycle: Option<Arc<Mutex<AppLifecycle>>>,
+    listeners: Vec<Arc<dyn WebEventListener>>,
+    rendered: RenderedTree<A::Message>,
+    #[cfg(feature = "motion")]
+    motion: crate::motion::WebMotionManager,
+    clipboard: Option<String>,
+    current_title: String,
+    last_pathname: Option<String>,
+    secondary_windows: BTreeMap<String, WindowOpenOptions>,
+    pending_plugin_results: Vec<(String, PendingPluginCb<A::Message>)>,
+    async_tx: flume::Sender<A::Message>,
+    async_rx: flume::Receiver<A::Message>,
+    #[cfg(target_arch = "wasm32")]
+    async_wake: Option<std::rc::Rc<dyn Fn()>>,
+    mounted: bool,
+    exited: bool,
+}
+
+impl<A: WebApplication> WebController<A> {
+    pub(crate) fn new(
+        app: A,
+        config: WebAppConfig,
+        lifecycle: Option<Arc<Mutex<AppLifecycle>>>,
+        listeners: Vec<Arc<dyn WebEventListener>>,
+    ) -> Self {
+        let cap = config.event_capacity.max(1);
+        let (async_tx, async_rx) = flume::bounded(cap);
+        let effective_listeners = if listeners.is_empty() {
+            vec![Arc::new(DummyWebEventListener) as Arc<dyn WebEventListener>]
+        } else {
+            listeners
+        };
+        let initial_title = config.title.clone().unwrap_or_else(|| app.title());
+        Self {
+            app,
+            config,
+            lifecycle,
+            listeners: effective_listeners,
+            rendered: RenderedTree::default(),
+            #[cfg(feature = "motion")]
+            motion: crate::motion::WebMotionManager::new(),
+            clipboard: None,
+            current_title: initial_title,
+            last_pathname: None,
+            secondary_windows: BTreeMap::new(),
+            pending_plugin_results: Vec::new(),
+            async_tx,
+            async_rx,
+            #[cfg(target_arch = "wasm32")]
+            async_wake: None,
+            mounted: false,
+            exited: false,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_async_wake(&mut self, wake: std::rc::Rc<dyn Fn()>) {
+        self.async_wake = Some(wake);
+    }
+
+    pub fn app(&self) -> &A {
+        &self.app
+    }
+
+    pub fn app_mut(&mut self) -> &mut A {
+        &mut self.app
+    }
+
+    pub fn config(&self) -> &WebAppConfig {
+        &self.config
+    }
+
+    pub fn title(&self) -> &str {
+        &self.current_title
+    }
+
+    pub fn rendered(&self) -> &RenderedTree<A::Message> {
+        &self.rendered
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.exited
+    }
+
+    pub fn secondary_windows(&self) -> &BTreeMap<String, WindowOpenOptions> {
+        &self.secondary_windows
+    }
+
+    pub fn handle(&self) -> Option<AppHandle> {
+        self.lifecycle
+            .as_ref()
+            .map(|lc| lc.lock().expect("web lifecycle mutex poisoned").handle())
+    }
+
+    pub fn lifecycle_metadata(&self) -> Vec<PluginMetadata> {
+        self.lifecycle
+            .as_ref()
+            .map(|lc| {
+                lc.lock()
+                    .expect("web lifecycle mutex poisoned")
+                    .plugin_metadata()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "motion")]
+    pub fn has_active_animations(&self) -> bool {
+        self.motion.has_active_animations()
+    }
+
+    #[cfg(not(feature = "motion"))]
+    pub fn has_active_animations(&self) -> bool {
+        false
+    }
+
+    /// Boots lifecycle plugins, triggers `on_mount`, and performs the initial render.
+    pub fn mount(&mut self) -> Result<(), WebError> {
+        if self.mounted {
+            return Ok(());
+        }
+        if let Some(lifecycle) = &self.lifecycle {
+            let mut guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
+            guard.boot()?;
+            guard.notify_window_ready(&WindowHandleRef::headless("main"))?;
+        }
+        self.mounted = true;
+        self.emit_web_event(&WebEvent::Mounted {
+            selector: self.config.mount_selector.clone(),
+        });
+        let fx = self.app.on_mount();
+        self.run_effect(fx);
+        self.render();
+        Ok(())
+    }
+
+    /// Re-evaluates `app.view()`, updates the rendered tree, and notifies listeners.
+    pub fn render(&mut self) {
+        self.pump_channels();
+        let node = self.app.view();
+        let theme = self.app.theme_mode();
+        #[cfg(feature = "motion")]
+        {
+            self.rendered = render_tree_with_theme(&node, theme, Some(&mut self.motion));
+        }
+        #[cfg(not(feature = "motion"))]
+        {
+            self.rendered = render_tree_with_theme(&node, theme);
+        }
+
+        let next_title = self.app.title();
+        if !next_title.is_empty() && next_title != self.current_title {
+            self.current_title = next_title.clone();
+            self.emit_web_event(&WebEvent::TitleChanged(next_title));
+        }
+
+        if let Some(path) = self.app.pathname().map(ToString::to_string)
+            && self.last_pathname.as_deref() != Some(path.as_str())
+        {
+            self.last_pathname = Some(path.clone());
+            self.notify_lifecycle(&SystemEvent::RouteChanged {
+                pathname: path.clone(),
+            });
+            self.emit_web_event(&WebEvent::Navigated(path));
+        }
+
+        self.emit_web_event(&WebEvent::Rendered {
+            element_count: self.rendered.elements.len(),
+        });
+    }
+
+    /// Dispatches a message to `app.update`, executes returned effects, and re-renders.
+    pub fn dispatch(&mut self, msg: A::Message) {
+        let fx = self.app.update(msg);
+        self.run_effect(fx);
+        self.render();
+    }
+
+    /// Advances active motion controllers by `dt_secs` and re-renders if any animation ticked.
+    pub fn tick(&mut self, dt_secs: f32) -> bool {
+        self.pump_channels();
+        #[cfg(feature = "motion")]
+        {
+            let active = self.motion.tick(dt_secs);
+            self.render();
+            active
+        }
+        #[cfg(not(feature = "motion"))]
+        {
+            let _ = dt_secs;
+            false
+        }
+    }
+
+    /// Drains queued async messages and host [`AppCommand`]s without blocking.
+    pub fn pump_channels(&mut self) {
+        while let Ok(msg) = self.async_rx.try_recv() {
+            let fx = self.app.update(msg);
+            self.run_effect(fx);
+        }
+
+        let commands: Vec<AppCommand> = if let Some(lifecycle) = &self.lifecycle {
+            let guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
+            guard.command_receiver().try_iter().collect()
+        } else {
+            Vec::new()
+        };
+
+        for cmd in commands {
+            self.handle_host_command(cmd);
+        }
+    }
+
+    /// Blocks up to `timeout` for the next completed [`WebEffect::Spawn`] message, dispatches it,
+    /// drains any remaining queued messages/commands, and re-renders. Returns `true` if received.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_async(&mut self, timeout: std::time::Duration) -> bool {
+        if let Ok(msg) = self.async_rx.recv_timeout(timeout) {
+            let fx = self.app.update(msg);
+            self.run_effect(fx);
+            self.render();
+            return true;
+        }
+        false
+    }
+
+    /// Renders a complete standalone HTML5 document for SSR or preview hosting.
+    pub fn document_html(&self) -> String {
+        render_document_html(
+            &self.rendered,
+            &self.current_title,
+            self.app.theme_mode(),
+            self.config.mount_id(),
+        )
+    }
+
+    /// Dispatches a click event to the rendered element matching `draki_id`, `id`, or `test_id`.
+    pub fn click(&mut self, target: &str) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let msg = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_click.clone());
+        if let Some(msg) = msg {
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches an input change event to the matching element.
+    pub fn input(&mut self, target: &str, value: impl Into<String>) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_input.clone());
+        if let Some(cb) = cb {
+            let msg = cb(value.into());
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a form submit event to the matching element.
+    pub fn submit(&mut self, target: &str) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let msg = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_submit.clone());
+        if let Some(msg) = msg {
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a mouse-enter event to the matching element.
+    pub fn mouse_enter(&mut self, target: &str) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let msg = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_mouse_enter.clone());
+        if let Some(msg) = msg {
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a mouse-leave event to the matching element.
+    pub fn mouse_leave(&mut self, target: &str) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let msg = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_mouse_leave.clone());
+        if let Some(msg) = msg {
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a boolean toggle event (checkbox / switch) to the matching element.
+    pub fn toggle(&mut self, target: &str, checked: bool) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_toggle.clone());
+        if let Some(cb) = cb {
+            let msg = cb(checked);
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a slider value change event to the matching element.
+    pub fn slide(&mut self, target: &str, value: f32) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_slide.clone());
+        if let Some(cb) = cb {
+            let msg = cb(value);
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a select/combobox option change to the matching element.
+    pub fn select(&mut self, target: &str, value: impl Into<String>) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_select.clone());
+        if let Some(cb) = cb {
+            let msg = cb(value.into());
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a keydown event to the matching element.
+    pub fn key_down(&mut self, target: &str, event: WebKeyEvent) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_key_down.clone());
+        if let Some(cb) = cb {
+            let msg = cb(event);
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a pointer-down event to the matching element.
+    pub fn pointer_down(&mut self, target: &str, event: WebPointerEvent) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_pointer_down.clone());
+        if let Some(cb) = cb {
+            let msg = cb(event);
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a pointer-move event to the matching element.
+    pub fn pointer_move(&mut self, target: &str, event: WebPointerEvent) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_pointer_move.clone());
+        if let Some(cb) = cb {
+            let msg = cb(event);
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a pointer-up event to the matching element.
+    pub fn pointer_up(&mut self, target: &str, event: WebPointerEvent) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_pointer_up.clone());
+        if let Some(cb) = cb {
+            let msg = cb(event);
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a scroll offset update to the matching element.
+    pub fn scroll(&mut self, target: &str, offset: f32) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_scroll.clone());
+        if let Some(cb) = cb {
+            let msg = cb(offset);
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a route navigation command into the application.
+    pub fn navigate(&mut self, url: &str) {
+        self.handle_host_command(AppCommand::Navigate(draki_runtime::Location::parse(url)));
+        self.render();
+    }
+
+    /// Shuts down lifecycle plugins cleanly (idempotent).
+    pub fn shutdown(&mut self) {
+        if !self.mounted {
+            return;
+        }
+        self.mounted = false;
+        if let Some(lifecycle) = &self.lifecycle {
+            let mut guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
+            guard.shutdown();
+        }
+        self.emit_web_event(&WebEvent::Unmounted);
+    }
+
+    fn resolve_draki_id(&self, target: &str) -> Option<String> {
+        if self.rendered.handlers.contains_key(target) {
+            return Some(target.to_string());
+        }
+        self.rendered
+            .find_by_id(target)
+            .or_else(|| self.rendered.find_by_test_id(target))
+            .map(|el| el.draki_id.clone())
+    }
+
+    fn emit_web_event(&self, event: &WebEvent) {
+        for listener in &self.listeners {
+            listener.on_web_event(event);
+        }
+    }
+
+    fn notify_lifecycle(&self, event: &SystemEvent) {
+        if let Some(lifecycle) = &self.lifecycle {
+            let mut guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
+            guard.dispatch_event(event);
+        }
+    }
+
+    fn handle_host_command(&mut self, cmd: AppCommand) {
+        self.emit_web_event(&WebEvent::HostCommand(cmd.clone()));
+        match &cmd {
+            AppCommand::Exit => {
+                self.exited = true;
+            }
+            AppCommand::Window(WindowCommand::SetTitle(title)) => {
+                self.current_title = title.clone();
+                self.emit_web_event(&WebEvent::TitleChanged(title.clone()));
+            }
+            AppCommand::Window(WindowCommand::Open(opts)) => {
+                let label = opts.label.clone();
+                self.secondary_windows.insert(label.clone(), opts.clone());
+                self.notify_lifecycle(&SystemEvent::WindowReady {
+                    window_id: label.clone(),
+                });
+                self.emit_web_event(&WebEvent::SecondaryWindowOpened(label));
+            }
+            AppCommand::Window(WindowCommand::Target { label, command }) => {
+                if matches!(command.as_ref(), WindowCommand::Close) {
+                    self.secondary_windows.remove(label);
+                    self.notify_lifecycle(&SystemEvent::WindowClosed {
+                        window_id: label.clone(),
+                    });
+                    self.emit_web_event(&WebEvent::SecondaryWindowClosed(label.clone()));
+                }
+            }
+            AppCommand::Plugin(event) => {
+                if let Some(pos) = self
+                    .pending_plugin_results
+                    .iter()
+                    .position(|(plugin, _)| plugin == &event.plugin)
+                {
+                    let (_, cb) = self.pending_plugin_results.remove(pos);
+                    let msg = cb(Some(event.payload.clone()));
+                    let fx = self.app.update(msg);
+                    self.run_effect(fx);
+                    return;
+                }
+                self.notify_lifecycle(&SystemEvent::Plugin(event.clone()));
+            }
+            _ => {}
+        }
+
+        let fx = self.app.on_host_command(cmd);
+        self.run_effect(fx);
+    }
+
+    fn run_effect(&mut self, effect: WebEffect<A::Message>) {
+        match effect {
+            WebEffect::None => {}
+            WebEffect::Message(msg) => {
+                let fx = self.app.update(msg);
+                self.run_effect(fx);
+            }
+            WebEffect::ClipboardWrite(text) => {
+                self.clipboard = Some(text.clone());
+                #[cfg(target_arch = "wasm32")]
+                crate::dom::write_browser_clipboard(&text);
+            }
+            WebEffect::ClipboardRead(cb) => {
+                let msg = cb(self.clipboard.clone());
+                let fx = self.app.update(msg);
+                self.run_effect(fx);
+            }
+            WebEffect::Navigate(url) => {
+                self.handle_host_command(AppCommand::Navigate(draki_runtime::Location::parse(
+                    &url,
+                )));
+            }
+            WebEffect::SetTitle(title) => {
+                self.current_title = title.clone();
+                self.emit_web_event(&WebEvent::TitleChanged(title));
+            }
+            WebEffect::PluginEffect { event, on_result } => {
+                if let Some(cb) = on_result {
+                    self.pending_plugin_results.push((event.plugin.clone(), cb));
+                }
+                self.notify_lifecycle(&SystemEvent::Plugin(event));
+            }
+            WebEffect::Spawn(fut) => {
+                let tx = self.async_tx.clone();
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let wake = self.async_wake.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let msg = fut.await;
+                        if tx.try_send(msg).is_ok()
+                            && let Some(wake) = wake
+                        {
+                            wake();
+                        }
+                    });
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    std::thread::spawn(move || {
+                        let msg = block_on_future(fut);
+                        let _ = tx.try_send(msg);
+                    });
+                }
+            }
+            WebEffect::Batch(items) => {
+                for item in items {
+                    self.run_effect(item);
+                }
+            }
+        }
+    }
+}
+
+impl<A: WebApplication> Drop for WebController<A> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn block_on_future<T>(mut fut: Pin<Box<dyn Future<Output = T> + Send + 'static>>) -> T {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct ThreadWaker(std::thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+type LifecycleStep = Box<dyn FnOnce(&mut AppLifecycle) -> Result<(), PluginError>>;
+
+/// Fluent builder for configuring and launching a Draki Web application.
+pub struct WebAppBuilder<A: WebApplication> {
+    app: A,
+    config: WebAppConfig,
+    target: TargetPlatform,
+    lifecycle_steps: Vec<LifecycleStep>,
+    listeners: Vec<Arc<dyn WebEventListener>>,
+}
+
+impl<A: WebApplication> WebAppBuilder<A> {
+    pub fn new(app: A) -> Self {
+        Self {
+            app,
+            config: WebAppConfig::default(),
+            target: TargetPlatform::current(),
+            lifecycle_steps: Vec::new(),
+            listeners: Vec::new(),
+        }
+    }
+
+    pub fn app_identity(
+        mut self,
+        name: impl Into<String>,
+        app_id: impl Into<String>,
+    ) -> Self {
+        self.config.app_name = name.into();
+        self.config.app_id = app_id.into();
+        self
+    }
+
+    pub fn target_platform(mut self, target: TargetPlatform) -> Self {
+        self.target = target;
+        self
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.config.title = Some(title.into());
+        self
+    }
+
+    pub fn window(mut self, host: HostWindowConfig) -> Self {
+        if let Some(title) = host.title {
+            self.config.title = Some(title);
+        }
+        self
+    }
+
+    pub fn mount_selector(mut self, selector: impl Into<String>) -> Self {
+        self.config.mount_selector = selector.into();
+        self
+    }
+
+    pub fn use_hash_routing(mut self, enabled: bool) -> Self {
+        self.config.use_hash_routing = enabled;
+        self
+    }
+
+    pub fn sync_browser_history(mut self, enabled: bool) -> Self {
+        self.config.sync_browser_history = enabled;
+        self
+    }
+
+    pub fn sync_system_theme(mut self, enabled: bool) -> Self {
+        self.config.sync_system_theme = enabled;
+        self
+    }
+
+    /// Registers a [`DrakiPlugin`], failing during [`Self::build`] if unsupported by the Web engine.
+    pub fn plugin<P: DrakiPlugin>(mut self, plugin: P) -> Self {
+        self.lifecycle_steps.push(Box::new(move |lc| {
+            lc.register_plugin(plugin)?;
+            Ok(())
+        }));
+        self
+    }
+
+    /// Registers a [`DrakiPlugin`] if supported by the Web engine and active target platform.
+    pub fn plugin_if_supported<P: DrakiPlugin>(mut self, plugin: P) -> Self {
+        self.lifecycle_steps.push(Box::new(move |lc| {
+            lc.register_plugin_if_supported(plugin)?;
+            Ok(())
+        }));
+        self
+    }
+
+    pub fn on_boot<F>(mut self, hook: F) -> Self
+    where
+        F: FnMut(&BootContext) -> Result<(), PluginError> + Send + 'static,
+    {
+        self.lifecycle_steps.push(Box::new(move |lc| {
+            lc.on_boot(hook);
+            Ok(())
+        }));
+        self
+    }
+
+    pub fn on_window_ready<F>(mut self, hook: F) -> Self
+    where
+        F: FnMut(&BootContext, &WindowHandleRef<'_>) -> Result<(), PluginError> + Send + 'static,
+    {
+        self.lifecycle_steps.push(Box::new(move |lc| {
+            lc.on_window_ready(hook);
+            Ok(())
+        }));
+        self
+    }
+
+    pub fn on_event<F>(mut self, hook: F) -> Self
+    where
+        F: FnMut(&BootContext, &SystemEvent) + Send + 'static,
+    {
+        self.lifecycle_steps.push(Box::new(move |lc| {
+            lc.on_event(hook);
+            Ok(())
+        }));
+        self
+    }
+
+    pub fn on_shutdown<F>(mut self, hook: F) -> Self
+    where
+        F: FnMut(&BootContext) + Send + 'static,
+    {
+        self.lifecycle_steps.push(Box::new(move |lc| {
+            lc.on_shutdown(hook);
+            Ok(())
+        }));
+        self
+    }
+
+    pub fn add_system_listener(mut self, listener: Arc<dyn SystemEventListener>) -> Self {
+        self.lifecycle_steps.push(Box::new(move |lc| {
+            lc.add_listener(listener);
+            Ok(())
+        }));
+        self
+    }
+
+    pub fn add_web_listener(mut self, listener: Arc<dyn WebEventListener>) -> Self {
+        self.listeners.push(listener);
+        self
+    }
+
+    /// Builds a configured [`WebApp`] ready to mount in the browser, serve natively, or test.
+    pub fn build(self) -> Result<WebApp<A>, WebError> {
+        let mut lifecycle = AppLifecycle::with_target_and_capacity(
+            self.config.app_name.clone(),
+            self.config.app_id.clone(),
+            EngineKind::Web,
+            self.target,
+            self.config.event_capacity,
+        );
+        for step in self.lifecycle_steps {
+            step(&mut lifecycle)?;
+        }
+        Ok(WebApp {
+            controller: WebController::new(
+                self.app,
+                self.config,
+                Some(Arc::new(Mutex::new(lifecycle))),
+                self.listeners,
+            ),
+        })
+    }
+
+    /// Builds and launches the Web application (`BrowserDom` on `wasm32`, preview/SSR on native).
+    pub fn run(self) -> Result<(), WebError>
+    where
+        A: 'static,
+    {
+        self.build()?.run()
+    }
+
+    /// Builds and mounts into a headless [`WebTestDriver`] for deterministic testing.
+    pub fn into_driver(self) -> Result<WebTestDriver<A>, WebError> {
+        let mut app = self.build()?;
+        app.controller.mount()?;
+        Ok(WebTestDriver {
+            controller: app.controller,
+        })
+    }
+}
+
+/// Runnable Draki Web application wrapping a [`WebController`].
+pub struct WebApp<A: WebApplication> {
+    controller: WebController<A>,
+}
+
+impl<A: WebApplication> WebApp<A> {
+    pub fn builder(app: A) -> WebAppBuilder<A> {
+        WebAppBuilder::new(app)
+    }
+
+    pub fn into_controller(self) -> WebController<A> {
+        self.controller
+    }
+
+    /// Runs the application on the active platform:
+    /// - On `wasm32`: mounts into the live browser DOM (`#draki-app` / `document.body`).
+    /// - On native hosts: runs the lightweight SSR preview host (`DRAKI_WEB_SSR_ONCE=1` prints HTML and exits).
+    pub fn run(self) -> Result<(), WebError>
+    where
+        A: 'static,
+    {
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::dom::mount_web_app(self.controller)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::preview::run_native_preview(self.controller)
+        }
+    }
+}
+
+/// Deterministic headless test driver for Draki Web applications across native and WASM targets.
+pub struct WebTestDriver<A: WebApplication> {
+    controller: WebController<A>,
+}
+
+impl<A: WebApplication> WebTestDriver<A> {
+    /// Creates and mounts a headless test driver for `app` using `TargetPlatform::Wasm`.
+    pub fn mount(app: A) -> Result<Self, WebError> {
+        WebAppBuilder::new(app)
+            .target_platform(TargetPlatform::Wasm)
+            .into_driver()
+    }
+
+    pub fn app(&self) -> &A {
+        self.controller.app()
+    }
+
+    pub fn app_mut(&mut self) -> &mut A {
+        self.controller.app_mut()
+    }
+
+    pub fn title(&self) -> &str {
+        self.controller.title()
+    }
+
+    pub fn html(&self) -> &str {
+        &self.controller.rendered().html
+    }
+
+    pub fn scoped_css(&self) -> &str {
+        &self.controller.rendered().scoped_css
+    }
+
+    pub fn document_html(&self) -> String {
+        self.controller.document_html()
+    }
+
+    pub fn text_content(&self) -> String {
+        self.controller.rendered().text_content()
+    }
+
+    pub fn find_by_id(&self, id: &str) -> Option<&RenderedElement> {
+        self.controller.rendered().find_by_id(id)
+    }
+
+    pub fn find_by_test_id(&self, test_id: &str) -> Option<&RenderedElement> {
+        self.controller.rendered().find_by_test_id(test_id)
+    }
+
+    pub fn find_by_role(&self, role: &str) -> Vec<&RenderedElement> {
+        self.controller.rendered().find_by_role(role)
+    }
+
+    pub fn find_by_attr(&self, key: &str, value: &str) -> Vec<&RenderedElement> {
+        self.controller.rendered().find_by_attr(key, value)
+    }
+
+    pub fn handle(&self) -> Option<AppHandle> {
+        self.controller.handle()
+    }
+
+    pub fn lifecycle_metadata(&self) -> Vec<PluginMetadata> {
+        self.controller.lifecycle_metadata()
+    }
+
+    pub fn secondary_windows(&self) -> &BTreeMap<String, WindowOpenOptions> {
+        self.controller.secondary_windows()
+    }
+
+    pub fn dispatch(&mut self, msg: A::Message) {
+        self.controller.dispatch(msg);
+    }
+
+    pub fn click(&mut self, target: &str) -> bool {
+        self.controller.click(target)
+    }
+
+    pub fn input(&mut self, target: &str, value: impl Into<String>) -> bool {
+        self.controller.input(target, value)
+    }
+
+    pub fn submit(&mut self, target: &str) -> bool {
+        self.controller.submit(target)
+    }
+
+    pub fn mouse_enter(&mut self, target: &str) -> bool {
+        self.controller.mouse_enter(target)
+    }
+
+    pub fn mouse_leave(&mut self, target: &str) -> bool {
+        self.controller.mouse_leave(target)
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.controller.is_exited()
+    }
+
+    pub fn shutdown(&mut self) {
+        self.controller.shutdown();
+    }
+
+    pub fn toggle(&mut self, target: &str, checked: bool) -> bool {
+        self.controller.toggle(target, checked)
+    }
+
+    pub fn slide(&mut self, target: &str, value: f32) -> bool {
+        self.controller.slide(target, value)
+    }
+
+    pub fn select(&mut self, target: &str, value: impl Into<String>) -> bool {
+        self.controller.select(target, value)
+    }
+
+    pub fn key_down(&mut self, target: &str, event: WebKeyEvent) -> bool {
+        self.controller.key_down(target, event)
+    }
+
+    pub fn pointer_down(&mut self, target: &str, event: WebPointerEvent) -> bool {
+        self.controller.pointer_down(target, event)
+    }
+
+    pub fn pointer_move(&mut self, target: &str, event: WebPointerEvent) -> bool {
+        self.controller.pointer_move(target, event)
+    }
+
+    pub fn pointer_up(&mut self, target: &str, event: WebPointerEvent) -> bool {
+        self.controller.pointer_up(target, event)
+    }
+
+    pub fn scroll(&mut self, target: &str, offset: f32) -> bool {
+        self.controller.scroll(target, offset)
+    }
+
+    pub fn navigate(&mut self, url: &str) {
+        self.controller.navigate(url);
+    }
+
+    pub fn tick(&mut self, dt_secs: f32) -> bool {
+        self.controller.tick(dt_secs)
+    }
+
+    pub fn pump(&mut self) {
+        self.controller.pump_channels();
+        self.controller.render();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_async(&mut self, timeout: std::time::Duration) -> bool {
+        self.controller.wait_for_async(timeout)
+    }
+}

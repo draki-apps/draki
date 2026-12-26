@@ -1,0 +1,22 @@
+{
+  "name": "@draki/web-core",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./primitives": "./src/primitives.ts"
+  },
+  "draki": {
+    "engine": "web",
+    "targets": ["wasm"],
+    "crates": {
+      "draki-web-core": "0.1"
+    }
+  },
+  "dependencies": {
+    "@draki/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@draki/tailwind": "workspace:*"
+  }
+}

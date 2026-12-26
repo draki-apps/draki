@@ -11,6 +11,7 @@ members = [
     "crates/draki-chart",
     "crates/draki-iced-core",
     "crates/draki-gpui-core",
+    "crates/draki-web-core",
     "plugins/draki-plugin-window",
     "plugins/draki-plugin-multi-window",
     "plugins/draki-plugin-clipboard",

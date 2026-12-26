@@ -1,0 +1,42 @@
+[package]
+name = "draki-web-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Web/DOM and WebAssembly rendering engine runtime for Draki"
+
+[features]
+default = ["motion", "chart"]
+motion = ["dep:draki-motion"]
+chart = ["dep:draki-chart"]
+
+[dependencies]
+draki-chart = { path = "../draki-chart", optional = true }
+draki-motion = { path = "../draki-motion", optional = true }
+draki-runtime = { path = "../draki-runtime" }
+flume = { version = "0.12", default-features = false, features = ["async"] }
+thiserror = "2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Clipboard",
+    "Document",
+    "Element",
+    "Event",
+    "EventTarget",
+    "History",
+    "HtmlElement",
+    "HtmlHeadElement",
+    "HtmlInputElement",
+    "HtmlSelectElement",
+    "HtmlTextAreaElement",
+    "KeyboardEvent",
+    "Location",
+    "MediaQueryList",
+    "Navigator",
+    "PointerEvent",
+    "Window",
+] }

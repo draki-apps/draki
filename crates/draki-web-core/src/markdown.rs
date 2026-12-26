@@ -1,0 +1,199 @@
+//! Pure-Rust Markdown renderer producing semantic [`crate::WebNode`] trees.
+
+use crate::node::{WebNode, WebTextSpan, column, divider, rich_text, text, web_anchor, web_html};
+use crate::style::{WebColor, WebSpacing, WebStyle};
+
+/// Parses Markdown source into a semantic column of [`WebNode`] elements.
+pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
+    let mut blocks: Vec<WebNode<M>> = Vec::new();
+    let mut in_code_block = false;
+    let mut code_lines: Vec<String> = Vec::new();
+    let mut code_lang = String::new();
+    let mut paragraph_lines: Vec<&str> = Vec::new();
+
+    let flush_paragraph = |lines: &mut Vec<&str>, out: &mut Vec<WebNode<M>>| {
+        if lines.is_empty() {
+            return;
+        }
+        let joined = lines.join(" ");
+        lines.clear();
+        let spans = parse_inline_spans(&joined);
+        out.push(rich_text(spans).style(WebStyle::new().line_height(1.6)));
+    };
+
+    for raw_line in source.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            if in_code_block {
+                let code = code_lines.join("\n");
+                let mut node = web_html("pre", vec![web_html("code", vec![text(code)])]).style(
+                    WebStyle::new()
+                        .padding(WebSpacing::all(12.0))
+                        .radius(8.0)
+                        .bg(WebColor::rgba(15, 23, 42, 0.85))
+                        .text_color(WebColor::rgb(226, 232, 240))
+                        .font_family("ui-monospace, SFMono-Regular, Menlo, monospace")
+                        .font_size(13.0),
+                );
+                if !code_lang.is_empty() {
+                    node = node.data("lang", code_lang.clone());
+                }
+                blocks.push(node);
+                code_lines.clear();
+                code_lang.clear();
+                in_code_block = false;
+            } else {
+                in_code_block = true;
+                code_lang = rest.trim().to_string();
+            }
+            continue;
+        }
+
+        if in_code_block {
+            code_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            continue;
+        }
+
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(divider());
+            continue;
+        }
+
+        if let Some((level, heading_text)) = parse_heading(trimmed) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            let tag = match level {
+                1 => "h1",
+                2 => "h2",
+                3 => "h3",
+                4 => "h4",
+                5 => "h5",
+                _ => "h6",
+            };
+            let size = match level {
+                1 => 28.0,
+                2 => 22.0,
+                3 => 18.0,
+                _ => 15.0,
+            };
+            blocks.push(
+                web_html(tag, vec![text(heading_text)]).style(
+                    WebStyle::new()
+                        .font_size(size)
+                        .font_weight(700)
+                        .line_height(1.3),
+                ),
+            );
+            continue;
+        }
+
+        if let Some(quote) = trimmed.strip_prefix("> ") {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(
+                web_html("blockquote", vec![rich_text(parse_inline_spans(quote))]).style(
+                    WebStyle::new()
+                        .padding(WebSpacing::xy(12.0, 6.0))
+                        .custom_prop("border-left", "3px solid rgba(148, 163, 184, 0.5)")
+                        .opacity(0.85),
+                ),
+            );
+            continue;
+        }
+
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(
+                web_html("li", vec![rich_text(parse_inline_spans(item))])
+                    .style(WebStyle::new().margin(WebSpacing::trbl(0.0, 0.0, 0.0, 18.0))),
+            );
+            continue;
+        }
+
+        if let Some((label, href)) = parse_standalone_link(trimmed) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(web_anchor(href, vec![text(label)]));
+            continue;
+        }
+
+        paragraph_lines.push(trimmed);
+    }
+
+    flush_paragraph(&mut paragraph_lines, &mut blocks);
+    if in_code_block && !code_lines.is_empty() {
+        blocks.push(web_html(
+            "pre",
+            vec![web_html("code", vec![text(code_lines.join("\n"))])],
+        ));
+    }
+
+    column(blocks).class("draki-markdown").style(WebStyle::new().gap(8.0))
+}
+
+fn parse_heading(line: &str) -> Option<(usize, &str)> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = line[hashes..].strip_prefix(' ')?;
+    Some((hashes, rest.trim()))
+}
+
+fn parse_standalone_link(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix('[')?;
+    let (label, tail) = rest.split_once("](")?;
+    let href = tail.strip_suffix(')')?;
+    if label.is_empty() || href.is_empty() {
+        return None;
+    }
+    Some((label, href))
+}
+
+fn parse_inline_spans(input: &str) -> Vec<WebTextSpan> {
+    let mut spans = Vec::new();
+    let mut rest = input;
+
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+        {
+            spans.push(WebTextSpan::new(&after[..end]).bold());
+            rest = &after[end + 2..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+        {
+            spans.push(WebTextSpan::new(&after[..end]).code());
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('*')
+            && let Some(end) = after.find('*')
+        {
+            spans.push(WebTextSpan::new(&after[..end]).italic());
+            rest = &after[end + 1..];
+            continue;
+        }
+        let first_len = rest.chars().next().map_or(0, char::len_utf8);
+        let next_special = rest[first_len..]
+            .find(['*', '`'])
+            .map(|idx| idx + first_len)
+            .unwrap_or(rest.len());
+        spans.push(WebTextSpan::new(&rest[..next_special]));
+        rest = &rest[next_special..];
+    }
+
+    if spans.is_empty() {
+        spans.push(WebTextSpan::new(input));
+    }
+    spans
+}
