@@ -17,8 +17,8 @@ pub use compositor::{
 };
 pub use hub::{COMMAND_CHANNEL_CAPACITY, DevToolsHub, MAX_ACTION_LOG_ENTRIES};
 pub use protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsSnapshot, PerfSummary, RouterSnapshot, StyleOverride,
-    ThemeSnapshot, parse_hex_rgba,
+    ActionLogEntry, DevToolsCommand, DevToolsSnapshot, LiveNodeBounds, LiveNodesSnapshot,
+    PerfSummary, RouterSnapshot, StyleOverride, ThemeSnapshot, parse_hex_rgba,
 };
 pub use recorder::{
     ClickRipple, DrakiTraceBundle, EnvRecordSettings, KEY_BADGE_LIFETIME_MS, KeyBadge,

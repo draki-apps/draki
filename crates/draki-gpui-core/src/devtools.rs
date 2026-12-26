@@ -5,9 +5,14 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use draki_devtools::{DevToolsCommand, DevToolsHub, DevToolsSession, parse_hex_rgba};
+use draki_devtools::{
+    DevToolsCommand, DevToolsHub, DevToolsSession, LiveNodeBounds, parse_hex_rgba,
+};
 use draki_runtime::{Location, RouterMessage, ThemeMessage};
-use gpui::{Div, ElementId, GlobalElementId, Stateful, Styled, px};
+use gpui::{
+    AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, Pixels, Stateful, Styled, Window, px,
+};
 
 use crate::color::{rgb_u8, rgba_f32};
 
@@ -507,6 +512,177 @@ pub fn apply_stateful_devtools_style(
     hub: &DevToolsHub,
 ) -> Stateful<Div> {
     apply_devtools_style(div, node_id, hub)
+}
+
+/// Wraps a GPUI root element to atomically begin and commit per-frame live node bounds into `hub`.
+pub fn wrap_frame_bounds_scope(child: AnyElement, hub: Arc<DevToolsHub>) -> AnyElement {
+    FrameBoundsScopeElement {
+        child: Some(child),
+        hub,
+    }
+    .into_any_element()
+}
+
+/// Wraps an emitted GPUI element with transparent per-frame bounding-box + optional rendered-text
+/// reporting to the active [`DevToolsHub`], preserving the child's exact `LayoutId` and hit-testing.
+pub fn track_node_bounds(
+    child: AnyElement,
+    node_id: &'static str,
+    test_id: Option<&'static str>,
+    tag: &'static str,
+    text: Option<String>,
+) -> AnyElement {
+    let Some(hub) = active_hub() else {
+        return child;
+    };
+    track_node_bounds_with_hub(child, node_id, test_id, tag, text, hub)
+}
+
+/// Same as [`track_node_bounds`] with an explicit [`DevToolsHub`] handle (useful in unit tests).
+pub fn track_node_bounds_with_hub(
+    child: AnyElement,
+    node_id: &'static str,
+    test_id: Option<&'static str>,
+    tag: &'static str,
+    text: Option<String>,
+    hub: Arc<DevToolsHub>,
+) -> AnyElement {
+    TrackedBoundsElement {
+        child: Some(child),
+        node_id,
+        test_id,
+        tag,
+        text,
+        hub,
+    }
+    .into_any_element()
+}
+
+struct FrameBoundsScopeElement {
+    child: Option<AnyElement>,
+    hub: Arc<DevToolsHub>,
+}
+
+impl Element for FrameBoundsScopeElement {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut child = self.child.take().expect("FrameBoundsScopeElement laid out once");
+        let layout_id = child.request_layout(window, cx);
+        (layout_id, child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.hub
+            .begin_frame_nodes(f32::from(bounds.size.width), f32::from(bounds.size.height));
+        child.paint(window, cx);
+        self.hub.commit_frame_nodes();
+    }
+}
+
+struct TrackedBoundsElement {
+    child: Option<AnyElement>,
+    node_id: &'static str,
+    test_id: Option<&'static str>,
+    tag: &'static str,
+    text: Option<String>,
+    hub: Arc<DevToolsHub>,
+}
+
+impl Element for TrackedBoundsElement {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut child = self.child.take().expect("TrackedBoundsElement laid out once");
+        let layout_id = child.request_layout(window, cx);
+        (layout_id, child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.hub.record_node_bounds(LiveNodeBounds {
+            node_id: self.node_id.to_string(),
+            test_id: self.test_id.map(str::to_string),
+            tag: Some(self.tag.to_string()),
+            text: self.text.clone(),
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        });
+        child.paint(window, cx);
+    }
 }
 
 /// Translated action dispatched by a generated GPUI `App` in response to a [`DevToolsCommand`].

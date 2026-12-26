@@ -154,7 +154,10 @@ pub fn wrap_root_with_recorder(content: AnyElement, hub: Arc<DevToolsHub>) -> An
                 key_up_hub.record_key_up(key);
             }
         })
-        .child(content)
+        .child(crate::devtools::wrap_frame_bounds_scope(
+            content,
+            Arc::clone(&hub),
+        ))
         .child(overlay_canvas)
         .when_some(rec_badge, |this, badge| this.child(badge))
         .when_some(key_hud, |this, hud| this.child(hud))

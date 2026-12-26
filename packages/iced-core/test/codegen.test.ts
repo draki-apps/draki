@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
 import {
+  Button,
   Column,
   Input,
   StaticEvalError,
@@ -4278,5 +4279,39 @@ describe("@draki/iced-core codegen", () => {
     assert.ok(!plainCode.includes("DRAKI_DECLARED_SHORTCUTS"));
     assert.ok(!plainCode.includes("ShortcutKey("));
     assert.ok(!plainCode.includes("fn match_shortcut("));
+  });
+
+  test("emits wrap_tracked_element with live text when data-testid is present under devtools", () => {
+    const raw = validateAndLowerNode(
+      jsx(Column, {
+        children: [
+          jsx(Button, { "data-testid": "submit-btn", children: "Save" }),
+          jsx(Text, { "data-testid": "status-label", children: "Ready" }),
+        ],
+      }),
+    );
+    const code = generateAppRouterRs(
+      {
+        version: 1,
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            variantName: "Home",
+            moduleName: "page_home",
+            params: [],
+            layoutIndices: [],
+            tsxPath: "app/page.tsx",
+            ir: { version: 1, kind: "page", source: "app/page.tsx", root: raw },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+      { devtools: true },
+    );
+    assertValidRustSyntax(code);
+    assert.match(code, /wrap_tracked_element\([\s\S]*?Some\("submit-btn"\),\s*"Button"/);
+    assert.match(code, /wrap_tracked_element\([\s\S]*?Some\("status-label"\),\s*"Text"/);
   });
 });

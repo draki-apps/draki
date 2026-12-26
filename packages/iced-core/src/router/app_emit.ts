@@ -1714,7 +1714,10 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "            devtools_hub,",
           "        );",
           "        draki_iced_core::recorder::wrap_with_pointer_overlay(",
-          "            draki_iced_core::devtools::maybe_explain(root_el, devtools_hub),",
+          "            draki_iced_core::devtools::wrap_frame_bounds_scope(",
+          "                draki_iced_core::devtools::maybe_explain(root_el, devtools_hub),",
+          "                devtools_hub,",
+          "            ),",
           "            devtools_hub,",
           "        )",
         ]

@@ -10,7 +10,7 @@ import {
   type ViewMode,
 } from "./emit/context.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
-import { emitOwnedTextChildren } from "./emit/messages.ts";
+import { emitAsStrExpr, emitOwnedTextChildren } from "./emit/messages.ts";
 import { createGpuiEmitHelpers } from "./emit/plugin_helpers.ts";
 import { emitRichText } from "./emit/rich_text.ts";
 import {
@@ -77,59 +77,61 @@ export {
 
 /** Emits a GPUI 0.3 / `gpui-component 1.1` `gpui::AnyElement` expression for any Draki IR node. */
 export function emitGpuiNode(node: IrNode, ctx: EmitViewContext): string {
+  let expr: string;
   switch (node.tag) {
     // Core layout & typography primitives
-    case "Container": return emitContainer(node, ctx, emitGpuiNode);
-    case "Column": return emitFlexStack(node, "Column", ctx, emitGpuiNode);
-    case "Row": return emitFlexStack(node, "Row", ctx, emitGpuiNode);
-    case "Stack": return emitStackOverlay(node, ctx, emitGpuiNode);
-    case "Grid": return emitGrid(node, ctx, emitGpuiNode);
-    case "ScrollArea": return emitScrollArea(node, ctx, emitGpuiNode);
-    case "Divider": return emitDivider(node);
-    case "Spacer": return emitSpacer(node);
-    case "Text": return emitText(node, ctx);
-    case "RichText": return emitRichText(node, ctx);
-    case "Button": return emitButton(node, ctx, emitGpuiNode);
-    case "Link": return emitLink(node, ctx, emitGpuiNode);
-    case "Show": return emitShowStandalone(node, ctx, emitGpuiNode);
+    case "Container": expr = emitContainer(node, ctx, emitGpuiNode); break;
+    case "Column": expr = emitFlexStack(node, "Column", ctx, emitGpuiNode); break;
+    case "Row": expr = emitFlexStack(node, "Row", ctx, emitGpuiNode); break;
+    case "Stack": expr = emitStackOverlay(node, ctx, emitGpuiNode); break;
+    case "Grid": expr = emitGrid(node, ctx, emitGpuiNode); break;
+    case "ScrollArea": expr = emitScrollArea(node, ctx, emitGpuiNode); break;
+    case "Divider": expr = emitDivider(node); break;
+    case "Spacer": expr = emitSpacer(node); break;
+    case "Text": expr = emitText(node, ctx); break;
+    case "RichText": expr = emitRichText(node, ctx); break;
+    case "Button": expr = emitButton(node, ctx, emitGpuiNode); break;
+    case "Link": expr = emitLink(node, ctx, emitGpuiNode); break;
+    case "Show": expr = emitShowStandalone(node, ctx, emitGpuiNode); break;
     case "For":
-      return `gpui::div().flex().flex_col().children(${emitForVecExpr(node, ctx, emitGpuiNode)}).into_any_element()`;
-    case "Slot": return emitSlot(node, ctx);
-    case "Opaque": return emitOpaque(node, ctx, emitGpuiNode);
-    case "Motion": return emitMotion(node, ctx, emitGpuiNode);
+      expr = `gpui::div().flex().flex_col().children(${emitForVecExpr(node, ctx, emitGpuiNode)}).into_any_element()`;
+      break;
+    case "Slot": expr = emitSlot(node, ctx); break;
+    case "Opaque": expr = emitOpaque(node, ctx, emitGpuiNode); break;
+    case "Motion": expr = emitMotion(node, ctx, emitGpuiNode); break;
 
     // Core form & rich primitives
-    case "Input": return emitInput(node, ctx);
-    case "TextEditor": return emitTextEditor(node, ctx);
-    case "Checkbox": return emitCheckbox(node, ctx);
-    case "Switch": return emitSwitch(node, ctx);
-    case "Slider": return emitSlider(node, ctx);
-    case "Progress": return emitProgress(node, ctx);
-    case "Select": return emitSelect(node, ctx);
-    case "Radio": return emitRadio(node, ctx);
-    case "Tooltip": return emitTooltip(node, ctx, emitGpuiNode);
-    case "Image": return emitImage(node, ctx);
-    case "Svg": return emitSvg(node, ctx);
-    case "Markdown": return emitMarkdown(node, ctx);
-    case "MouseArea": return emitMouseArea(node, ctx, emitGpuiNode);
-    case "Table": return emitTable(node, ctx, emitGpuiNode);
-    case "PaneGrid": return emitPaneGrid(node, ctx, emitGpuiNode);
-    case "ComboBox": return emitComboBox(node, ctx);
-    case "QrCode": return emitQrCode(node, ctx);
-    case "Chart": return emitChart(node, ctx);
+    case "Input": expr = emitInput(node, ctx); break;
+    case "TextEditor": expr = emitTextEditor(node, ctx); break;
+    case "Checkbox": expr = emitCheckbox(node, ctx); break;
+    case "Switch": expr = emitSwitch(node, ctx); break;
+    case "Slider": expr = emitSlider(node, ctx); break;
+    case "Progress": expr = emitProgress(node, ctx); break;
+    case "Select": expr = emitSelect(node, ctx); break;
+    case "Radio": expr = emitRadio(node, ctx); break;
+    case "Tooltip": expr = emitTooltip(node, ctx, emitGpuiNode); break;
+    case "Image": expr = emitImage(node, ctx); break;
+    case "Svg": expr = emitSvg(node, ctx); break;
+    case "Markdown": expr = emitMarkdown(node, ctx); break;
+    case "MouseArea": expr = emitMouseArea(node, ctx, emitGpuiNode); break;
+    case "Table": expr = emitTable(node, ctx, emitGpuiNode); break;
+    case "PaneGrid": expr = emitPaneGrid(node, ctx, emitGpuiNode); break;
+    case "ComboBox": expr = emitComboBox(node, ctx); break;
+    case "QrCode": expr = emitQrCode(node, ctx); break;
+    case "Chart": expr = emitChart(node, ctx); break;
 
     // GPUI-specific primitives (@draki/gpui-core)
-    case "GpuiGlass": return emitGpuiGlass(node, ctx, emitGpuiNode);
-    case "GpuiSurface": return emitGpuiSurface(node, ctx, emitGpuiNode);
-    case "GpuiSidebar": return emitGpuiSidebar(node, ctx, emitGpuiNode);
-    case "GpuiTabBar": return emitGpuiTabBar(node, ctx, emitGpuiNode);
-    case "GpuiTab": return emitGpuiTab(node, ctx, emitGpuiNode);
-    case "GpuiResizable": return emitGpuiResizable(node, ctx, emitGpuiNode);
-    case "GpuiInput": return emitGpuiInput(node, ctx);
-    case "GpuiButton": return emitGpuiButton(node, ctx, emitGpuiNode);
-    case "GpuiBadge": return emitGpuiBadge(node, ctx, emitGpuiNode);
-    case "GpuiSwitch": return emitGpuiSwitch(node, ctx);
-    case "GpuiMarkdown": return emitGpuiMarkdown(node, ctx);
+    case "GpuiGlass": expr = emitGpuiGlass(node, ctx, emitGpuiNode); break;
+    case "GpuiSurface": expr = emitGpuiSurface(node, ctx, emitGpuiNode); break;
+    case "GpuiSidebar": expr = emitGpuiSidebar(node, ctx, emitGpuiNode); break;
+    case "GpuiTabBar": expr = emitGpuiTabBar(node, ctx, emitGpuiNode); break;
+    case "GpuiTab": expr = emitGpuiTab(node, ctx, emitGpuiNode); break;
+    case "GpuiResizable": expr = emitGpuiResizable(node, ctx, emitGpuiNode); break;
+    case "GpuiInput": expr = emitGpuiInput(node, ctx); break;
+    case "GpuiButton": expr = emitGpuiButton(node, ctx, emitGpuiNode); break;
+    case "GpuiBadge": expr = emitGpuiBadge(node, ctx, emitGpuiNode); break;
+    case "GpuiSwitch": expr = emitGpuiSwitch(node, ctx); break;
+    case "GpuiMarkdown": expr = emitGpuiMarkdown(node, ctx); break;
 
     default: {
       const pluginExpr = resolvePluginNodeEmitter(
@@ -147,4 +149,38 @@ export function emitGpuiNode(node: IrNode, ctx: EmitViewContext): string {
       );
     }
   }
+
+  if (
+    ctx.devtools &&
+    node.debug?.id &&
+    node.debug?.testId &&
+    node.tag !== "Slot" &&
+    node.tag !== "Show" &&
+    node.tag !== "For"
+  ) {
+    const textOpt = emitGpuiTrackedNodeTextExpr(node, ctx);
+    return `draki_gpui_core::devtools::track_node_bounds(${expr}, ${JSON.stringify(node.debug.id)}, Some(${JSON.stringify(node.debug.testId)}), ${JSON.stringify(node.tag)}, ${textOpt})`;
+  }
+
+  return expr;
+}
+
+function emitGpuiTrackedNodeTextExpr(node: IrNode, ctx: EmitViewContext): string {
+  if (
+    (node.tag === "Text" ||
+      node.tag === "Button" ||
+      node.tag === "Link" ||
+      node.tag === "GpuiButton" ||
+      node.tag === "GpuiBadge" ||
+      node.tag === "GpuiTab") &&
+    node.children.length > 0 &&
+    !node.children.some((c) => c.kind === "node")
+  ) {
+    const inner = emitOwnedTextChildren(node.children, node.tag, ctx);
+    return `Some((${inner}).to_string())`;
+  }
+  if ((node.tag === "Input" || node.tag === "GpuiInput") && node.props.value) {
+    return `Some((${emitAsStrExpr(node.props.value, ctx)}).to_string())`;
+  }
+  return "None";
 }

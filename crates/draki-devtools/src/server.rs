@@ -229,6 +229,17 @@ fn handle_connection(
                 body.as_bytes(),
             );
         }
+        ("GET", "/api/nodes") => {
+            let body =
+                serde_json::to_string(&hub.live_nodes()).unwrap_or_else(|_| "{}".to_string());
+            let _ = write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+        }
         ("GET", "/api/trace") => {
             let body = serde_json::to_string(&hub.export_trace_bundle())
                 .unwrap_or_else(|_| "{}".to_string());
@@ -904,6 +915,32 @@ mod tests {
         assert_eq!(status, 400);
         let bad_err: serde_json::Value = serde_json::from_str(&bad_body).expect("malformed json");
         assert!(bad_err["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // GET /api/nodes exposes the latest committed live node bounds snapshot.
+        hub.begin_frame_nodes(1024.0, 768.0);
+        hub.record_node_bounds(crate::protocol::LiveNodeBounds {
+            node_id: "page:Home#5".into(),
+            test_id: Some("nav-forms".into()),
+            tag: Some("Link".into()),
+            text: Some("Forms".into()),
+            x: 16.0,
+            y: 88.0,
+            width: 180.0,
+            height: 32.0,
+        });
+        hub.commit_frame_nodes();
+        let (status, nodes_body) = http_exchange(
+            port,
+            &format!("GET /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        let nodes: crate::protocol::LiveNodesSnapshot =
+            serde_json::from_str(&nodes_body).expect("live nodes json");
+        assert_eq!(nodes.frame_seq, 1);
+        assert_eq!((nodes.viewport_width, nodes.viewport_height), (1024.0, 768.0));
+        assert_eq!(nodes.nodes.len(), 1);
+        assert_eq!(nodes.nodes[0].test_id.as_deref(), Some("nav-forms"));
+        assert_eq!(nodes.nodes[0].text.as_deref(), Some("Forms"));
 
         drop(server);
     }

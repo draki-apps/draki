@@ -6,7 +6,9 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use draki_devtools::{DevToolsCommand, DevToolsHub, DevToolsSession, parse_hex_rgba};
+use draki_devtools::{
+    DevToolsCommand, DevToolsHub, DevToolsSession, LiveNodeBounds, parse_hex_rgba,
+};
 use draki_runtime::{Location, RouterMessage, ThemeMessage};
 
 const DEVTOOLS_POLL_INTERVAL: Duration = Duration::from_millis(60);
@@ -369,6 +371,27 @@ pub fn wrap_element<'a, M: 'a>(
     }
 }
 
+/// Wraps `element` with live DevTools style overrides, hiding, highlight border, AND transparent
+/// per-frame bounding-box + optional rendered-text reporting into `hub` for `GET /api/nodes`.
+pub fn wrap_tracked_element<'a, M: 'a>(
+    element: iced::Element<'a, M>,
+    node_id: &'static str,
+    test_id: Option<&'static str>,
+    tag: &'static str,
+    text: Option<String>,
+    hub: &'a DevToolsHub,
+) -> iced::Element<'a, M> {
+    let wrapped = wrap_element(element, node_id, hub);
+    iced::Element::new(BoundsTracker {
+        content: wrapped,
+        node_id,
+        test_id,
+        tag,
+        text,
+        hub,
+    })
+}
+
 /// Applies Iced's built-in layout wireframe overlay when DevTools layout explain is enabled.
 pub fn maybe_explain<'a, M: 'a>(
     element: iced::Element<'a, M>,
@@ -378,6 +401,283 @@ pub fn maybe_explain<'a, M: 'a>(
         element.explain(iced::Color::from_rgb8(56, 189, 248))
     } else {
         element
+    }
+}
+
+/// Scopes atomic per-frame live node-bounds reporting (`GET /api/nodes`) around an Iced root view.
+pub fn wrap_frame_bounds_scope<'a, M: 'a>(
+    element: iced::Element<'a, M>,
+    hub: &'a DevToolsHub,
+) -> iced::Element<'a, M> {
+    iced::Element::new(FrameBoundsScope {
+        content: element,
+        hub,
+    })
+}
+
+struct FrameBoundsScope<'a, M> {
+    content: iced::Element<'a, M>,
+    hub: &'a DevToolsHub,
+}
+
+impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsScope<'_, M> {
+    fn size(&self) -> iced::Size<iced::Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> iced::Size<iced::Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, M>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        self.hub.begin_frame_nodes(bounds.width, bounds.height);
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+        self.hub.commit_frame_nodes();
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+struct BoundsTracker<'a, M> {
+    content: iced::Element<'a, M>,
+    node_id: &'static str,
+    test_id: Option<&'static str>,
+    tag: &'static str,
+    text: Option<String>,
+    hub: &'a DevToolsHub,
+}
+
+impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for BoundsTracker<'_, M> {
+    fn size(&self) -> iced::Size<iced::Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> iced::Size<iced::Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, M>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        self.hub.record_node_bounds(LiveNodeBounds {
+            node_id: self.node_id.to_string(),
+            test_id: self.test_id.map(str::to_string),
+            tag: Some(self.tag.to_string()),
+            text: self.text.clone(),
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+        });
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
     }
 }
 
@@ -763,5 +1063,90 @@ mod tests {
             .expect("timed out waiting for hub_poll_stream termination");
         assert_eq!(end, None);
         reader.join().expect("reader thread panicked");
+    }
+
+    #[test]
+    fn wrap_tracked_element_and_frame_scope_report_live_bounds_and_text_atomically() {
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+
+        let hub = DevToolsHub::new("iced", "Bounds Test", "{}");
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+
+        let viewport = iced::Rectangle::with_size(iced::Size::new(640.0, 400.0));
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size());
+
+        // Frame 1: two tracked nodes inside a column.
+        let btn = wrap_tracked_element(
+            iced::widget::container(iced::widget::text("Save"))
+                .width(120)
+                .height(40)
+                .into(),
+            "page:Home#1",
+            Some("save-btn"),
+            "Button",
+            Some("Save".into()),
+            &hub,
+        );
+        let label = wrap_tracked_element(
+            iced::widget::text("Count: 7").into(),
+            "page:Home#2",
+            Some("counter-text"),
+            "Text",
+            Some("Count: 7".into()),
+            &hub,
+        );
+        let mut root: iced::Element<'_, ()> = wrap_frame_bounds_scope(
+            iced::widget::column![btn, label].spacing(12).into(),
+            &hub,
+        );
+        let mut tree = Tree::new(&root);
+        let layout_node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let layout = iced::advanced::Layout::new(&layout_node);
+        root.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Light,
+            &iced::advanced::renderer::Style::default(),
+            layout,
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+
+        let snap1 = hub.live_nodes();
+        assert_eq!(snap1.frame_seq, 1);
+        assert_eq!(snap1.nodes.len(), 2);
+        assert_eq!(snap1.nodes[0].test_id.as_deref(), Some("save-btn"));
+        assert_eq!(snap1.nodes[0].text.as_deref(), Some("Save"));
+        assert!((snap1.nodes[0].width - 120.0).abs() < 0.5);
+        assert!((snap1.nodes[0].height - 40.0).abs() < 0.5);
+        assert_eq!(snap1.nodes[1].test_id.as_deref(), Some("counter-text"));
+        assert_eq!(snap1.nodes[1].text.as_deref(), Some("Count: 7"));
+        assert!(snap1.nodes[1].y >= 51.0, "expected y >= 52 after 40px btn + 12px spacing");
+
+        // Frame 2: stale nodes vanish when replaced by a different view.
+        let mut root2: iced::Element<'_, ()> = wrap_frame_bounds_scope(
+            iced::widget::text("Empty").into(),
+            &hub,
+        );
+        let mut tree2 = Tree::new(&root2);
+        let layout_node2 = root2.as_widget_mut().layout(&mut tree2, &renderer, &limits);
+        root2.as_widget().draw(
+            &tree2,
+            &mut renderer,
+            &iced::Theme::Light,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&layout_node2),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let snap2 = hub.live_nodes();
+        assert_eq!(snap2.frame_seq, 2);
+        assert!(snap2.nodes.is_empty());
     }
 }

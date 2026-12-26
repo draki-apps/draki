@@ -98,16 +98,19 @@ export function TabTrigger({
   onClick,
   className,
   children,
+  "data-testid": testId,
 }: {
   active?: BoolInput;
   onClick?: EventHandler;
   className?: string;
   children?: DrakiChild;
+  "data-testid"?: string;
 }) {
   return (
     <CoreButton
       onClick={onClick}
       data-active={active}
+      data-testid={testId}
       class={cn(
         "px-3 py-1 rounded-md text-xs font-medium transition-colors duration-200",
         "bg-transparent hover:bg-zinc-200/60 text-zinc-600 dark:hover:bg-zinc-800/60 dark:text-zinc-400",
@@ -192,6 +195,7 @@ export function SidebarItem({
   active = false,
   className,
   children,
+  "data-testid": testId,
 }: {
   href?: string;
   onClick?: EventHandler;
@@ -200,6 +204,7 @@ export function SidebarItem({
   active?: BoolInput;
   className?: string;
   children?: DrakiChild;
+  "data-testid"?: string;
 }) {
   const itemClass = cn(
     "w-full px-2 py-1.5 rounded-md text-xs font-medium transition-colors duration-200",
@@ -221,13 +226,13 @@ export function SidebarItem({
 
   if (href) {
     return (
-      <Link href={href} data-active={active} class={itemClass}>
+      <Link href={href} data-active={active} data-testid={testId} class={itemClass}>
         {inner}
       </Link>
     );
   }
   return (
-    <CoreButton onClick={onClick} data-active={active} class={itemClass}>
+    <CoreButton onClick={onClick} data-active={active} data-testid={testId} class={itemClass}>
       {inner}
     </CoreButton>
   );

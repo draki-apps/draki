@@ -2796,4 +2796,38 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(!plainCode.includes("intercept_keystrokes"));
     assert.ok(!plainCode.includes("match_shortcut"));
   });
+
+  test("emits track_node_bounds with live text when data-testid is present under devtools", () => {
+    const raw = validateAndLowerNode(
+      jsx(Column, {
+        children: [
+          jsx(Button, { "data-testid": "submit-btn", children: "Save" }),
+          jsx(Text, { "data-testid": "status-label", children: "Ready" }),
+        ],
+      }),
+    );
+    const code = generateGpuiAppRs(
+      {
+        version: 1,
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            variantName: "Home",
+            moduleName: "page_home",
+            params: [],
+            layoutIndices: [],
+            tsxPath: "app/page.tsx",
+            ir: { version: 1, kind: "page", source: "app/page.tsx", root: raw },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+      { devtools: true },
+    );
+    assertValidRustSyntax(code);
+    assert.match(code, /track_node_bounds\([\s\S]*?Some\("submit-btn"\),\s*"Button"/);
+    assert.match(code, /track_node_bounds\([\s\S]*?Some\("status-label"\),\s*"Text"/);
+  });
 });

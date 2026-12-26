@@ -241,6 +241,31 @@ pub fn parse_hex_rgba(hex: &str) -> Option<(u8, u8, u8, f32)> {
     }
 }
 
+/// Single rendered UI element bounding rectangle and optional rendered text captured per frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveNodeBounds {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Atomic per-frame snapshot of live rendered elements served via `GET /api/nodes`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveNodesSnapshot {
+    pub frame_seq: u64,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub nodes: Vec<LiveNodeBounds>,
+}
+
 /// Complete live DevTools state pushed to WebSocket subscribers and served via `GET /api/snapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DevToolsSnapshot {

@@ -52,15 +52,19 @@ export function Badge({
   children,
   ...rest
 }: BadgeProps) {
-  const dataProps: Record<`data-${string}`, BoolInput | StrInput | NumInput | undefined> = {};
+  const outerDataProps: Record<`data-${string}`, BoolInput | StrInput | NumInput | undefined> = {};
+  const innerDataProps: Record<`data-${string}`, BoolInput | StrInput | NumInput | undefined> = {};
   for (const [k, v] of Object.entries(rest)) {
     if (k.startsWith("data-") && v !== undefined) {
-      dataProps[k as `data-${string}`] = v;
+      outerDataProps[k as `data-${string}`] = v;
+      if (k !== "data-testid") {
+        innerDataProps[k as `data-${string}`] = v;
+      }
     }
   }
   return (
-    <Container {...dataProps} class={cn(badgeBoxVariants({ variant }), className)}>
-      <Text {...dataProps} class={cn("text-xs font-medium", textClassName)}>
+    <Container {...outerDataProps} class={cn(badgeBoxVariants({ variant }), className)}>
+      <Text {...innerDataProps} class={cn("text-xs font-medium", textClassName)}>
         {children}
       </Text>
     </Container>

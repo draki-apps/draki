@@ -46,6 +46,7 @@ export interface KitTabTriggerProps {
   onClick?: EventHandler;
   className?: string;
   children?: DrakiChild;
+  "data-testid"?: string;
 }
 
 /** Interactive tab trigger with lifted monochrome Liquid Glass lens active state. */
@@ -55,12 +56,14 @@ export function KitTabTrigger({
   onClick,
   className,
   children,
+  "data-testid": testId,
 }: KitTabTriggerProps) {
   return (
     <GpuiTab
       disabled={disabled}
       onClick={onClick}
       data-active={active}
+      data-testid={testId}
       class={cn(
         "px-3.5 py-1 rounded-full text-xs font-medium transition-colors duration-200",
         "bg-transparent hover:bg-white/45 text-[#5a5c60] dark:hover:bg-white/8 dark:text-[#97989b]",
@@ -81,6 +84,7 @@ export interface KitSidebarItemProps {
   active?: BoolInput;
   className?: string;
   children?: DrakiChild;
+  "data-testid"?: string;
 }
 
 /** Rounded-full iOS 26 sidebar navigation row with translucent accent pill on active selection. */
@@ -92,6 +96,7 @@ export function KitSidebarItem({
   active = false,
   className,
   children,
+  "data-testid": testId,
 }: KitSidebarItemProps) {
   const itemClass = cn(
     "w-full px-3 py-2 rounded-full text-[13px] font-medium transition-colors duration-200",
@@ -113,13 +118,13 @@ export function KitSidebarItem({
 
   if (href) {
     return (
-      <Link href={href} data-active={active} class={itemClass}>
+      <Link href={href} data-active={active} data-testid={testId} class={itemClass}>
         {inner}
       </Link>
     );
   }
   return (
-    <GpuiButton variant="ghost" onClick={onClick} data-active={active} class={itemClass}>
+    <GpuiButton variant="ghost" onClick={onClick} data-active={active} data-testid={testId} class={itemClass}>
       {inner}
     </GpuiButton>
   );

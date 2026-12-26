@@ -211,13 +211,16 @@ function buildDebugMeta(
   rawDebug: IrDebugMeta | undefined,
   classParts?: string[],
   dataAttrKeys?: string[],
+  testId?: string,
 ): IrDebugMeta | undefined {
   const hasClass = Boolean(classParts && classParts.length > 0);
   const hasDataAttrs = Boolean(dataAttrKeys && dataAttrKeys.length > 0);
-  if (!rawDebug && !hasClass && !hasDataAttrs) return undefined;
+  const resolvedTestId = testId ?? rawDebug?.testId;
+  if (!rawDebug && !hasClass && !hasDataAttrs && !resolvedTestId) return undefined;
 
   const meta: IrDebugMeta = {};
   if (rawDebug?.id !== undefined) meta.id = rawDebug.id;
+  if (resolvedTestId !== undefined) meta.testId = resolvedTestId;
   if (rawDebug?.componentStack && rawDebug.componentStack.length > 0) {
     meta.componentStack = [...rawDebug.componentStack];
   }
@@ -458,7 +461,8 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
         createLoopIndexProxy("index"),
       ),
     );
-    const forDebug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs));
+    const testId = dataAttrs.testid?.kind === "string" ? dataAttrs.testid.value : undefined;
+    const forDebug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs), testId);
     return {
       tag: "For",
       props,
@@ -517,7 +521,8 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     };
   }
   if (dataStyles.length > 0) node.data_styles = dataStyles;
-  const debug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs));
+  const testId = dataAttrs.testid?.kind === "string" ? dataAttrs.testid.value : undefined;
+  const debug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs), testId);
   if (debug) node.debug = debug;
   return node;
 }

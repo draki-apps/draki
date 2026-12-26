@@ -59,6 +59,7 @@ export interface DevToolsParallelSlotEntry {
 
 export interface DevToolsElementNode {
   id: string;
+  testId?: string;
   scope: string;
   tag: string;
   componentStack: string[];
@@ -673,6 +674,7 @@ function walkElementTree(
 
   return {
     id: nodeId,
+    ...(node.debug?.testId ? { testId: node.debug.testId } : {}),
     scope,
     tag: node.tag,
     componentStack,

@@ -235,6 +235,7 @@ export interface IrSourceLocation {
 
 export interface IrDebugMeta {
   id?: string;
+  testId?: string;
   componentStack?: string[];
   source?: IrSourceLocation;
   className?: string;

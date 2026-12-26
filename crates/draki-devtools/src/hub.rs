@@ -14,8 +14,8 @@ use draki_runtime::{Location, Router, ThemeMode, ThemePreference};
 
 use crate::compositor::{VideoFormat, encode_rgba_to_png, export_video_with_ffmpeg};
 use crate::protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsSnapshot, PerfSummary, RouterSnapshot, StyleOverride,
-    ThemeSnapshot,
+    ActionLogEntry, DevToolsCommand, DevToolsSnapshot, LiveNodeBounds, LiveNodesSnapshot,
+    PerfSummary, RouterSnapshot, StyleOverride, ThemeSnapshot,
 };
 use crate::recorder::{
     DrakiTraceBundle, LivePointerTrailState, PointerButton, RecorderConfig, RecorderStatusSnapshot,
@@ -84,6 +84,13 @@ impl HubState {
     }
 }
 
+#[derive(Default)]
+struct LiveNodesStore {
+    staging_viewport: (f32, f32),
+    staging_nodes: Vec<LiveNodeBounds>,
+    committed: LiveNodesSnapshot,
+}
+
 struct Subscriber {
     id: u64,
     tx: flume::Sender<()>,
@@ -93,6 +100,7 @@ struct Subscriber {
 pub struct DevToolsHub {
     state: RwLock<HubState>,
     recorder: Mutex<RecorderStore>,
+    live_nodes: Mutex<LiveNodesStore>,
     recording_active: AtomicBool,
     overlay_active: AtomicBool,
     recording_session_id: AtomicU64,
@@ -140,6 +148,7 @@ impl DevToolsHub {
                 layout_explain: false,
             }),
             recorder: Mutex::new(RecorderStore::new(initial_route)),
+            live_nodes: Mutex::new(LiveNodesStore::default()),
             recording_active: AtomicBool::new(false),
             overlay_active: AtomicBool::new(false),
             recording_session_id: AtomicU64::new(0),
@@ -162,6 +171,49 @@ impl DevToolsHub {
         self.recorder
             .lock()
             .expect("devtools hub recorder lock poisoned")
+    }
+
+    fn lock_live_nodes(&self) -> MutexGuard<'_, LiveNodesStore> {
+        self.live_nodes
+            .lock()
+            .expect("devtools hub live_nodes lock poisoned")
+    }
+
+    pub fn begin_frame_nodes(&self, viewport_width: f32, viewport_height: f32) {
+        let mut store = self.lock_live_nodes();
+        store.staging_viewport = (
+            if viewport_width.is_finite() { viewport_width.max(0.0) } else { 0.0 },
+            if viewport_height.is_finite() { viewport_height.max(0.0) } else { 0.0 },
+        );
+        store.staging_nodes.clear();
+    }
+
+    pub fn record_node_bounds(&self, node: LiveNodeBounds) {
+        if !node.x.is_finite()
+            || !node.y.is_finite()
+            || !node.width.is_finite()
+            || !node.height.is_finite()
+        {
+            return;
+        }
+        self.lock_live_nodes().staging_nodes.push(node);
+    }
+
+    pub fn commit_frame_nodes(&self) {
+        let mut store = self.lock_live_nodes();
+        let next_seq = store.committed.frame_seq.saturating_add(1);
+        let (viewport_width, viewport_height) = store.staging_viewport;
+        let nodes = std::mem::take(&mut store.staging_nodes);
+        store.committed = LiveNodesSnapshot {
+            frame_seq: next_seq,
+            viewport_width,
+            viewport_height,
+            nodes,
+        };
+    }
+
+    pub fn live_nodes(&self) -> LiveNodesSnapshot {
+        self.lock_live_nodes().committed.clone()
     }
 
     fn lock_subscribers(&self) -> MutexGuard<'_, Vec<Subscriber>> {
@@ -1008,5 +1060,52 @@ mod tests {
         assert!(matches!(cmds[1], DevToolsCommand::RecordToggleOverlay { enabled: false }));
         assert!(matches!(cmds[2], DevToolsCommand::RecordStop));
         assert!(matches!(cmds[3], DevToolsCommand::RecordClear));
+    }
+
+    #[test]
+    fn hub_tracks_per_frame_live_node_bounds_atomically() {
+        let hub = DevToolsHub::new("iced", "Nodes Test", "{}");
+        assert_eq!(hub.live_nodes().frame_seq, 0);
+        assert!(hub.live_nodes().nodes.is_empty());
+
+        hub.begin_frame_nodes(1280.0, 800.0);
+        hub.record_node_bounds(LiveNodeBounds {
+            node_id: "page:Home#1".into(),
+            test_id: Some("save-btn".into()),
+            tag: Some("Button".into()),
+            text: Some("Save".into()),
+            x: 120.0,
+            y: 44.0,
+            width: 96.0,
+            height: 36.0,
+        });
+        // Non-finite coordinates are ignored.
+        hub.record_node_bounds(LiveNodeBounds {
+            node_id: "page:Home#2".into(),
+            test_id: Some("bad".into()),
+            tag: None,
+            text: None,
+            x: f32::NAN,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        });
+        // Uncommitted frame does not overwrite previously committed snapshot.
+        assert_eq!(hub.live_nodes().frame_seq, 0);
+
+        hub.commit_frame_nodes();
+        let f1 = hub.live_nodes();
+        assert_eq!(f1.frame_seq, 1);
+        assert_eq!((f1.viewport_width, f1.viewport_height), (1280.0, 800.0));
+        assert_eq!(f1.nodes.len(), 1);
+        assert_eq!(f1.nodes[0].test_id.as_deref(), Some("save-btn"));
+        assert_eq!(f1.nodes[0].text.as_deref(), Some("Save"));
+
+        // Subsequent frame atomically replaces stale nodes from previous route/view.
+        hub.begin_frame_nodes(1280.0, 800.0);
+        hub.commit_frame_nodes();
+        let f2 = hub.live_nodes();
+        assert_eq!(f2.frame_seq, 2);
+        assert!(f2.nodes.is_empty());
     }
 }

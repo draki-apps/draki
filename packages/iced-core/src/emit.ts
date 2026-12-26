@@ -14,7 +14,7 @@ import {
   type ViewMode,
 } from "./emit/context.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
-import { emitTextChildren } from "./emit/messages.ts";
+import { emitAsStrExpr, emitTextChildren } from "./emit/messages.ts";
 import { createIcedEmitHelpers } from "./emit/plugin_helpers.ts";
 import { assertIdent, readString } from "./emit/primitives.ts";
 import { emitRichText } from "./emit/rich_text.ts";
@@ -150,8 +150,27 @@ export function emitNode(node: IrNode, ctx: EmitViewContext): string {
     node.tag !== "Show" &&
     node.tag !== "For"
   ) {
+    if (node.debug.testId) {
+      const textOpt = emitTrackedNodeTextExpr(node, ctx);
+      return `draki_iced_core::devtools::wrap_tracked_element(iced::Element::from(${expr}), ${JSON.stringify(node.debug.id)}, Some(${JSON.stringify(node.debug.testId)}), ${JSON.stringify(node.tag)}, ${textOpt}, devtools_hub)`;
+    }
     return `draki_iced_core::devtools::wrap_element(iced::Element::from(${expr}), ${JSON.stringify(node.debug.id)}, devtools_hub)`;
   }
 
   return expr;
+}
+
+function emitTrackedNodeTextExpr(node: IrNode, ctx: EmitViewContext): string {
+  if (
+    (node.tag === "Text" || node.tag === "Button" || node.tag === "Link") &&
+    node.children.length > 0 &&
+    !node.children.some((c) => c.kind === "node")
+  ) {
+    const inner = emitTextChildren(node.children, node.tag, ctx);
+    return `Some((${inner}).to_string())`;
+  }
+  if (node.tag === "Input" && node.props.value) {
+    return `Some((${emitAsStrExpr(node.props.value, ctx)}).to_string())`;
+  }
+  return "None";
 }
