@@ -1,0 +1,25 @@
+{
+  "engine": "iced",
+  "appDir": "./app",
+  "outDir": "./src/generated",
+  "defaultTheme": "light",
+  "plugins": ["mdx"],
+  "mdx": {
+    "prose": {
+      "size": "base",
+      "color": "slate"
+    },
+    "shiki": {
+      "light": "github-light",
+      "dark": "github-dark"
+    }
+  },
+  "window": {
+    "title": "Draki Showcase (Iced)",
+    "width": 1280,
+    "height": 800,
+    "decorations": true,
+    "transparentTitlebar": false,
+    "blurredBackground": false
+  }
+}

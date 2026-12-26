@@ -37,6 +37,8 @@ members = [
     "examples/markdown-editor-gpui",
     "examples/multi-window-iced",
     "examples/multi-window-gpui",
+    "examples/showcase-iced",
+    "examples/showcase-gpui",
 ]
 
 [workspace.package]

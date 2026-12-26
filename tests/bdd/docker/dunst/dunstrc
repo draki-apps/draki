@@ -1,0 +1,5 @@
+[global]
+timeout = 1
+
+[draki]
+script = /etc/dunst/record-notification.sh

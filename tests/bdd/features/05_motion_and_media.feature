@@ -1,0 +1,25 @@
+@iced @gpui
+Feature: Motion Springs, Collapsible Accordion, Gestures, and Stagger Choreography
+
+  Scenario: Spring transition, gesture tap, collapsible accordion, and stagger toggle work
+    Given the showcase application is running
+    When I click "nav-motion"
+    Then the current route should be "/motion"
+    And "motion-spring-state" should have text "shifted:off"
+    And "motion-gesture-count" should have text "Taps: 0"
+    And there should be 3 visible "motion-stagger-card" elements
+    When I click "motion-spring-btn"
+    Then "motion-spring-state" should have text "shifted:on"
+    When I wait 350 ms
+    And I hover "motion-gesture-btn"
+    And I click "motion-gesture-btn"
+    And I click "motion-gesture-btn"
+    Then "motion-gesture-count" should have text "Taps: 2"
+    When I click "motion-accordion-btn"
+    And I wait 350 ms
+    Then "motion-accordion-body" should be visible
+    When I click "motion-stagger-btn"
+    Then "motion-stagger-card" should not be visible
+    When I click "motion-stagger-btn"
+    And I wait 400 ms
+    Then there should be 3 visible "motion-stagger-card" elements

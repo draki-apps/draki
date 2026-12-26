@@ -350,6 +350,86 @@ importers:
         specifier: workspace:*
         version: link:../../packages/ui
 
+  examples/showcase-gpui:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@draki/gpui-core':
+        specifier: workspace:*
+        version: link:../../packages/gpui-core
+      '@draki/gpui-kit':
+        specifier: workspace:*
+        version: link:../../packages/gpui-kit
+      '@draki/mdx':
+        specifier: workspace:*
+        version: link:../../packages/mdx
+      '@draki/motion':
+        specifier: workspace:*
+        version: link:../../packages/motion
+      '@draki/tailwind':
+        specifier: workspace:*
+        version: link:../../packages/tailwind
+      class-variance-authority:
+        specifier: ^0.7.1
+        version: 0.7.1
+      tailwind-merge:
+        specifier: ^3.0.1
+        version: 3.7.1
+    devDependencies:
+      '@fontsource/inter':
+        specifier: ^5.3.0
+        version: 5.3.0
+      '@fontsource/jetbrains-mono':
+        specifier: ^5.3.0
+        version: 5.3.0
+      react:
+        specifier: ^19.3.1
+        version: 19.3.1
+      react-icons:
+        specifier: ^5.7.0
+        version: 5.7.0(react@19.3.1)
+
+  examples/showcase-iced:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@draki/iced-core':
+        specifier: workspace:*
+        version: link:../../packages/iced-core
+      '@draki/mdx':
+        specifier: workspace:*
+        version: link:../../packages/mdx
+      '@draki/motion':
+        specifier: workspace:*
+        version: link:../../packages/motion
+      '@draki/tailwind':
+        specifier: workspace:*
+        version: link:../../packages/tailwind
+      '@draki/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+      class-variance-authority:
+        specifier: ^0.7.1
+        version: 0.7.1
+      tailwind-merge:
+        specifier: ^3.0.1
+        version: 3.7.1
+    devDependencies:
+      '@fontsource/inter':
+        specifier: ^5.3.0
+        version: 5.3.0
+      '@fontsource/jetbrains-mono':
+        specifier: ^5.3.0
+        version: 5.3.0
+      react:
+        specifier: ^19.3.1
+        version: 19.3.1
+      react-icons:
+        specifier: ^5.7.0
+        version: 5.7.0(react@19.3.1)
+
   packages/a11y:
     dependencies:
       '@draki/core':

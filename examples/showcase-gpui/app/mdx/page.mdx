@@ -1,0 +1,50 @@
+---
+title: Compile-Time MDX & Shiki
+---
+
+import { Button, Container, Row, Text, useUiState } from "@draki/core";
+
+export function MdxInteractiveCounter() {
+  const [clicks, setClicks] = useUiState(0, "mdxClicks");
+  return (
+    <Container class="p-4 rounded-xl bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800">
+      <Row class="gap-3 items-center">
+        <Button
+          data-testid="mdx-counter-btn"
+          onClick={setClicks.inc()}
+          class="px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold"
+        >
+          Increment Inside MDX
+        </Button>
+        <Text
+          data-testid="mdx-counter-value"
+          class="text-sm font-semibold text-blue-900 dark:text-blue-100"
+        >
+          MDX Clicks: {clicks}
+        </Text>
+      </Row>
+    </Container>
+  );
+}
+
+# {frontmatter.title}
+
+This page is compiled ahead of time from **app/mdx/page.mdx** with *zero runtime Markdown parsing*. Jump directly to [Dynamic Item MDX](/items/from-mdx?tab=source).
+
+> Blockquotes, GFM task lists, tables, and Shiki syntax tokens compile straight to native Rust widgets.
+
+- [x] Compile-time remark + Shiki dual-theme highlighting
+- [x] Embedded reactive TSX components inside Markdown
+
+| Engine | Text Primitive | Status |
+| :--- | :--- | :---: |
+| Iced 0.14 | `rich_text` | Ready |
+| GPUI 0.3 | `StyledText` | Ready |
+
+```rust title="src/main.rs" showLineNumbers
+fn main() {
+    println!("Hello from compile-time Shiki MDX!");
+}
+```
+
+<MdxInteractiveCounter />

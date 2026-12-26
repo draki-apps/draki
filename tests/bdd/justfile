@@ -1,0 +1,27 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+docker-image:
+    docker build -t draki-bdd:latest docker
+
+test-iced *args:
+    python3 scripts/run_bdd.py --engine iced {{ args }}
+
+test-gpui *args:
+    python3 scripts/run_bdd.py --engine gpui {{ args }}
+
+test: test-iced test-gpui
+
+test-one-iced scenario:
+    python3 scripts/run_bdd.py --engine iced "{{ scenario }}"
+
+test-one-gpui scenario:
+    python3 scripts/run_bdd.py --engine gpui "{{ scenario }}"
+
+review:
+    PYTHONPATH=src python3 -c "from pathlib import Path; from draki_bdd.artifacts import generate_review_html; print(generate_review_html(Path('.tmp')))"
+
+unit:
+    PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+lint: unit
+    docker run --rm -v "{{ justfile_directory() }}:/bdd" --entrypoint bash draki-bdd:latest -c "cd /bdd && ruff check features scripts src tests"
