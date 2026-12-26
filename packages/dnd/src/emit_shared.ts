@@ -17,7 +17,34 @@ export interface CompiledContextConfig {
 }
 
 export function formatRustFloat(n: number): string {
-  return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
+  if (Number.isNaN(n)) return "f32::NAN";
+  if (n === Infinity) return "f32::INFINITY";
+  if (n === -Infinity) return "f32::NEG_INFINITY";
+  if (Object.is(n, -0)) return "0.0_f32";
+  if (!Number.isFinite(Math.fround(n))) {
+    return n > 0 ? "f32::INFINITY" : "f32::NEG_INFINITY";
+  }
+  const s = String(n);
+  if (s.includes(".") || s.includes("e") || s.includes("E")) {
+    return `${s}_f32`;
+  }
+  return `${s}.0_f32`;
+}
+
+const MAX_WASM32_USIZE = 0xffff_ffff;
+
+function formatRustU64(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  const rounded = Math.round(n);
+  if (!Number.isSafeInteger(rounded)) return `${Number.MAX_SAFE_INTEGER}`;
+  return `${rounded}`;
+}
+
+function formatRustUsize(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  const rounded = Math.round(n);
+  if (rounded >= MAX_WASM32_USIZE) return `${MAX_WASM32_USIZE}`;
+  return `${rounded}`;
 }
 
 export function escapeRustString(str: string): string {
@@ -90,7 +117,7 @@ export function emitSensorsRust(sensors: readonly DndSensorSpec[]): string {
   const items = sensors.map((s) => {
     if (s.type === "pointer") {
       if (s.constraint.kind === "delay") {
-        return `draki_plugin_dnd::SensorConfig::Pointer(draki_plugin_dnd::PointerSensorConfig::with_delay(${Math.round(s.constraint.delayMs)}, ${formatRustFloat(s.constraint.tolerance)}))`;
+        return `draki_plugin_dnd::SensorConfig::Pointer(draki_plugin_dnd::PointerSensorConfig::with_delay(${formatRustU64(s.constraint.delayMs)}, ${formatRustFloat(s.constraint.tolerance)}))`;
       }
       if (s.constraint.distance > 0) {
         return `draki_plugin_dnd::SensorConfig::Pointer(draki_plugin_dnd::PointerSensorConfig::with_distance(${formatRustFloat(s.constraint.distance)}))`;
@@ -163,7 +190,7 @@ export function emitDragDataRust(data: DragDataInput): string {
     expr += `.with_container(${escapeRustString(data.container)})`;
   }
   if (data.index !== undefined) {
-    expr += `.with_index(${data.index})`;
+    expr += `.with_index(${formatRustUsize(data.index)})`;
   }
   if (data.attrs) {
     for (const [k, v] of Object.entries(data.attrs)) {

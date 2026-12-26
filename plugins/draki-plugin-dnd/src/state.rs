@@ -294,6 +294,10 @@ impl DndEngine {
         self.over_id() == Some(id)
     }
 
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn has_pending_delay(&self) -> bool {
         matches!(
             self.pending.as_ref().map(|p| p.constraint),
