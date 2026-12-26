@@ -27,6 +27,7 @@ members = [
     "plugins/draki-plugin-autostart",
     "plugins/draki-plugin-secret-store",
     "plugins/draki-plugin-dnd",
+    "plugins/draki-plugin-virtual",
     "examples/profile-demo",
     "examples/app-router-demo",
     "examples/markdown-editor",
