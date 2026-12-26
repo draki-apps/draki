@@ -19,7 +19,7 @@ use crate::protocol::{
 };
 use crate::recorder::{
     DrakiTraceBundle, LivePointerTrailState, PointerButton, RecorderConfig, RecorderStatusSnapshot,
-    RecorderStore, sanitize_filename,
+    RecorderStore,
 };
 
 /// Maximum number of action/navigation entries retained in the live ring buffer.
@@ -102,6 +102,7 @@ pub struct DevToolsHub {
     state: RwLock<HubState>,
     recorder: Mutex<RecorderStore>,
     live_nodes: Mutex<LiveNodesStore>,
+    allowed_export_dir: Mutex<Option<PathBuf>>,
     recording_active: AtomicBool,
     overlay_active: AtomicBool,
     recording_session_id: AtomicU64,
@@ -118,6 +119,7 @@ impl DevToolsHub {
         app_title: impl Into<String>,
         manifest_json: &str,
     ) -> Arc<Self> {
+        crate::compositor::warm_ffmpeg_availability_async();
         let manifest =
             serde_json::from_str(manifest_json).unwrap_or_else(|_| serde_json::json!({}));
         let (cmd_tx, cmd_rx) = flume::bounded(COMMAND_CHANNEL_CAPACITY);
@@ -151,6 +153,7 @@ impl DevToolsHub {
             }),
             recorder: Mutex::new(RecorderStore::new(initial_route)),
             live_nodes: Mutex::new(LiveNodesStore::default()),
+            allowed_export_dir: Mutex::new(None),
             recording_active: AtomicBool::new(false),
             overlay_active: AtomicBool::new(false),
             recording_session_id: AtomicU64::new(0),
@@ -160,6 +163,39 @@ impl DevToolsHub {
             next_sub_id: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Returns the default per-user directory used to confine trace/video exports.
+    pub fn default_export_dir() -> PathBuf {
+        crate::security::default_export_dir()
+    }
+
+    /// Confines client-supplied export paths to `dir` and returns `self` for chaining.
+    pub fn with_allowed_export_dir(self: Arc<Self>, dir: impl Into<PathBuf>) -> Arc<Self> {
+        self.set_allowed_export_dir(dir);
+        self
+    }
+
+    /// Updates the directory permitted to receive trace/video exports.
+    pub fn set_allowed_export_dir(&self, dir: impl Into<PathBuf>) {
+        let mut guard = self
+            .allowed_export_dir
+            .lock()
+            .expect("devtools hub export dir lock poisoned");
+        *guard = Some(dir.into());
+    }
+
+    /// Returns the effective confinement directory for trace/video exports.
+    pub fn allowed_export_dir(&self) -> PathBuf {
+        let explicit = {
+            self.allowed_export_dir
+                .lock()
+                .expect("devtools hub export dir lock poisoned")
+                .clone()
+        };
+        explicit
+            .or_else(|| self.lock_recorder().output_dir())
+            .unwrap_or_else(Self::default_export_dir)
     }
 
     fn read_state(&self) -> RwLockReadGuard<'_, HubState> {
@@ -717,8 +753,14 @@ impl DevToolsHub {
     }
 
     pub fn recorder_status(&self) -> RecorderStatusSnapshot {
-        // Probe ffmpeg availability before acquiring the recorder mutex.
-        let ffmpeg_available = crate::compositor::is_ffmpeg_available();
+        // Read cached ffmpeg status without blocking GUI render threads on subprocess execution.
+        let ffmpeg_available = match crate::compositor::cached_ffmpeg_available() {
+            Some(available) => available,
+            None => {
+                crate::compositor::warm_ffmpeg_availability_async();
+                false
+            }
+        };
         self.lock_recorder().status_snapshot(ffmpeg_available)
     }
 
@@ -741,56 +783,73 @@ impl DevToolsHub {
         path: Option<&Path>,
         draw_cursor: bool,
     ) -> Result<PathBuf, String> {
-        let bundle = self.export_trace_bundle();
-        let default_dir = self.lock_recorder().output_dir();
-
-        let normalized_fmt = format.trim().to_ascii_lowercase();
-        let (ext, video_fmt) = match normalized_fmt.as_str() {
-            "trace" | "json" | "draki-trace" => ("draki-trace.json", None),
-            other => match VideoFormat::from_str_label(other) {
-                Some(vf) => (vf.extension(), Some(vf)),
-                None => {
-                    let err = format!("unsupported export format: {format}");
-                    self.lock_recorder().set_export_result(Err(&err));
-                    self.notify_subscribers();
-                    return Err(err);
-                }
-            },
+        let (ext, video_fmt) = match parse_export_format(format) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.record_export_outcome(&Err(err.clone()));
+                return Err(err);
+            }
         };
 
         let explicit_path = path.filter(|p| {
             !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty())
         });
-
-        let target_path = match explicit_path {
-            Some(p) => p.to_path_buf(),
-            None => {
-                let dir =
-                    default_dir.unwrap_or_else(|| std::env::temp_dir().join("draki-recordings"));
-                let slug = sanitize_filename(&bundle.app_title);
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                dir.join(format!("draki-{slug}-{ts}.{ext}"))
+        let allowed_dir = self.allowed_export_dir();
+        let target_path = match crate::security::resolve_safe_export_path(
+            &allowed_dir,
+            explicit_path,
+            ext,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.record_export_outcome(&Err(err.clone()));
+                return Err(err);
             }
         };
 
-        // Run all file and ffmpeg subprocess I/O strictly outside any mutex/rwlock.
-        let outcome = match video_fmt {
-            None => bundle
-                .save_to_path(&target_path)
-                .map(|()| target_path.clone())
-                .map_err(|err| format!("failed to write trace file: {err}")),
-            Some(vf) => export_video_with_ffmpeg(&bundle, &target_path, vf, draw_cursor),
+        // Snapshot trace frames/events only after format & path validation succeed.
+        let bundle = self.export_trace_bundle();
+        let outcome = write_export_bundle(&bundle, &target_path, video_fmt, draw_cursor);
+        self.record_export_outcome(&outcome);
+        outcome
+    }
+
+    /// Exports a recording to a process-local path configured via `DRAKI_DEVTOOLS_RECORD_OUT`
+    /// without expanding the confinement directory for remote HTTP/WS clients.
+    pub(crate) fn export_recording_to_local_path(
+        &self,
+        format: &str,
+        target: &Path,
+        draw_cursor: bool,
+    ) -> Result<PathBuf, String> {
+        let (_, video_fmt) = match parse_export_format(format) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.record_export_outcome(&Err(err.clone()));
+                return Err(err);
+            }
         };
 
-        match &outcome {
+        let abs_target = match crate::security::prepare_canonical_output_path(target) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.record_export_outcome(&Err(err.clone()));
+                return Err(err);
+            }
+        };
+
+        let bundle = self.export_trace_bundle();
+        let outcome = write_export_bundle(&bundle, &abs_target, video_fmt, draw_cursor);
+        self.record_export_outcome(&outcome);
+        outcome
+    }
+
+    fn record_export_outcome(&self, outcome: &Result<PathBuf, String>) {
+        match outcome {
             Ok(saved) => self.lock_recorder().set_export_result(Ok(saved)),
             Err(err) => self.lock_recorder().set_export_result(Err(err)),
         }
         self.notify_subscribers();
-        outcome
     }
 
     pub fn snapshot(&self) -> DevToolsSnapshot {
@@ -886,6 +945,32 @@ impl DevToolsHub {
             Ok(()) | Err(flume::TrySendError::Full(())) => true,
             Err(flume::TrySendError::Disconnected(())) => false,
         });
+    }
+}
+
+fn parse_export_format(format: &str) -> Result<(&'static str, Option<VideoFormat>), String> {
+    let normalized = format.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "trace" | "json" | "draki-trace" => Ok(("draki-trace.json", None)),
+        other => match VideoFormat::from_str_label(other) {
+            Some(vf) => Ok((vf.extension(), Some(vf))),
+            None => Err(format!("unsupported export format: {format}")),
+        },
+    }
+}
+
+fn write_export_bundle(
+    bundle: &DrakiTraceBundle,
+    target_path: &Path,
+    video_fmt: Option<VideoFormat>,
+    draw_cursor: bool,
+) -> Result<PathBuf, String> {
+    match video_fmt {
+        None => bundle
+            .save_to_path(target_path)
+            .map(|()| target_path.to_path_buf())
+            .map_err(|err| format!("failed to write trace file: {err}")),
+        Some(vf) => export_video_with_ffmpeg(bundle, target_path, vf, draw_cursor),
     }
 }
 
@@ -1146,5 +1231,112 @@ mod tests {
         let f3 = hub.live_nodes();
         assert_eq!(f3.frame_seq, 3);
         assert!(f3.nodes.is_empty());
+    }
+
+    #[test]
+    fn hub_export_recording_confines_paths_validates_payloads_and_isolates_local_exports() {
+        let allowed = crate::test_support::TempDirGuard::new("hub-allowed");
+        let outside = crate::test_support::TempDirGuard::new("hub-outside");
+        let hub = DevToolsHub::new("iced", "Confined", "{}")
+            .with_allowed_export_dir(allowed.path());
+        hub.start_recording(RecorderConfig::default());
+        hub.record_pointer_down(10.0, 20.0, PointerButton::Left, Some("save-btn".into()));
+
+        // Relative safe path inside allowed_export_dir writes a valid trace bundle and updates status.
+        let saved = hub
+            .export_recording("trace", Some(Path::new("nested/ok.draki-trace.json")), true)
+            .expect("safe relative path inside allowed dir");
+        assert_eq!(saved, allowed.path().join("nested").join("ok.draki-trace.json"));
+        let loaded = DrakiTraceBundle::load_from_path(&saved).expect("load persisted trace");
+        assert_eq!(loaded.engine, "iced");
+        assert_eq!(loaded.app_title, "Confined");
+        assert_eq!(loaded.events.len(), 1);
+        assert_eq!(loaded.events[0].target_node.as_deref(), Some("save-btn"));
+        let status = hub.recorder_status();
+        assert_eq!(
+            status.last_export_path.as_deref(),
+            Some(saved.to_string_lossy().as_ref())
+        );
+        assert_eq!(status.last_export_error, None);
+
+        // Traversal, leading '-', and outside absolute paths are rejected with exact errors.
+        let outside_target = outside.path().join("escape.draki-trace.json");
+        let rejected_cases: &[(&Path, &str)] = &[
+            (Path::new("../escape.draki-trace.json"), "parent directory traversal"),
+            (Path::new("-flag.draki-trace.json"), "must not start with '-'"),
+            (outside_target.as_path(), "outside allowed export directory"),
+        ];
+        for &(bad, expected_substr) in rejected_cases {
+            let err = hub
+                .export_recording("trace", Some(bad), true)
+                .expect_err("unsafe path must be rejected");
+            assert!(
+                err.contains(expected_substr),
+                "expected {expected_substr:?} for {bad:?}, got: {err}"
+            );
+            assert_eq!(
+                hub.recorder_status().last_export_error.as_deref(),
+                Some(err.as_str())
+            );
+        }
+        assert!(!outside_target.exists());
+        assert!(!allowed.path().join("-flag.draki-trace.json").exists());
+
+        // DevToolsCommand::RecordExport applies the same confinement through apply_command.
+        let cmd_ok = hub.apply_command(DevToolsCommand::RecordExport {
+            format: "trace".into(),
+            path: Some("via-cmd.draki-trace.json".into()),
+            draw_cursor: Some(true),
+        });
+        let cmd_path = allowed.path().join("via-cmd.draki-trace.json");
+        assert_eq!(cmd_ok.recorder.last_export_error, None);
+        assert_eq!(
+            cmd_ok.recorder.last_export_path.as_deref(),
+            Some(cmd_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            DrakiTraceBundle::load_from_path(&cmd_path)
+                .expect("load cmd trace")
+                .events
+                .len(),
+            1
+        );
+
+        let cmd_bad = hub.apply_command(DevToolsCommand::RecordExport {
+            format: "trace".into(),
+            path: Some(outside_target.display().to_string()),
+            draw_cursor: Some(true),
+        });
+        assert!(
+            cmd_bad
+                .recorder
+                .last_export_error
+                .as_deref()
+                .is_some_and(|e| e.contains("outside allowed export directory"))
+        );
+        assert!(!outside_target.exists());
+
+        // Local env export writes outside allowed_dir without expanding remote confinement.
+        let local_target = outside.path().join("local-env.draki-trace.json");
+        let saved_local = hub
+            .export_recording_to_local_path("trace", &local_target, true)
+            .expect("local env export succeeds");
+        assert_eq!(saved_local, local_target);
+        assert_eq!(
+            DrakiTraceBundle::load_from_path(&saved_local)
+                .expect("load local trace")
+                .events
+                .len(),
+            1
+        );
+        let flag_local_err = hub
+            .export_recording_to_local_path("trace", &outside.path().join("-flag.json"), true)
+            .expect_err("local env export still rejects leading '-'");
+        assert!(flag_local_err.contains("must not start with '-'"));
+        // Remote export_recording remains strictly confined to `allowed`.
+        let still_blocked = hub
+            .export_recording("trace", Some(&outside_target), true)
+            .expect_err("confinement must not expand after local export");
+        assert!(still_blocked.contains("outside allowed export directory"));
     }
 }

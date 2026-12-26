@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 use crate::hub::DevToolsHub;
 use crate::protocol::DevToolsCommand;
+use crate::security;
 use crate::ws::{self, WsFrame};
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -32,15 +33,27 @@ pub struct DevToolsServer {
 
 impl DevToolsServer {
     pub fn start(port: u16, hub: Arc<DevToolsHub>) -> io::Result<Self> {
+        Self::start_with_token(port, hub, None)
+    }
+
+    pub fn start_with_token(
+        port: u16,
+        hub: Arc<DevToolsHub>,
+        auth_token: Option<String>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         let actual_port = listener.local_addr()?.port();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let token: Option<Arc<str>> = auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Arc::from);
 
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_hub = Arc::clone(&hub);
         let listener_thread = thread::Builder::new()
             .name(format!("draki-devtools-{actual_port}"))
-            .spawn(move || accept_loop(listener, actual_port, thread_hub, thread_shutdown))?;
+            .spawn(move || accept_loop(listener, actual_port, thread_hub, token, thread_shutdown))?;
 
         Ok(Self {
             port: actual_port,
@@ -80,6 +93,7 @@ fn accept_loop(
     listener: TcpListener,
     port: u16,
     hub: Arc<DevToolsHub>,
+    auth_token: Option<Arc<str>>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -107,10 +121,11 @@ fn accept_loop(
         }
 
         let conn_hub = Arc::clone(&hub);
+        let conn_token = auth_token.clone();
         let conn_shutdown = Arc::clone(&shutdown);
         if let Ok(handle) = thread::Builder::new()
             .name("draki-devtools-conn".to_string())
-            .spawn(move || handle_connection(stream, port, conn_hub, conn_shutdown))
+            .spawn(move || handle_connection(stream, port, conn_hub, conn_token, conn_shutdown))
         {
             workers.push(handle);
         }
@@ -124,6 +139,8 @@ fn accept_loop(
 struct HttpRequest {
     method: String,
     path: String,
+    query: Option<String>,
+    http_version: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
     leftover: Vec<u8>,
@@ -178,6 +195,7 @@ fn handle_connection(
     mut stream: TcpStream,
     port: u16,
     hub: Arc<DevToolsHub>,
+    auth_token: Option<Arc<str>>,
     shutdown: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nodelay(true);
@@ -186,11 +204,69 @@ fn handle_connection(
 
     let req = match read_http_request(&mut stream, &shutdown) {
         Ok(Some(r)) => r,
-        Ok(None) | Err(_) => return,
+        Ok(None) => return,
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            let body = serde_json::json!({ "error": err.to_string() }).to_string();
+            let _ = write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+            return;
+        }
+        Err(_) => return,
     };
+
+    if let Err(reason) = security::validate_request_host(
+        req.headers.get("host").map(String::as_str),
+        &req.http_version,
+        port,
+    ) {
+        let body = serde_json::json!({ "error": reason }).to_string();
+        let _ = write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        );
+        return;
+    }
+
+    if let Err(reason) =
+        security::validate_origin_header(req.headers.get("origin").map(String::as_str), port)
+    {
+        let body = serde_json::json!({ "error": reason }).to_string();
+        let _ = write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        );
+        return;
+    }
 
     if req.method == "OPTIONS" {
         let _ = write_http_response(&mut stream, 204, "No Content", "text/plain", b"");
+        return;
+    }
+
+    let auth_header = req.headers.get("authorization").map(String::as_str);
+    if req.path == "/ws" {
+        if let Err(reason) =
+            security::authorize_ws_request(auth_token.as_deref(), auth_header, req.query.as_deref())
+        {
+            let _ = write_unauthorized_response(&mut stream, reason);
+            return;
+        }
+    } else if req.path.starts_with("/api/")
+        && req.path != "/api/health"
+        && let Err(reason) = security::authorize_http_request(auth_token.as_deref(), auth_header)
+    {
+        let _ = write_unauthorized_response(&mut stream, reason);
         return;
     }
 
@@ -458,22 +534,45 @@ fn read_http_request(
     let raw_target = parts
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing http path"))?;
-    let path = raw_target
-        .split_once('?')
-        .map_or(raw_target, |(p, _)| p)
+    let http_version = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing http version"))?
         .to_string();
+    if parts.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed http request line",
+        ));
+    }
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (raw_target.to_string(), None),
+    };
 
     let mut headers = BTreeMap::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let key = name.trim_matches([' ', '\t']).to_ascii_lowercase();
+            if matches!(
+                key.as_str(),
+                "host" | "origin" | "authorization" | "content-length"
+            ) && headers.contains_key(&key)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate singleton http header",
+                ));
+            }
+            headers.insert(key, value.trim_matches([' ', '\t']).to_string());
         }
     }
 
-    let content_length: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_length: usize = match headers.get("content-length") {
+        Some(raw_len) => raw_len.parse::<usize>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid content-length header")
+        })?,
+        None => 0,
+    };
     if content_length > MAX_BODY_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -520,6 +619,8 @@ fn read_http_request(
     Ok(Some(HttpRequest {
         method,
         path,
+        query,
+        http_version,
         headers,
         body,
         leftover,
@@ -539,9 +640,6 @@ fn write_http_response(
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type\r\n\
          Connection: close\r\n\
          \r\n",
         body.len()
@@ -549,6 +647,23 @@ fn write_http_response(
     if !body.is_empty() {
         stream.write_all(body)?;
     }
+    stream.flush()
+}
+
+fn write_unauthorized_response(stream: &mut TcpStream, reason: &str) -> io::Result<()> {
+    let body = serde_json::json!({ "error": reason }).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 401 Unauthorized\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         WWW-Authenticate: Bearer realm=\"draki-devtools\"\r\n\
+         Connection: close\r\n\
+         \r\n",
+        body.len()
+    )?;
+    stream.write_all(body.as_bytes())?;
     stream.flush()
 }
 
@@ -564,7 +679,7 @@ mod tests {
     use crate::protocol::{DevToolsSnapshot, StyleOverride};
     use draki_runtime::{ChartOverride, Location, Router};
 
-    fn http_exchange(port: u16, raw_request: &str) -> (u16, String) {
+    fn http_exchange_raw(port: u16, raw_request: &str) -> (u16, String, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -585,6 +700,11 @@ mod tests {
             .parse()
             .expect("u16 status");
         let body = String::from_utf8(raw[split + 4..].to_vec()).expect("utf8 body");
+        (status, head, body)
+    }
+
+    fn http_exchange(port: u16, raw_request: &str) -> (u16, String) {
+        let (status, _, body) = http_exchange_raw(port, raw_request);
         (status, body)
     }
 
@@ -814,7 +934,9 @@ mod tests {
         use crate::test_support::TempDirGuard;
 
         let dir = TempDirGuard::new("server-trace-export");
-        let hub = DevToolsHub::new("iced", "Trace API App", "{}");
+        let outside = TempDirGuard::new("server-trace-outside");
+        let hub = DevToolsHub::new("iced", "Trace API App", "{}")
+            .with_allowed_export_dir(dir.path());
         hub.start_recording(RecorderConfig {
             fps: 10,
             show_overlay: true,
@@ -941,6 +1063,384 @@ mod tests {
         assert_eq!(nodes.nodes.len(), 1);
         assert_eq!(nodes.nodes[0].test_id.as_deref(), Some("nav-forms"));
         assert_eq!(nodes.nodes[0].text.as_deref(), Some("Forms"));
+
+        // Path traversal, outside dir, and flag-prefixed export paths are rejected with 400.
+        let unsafe_cases = [
+            (
+                outside.path().join("escaped.draki-trace.json").display().to_string(),
+                "outside allowed export directory",
+            ),
+            (
+                "../escaped.draki-trace.json".to_string(),
+                "parent directory traversal",
+            ),
+            ("-flag.draki-trace.json".to_string(), "must not start with '-'"),
+        ];
+        for (unsafe_path, expected_substr) in unsafe_cases {
+            let body = serde_json::json!({
+                "format": "trace",
+                "path": unsafe_path,
+            })
+            .to_string();
+            let req = format!(
+                "POST /api/trace/export HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\
+                 \r\n\
+                 {body}",
+                body.len()
+            );
+            let (status, resp) = http_exchange(port, &req);
+            assert_eq!(status, 400, "expected 400 for unsafe path {unsafe_path}, got {resp}");
+            let err_json: serde_json::Value = serde_json::from_str(&resp).expect("400 json");
+            assert!(
+                err_json["error"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains(expected_substr)),
+                "expected error containing {expected_substr:?} for {unsafe_path}, got: {err_json}"
+            );
+        }
+        assert!(!outside.path().join("escaped.draki-trace.json").exists());
+        assert!(!dir.path().join("-flag.draki-trace.json").exists());
+
+        drop(server);
+    }
+
+    #[test]
+    fn http_and_ws_reject_dns_rebinding_foreign_origins_and_never_emit_wildcard_cors() {
+        let hub = DevToolsHub::new("iced", "Security App", "{}");
+        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
+        let port = server.port();
+        let wrong_port = if port == u16::MAX { port - 1 } else { port + 1 };
+
+        // Response headers must never contain Access-Control-Allow-Origin on GET or OPTIONS.
+        for req in [
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            format!(
+                "OPTIONS /api/command HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\n\r\n"
+            ),
+        ] {
+            let (_, head, _) = http_exchange_raw(port, &req);
+            assert!(
+                !head.to_ascii_lowercase().contains("access-control-allow-origin"),
+                "unexpected CORS header in response for {req:?}: {head}"
+            );
+        }
+
+        // Non-loopback Host, wrong-port Host, and missing HTTP/1.1 Host are rejected with 403.
+        let bad_host_cases = [
+            (
+                "GET /api/snapshot HTTP/1.1\r\nHost: evil.example\r\n\r\n".to_string(),
+                "non-loopback Host header rejected",
+            ),
+            (
+                format!("GET /api/snapshot HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
+                "non-loopback Host header rejected",
+            ),
+            (
+                format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\n\r\n"),
+                "Host header port mismatch",
+            ),
+            (
+                "GET /api/snapshot HTTP/1.1\r\n\r\n".to_string(),
+                "missing Host header",
+            ),
+        ];
+        for (bad_req, expected_error) in bad_host_cases {
+            let (status, body) = http_exchange(port, &bad_req);
+            assert_eq!(status, 403, "expected 403 for request: {bad_req:?}");
+            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 json");
+            assert_eq!(err_json["error"], expected_error);
+        }
+
+        // HTTP/1.0 without Host is allowed, as are localhost and [::1] loopback hosts.
+        for valid_health_req in [
+            "GET /api/health HTTP/1.0\r\n\r\n".to_string(),
+            format!("GET /api/health HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+            format!("GET /api/health HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n"),
+        ] {
+            let (status, body) = http_exchange(port, &valid_health_req);
+            assert_eq!(status, 200);
+            let health: serde_json::Value = serde_json::from_str(&body).expect("health json");
+            assert_eq!(health["ok"], true);
+        }
+
+        // Foreign, null, and wrong-port Origins are rejected with 403 on OPTIONS, GET, POST, /ws
+        // and must NOT mutate hub state.
+        assert!(!hub.layout_explain());
+        let wrong_port_origin = format!("http://127.0.0.1:{wrong_port}");
+        let https_origin = format!("https://127.0.0.1:{port}");
+        let bad_origins = [
+            ("https://evil.example", "non-http Origin rejected"),
+            ("null", "invalid Origin header"),
+            (wrong_port_origin.as_str(), "Origin port mismatch"),
+            (https_origin.as_str(), "non-http Origin rejected"),
+        ];
+        for (origin, expected_error) in bad_origins {
+            let opt_req = format!(
+                "OPTIONS /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\r\n"
+            );
+            let (status, head, body) = http_exchange_raw(port, &opt_req);
+            assert_eq!(status, 403);
+            assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 opt json");
+            assert_eq!(err_json["error"], expected_error);
+
+            let get_req = format!(
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\r\n"
+            );
+            let (status, body) = http_exchange(port, &get_req);
+            assert_eq!(status, 403);
+            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 get json");
+            assert_eq!(err_json["error"], expected_error);
+
+            let post_body = r#"{"type":"toggle_layout_explain","enabled":true}"#;
+            let post_req = format!(
+                "POST /api/command HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: {origin}\r\n\
+                 Content-Length: {}\r\n\r\n{post_body}",
+                post_body.len()
+            );
+            let (status, body) = http_exchange(port, &post_req);
+            assert_eq!(status, 403);
+            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 post json");
+            assert_eq!(err_json["error"], expected_error);
+            assert!(
+                !hub.layout_explain(),
+                "rejected foreign-Origin POST must not mutate hub state"
+            );
+
+            let ws_req = format!(
+                "GET /ws HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: {origin}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+            let (status, body) = http_exchange(port, &ws_req);
+            assert_eq!(status, 403);
+            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 ws json");
+            assert_eq!(err_json["error"], expected_error);
+        }
+
+        // Exact same-origin loopback succeeds on OPTIONS and GET.
+        for origin in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+        ] {
+            let opt_req = format!(
+                "OPTIONS /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\r\n"
+            );
+            let (status, head, _) = http_exchange_raw(port, &opt_req);
+            assert_eq!(status, 204);
+            assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+            let get_req = format!(
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\r\n"
+            );
+            let (status, snap_body) = http_exchange(port, &get_req);
+            assert_eq!(status, 200);
+            let snap: DevToolsSnapshot = serde_json::from_str(&snap_body).expect("snapshot json");
+            assert_eq!(snap.app_title, "Security App");
+        }
+
+        // Duplicate singleton headers (Host, Origin, Authorization, Content-Length) return 400.
+        for dup_req in [
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\n\r\n"
+            ),
+            format!(
+                "GET /api/health HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\n\
+                 Origin: https://evil.example\r\n\r\n"
+            ),
+            format!(
+                "GET /api/health HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Authorization: Bearer a\r\n\
+                 Authorization: Bearer b\r\n\r\n"
+            ),
+            format!(
+                "POST /api/command HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Content-Length: 2\r\n\
+                 Content-Length: 2\r\n\r\n{{}}"
+            ),
+        ] {
+            let (status, body) = http_exchange(port, &dup_req);
+            assert_eq!(status, 400, "expected 400 for duplicate header request: {dup_req:?}");
+            assert!(body.contains("duplicate singleton http header"), "unexpected: {body}");
+        }
+
+        drop(server);
+    }
+
+    #[test]
+    fn optional_auth_token_protects_api_and_ws_while_allowing_ui_and_health() {
+        let hub = DevToolsHub::new("gpui", "Auth App", "{}");
+        let server = DevToolsServer::start_with_token(
+            0,
+            Arc::clone(&hub),
+            Some("super-secret-token".to_string()),
+        )
+        .expect("start authenticated server");
+        let port = server.port();
+
+        let assert_401 = |req: &str| {
+            let (status, head, body) = http_exchange_raw(port, req);
+            assert_eq!(status, 401, "expected 401 for {req:?}");
+            assert!(
+                head.contains("WWW-Authenticate: Bearer realm=\"draki-devtools\""),
+                "missing WWW-Authenticate header: {head}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&body).expect("401 json");
+            assert_eq!(parsed["error"], "unauthorized");
+        };
+
+        // GET / and GET /api/health remain accessible without a token.
+        let (status, html) = http_exchange(
+            port,
+            &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        assert!(html.contains("Draki DevTools"));
+
+        let (status, health_body) = http_exchange(
+            port,
+            &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        let health: serde_json::Value = serde_json::from_str(&health_body).expect("health json");
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["engine"], "gpui");
+
+        // Protected /api/* endpoints return 401 without token or with wrong token, without mutating hub.
+        assert_401(&format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        ));
+        assert_401(&format!(
+            "GET /api/snapshot HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer wrong-token\r\n\r\n"
+        ));
+        assert_401(&format!(
+            "GET /api/trace HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        ));
+
+        let export_body = r#"{"format":"trace"}"#;
+        assert_401(&format!(
+            "POST /api/trace/export HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Length: {}\r\n\r\n{export_body}",
+            export_body.len()
+        ));
+
+        let cmd_body = r#"{"type":"toggle_layout_explain","enabled":true}"#;
+        assert_401(&format!(
+            "POST /api/command HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Length: {}\r\n\r\n{cmd_body}",
+            cmd_body.len()
+        ));
+        assert!(
+            !hub.layout_explain(),
+            "unauthorized POST /api/command must not mutate hub state"
+        );
+
+        assert_401(&format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        ));
+        assert_401(&format!(
+            "GET /ws?token=wrong HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        ));
+
+        // Valid bearer token unlocks /api/snapshot.
+        let (status, snap_body) = http_exchange(
+            port,
+            &format!(
+                "GET /api/snapshot HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Authorization: Bearer super-secret-token\r\n\r\n"
+            ),
+        );
+        assert_eq!(status, 200);
+        let snap: DevToolsSnapshot = serde_json::from_str(&snap_body).expect("auth snapshot json");
+        assert_eq!(snap.app_title, "Auth App");
+
+        // Helper to connect over /ws, verify 101, and read the initial DevToolsSnapshot frame.
+        let assert_ws_receives_snapshot = |upgrade_req: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect ws");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            stream.write_all(upgrade_req.as_bytes()).expect("send ws auth");
+            stream.flush().expect("flush ws auth");
+            let mut resp = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).expect("read handshake byte");
+                resp.push(byte[0]);
+                if resp.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101 Switching Protocols"),
+                "expected 101 upgrade with valid ws auth"
+            );
+            let shutdown = AtomicBool::new(false);
+            let frame = ws::read_frame(&mut stream, &shutdown)
+                .expect("read initial ws frame")
+                .expect("initial ws frame present");
+            let WsFrame::Text(payload) = frame else {
+                panic!("expected text snapshot frame, got {frame:?}");
+            };
+            let ws_snap: DevToolsSnapshot =
+                serde_json::from_str(&payload).expect("parse initial ws snapshot");
+            assert_eq!(ws_snap.app_title, "Auth App");
+        };
+
+        // Valid ?token=<token> unlocks /ws and streams initial snapshot.
+        assert_ws_receives_snapshot(&format!(
+            "GET /ws?token=super-secret-token HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: http://127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        ));
+
+        // Valid Authorization: Bearer header also unlocks /ws and streams initial snapshot.
+        assert_ws_receives_snapshot(&format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer super-secret-token\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        ));
 
         drop(server);
     }

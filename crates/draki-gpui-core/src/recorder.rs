@@ -1,7 +1,7 @@
 //! GPUI test recorder bridge: passive input capture, real-time pointer trail & click ripple
 //! overlay canvas, keypress HUD pills, and lazy cross-platform window frame capture.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
@@ -485,11 +485,18 @@ fn render_key_hud(overlay: &LivePointerTrailState) -> AnyElement {
 /// Priority order (preferring windows with non-zero dimensions within each tier):
 /// 1. Exact title match
 /// 2. Case-insensitive exact title match
-/// 3. Case-insensitive partial title match
+/// 3. Case-insensitive partial title match (window title contains `expected_title`)
 /// 4. Case-insensitive `app_name` match
-/// 5. First non-zero-dimension window fallback (or first enumerated window)
+///
+/// Returns `None` when `expected_title` is empty or no window matches — never falls back to an
+/// unrelated foreign window.
 pub fn select_target_window(windows: &[WindowCaptureInfo], expected_title: &str) -> Option<u32> {
     if windows.is_empty() {
+        return None;
+    }
+
+    let needle = expected_title.trim();
+    if needle.is_empty() {
         return None;
     }
 
@@ -502,44 +509,28 @@ pub fn select_target_window(windows: &[WindowCaptureInfo], expected_title: &str)
             .or_else(|| windows.iter().find(|w| predicate(w)).map(|w| w.id))
     };
 
-    let needle = expected_title.trim();
-    if !needle.is_empty() {
-        let needle_lower = needle.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
 
-        if let Some(id) = pick_best(&|w| w.title.trim() == needle) {
-            return Some(id);
-        }
-        if let Some(id) = pick_best(&|w| w.title.trim().eq_ignore_ascii_case(needle)) {
-            return Some(id);
-        }
-        if let Some(id) = pick_best(&|w| {
-            let title_lower = w.title.trim().to_ascii_lowercase();
-            !title_lower.is_empty() && title_lower.contains(&needle_lower)
-        }) {
-            return Some(id);
-        }
-        if let Some(id) = pick_best(&|w| {
-            let title_lower = w.title.trim().to_ascii_lowercase();
-            title_lower.len() >= 3 && needle_lower.contains(&title_lower)
-        }) {
-            return Some(id);
-        }
-        if let Some(id) = pick_best(&|w| {
-            let app_lower = w.app_name.trim().to_ascii_lowercase();
-            !app_lower.is_empty()
-                && (app_lower == needle_lower
-                    || app_lower.contains(&needle_lower)
-                    || (app_lower.len() >= 3 && needle_lower.contains(&app_lower)))
-        }) {
-            return Some(id);
-        }
+    if let Some(id) = pick_best(&|w| w.title.trim() == needle) {
+        return Some(id);
+    }
+    if let Some(id) = pick_best(&|w| w.title.trim().eq_ignore_ascii_case(needle)) {
+        return Some(id);
+    }
+    if let Some(id) = pick_best(&|w| {
+        let title_lower = w.title.trim().to_ascii_lowercase();
+        !title_lower.is_empty() && title_lower.contains(&needle_lower)
+    }) {
+        return Some(id);
+    }
+    if let Some(id) = pick_best(&|w| {
+        let app_lower = w.app_name.trim().to_ascii_lowercase();
+        !app_lower.is_empty() && (app_lower == needle_lower || app_lower.contains(&needle_lower))
+    }) {
+        return Some(id);
     }
 
-    windows
-        .iter()
-        .find(|w| w.width > 0 && w.height > 0)
-        .or_else(|| windows.first())
-        .map(|w| w.id)
+    None
 }
 
 struct StopSignal {
@@ -560,8 +551,10 @@ impl StopSignal {
 
     fn request_stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        let mut guard = self.lock.lock().expect("capturer stop lock poisoned");
-        *guard = true;
+        {
+            let mut guard = self.lock.lock().expect("capturer stop lock poisoned");
+            *guard = true;
+        }
         self.cvar.notify_all();
     }
 
@@ -598,6 +591,12 @@ struct CapturerWorker {
 struct CapturerWorker {
     session_id: u64,
     stop_signal: Arc<StopSignal>,
+}
+
+#[derive(Default)]
+struct WorkerSlot {
+    active: Option<CapturerWorker>,
+    finished_session_id: Option<u64>,
 }
 
 #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
@@ -692,6 +691,7 @@ pub fn inject_input(window: &Window, event: DevToolsInputEvent) {
 /// No-op input injector on non-macOS targets (Linux uses X11 xdotool; Windows uses Win32 SendInput).
 #[cfg(not(target_os = "macos"))]
 pub fn inject_input(_window: &Window, _event: DevToolsInputEvent) {}
+
 /// Lazy, RAII cross-platform background window capturer feeding RGBA frames into [`DevToolsHub`].
 ///
 /// Spawns zero background threads until recording starts, stops cleanly when recording stops, and
@@ -700,7 +700,8 @@ pub struct GpuiFrameCapturer {
     hub: Arc<DevToolsHub>,
     backend: Arc<dyn CaptureBackend>,
     target_title: Arc<RwLock<String>>,
-    worker: Mutex<Option<CapturerWorker>>,
+    missed_window_matches: Arc<AtomicU64>,
+    worker: Mutex<WorkerSlot>,
     use_gpu_capture: bool,
     last_gpu_capture: Mutex<Option<Instant>>,
     #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
@@ -734,7 +735,8 @@ impl GpuiFrameCapturer {
             hub,
             backend,
             target_title: Arc::new(RwLock::new(initial_title.into())),
-            worker: Mutex::new(None),
+            missed_window_matches: Arc::new(AtomicU64::new(0)),
+            worker: Mutex::new(WorkerSlot::default()),
             use_gpu_capture: false,
             last_gpu_capture: Mutex::new(None),
             #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
@@ -837,12 +839,17 @@ impl GpuiFrameCapturer {
             .clone()
     }
 
+    /// Returns the number of capture ticks skipped because no desktop window matched this app.
+    pub fn missed_window_matches(&self) -> u64 {
+        self.missed_window_matches.load(Ordering::Acquire)
+    }
+
     /// Synchronizes the background capture worker with `hub.is_recording()` and its active
     /// `recording_session_id()`.
     ///
-    /// Lazily spawns one worker per recording session, avoids respawning within the same session
-    /// if a worker bailed out (e.g., permission denied), and replaces stale workers cleanly when
-    /// recording stops and restarts between sync ticks.
+    /// Lazily spawns one worker per recording session, reaps finished workers so their thread
+    /// handles are never leaked, avoids spin-respawning within the same failed session, and
+    /// restarts cleanly when a new recording session begins.
     pub fn sync(&self) {
         if self.use_gpu_capture {
             if !self.hub.is_recording() {
@@ -856,28 +863,65 @@ impl GpuiFrameCapturer {
         }
 
         let session_id = self.hub.recording_session_id();
-        let stale_worker = {
+        let (reaped_worker, should_spawn) = {
             let mut guard = self.worker.lock().expect("capturer worker lock poisoned");
-            match guard.as_ref() {
-                Some(worker) if worker.session_id == session_id => return,
-                Some(_) => guard.take(),
-                None => None,
+            match guard.active.as_ref() {
+                Some(worker) if worker.join_handle.is_finished() => {
+                    let finished = guard.active.take().expect("finished worker just checked");
+                    let respawn = finished.session_id != session_id;
+                    guard.finished_session_id = if respawn {
+                        None
+                    } else {
+                        Some(finished.session_id)
+                    };
+                    (Some(finished), respawn)
+                }
+                Some(worker) if worker.session_id == session_id => (None, false),
+                Some(_) => {
+                    guard.finished_session_id = None;
+                    (guard.active.take(), true)
+                }
+                None if guard.finished_session_id == Some(session_id) => (None, false),
+                None => {
+                    guard.finished_session_id = None;
+                    (None, true)
+                }
             }
         };
 
-        if let Some(worker) = stale_worker {
+        if let Some(worker) = reaped_worker {
             worker.stop_signal.request_stop();
             #[cfg(not(target_arch = "wasm32"))]
             let _ = worker.join_handle.join();
         }
 
-        if !self.hub.is_recording() || self.hub.recording_session_id() != session_id {
+        if !should_spawn || !self.hub.is_recording() || self.hub.recording_session_id() != session_id
+        {
             return;
         }
 
-        let mut guard = self.worker.lock().expect("capturer worker lock poisoned");
-        if guard.is_none() {
-            *guard = self.spawn_worker(session_id);
+        // Spawn outside the worker mutex so thread creation never holds the lock.
+        let Some(candidate) = self.spawn_worker(session_id) else {
+            return;
+        };
+
+        let discarded = {
+            let mut guard = self.worker.lock().expect("capturer worker lock poisoned");
+            let still_valid = guard.active.is_none()
+                && guard.finished_session_id != Some(session_id)
+                && self.hub.is_recording()
+                && self.hub.recording_session_id() == session_id;
+            if still_valid {
+                guard.active = Some(candidate);
+                None
+            } else {
+                Some(candidate)
+            }
+        };
+
+        if let Some(worker) = discarded {
+            worker.stop_signal.request_stop();
+            let _ = worker.join_handle.join();
         }
     }
 
@@ -885,7 +929,8 @@ impl GpuiFrameCapturer {
     pub fn stop(&self) {
         let worker = {
             let mut guard = self.worker.lock().expect("capturer worker lock poisoned");
-            guard.take()
+            guard.finished_session_id = None;
+            guard.active.take()
         };
         if let Some(worker) = worker {
             worker.stop_signal.request_stop();
@@ -905,11 +950,12 @@ impl GpuiFrameCapturer {
         }
     }
 
-    /// Returns `true` when a capture worker thread has been spawned for the current session.
+    /// Returns `true` when a capture worker thread handle is currently retained.
     pub fn has_worker(&self) -> bool {
         self.worker
             .lock()
             .expect("capturer worker lock poisoned")
+            .active
             .is_some()
     }
 
@@ -920,6 +966,7 @@ impl GpuiFrameCapturer {
             self.worker
                 .lock()
                 .expect("capturer worker lock poisoned")
+                .active
                 .as_ref()
                 .is_some_and(|worker| !worker.join_handle.is_finished())
         }
@@ -936,11 +983,19 @@ impl GpuiFrameCapturer {
         let hub = Arc::clone(&self.hub);
         let backend = Arc::clone(&self.backend);
         let target_title = Arc::clone(&self.target_title);
+        let missed_window_matches = Arc::clone(&self.missed_window_matches);
 
         let join_handle = thread::Builder::new()
             .name("draki-gpui-frame-capturer".to_string())
             .spawn(move || {
-                run_capture_loop(hub, backend, target_title, session_id, worker_stop);
+                run_capture_loop(
+                    hub,
+                    backend,
+                    target_title,
+                    missed_window_matches,
+                    session_id,
+                    worker_stop,
+                );
             })
             .ok()?;
 
@@ -969,6 +1024,7 @@ fn run_capture_loop(
     hub: Arc<DevToolsHub>,
     backend: Arc<dyn CaptureBackend>,
     target_title: Arc<RwLock<String>>,
+    missed_window_matches: Arc<AtomicU64>,
     session_id: u64,
     stop_signal: Arc<StopSignal>,
 ) {
@@ -988,19 +1044,28 @@ fn run_capture_loop(
             .expect("capturer target_title lock poisoned")
             .clone();
 
-        let capture_result = match client.list_windows() {
+        match client.list_windows() {
             Ok(windows) => match select_target_window(&windows, &expected_title) {
-                Some(window_id) => client.capture_window_by_id(window_id),
-                None => client.capture_primary(),
+                Some(window_id) => match client.capture_window_by_id(window_id) {
+                    Ok(img) => {
+                        consecutive_errors = 0;
+                        hub.record_frame_rgba(img.width, img.height, &img.rgba);
+                    }
+                    Err(ScreenshotError::PermissionDenied | ScreenshotError::NoMonitors) => {
+                        break;
+                    }
+                    Err(_) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                            break;
+                        }
+                    }
+                },
+                None => {
+                    // Never fall back to foreign windows or full-desktop capture.
+                    missed_window_matches.fetch_add(1, Ordering::Release);
+                }
             },
-            Err(err) => Err(err),
-        };
-
-        match capture_result {
-            Ok(img) => {
-                consecutive_errors = 0;
-                hub.record_frame_rgba(img.width, img.height, &img.rgba);
-            }
             Err(ScreenshotError::PermissionDenied | ScreenshotError::NoMonitors) => {
                 break;
             }
@@ -1030,25 +1095,38 @@ mod tests {
     use std::sync::mpsc::{self, SyncSender};
 
     struct MockCaptureBackend {
-        permission_granted: bool,
+        permission_granted: Arc<AtomicBool>,
+        monitors: Vec<MonitorInfo>,
         windows: Vec<WindowCaptureInfo>,
         frame: Option<CapturedImage>,
         capture_calls: Arc<AtomicUsize>,
+        monitor_capture_calls: Arc<AtomicUsize>,
         permission_checks: Arc<AtomicUsize>,
+        on_list_windows: Option<Mutex<SyncSender<()>>>,
         on_capture: Option<Mutex<SyncSender<()>>>,
         on_permission_check: Option<Mutex<SyncSender<()>>>,
     }
 
     impl CaptureBackend for MockCaptureBackend {
         fn list_monitors(&self) -> Result<Vec<MonitorInfo>, ScreenshotError> {
-            Ok(Vec::new())
+            Ok(self.monitors.clone())
         }
 
         fn capture_monitor(&self, monitor_id: u32) -> Result<CapturedImage, ScreenshotError> {
-            Err(ScreenshotError::MonitorNotFound { id: monitor_id })
+            self.monitor_capture_calls.fetch_add(1, Ordering::SeqCst);
+            if self.monitors.iter().any(|m| m.id == monitor_id) {
+                self.frame
+                    .clone()
+                    .ok_or(ScreenshotError::MonitorNotFound { id: monitor_id })
+            } else {
+                Err(ScreenshotError::MonitorNotFound { id: monitor_id })
+            }
         }
 
         fn list_windows(&self) -> Result<Vec<WindowCaptureInfo>, ScreenshotError> {
+            if let Some(tx) = &self.on_list_windows {
+                let _ = tx.lock().expect("on_list_windows lock poisoned").try_send(());
+            }
             Ok(self.windows.clone())
         }
 
@@ -1057,7 +1135,7 @@ mod tests {
             if let Some(tx) = &self.on_capture {
                 let _ = tx.lock().expect("on_capture lock poisoned").try_send(());
             }
-            if !self.permission_granted {
+            if !self.permission_granted.load(Ordering::SeqCst) {
                 return Err(ScreenshotError::PermissionDenied);
             }
             if self.windows.iter().any(|w| w.id == window_id) {
@@ -1071,13 +1149,14 @@ mod tests {
 
         fn has_screen_permission(&self) -> bool {
             self.permission_checks.fetch_add(1, Ordering::SeqCst);
+            let granted = self.permission_granted.load(Ordering::SeqCst);
             if let Some(tx) = &self.on_permission_check {
                 let _ = tx
                     .lock()
                     .expect("on_permission_check lock poisoned")
                     .try_send(());
             }
-            self.permission_granted
+            granted
         }
     }
 
@@ -1133,7 +1212,7 @@ mod tests {
     }
 
     #[test]
-    fn select_target_window_handles_exact_case_insensitive_partial_app_empty_and_fallback() {
+    fn select_target_window_matches_app_and_never_falls_back_to_foreign_windows() {
         assert_eq!(select_target_window(&[], "Draki Studio"), None);
 
         let windows = vec![
@@ -1150,6 +1229,13 @@ mod tests {
                 app_name: "draki-studio".to_string(),
                 width: 800,
                 height: 600,
+            },
+            WindowCaptureInfo {
+                id: 19,
+                title: "Draki Studio".to_string(),
+                app_name: "draki-studio".to_string(),
+                width: 0,
+                height: 0,
             },
             WindowCaptureInfo {
                 id: 20,
@@ -1176,16 +1262,16 @@ mod tests {
         // Partial title match.
         assert_eq!(select_target_window(&windows, "Settings"), Some(10));
 
-        // App name fallback when title differs.
+        // App name match when title differs.
         assert_eq!(select_target_window(&windows, "firefox"), Some(30));
 
-        // Unmatched title falls back to first non-zero-dimension window (skipping 0x0 Ghost).
-        assert_eq!(select_target_window(&windows, "Nonexistent Window"), Some(10));
+        // Unmatched title MUST return None instead of capturing an unrelated window.
+        assert_eq!(select_target_window(&windows, "Nonexistent Window"), None);
 
-        // Blank title falls back to first non-zero-dimension window.
-        assert_eq!(select_target_window(&windows, "   "), Some(10));
+        // Blank title MUST return None instead of capturing an unrelated window.
+        assert_eq!(select_target_window(&windows, "   "), None);
 
-        // All zero-dimension windows still fall back to the first entry.
+        // Unmatched zero-dimension window MUST also return None, while exact zero-dim match works.
         let zero_only = vec![WindowCaptureInfo {
             id: 99,
             title: "Tiny".to_string(),
@@ -1193,7 +1279,72 @@ mod tests {
             width: 0,
             height: 0,
         }];
-        assert_eq!(select_target_window(&zero_only, "Other"), Some(99));
+        assert_eq!(select_target_window(&zero_only, "Other"), None);
+        assert_eq!(select_target_window(&zero_only, "Tiny"), Some(99));
+    }
+
+    #[test]
+    fn frame_capturer_skips_unmatched_windows_without_leaking_foreign_or_desktop_captures() {
+        let hub = DevToolsHub::new("gpui", "My Private Draki App", "{}");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let monitor_calls = Arc::new(AtomicUsize::new(0));
+        let permission_checks = Arc::new(AtomicUsize::new(0));
+        let (list_tx, list_rx) = mpsc::sync_channel::<()>(16);
+        let backend = Arc::new(MockCaptureBackend {
+            permission_granted: Arc::new(AtomicBool::new(true)),
+            monitors: vec![MonitorInfo {
+                id: 1,
+                name: "Primary Display".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 2.0,
+                is_primary: true,
+            }],
+            windows: vec![WindowCaptureInfo {
+                id: 77,
+                title: "1Password Vault".to_string(),
+                app_name: "1Password".to_string(),
+                width: 900,
+                height: 700,
+            }],
+            frame: Some(sample_rgba_frame(8, 6)),
+            capture_calls: Arc::clone(&calls),
+            monitor_capture_calls: Arc::clone(&monitor_calls),
+            permission_checks: Arc::clone(&permission_checks),
+            on_list_windows: Some(Mutex::new(list_tx)),
+            on_capture: None,
+            on_permission_check: None,
+        });
+
+        let capturer =
+            GpuiFrameCapturer::with_backend(Arc::clone(&hub), "My Private Draki App", backend);
+        hub.start_recording(RecorderConfig {
+            fps: 60,
+            ..RecorderConfig::default()
+        });
+        capturer.sync();
+
+        list_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first window enumeration tick");
+        list_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second window enumeration tick");
+
+        capturer.stop();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "must not capture foreign windows");
+        assert_eq!(
+            monitor_calls.load(Ordering::SeqCst),
+            0,
+            "must not fall back to capturing primary monitor"
+        );
+        assert_eq!(hub.recorder_status().frame_count, 0);
+        assert!(
+            capturer.missed_window_matches() >= 1,
+            "missed matches must be tracked cleanly"
+        );
     }
 
     #[test]
@@ -1203,7 +1354,8 @@ mod tests {
         let permission_checks = Arc::new(AtomicUsize::new(0));
         let (capture_tx, capture_rx) = mpsc::sync_channel::<()>(16);
         let backend = Arc::new(MockCaptureBackend {
-            permission_granted: true,
+            permission_granted: Arc::new(AtomicBool::new(true)),
+            monitors: Vec::new(),
             windows: vec![WindowCaptureInfo {
                 id: 42,
                 title: "Capture Test".to_string(),
@@ -1213,7 +1365,9 @@ mod tests {
             }],
             frame: Some(sample_rgba_frame(8, 6)),
             capture_calls: Arc::clone(&calls),
+            monitor_capture_calls: Arc::new(AtomicUsize::new(0)),
             permission_checks: Arc::clone(&permission_checks),
+            on_list_windows: None,
             on_capture: Some(Mutex::new(capture_tx)),
             on_permission_check: None,
         });
@@ -1285,7 +1439,8 @@ mod tests {
         let permission_checks = Arc::new(AtomicUsize::new(0));
         let (capture_tx, capture_rx) = mpsc::sync_channel::<()>(16);
         let backend = Arc::new(MockCaptureBackend {
-            permission_granted: true,
+            permission_granted: Arc::new(AtomicBool::new(true)),
+            monitors: Vec::new(),
             windows: vec![WindowCaptureInfo {
                 id: 55,
                 title: "Session Restart".to_string(),
@@ -1295,7 +1450,9 @@ mod tests {
             }],
             frame: Some(sample_rgba_frame(8, 6)),
             capture_calls: Arc::clone(&calls),
+            monitor_capture_calls: Arc::new(AtomicUsize::new(0)),
             permission_checks: Arc::clone(&permission_checks),
+            on_list_windows: None,
             on_capture: Some(Mutex::new(capture_tx)),
             on_permission_check: None,
         });
@@ -1352,7 +1509,8 @@ mod tests {
         let permission_checks = Arc::new(AtomicUsize::new(0));
         let (capture_tx, capture_rx) = mpsc::sync_channel::<()>(16);
         let backend = Arc::new(MockCaptureBackend {
-            permission_granted: true,
+            permission_granted: Arc::new(AtomicBool::new(true)),
+            monitors: Vec::new(),
             windows: vec![WindowCaptureInfo {
                 id: 9,
                 title: "Failing Backend".to_string(),
@@ -1362,7 +1520,9 @@ mod tests {
             }],
             frame: None, // Simulates failing window capture on every attempt.
             capture_calls: Arc::clone(&calls),
+            monitor_capture_calls: Arc::new(AtomicUsize::new(0)),
             permission_checks: Arc::clone(&permission_checks),
+            on_list_windows: None,
             on_capture: Some(Mutex::new(capture_tx)),
             on_permission_check: None,
         });
@@ -1392,13 +1552,16 @@ mod tests {
     }
 
     #[test]
-    fn frame_capturer_exits_gracefully_when_screen_permission_denied() {
+    fn frame_capturer_reaps_finished_worker_and_restarts_when_permission_is_granted() {
         let hub = DevToolsHub::new("gpui", "Permission Test", "{}");
+        let permission_granted = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(AtomicUsize::new(0));
         let permission_checks = Arc::new(AtomicUsize::new(0));
-        let (perm_tx, perm_rx) = mpsc::sync_channel::<()>(4);
+        let (perm_tx, perm_rx) = mpsc::sync_channel::<()>(8);
+        let (capture_tx, capture_rx) = mpsc::sync_channel::<()>(16);
         let backend = Arc::new(MockCaptureBackend {
-            permission_granted: false,
+            permission_granted: Arc::clone(&permission_granted),
+            monitors: Vec::new(),
             windows: vec![WindowCaptureInfo {
                 id: 7,
                 title: "Permission Test".to_string(),
@@ -1408,26 +1571,79 @@ mod tests {
             }],
             frame: Some(sample_rgba_frame(8, 6)),
             capture_calls: Arc::clone(&calls),
+            monitor_capture_calls: Arc::new(AtomicUsize::new(0)),
             permission_checks: Arc::clone(&permission_checks),
-            on_capture: None,
+            on_list_windows: None,
+            on_capture: Some(Mutex::new(capture_tx)),
             on_permission_check: Some(Mutex::new(perm_tx)),
         });
 
         let capturer =
             GpuiFrameCapturer::with_backend(Arc::clone(&hub), "Permission Test", backend);
-        hub.start_recording(RecorderConfig::default());
+        hub.start_recording(RecorderConfig {
+            fps: 60,
+            ..RecorderConfig::default()
+        });
         capturer.sync();
 
         perm_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("initial permission check");
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while capturer.is_worker_running() && std::time::Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            !capturer.is_worker_running(),
+            "worker should exit immediately when permission is denied"
+        );
+
+        // Sync reaps the finished worker without spin-respawning during the same session.
+        capturer.sync();
+        assert!(
+            !capturer.has_worker(),
+            "finished worker handle must be reaped by sync()"
+        );
         assert_eq!(permission_checks.load(Ordering::SeqCst), 1);
 
-        // Repeated sync during the same recording session must not respawn the worker.
+        // Second sync in the same session exercises the `None` + `finished_session_id` guard.
         capturer.sync();
-        capturer.stop();
+        assert!(!capturer.has_worker());
         assert_eq!(permission_checks.load(Ordering::SeqCst), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(hub.recorder_status().frame_count, 0);
+
+        // Grant permission and start a fresh recording session (without calling capturer.stop()).
+        permission_granted.store(true, Ordering::SeqCst);
+        hub.start_recording(RecorderConfig {
+            fps: 60,
+            ..RecorderConfig::default()
+        });
+        capturer.sync();
+        assert!(
+            capturer.has_worker(),
+            "next recording session must cleanly spawn a fresh worker"
+        );
+
+        perm_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second session permission check");
+        capture_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("restarted session first capture tick");
+        capture_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("restarted session second capture tick");
+
+        capturer.stop();
+        let total_captures = calls.load(Ordering::SeqCst);
+        assert!(total_captures >= 2);
+        // Each capture_window_by_id calls has_screen_permission once; loop startup calls it once per session.
+        assert_eq!(
+            permission_checks.load(Ordering::SeqCst),
+            2 + total_captures,
+            "expected exactly 2 session-start permission checks (1 denied + 1 restarted)"
+        );
+        assert!(hub.recorder_status().frame_count >= 1);
     }
 }

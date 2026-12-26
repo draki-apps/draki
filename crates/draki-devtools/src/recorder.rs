@@ -221,14 +221,9 @@ pub struct DrakiTraceBundle {
 
 impl DrakiTraceBundle {
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let bytes = serde_json::to_vec(self)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        std::fs::write(path, bytes)
+        crate::security::write_file_atomically_no_symlink(path, &bytes)
     }
 
     pub fn load_from_path(path: &Path) -> io::Result<Self> {
@@ -993,7 +988,7 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
             }
         })
         .collect();
-    let trimmed = cleaned.trim_matches('_');
+    let trimmed = cleaned.trim_start_matches(['_', '-']).trim_end_matches('_');
     if trimmed.is_empty() {
         "recording".to_string()
     } else {
@@ -1026,7 +1021,7 @@ fn push_bounded<T>(buf: &mut VecDeque<T>, item: T, limit: usize) {
 }
 
 fn is_truthy(val: &str) -> bool {
-    matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    crate::security::is_truthy_env(val)
 }
 
 fn now_unix_ms() -> u64 {
@@ -1285,9 +1280,14 @@ mod tests {
         assert!(s2.overlay);
         assert_eq!(s2.fps, DEFAULT_RECORDER_FPS);
 
-        // Filename sanitization strips traversal and falls back for symbol-only strings.
+        // Filename sanitization strips traversal, leading '-'/'_', and falls back for symbol-only strings.
         assert_eq!(sanitize_filename("../../my test!"), "my_test");
         assert_eq!(sanitize_filename("///..."), "recording");
+        assert_eq!(sanitize_filename("-flag"), "flag");
+        assert_eq!(sanitize_filename("---"), "recording");
+        assert_eq!(sanitize_filename("_-_-_flag"), "flag");
+        assert_eq!(sanitize_filename("-_-"), "recording");
+        assert_eq!(sanitize_filename("my-app"), "my-app");
 
         // Auto-export format inference using isolated TempDirGuard for missing stem & existing dir.
         let dir = TempDirGuard::new("resolve-export-target");

@@ -2,12 +2,16 @@
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use base64::Engine as _;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FRAGMENTS_PER_MESSAGE: usize = 1024;
+/// Maximum time allowed to finish reading a frame or fragmented message once its first byte arrives.
+pub const FRAME_READ_DEADLINE: Duration = Duration::from_secs(10);
 
 const OPCODE_CONTINUATION: u8 = 0x0;
 const OPCODE_TEXT: u8 = 0x1;
@@ -64,22 +68,58 @@ struct FragmentBuffer {
 /// Reads the next WebSocket frame.
 ///
 /// Returns `Ok(None)` when the read times out on a frame boundary so callers can poll `shutdown`.
+/// Once any byte of a frame arrives, the remaining bytes (and any continuation fragments) must
+/// complete within [`FRAME_READ_DEADLINE`] or `io::ErrorKind::TimedOut` is returned.
 pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<Option<WsFrame>> {
+    read_frame_with_deadline(reader, shutdown, FRAME_READ_DEADLINE)
+}
+
+pub(crate) fn read_frame_with_deadline(
+    reader: &mut impl Read,
+    shutdown: &AtomicBool,
+    frame_timeout: Duration,
+) -> io::Result<Option<WsFrame>> {
     let mut fragment: Option<FragmentBuffer> = None;
+    let mut fragment_count: usize = 0;
+    let mut frame_deadline: Option<Instant> = None;
 
     loop {
+        if fragment.is_some() {
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if frame_deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "websocket fragmented frame read timed out",
+                ));
+            }
+        }
+
         let first_byte = match read_first_byte(reader)? {
             Some(b) => b,
             None => {
                 if fragment.is_none() || shutdown.load(Ordering::Acquire) {
                     return Ok(None);
                 }
+                if frame_deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "websocket fragmented frame read timed out",
+                    ));
+                }
                 continue;
             }
         };
 
+        let deadline = *frame_deadline.get_or_insert_with(|| {
+            Instant::now()
+                .checked_add(frame_timeout)
+                .unwrap_or_else(Instant::now)
+        });
+
         let mut second = [0u8; 1];
-        read_exact_retry(reader, &mut second, shutdown)?;
+        read_exact_retry(reader, &mut second, shutdown, deadline)?;
         let fin = (first_byte & 0x80) != 0;
         let opcode = first_byte & 0x0F;
         let masked = (second[0] & 0x80) != 0;
@@ -88,12 +128,12 @@ pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<O
         let payload_len: usize = match len_code {
             126 => {
                 let mut ext = [0u8; 2];
-                read_exact_retry(reader, &mut ext, shutdown)?;
+                read_exact_retry(reader, &mut ext, shutdown, deadline)?;
                 u16::from_be_bytes(ext) as usize
             }
             127 => {
                 let mut ext = [0u8; 8];
-                read_exact_retry(reader, &mut ext, shutdown)?;
+                read_exact_retry(reader, &mut ext, shutdown, deadline)?;
                 let len64 = u64::from_be_bytes(ext);
                 usize::try_from(len64).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "websocket frame length overflow")
@@ -111,7 +151,7 @@ pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<O
 
         let mask_key = if masked {
             let mut key = [0u8; 4];
-            read_exact_retry(reader, &mut key, shutdown)?;
+            read_exact_retry(reader, &mut key, shutdown, deadline)?;
             Some(key)
         } else {
             None
@@ -119,7 +159,7 @@ pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<O
 
         let mut payload = vec![0u8; payload_len];
         if payload_len > 0 {
-            read_exact_retry(reader, &mut payload, shutdown)?;
+            read_exact_retry(reader, &mut payload, shutdown, deadline)?;
         }
         if let Some(key) = mask_key {
             for (idx, byte) in payload.iter_mut().enumerate() {
@@ -148,6 +188,7 @@ pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<O
                     kind: FragmentKind::Text,
                     data: payload,
                 });
+                fragment_count = 1;
             }
             OPCODE_BINARY => {
                 if fragment.is_some() {
@@ -163,6 +204,7 @@ pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<O
                     kind: FragmentKind::Binary,
                     data: payload,
                 });
+                fragment_count = 1;
             }
             OPCODE_CONTINUATION => {
                 let Some(buf) = fragment.as_mut() else {
@@ -171,6 +213,13 @@ pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<O
                         "unexpected continuation frame",
                     ));
                 };
+                fragment_count = fragment_count.saturating_add(1);
+                if fragment_count > MAX_FRAGMENTS_PER_MESSAGE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "fragmented websocket message exceeds maximum fragment count",
+                    ));
+                }
                 if buf.data.len() + payload.len() > MAX_FRAME_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -293,8 +342,12 @@ fn read_exact_retry(
     reader: &mut impl Read,
     mut buf: &mut [u8],
     shutdown: &AtomicBool,
+    deadline: Instant,
 ) -> io::Result<()> {
     while !buf.is_empty() {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "server shutdown"));
+        }
         match reader.read(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -304,10 +357,22 @@ fn read_exact_retry(
             }
             Ok(n) => {
                 buf = &mut buf[n..];
+                if !buf.is_empty() && Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "websocket frame read timed out",
+                    ));
+                }
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                 if shutdown.load(Ordering::Acquire) {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "server shutdown"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "websocket frame read timed out",
+                    ));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -409,5 +474,215 @@ mod tests {
         let mut cursor = Cursor::new(orphan);
         let err = read_frame(&mut cursor, &shutdown).expect_err("orphan continuation should fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    enum MockStep {
+        Bytes(Vec<u8>),
+        WouldBlock,
+        TriggerShutdown,
+    }
+
+    struct ScriptedReader<'a> {
+        steps: std::collections::VecDeque<MockStep>,
+        repeat_would_block_at_end: bool,
+        shutdown_hook: Option<&'a AtomicBool>,
+    }
+
+    impl<'a> ScriptedReader<'a> {
+        fn new(steps: Vec<MockStep>, repeat_would_block_at_end: bool) -> Self {
+            Self {
+                steps: steps.into(),
+                repeat_would_block_at_end,
+                shutdown_hook: None,
+            }
+        }
+
+        fn with_shutdown(
+            steps: Vec<MockStep>,
+            repeat_would_block_at_end: bool,
+            shutdown_hook: &'a AtomicBool,
+        ) -> Self {
+            Self {
+                steps: steps.into(),
+                repeat_would_block_at_end,
+                shutdown_hook: Some(shutdown_hook),
+            }
+        }
+    }
+
+    impl Read for ScriptedReader<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            loop {
+                match self.steps.pop_front() {
+                    Some(MockStep::TriggerShutdown) => {
+                        if let Some(flag) = self.shutdown_hook {
+                            flag.store(true, Ordering::Release);
+                        }
+                        continue;
+                    }
+                    Some(MockStep::Bytes(mut chunk)) => {
+                        let count = chunk.len().min(out.len());
+                        out[..count].copy_from_slice(&chunk[..count]);
+                        if count < chunk.len() {
+                            let remainder = chunk.split_off(count);
+                            self.steps.push_front(MockStep::Bytes(remainder));
+                        }
+                        return Ok(count);
+                    }
+                    Some(MockStep::WouldBlock) => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, "would block"));
+                    }
+                    None if self.repeat_would_block_at_end => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, "stalled"));
+                    }
+                    None => return Ok(0),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_connection_returns_none_while_stalled_partial_and_fragmented_frames_time_out() {
+        let shutdown = AtomicBool::new(false);
+
+        // Idle connection (0 bytes arrived yet) returns Ok(None) rather than timing out.
+        let mut idle = ScriptedReader::new(vec![], true);
+        assert_eq!(
+            read_frame_with_deadline(&mut idle, &shutdown, Duration::ZERO).expect("idle poll"),
+            None
+        );
+
+        // Slow-Loris: 1 byte of frame header arrived, then stalls indefinitely -> TimedOut.
+        let mut partial_header =
+            ScriptedReader::new(vec![MockStep::Bytes(vec![0x81])], true);
+        let err = read_frame_with_deadline(&mut partial_header, &shutdown, Duration::ZERO)
+            .expect_err("partial header must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Slow-Loris: masked frame header + mask arrived, only 2 of 5 payload bytes -> TimedOut.
+        let full = encode_client_text_frame("Hello", [0x37, 0xFA, 0x21, 0x3D]);
+        let mut partial_payload =
+            ScriptedReader::new(vec![MockStep::Bytes(full[..full.len() - 3].to_vec())], true);
+        let err = read_frame_with_deadline(&mut partial_payload, &shutdown, Duration::ZERO)
+            .expect_err("partial payload must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Slow-Loris across fragmented message: FIN=0 text fragment followed by stall -> TimedOut.
+        let mut frag_start = encode_client_text_frame("hi", [1, 2, 3, 4]);
+        frag_start[0] = OPCODE_TEXT; // Clear FIN bit.
+        let mut stalled_frag = ScriptedReader::new(vec![MockStep::Bytes(frag_start)], true);
+        let err = read_frame_with_deadline(&mut stalled_frag, &shutdown, Duration::ZERO)
+            .expect_err("stalled fragmented message must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("fragmented"),
+            "expected fragmented timeout message, got: {err}"
+        );
+
+        // Slow-Loris byte-trickle: 1 byte per Ok(n) read with zero WouldBlock still hits deadline.
+        let trickle_steps: Vec<MockStep> = full.iter().map(|&b| MockStep::Bytes(vec![b])).collect();
+        let mut trickle = ScriptedReader::new(trickle_steps, false);
+        let err = read_frame_with_deadline(&mut trickle, &shutdown, Duration::ZERO)
+            .expect_err("byte-trickle past deadline must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Infinite empty-continuation attack hits MAX_FRAGMENTS_PER_MESSAGE cleanly.
+        let mut many_frags = Vec::new();
+        let mut start = encode_client_frame(OPCODE_TEXT, b"a", [1, 2, 3, 4]);
+        start[0] = OPCODE_TEXT;
+        many_frags.extend_from_slice(&start);
+        let mut empty_cont = encode_client_frame(OPCODE_CONTINUATION, b"", [1, 2, 3, 4]);
+        empty_cont[0] = OPCODE_CONTINUATION;
+        for _ in 0..MAX_FRAGMENTS_PER_MESSAGE {
+            many_frags.extend_from_slice(&empty_cont);
+        }
+        let mut cursor = Cursor::new(many_frags);
+        let err = read_frame_with_deadline(&mut cursor, &shutdown, Duration::from_secs(5))
+            .expect_err("excessive continuation fragments must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("maximum fragment count"),
+            "unexpected error: {err}"
+        );
+
+        // Valid multi-fragment text and binary messages reassemble cleanly.
+        let mut multi_text = Vec::new();
+        let mut f1 = encode_client_frame(OPCODE_TEXT, b"hel", [1, 2, 3, 4]);
+        f1[0] = OPCODE_TEXT;
+        let mut f2 = encode_client_frame(OPCODE_CONTINUATION, b"lo ", [5, 6, 7, 8]);
+        f2[0] = OPCODE_CONTINUATION;
+        let f3 = encode_client_frame(OPCODE_CONTINUATION, b"world", [9, 10, 11, 12]);
+        multi_text.extend_from_slice(&f1);
+        multi_text.extend_from_slice(&f2);
+        multi_text.extend_from_slice(&f3);
+        let mut cursor = Cursor::new(multi_text);
+        assert_eq!(
+            read_frame_with_deadline(&mut cursor, &shutdown, Duration::from_secs(5))
+                .expect("reassembled text"),
+            Some(WsFrame::Text("hello world".into()))
+        );
+
+        let mut multi_bin = Vec::new();
+        let mut b1 = encode_client_frame(OPCODE_BINARY, &[0xDE, 0xAD], [1, 2, 3, 4]);
+        b1[0] = OPCODE_BINARY;
+        let b2 = encode_client_frame(OPCODE_CONTINUATION, &[0xBE, 0xEF], [5, 6, 7, 8]);
+        multi_bin.extend_from_slice(&b1);
+        multi_bin.extend_from_slice(&b2);
+        let mut cursor = Cursor::new(multi_bin);
+        assert_eq!(
+            read_frame_with_deadline(&mut cursor, &shutdown, Duration::from_secs(5))
+                .expect("reassembled binary"),
+            Some(WsFrame::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]))
+        );
+
+        // Shutdown interrupts partial single-frame reads and exits fragmented reads cleanly.
+        let shutdown_active = AtomicBool::new(true);
+        let mut partial_on_shutdown =
+            ScriptedReader::new(vec![MockStep::Bytes(vec![0x81])], true);
+        let err = read_frame_with_deadline(
+            &mut partial_on_shutdown,
+            &shutdown_active,
+            Duration::from_secs(5),
+        )
+        .expect_err("shutdown must interrupt partial read");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+        // When shutdown arrives between fragments, fragmented read returns Ok(None) cleanly.
+        let mid_frag_shutdown = AtomicBool::new(false);
+        let mut frag_on_shutdown = ScriptedReader::with_shutdown(
+            vec![
+                MockStep::Bytes(f1),
+                MockStep::TriggerShutdown,
+                MockStep::WouldBlock,
+            ],
+            true,
+            &mid_frag_shutdown,
+        );
+        assert_eq!(
+            read_frame_with_deadline(
+                &mut frag_on_shutdown,
+                &mid_frag_shutdown,
+                Duration::from_secs(5)
+            )
+            .expect("shutdown exits fragmented read cleanly"),
+            None
+        );
+
+        // Transient WouldBlock within deadline completes and decodes cleanly.
+        let split = full.len() / 2;
+        let mut bursty = ScriptedReader::new(
+            vec![
+                MockStep::Bytes(full[..split].to_vec()),
+                MockStep::WouldBlock,
+                MockStep::WouldBlock,
+                MockStep::Bytes(full[split..].to_vec()),
+            ],
+            false,
+        );
+        assert_eq!(
+            read_frame_with_deadline(&mut bursty, &shutdown, Duration::from_secs(5))
+                .expect("bursty frame"),
+            Some(WsFrame::Text("Hello".into()))
+        );
     }
 }

@@ -3,6 +3,7 @@
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use base64::Engine as _;
@@ -24,7 +25,47 @@ const OTHER_RIPPLE_COLOR: (u8, u8, u8) = (0x34, 0xd3, 0x99); // #34d399 emerald
 const CURSOR_OUTLINE_COLOR: (u8, u8, u8) = (0x0f, 0x17, 0x2a);
 const CURSOR_FILL_COLOR: (u8, u8, u8) = (0xf8, 0xfa, 0xfc);
 
-static FFMPEG_AVAILABLE: OnceLock<bool> = OnceLock::new();
+struct FfmpegProbeCache {
+    value: OnceLock<bool>,
+    in_flight: AtomicBool,
+}
+
+impl FfmpegProbeCache {
+    const fn new() -> Self {
+        Self {
+            value: OnceLock::new(),
+            in_flight: AtomicBool::new(false),
+        }
+    }
+
+    fn get_or_probe(&self, probe: impl FnOnce() -> bool) -> bool {
+        *self.value.get_or_init(probe)
+    }
+
+    fn cached(&self) -> Option<bool> {
+        self.value.get().copied()
+    }
+
+    fn try_begin_probe(&self) -> bool {
+        if self.value.get().is_some() {
+            return false;
+        }
+        self.in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn finish_probe(&self, available: bool) {
+        let _ = self.value.set(available);
+        self.in_flight.store(false, Ordering::Release);
+    }
+
+    fn abort_probe(&self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+static FFMPEG_PROBE: FfmpegProbeCache = FfmpegProbeCache::new();
 
 /// Output container/codec formats supported by FFmpeg video export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,17 +273,43 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Strin
     Ok((info.width, info.height, rgba))
 }
 
+fn probe_ffmpeg_binary() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Probes whether `ffmpeg` is executable on `PATH`, caching the result for process lifetime.
 pub fn is_ffmpeg_available() -> bool {
-    *FFMPEG_AVAILABLE.get_or_init(|| {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
+    FFMPEG_PROBE.get_or_probe(probe_ffmpeg_binary)
+}
+
+/// Returns the cached `ffmpeg` availability without spawning a subprocess.
+///
+/// Returns `None` if probing has not completed yet.
+pub fn cached_ffmpeg_available() -> Option<bool> {
+    FFMPEG_PROBE.cached()
+}
+
+/// Starts a one-time background probe of `ffmpeg` availability so render threads reading
+/// [`cached_ffmpeg_available`] never block on subprocess execution.
+pub fn warm_ffmpeg_availability_async() {
+    if !FFMPEG_PROBE.try_begin_probe() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("draki-ffmpeg-probe".to_string())
+        .spawn(|| {
+            let available = probe_ffmpeg_binary();
+            FFMPEG_PROBE.finish_probe(available);
+        });
+    if spawned.is_err() {
+        FFMPEG_PROBE.abort_probe();
+    }
 }
 
 /// Draws the fading mouse trail, expanding click ripples, and crisp pointer cursor onto an RGBA buffer.
@@ -295,7 +362,14 @@ impl FfmpegChildGuard {
 
     fn wait(mut self) -> std::io::Result<ExitStatus> {
         let mut child = self.child.take().expect("ffmpeg child already waited");
-        child.wait()
+        match child.wait() {
+            Ok(status) => Ok(status),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(err)
+            }
+        }
     }
 
     fn kill_and_wait(&mut self) {
@@ -336,6 +410,32 @@ fn drain_bounded_stderr(mut stderr: ChildStderr) -> Vec<u8> {
     captured
 }
 
+struct StagingFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("staging file already disarmed")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Resamples `trace` onto a fixed-FPS timeline and pipes raw RGBA frames into `ffmpeg` to produce MP4 or GIF.
 pub fn export_video_with_ffmpeg(
     trace: &DrakiTraceBundle,
@@ -343,6 +443,7 @@ pub fn export_video_with_ffmpeg(
     format: VideoFormat,
     draw_cursor: bool,
 ) -> Result<PathBuf, String> {
+    crate::security::validate_output_path_syntax_and_target(output_path)?;
     if !is_ffmpeg_available() {
         return Err("ffmpeg executable not found on PATH".to_string());
     }
@@ -402,14 +503,16 @@ pub fn export_video_with_ffmpeg(
     let raw_ticks = (((total_ms as f64 * fps as f64) / 1000.0).ceil() as usize).saturating_add(1);
     let total_ticks = raw_ticks.clamp(1, MAX_EXPORT_VIDEO_FRAMES);
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create export directory: {err}"))?;
-    }
+    let abs_output = crate::security::prepare_canonical_output_path(output_path)?;
+    let staging_parent = abs_output
+        .parent()
+        .ok_or_else(|| "resolved export path missing parent directory".to_string())?;
+    let mut staging_guard = StagingFileGuard::new(
+        crate::security::create_private_staging_file(staging_parent)
+            .map_err(|err| format!("failed to create private staging file: {err}"))?,
+    );
 
-    let mut cmd = build_ffmpeg_command(out_w, out_h, fps, output_path, format);
+    let mut cmd = build_ffmpeg_command(out_w, out_h, fps, staging_guard.path(), format);
     let mut guard = FfmpegChildGuard::new(
         cmd.spawn()
             .map_err(|err| format!("failed to spawn ffmpeg: {err}"))?,
@@ -425,7 +528,7 @@ pub fn export_video_with_ffmpeg(
     let mut frame_buf = Vec::with_capacity(cached_rgba.len());
     let mut frame_cursor: usize = 0;
 
-    std::thread::scope(|scope| {
+    let encode_result: Result<(), String> = std::thread::scope(|scope| {
         // Drain stderr concurrently so ffmpeg never deadlocks waiting on a full OS stderr pipe.
         let stderr_handle = scope.spawn(move || drain_bounded_stderr(stderr));
 
@@ -473,7 +576,6 @@ pub fn export_video_with_ffmpeg(
         if let Err(WriteFailure::Decode(decode_err)) = write_result {
             guard.kill_and_wait();
             let _ = stderr_handle.join();
-            let _ = std::fs::remove_file(output_path);
             return Err(decode_err);
         }
 
@@ -481,14 +583,12 @@ pub fn export_video_with_ffmpeg(
             Ok(status) => status,
             Err(err) => {
                 let _ = stderr_handle.join();
-                let _ = std::fs::remove_file(output_path);
                 return Err(format!("failed waiting on ffmpeg process: {err}"));
             }
         };
         let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
         if !status.success() {
-            let _ = std::fs::remove_file(output_path);
             let stderr_text = String::from_utf8_lossy(&stderr_bytes);
             return Err(format!(
                 "ffmpeg exited with {status}: {}",
@@ -497,12 +597,19 @@ pub fn export_video_with_ffmpeg(
         }
 
         if let Err(WriteFailure::Pipe(pipe_err)) = write_result {
-            let _ = std::fs::remove_file(output_path);
             return Err(pipe_err);
         }
 
-        Ok(output_path.to_path_buf())
-    })
+        Ok(())
+    });
+
+    // All ffmpeg pipes and child handles are closed before finalizing or cleaning staging.
+    encode_result?;
+    crate::security::reject_existing_symlink_or_dir(&abs_output)?;
+    std::fs::rename(staging_guard.path(), &abs_output)
+        .map_err(|err| format!("failed to finalize exported video: {err}"))?;
+    staging_guard.disarm();
+    Ok(abs_output)
 }
 
 fn build_ffmpeg_command(
@@ -529,12 +636,23 @@ fn build_ffmpeg_command(
 
     match format {
         VideoFormat::Mp4 => {
-            cmd.args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ]);
         }
         VideoFormat::Gif => {
             cmd.args([
                 "-vf",
                 "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer",
+                "-f",
+                "gif",
             ]);
         }
     }
@@ -1178,7 +1296,7 @@ mod tests {
         .expect_err("oversized viewport must fail");
         assert!(huge_err.contains("exceed maximum"), "unexpected: {huge_err}");
 
-        // Mid-stream decode error must kill/reap ffmpeg, surface decode error, and remove output.
+        // Mid-stream decode error must kill/reap ffmpeg, clean staging, and preserve pre-existing files.
         let mut corrupt_trace = trace;
         corrupt_trace.frames[1].png_base64 = "!!!not-base64!!!".into();
         let corrupt_out = dir.path().join("corrupt.mp4");
@@ -1190,7 +1308,146 @@ mod tests {
         );
         assert!(
             !corrupt_out.exists(),
-            "truncated output file must be removed on mid-stream decode failure"
+            "output file must not be created on mid-stream decode failure"
+        );
+
+        let preserved_out = dir.path().join("existing-valid.mp4");
+        std::fs::write(&preserved_out, b"existing-valid-video").expect("seed existing file");
+        let preserve_err =
+            export_video_with_ffmpeg(&corrupt_trace, &preserved_out, VideoFormat::Mp4, false)
+                .expect_err("corrupt export over existing file must fail");
+        assert!(preserve_err.contains("invalid base64 in frame #2"));
+        assert_eq!(
+            std::fs::read(&preserved_out).expect("read preserved"),
+            b"existing-valid-video",
+            "failed export must leave pre-existing target file untouched"
+        );
+
+        let leftover_staging: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read export dir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(".draki-export-tmp-"))
+            .collect();
+        assert!(
+            leftover_staging.is_empty(),
+            "leftover staging files after ffmpeg errors: {leftover_staging:?}"
+        );
+    }
+
+    #[test]
+    fn build_ffmpeg_command_pins_explicit_muxer_formats() {
+        let mp4_cmd = build_ffmpeg_command(64, 48, 15, Path::new("/tmp/frame_%03d.png"), VideoFormat::Mp4);
+        let mp4_args: Vec<String> = mp4_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            mp4_args.windows(2).any(|w| w == ["-f", "mp4"]),
+            "expected explicit -f mp4 muxer in args: {mp4_args:?}"
+        );
+
+        let gif_cmd = build_ffmpeg_command(64, 48, 15, Path::new("/tmp/stream.m3u8"), VideoFormat::Gif);
+        let gif_args: Vec<String> = gif_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            gif_args.windows(2).any(|w| w == ["-f", "gif"]),
+            "expected explicit -f gif muxer in args: {gif_args:?}"
+        );
+    }
+
+    #[test]
+    fn export_video_rejects_option_injection_control_chars_dirs_and_symlinks() {
+        let dir = TempDirGuard::new("ffmpeg-path-guard");
+        let empty_trace = DrakiTraceBundle {
+            version: TRACE_BUNDLE_VERSION,
+            engine: "iced".into(),
+            app_title: "Guard".into(),
+            fps: 10,
+            duration_ms: 0,
+            viewport: (0, 0),
+            events: Vec::new(),
+            actions: Vec::new(),
+            frames: Vec::new(),
+        };
+
+        let bad_cases: &[(PathBuf, &str)] = &[
+            (PathBuf::from("-y.mp4"), "must not start with '-'"),
+            (PathBuf::from(" -loglevel.mp4"), "must not start with '-'"),
+            (dir.path().join("-flag.mp4"), "must not start with '-'"),
+            (dir.path().join("-dir").join("out.mp4"), "must not start with '-'"),
+            (dir.path().join("bad\0name.mp4"), "control characters"),
+            (dir.path().join("bad\nname.mp4"), "control characters"),
+            (dir.path().to_path_buf(), "not a directory"),
+        ];
+        for (bad, expected_substr) in bad_cases {
+            let err = export_video_with_ffmpeg(&empty_trace, bad, VideoFormat::Mp4, false)
+                .expect_err("unsafe output path must be rejected before spawning ffmpeg");
+            assert!(
+                err.contains(expected_substr),
+                "expected {expected_substr:?} for {bad:?}, got: {err}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("symlink.mp4");
+            std::os::unix::fs::symlink(dir.path().join("target.mp4"), &link)
+                .expect("create symlink");
+            let err = export_video_with_ffmpeg(&empty_trace, &link, VideoFormat::Mp4, false)
+                .expect_err("symlink output must be rejected");
+            assert!(err.contains("must not be a symlink"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn ffmpeg_probe_cache_deduplicates_async_probes_and_recovers_from_spawn_failure() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, mpsc};
+
+        let cache = Arc::new(FfmpegProbeCache::new());
+        assert_eq!(cache.cached(), None);
+
+        // Simulated transient spawn failure resets in_flight so a retry can begin.
+        assert!(cache.try_begin_probe());
+        assert!(!cache.try_begin_probe(), "concurrent probe while in-flight must deduplicate");
+        cache.abort_probe();
+        assert_eq!(cache.cached(), None);
+
+        // Retry succeeds and deduplicates a second concurrent warm call.
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+
+        assert!(cache.try_begin_probe());
+        assert!(!cache.try_begin_probe(), "second caller must not spawn duplicate probe");
+
+        let worker_cache = Arc::clone(&cache);
+        let worker_calls = Arc::clone(&probe_calls);
+        let handle = std::thread::spawn(move || {
+            worker_calls.fetch_add(1, Ordering::SeqCst);
+            started_tx.send(()).expect("signal probe started");
+            release_rx.recv().expect("wait for release");
+            worker_cache.finish_probe(true);
+            done_tx.send(()).expect("signal probe finished");
+        });
+
+        started_rx.recv().expect("probe thread entered");
+        assert_eq!(cache.cached(), None, "cache stays None until probe finishes");
+        assert!(!cache.try_begin_probe(), "probe still deduplicated while running");
+
+        release_tx.send(()).expect("release probe");
+        done_rx.recv().expect("probe completed");
+        handle.join().expect("join probe thread");
+
+        assert_eq!(cache.cached(), Some(true));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !cache.try_begin_probe(),
+            "completed cache must never start another probe"
         );
     }
 
