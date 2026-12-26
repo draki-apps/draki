@@ -1,0 +1,1553 @@
+//! Native application menu bar and context menu plugin for Draki applications.
+
+mod accelerator;
+mod backend;
+mod config;
+mod error;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
+mod payload;
+
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use draki_runtime::{
+    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, SystemEvent, TargetPlatform,
+    WindowHandleRef,
+};
+use serde::{Deserialize, Serialize};
+
+pub use accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers};
+pub use backend::{
+    ChannelMenuEventSource, ContextMenuPopupRecord, CreatedMenu, InMemoryItemKind,
+    InMemoryItemState, InMemoryMenuBackend, MenuBackend, MenuEventSource, MenuHandle,
+};
+pub use config::{ContextMenuConfig, MenuBarConfig, MenuConfig, MenuItem, PredefinedMenuItem};
+pub use error::MenuError;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::NativeMenuBackend;
+
+/// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
+pub const PLUGIN_NAME: &str = "menu";
+
+/// High-level events emitted when a user interacts with a menu bar or context menu.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MenuEvent {
+    ItemClicked {
+        id: String,
+    },
+    CheckToggled {
+        id: String,
+        checked: bool,
+    },
+    ContextMenuOpened {
+        id: String,
+        x: Option<f32>,
+        y: Option<f32>,
+    },
+}
+
+impl MenuEvent {
+    pub const fn event_kind(&self) -> &'static str {
+        match self {
+            Self::ItemClicked { .. } => "item_clicked",
+            Self::CheckToggled { .. } => "check_toggled",
+            Self::ContextMenuOpened { .. } => "context_menu_opened",
+        }
+    }
+}
+
+/// Observer notified whenever a menu interaction occurs.
+pub trait MenuEventListener: Send + Sync {
+    fn on_menu_event(&self, event: &MenuEvent);
+}
+
+/// Null Object implementation of [`MenuEventListener`] discarding all events.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DummyMenuEventListener;
+
+impl MenuEventListener for DummyMenuEventListener {
+    fn on_menu_event(&self, _event: &MenuEvent) {}
+}
+
+struct MenuEventPump {
+    stop_tx: Option<flume::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl MenuEventPump {
+    fn start(
+        source: Box<dyn MenuEventSource>,
+        handle: AppHandle,
+        listener: Arc<dyn MenuEventListener>,
+    ) -> Result<Self, MenuError> {
+        let (stop_tx, stop_rx) = flume::bounded::<()>(1);
+        let worker = std::thread::Builder::new()
+            .name("draki-menu-pump".to_string())
+            .spawn(move || {
+                while let Some(event) = source.wait_event(&stop_rx) {
+                    listener.on_menu_event(&event);
+                    let payload =
+                        serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                    let _ = handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
+                }
+            })
+            .map_err(|err| MenuError::BackendFailed(err.to_string()))?;
+
+        Ok(Self {
+            stop_tx: Some(stop_tx),
+            worker: Some(worker),
+        })
+    }
+
+    fn stop(&mut self) {
+        if let Some(stop_tx) = self.stop_tx.take() {
+            let _ = stop_tx.try_send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for MenuEventPump {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct ActiveMenu {
+    // Field order matters: stop the background pump before destroying the native menu handle.
+    pump: MenuEventPump,
+    handle: Box<dyn MenuHandle>,
+}
+
+/// Draki plugin managing native application menu bars, context menus, and runtime updates.
+pub struct MenuPlugin {
+    config: MenuConfig,
+    backend: Box<dyn MenuBackend>,
+    listener: Arc<dyn MenuEventListener>,
+    active: Option<ActiveMenu>,
+}
+
+impl MenuPlugin {
+    /// Creates a menu plugin backed by the native desktop [`NativeMenuBackend`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(config: MenuConfig) -> Result<Self, MenuError> {
+        Self::with_backend(config, Box::new(NativeMenuBackend::new()))
+    }
+
+    /// Creates a menu plugin backed by a custom [`MenuBackend`] (such as [`InMemoryMenuBackend`]).
+    pub fn with_backend(
+        config: MenuConfig,
+        backend: Box<dyn MenuBackend>,
+    ) -> Result<Self, MenuError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            backend,
+            listener: Arc::new(DummyMenuEventListener),
+            active: None,
+        })
+    }
+
+    /// Registers a [`MenuEventListener`] to observe menu events alongside [`AppHandle`].
+    pub fn with_listener(mut self, listener: Arc<dyn MenuEventListener>) -> Self {
+        self.listener = listener;
+        self
+    }
+
+    pub fn config(&self) -> &MenuConfig {
+        &self.config
+    }
+
+    /// Enables or disables a menu item or submenu by ID.
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MenuError> {
+        let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        active.handle.set_enabled(id, enabled)
+    }
+
+    /// Updates the checked state of a [`MenuItem::Check`] entry by ID.
+    pub fn set_checked(&mut self, id: &str, checked: bool) -> Result<(), MenuError> {
+        let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        active.handle.set_checked(id, checked)
+    }
+
+    /// Updates the visible label of a menu item or submenu by ID.
+    pub fn set_label(&mut self, id: &str, label: &str) -> Result<(), MenuError> {
+        if label.trim().is_empty() {
+            return Err(MenuError::EmptyLabel { id: id.to_string() });
+        }
+        let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        active.handle.set_label(id, label)
+    }
+
+    /// Pops up a registered context menu at an optional logical `(x, y)` coordinate.
+    pub fn popup_context_menu(
+        &mut self,
+        menu_id: &str,
+        position: Option<(f32, f32)>,
+    ) -> Result<(), MenuError> {
+        payload::validate_finite_position("popup", position)?;
+        let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        active.handle.popup_context_menu(menu_id, position)
+    }
+
+    /// Triggers a menu action item or toggles a check item by ID through the active backend.
+    pub fn trigger_item(&mut self, id: &str) -> Result<bool, MenuError> {
+        let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        active.handle.trigger_item(id)
+    }
+
+    fn teardown(&mut self) {
+        if let Some(mut active) = self.active.take() {
+            active.pump.stop();
+        }
+    }
+}
+
+impl Drop for MenuPlugin {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+impl DrakiPlugin for MenuPlugin {
+    fn name(&self) -> &'static str {
+        PLUGIN_NAME
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        if self.active.is_some() {
+            return Ok(());
+        }
+        let created = self
+            .backend
+            .create(&self.config)
+            .map_err(|err| PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                message: err.to_string(),
+            })?;
+
+        let pump = MenuEventPump::start(
+            created.event_source,
+            ctx.handle().clone(),
+            Arc::clone(&self.listener),
+        )
+        .map_err(|err| PluginError::InitFailed {
+            plugin: PLUGIN_NAME,
+            message: err.to_string(),
+        })?;
+
+        self.active = Some(ActiveMenu {
+            pump,
+            handle: created.handle,
+        });
+        Ok(())
+    }
+
+    fn on_window_ready(
+        &mut self,
+        _ctx: &BootContext,
+        window: &WindowHandleRef<'_>,
+    ) -> Result<(), PluginError> {
+        if let Some(active) = &mut self.active {
+            active
+                .handle
+                .attach_window(window)
+                .map_err(|err| PluginError::OperationFailed {
+                    plugin: PLUGIN_NAME,
+                    message: err.to_string(),
+                })?;
+        }
+        Ok(())
+    }
+
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let SystemEvent::Plugin(plugin_event) = event else {
+            return;
+        };
+        if plugin_event.plugin != PLUGIN_NAME {
+            return;
+        }
+
+        let outcome = match plugin_event.kind.as_str() {
+            "popup" => payload::parse_popup_payload(&plugin_event.payload)
+                .and_then(|(id, pos)| self.popup_context_menu(&id, pos)),
+            "set_enabled" => payload::parse_bool_mutation_payload(
+                payload::BoolMutationKind::Enabled,
+                &plugin_event.payload,
+            )
+            .and_then(|(id, enabled)| self.set_enabled(&id, enabled)),
+            "set_checked" => payload::parse_bool_mutation_payload(
+                payload::BoolMutationKind::Checked,
+                &plugin_event.payload,
+            )
+            .and_then(|(id, checked)| self.set_checked(&id, checked)),
+            "set_label" => payload::parse_label_payload(&plugin_event.payload)
+                .and_then(|(id, label)| self.set_label(&id, &label)),
+            "trigger" => payload::parse_id_payload("trigger", &plugin_event.payload)
+                .and_then(|id| self.trigger_item(&id).map(|_| ())),
+            _ => return,
+        };
+
+        if let Err(err) = outcome {
+            let payload = serde_json::json!({
+                "kind": plugin_event.kind,
+                "error": err.to_string(),
+            })
+            .to_string();
+            let _ = ctx
+                .handle()
+                .emit_plugin_event(PLUGIN_NAME, "error", payload);
+        }
+    }
+
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        self.teardown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct RecordingMenuListener {
+        events: Arc<Mutex<Vec<MenuEvent>>>,
+        notify_tx: flume::Sender<()>,
+    }
+
+    impl MenuEventListener for RecordingMenuListener {
+        fn on_menu_event(&self, event: &MenuEvent) {
+            {
+                let mut guard = self
+                    .events
+                    .lock()
+                    .expect("recorded menu events mutex poisoned");
+                guard.push(event.clone());
+            }
+            self.notify_tx
+                .send(())
+                .expect("menu listener notify channel unexpectedly closed");
+        }
+    }
+
+    struct OrderingHandle {
+        dropped: Arc<AtomicBool>,
+        drop_log: Arc<Mutex<Vec<&'static str>>>,
+        fail_attach: Option<String>,
+    }
+
+    impl Drop for OrderingHandle {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+            let mut guard = self.drop_log.lock().expect("drop log mutex poisoned");
+            guard.push("handle_dropped");
+        }
+    }
+
+    impl MenuHandle for OrderingHandle {
+        fn attach_window(&mut self, _window: &WindowHandleRef<'_>) -> Result<(), MenuError> {
+            if let Some(msg) = &self.fail_attach {
+                return Err(MenuError::BackendFailed(msg.clone()));
+            }
+            Ok(())
+        }
+        fn set_enabled(&mut self, _id: &str, _enabled: bool) -> Result<(), MenuError> {
+            Ok(())
+        }
+        fn set_checked(&mut self, _id: &str, _checked: bool) -> Result<(), MenuError> {
+            Ok(())
+        }
+        fn set_label(&mut self, _id: &str, _label: &str) -> Result<(), MenuError> {
+            Ok(())
+        }
+        fn popup_context_menu(
+            &mut self,
+            _menu_id: &str,
+            _position: Option<(f32, f32)>,
+        ) -> Result<(), MenuError> {
+            Ok(())
+        }
+        fn trigger_item(&mut self, _id: &str) -> Result<bool, MenuError> {
+            Ok(true)
+        }
+    }
+
+    struct OrderingEventSource {
+        inner: ChannelMenuEventSource,
+        drop_log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Drop for OrderingEventSource {
+        fn drop(&mut self) {
+            let mut guard = self.drop_log.lock().expect("drop log mutex poisoned");
+            guard.push("pump_stopped");
+        }
+    }
+
+    impl MenuEventSource for OrderingEventSource {
+        fn wait_event(&self, stop_rx: &flume::Receiver<()>) -> Option<MenuEvent> {
+            self.inner.wait_event(stop_rx)
+        }
+    }
+
+    struct OrderingBackend {
+        rx: Mutex<Option<flume::Receiver<MenuEvent>>>,
+        dropped: Arc<AtomicBool>,
+        drop_log: Arc<Mutex<Vec<&'static str>>>,
+        fail_create: Option<String>,
+        fail_attach: Option<String>,
+    }
+
+    impl OrderingBackend {
+        fn new(rx: flume::Receiver<MenuEvent>) -> Self {
+            Self {
+                rx: Mutex::new(Some(rx)),
+                dropped: Arc::new(AtomicBool::new(false)),
+                drop_log: Arc::new(Mutex::new(Vec::new())),
+                fail_create: None,
+                fail_attach: None,
+            }
+        }
+    }
+
+    impl MenuBackend for OrderingBackend {
+        fn create(&self, config: &MenuConfig) -> Result<CreatedMenu, MenuError> {
+            if let Some(msg) = &self.fail_create {
+                return Err(MenuError::BackendFailed(msg.clone()));
+            }
+            config.validate()?;
+            let rx = {
+                let mut guard = self.rx.lock().expect("ordering backend rx mutex poisoned");
+                guard
+                    .take()
+                    .ok_or_else(|| MenuError::BackendFailed("already created".to_string()))?
+            };
+            Ok(CreatedMenu {
+                handle: Box::new(OrderingHandle {
+                    dropped: Arc::clone(&self.dropped),
+                    drop_log: Arc::clone(&self.drop_log),
+                    fail_attach: self.fail_attach.clone(),
+                }),
+                event_source: Box::new(OrderingEventSource {
+                    inner: ChannelMenuEventSource::new(rx),
+                    drop_log: Arc::clone(&self.drop_log),
+                }),
+            })
+        }
+    }
+
+    fn sample_menu_config() -> MenuConfig {
+        MenuConfig::new()
+            .with_menu_bar(MenuBarConfig::new(vec![
+                MenuItem::Submenu {
+                    id: "file".to_string(),
+                    label: "File".to_string(),
+                    enabled: true,
+                    items: vec![
+                        MenuItem::Action {
+                            id: "file.save".to_string(),
+                            label: "Save".to_string(),
+                            accelerator: Some("CmdOrCtrl+S".to_string()),
+                            enabled: true,
+                        },
+                        MenuItem::Check {
+                            id: "view.wrap".to_string(),
+                            label: "Word Wrap".to_string(),
+                            accelerator: Some("Alt+Z".to_string()),
+                            enabled: true,
+                            checked: false,
+                        },
+                        MenuItem::Separator,
+                        MenuItem::Predefined(PredefinedMenuItem::Quit),
+                    ],
+                },
+                MenuItem::Submenu {
+                    id: "edit".to_string(),
+                    label: "Edit".to_string(),
+                    enabled: true,
+                    items: vec![
+                        MenuItem::Predefined(PredefinedMenuItem::Undo),
+                        MenuItem::Predefined(PredefinedMenuItem::Redo),
+                        MenuItem::Separator,
+                        MenuItem::Predefined(PredefinedMenuItem::Cut),
+                        MenuItem::Predefined(PredefinedMenuItem::Copy),
+                        MenuItem::Predefined(PredefinedMenuItem::Paste),
+                        MenuItem::Predefined(PredefinedMenuItem::SelectAll),
+                    ],
+                },
+            ]))
+            .with_context_menu(ContextMenuConfig::new(
+                "editor-context",
+                vec![
+                    MenuItem::Action {
+                        id: "ctx.format".to_string(),
+                        label: "Format Document".to_string(),
+                        accelerator: Some("Ctrl+Shift+P".to_string()),
+                        enabled: true,
+                    },
+                    MenuItem::Check {
+                        id: "ctx.pin".to_string(),
+                        label: "Pin Tab".to_string(),
+                        accelerator: None,
+                        enabled: true,
+                        checked: true,
+                    },
+                ],
+            ))
+    }
+
+    #[test]
+    fn accelerator_parser_handles_cross_platform_modifiers_keys_and_strict_rejections() {
+        let mac = Accelerator::parse_for_platform("CmdOrCtrl+S", TargetPlatform::Macos)
+            .expect("CmdOrCtrl+S must parse on macOS");
+        assert_eq!(
+            mac,
+            Accelerator::new(AcceleratorModifiers::META, AcceleratorKey::KeyS)
+        );
+        assert_eq!(mac.to_string(), "Meta+S");
+
+        for platform in [
+            TargetPlatform::Linux,
+            TargetPlatform::Windows,
+            TargetPlatform::Wasm,
+        ] {
+            let parsed = Accelerator::parse_for_platform("CmdOrCtrl+Shift+P", platform)
+                .expect("CmdOrCtrl+Shift+P must parse on non-macOS");
+            assert_eq!(
+                parsed,
+                Accelerator::new(
+                    AcceleratorModifiers::CONTROL.union(AcceleratorModifiers::SHIFT),
+                    AcceleratorKey::KeyP,
+                )
+            );
+            assert_eq!(parsed.to_string(), "Ctrl+Shift+P");
+        }
+
+        let cases = [
+            (
+                "Alt+F4",
+                AcceleratorModifiers::ALT,
+                AcceleratorKey::F4,
+                "Alt+F4",
+            ),
+            (
+                "Meta+K",
+                AcceleratorModifiers::META,
+                AcceleratorKey::KeyK,
+                "Meta+K",
+            ),
+            ("F1", AcceleratorModifiers::NONE, AcceleratorKey::F1, "F1"),
+            (
+                "F12",
+                AcceleratorModifiers::NONE,
+                AcceleratorKey::F12,
+                "F12",
+            ),
+            (
+                "Control+Option+Shift+Super+Enter",
+                AcceleratorModifiers::META
+                    .union(AcceleratorModifiers::CONTROL)
+                    .union(AcceleratorModifiers::ALT)
+                    .union(AcceleratorModifiers::SHIFT),
+                AcceleratorKey::Enter,
+                "Meta+Ctrl+Alt+Shift+Enter",
+            ),
+            (
+                "Ctrl+Comma",
+                AcceleratorModifiers::CONTROL,
+                AcceleratorKey::Comma,
+                "Ctrl+Comma",
+            ),
+            (
+                "Alt+ArrowUp",
+                AcceleratorModifiers::ALT,
+                AcceleratorKey::ArrowUp,
+                "Alt+ArrowUp",
+            ),
+        ];
+        for (input, mods, key, display) in cases {
+            let parsed = Accelerator::parse_for_platform(input, TargetPlatform::Linux)
+                .unwrap_or_else(|err| panic!("failed to parse `{input}`: {err}"));
+            assert_eq!(parsed.modifiers(), mods);
+            assert_eq!(parsed.key(), key);
+            assert_eq!(parsed.to_string(), display);
+            assert_eq!(
+                Accelerator::parse_for_platform(&parsed.to_string(), TargetPlatform::Linux)
+                    .unwrap(),
+                parsed
+            );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use muda::accelerator::{Code, Modifiers};
+            let muda_cases = [
+                (
+                    "Ctrl+Shift+P",
+                    TargetPlatform::Linux,
+                    Modifiers::CONTROL | Modifiers::SHIFT,
+                    Code::KeyP,
+                ),
+                ("Alt+F4", TargetPlatform::Windows, Modifiers::ALT, Code::F4),
+                (
+                    "CmdOrCtrl+S",
+                    TargetPlatform::Macos,
+                    Modifiers::META,
+                    Code::KeyS,
+                ),
+                ("F12", TargetPlatform::Linux, Modifiers::empty(), Code::F12),
+            ];
+            for (raw, platform, expected_mods, expected_code) in muda_cases {
+                let muda_acc = Accelerator::parse_for_platform(raw, platform)
+                    .unwrap()
+                    .to_muda_accelerator();
+                assert_eq!(muda_acc.modifiers(), expected_mods, "modifiers for `{raw}`");
+                assert_eq!(muda_acc.key(), expected_code, "key for `{raw}`");
+            }
+        }
+
+        assert!(matches!(
+            Accelerator::parse_for_platform("   ", TargetPlatform::Macos),
+            Err(MenuError::EmptyAccelerator)
+        ));
+
+        let invalid = [
+            ("Ctrl+Shift", TargetPlatform::Macos, "non-modifier main key"),
+            (
+                "Ctrl+Control+S",
+                TargetPlatform::Macos,
+                "duplicate modifier",
+            ),
+            (
+                "CmdOrCtrl+Cmd+S",
+                TargetPlatform::Macos,
+                "duplicate modifier",
+            ),
+            (
+                "CmdOrCtrl+Ctrl+S",
+                TargetPlatform::Linux,
+                "duplicate modifier",
+            ),
+            ("Ctrl+S+Shift", TargetPlatform::Macos, "before the main key"),
+            ("Ctrl+A+B", TargetPlatform::Macos, "multiple main keys"),
+            ("Ctrl++S", TargetPlatform::Macos, "empty token"),
+            ("+S", TargetPlatform::Macos, "empty token"),
+            ("Ctrl+S+", TargetPlatform::Macos, "empty token"),
+            (
+                "Ctrl+HyperKey",
+                TargetPlatform::Macos,
+                "unrecognized modifier or key",
+            ),
+        ];
+        for (input, platform, expected) in invalid {
+            let err = Accelerator::parse_for_platform(input, platform)
+                .expect_err(&format!("`{input}` must be rejected"));
+            assert!(
+                matches!(
+                    err,
+                    MenuError::InvalidAccelerator { input: ref actual, ref reason }
+                        if actual == input && reason.contains(expected)
+                ),
+                "unexpected error for `{input}`: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_validation_and_serde_roundtrip_enforce_all_invariants() {
+        let valid = sample_menu_config();
+        valid.validate().expect("sample menu config must validate");
+
+        let json = serde_json::to_string(&valid).expect("MenuConfig must serialize");
+        let roundtripped: MenuConfig =
+            serde_json::from_str(&json).expect("MenuConfig must deserialize");
+        assert_eq!(roundtripped, valid);
+        roundtripped.validate().unwrap();
+
+        let all_predefined = MenuBarConfig::new(vec![
+            MenuItem::Predefined(PredefinedMenuItem::Copy),
+            MenuItem::Predefined(PredefinedMenuItem::Cut),
+            MenuItem::Predefined(PredefinedMenuItem::Paste),
+            MenuItem::Predefined(PredefinedMenuItem::SelectAll),
+            MenuItem::Predefined(PredefinedMenuItem::Undo),
+            MenuItem::Predefined(PredefinedMenuItem::Redo),
+            MenuItem::Predefined(PredefinedMenuItem::Minimize),
+            MenuItem::Predefined(PredefinedMenuItem::Maximize),
+            MenuItem::Predefined(PredefinedMenuItem::CloseWindow),
+            MenuItem::Predefined(PredefinedMenuItem::Quit),
+            MenuItem::Predefined(PredefinedMenuItem::About),
+            MenuItem::Predefined(PredefinedMenuItem::Hide),
+            MenuItem::Predefined(PredefinedMenuItem::HideOthers),
+            MenuItem::Predefined(PredefinedMenuItem::ShowAll),
+        ]);
+        let predefined_cfg = MenuConfig::new().with_menu_bar(all_predefined);
+        let predefined_json = serde_json::to_string(&predefined_cfg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MenuConfig>(&predefined_json).unwrap(),
+            predefined_cfg
+        );
+
+        assert!(matches!(
+            MenuConfig::new()
+                .with_context_menu(ContextMenuConfig::new("  ", vec![]))
+                .validate(),
+            Err(MenuError::EmptyMenuId)
+        ));
+
+        assert!(matches!(
+            MenuConfig::new()
+                .with_context_menu(ContextMenuConfig::new("ctx", vec![]))
+                .with_context_menu(ContextMenuConfig::new("ctx", vec![]))
+                .validate(),
+            Err(MenuError::DuplicateMenuId { ref id }) if id == "ctx"
+        ));
+
+        assert!(matches!(
+            MenuConfig::new()
+                .with_menu_bar(MenuBarConfig::new(vec![MenuItem::Action {
+                    id: "  ".to_string(),
+                    label: "Open".to_string(),
+                    accelerator: None,
+                    enabled: true,
+                }]))
+                .validate(),
+            Err(MenuError::EmptyItemId)
+        ));
+
+        assert!(matches!(
+            MenuConfig::new()
+                .with_menu_bar(MenuBarConfig::new(vec![MenuItem::Action {
+                    id: "open".to_string(),
+                    label: "   ".to_string(),
+                    accelerator: None,
+                    enabled: true,
+                }]))
+                .validate(),
+            Err(MenuError::EmptyLabel { ref id }) if id == "open"
+        ));
+
+        assert!(matches!(
+            MenuConfig::new()
+                .with_menu_bar(MenuBarConfig::new(vec![MenuItem::Submenu {
+                    id: "file".to_string(),
+                    label: "File".to_string(),
+                    enabled: true,
+                    items: vec![MenuItem::Action {
+                        id: "dup".to_string(),
+                        label: "Save".to_string(),
+                        accelerator: None,
+                        enabled: true,
+                    }],
+                }]))
+                .with_context_menu(ContextMenuConfig::new(
+                    "ctx",
+                    vec![MenuItem::Check {
+                        id: "dup".to_string(),
+                        label: "Duplicate in Context".to_string(),
+                        accelerator: None,
+                        enabled: true,
+                        checked: false,
+                    }],
+                ))
+                .validate(),
+            Err(MenuError::DuplicateItemId { ref id }) if id == "dup"
+        ));
+
+        assert!(matches!(
+            MenuConfig::new()
+                .with_menu_bar(MenuBarConfig::new(vec![MenuItem::Check {
+                    id: "bad-accel".to_string(),
+                    label: "Bad Accel".to_string(),
+                    accelerator: Some("Ctrl+UnknownKey".to_string()),
+                    enabled: true,
+                    checked: false,
+                }]))
+                .validate(),
+            Err(MenuError::InvalidAccelerator { ref input, ref reason })
+                if input == "Ctrl+UnknownKey" && reason.contains("unrecognized modifier or key")
+        ));
+
+        // Constructing MenuPlugin with invalid config fails immediately without creating backend.
+        let uncalled_backend = InMemoryMenuBackend::new();
+        let invalid_cfg = MenuConfig::new().with_context_menu(ContextMenuConfig::new(" ", vec![]));
+        assert!(matches!(
+            MenuPlugin::with_backend(invalid_cfg, Box::new(uncalled_backend.clone())),
+            Err(MenuError::EmptyMenuId)
+        ));
+        assert_eq!(uncalled_backend.create_count(), 0);
+
+        // Verify helper indexers collect clickable items and initial check states accurately.
+        assert_eq!(
+            valid.collect_clickable_item_ids(),
+            std::collections::HashSet::from([
+                "file.save".to_string(),
+                "view.wrap".to_string(),
+                "ctx.format".to_string(),
+                "ctx.pin".to_string(),
+            ])
+        );
+        assert_eq!(
+            valid.collect_check_item_states(),
+            std::collections::HashMap::from([
+                ("view.wrap".to_string(), false),
+                ("ctx.pin".to_string(), true),
+            ])
+        );
+    }
+
+    #[test]
+    fn bdd_in_memory_lifecycle_mutations_events_and_plugin_event_bus_work_end_to_end() {
+        let backend = InMemoryMenuBackend::new();
+        assert!(matches!(
+            backend.trigger_item("file.save"),
+            Err(MenuError::NotInitialized)
+        ));
+
+        let (seen_tx, seen_rx) = flume::bounded(16);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+
+        let mut plugin = MenuPlugin::with_backend(sample_menu_config(), Box::new(backend.clone()))
+            .expect("valid config must construct plugin")
+            .with_listener(Arc::new(RecordingMenuListener {
+                events: Arc::clone(&recorded),
+                notify_tx: seen_tx,
+            }));
+
+        assert!(matches!(
+            plugin.set_enabled("file.save", false),
+            Err(MenuError::NotInitialized)
+        ));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MenuApp",
+            "dev.draki.menu",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            32,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+        assert_eq!(backend.create_count(), 1);
+        assert!(backend.is_active());
+
+        host.notify_window_ready(&WindowHandleRef::headless("main"))
+            .unwrap();
+        assert_eq!(backend.attached_windows(), vec!["main".to_string()]);
+
+        // Trigger action, check, unknown, and submenu items via headless backend.
+        assert!(backend.trigger_item("file.save").unwrap());
+        assert!(backend.trigger_item("view.wrap").unwrap());
+        assert!(matches!(
+            backend.trigger_item("missing.item"),
+            Err(MenuError::ItemNotFound { ref id }) if id == "missing.item"
+        ));
+        assert!(matches!(
+            backend.trigger_item("file"),
+            Err(MenuError::BackendFailed(ref msg)) if msg.contains("submenu `file`")
+        ));
+
+        // Mutate via SystemEvent::Plugin using both pluginEffect newline format and JSON format.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_enabled",
+            "file.save\nfalse",
+        )));
+        assert!(!backend.item_state("file.save").unwrap().enabled);
+        assert!(!backend.trigger_item("file.save").unwrap());
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_enabled",
+            r#"{"id":"file.save","enabled":true}"#,
+        )));
+        assert!(backend.item_state("file.save").unwrap().enabled);
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_checked",
+            "view.wrap\nfalse",
+        )));
+        assert_eq!(
+            backend.item_state("view.wrap").unwrap().checked,
+            Some(false)
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_checked",
+            r#"{"id":"ctx.pin","checked":false}"#,
+        )));
+        assert_eq!(backend.item_state("ctx.pin").unwrap().checked, Some(false));
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_label",
+            "file.save\nSave Changes",
+        )));
+        assert_eq!(
+            backend.item_state("file.save").unwrap().label,
+            "Save Changes"
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_label",
+            r#"{"id":"file.save","label":"Save Document"}"#,
+        )));
+        assert_eq!(
+            backend.item_state("file.save").unwrap().label,
+            "Save Document"
+        );
+
+        // Exercise all three popup wire encodings: plain id, 3-line pluginEffect id\nx\ny, and JSON.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "popup",
+            "editor-context",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "popup",
+            "editor-context\n64.0\n96.5",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "popup",
+            r#"{"id":"editor-context","x":120.5,"y":240.0}"#,
+        )));
+
+        // Outbound event kinds and unrelated plugins must not trigger feedback loops.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "item_clicked",
+            r#"{"kind":"item_clicked","id":"file.save"}"#,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "other-plugin",
+            "popup",
+            "editor-context",
+        )));
+
+        let expected_events = vec![
+            MenuEvent::ItemClicked {
+                id: "file.save".to_string(),
+            },
+            MenuEvent::CheckToggled {
+                id: "view.wrap".to_string(),
+                checked: true,
+            },
+            MenuEvent::ContextMenuOpened {
+                id: "editor-context".to_string(),
+                x: None,
+                y: None,
+            },
+            MenuEvent::ContextMenuOpened {
+                id: "editor-context".to_string(),
+                x: Some(64.0),
+                y: Some(96.5),
+            },
+            MenuEvent::ContextMenuOpened {
+                id: "editor-context".to_string(),
+                x: Some(120.5),
+                y: Some(240.0),
+            },
+        ];
+
+        for expected in &expected_events {
+            seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("menu event must reach listener");
+            let cmd = cmd_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("menu event must reach AppHandle");
+            match cmd {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, expected.event_kind());
+                    assert_eq!(
+                        serde_json::from_str::<MenuEvent>(&pe.payload).unwrap(),
+                        *expected
+                    );
+                }
+                other => panic!("expected AppCommand::Plugin, got {other:?}"),
+            }
+        }
+
+        // Invalid plugin commands emit structured `"error"` events with exact failure causes.
+        let invalid_dispatches = [
+            ("set_checked", "file.save\ntrue", "is not a check item"),
+            (
+                "popup",
+                "nonexistent-menu",
+                "context menu `nonexistent-menu` was not found",
+            ),
+            ("popup", "", "menu id must not be empty"),
+            ("popup", "editor-context\n10", "expected menu id"),
+            (
+                "popup",
+                "editor-context\nNaN\n10",
+                "coordinates must be finite",
+            ),
+            (
+                "popup",
+                r#"{"id":"editor-context","x":10}"#,
+                "x and y must both be finite numbers or both omitted",
+            ),
+            ("set_label", "file.save\n   ", "label must not be empty"),
+            (
+                "set_enabled",
+                "bad-payload-without-newline",
+                "expected `id\\n<enabled>` or JSON object",
+            ),
+            ("set_enabled", "file.save\nyes", "invalid boolean `yes`"),
+        ];
+        for (kind, payload, _) in &invalid_dispatches {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                *kind,
+                *payload,
+            )));
+        }
+
+        for (expected_kind, _, expected_msg) in &invalid_dispatches {
+            match cmd_rx.try_recv().expect("expected error event on bus") {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, "error");
+                    let body: serde_json::Value = serde_json::from_str(&pe.payload).unwrap();
+                    assert_eq!(body["kind"].as_str(), Some(*expected_kind));
+                    let msg = body["error"]
+                        .as_str()
+                        .expect("error field must be a string");
+                    assert!(
+                        msg.contains(expected_msg),
+                        "unexpected error for `{expected_kind}`: {msg}"
+                    );
+                }
+                other => panic!("expected error AppCommand::Plugin, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty),
+            "no stray commands should remain on bus"
+        );
+        assert_eq!(
+            seen_rx.try_recv(),
+            Err(flume::TryRecvError::Empty),
+            "no stray listener notifications should remain"
+        );
+
+        assert_eq!(
+            backend.popup_history(),
+            vec![
+                ContextMenuPopupRecord {
+                    menu_id: "editor-context".to_string(),
+                    position: None,
+                },
+                ContextMenuPopupRecord {
+                    menu_id: "editor-context".to_string(),
+                    position: Some((64.0, 96.5)),
+                },
+                ContextMenuPopupRecord {
+                    menu_id: "editor-context".to_string(),
+                    position: Some((120.5, 240.0)),
+                },
+            ]
+        );
+        assert_eq!(
+            *recorded
+                .lock()
+                .expect("recorded menu events mutex poisoned"),
+            expected_events
+        );
+
+        drop(host);
+        assert!(
+            !backend.is_active(),
+            "dropping AppLifecycle must tear down active menu handle"
+        );
+    }
+
+    #[test]
+    fn enforces_desktop_targets_boot_errors_and_raii_drop_stops_pump_before_handle() {
+        let wasm_plugin =
+            MenuPlugin::with_backend(sample_menu_config(), Box::new(InMemoryMenuBackend::new()))
+                .unwrap();
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebMenu",
+            "dev.draki.webmenu",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            8,
+        );
+        assert!(matches!(
+            wasm_host.register_plugin(wasm_plugin),
+            Err(PluginError::UnsupportedPlatform {
+                plugin: PLUGIN_NAME,
+                target: TargetPlatform::Wasm,
+            })
+        ));
+
+        let (_, rx_fail) = flume::bounded(1);
+        let mut failing = OrderingBackend::new(rx_fail);
+        failing.fail_create = Some("native menu unavailable".to_string());
+        let fail_plugin =
+            MenuPlugin::with_backend(sample_menu_config(), Box::new(failing)).unwrap();
+        let mut fail_host = AppLifecycle::with_target_and_capacity(
+            "FailMenu",
+            "dev.draki.failmenu",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            8,
+        );
+        fail_host.register_plugin(fail_plugin).unwrap();
+        let boot_err = fail_host
+            .boot()
+            .expect_err("backend creation error must fail boot");
+        assert!(matches!(
+            boot_err,
+            PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                ref message,
+            } if message.contains("native menu unavailable")
+        ));
+
+        // Direct drop of MenuPlugin without explicit on_shutdown stops pump BEFORE handle drops.
+        let (_tx, rx) = flume::bounded(1);
+        let backend = OrderingBackend::new(rx);
+        let dropped = Arc::clone(&backend.dropped);
+        let drop_log = Arc::clone(&backend.drop_log);
+        let mut direct_plugin =
+            MenuPlugin::with_backend(sample_menu_config(), Box::new(backend)).unwrap();
+
+        let mut lifecycle = AppLifecycle::with_target_and_capacity(
+            "DirectDrop",
+            "dev.draki.direct",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            4,
+        );
+        let booted_ctx = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&booted_ctx);
+        lifecycle.on_boot(move |ctx| {
+            let mut guard = slot.lock().expect("ctx mutex poisoned");
+            *guard = Some(ctx.clone());
+            Ok(())
+        });
+        lifecycle.boot().unwrap();
+        let ctx = {
+            let mut guard = booted_ctx.lock().expect("ctx mutex poisoned");
+            guard.take().unwrap()
+        };
+
+        direct_plugin.on_boot(&ctx).unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(direct_plugin);
+
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(
+            *drop_log.lock().expect("drop log mutex poisoned"),
+            vec!["pump_stopped", "handle_dropped"],
+            "event pump must stop completely before menu handle is dropped"
+        );
+
+        // Explicit on_shutdown also stops pump before dropping handle and marks plugin inactive,
+        // and on_window_ready propagates backend attach failures as PluginError::OperationFailed.
+        let (_tx2, rx2) = flume::bounded(1);
+        let mut shutdown_backend = OrderingBackend::new(rx2);
+        shutdown_backend.fail_attach = Some("hwnd rejected".to_string());
+        let shutdown_log = Arc::clone(&shutdown_backend.drop_log);
+        let mut shutdown_plugin =
+            MenuPlugin::with_backend(sample_menu_config(), Box::new(shutdown_backend)).unwrap();
+        shutdown_plugin.on_boot(&ctx).unwrap();
+        let attach_err = shutdown_plugin
+            .on_window_ready(&ctx, &WindowHandleRef::headless("win"))
+            .expect_err("attach_window failure must propagate");
+        assert!(matches!(
+            attach_err,
+            PluginError::OperationFailed {
+                plugin: PLUGIN_NAME,
+                ref message,
+            } if message.contains("hwnd rejected")
+        ));
+
+        shutdown_plugin.on_shutdown(&ctx);
+        assert_eq!(
+            *shutdown_log.lock().expect("drop log mutex poisoned"),
+            vec!["pump_stopped", "handle_dropped"]
+        );
+        assert!(matches!(
+            shutdown_plugin.set_enabled("file.save", true),
+            Err(MenuError::NotInitialized)
+        ));
+    }
+
+    #[test]
+    fn direct_plugin_mutation_methods_update_state_and_reject_invalid_targets() {
+        let backend = InMemoryMenuBackend::new();
+        let mut plugin =
+            MenuPlugin::with_backend(sample_menu_config(), Box::new(backend.clone())).unwrap();
+
+        let mut lifecycle = AppLifecycle::with_target_and_capacity(
+            "DirectMut",
+            "dev.draki.directmut",
+            EngineKind::Gpui,
+            TargetPlatform::Windows,
+            8,
+        );
+        let booted_ctx = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&booted_ctx);
+        lifecycle.on_boot(move |ctx| {
+            let mut guard = slot.lock().expect("ctx mutex poisoned");
+            *guard = Some(ctx.clone());
+            Ok(())
+        });
+        lifecycle.boot().unwrap();
+        let ctx = {
+            let mut guard = booted_ctx.lock().expect("ctx mutex poisoned");
+            guard.take().unwrap()
+        };
+
+        // Calling MenuPlugin::on_boot directly twice must be idempotent without re-creating backend.
+        plugin.on_boot(&ctx).unwrap();
+        plugin.on_boot(&ctx).unwrap();
+        assert_eq!(backend.create_count(), 1);
+        assert!(backend.is_active());
+
+        plugin.set_enabled("file", false).unwrap();
+        assert!(!backend.item_state("file").unwrap().enabled);
+
+        plugin.set_checked("view.wrap", true).unwrap();
+        assert_eq!(backend.item_state("view.wrap").unwrap().checked, Some(true));
+
+        plugin.set_label("view.wrap", "Soft Wrap").unwrap();
+        assert_eq!(backend.item_state("view.wrap").unwrap().label, "Soft Wrap");
+
+        plugin
+            .popup_context_menu("editor-context", Some((10.0, 20.0)))
+            .unwrap();
+        assert_eq!(
+            backend.popup_history(),
+            vec![ContextMenuPopupRecord {
+                menu_id: "editor-context".to_string(),
+                position: Some((10.0, 20.0)),
+            }]
+        );
+
+        assert!(matches!(
+            plugin.set_enabled("missing", true),
+            Err(MenuError::ItemNotFound { ref id }) if id == "missing"
+        ));
+        assert!(matches!(
+            plugin.set_checked("file.save", true),
+            Err(MenuError::ItemNotCheckable { ref id }) if id == "file.save"
+        ));
+        assert!(matches!(
+            plugin.set_label("file.save", "  "),
+            Err(MenuError::EmptyLabel { ref id }) if id == "file.save"
+        ));
+        assert!(matches!(
+            plugin.popup_context_menu("unknown", None),
+            Err(MenuError::ContextMenuNotFound { ref id }) if id == "unknown"
+        ));
+    }
+
+    #[test]
+    fn deserializes_typescript_serialize_menu_config_wire_format() {
+        let ts_json = r#"{
+            "menu_bar": {
+                "items": [
+                    {
+                        "kind": "submenu",
+                        "id": "file",
+                        "label": "File",
+                        "enabled": true,
+                        "items": [
+                            {
+                                "kind": "action",
+                                "id": "file.save",
+                                "label": "Save",
+                                "accelerator": "CmdOrCtrl+S",
+                                "enabled": true
+                            },
+                            {
+                                "kind": "check",
+                                "id": "view.wrap",
+                                "label": "Word Wrap",
+                                "accelerator": null,
+                                "enabled": true,
+                                "checked": true
+                            },
+                            { "kind": "separator" },
+                            { "kind": "predefined", "predefined": "quit" }
+                        ]
+                    }
+                ]
+            },
+            "context_menus": [
+                {
+                    "id": "editor-ctx",
+                    "items": [
+                        { "kind": "predefined", "predefined": "copy" },
+                        { "kind": "predefined", "predefined": "paste" }
+                    ]
+                }
+            ]
+        }"#;
+
+        let expected = MenuConfig::new()
+            .with_menu_bar(MenuBarConfig::new(vec![MenuItem::Submenu {
+                id: "file".to_string(),
+                label: "File".to_string(),
+                enabled: true,
+                items: vec![
+                    MenuItem::Action {
+                        id: "file.save".to_string(),
+                        label: "Save".to_string(),
+                        accelerator: Some("CmdOrCtrl+S".to_string()),
+                        enabled: true,
+                    },
+                    MenuItem::Check {
+                        id: "view.wrap".to_string(),
+                        label: "Word Wrap".to_string(),
+                        accelerator: None,
+                        enabled: true,
+                        checked: true,
+                    },
+                    MenuItem::Separator,
+                    MenuItem::Predefined(PredefinedMenuItem::Quit),
+                ],
+            }]))
+            .with_context_menu(ContextMenuConfig::new(
+                "editor-ctx",
+                vec![
+                    MenuItem::Predefined(PredefinedMenuItem::Copy),
+                    MenuItem::Predefined(PredefinedMenuItem::Paste),
+                ],
+            ));
+
+        let parsed: MenuConfig = serde_json::from_str(ts_json)
+            .expect("TypeScript wire JSON must deserialize into Rust MenuConfig");
+        parsed
+            .validate_for_platform(TargetPlatform::Macos)
+            .expect("deserialized config must validate");
+        assert_eq!(parsed, expected);
+
+        let empty_wire: MenuConfig =
+            serde_json::from_str(r#"{"menu_bar":null,"context_menus":[]}"#).unwrap();
+        assert_eq!(empty_wire, MenuConfig::new());
+
+        // Minimal wire JSON omitting optional fields must populate serde defaults accurately.
+        let defaulted: MenuConfig = serde_json::from_str(
+            r#"{"menu_bar":{"items":[{"kind":"action","id":"a","label":"A"},{"kind":"check","id":"c","label":"C"},{"kind":"submenu","id":"s","label":"S"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            defaulted,
+            MenuConfig::new().with_menu_bar(MenuBarConfig::new(vec![
+                MenuItem::Action {
+                    id: "a".to_string(),
+                    label: "A".to_string(),
+                    accelerator: None,
+                    enabled: true,
+                },
+                MenuItem::Check {
+                    id: "c".to_string(),
+                    label: "C".to_string(),
+                    accelerator: None,
+                    enabled: true,
+                    checked: false,
+                },
+                MenuItem::Submenu {
+                    id: "s".to_string(),
+                    label: "S".to_string(),
+                    enabled: true,
+                    items: vec![],
+                },
+            ]))
+        );
+
+        let all_predefined_wire = [
+            ("copy", PredefinedMenuItem::Copy),
+            ("cut", PredefinedMenuItem::Cut),
+            ("paste", PredefinedMenuItem::Paste),
+            ("select_all", PredefinedMenuItem::SelectAll),
+            ("undo", PredefinedMenuItem::Undo),
+            ("redo", PredefinedMenuItem::Redo),
+            ("minimize", PredefinedMenuItem::Minimize),
+            ("maximize", PredefinedMenuItem::Maximize),
+            ("close_window", PredefinedMenuItem::CloseWindow),
+            ("quit", PredefinedMenuItem::Quit),
+            ("about", PredefinedMenuItem::About),
+            ("hide", PredefinedMenuItem::Hide),
+            ("hide_others", PredefinedMenuItem::HideOthers),
+            ("show_all", PredefinedMenuItem::ShowAll),
+        ];
+        for (wire_name, expected_variant) in all_predefined_wire {
+            let json = format!(r#"{{"kind":"predefined","predefined":"{wire_name}"}}"#);
+            let parsed_item: MenuItem = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed_item, MenuItem::Predefined(expected_variant));
+            assert_eq!(serde_json::to_string(&parsed_item).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn enforces_trigger_command_finite_popup_coords_modifier_deser_and_payload_boundaries() {
+        let bad_mods: Result<AcceleratorModifiers, _> = serde_json::from_str("255");
+        assert!(bad_mods.is_err(), "unknown modifier bits must be rejected");
+        let parsed_from_str: Accelerator = "Alt+F4".parse().expect("FromStr must parse Alt+F4");
+        assert_eq!(parsed_from_str.to_string(), "Alt+F4");
+
+        // Rejects untrimmed / newline / curly-prefixed identifiers uniformly.
+        for bad_id in [" save", "save ", "a\nb", "{json}"] {
+            let cfg = MenuConfig::new().with_menu_bar(MenuBarConfig::new(vec![MenuItem::Action {
+                id: bad_id.to_string(),
+                label: "Save".to_string(),
+                accelerator: None,
+                enabled: true,
+            }]));
+            assert!(
+                matches!(cfg.validate(), Err(MenuError::InvalidPayload { .. })),
+                "bad id `{bad_id:?}` must be rejected"
+            );
+        }
+
+        // Direct non-finite popup coords fail fast before backend.
+        let backend = InMemoryMenuBackend::new();
+        let mut plugin =
+            MenuPlugin::with_backend(sample_menu_config(), Box::new(backend.clone())).unwrap();
+        assert!(matches!(
+            plugin.set_checked("view.wrap", true),
+            Err(MenuError::NotInitialized)
+        ));
+        assert!(matches!(
+            plugin.set_label("file.save", "X"),
+            Err(MenuError::NotInitialized)
+        ));
+        assert!(matches!(
+            plugin.popup_context_menu("editor-context", None),
+            Err(MenuError::NotInitialized)
+        ));
+        assert!(matches!(
+            plugin.popup_context_menu("editor-context", Some((f32::NAN, 10.0))),
+            Err(MenuError::InvalidPayload { ref kind, .. }) if kind == "popup"
+        ));
+        assert!(matches!(
+            plugin.popup_context_menu("editor-context", Some((10.0, f32::INFINITY))),
+            Err(MenuError::InvalidPayload { ref kind, .. }) if kind == "popup"
+        ));
+
+        // End-to-end "trigger" and set_checked(true) over SystemEvent::Plugin.
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let (notify_tx, notify_rx) = flume::bounded(16);
+        let plugin = plugin.with_listener(Arc::new(RecordingMenuListener {
+            events: Arc::clone(&recorded),
+            notify_tx,
+        }));
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "TriggerTest",
+            "dev.draki.trigger",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            32,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "trigger",
+            "file.save",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "trigger",
+            "view.wrap",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_checked",
+            "view.wrap\ntrue",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "popup",
+            "editor-context\n-12.5\n-4.0",
+        )));
+
+        for _ in 0..3 {
+            notify_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("menu event must arrive");
+        }
+        assert_eq!(
+            *recorded.lock().expect("recorded mutex poisoned"),
+            vec![
+                MenuEvent::ItemClicked {
+                    id: "file.save".to_string()
+                },
+                MenuEvent::CheckToggled {
+                    id: "view.wrap".to_string(),
+                    checked: true
+                },
+                MenuEvent::ContextMenuOpened {
+                    id: "editor-context".to_string(),
+                    x: Some(-12.5),
+                    y: Some(-4.0),
+                },
+            ]
+        );
+        assert_eq!(backend.item_state("view.wrap").unwrap().checked, Some(true));
+
+        // Malformed payloads must emit structured error events rather than panicking.
+        for (kind, bad_payload) in [
+            ("popup", "{bad-json"),
+            ("popup", "editor-context\nabc\n10"),
+            ("set_enabled", " \ntrue"),
+            ("set_checked", "view.wrap\nmaybe"),
+            ("set_label", "file.save"),
+            ("trigger", "file\nsave"),
+        ] {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                kind,
+                bad_payload,
+            )));
+        }
+
+        let mut error_kinds = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let AppCommand::Plugin(pe) = cmd
+                && pe.kind == "error"
+            {
+                let v: serde_json::Value = serde_json::from_str(&pe.payload).unwrap();
+                error_kinds.push(v["kind"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(
+            error_kinds,
+            vec![
+                "popup",
+                "popup",
+                "set_enabled",
+                "set_checked",
+                "set_label",
+                "trigger",
+            ]
+        );
+    }
+}

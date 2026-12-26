@@ -1,0 +1,16 @@
+{
+  "name": "@draki/menu",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "draki": {
+    "crates": {
+      "draki-plugin-menu": "0.1"
+    }
+  },
+  "dependencies": {
+    "@draki/core": "workspace:*"
+  }
+}

@@ -18,6 +18,7 @@ members = [
     "plugins/draki-plugin-opener",
     "plugins/draki-plugin-screenshot",
     "plugins/draki-plugin-tray",
+    "plugins/draki-plugin-menu",
     "plugins/draki-plugin-global-hotkey",
     "plugins/draki-plugin-notification",
     "plugins/draki-plugin-updater",

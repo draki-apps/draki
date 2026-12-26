@@ -451,6 +451,12 @@ importers:
         specifier: workspace:*
         version: link:../tailwind
 
+  packages/menu:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../core
+
   packages/motion:
     dependencies:
       '@draki/core':
