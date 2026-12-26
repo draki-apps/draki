@@ -43,6 +43,7 @@ members = [
     "examples/gpui-wasm-counter",
     "examples/gpui-wasm-charts",
     "examples/gpui-wasm-studio",
+    "tests/bdd/rust-harness",
 ]
 
 [workspace.package]

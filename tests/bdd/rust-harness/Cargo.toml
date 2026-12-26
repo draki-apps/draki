@@ -1,0 +1,7 @@
+[package]
+name = "draki-bdd-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Zero-dependency strict Gherkin .feature parser and executable BDD test runner for Draki workspace tests"
