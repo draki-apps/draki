@@ -1935,3 +1935,690 @@ fn web_aria_backend_snapshots_attributes_announcements_and_supports_web_engine()
         "capacity-2 WebAriaBackend must evict oldest announcement in FIFO order"
     );
 }
+
+#[test]
+fn reentrant_backend_callbacks_do_not_deadlock() {
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    struct ReentrantBackend {
+        inner: InMemoryA11yBackend,
+        plugin: Mutex<Option<Weak<A11yPlugin<Arc<ReentrantBackend>>>>>,
+        stage: AtomicUsize,
+        target_focus_node: Mutex<Option<accesskit::NodeId>>,
+        replacement_tree: Mutex<Option<A11yTree>>,
+    }
+
+    impl A11yBackend for ReentrantBackend {
+        fn push_tree_update(&self, update: accesskit::TreeUpdate) -> Result<(), A11yError> {
+            self.inner.push_tree_update(update)?;
+            let step = self.stage.fetch_add(1, Ordering::SeqCst);
+            let plugin = {
+                self.plugin
+                    .lock()
+                    .expect("reentrant backend plugin mutex poisoned")
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+            };
+            let Some(plugin) = plugin else {
+                return Ok(());
+            };
+
+            match step {
+                0 => {
+                    // Re-enter via handle_accesskit_action (Action::Focus) AND announce inside push_tree_update.
+                    let ak_id = {
+                        self.target_focus_node
+                            .lock()
+                            .expect("target node mutex poisoned")
+                            .expect("target_focus_node must be configured")
+                    };
+                    plugin
+                        .handle_accesskit_action(&accesskit::ActionRequest {
+                            action: accesskit::Action::Focus,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: ak_id,
+                            data: None,
+                        })
+                        .expect("reentrant handle_accesskit_action must succeed");
+                    plugin
+                        .announce("reentrant-announcement", A11yLivePoliteness::Polite)
+                        .expect("reentrant announce must succeed");
+                }
+                1 => {
+                    // Nested re-entry via set_tree inside the nested push_tree_update.
+                    let next_tree = {
+                        self.replacement_tree
+                            .lock()
+                            .expect("replacement tree mutex poisoned")
+                            .take()
+                    };
+                    if let Some(tree) = next_tree {
+                        plugin
+                            .set_tree(tree)
+                            .expect("reentrant set_tree must succeed");
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError> {
+            self.inner.announce(record)
+        }
+
+        fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
+            self.inner.set_preferences(prefs)
+        }
+    }
+
+    let mut tree1 = A11yTree::new(A11yNode::new(id("win"), A11yRole::Window).with_label("App"));
+    tree1
+        .insert_child(
+            &id("win"),
+            A11yNode::new(id("btn-1"), A11yRole::Button).with_label("One"),
+        )
+        .unwrap();
+    let win_ak1 = tree1.accesskit_node_id(&id("win")).unwrap();
+    let btn1_ak1 = tree1.accesskit_node_id(&id("btn-1")).unwrap();
+
+    let mut tree2 = A11yTree::new(A11yNode::new(id("win"), A11yRole::Window).with_label("App"));
+    tree2
+        .insert_child(
+            &id("win"),
+            A11yNode::new(id("btn-1"), A11yRole::Button).with_label("One Updated"),
+        )
+        .unwrap();
+    tree2
+        .insert_child(
+            &id("win"),
+            A11yNode::new(id("btn-2"), A11yRole::Button).with_label("Two"),
+        )
+        .unwrap();
+    let btn1_ak2 = tree2.accesskit_node_id(&id("btn-1")).unwrap();
+
+    let backend = Arc::new(ReentrantBackend {
+        inner: InMemoryA11yBackend::new(),
+        plugin: Mutex::new(None),
+        stage: AtomicUsize::new(0),
+        target_focus_node: Mutex::new(Some(btn1_ak1)),
+        replacement_tree: Mutex::new(Some(tree2)),
+    });
+    let plugin = Arc::new(A11yPlugin::with_backend(Arc::clone(&backend)));
+    {
+        let mut slot = backend
+            .plugin
+            .lock()
+            .expect("reentrant backend plugin mutex poisoned");
+        *slot = Some(Arc::downgrade(&plugin));
+    }
+
+    // Run on a worker thread with a bounded timeout so deadlocks fail fast while panics surface cleanly.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker_plugin = Arc::clone(&plugin);
+    let worker = std::thread::spawn(move || {
+        worker_plugin
+            .set_tree(tree1)
+            .expect("outer set_tree must succeed without deadlock");
+        let _ = done_tx.send(());
+    });
+    match done_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
+        Err(RecvTimeoutError::Timeout) => panic!("reentrant backend callbacks deadlocked"),
+    }
+    worker.join().expect("worker thread panicked");
+
+    assert_eq!(backend.stage.load(Ordering::SeqCst), 3);
+    assert_eq!(plugin.focused_node(), Some(id("btn-1")));
+    let snapshot = plugin.tree_snapshot();
+    assert_eq!(
+        snapshot.node(&id("btn-1")).unwrap().state.label.as_deref(),
+        Some("One Updated")
+    );
+    assert!(snapshot.node(&id("btn-2")).is_some());
+    assert_eq!(backend.inner.announcements().len(), 1);
+    assert_eq!(
+        backend.inner.announcements()[0].message,
+        "reentrant-announcement"
+    );
+
+    let updates = backend.inner.updates();
+    assert_eq!(updates.len(), 3);
+    assert_eq!(updates[0].nodes.len(), 2);
+    assert_eq!(updates[0].focus, win_ak1);
+    assert_eq!(updates[1].nodes.len(), 2);
+    assert_eq!(updates[1].focus, btn1_ak1);
+    assert_eq!(updates[2].nodes.len(), 3);
+    assert_eq!(updates[2].focus, btn1_ak2);
+}
+
+#[test]
+fn handle_accesskit_action_atomically_validates_applies_focus_and_rolls_back_on_backend_error() {
+    let mut tree = A11yTree::new(A11yNode::new(id("win"), A11yRole::Window).with_label("Demo"));
+    tree.insert_child(
+        &id("win"),
+        A11yNode::new(id("heading"), A11yRole::Heading).with_label("Non-focusable Heading"),
+    )
+    .unwrap();
+    tree.insert_child(
+        &id("win"),
+        A11yNode::new(id("btn-ok"), A11yRole::Button).with_label("OK"),
+    )
+    .unwrap();
+    let heading_ak = tree.accesskit_node_id(&id("heading")).unwrap();
+    let ok_ak = tree.accesskit_node_id(&id("btn-ok")).unwrap();
+
+    let backend = Arc::new(ToggleableBackend::new(false, "push failed"));
+    let (listener, events) = RecordingListener::new();
+    let plugin = A11yPlugin::with_backend(Arc::clone(&backend))
+        .with_tree(tree)
+        .with_listener(Arc::new(listener));
+
+    // Focus action on a non-focusable node fails atomically without pushing updates or events.
+    assert_eq!(
+        plugin.handle_accesskit_action(&accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: heading_ak,
+            data: None,
+        }),
+        Err(A11yError::NotFocusable {
+            id: "heading".to_string()
+        })
+    );
+    assert_eq!(plugin.focused_node(), None);
+    assert!(backend.inner.updates().is_empty());
+    assert!(events.lock().expect("events mutex poisoned").is_empty());
+
+    // Valid Focus action atomically updates focus, pushes TreeUpdate, and emits FocusChanged + ActionRequested.
+    plugin
+        .handle_accesskit_action(&accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: ok_ak,
+            data: None,
+        })
+        .unwrap();
+    assert_eq!(plugin.focused_node(), Some(id("btn-ok")));
+    assert_eq!(backend.inner.updates().len(), 1);
+    assert_eq!(backend.inner.latest_update().unwrap().focus, ok_ak);
+    assert_eq!(
+        *events.lock().expect("events mutex poisoned"),
+        vec![
+            A11yEvent::FocusChanged {
+                previous: None,
+                current: Some(id("btn-ok")),
+            },
+            A11yEvent::ActionRequested {
+                node_id: id("btn-ok"),
+                action: "Focus".to_string(),
+            },
+        ]
+    );
+
+    // Backend failure during Action::Focus rolls back both focus manager and tree focused_id.
+    let mut tree2 = A11yTree::new(A11yNode::new(id("win"), A11yRole::Window).with_label("Demo"));
+    tree2
+        .insert_child(
+            &id("win"),
+            A11yNode::new(id("btn-ok"), A11yRole::Button).with_label("OK"),
+        )
+        .unwrap();
+    tree2
+        .insert_child(
+            &id("win"),
+            A11yNode::new(id("btn-cancel"), A11yRole::Button).with_label("Cancel"),
+        )
+        .unwrap();
+    let ok_ak2 = tree2.accesskit_node_id(&id("btn-ok")).unwrap();
+    let cancel_ak = tree2.accesskit_node_id(&id("btn-cancel")).unwrap();
+    plugin.set_tree(tree2).unwrap();
+    assert_eq!(plugin.focused_node(), Some(id("btn-ok")));
+
+    backend.set_failing(true);
+    let event_count_before = events.lock().expect("events mutex poisoned").len();
+    assert_eq!(
+        plugin.handle_accesskit_action(&accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: cancel_ak,
+            data: None,
+        }),
+        Err(A11yError::BackendError("push failed".to_string()))
+    );
+    assert_eq!(
+        plugin.focused_node(),
+        Some(id("btn-ok")),
+        "failed backend push must roll back focus manager state"
+    );
+    assert_eq!(
+        plugin.tree_snapshot().focused_id(),
+        Some(&id("btn-ok")),
+        "failed backend push must roll back tree focused_id"
+    );
+    assert_eq!(
+        plugin.to_accesskit_update().focus,
+        ok_ak2,
+        "failed backend push must keep AccessKit focus synchronized"
+    );
+    assert_eq!(
+        events.lock().expect("events mutex poisoned").len(),
+        event_count_before
+    );
+}
+
+#[test]
+fn rollback_guard_handles_nested_reentrant_success_failure_and_backend_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicUsize;
+
+    fn labeled_tree(label: &str) -> A11yTree {
+        let mut tree =
+            A11yTree::new(A11yNode::new(id("win"), A11yRole::Window).with_label(label));
+        tree.insert_child(
+            &id("win"),
+            A11yNode::new(id("btn"), A11yRole::Button).with_label(label),
+        )
+        .unwrap();
+        tree
+    }
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        InnerSucceedsOuterFails,
+        InnerFailsOuterFails,
+        PanicOnPush,
+    }
+
+    struct ScriptedBackend {
+        mode: Mode,
+        calls: AtomicUsize,
+        plugin: Mutex<Option<Weak<A11yPlugin<Arc<ScriptedBackend>>>>>,
+    }
+
+    impl A11yBackend for ScriptedBackend {
+        fn push_tree_update(&self, _update: accesskit::TreeUpdate) -> Result<(), A11yError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let plugin = {
+                self.plugin
+                    .lock()
+                    .expect("scripted backend plugin mutex poisoned")
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+            };
+            match self.mode {
+                Mode::InnerSucceedsOuterFails => {
+                    if call == 0 {
+                        plugin
+                            .expect("plugin alive")
+                            .set_tree(labeled_tree("tree2"))
+                            .expect("inner set_tree succeeds");
+                        return Err(A11yError::BackendError("outer failed".to_string()));
+                    }
+                    Ok(())
+                }
+                Mode::InnerFailsOuterFails => {
+                    if call == 0 {
+                        let inner_err = plugin
+                            .expect("plugin alive")
+                            .set_tree(labeled_tree("tree2"))
+                            .expect_err("inner set_tree must fail");
+                        assert_eq!(
+                            inner_err,
+                            A11yError::BackendError("inner failed".to_string())
+                        );
+                        return Err(A11yError::BackendError("outer failed".to_string()));
+                    }
+                    Err(A11yError::BackendError("inner failed".to_string()))
+                }
+                Mode::PanicOnPush => {
+                    if call == 0 {
+                        panic!("simulated backend panic");
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn announce(&self, _record: &AnnouncementRecord) -> Result<(), A11yError> {
+            Ok(())
+        }
+
+        fn set_preferences(&self, _prefs: A11yPreferences) -> Result<(), A11yError> {
+            Ok(())
+        }
+    }
+
+    // 1. Inner re-entrant set_tree succeeds while outer fails -> inner `tree2` is preserved.
+    let backend1 = Arc::new(ScriptedBackend {
+        mode: Mode::InnerSucceedsOuterFails,
+        calls: AtomicUsize::new(0),
+        plugin: Mutex::new(None),
+    });
+    let plugin1 =
+        Arc::new(A11yPlugin::with_backend(Arc::clone(&backend1)).with_tree(labeled_tree("tree0")));
+    *backend1.plugin.lock().unwrap() = Some(Arc::downgrade(&plugin1));
+    assert_eq!(
+        plugin1.set_tree(labeled_tree("tree1")),
+        Err(A11yError::BackendError("outer failed".to_string()))
+    );
+    assert_eq!(
+        plugin1
+            .tree_snapshot()
+            .node(&id("win"))
+            .unwrap()
+            .state
+            .label
+            .as_deref(),
+        Some("tree2")
+    );
+
+    // 2. Inner re-entrant set_tree fails AND outer fails -> prev_gen restored so outer rolls back to `tree0`.
+    let backend2 = Arc::new(ScriptedBackend {
+        mode: Mode::InnerFailsOuterFails,
+        calls: AtomicUsize::new(0),
+        plugin: Mutex::new(None),
+    });
+    let plugin2 =
+        Arc::new(A11yPlugin::with_backend(Arc::clone(&backend2)).with_tree(labeled_tree("tree0")));
+    *backend2.plugin.lock().unwrap() = Some(Arc::downgrade(&plugin2));
+    assert_eq!(
+        plugin2.set_tree(labeled_tree("tree1")),
+        Err(A11yError::BackendError("outer failed".to_string()))
+    );
+    assert_eq!(
+        plugin2
+            .tree_snapshot()
+            .node(&id("win"))
+            .unwrap()
+            .state
+            .label
+            .as_deref(),
+        Some("tree0")
+    );
+
+    // 3. Backend panic rolls back state AND releases DeliveryTurn cleanly for subsequent threads.
+    let backend3 = Arc::new(ScriptedBackend {
+        mode: Mode::PanicOnPush,
+        calls: AtomicUsize::new(0),
+        plugin: Mutex::new(None),
+    });
+    let plugin3 =
+        Arc::new(A11yPlugin::with_backend(Arc::clone(&backend3)).with_tree(labeled_tree("tree0")));
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let _ = plugin3.set_tree(labeled_tree("tree1"));
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        plugin3
+            .tree_snapshot()
+            .node(&id("win"))
+            .unwrap()
+            .state
+            .label
+            .as_deref(),
+        Some("tree0")
+    );
+    let (after_panic_tx, after_panic_rx) = std::sync::mpsc::channel();
+    let cross_plugin = Arc::clone(&plugin3);
+    let cross_worker = std::thread::spawn(move || {
+        cross_plugin
+            .set_tree(labeled_tree("tree-after-panic"))
+            .expect("DeliveryTurn must be released after panic");
+        let _ = after_panic_tx.send(());
+    });
+    match after_panic_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("subsequent thread deadlocked waiting on DeliveryTurn after backend panic")
+        }
+    }
+    cross_worker
+        .join()
+        .expect("subsequent thread must not deadlock or panic");
+    assert_eq!(
+        plugin3
+            .tree_snapshot()
+            .node(&id("win"))
+            .unwrap()
+            .state
+            .label
+            .as_deref(),
+        Some("tree-after-panic")
+    );
+}
+
+#[test]
+fn cross_thread_delivery_turn_unblocks_waiter_after_backend_error() {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    struct BlockingFailFirstBackend {
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        first_done: AtomicBool,
+        inner: InMemoryA11yBackend,
+    }
+
+    impl A11yBackend for BlockingFailFirstBackend {
+        fn push_tree_update(&self, update: accesskit::TreeUpdate) -> Result<(), A11yError> {
+            self.inner.push_tree_update(update)
+        }
+
+        fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError> {
+            if !self.first_done.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+                return Err(A11yError::BackendError("first call failed".to_string()));
+            }
+            self.inner.announce(record)
+        }
+
+        fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
+            self.inner.set_preferences(prefs)
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let backend = Arc::new(BlockingFailFirstBackend {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        first_done: AtomicBool::new(false),
+        inner: InMemoryA11yBackend::new(),
+    });
+    let plugin = Arc::new(A11yPlugin::with_backend(Arc::clone(&backend)));
+
+    let p1 = Arc::clone(&plugin);
+    let t1 = std::thread::spawn(move || p1.announce("fail-first", A11yLivePoliteness::Polite));
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("thread 1 must enter backend.announce");
+
+    let (t2_started_tx, t2_started_rx) = std::sync::mpsc::channel();
+    let (t2_done_tx, t2_done_rx) = std::sync::mpsc::channel();
+    let p2 = Arc::clone(&plugin);
+    let t2 = std::thread::spawn(move || {
+        t2_started_tx.send(()).unwrap();
+        let rec = p2
+            .announce("second-succeeds", A11yLivePoliteness::Assertive)
+            .expect("waiting thread must succeed after first fails");
+        let _ = t2_done_tx.send(rec);
+    });
+
+    // Prove thread 2 actually starts and blocks on DeliveryTurn while thread 1 holds it.
+    t2_started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("thread 2 must start");
+    assert_eq!(
+        t2_done_rx.recv_timeout(std::time::Duration::from_millis(30)),
+        Err(RecvTimeoutError::Timeout),
+        "thread 2 must remain blocked on DeliveryTurn until thread 1 finishes"
+    );
+
+    // Release thread 1 so it returns Err, rolls back sequence 1, and notifies thread 2.
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        t1.join().expect("thread 1 panicked"),
+        Err(A11yError::BackendError("first call failed".to_string()))
+    );
+
+    let rec2 = match t2_done_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(rec) => rec,
+        Err(RecvTimeoutError::Disconnected) => {
+            t2.join().expect("thread 2 panicked");
+            panic!("thread 2 exited without sending record");
+        }
+        Err(RecvTimeoutError::Timeout) => panic!("thread 2 deadlocked waiting on DeliveryTurn"),
+    };
+    t2.join().expect("thread 2 panicked");
+
+    assert_eq!(rec2.sequence, 1);
+    assert_eq!(rec2.message, "second-succeeds");
+    assert_eq!(backend.inner.announcements(), vec![rec2]);
+}
+
+#[test]
+fn sync_with_tree_pruning_outer_trap_with_none_restore_preserves_none_on_inner_trap() {
+    let mut tree = A11yTree::new(A11yNode::new(id("root"), A11yRole::Window).with_label("App"));
+    tree.insert_child(
+        &id("root"),
+        A11yNode::new(id("outside"), A11yRole::Button).with_label("Outside"),
+    )
+    .unwrap();
+    tree.insert_child(
+        &id("root"),
+        A11yNode::new(id("outer"), A11yRole::Dialog).with_state(A11yState {
+            label: Some("Outer".to_string()),
+            modal: true,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    tree.insert_child(
+        &id("outer"),
+        A11yNode::new(id("outer-btn"), A11yRole::Button).with_label("Outer Btn"),
+    )
+    .unwrap();
+    tree.insert_child(
+        &id("root"),
+        A11yNode::new(id("inner"), A11yRole::Dialog).with_state(A11yState {
+            label: Some("Inner".to_string()),
+            modal: true,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    tree.insert_child(
+        &id("inner"),
+        A11yNode::new(id("inner-btn"), A11yRole::Button).with_label("Inner Btn"),
+    )
+    .unwrap();
+
+    // Push outer with nothing focused (`restore_focus = None`), then push inner (`restore_focus = Some(outer-btn)`).
+    let mut focus = FocusManager::new();
+    assert_eq!(focus.focused(), None);
+    assert_eq!(focus.push_trap(&mut tree, id("outer")).unwrap(), Some(id("outer-btn")));
+    assert_eq!(focus.push_trap(&mut tree, id("inner")).unwrap(), Some(id("inner-btn")));
+    assert_eq!(focus.trap_stack()[0].restore_focus, None);
+    assert_eq!(focus.trap_stack()[1].restore_focus, Some(id("outer-btn")));
+
+    // Remove `outer` from the tree and sync: `inner` must inherit `restore_focus = None`.
+    tree.remove_subtree(&id("outer")).unwrap();
+    focus.sync_with_tree(&mut tree);
+    assert_eq!(focus.trap_depth(), 1);
+    assert_eq!(focus.active_trap(), Some(&id("inner")));
+    assert_eq!(focus.trap_stack()[0].restore_focus, None);
+
+    // Popping `inner` must restore `None`, NOT fall back to `outside`.
+    assert_eq!(focus.pop_trap(&mut tree).unwrap(), None);
+    assert_eq!(focus.focused(), None);
+}
+
+#[test]
+fn repromoting_existing_trap_in_nested_stacks_preserves_outside_focus_restoration() {
+    let mut tree = A11yTree::new(A11yNode::new(id("root"), A11yRole::Window).with_label("App"));
+    tree.insert_child(
+        &id("root"),
+        A11yNode::new(id("outside"), A11yRole::Button).with_label("Outside"),
+    )
+    .unwrap();
+    for (modal_id, btn1, btn2) in [
+        ("modal-a", "a-1", "a-2"),
+        ("modal-b", "b-1", "b-2"),
+        ("modal-c", "c-1", "c-2"),
+    ] {
+        tree.insert_child(
+            &id("root"),
+            A11yNode::new(id(modal_id), A11yRole::Dialog).with_state(A11yState {
+                label: Some(modal_id.to_string()),
+                modal: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        tree.insert_child(
+            &id(modal_id),
+            A11yNode::new(id(btn1), A11yRole::Button).with_label(btn1),
+        )
+        .unwrap();
+        tree.insert_child(
+            &id(modal_id),
+            A11yNode::new(id(btn2), A11yRole::Button).with_label(btn2),
+        )
+        .unwrap();
+    }
+
+    // 1. 2-level stack: [modal-a(outside), modal-b(a-2)] -> re-promote modal-a.
+    let mut focus = FocusManager::new();
+    focus.focus_node(&mut tree, &id("outside")).unwrap();
+    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
+    assert_eq!(focus.focus_next(&mut tree), Some(id("a-2")));
+    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
+    assert_eq!(focus.focus_next(&mut tree), Some(id("b-2")));
+
+    // Re-promote modal-a to top while focused on b-2.
+    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
+    assert_eq!(focus.trap_depth(), 2);
+    assert_eq!(focus.active_trap(), Some(&id("modal-a")));
+    // Popping modal-a restores b-2 (valid inside modal-b); popping modal-b restores outside!
+    assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("b-2")));
+    assert_eq!(focus.active_trap(), Some(&id("modal-b")));
+    assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("outside")));
+    assert_eq!(focus.active_trap(), None);
+
+    // 2. 3-level stack: [modal-a(outside), modal-b(a-1), modal-c(b-2)] -> re-promote bottom modal-a.
+    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
+    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
+    assert_eq!(focus.focus_next(&mut tree), Some(id("b-2")));
+    assert_eq!(focus.push_trap(&mut tree, id("modal-c")).unwrap(), Some(id("c-1")));
+    assert_eq!(focus.focus_next(&mut tree), Some(id("c-2")));
+
+    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
+    assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("c-2")));
+    assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("b-2")));
+    assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("outside")));
+
+    // 3. 3-level stack: [modal-a(outside), modal-b(a-2), modal-c(b-1)] -> re-promote middle modal-b,
+    //    and re-promoting already-top modal-b must preserve its restore target.
+    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
+    assert_eq!(focus.focus_next(&mut tree), Some(id("a-2")));
+    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
+    assert_eq!(focus.push_trap(&mut tree, id("modal-c")).unwrap(), Some(id("c-1")));
+    assert_eq!(focus.focus_next(&mut tree), Some(id("c-2")));
+
+    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
+    assert_eq!(focus.focus_next(&mut tree), Some(id("b-2")));
+    // Re-pushing already-top modal-b must NOT overwrite its restore_focus with b-2.
+    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
+
+    assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("c-2")));
+    assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("a-2")));
+    assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("outside")));
+}

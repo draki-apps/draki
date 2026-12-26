@@ -85,11 +85,7 @@ impl WindowRegistry {
     }
 
     pub(crate) fn rollback_open(&self, label: &str) {
-        let mut guard = self
-            .inner
-            .lock()
-            .expect("multi-window registry mutex poisoned");
-        guard.windows.remove(label);
+        let _ = self.remove(label);
     }
 
     pub(crate) fn mark_ready(&self, label: &str) -> Option<WindowInfo> {
@@ -224,6 +220,15 @@ impl WindowRegistry {
             guard.focused = None;
         }
         Some(removed)
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("multi-window registry mutex poisoned");
+        guard.windows.clear();
+        guard.focused = None;
     }
 
     /// Returns metadata for the window named `label`, if currently tracked.

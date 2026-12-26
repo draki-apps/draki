@@ -507,17 +507,30 @@ impl DndEngine {
 
     /// Cancels any active drag (or clears pending press) with `reason`.
     pub fn cancel(&mut self, reason: DragCancelReason) -> Vec<DndEvent> {
+        let (events, listener) = self.cancel_detached(reason);
+        for ev in &events {
+            listener.on_dnd_event(ev);
+        }
+        events
+    }
+
+    /// Cancels any active drag (or clears pending press) and returns the emitted events paired
+    /// with a cloned listener so callers holding a mutex can notify outside the lock scope.
+    pub(crate) fn cancel_detached(
+        &mut self,
+        reason: DragCancelReason,
+    ) -> (Vec<DndEvent>, Arc<dyn DndEventListener>) {
         self.pending = None;
+        let listener = Arc::clone(&self.listener);
         let Some(active) = self.active.take() else {
-            return Vec::new();
+            return (Vec::new(), listener);
         };
         let ev = DndEvent::Cancel(DragCancelEvent {
             active_id: active.id,
             active_data: active.data,
             reason,
         });
-        self.notify(&ev);
-        vec![ev]
+        (vec![ev], listener)
     }
 
     /// Handles keyboard input when [`KeyboardSensorConfig`] is enabled.

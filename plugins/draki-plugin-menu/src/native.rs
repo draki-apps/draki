@@ -1,7 +1,7 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 
 use draki_runtime::WindowHandleRef;
@@ -14,6 +14,14 @@ use crate::config::{MenuConfig, MenuItem, PredefinedMenuItem};
 use crate::{MenuError, MenuEvent};
 
 const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 128;
+
+fn lock_for_drop<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Option<MutexGuard<'a, T>> {
+    match mutex.lock() {
+        Ok(guard) => Some(guard),
+        Err(_) if std::thread::panicking() => None,
+        Err(poisoned) => panic!("{label} mutex poisoned: {poisoned}"),
+    }
+}
 
 #[derive(Clone)]
 struct RouteEntry {
@@ -63,15 +71,13 @@ impl NativeMenuRouter {
     }
 
     fn unregister(&self, handle_id: u64, item_ids: &HashSet<String>) {
-        let mut guard = self
-            .routes
-            .lock()
-            .expect("native menu router mutex poisoned");
-        for item_id in item_ids {
-            if let Some(entries) = guard.get_mut(item_id) {
-                entries.retain(|entry| entry.handle_id != handle_id);
-                if entries.is_empty() {
-                    guard.remove(item_id);
+        if let Some(mut guard) = lock_for_drop(&self.routes, "native menu router") {
+            for item_id in item_ids {
+                if let Some(entries) = guard.get_mut(item_id) {
+                    entries.retain(|entry| entry.handle_id != handle_id);
+                    if entries.is_empty() {
+                        guard.remove(item_id);
+                    }
                 }
             }
         }
@@ -132,6 +138,112 @@ fn native_menu_router() -> &'static Arc<NativeMenuRouter> {
     })
 }
 
+#[derive(Debug)]
+struct AttachedWindows<T: Copy> {
+    handles: BTreeMap<String, T>,
+    order: Vec<String>,
+}
+
+impl<T: Copy> Default for AttachedWindows<T> {
+    fn default() -> Self {
+        Self {
+            handles: BTreeMap::new(),
+            order: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy> AttachedWindows<T> {
+    fn attach(&mut self, window_id: &str, handle: T) {
+        self.handles.insert(window_id.to_string(), handle);
+        self.order.retain(|existing| existing != window_id);
+        self.order.push(window_id.to_string());
+    }
+
+    fn detach(&mut self, window_id: &str) -> Option<T> {
+        self.order.retain(|existing| existing != window_id);
+        self.handles.remove(window_id)
+    }
+
+    fn active(&self) -> Option<(&str, T)> {
+        let id = self.order.last()?;
+        let handle = *self.handles.get(id)?;
+        Some((id.as_str(), handle))
+    }
+
+    fn clear(&mut self) {
+        self.handles.clear();
+        self.order.clear();
+    }
+}
+
+#[derive(Default)]
+struct PendingReapState {
+    owners: HashMap<u64, ThreadId>,
+    pending: HashMap<ThreadId, Vec<u64>>,
+}
+
+#[derive(Default)]
+struct PendingMenuReaps {
+    state: Mutex<PendingReapState>,
+}
+
+impl PendingMenuReaps {
+    fn record_owner(&self, handle_id: u64, owner_thread: ThreadId) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("native menu pending reap mutex poisoned");
+        guard.owners.insert(handle_id, owner_thread);
+    }
+
+    fn remove_owner_for_drop(&self, handle_id: u64) {
+        if let Some(mut guard) = lock_for_drop(&self.state, "native menu pending reap") {
+            guard.owners.remove(&handle_id);
+        }
+    }
+
+    fn enqueue_if_live_for_drop(&self, owner_thread: ThreadId, handle_id: u64) -> bool {
+        let Some(mut guard) = lock_for_drop(&self.state, "native menu pending reap") else {
+            return false;
+        };
+        if guard.owners.get(&handle_id) != Some(&owner_thread) {
+            return false;
+        }
+        guard.owners.remove(&handle_id);
+        guard.pending.entry(owner_thread).or_default().push(handle_id);
+        true
+    }
+
+    fn take_for_thread(&self, thread_id: ThreadId) -> Vec<u64> {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("native menu pending reap mutex poisoned");
+        guard.pending.remove(&thread_id).unwrap_or_default()
+    }
+
+    fn take_for_thread_for_drop(&self, thread_id: ThreadId) -> Vec<u64> {
+        let Some(mut guard) = lock_for_drop(&self.state, "native menu pending reap") else {
+            return Vec::new();
+        };
+        guard.pending.remove(&thread_id).unwrap_or_default()
+    }
+
+    fn clear_thread_for_drop(&self, thread_id: ThreadId) {
+        if let Some(mut guard) = lock_for_drop(&self.state, "native menu pending reap") {
+            guard.owners.retain(|_, owner| *owner != thread_id);
+            guard.pending.remove(&thread_id);
+        }
+    }
+}
+
+static PENDING_MENU_REAPS: OnceLock<PendingMenuReaps> = OnceLock::new();
+
+fn pending_menu_reaps() -> &'static PendingMenuReaps {
+    PENDING_MENU_REAPS.get_or_init(PendingMenuReaps::default)
+}
+
 enum NativeItemRef {
     Action(muda::MenuItem),
     Check(muda::CheckMenuItem),
@@ -147,23 +259,75 @@ struct NativeMenuStore {
     context_menus: HashMap<String, muda::Menu>,
     items: HashMap<String, NativeItemRef>,
     #[cfg(target_os = "macos")]
-    nsview: Option<*const std::ffi::c_void>,
+    nsviews: AttachedWindows<*const std::ffi::c_void>,
     #[cfg(target_os = "macos")]
     attached_nsapp: bool,
     #[cfg(target_os = "windows")]
-    hwnd: Option<isize>,
+    hwnds: AttachedWindows<isize>,
     #[cfg(target_os = "windows")]
-    attached_menu_hwnd: Option<isize>,
+    attached_menu_window: Option<(String, isize)>,
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    windows: AttachedWindows<()>,
+}
+
+#[derive(Default)]
+struct MainThreadMenuStore {
+    stores: HashMap<u64, NativeMenuStore>,
+}
+
+impl Drop for MainThreadMenuStore {
+    fn drop(&mut self) {
+        let stores: Vec<NativeMenuStore> = self.stores.drain().map(|(_, store)| store).collect();
+        for store in stores {
+            teardown_native_store(store);
+        }
+        if let Some(queue) = PENDING_MENU_REAPS.get() {
+            queue.clear_thread_for_drop(std::thread::current().id());
+        }
+    }
 }
 
 thread_local! {
     // `muda` menu objects are thread-affine (!Send); keeping them in main-thread TLS allows
     // `MenuPlugin` to stay `Send + 'static` without unsafe Send wrappers.
-    static MAIN_THREAD_MENUS: RefCell<HashMap<u64, NativeMenuStore>> =
-        RefCell::new(HashMap::new());
+    static MAIN_THREAD_MENUS: RefCell<MainThreadMenuStore> =
+        RefCell::new(MainThreadMenuStore::default());
 }
 
 static NEXT_MENU_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn drain_pending_reaps_with(take_pending: impl FnOnce(ThreadId) -> Vec<u64>) -> usize {
+    let thread_id = std::thread::current().id();
+    // Acquire TLS mutable borrow before dequeuing pending IDs so a concurrent borrow never
+    // discards handle IDs, and move removed stores out before teardown to avoid RefCell re-entrancy.
+    let removed_stores: Vec<NativeMenuStore> = MAIN_THREAD_MENUS
+        .try_with(|tls| {
+            let Ok(mut borrow) = tls.try_borrow_mut() else {
+                return Vec::new();
+            };
+            let pending = take_pending(thread_id);
+            pending
+                .into_iter()
+                .filter_map(|handle_id| borrow.stores.remove(&handle_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let count = removed_stores.len();
+    for store in removed_stores {
+        teardown_native_store(store);
+    }
+    count
+}
+
+fn drain_pending_reaps_on_current_thread() -> usize {
+    drain_pending_reaps_with(|thread_id| pending_menu_reaps().take_for_thread(thread_id))
+}
+
+fn drain_pending_reaps_for_drop() {
+    let _ = drain_pending_reaps_with(|thread_id| {
+        pending_menu_reaps().take_for_thread_for_drop(thread_id)
+    });
+}
 
 struct NativeMenuHandle {
     handle_id: u64,
@@ -189,46 +353,80 @@ impl NativeMenuHandle {
         f: impl FnOnce(&mut NativeMenuStore) -> Result<R, MenuError>,
     ) -> Result<R, MenuError> {
         self.ensure_owner_thread()?;
-        MAIN_THREAD_MENUS.with(|stores| {
-            let mut borrow = stores.borrow_mut();
-            let store = borrow
-                .get_mut(&self.handle_id)
-                .ok_or(MenuError::NotInitialized)?;
-            f(store)
-        })
+        let _ = drain_pending_reaps_on_current_thread();
+        MAIN_THREAD_MENUS
+            .try_with(|tls| {
+                let Ok(mut borrow) = tls.try_borrow_mut() else {
+                    return Err(MenuError::BackendFailed(
+                        "main-thread menu store is already mutably borrowed".to_string(),
+                    ));
+                };
+                let store = borrow
+                    .stores
+                    .get_mut(&self.handle_id)
+                    .ok_or(MenuError::NotInitialized)?;
+                f(store)
+            })
+            .unwrap_or(Err(MenuError::NotInitialized))
     }
 }
 
 impl Drop for NativeMenuHandle {
     fn drop(&mut self) {
         self.router.unregister(self.handle_id, &self.item_ids);
-        debug_assert_eq!(
-            std::thread::current().id(),
-            self.owner_thread,
-            "NativeMenuHandle must be dropped on the same main thread that created it"
-        );
         if std::thread::current().id() == self.owner_thread {
-            let _ = MAIN_THREAD_MENUS.try_with(|stores| {
-                if let Some(store) = stores.borrow_mut().remove(&self.handle_id) {
-                    teardown_native_store(store);
-                }
+            let removed = MAIN_THREAD_MENUS.try_with(|tls| {
+                tls.try_borrow_mut()
+                    .ok()
+                    .map(|mut borrow| borrow.stores.remove(&self.handle_id))
             });
+            match removed {
+                Ok(Some(maybe_store)) => {
+                    pending_menu_reaps().remove_owner_for_drop(self.handle_id);
+                    if let Some(store) = maybe_store {
+                        teardown_native_store(store);
+                    }
+                    drain_pending_reaps_for_drop();
+                }
+                Ok(None) | Err(_) => {
+                    let _ = pending_menu_reaps()
+                        .enqueue_if_live_for_drop(self.owner_thread, self.handle_id);
+                }
+            }
+        } else {
+            let _ = pending_menu_reaps()
+                .enqueue_if_live_for_drop(self.owner_thread, self.handle_id);
         }
     }
 }
 
-fn teardown_native_store(store: NativeMenuStore) {
+fn teardown_native_store(mut store: NativeMenuStore) {
     #[cfg(target_os = "macos")]
-    if store.attached_nsapp
-        && let Some(menu_bar) = &store.menu_bar
     {
-        menu_bar.remove_for_nsapp();
+        store.nsviews.clear();
+        if store.attached_nsapp
+            && let Some(menu_bar) = &store.menu_bar
+        {
+            menu_bar.remove_for_nsapp();
+        }
     }
 
     #[cfg(target_os = "windows")]
-    if let (Some(hwnd), Some(menu_bar)) = (store.attached_menu_hwnd, &store.menu_bar) {
-        // SAFETY: `hwnd` was captured from a live Win32 window where `init_for_hwnd` succeeded.
-        let _ = unsafe { menu_bar.remove_for_hwnd(hwnd) };
+    {
+        if let (Some((win_id, hwnd)), Some(menu_bar)) =
+            (store.attached_menu_window.take(), &store.menu_bar)
+            && store.hwnds.handles.get(&win_id).copied() == Some(hwnd)
+        {
+            // SAFETY: `hwnd` belongs to a window still open in `store.hwnds` where
+            // `init_for_hwnd` succeeded and no `WindowClosed` detachment occurred.
+            let _ = unsafe { menu_bar.remove_for_hwnd(hwnd) };
+        }
+        store.hwnds.clear();
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        store.windows.clear();
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -237,12 +435,27 @@ fn teardown_native_store(store: NativeMenuStore) {
 
 impl MenuHandle for NativeMenuHandle {
     fn attach_window(&mut self, window: &WindowHandleRef<'_>) -> Result<(), MenuError> {
+        let window_id = window.window_id();
         self.with_store(|store| {
             let Some(raw) = window.raw_window_handle() else {
                 return Ok(());
             };
-            attach_platform_window(store, raw)
+            attach_platform_window(store, window_id, raw)
         })
+    }
+
+    fn detach_window(&mut self, window_id: &str) {
+        if std::thread::current().id() != self.owner_thread {
+            return;
+        }
+        let _ = drain_pending_reaps_on_current_thread();
+        let _ = MAIN_THREAD_MENUS.try_with(|tls| {
+            if let Ok(mut borrow) = tls.try_borrow_mut()
+                && let Some(store) = borrow.stores.get_mut(&self.handle_id)
+            {
+                detach_platform_window(store, window_id);
+            }
+        });
     }
 
     fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MenuError> {
@@ -300,14 +513,18 @@ impl MenuHandle for NativeMenuHandle {
         menu_id: &str,
         position: Option<(f32, f32)>,
     ) -> Result<(), MenuError> {
-        self.with_store(|store| {
+        // Clone the handle and resolve the live target inside TLS, then release the RefMut borrow
+        // before entering the blocking OS modal context menu runloop.
+        let (menu, target) = self.with_store(|store| {
             let Some(menu) = store.context_menus.get(menu_id) else {
                 return Err(MenuError::ContextMenuNotFound {
                     id: menu_id.to_string(),
                 });
             };
-            show_platform_context_menu(store, menu, position)
+            let target = resolve_popup_target(store)?;
+            Ok((menu.clone(), target))
         })?;
+        show_platform_context_menu(&menu, target, position)?;
 
         let (x, y) = match position {
             Some((px, py)) => (Some(px), Some(py)),
@@ -366,10 +583,13 @@ impl MenuHandle for NativeMenuHandle {
 #[cfg(target_os = "macos")]
 fn attach_platform_window(
     store: &mut NativeMenuStore,
+    window_id: &str,
     raw: raw_window_handle::RawWindowHandle,
 ) -> Result<(), MenuError> {
     if let raw_window_handle::RawWindowHandle::AppKit(handle) = raw {
-        store.nsview = Some(handle.ns_view.as_ptr().cast::<std::ffi::c_void>());
+        store
+            .nsviews
+            .attach(window_id, handle.ns_view.as_ptr().cast::<std::ffi::c_void>());
         if let Some(menu_bar) = &store.menu_bar
             && !store.attached_nsapp
         {
@@ -380,53 +600,111 @@ fn attach_platform_window(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn detach_platform_window(store: &mut NativeMenuStore, window_id: &str) {
+    store.nsviews.detach(window_id);
+}
+
 #[cfg(target_os = "windows")]
 fn attach_platform_window(
     store: &mut NativeMenuStore,
+    window_id: &str,
     raw: raw_window_handle::RawWindowHandle,
 ) -> Result<(), MenuError> {
     if let raw_window_handle::RawWindowHandle::Win32(handle) = raw {
         let hwnd = handle.hwnd.get();
-        if let Some(menu_bar) = &store.menu_bar
-            && store.attached_menu_hwnd != Some(hwnd)
-        {
-            if let Some(prev) = store.attached_menu_hwnd.take() {
-                // SAFETY: `prev` was previously attached by `init_for_hwnd` on this thread.
-                let _ = unsafe { menu_bar.remove_for_hwnd(prev) };
+        if store.hwnds.handles.get(window_id).copied() != Some(hwnd) {
+            // Evict any superseded HWND before `init_for_hwnd` so a failed re-attach never
+            // leaves a destroyed/stale HWND registered for `window_id`.
+            store.hwnds.detach(window_id);
+            if store
+                .attached_menu_window
+                .as_ref()
+                .is_some_and(|(id, prev_hwnd)| id == window_id && *prev_hwnd != hwnd)
+            {
+                store.attached_menu_window = None;
             }
-            // SAFETY: `hwnd` comes directly from the host's live `WindowHandleRef`.
-            unsafe { menu_bar.init_for_hwnd(hwnd) }
-                .map_err(|err| MenuError::BackendFailed(err.to_string()))?;
-            store.attached_menu_hwnd = Some(hwnd);
         }
-        store.hwnd = Some(hwnd);
+        if let Some(menu_bar) = &store.menu_bar {
+            let already_attached = store
+                .attached_menu_window
+                .as_ref()
+                .is_some_and(|(id, prev_hwnd)| id == window_id && *prev_hwnd == hwnd);
+            if !already_attached {
+                if let Some((prev_id, prev_hwnd)) = store.attached_menu_window.take()
+                    && prev_id != window_id
+                    && store.hwnds.handles.get(&prev_id).copied() == Some(prev_hwnd)
+                {
+                    // SAFETY: `prev_hwnd` belongs to a different window that is still open
+                    // in `store.hwnds` and was previously attached by `init_for_hwnd`.
+                    let _ = unsafe { menu_bar.remove_for_hwnd(prev_hwnd) };
+                }
+                // SAFETY: `hwnd` comes directly from the host's live `WindowHandleRef`.
+                unsafe { menu_bar.init_for_hwnd(hwnd) }
+                    .map_err(|err| MenuError::BackendFailed(err.to_string()))?;
+                store.attached_menu_window = Some((window_id.to_string(), hwnd));
+            }
+        }
+        store.hwnds.attach(window_id, hwnd);
     }
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn detach_platform_window(store: &mut NativeMenuStore, window_id: &str) {
+    store.hwnds.detach(window_id);
+    if store
+        .attached_menu_window
+        .as_ref()
+        .is_some_and(|(attached_id, _)| attached_id == window_id)
+    {
+        // Never call `remove_for_hwnd` on a window that has already closed/destroyed its HWND.
+        store.attached_menu_window = None;
+    }
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn attach_platform_window(
-    _store: &mut NativeMenuStore,
+    store: &mut NativeMenuStore,
+    window_id: &str,
     _raw: raw_window_handle::RawWindowHandle,
 ) -> Result<(), MenuError> {
+    store.windows.attach(window_id, ());
     Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn detach_platform_window(store: &mut NativeMenuStore, window_id: &str) {
+    store.windows.detach(window_id);
+}
+
+#[cfg(target_os = "macos")]
+type PopupTarget = *const std::ffi::c_void;
+
+#[cfg(target_os = "macos")]
+fn resolve_live_nsview(store: &NativeMenuStore) -> Result<*const std::ffi::c_void, MenuError> {
+    store.nsviews.active().map(|(_, ptr)| ptr).ok_or_else(|| {
+        MenuError::BackendFailed(
+            "no live native NSView attached; call on_window_ready before popping up a context menu"
+                .to_string(),
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuError> {
+    resolve_live_nsview(store)
 }
 
 #[cfg(target_os = "macos")]
 fn show_platform_context_menu(
-    store: &NativeMenuStore,
     menu: &muda::Menu,
+    nsview: PopupTarget,
     position: Option<(f32, f32)>,
 ) -> Result<(), MenuError> {
-    let Some(nsview) = store.nsview else {
-        return Err(MenuError::BackendFailed(
-            "no native NSView attached; call on_window_ready before popping up a context menu"
-                .to_string(),
-        ));
-    };
     let pos =
         position.map(|(x, y)| muda::dpi::LogicalPosition::new(f64::from(x), f64::from(y)).into());
-    // SAFETY: `nsview` was obtained from a live AppKit window on the main thread.
+    // SAFETY: `nsview` belongs to a still-open AppKit window tracked in `store.nsviews` on the main thread.
     unsafe {
         menu.show_context_menu_for_nsview(nsview, pos);
     }
@@ -434,20 +712,32 @@ fn show_platform_context_menu(
 }
 
 #[cfg(target_os = "windows")]
+type PopupTarget = isize;
+
+#[cfg(target_os = "windows")]
+fn resolve_live_hwnd(store: &NativeMenuStore) -> Result<isize, MenuError> {
+    store.hwnds.active().map(|(_, hwnd)| hwnd).ok_or_else(|| {
+        MenuError::BackendFailed(
+            "no live native Win32 HWND attached; call on_window_ready before popping up a context menu"
+                .to_string(),
+        )
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuError> {
+    resolve_live_hwnd(store)
+}
+
+#[cfg(target_os = "windows")]
 fn show_platform_context_menu(
-    store: &NativeMenuStore,
     menu: &muda::Menu,
+    hwnd: PopupTarget,
     position: Option<(f32, f32)>,
 ) -> Result<(), MenuError> {
-    let Some(hwnd) = store.hwnd else {
-        return Err(MenuError::BackendFailed(
-            "no native Win32 HWND attached; call on_window_ready before popping up a context menu"
-                .to_string(),
-        ));
-    };
     let pos =
         position.map(|(x, y)| muda::dpi::LogicalPosition::new(f64::from(x), f64::from(y)).into());
-    // SAFETY: `hwnd` was obtained from a live Win32 window on the UI thread.
+    // SAFETY: `hwnd` belongs to a still-open Win32 window tracked in `store.hwnds` on the UI thread.
     unsafe {
         menu.show_context_menu_for_hwnd(hwnd, pos);
     }
@@ -455,9 +745,23 @@ fn show_platform_context_menu(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+type PopupTarget = ();
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuError> {
+    if store.windows.active().is_none() {
+        return Err(MenuError::BackendFailed(
+            "no live native window attached; call on_window_ready before popping up a context menu"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn show_platform_context_menu(
-    _store: &NativeMenuStore,
     _menu: &muda::Menu,
+    _target: PopupTarget,
     _position: Option<(f32, f32)>,
 ) -> Result<(), MenuError> {
     Err(MenuError::BackendFailed(
@@ -473,10 +777,16 @@ impl NativeMenuBackend {
     pub fn new() -> Self {
         Self
     }
+
+    /// Reaps any native menu stores owned by the current thread whose handles were dropped off-thread.
+    pub fn drain_pending_reaps() -> usize {
+        drain_pending_reaps_on_current_thread()
+    }
 }
 
 impl MenuBackend for NativeMenuBackend {
     fn create(&self, config: &MenuConfig) -> Result<CreatedMenu, MenuError> {
+        let _ = drain_pending_reaps_on_current_thread();
         config.validate()?;
 
         let mut items = HashMap::new();
@@ -493,32 +803,51 @@ impl MenuBackend for NativeMenuBackend {
 
         let router = Arc::clone(native_menu_router());
         let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        let owner_thread = std::thread::current().id();
         let item_ids = config.collect_clickable_item_ids();
         let check_states = config.collect_check_item_states();
         let (tx, rx) = flume::bounded(NATIVE_EVENT_CHANNEL_CAPACITY);
-        router.register(handle_id, &item_ids, &check_states, tx.clone());
 
         let store = NativeMenuStore {
             menu_bar,
             context_menus,
             items,
             #[cfg(target_os = "macos")]
-            nsview: None,
+            nsviews: AttachedWindows::default(),
             #[cfg(target_os = "macos")]
             attached_nsapp: false,
             #[cfg(target_os = "windows")]
-            hwnd: None,
+            hwnds: AttachedWindows::default(),
             #[cfg(target_os = "windows")]
-            attached_menu_hwnd: None,
+            attached_menu_window: None,
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            windows: AttachedWindows::default(),
         };
-        MAIN_THREAD_MENUS.with(|stores| {
-            stores.borrow_mut().insert(handle_id, store);
-        });
+        // Insert into TLS first so a concurrent borrow or thread teardown fails cleanly without
+        // leaving orphaned entries in `PENDING_MENU_REAPS` or `NativeMenuRouter`.
+        MAIN_THREAD_MENUS
+            .try_with(|tls| {
+                let Ok(mut borrow) = tls.try_borrow_mut() else {
+                    return Err(MenuError::BackendFailed(
+                        "main-thread menu store is already mutably borrowed".to_string(),
+                    ));
+                };
+                borrow.stores.insert(handle_id, store);
+                Ok(())
+            })
+            .unwrap_or_else(|_| {
+                Err(MenuError::BackendFailed(
+                    "main-thread menu store is unavailable during thread teardown".to_string(),
+                ))
+            })?;
+
+        pending_menu_reaps().record_owner(handle_id, owner_thread);
+        router.register(handle_id, &item_ids, &check_states, tx.clone());
 
         Ok(CreatedMenu {
             handle: Box::new(NativeMenuHandle {
                 handle_id,
-                owner_thread: std::thread::current().id(),
+                owner_thread,
                 item_ids,
                 event_tx: tx,
                 router,
@@ -818,26 +1147,30 @@ mod tests {
         let (tx, _rx) = flume::bounded(4);
         router.register(handle_id, &item_ids, &HashMap::new(), tx.clone());
 
+        let owner_thread = std::thread::current().id();
+        pending_menu_reaps().record_owner(handle_id, owner_thread);
         let store = NativeMenuStore {
             menu_bar: None,
             context_menus: HashMap::new(),
             items: HashMap::new(),
             #[cfg(target_os = "macos")]
-            nsview: None,
+            nsviews: AttachedWindows::default(),
             #[cfg(target_os = "macos")]
             attached_nsapp: false,
             #[cfg(target_os = "windows")]
-            hwnd: None,
+            hwnds: AttachedWindows::default(),
             #[cfg(target_os = "windows")]
-            attached_menu_hwnd: None,
+            attached_menu_window: None,
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            windows: AttachedWindows::default(),
         };
-        MAIN_THREAD_MENUS.with(|stores| {
-            stores.borrow_mut().insert(handle_id, store);
+        MAIN_THREAD_MENUS.with(|tls| {
+            tls.borrow_mut().stores.insert(handle_id, store);
         });
 
         let mut handle = NativeMenuHandle {
             handle_id,
-            owner_thread: std::thread::current().id(),
+            owner_thread,
             item_ids,
             event_tx: tx,
             router: Arc::clone(&router),
@@ -889,10 +1222,376 @@ mod tests {
         // Dropping handle on owner thread cleans up both TLS store and router registrations.
         drop(handle);
         let store_removed =
-            MAIN_THREAD_MENUS.with(|stores| !stores.borrow().contains_key(&handle_id));
+            MAIN_THREAD_MENUS.with(|tls| !tls.borrow().stores.contains_key(&handle_id));
         assert!(store_removed, "Drop must remove NativeMenuStore from TLS");
         assert!(!router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("save"),
         }));
+    }
+
+    #[test]
+    fn attached_windows_tracks_multi_window_lifetimes_and_falls_back_on_detach() {
+        let mut windows = AttachedWindows::<usize>::default();
+        assert_eq!(windows.active(), None);
+
+        windows.attach("main", 100);
+        windows.attach("inspector", 200);
+        assert_eq!(windows.active(), Some(("inspector", 200)));
+        assert_eq!(windows.handles.get("main").copied(), Some(100));
+
+        // Closing the active window falls back to the remaining live window.
+        assert_eq!(windows.detach("inspector"), Some(200));
+        assert_eq!(windows.handles.get("inspector").copied(), None);
+        assert_eq!(windows.active(), Some(("main", 100)));
+
+        // Re-attaching a window updates its handle and promotes it as most recent.
+        windows.attach("editor", 300);
+        windows.attach("main", 101);
+        assert_eq!(windows.active(), Some(("main", 101)));
+
+        // Closing a non-active window keeps the active window intact.
+        assert_eq!(windows.detach("editor"), Some(300));
+        assert_eq!(windows.active(), Some(("main", 101)));
+
+        // Closing the last window leaves no live handles.
+        assert_eq!(windows.detach("main"), Some(101));
+        assert_eq!(windows.active(), None);
+        assert_eq!(windows.detach("missing"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_detach_window_prevents_popup_uaf_on_closed_nsviews() {
+        use std::ptr::NonNull;
+
+        let router = Arc::new(NativeMenuRouter::default());
+        let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        let owner_thread = std::thread::current().id();
+        let (tx, _rx) = flume::bounded(4);
+        pending_menu_reaps().record_owner(handle_id, owner_thread);
+
+        let store = NativeMenuStore {
+            menu_bar: None,
+            context_menus: HashMap::new(),
+            items: HashMap::new(),
+            nsviews: AttachedWindows::default(),
+            attached_nsapp: false,
+        };
+        MAIN_THREAD_MENUS.with(|tls| {
+            tls.borrow_mut().stores.insert(handle_id, store);
+        });
+
+        let mut handle = NativeMenuHandle {
+            handle_id,
+            owner_thread,
+            item_ids: HashSet::new(),
+            event_tx: tx,
+            router,
+        };
+
+        // Synthetic non-null pointers are never dereferenced because `menu_bar` is None and
+        // we verify live NSView resolution directly without invoking AppKit on a test worker thread.
+        let mut dummy_a = 1u8;
+        let mut dummy_b = 2u8;
+        let ptr_a = NonNull::from(&mut dummy_a).cast::<std::ffi::c_void>();
+        let ptr_b = NonNull::from(&mut dummy_b).cast::<std::ffi::c_void>();
+
+        let raw_a = raw_window_handle::RawWindowHandle::AppKit(
+            raw_window_handle::AppKitWindowHandle::new(ptr_a),
+        );
+        let raw_b = raw_window_handle::RawWindowHandle::AppKit(
+            raw_window_handle::AppKitWindowHandle::new(ptr_b),
+        );
+
+        handle
+            .attach_window(&WindowHandleRef::new("win-a", Some(raw_a), None))
+            .unwrap();
+        handle
+            .attach_window(&WindowHandleRef::new("win-b", Some(raw_b), None))
+            .unwrap();
+
+        MAIN_THREAD_MENUS.with(|tls| {
+            let borrow = tls.borrow();
+            let st = borrow.stores.get(&handle_id).unwrap();
+            assert_eq!(
+                resolve_live_nsview(st).unwrap(),
+                ptr_b.as_ptr() as *const _
+            );
+        });
+
+        // Detaching "win-b" preserves live "win-a".
+        handle.detach_window("win-b");
+        MAIN_THREAD_MENUS.with(|tls| {
+            let borrow = tls.borrow();
+            let st = borrow.stores.get(&handle_id).unwrap();
+            assert_eq!(
+                resolve_live_nsview(st).unwrap(),
+                ptr_a.as_ptr() as *const _
+            );
+            assert_eq!(st.nsviews.handles.get("win-b").copied(), None);
+        });
+
+        // Detaching "win-a" leaves no live NSView; resolution fails cleanly without UAF.
+        handle.detach_window("win-a");
+        MAIN_THREAD_MENUS.with(|tls| {
+            let borrow = tls.borrow();
+            let st = borrow.stores.get(&handle_id).unwrap();
+            let err = resolve_live_nsview(st)
+                .expect_err("popup resolution with all windows closed must fail cleanly");
+            assert!(matches!(
+                err,
+                MenuError::BackendFailed(ref msg) if msg.contains("no live native NSView attached")
+            ));
+        });
+    }
+
+    #[test]
+    fn cross_thread_drop_queues_pending_reap_without_panicking_and_reaps_on_owner_thread() {
+        // Run on a dedicated owner thread so TLS and pending reaps stay isolated from parallel tests.
+        std::thread::spawn(|| {
+            let owner_thread = std::thread::current().id();
+            let router = Arc::new(NativeMenuRouter::default());
+            let item_ids = HashSet::from(["cross.save".to_string()]);
+            let (tx, _rx) = flume::bounded(4);
+            let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+
+            router.register(handle_id, &item_ids, &HashMap::new(), tx.clone());
+            pending_menu_reaps().record_owner(handle_id, owner_thread);
+            let store = NativeMenuStore {
+                menu_bar: None,
+                context_menus: HashMap::new(),
+                items: HashMap::new(),
+                #[cfg(target_os = "macos")]
+                nsviews: AttachedWindows::default(),
+                #[cfg(target_os = "macos")]
+                attached_nsapp: false,
+                #[cfg(target_os = "windows")]
+                hwnds: AttachedWindows::default(),
+                #[cfg(target_os = "windows")]
+                attached_menu_window: None,
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                windows: AttachedWindows::default(),
+            };
+            MAIN_THREAD_MENUS.with(|tls| {
+                tls.borrow_mut().stores.insert(handle_id, store);
+            });
+
+            let handle = NativeMenuHandle {
+                handle_id,
+                owner_thread,
+                item_ids,
+                event_tx: tx,
+                router: Arc::clone(&router),
+            };
+
+            // Dropping off the owner thread must not panic (even in debug builds).
+            std::thread::spawn(move || drop(handle))
+                .join()
+                .expect("cross-thread drop of NativeMenuHandle must not panic");
+
+            // Router entries are removed immediately on drop.
+            assert!(!router.dispatch_menu_event(&muda::MenuEvent {
+                id: muda::MenuId::new("cross.save"),
+            }));
+            // TLS store remains until owner thread drains pending reaps.
+            assert!(
+                MAIN_THREAD_MENUS.with(|tls| tls.borrow().stores.contains_key(&handle_id))
+            );
+
+            // Draining on the owner thread reaps the store cleanly.
+            let reaped = NativeMenuBackend::drain_pending_reaps();
+            assert_eq!(reaped, 1);
+            assert!(
+                !MAIN_THREAD_MENUS.with(|tls| tls.borrow().stores.contains_key(&handle_id))
+            );
+            assert_eq!(NativeMenuBackend::drain_pending_reaps(), 0);
+        })
+        .join()
+        .expect("owner thread test must succeed");
+    }
+
+    #[test]
+    fn pending_reap_queue_prevents_leaks_after_owner_thread_exit() {
+        fn insert_empty_store(handle_id: u64) {
+            let store = NativeMenuStore {
+                menu_bar: None,
+                context_menus: HashMap::new(),
+                items: HashMap::new(),
+                #[cfg(target_os = "macos")]
+                nsviews: AttachedWindows::default(),
+                #[cfg(target_os = "macos")]
+                attached_nsapp: false,
+                #[cfg(target_os = "windows")]
+                hwnds: AttachedWindows::default(),
+                #[cfg(target_os = "windows")]
+                attached_menu_window: None,
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                windows: AttachedWindows::default(),
+            };
+            MAIN_THREAD_MENUS.with(|tls| {
+                tls.borrow_mut().stores.insert(handle_id, store);
+            });
+        }
+
+        // 1. Owner thread exits BEFORE off-thread NativeMenuHandle::drop -> real MainThreadMenuStore::drop
+        //    clears owner registration so the late off-thread drop does not leak into pending.
+        let router_a = Arc::new(NativeMenuRouter::default());
+        let items_a = HashSet::from(["exit.before.drop".to_string()]);
+        let router_a_clone = Arc::clone(&router_a);
+        let items_a_clone = items_a.clone();
+        let (tid_a, handle_a) = std::thread::spawn(move || {
+            let tid = std::thread::current().id();
+            let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+            let (tx, _rx) = flume::bounded(2);
+            insert_empty_store(handle_id);
+            pending_menu_reaps().record_owner(handle_id, tid);
+            router_a_clone.register(handle_id, &items_a_clone, &HashMap::new(), tx.clone());
+            let handle = NativeMenuHandle {
+                handle_id,
+                owner_thread: tid,
+                item_ids: items_a_clone,
+                event_tx: tx,
+                router: router_a_clone,
+            };
+            (tid, handle)
+        })
+        .join()
+        .expect("owner thread A must exit cleanly");
+
+        drop(handle_a);
+        assert!(
+            pending_menu_reaps().take_for_thread(tid_a).is_empty(),
+            "late off-thread drop after owner thread exit must not enqueue pending reap"
+        );
+        assert!(!router_a.dispatch_menu_event(&muda::MenuEvent {
+            id: muda::MenuId::new("exit.before.drop"),
+        }));
+
+        // 2. Off-thread NativeMenuHandle::drop happens BEFORE owner thread exits without draining ->
+        //    real MainThreadMenuStore::drop clears the pending queue on thread exit.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        let router_b = Arc::new(NativeMenuRouter::default());
+        let router_b_clone = Arc::clone(&router_b);
+        let owner_b = std::thread::spawn(move || {
+            let tid = std::thread::current().id();
+            let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+            let item_ids = HashSet::from(["drop.before.exit".to_string()]);
+            let (tx, _rx) = flume::bounded(2);
+            insert_empty_store(handle_id);
+            pending_menu_reaps().record_owner(handle_id, tid);
+            router_b_clone.register(handle_id, &item_ids, &HashMap::new(), tx.clone());
+            let handle = NativeMenuHandle {
+                handle_id,
+                owner_thread: tid,
+                item_ids,
+                event_tx: tx,
+                router: router_b_clone,
+            };
+            ready_tx.send((tid, handle)).unwrap();
+            exit_rx.recv().unwrap();
+            // Exit without calling drain_pending_reaps().
+        });
+
+        let (tid_b, handle_b) = ready_rx.recv().unwrap();
+        drop(handle_b);
+        exit_tx.send(()).unwrap();
+        owner_b.join().expect("owner thread B must exit cleanly");
+        assert!(
+            pending_menu_reaps().take_for_thread(tid_b).is_empty(),
+            "owner thread TLS teardown must clear un-drained pending reaps"
+        );
+
+        // 3. Sibling live thread isolation: draining on thread D must not steal thread C's pending reaps.
+        let (c_ready_tx, c_ready_rx) = std::sync::mpsc::channel();
+        let (c_drain_tx, c_drain_rx) = std::sync::mpsc::channel();
+        let (c_result_tx, c_result_rx) = std::sync::mpsc::channel();
+        let owner_c = std::thread::spawn(move || {
+            let tid = std::thread::current().id();
+            let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+            let (tx, _rx) = flume::bounded(2);
+            insert_empty_store(handle_id);
+            pending_menu_reaps().record_owner(handle_id, tid);
+            let handle = NativeMenuHandle {
+                handle_id,
+                owner_thread: tid,
+                item_ids: HashSet::new(),
+                event_tx: tx,
+                router: Arc::new(NativeMenuRouter::default()),
+            };
+            c_ready_tx.send(handle).unwrap();
+            c_drain_rx.recv().unwrap();
+            let reaped = NativeMenuBackend::drain_pending_reaps();
+            let still_present =
+                MAIN_THREAD_MENUS.with(|tls| tls.borrow().stores.contains_key(&handle_id));
+            c_result_tx.send((reaped, still_present)).unwrap();
+        });
+
+        let handle_c = c_ready_rx.recv().unwrap();
+        drop(handle_c);
+        // Sibling thread D draining must reap 0 and leave thread C's entry intact.
+        let sibling_reaped = std::thread::spawn(NativeMenuBackend::drain_pending_reaps)
+            .join()
+            .expect("sibling thread D must not panic");
+        assert_eq!(sibling_reaped, 0);
+
+        c_drain_tx.send(()).unwrap();
+        let (c_reaped, c_still_present) = c_result_rx.recv().unwrap();
+        owner_c.join().expect("owner thread C must exit cleanly");
+        assert_eq!(c_reaped, 1);
+        assert!(!c_still_present);
+    }
+
+    #[test]
+    fn drain_pending_reaps_preserves_ids_when_tls_is_mutably_borrowed() {
+        std::thread::spawn(|| {
+            let owner_thread = std::thread::current().id();
+            let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+            let (tx, _rx) = flume::bounded(2);
+            let store = NativeMenuStore {
+                menu_bar: None,
+                context_menus: HashMap::new(),
+                items: HashMap::new(),
+                #[cfg(target_os = "macos")]
+                nsviews: AttachedWindows::default(),
+                #[cfg(target_os = "macos")]
+                attached_nsapp: false,
+                #[cfg(target_os = "windows")]
+                hwnds: AttachedWindows::default(),
+                #[cfg(target_os = "windows")]
+                attached_menu_window: None,
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                windows: AttachedWindows::default(),
+            };
+            MAIN_THREAD_MENUS.with(|tls| {
+                tls.borrow_mut().stores.insert(handle_id, store);
+            });
+            pending_menu_reaps().record_owner(handle_id, owner_thread);
+            let handle = NativeMenuHandle {
+                handle_id,
+                owner_thread,
+                item_ids: HashSet::new(),
+                event_tx: tx,
+                router: Arc::new(NativeMenuRouter::default()),
+            };
+
+            std::thread::spawn(move || drop(handle))
+                .join()
+                .expect("off-thread drop must succeed");
+
+            // While MAIN_THREAD_MENUS is mutably borrowed, drain must skip WITHOUT discarding IDs.
+            let drained_while_borrowed = MAIN_THREAD_MENUS.with(|tls| {
+                let _guard = tls.borrow_mut();
+                NativeMenuBackend::drain_pending_reaps()
+            });
+            assert_eq!(drained_while_borrowed, 0);
+            assert!(MAIN_THREAD_MENUS.with(|tls| tls.borrow().stores.contains_key(&handle_id)));
+
+            // Once the RefMut borrow ends, the next drain reaps the preserved handle_id cleanly.
+            assert_eq!(NativeMenuBackend::drain_pending_reaps(), 1);
+            assert!(!MAIN_THREAD_MENUS.with(|tls| tls.borrow().stores.contains_key(&handle_id)));
+        })
+        .join()
+        .expect("owner thread test must succeed");
     }
 }

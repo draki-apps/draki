@@ -336,6 +336,9 @@ impl DrakiPlugin for MultiWindowPlugin {
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        if self.manager.is_some() {
+            return Ok(());
+        }
         self.config.validate().map_err(|err| PluginError::InitFailed {
             plugin: PLUGIN_NAME,
             message: err.to_string(),
@@ -346,11 +349,21 @@ impl DrakiPlugin for MultiWindowPlugin {
             self.registry.clone(),
             Arc::clone(&self.listener),
         );
+        let mut opened_labels: Vec<String> = Vec::with_capacity(self.config.initial_windows.len());
         for window in &self.config.initial_windows {
-            manager.open(window.clone()).map_err(|err| PluginError::InitFailed {
-                plugin: PLUGIN_NAME,
-                message: err.to_string(),
-            })?;
+            match manager.open(window.clone()) {
+                Ok(info) => opened_labels.push(info.label),
+                Err(err) => {
+                    for label in opened_labels.iter().rev() {
+                        let _ = manager.close(label);
+                    }
+                    self.registry.clear();
+                    return Err(PluginError::InitFailed {
+                        plugin: PLUGIN_NAME,
+                        message: err.to_string(),
+                    });
+                }
+            }
         }
         self.manager = Some(manager);
         Ok(())
@@ -391,6 +404,7 @@ impl DrakiPlugin for MultiWindowPlugin {
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
         self.manager = None;
+        self.registry.clear();
     }
 }
 
@@ -1186,5 +1200,211 @@ mod tests {
 
         direct.on_shutdown(&boot_ctx);
         assert!(matches!(direct.manager(), Err(MultiWindowError::NotBooted)));
+        assert!(
+            direct.registry().is_empty(),
+            "on_shutdown must clear all tracked entries from registry"
+        );
+        assert_eq!(direct.registry().focused_label(), None);
+    }
+
+    #[test]
+    fn partial_on_boot_failure_rolls_back_registry_and_closes_already_opened_windows() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Small command queue capacity (1) causes the 2nd initial window to fail with CommandQueueFull.
+        let cfg = MultiWindowConfig::new()
+            .with_max_windows(4)
+            .with_initial_window(WindowOpenOptions::new("first").route("/first"))
+            .with_initial_window(WindowOpenOptions::new("second").route("/second"));
+        let mut plugin = MultiWindowPlugin::with_config(cfg).expect("valid config");
+        let registry = plugin.registry();
+
+        let mut tiny_host = AppLifecycle::with_target_and_capacity(
+            "TinyBoot",
+            "dev.draki.tinyboot",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            1,
+        );
+        let ctx_slot = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&ctx_slot);
+        tiny_host.on_boot(move |ctx| {
+            *capture.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+            Ok(())
+        });
+        tiny_host.boot().unwrap();
+        let tiny_ctx = ctx_slot.lock().expect("ctx slot poisoned").take().unwrap();
+        let tiny_rx = tiny_host.command_receiver();
+
+        let err = plugin
+            .on_boot(&tiny_ctx)
+            .expect_err("2nd initial window must fail when command channel capacity is 1");
+        assert!(matches!(
+            err,
+            PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                ref message,
+            } if message.contains("command queue is full")
+        ));
+        assert!(matches!(plugin.manager(), Err(MultiWindowError::NotBooted)));
+        assert!(
+            registry.is_empty(),
+            "partial on_boot failure must roll back primary and previously opened windows"
+        );
+        assert_eq!(registry.focused_label(), None);
+        // Exactly one Open("first") command was queued before the 2nd failed.
+        assert_eq!(
+            tiny_rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Open(
+                WindowOpenOptions::new("first").route("/first")
+            ))
+        );
+        assert_eq!(tiny_rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+        // 2. Open 2 initial windows ("first", "second"), inject "blocker" on "second" open to hit
+        //    max_windows = 4 before "third", and verify reverse-order Close + full rollback.
+        struct FillSlotsOnSecondOpen {
+            handle: draki_runtime::AppHandle,
+            registry: WindowRegistry,
+            injected_ok: Arc<AtomicBool>,
+        }
+        impl MultiWindowEventListener for FillSlotsOnSecondOpen {
+            fn on_window_event(&self, event: &MultiWindowEvent) {
+                if matches!(event, MultiWindowEvent::Opened { label, .. } if label == "second") {
+                    let mgr = MultiWindowManager::new(self.handle.clone(), self.registry.clone());
+                    let opened = mgr
+                        .open(WindowOpenOptions::new("blocker").route("/blocker"))
+                        .is_ok();
+                    self.injected_ok.store(opened, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "RollbackClose",
+            "dev.draki.rollbackclose",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        let ctx_slot2 = Arc::new(Mutex::new(None));
+        let capture2 = Arc::clone(&ctx_slot2);
+        host.on_boot(move |ctx| {
+            *capture2.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+            Ok(())
+        });
+        host.boot().unwrap();
+        let boot_ctx2 = ctx_slot2.lock().expect("ctx slot poisoned").take().unwrap();
+        let rx = host.command_receiver();
+
+        let injected_ok = Arc::new(AtomicBool::new(false));
+        let cfg2 = MultiWindowConfig::new()
+            .with_max_windows(4)
+            .with_initial_window(WindowOpenOptions::new("first").route("/first"))
+            .with_initial_window(WindowOpenOptions::new("second").route("/second"))
+            .with_initial_window(WindowOpenOptions::new("third").route("/third"));
+        let mut plugin2 = MultiWindowPlugin::with_config(cfg2).unwrap();
+        let reg2 = plugin2.registry();
+        plugin2 = plugin2.with_listener(Arc::new(FillSlotsOnSecondOpen {
+            handle: host.handle(),
+            registry: reg2.clone(),
+            injected_ok: Arc::clone(&injected_ok),
+        }));
+
+        let err2 = plugin2
+            .on_boot(&boot_ctx2)
+            .expect_err("3rd initial window must fail once max_windows is reached");
+        assert!(injected_ok.load(Ordering::SeqCst), "blocker open must succeed");
+        assert!(matches!(
+            err2,
+            PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                ref message,
+            } if message.contains("maximum open window limit (4) reached")
+        ));
+        assert!(matches!(plugin2.manager(), Err(MultiWindowError::NotBooted)));
+        assert!(reg2.is_empty());
+        assert_eq!(reg2.focused_label(), None);
+
+        let cmds: Vec<AppCommand> = rx.try_iter().collect();
+        assert_eq!(
+            cmds,
+            vec![
+                AppCommand::Window(WindowCommand::Open(
+                    WindowOpenOptions::new("first").route("/first")
+                )),
+                AppCommand::Window(WindowCommand::Open(
+                    WindowOpenOptions::new("second").route("/second")
+                )),
+                AppCommand::Window(WindowCommand::Open(
+                    WindowOpenOptions::new("blocker").route("/blocker")
+                )),
+                AppCommand::Window(WindowCommand::for_window("second", WindowCommand::Close)),
+                AppCommand::Window(WindowCommand::for_window("first", WindowCommand::Close)),
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_on_boot_is_idempotent_and_preserves_registered_windows() {
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "IdempotentBoot",
+            "dev.draki.idempotentboot",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            16,
+        );
+        let ctx_slot = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&ctx_slot);
+        host.on_boot(move |ctx| {
+            *capture.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+            Ok(())
+        });
+        host.boot().unwrap();
+        let boot_ctx = ctx_slot.lock().expect("ctx slot poisoned").take().unwrap();
+        let rx = host.command_receiver();
+
+        let cfg = MultiWindowConfig::new()
+            .with_initial_window(WindowOpenOptions::new("inspector").route("/inspector"));
+        let mut plugin = MultiWindowPlugin::with_config(cfg).unwrap();
+        let registry = plugin.registry();
+
+        plugin.on_boot(&boot_ctx).unwrap();
+        let _ = rx.try_recv().unwrap(); // Open("inspector")
+        plugin
+            .manager()
+            .unwrap()
+            .open(WindowOpenOptions::new("notes").route("/notes"))
+            .unwrap();
+        let _ = rx.try_recv().unwrap(); // Open("notes")
+
+        // Second on_boot must be a clean no-op that neither duplicates commands nor wipes registry.
+        plugin.on_boot(&boot_ctx).unwrap();
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+        assert_eq!(registry.labels(), vec!["inspector", "main", "notes"]);
+    }
+
+    #[test]
+    fn on_shutdown_clears_primary_and_secondary_registry_entries() {
+        let cfg = MultiWindowConfig::new()
+            .with_initial_window(WindowOpenOptions::new("inspector").route("/inspector"));
+        let plugin = MultiWindowPlugin::with_config(cfg).unwrap();
+        let registry = plugin.registry();
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "ShutdownClean",
+            "dev.draki.shutdownclean",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        );
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+        assert_eq!(registry.labels(), vec!["inspector", "main"]);
+        assert_eq!(registry.focused_label().as_deref(), Some("main"));
+
+        host.shutdown();
+        assert!(registry.is_empty());
+        assert_eq!(registry.focused_label(), None);
     }
 }

@@ -15,6 +15,8 @@ pub trait MenuHandle: Send + 'static {
         Ok(())
     }
 
+    fn detach_window(&mut self, _window_id: &str) {}
+
     fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MenuError>;
 
     fn set_checked(&mut self, id: &str, checked: bool) -> Result<(), MenuError>;
@@ -235,6 +237,7 @@ impl MenuBackend for InMemoryMenuBackend {
             guard.create_count += 1;
             guard.items = items;
             guard.context_menus = context_menus;
+            guard.attached_windows.clear();
             guard.event_tx = Some(tx);
         }
 
@@ -253,23 +256,38 @@ struct InMemoryMenuHandle {
 
 impl Drop for InMemoryMenuHandle {
     fn drop(&mut self) {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
-        guard.active = false;
-        guard.event_tx = None;
+        match self.state.lock() {
+            Ok(mut guard) => {
+                guard.active = false;
+                guard.attached_windows.clear();
+                guard.event_tx = None;
+            }
+            Err(_) if std::thread::panicking() => {}
+            Err(poisoned) => panic!("in-memory menu state mutex poisoned: {poisoned}"),
+        }
     }
 }
 
 impl MenuHandle for InMemoryMenuHandle {
     fn attach_window(&mut self, window: &WindowHandleRef<'_>) -> Result<(), MenuError> {
+        let id = window.window_id().to_string();
         let mut guard = self
             .state
             .lock()
             .expect("in-memory menu state mutex poisoned");
-        guard.attached_windows.push(window.window_id().to_string());
+        guard.attached_windows.retain(|existing| existing != &id);
+        guard.attached_windows.push(id);
         Ok(())
+    }
+
+    fn detach_window(&mut self, window_id: &str) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("in-memory menu state mutex poisoned");
+        guard
+            .attached_windows
+            .retain(|existing| existing != window_id);
     }
 
     fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MenuError> {

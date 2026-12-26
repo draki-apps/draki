@@ -42,7 +42,7 @@ impl FocusManager {
     /// Prunes stale traps and focus targets after the underlying tree is replaced.
     pub fn sync_with_tree(&mut self, tree: &mut A11yTree) {
         let mut pruned_any = false;
-        let mut pending_restore: Option<A11yNodeId> = None;
+        let mut pending_restore: Option<Option<A11yNodeId>> = None;
         let mut kept: Vec<FocusTrapFrame> = Vec::with_capacity(self.trap_stack.len());
 
         for mut frame in self.trap_stack.drain(..) {
@@ -50,13 +50,13 @@ impl FocusManager {
                 && !tree.is_hidden_in_tree(&frame.container_id)
             {
                 if let Some(earlier) = pending_restore.take() {
-                    frame.restore_focus = Some(earlier);
+                    frame.restore_focus = earlier;
                 }
                 kept.push(frame);
             } else {
                 pruned_any = true;
                 if pending_restore.is_none() {
-                    pending_restore = frame.restore_focus;
+                    pending_restore = Some(frame.restore_focus);
                 }
             }
         }
@@ -69,6 +69,7 @@ impl FocusManager {
 
         if !current_valid && (self.focused.is_some() || pruned_any) {
             self.focused = pending_restore
+                .flatten()
                 .filter(|id| self.can_focus_in_current_scope(tree, id))
                 .or_else(|| {
                     if self.active_trap().is_some() {
@@ -212,8 +213,12 @@ impl FocusManager {
             .iter()
             .position(|frame| frame.container_id == container_id)
         {
-            let frame = self.trap_stack.remove(existing_pos);
-            self.trap_stack.push(frame);
+            if existing_pos + 1 < self.trap_stack.len() {
+                let mut frame = self.trap_stack.remove(existing_pos);
+                self.trap_stack[existing_pos].restore_focus = frame.restore_focus;
+                frame.restore_focus = self.focused.clone();
+                self.trap_stack.push(frame);
+            }
         } else {
             let restore_focus = self.focused.clone();
             self.trap_stack.push(FocusTrapFrame {

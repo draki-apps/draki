@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   Column,
@@ -52,6 +53,7 @@ import {
   restrictToVerticalAxis,
   verticalListSortingStrategy,
 } from "../src/index.ts";
+import { emitDragDataRust, escapeRustString } from "../src/emit_shared.ts";
 import { defineFeatureSuite, type BddStep } from "../../../tests/bdd/ts-harness.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -606,3 +608,41 @@ defineFeatureSuite(
   cleanupWorld,
   { tag: "ts" },
 );
+
+test("escapeRustString emits valid Rust escapes for control chars, lone surrogates, and all 9 BiDi overrides", () => {
+  assert.equal(escapeRustString(""), '""');
+  assert.equal(escapeRustString('a\\b"c\n\r\t\0'), '"a\\\\b\\"c\\n\\r\\t\\0"');
+
+  // Control chars including \b (0x08) and \f (0x0c) which JSON.stringify emits as invalid Rust escapes.
+  assert.equal(escapeRustString("\b\f\x01\x1f\x7f"), '"\\u{08}\\u{0c}\\u{01}\\u{1f}\\u{7f}"');
+
+  // Lone UTF-16 surrogates map to U+FFFD while valid surrogate pairs are preserved.
+  assert.equal(escapeRustString("\uD800"), '"\\u{fffd}"');
+  assert.equal(escapeRustString("\uD800a"), '"\\u{fffd}a"');
+  assert.equal(escapeRustString("\uDC00"), '"\\u{fffd}"');
+  assert.equal(escapeRustString("🚀"), '"🚀"');
+  assert.equal(escapeRustString("\uD800🚀"), '"\\u{fffd}🚀"');
+
+  // All 9 BiDi directional control characters must be escaped.
+  const bidi = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
+  assert.equal(
+    escapeRustString(bidi),
+    '"\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}"',
+  );
+
+  // emitDragDataRust uses escapeRustString for group, container, and attrs keys/values and produces valid Rust.
+  const rustDataExpr = emitDragDataRust({
+    group: "card\b\f",
+    container: "lane\u202e",
+    index: 2,
+    attrs: {
+      "k\uD800": "v\uDC00\u2066🚀",
+    },
+  });
+  assert.ok(!rustDataExpr.includes("\\b"));
+  assert.ok(!rustDataExpr.includes("\\f"));
+  assert.ok(rustDataExpr.includes('.with_group("card\\u{08}\\u{0c}")'));
+  assert.ok(rustDataExpr.includes('.with_container("lane\\u{202e}")'));
+  assert.ok(rustDataExpr.includes('.with_attr("k\\u{fffd}", "v\\u{fffd}\\u{2066}🚀")'));
+  assertValidRustSyntax(`fn check() { let _d = ${rustDataExpr}; }`);
+});

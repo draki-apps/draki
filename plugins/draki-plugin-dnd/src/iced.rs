@@ -24,9 +24,15 @@ use crate::sensor::{KeyboardKey, SensorConfig};
 use crate::sortable::{BuiltinSortingStrategy, SortableContainer};
 use crate::state::{DndConfig, DndEngine};
 use crate::types::{
-    AutoScrollConfig, DndEvent, DragCancelEvent, DragData, DragEndEvent, DragMoveEvent,
-    DragOverEvent, DragStartEvent, DraggableNode, DroppableNode,
+    AutoScrollConfig, DndEvent, DragCancelEvent, DragCancelReason, DragData, DragEndEvent,
+    DragMoveEvent, DragOverEvent, DragStartEvent, DraggableNode, DroppableNode,
 };
+
+struct EventDispatchOutcome {
+    events: Vec<DndEvent>,
+    capture: bool,
+    request_redraw: bool,
+}
 
 struct IcedDndState {
     engine: DndEngine,
@@ -47,6 +53,74 @@ impl IcedDndState {
 
     fn now_ms(&self, now: Instant) -> u64 {
         now.saturating_duration_since(self.epoch).as_millis() as u64
+    }
+
+    fn handle_event(
+        &mut self,
+        event: &Event,
+        cursor: iced::mouse::Cursor,
+        now: Instant,
+    ) -> EventDispatchOutcome {
+        let was_active = self.engine.active().is_some();
+        let mut events = Vec::new();
+        let mut capture = false;
+        let mut request_redraw = false;
+
+        match event {
+            Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position() {
+                    let pt = point_from_iced(pos);
+                    let ms = self.now_ms(now);
+                    if let Some(hit) = self
+                        .engine
+                        .draggables()
+                        .iter()
+                        .rev()
+                        .find(|d| d.hit_test_activator(pt))
+                        .map(|d| d.id.clone())
+                    {
+                        self.focused_draggable = Some(hit);
+                    }
+                    events = self.engine.on_pointer_down(pt, ms);
+                    request_redraw = self.engine.has_pending_delay();
+                    capture = !events.is_empty();
+                }
+            }
+            Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                let pt = point_from_iced(*position);
+                let ms = self.now_ms(now);
+                events = self.engine.on_pointer_move(pt, ms);
+                capture = was_active || self.engine.active().is_some();
+            }
+            Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                // If released outside the window (`cursor.position()` is `None`), cancel with
+                // `PointerLost` instead of teleporting the drop to `(0, 0)`.
+                events = match cursor.position() {
+                    Some(pos) => self.engine.on_pointer_up(point_from_iced(pos)),
+                    None => self.engine.cancel(DragCancelReason::PointerLost),
+                };
+                capture = was_active;
+            }
+            Event::Window(iced::window::Event::RedrawRequested(t)) => {
+                let ms = self.now_ms(*t);
+                events = self.engine.on_tick(ms);
+                request_redraw = self.engine.has_pending_delay();
+            }
+            Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. }) => {
+                if let Some(kb_key) = map_named_key(key) {
+                    let focused = self.focused_draggable.clone();
+                    events = self.engine.on_key_down(kb_key, focused.as_deref());
+                    capture = !events.is_empty();
+                }
+            }
+            _ => {}
+        }
+
+        EventDispatchOutcome {
+            events,
+            capture,
+            request_redraw,
+        }
     }
 }
 
@@ -333,75 +407,17 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for DndContext<'_, Me
             st.last_end = None;
         }
 
-        let was_active = state.borrow().engine.active().is_some();
         let now = match event {
             Event::Window(iced::window::Event::RedrawRequested(t)) => *t,
             _ => Instant::now(),
         };
 
-        let mut emitted = Vec::new();
-        let mut capture = false;
-
-        match event {
-            Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
-                if let Some(pos) = cursor.position() {
-                    let pt = point_from_iced(pos);
-                    let mut st = state.borrow_mut();
-                    let ms = st.now_ms(now);
-                    if let Some(hit) = st
-                        .engine
-                        .draggables()
-                        .iter()
-                        .rev()
-                        .find(|d| d.hit_test_activator(pt))
-                        .map(|d| d.id.clone())
-                    {
-                        st.focused_draggable = Some(hit);
-                    }
-                    emitted = st.engine.on_pointer_down(pt, ms);
-                    if st.engine.has_pending_delay() {
-                        shell.request_redraw();
-                    }
-                    capture = !emitted.is_empty();
-                }
-            }
-            Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-                let pt = point_from_iced(*position);
-                let mut st = state.borrow_mut();
-                let ms = st.now_ms(now);
-                emitted = st.engine.on_pointer_move(pt, ms);
-                capture = was_active || st.engine.active().is_some();
-            }
-            Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
-                let pt = cursor
-                    .position()
-                    .map(point_from_iced)
-                    .unwrap_or(Point::ZERO);
-                let mut st = state.borrow_mut();
-                emitted = st.engine.on_pointer_up(pt);
-                capture = was_active;
-            }
-            Event::Window(iced::window::Event::RedrawRequested(t)) => {
-                let mut st = state.borrow_mut();
-                let ms = st.now_ms(*t);
-                emitted = st.engine.on_tick(ms);
-                if st.engine.has_pending_delay() {
-                    shell.request_redraw();
-                }
-            }
-            Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. }) => {
-                if let Some(kb_key) = map_named_key(key) {
-                    let mut st = state.borrow_mut();
-                    let focused = st.focused_draggable.clone();
-                    emitted = st.engine.on_key_down(kb_key, focused.as_deref());
-                    capture = !emitted.is_empty();
-                }
-            }
-            _ => {}
+        let outcome = state.borrow_mut().handle_event(event, cursor, now);
+        if outcome.request_redraw {
+            shell.request_redraw();
         }
-
-        self.dispatch_events(emitted, &state, shell);
-        if capture {
+        self.dispatch_events(outcome.events, &state, shell);
+        if outcome.capture {
             shell.capture_event();
         }
 
@@ -1604,5 +1620,54 @@ mod tests {
             Rect::new(1.0, 2.0, 3.0, 4.0)
         );
         assert_eq!(point_from_iced(IcedPoint::new(5.5, 6.5)), Point::new(5.5, 6.5));
+    }
+
+    #[test]
+    fn iced_button_released_with_unavailable_cursor_cancels_instead_of_dropping_at_origin() {
+        let mut st = IcedDndState::new(DndConfig::new("board"));
+        // Place a droppable squarely at the window origin (0, 0) that would catch any teleported drop.
+        st.engine
+            .register_droppable(DroppableNode::new("origin-zone", Rect::new(0.0, 0.0, 60.0, 60.0)));
+        st.engine
+            .register_draggable(DraggableNode::new("card-1", Rect::new(120.0, 120.0, 50.0, 50.0)));
+
+        let now = st.epoch;
+        let press = Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+        let start = st.handle_event(
+            &press,
+            iced::mouse::Cursor::Available(IcedPoint::new(130.0, 130.0)),
+            now,
+        );
+        assert!(start.capture);
+        assert_eq!(st.engine.active_id(), Some("card-1"));
+
+        // Release outside the window (Cursor::Unavailable): must cancel with PointerLost, NOT drop at (0, 0).
+        let release = Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left));
+        let outcome = st.handle_event(&release, iced::mouse::Cursor::Unavailable, now);
+        assert!(outcome.capture);
+        assert!(st.engine.active().is_none());
+        assert_eq!(outcome.events.len(), 1);
+        assert!(matches!(
+            &outcome.events[0],
+            DndEvent::Cancel(ev)
+                if ev.active_id == "card-1" && ev.reason == DragCancelReason::PointerLost
+        ));
+
+        // Release inside the window over "origin-zone" DOES still drop onto "origin-zone".
+        let _ = st.handle_event(
+            &press,
+            iced::mouse::Cursor::Available(IcedPoint::new(130.0, 130.0)),
+            now,
+        );
+        let drop_outcome = st.handle_event(
+            &release,
+            iced::mouse::Cursor::Available(IcedPoint::new(20.0, 20.0)),
+            now,
+        );
+        assert!(drop_outcome.capture);
+        assert!(drop_outcome.events.iter().any(|ev| matches!(
+            ev,
+            DndEvent::End(end) if end.active_id == "card-1" && end.over_id.as_deref() == Some("origin-zone")
+        )));
     }
 }

@@ -8,7 +8,8 @@ mod error;
 mod focus;
 mod tree;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::ThreadId;
 
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
@@ -92,14 +93,186 @@ struct A11yPluginState {
     announcer: LiveRegionAnnouncer,
     preferences: A11yPreferences,
     app_handle: Option<AppHandle>,
+    active_delivery: Option<(ThreadId, usize)>,
+    tree_gen: u64,
+    announcer_gen: u64,
+    prefs_gen: u64,
+}
+
+/// RAII delivery turn serializing cross-thread backend calls without holding any `MutexGuard`
+/// across external callbacks, while allowing same-thread re-entrant backend callbacks to proceed
+/// without deadlocking.
+struct DeliveryTurn<'a> {
+    state: &'a Mutex<A11yPluginState>,
+    cv: &'a Condvar,
+    active: bool,
+}
+
+impl<'a> DeliveryTurn<'a> {
+    fn new(state: &'a Mutex<A11yPluginState>, cv: &'a Condvar) -> Self {
+        Self {
+            state,
+            cv,
+            active: false,
+        }
+    }
+
+    fn enter(&mut self) -> MutexGuard<'a, A11yPluginState> {
+        let current = std::thread::current().id();
+        let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        while let Some((owner, _)) = guard.active_delivery {
+            if owner == current {
+                break;
+            }
+            guard = self
+                .cv
+                .wait(guard)
+                .expect("a11y plugin state mutex poisoned");
+        }
+        match &mut guard.active_delivery {
+            Some((_, depth)) => *depth += 1,
+            None => guard.active_delivery = Some((current, 1)),
+        }
+        self.active = true;
+        guard
+    }
+
+    fn release(mut self) {
+        self.release_inner();
+        self.active = false;
+    }
+
+    fn release_inner(&self) {
+        if !self.active {
+            return;
+        }
+        let should_notify = {
+            match self.state.lock() {
+                Ok(mut guard) => match &mut guard.active_delivery {
+                    Some((_, depth)) if *depth > 1 => {
+                        *depth -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        guard.active_delivery = None;
+                        true
+                    }
+                    None => false,
+                },
+                Err(_) if std::thread::panicking() => true,
+                Err(poisoned) => panic!("a11y plugin state mutex poisoned: {poisoned}"),
+            }
+        };
+        if should_notify {
+            self.cv.notify_all();
+        }
+    }
+}
+
+impl Drop for DeliveryTurn<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.release_inner();
+            self.active = false;
+        }
+    }
+}
+
+enum PendingRollback {
+    Tree {
+        prev_tree: Box<A11yTree>,
+        prev_focus: FocusManager,
+        prev_gen: u64,
+        expected_gen: u64,
+    },
+    Announcer {
+        prev_announcer: LiveRegionAnnouncer,
+        prev_gen: u64,
+        expected_gen: u64,
+    },
+    Preferences {
+        prev_prefs: A11yPreferences,
+        prev_gen: u64,
+        expected_gen: u64,
+    },
+}
+
+/// RAII guard restoring prior state and generation if a backend call returns `Err` or panics
+/// before [`Self::commit`] is called.
+///
+/// Always construct after releasing the state `MutexGuard` while an outer [`DeliveryTurn`] is
+/// live, so LIFO drop executes rollback before releasing the delivery turn.
+struct RollbackGuard<'a> {
+    state: &'a Mutex<A11yPluginState>,
+    pending: Option<PendingRollback>,
+}
+
+impl<'a> RollbackGuard<'a> {
+    fn new(state: &'a Mutex<A11yPluginState>, pending: PendingRollback) -> Self {
+        Self {
+            state,
+            pending: Some(pending),
+        }
+    }
+
+    fn commit(mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for RollbackGuard<'_> {
+    fn drop(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(_) if std::thread::panicking() => return,
+            Err(poisoned) => panic!("a11y plugin state mutex poisoned: {poisoned}"),
+        };
+        match pending {
+            PendingRollback::Tree {
+                prev_tree,
+                prev_focus,
+                prev_gen,
+                expected_gen,
+            } => {
+                if guard.tree_gen == expected_gen {
+                    guard.tree = *prev_tree;
+                    guard.focus = prev_focus;
+                    guard.tree_gen = prev_gen;
+                }
+            }
+            PendingRollback::Announcer {
+                prev_announcer,
+                prev_gen,
+                expected_gen,
+            } => {
+                if guard.announcer_gen == expected_gen {
+                    guard.announcer = prev_announcer;
+                    guard.announcer_gen = prev_gen;
+                }
+            }
+            PendingRollback::Preferences {
+                prev_prefs,
+                prev_gen,
+                expected_gen,
+            } => {
+                if guard.prefs_gen == expected_gen {
+                    guard.preferences = prev_prefs;
+                    guard.prefs_gen = prev_gen;
+                }
+            }
+        }
+    }
 }
 
 /// Draki accessibility plugin combining an AccessKit semantic bridge, nested focus trap stack,
 /// bounded live-region announcer, and automated WCAG 2.1 auditor.
 pub struct A11yPlugin<B: A11yBackend = AccessKitBackend> {
     backend: B,
-    mutation_lock: Mutex<()>,
     state: Mutex<A11yPluginState>,
+    delivery_cv: Condvar,
     listener: Arc<dyn A11yEventListener>,
 }
 
@@ -126,14 +299,18 @@ impl<B: A11yBackend> A11yPlugin<B> {
     pub fn with_backend(backend: B) -> Self {
         Self {
             backend,
-            mutation_lock: Mutex::new(()),
             state: Mutex::new(A11yPluginState {
                 tree: A11yTree::default(),
                 focus: FocusManager::new(),
                 announcer: LiveRegionAnnouncer::default(),
                 preferences: A11yPreferences::default(),
                 app_handle: None,
+                active_delivery: None,
+                tree_gen: 0,
+                announcer_gen: 0,
+                prefs_gen: 0,
             }),
+            delivery_cv: Condvar::new(),
             listener: Arc::new(DummyA11yEventListener),
         }
     }
@@ -156,37 +333,26 @@ impl<B: A11yBackend> A11yPlugin<B> {
         &self.backend
     }
 
-    pub fn set_tree(&self, tree: A11yTree) -> Result<accesskit::TreeUpdate, A11yError> {
-        let (update, events, handle) = {
-            let _op = self
-                .mutation_lock
-                .lock()
-                .expect("a11y mutation lock poisoned");
-            let (prev_focus, prev_trap, prev_depth, mut candidate_tree, mut candidate_focus) = {
-                let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
-                (
-                    guard.focus.focused().cloned(),
-                    guard.focus.active_trap().cloned(),
-                    guard.focus.trap_depth(),
-                    tree,
-                    guard.focus.clone(),
-                )
-            };
+    pub fn set_tree(&self, mut tree: A11yTree) -> Result<accesskit::TreeUpdate, A11yError> {
+        let mut turn = DeliveryTurn::new(&self.state, &self.delivery_cv);
+        let (update, events, handle, pending) = {
+            let mut guard = turn.enter();
+            let prev_focus_id = guard.focus.focused().cloned();
+            let prev_trap = guard.focus.active_trap().cloned();
+            let prev_depth = guard.focus.trap_depth();
 
-            candidate_focus.sync_with_tree(&mut candidate_tree);
-            let next_focus = candidate_focus.focused().cloned();
-            let next_trap = candidate_focus.active_trap().cloned();
-            let next_depth = candidate_focus.trap_depth();
-            let update = candidate_tree.to_accesskit_update();
+            let mut next_focus = guard.focus.clone();
+            next_focus.sync_with_tree(&mut tree);
+            let next_focus_id = next_focus.focused().cloned();
+            let next_trap = next_focus.active_trap().cloned();
+            let next_depth = next_focus.trap_depth();
+            let update = tree.to_accesskit_update();
 
-            self.backend.push_tree_update(update.clone())?;
-
-            let handle = {
-                let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
-                guard.tree = candidate_tree;
-                guard.focus = candidate_focus;
-                guard.app_handle.clone()
-            };
+            let prev_tree = std::mem::replace(&mut guard.tree, tree);
+            let prev_focus = std::mem::replace(&mut guard.focus, next_focus);
+            let prev_gen = guard.tree_gen;
+            let expected_gen = prev_gen.wrapping_add(1);
+            guard.tree_gen = expected_gen;
 
             let mut events = Vec::new();
             if prev_trap != next_trap || prev_depth != next_depth {
@@ -195,15 +361,30 @@ impl<B: A11yBackend> A11yPlugin<B> {
                     depth: next_depth,
                 });
             }
-            if prev_focus != next_focus {
+            if prev_focus_id != next_focus_id {
                 events.push(A11yEvent::FocusChanged {
-                    previous: prev_focus,
-                    current: next_focus,
+                    previous: prev_focus_id,
+                    current: next_focus_id,
                 });
             }
-            (update, events, handle)
+            (
+                update,
+                events,
+                guard.app_handle.clone(),
+                PendingRollback::Tree {
+                    prev_tree: Box::new(prev_tree),
+                    prev_focus,
+                    prev_gen,
+                    expected_gen,
+                },
+            )
         };
 
+        let rollback = RollbackGuard::new(&self.state, pending);
+        self.backend.push_tree_update(update.clone())?;
+        rollback.commit();
+
+        turn.release();
         for event in &events {
             self.broadcast(handle.as_ref(), event);
         }
@@ -250,34 +431,24 @@ impl<B: A11yBackend> A11yPlugin<B> {
         emit_trap_change: bool,
         mutate: impl FnOnce(&mut A11yTree, &mut FocusManager) -> Result<T, A11yError>,
     ) -> Result<T, A11yError> {
-        let (result, events, handle) = {
-            let _op = self
-                .mutation_lock
-                .lock()
-                .expect("a11y mutation lock poisoned");
-            let (previous, mut tree, mut focus) = {
-                let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
-                (
-                    guard.focus.focused().cloned(),
-                    guard.tree.clone(),
-                    guard.focus.clone(),
-                )
-            };
+        let mut turn = DeliveryTurn::new(&self.state, &self.delivery_cv);
+        let (result, update, events, handle, pending) = {
+            let mut guard = turn.enter();
+            let previous = guard.focus.focused().cloned();
+            let mut candidate_tree = guard.tree.clone();
+            let mut candidate_focus = guard.focus.clone();
 
-            let result = mutate(&mut tree, &mut focus)?;
-            let next_focus = focus.focused().cloned();
-            let active_container = focus.active_trap().cloned();
-            let depth = focus.trap_depth();
-            let update = tree.to_accesskit_update();
+            let result = mutate(&mut candidate_tree, &mut candidate_focus)?;
+            let next_focus = candidate_focus.focused().cloned();
+            let active_container = candidate_focus.active_trap().cloned();
+            let depth = candidate_focus.trap_depth();
+            let update = candidate_tree.to_accesskit_update();
 
-            self.backend.push_tree_update(update)?;
-
-            let handle = {
-                let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
-                guard.tree = tree;
-                guard.focus = focus;
-                guard.app_handle.clone()
-            };
+            let prev_tree = std::mem::replace(&mut guard.tree, candidate_tree);
+            let prev_focus = std::mem::replace(&mut guard.focus, candidate_focus);
+            let prev_gen = guard.tree_gen;
+            let expected_gen = prev_gen.wrapping_add(1);
+            guard.tree_gen = expected_gen;
 
             let mut events = Vec::new();
             if emit_trap_change {
@@ -292,9 +463,25 @@ impl<B: A11yBackend> A11yPlugin<B> {
                     current: next_focus,
                 });
             }
-            (result, events, handle)
+            (
+                result,
+                update,
+                events,
+                guard.app_handle.clone(),
+                PendingRollback::Tree {
+                    prev_tree: Box::new(prev_tree),
+                    prev_focus,
+                    prev_gen,
+                    expected_gen,
+                },
+            )
         };
 
+        let rollback = RollbackGuard::new(&self.state, pending);
+        self.backend.push_tree_update(update)?;
+        rollback.commit();
+
+        turn.release();
         for event in &events {
             self.broadcast(handle.as_ref(), event);
         }
@@ -337,26 +524,31 @@ impl<B: A11yBackend> A11yPlugin<B> {
         politeness: A11yLivePoliteness,
     ) -> Result<AnnouncementRecord, A11yError> {
         let message = message.into();
-        let (record, handle) = {
-            let _op = self
-                .mutation_lock
-                .lock()
-                .expect("a11y mutation lock poisoned");
-            let mut announcer = {
-                let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
-                guard.announcer.clone()
-            };
-            let record = announcer.announce(message, politeness)?;
-
-            self.backend.announce(&record)?;
-
-            let handle = {
-                let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
-                guard.announcer = announcer;
-                guard.app_handle.clone()
-            };
-            (record, handle)
+        let mut turn = DeliveryTurn::new(&self.state, &self.delivery_cv);
+        let (record, handle, pending) = {
+            let mut guard = turn.enter();
+            let mut candidate = guard.announcer.clone();
+            let record = candidate.announce(message, politeness)?;
+            let prev_announcer = std::mem::replace(&mut guard.announcer, candidate);
+            let prev_gen = guard.announcer_gen;
+            let expected_gen = prev_gen.wrapping_add(1);
+            guard.announcer_gen = expected_gen;
+            (
+                record,
+                guard.app_handle.clone(),
+                PendingRollback::Announcer {
+                    prev_announcer,
+                    prev_gen,
+                    expected_gen,
+                },
+            )
         };
+
+        let rollback = RollbackGuard::new(&self.state, pending);
+        self.backend.announce(&record)?;
+        rollback.commit();
+
+        turn.release();
         self.broadcast(
             handle.as_ref(),
             &A11yEvent::Announcement {
@@ -382,24 +574,32 @@ impl<B: A11yBackend> A11yPlugin<B> {
         &self,
         mutate: impl FnOnce(&mut A11yPreferences),
     ) -> Result<(), A11yError> {
-        let (prefs, handle) = {
-            let _op = self
-                .mutation_lock
-                .lock()
-                .expect("a11y mutation lock poisoned");
-            let mut prefs = {
-                let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
-                guard.preferences
-            };
-            mutate(&mut prefs);
-            self.backend.set_preferences(prefs)?;
-            let handle = {
-                let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
-                guard.preferences = prefs;
-                guard.app_handle.clone()
-            };
-            (prefs, handle)
+        let mut turn = DeliveryTurn::new(&self.state, &self.delivery_cv);
+        let (prefs, handle, pending) = {
+            let mut guard = turn.enter();
+            let prev_prefs = guard.preferences;
+            let mut next_prefs = prev_prefs;
+            mutate(&mut next_prefs);
+            guard.preferences = next_prefs;
+            let prev_gen = guard.prefs_gen;
+            let expected_gen = prev_gen.wrapping_add(1);
+            guard.prefs_gen = expected_gen;
+            (
+                next_prefs,
+                guard.app_handle.clone(),
+                PendingRollback::Preferences {
+                    prev_prefs,
+                    prev_gen,
+                    expected_gen,
+                },
+            )
         };
+
+        let rollback = RollbackGuard::new(&self.state, pending);
+        self.backend.set_preferences(prefs)?;
+        rollback.commit();
+
+        turn.release();
         self.broadcast(handle.as_ref(), &A11yEvent::PreferencesChanged(prefs));
         Ok(())
     }
@@ -431,8 +631,9 @@ impl<B: A11yBackend> A11yPlugin<B> {
             });
         }
 
-        let (node_id, handle) = {
-            let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        let mut turn = DeliveryTurn::new(&self.state, &self.delivery_cv);
+        let (node_id, handle, pending_focus) = {
+            let mut guard = turn.enter();
             let node_id = guard
                 .tree
                 .node_id_for_accesskit(request.target_node)
@@ -457,13 +658,51 @@ impl<B: A11yBackend> A11yPlugin<B> {
                 });
             }
 
-            (node_id, guard.app_handle.clone())
+            let pending_focus = if request.action == accesskit::Action::Focus {
+                let previous = guard.focus.focused().cloned();
+                let mut candidate_tree = guard.tree.clone();
+                let mut candidate_focus = guard.focus.clone();
+                candidate_focus.focus_node(&mut candidate_tree, &node_id)?;
+                let next_focus = candidate_focus.focused().cloned();
+                let update = candidate_tree.to_accesskit_update();
+                let prev_tree = std::mem::replace(&mut guard.tree, candidate_tree);
+                let prev_focus = std::mem::replace(&mut guard.focus, candidate_focus);
+                let prev_gen = guard.tree_gen;
+                let expected_gen = prev_gen.wrapping_add(1);
+                guard.tree_gen = expected_gen;
+                let focus_event = (previous != next_focus).then_some(A11yEvent::FocusChanged {
+                    previous,
+                    current: next_focus,
+                });
+                Some((
+                    update,
+                    PendingRollback::Tree {
+                        prev_tree: Box::new(prev_tree),
+                        prev_focus,
+                        prev_gen,
+                        expected_gen,
+                    },
+                    focus_event,
+                ))
+            } else {
+                None
+            };
+
+            (node_id, guard.app_handle.clone(), pending_focus)
         };
 
-        if request.action == accesskit::Action::Focus {
-            self.focus_node(&node_id)?;
+        let mut focus_event = None;
+        if let Some((update, pending, maybe_ev)) = pending_focus {
+            let rollback = RollbackGuard::new(&self.state, pending);
+            self.backend.push_tree_update(update)?;
+            rollback.commit();
+            focus_event = maybe_ev;
         }
 
+        turn.release();
+        if let Some(ev) = &focus_event {
+            self.broadcast(handle.as_ref(), ev);
+        }
         self.broadcast(
             handle.as_ref(),
             &A11yEvent::ActionRequested {
@@ -520,8 +759,9 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        let mut turn = DeliveryTurn::new(&self.state, &self.delivery_cv);
         let initial_update = {
-            let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+            let mut guard = turn.enter();
             guard.app_handle = Some(ctx.handle().clone());
             guard.tree.to_accesskit_update()
         };
@@ -538,7 +778,11 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
         _ctx: &BootContext,
         _window: &WindowHandleRef<'_>,
     ) -> Result<(), PluginError> {
-        let update = self.to_accesskit_update();
+        let mut turn = DeliveryTurn::new(&self.state, &self.delivery_cv);
+        let update = {
+            let guard = turn.enter();
+            guard.tree.to_accesskit_update()
+        };
         self.backend
             .push_tree_update(update)
             .map_err(|err| PluginError::OperationFailed {

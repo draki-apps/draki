@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
-    SystemEvent, TargetPlatform, WindowHandleRef,
+    PluginEvent, SystemEvent, TargetPlatform, WindowHandleRef,
 };
 use serde::{Deserialize, Serialize};
 
@@ -246,6 +246,39 @@ impl MenuPlugin {
             let _ = active.inline_source.take();
         }
     }
+
+    fn handle_plugin_event(&mut self, ctx: &BootContext, plugin_event: &PluginEvent) {
+        let outcome = match plugin_event.kind.as_str() {
+            "popup" => payload::parse_popup_payload(&plugin_event.payload)
+                .and_then(|(id, pos)| self.popup_context_menu(&id, pos)),
+            "set_enabled" => payload::parse_bool_mutation_payload(
+                payload::BoolMutationKind::Enabled,
+                &plugin_event.payload,
+            )
+            .and_then(|(id, enabled)| self.set_enabled(&id, enabled)),
+            "set_checked" => payload::parse_bool_mutation_payload(
+                payload::BoolMutationKind::Checked,
+                &plugin_event.payload,
+            )
+            .and_then(|(id, checked)| self.set_checked(&id, checked)),
+            "set_label" => payload::parse_label_payload(&plugin_event.payload)
+                .and_then(|(id, label)| self.set_label(&id, &label)),
+            "trigger" => payload::parse_id_payload("trigger", &plugin_event.payload)
+                .and_then(|id| self.trigger_item(&id).map(|_| ())),
+            _ => return,
+        };
+
+        if let Err(err) = outcome {
+            let payload = serde_json::json!({
+                "kind": plugin_event.kind,
+                "error": err.to_string(),
+            })
+            .to_string();
+            let _ = ctx
+                .handle()
+                .emit_plugin_event(PLUGIN_NAME, "error", payload);
+        }
+    }
 }
 
 impl Drop for MenuPlugin {
@@ -328,42 +361,16 @@ impl DrakiPlugin for MenuPlugin {
     }
 
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
-        let SystemEvent::Plugin(plugin_event) = event else {
-            return;
-        };
-        if plugin_event.plugin != PLUGIN_NAME {
-            return;
-        }
-
-        let outcome = match plugin_event.kind.as_str() {
-            "popup" => payload::parse_popup_payload(&plugin_event.payload)
-                .and_then(|(id, pos)| self.popup_context_menu(&id, pos)),
-            "set_enabled" => payload::parse_bool_mutation_payload(
-                payload::BoolMutationKind::Enabled,
-                &plugin_event.payload,
-            )
-            .and_then(|(id, enabled)| self.set_enabled(&id, enabled)),
-            "set_checked" => payload::parse_bool_mutation_payload(
-                payload::BoolMutationKind::Checked,
-                &plugin_event.payload,
-            )
-            .and_then(|(id, checked)| self.set_checked(&id, checked)),
-            "set_label" => payload::parse_label_payload(&plugin_event.payload)
-                .and_then(|(id, label)| self.set_label(&id, &label)),
-            "trigger" => payload::parse_id_payload("trigger", &plugin_event.payload)
-                .and_then(|id| self.trigger_item(&id).map(|_| ())),
-            _ => return,
-        };
-
-        if let Err(err) = outcome {
-            let payload = serde_json::json!({
-                "kind": plugin_event.kind,
-                "error": err.to_string(),
-            })
-            .to_string();
-            let _ = ctx
-                .handle()
-                .emit_plugin_event(PLUGIN_NAME, "error", payload);
+        match event {
+            SystemEvent::WindowClosed { window_id } => {
+                if let Some(active) = &mut self.active {
+                    active.handle.detach_window(window_id);
+                }
+            }
+            SystemEvent::Plugin(plugin_event) if plugin_event.plugin == PLUGIN_NAME => {
+                self.handle_plugin_event(ctx, plugin_event);
+            }
+            _ => {}
         }
     }
 
@@ -1743,5 +1750,48 @@ mod tests {
             })
             .collect();
         assert_eq!(bus_events, cb_snapshot);
+    }
+
+    #[test]
+    fn window_closed_detaches_windows_individually_without_dropping_live_siblings() {
+        let backend = InMemoryMenuBackend::new();
+        let plugin =
+            MenuPlugin::with_backend(sample_menu_config(), Box::new(backend.clone())).unwrap();
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MultiWinMenu",
+            "dev.draki.multiwinmenu",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        host.notify_window_ready(&WindowHandleRef::headless("main"))
+            .unwrap();
+        host.notify_window_ready(&WindowHandleRef::headless("inspector"))
+            .unwrap();
+        assert_eq!(
+            backend.attached_windows(),
+            vec!["main".to_string(), "inspector".to_string()]
+        );
+
+        // Closing one window detaches only that window while preserving live siblings.
+        host.dispatch_event(&SystemEvent::WindowClosed {
+            window_id: "inspector".to_string(),
+        });
+        assert_eq!(backend.attached_windows(), vec!["main".to_string()]);
+
+        // Closing an unknown or already-closed window is a safe no-op.
+        host.dispatch_event(&SystemEvent::WindowClosed {
+            window_id: "inspector".to_string(),
+        });
+        assert_eq!(backend.attached_windows(), vec!["main".to_string()]);
+
+        // Closing the final window leaves no attached windows.
+        host.dispatch_event(&SystemEvent::WindowClosed {
+            window_id: "main".to_string(),
+        });
+        assert!(backend.attached_windows().is_empty());
     }
 }

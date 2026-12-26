@@ -20,6 +20,56 @@ export function formatRustFloat(n: number): string {
   return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
 }
 
+export function escapeRustString(str: string): string {
+  let out = '"';
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i]!;
+    switch (ch) {
+      case "\\":
+        out += "\\\\";
+        continue;
+      case '"':
+        out += '\\"';
+        continue;
+      case "\n":
+        out += "\\n";
+        continue;
+      case "\r":
+        out += "\\r";
+        continue;
+      case "\t":
+        out += "\\t";
+        continue;
+      case "\0":
+        out += "\\0";
+        continue;
+    }
+
+    const code = str.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      out += `\\u{${code.toString(16).padStart(2, "0")}}`;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += ch + str[i + 1]!;
+        i++;
+      } else {
+        out += "\\u{fffd}";
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += "\\u{fffd}";
+    } else if (
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      out += `\\u{${code.toString(16).padStart(4, "0")}}`;
+    } else {
+      out += ch;
+    }
+  }
+  return `${out}"`;
+}
+
 export function readPluginData<T>(
   node: IrNode,
   propKey: string,
@@ -107,17 +157,17 @@ export function emitSortingStrategyRust(strategy: DndSortingStrategyName): strin
 export function emitDragDataRust(data: DragDataInput): string {
   let expr = "draki_plugin_dnd::DragData::new()";
   if (data.group !== undefined) {
-    expr += `.with_group(${JSON.stringify(data.group)})`;
+    expr += `.with_group(${escapeRustString(data.group)})`;
   }
   if (data.container !== undefined) {
-    expr += `.with_container(${JSON.stringify(data.container)})`;
+    expr += `.with_container(${escapeRustString(data.container)})`;
   }
   if (data.index !== undefined) {
     expr += `.with_index(${data.index})`;
   }
   if (data.attrs) {
     for (const [k, v] of Object.entries(data.attrs)) {
-      expr += `.with_attr(${JSON.stringify(k)}, ${JSON.stringify(v)})`;
+      expr += `.with_attr(${escapeRustString(k)}, ${escapeRustString(v)})`;
     }
   }
   return expr;
