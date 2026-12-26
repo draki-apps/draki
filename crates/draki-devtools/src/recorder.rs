@@ -668,10 +668,6 @@ impl RecorderStore {
         }
     }
 
-    pub(crate) fn record_pointer_move(&mut self, x: f32, y: f32) {
-        self.record_pointer_move_at(x, y, Instant::now());
-    }
-
     pub(crate) fn record_pointer_move_at(&mut self, x: f32, y: f32, now: Instant) {
         if !x.is_finite() || !y.is_finite() || (!self.recording && !self.overlay_enabled) {
             return;

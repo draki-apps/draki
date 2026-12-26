@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 draki-runtime = { path = "../draki-runtime" }
+
+[dev-dependencies]
+draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }

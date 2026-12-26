@@ -23,3 +23,4 @@ thiserror = "2"
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
+draki-plugin-dnd = { path = ".", features = ["web"] }

@@ -293,17 +293,23 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
     }
 
     const ciYml = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
+    assert.ok(ciYml.includes("pnpm test:ts"), "ci.yml must run pnpm test:ts");
     assert.ok(
-      ciYml.includes("cargo test -p draki-plugin-dnd --features web --test bdd_web"),
-      "ci.yml must run feature-gated draki-plugin-dnd web BDD suite",
+      ciYml.includes("cargo test --workspace"),
+      "ci.yml must run cargo test --workspace",
     );
     assert.ok(
-      ciYml.includes("cargo test -p draki-iced-core --all-features --test bdd_iced"),
-      "ci.yml must run all-features draki-iced-core BDD suite",
+      ciYml.includes("cargo clippy --workspace --all-targets -- -D warnings"),
+      "ci.yml must run workspace clippy across all targets",
+    );
+
+    const dndCargoToml = readFileSync(
+      join(REPO_ROOT, "plugins/draki-plugin-dnd/Cargo.toml"),
+      "utf8",
     );
     assert.ok(
-      ciYml.includes("cargo test -p draki-gpui-core --features motion,chart --test bdd_gpui"),
-      "ci.yml must run motion+chart draki-gpui-core BDD suite",
+      dndCargoToml.includes('draki-plugin-dnd = { path = ".", features = ["web"] }'),
+      "draki-plugin-dnd dev-dependencies must enable feature `web` so `cargo test --workspace` executes bdd_dnd_web_all_rust_scenarios",
     );
   });
 

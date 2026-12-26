@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use web_time::{SystemTime, UNIX_EPOCH};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -627,10 +627,14 @@ impl DevToolsHub {
     }
 
     pub fn record_pointer_move(&self, x: f32, y: f32) {
+        self.record_pointer_move_at(x, y, Instant::now());
+    }
+
+    pub fn record_pointer_move_at(&self, x: f32, y: f32, now: Instant) {
         if !self.is_recording() && !self.is_overlay_enabled() {
             return;
         }
-        self.lock_recorder().record_pointer_move(x, y);
+        self.lock_recorder().record_pointer_move_at(x, y, now);
     }
 
     pub fn record_pointer_down(

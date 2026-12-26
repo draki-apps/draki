@@ -1,4 +1,4 @@
-@iced @gpui
+@headless @iced @gpui
 Feature: Cross-Engine In-App Keyboard Shortcuts
   As a Draki application developer
   I want declarative compile-time in-app keyboard shortcuts (`useShortcut` and `useShortcuts`)

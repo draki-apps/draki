@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -28,6 +29,21 @@ import {
 } from "../src/index.ts";
 import { generateGpuiAppRs } from "../../gpui-core/src/index.ts";
 import { formatRustCode, generateAppRouterRs } from "../../iced-core/src/index.ts";
+
+const SHORTCUT_BDD_DIR = join(tmpdir(), "draki-shortcut-bdd");
+const SHORTCUT_BDD_EMPTY_DIR = join(tmpdir(), "draki-shortcut-bdd-empty");
+
+const INVALID_SHORTCUT_PATTERNS: Readonly<Record<string, RegExp>> = {
+  "": /requires a non-empty shortcut string/,
+  "Ctrl+Shift": /must include a non-modifier main key/,
+  "Ctrl+Control+A": /duplicate or conflicting modifier "Control"/,
+  "CmdOrCtrl+Cmd+K": /duplicate or conflicting modifier "Cmd"/,
+  "CmdOrCtrl+Ctrl+K": /duplicate or conflicting modifier "Ctrl"/,
+  "Ctrl+A+B": /multiple main keys specified \("B"\)/,
+  "Ctrl+A+Shift": /modifier "Shift" must appear before the main key/,
+  "Ctrl++A": /empty token between "\+" separators/,
+  "Ctrl+UnknownKey": /unrecognized modifier or key "UnknownKey"/,
+};
 
 interface BddStep {
   text: string;
@@ -213,7 +229,7 @@ function buildShortcutDemoTree(): AppIrTree {
   });
 
   return {
-    appDir: "/tmp/draki-shortcut-bdd/app",
+    appDir: join(SHORTCUT_BDD_DIR, "app"),
     layouts: [
       {
         segments: [],
@@ -283,7 +299,7 @@ function buildZeroShortcutTree(): AppIrTree {
     root: validateAndLowerNode(<Text>Plain</Text>),
   }));
   return {
-    appDir: "/tmp/draki-shortcut-bdd-empty/app",
+    appDir: join(SHORTCUT_BDD_EMPTY_DIR, "app"),
     layouts: [],
     parallelSlots: [],
     pages: [
@@ -398,6 +414,16 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
               err instanceof StaticEvalError,
               `expected StaticEvalError for "${input}", got ${String(err)}`,
             );
+            const expectedPattern = INVALID_SHORTCUT_PATTERNS[input];
+            assert.ok(
+              expectedPattern,
+              `missing expected diagnostic pattern for invalid shortcut "${input}"`,
+            );
+            assert.match(
+              err.message,
+              expectedPattern,
+              `unexpected StaticEvalError message for "${input}"`,
+            );
           }
           continue;
         }
@@ -422,24 +448,24 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
         if (text === "Rust code is emitted for both Iced and GPUI") {
           if (world.shortcutTree) {
             world.icedShortcutRs = formatRustCode(
-              generateAppRouterRs(world.shortcutTree, "/tmp/draki-shortcut-bdd/src", {
+              generateAppRouterRs(world.shortcutTree, join(SHORTCUT_BDD_DIR, "src"), {
                 devtools: false,
               }),
             );
             world.gpuiShortcutRs = formatRustCode(
-              generateGpuiAppRs(world.shortcutTree, "/tmp/draki-shortcut-bdd/src", {
+              generateGpuiAppRs(world.shortcutTree, join(SHORTCUT_BDD_DIR, "src"), {
                 devtools: false,
               }),
             );
           }
           if (world.emptyTree) {
             world.icedEmptyRs = formatRustCode(
-              generateAppRouterRs(world.emptyTree, "/tmp/draki-shortcut-bdd-empty/src", {
+              generateAppRouterRs(world.emptyTree, join(SHORTCUT_BDD_EMPTY_DIR, "src"), {
                 devtools: false,
               }),
             );
             world.gpuiEmptyRs = formatRustCode(
-              generateGpuiAppRs(world.emptyTree, "/tmp/draki-shortcut-bdd-empty/src", {
+              generateGpuiAppRs(world.emptyTree, join(SHORTCUT_BDD_EMPTY_DIR, "src"), {
                 devtools: false,
               }),
             );

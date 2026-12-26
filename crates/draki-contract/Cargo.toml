@@ -6,3 +6,6 @@ license.workspace = true
 
 [lib]
 proc-macro = true
+
+[dev-dependencies]
+draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }

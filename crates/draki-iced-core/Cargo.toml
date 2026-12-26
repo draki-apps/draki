@@ -19,3 +19,6 @@ draki-chart = { path = "../draki-chart", optional = true }
 draki-devtools = { path = "../draki-devtools", optional = true }
 iced = { version = "0.14", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
+
+[dev-dependencies]
+draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }

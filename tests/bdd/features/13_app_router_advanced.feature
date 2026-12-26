@@ -1,9 +1,10 @@
-@iced @gpui
+@headless @iced @gpui @tui @web
 Feature: Advanced App Router — Catch-All Segments, Route Groups, Route Boundaries, and Route Guards
   As a Draki application developer
   I want Next.js-style catch-all segments, route groups, boundary files, and runtime route guards
   So that complex multi-section desktop apps route declaratively with compile-time safety across targets
 
+  @ts
   Scenario: Catch-all segment [...slug] matches one or more path segments
     Given an app directory with "app/docs/[...slug]/page.tsx" reading "params.slug"
     When the app is compiled and routes are matched
@@ -12,6 +13,7 @@ Feature: Advanced App Router — Catch-All Segments, Route Groups, Route Boundar
     And "/docs" does not match "DocsCatchAllSlug"
     And Route::to_pathname reconstructs "/docs/getting-started/install"
 
+  @ts
   Scenario: Optional catch-all segment [[...slug]] matches zero or more path segments
     Given an app directory with "app/docs/[[...slug]]/page.tsx" reading "params.slug"
     When the app is compiled and routes are matched
@@ -20,11 +22,13 @@ Feature: Advanced App Router — Catch-All Segments, Route Groups, Route Boundar
     And Route::to_pathname for slug "" returns "/docs" without a trailing slash
     And Route::to_pathname for slug "api/v2/auth" returns "/docs/api/v2/auth"
 
+  @ts
   Scenario: Catch-all segments are rejected when not in terminal position
     Given an app directory with nested segment "app/docs/[...slug]/extra/page.tsx"
     When app discovery runs
     Then discovery fails with a StaticEvalError stating catch-all segments must be terminal
 
+  @ts
   Scenario: Route matching enforces static > dynamic > catch_all > optional_catch_all precedence
     Given an app directory containing:
       | file                              |
@@ -38,6 +42,7 @@ Feature: Advanced App Router — Catch-All Segments, Route Groups, Route Boundar
     And "/docs/guide/advanced" matches the catch-all route "DocsCatchAllSlug"
     And "/docs" matches the optional catch-all route "DocsOptionalCatchAllSlug"
 
+  @ts
   Scenario: Route groups (group) scope layouts without affecting URL pathnames
     Given an app directory containing:
       | file                               |
@@ -51,11 +56,13 @@ Feature: Advanced App Router — Catch-All Segments, Route Groups, Route Boundar
     And "/dashboard" resolves to "app/(app)/dashboard/page.tsx" wrapped only in root and "(app)" layouts
     And neither "(marketing)" nor "(app)" appears in matched URL pathnames
 
+  @ts
   Scenario: Colliding effective URL patterns across route groups are rejected at compile time
     Given an app directory containing "app/(a)/about/page.tsx" and "app/(b)/about/page.tsx"
     When app discovery runs
     Then discovery fails with a StaticEvalError reporting the duplicate route URL pattern "/about"
 
+  @ts
   Scenario: Special not-found boundary renders nearest match or root not-found
     Given an app directory with "app/not-found.tsx" and "app/docs/not-found.tsx"
     When the router navigates to unmatched pathname "/docs/missing/guide"
@@ -64,12 +71,14 @@ Feature: Advanced App Router — Catch-All Segments, Route Groups, Route Boundar
     When the router navigates to unmatched pathname "/unknown"
     Then the root "app/not-found.tsx" boundary is rendered
 
+  @ts
   Scenario: Built-in 404 fallback renders when no not-found boundary is defined
     Given an app directory without any "not-found.tsx" file
     When the router navigates to unmatched pathname "/unknown"
     Then Route::match_pathname returns None
     And the built-in 404 fallback view is rendered
 
+  @rust @ts
   Scenario: Special loading and error boundaries render wrapped in active layouts with useRoute controls
     Given an app directory with "app/layout.tsx", "app/docs/loading.tsx", "app/docs/error.tsx", and "app/docs/page.tsx"
     And "app/docs/error.tsx" displays "route.errorMessage" and binds a retry button to "route.clearError"
@@ -80,6 +89,7 @@ Feature: Advanced App Router — Catch-All Segments, Route Groups, Route Boundar
     When the user triggers "route.clearError" (RouterMessage::ClearError) and RouterMessage::SetLoading(false)
     Then "router.error()" becomes None, "router.is_loading()" becomes false, and "app/docs/page.tsx" renders normally
 
+  @rust
   Scenario: Runtime RouteGuard handles redirects, blocking, deactivation checks, and redirect loops
     Given a draki_runtime::Router initialized at "/"
     And an authentication RouteGuard redirecting "/admin" to "/login" and blocking "/forbidden"
