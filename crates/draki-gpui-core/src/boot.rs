@@ -11,12 +11,10 @@ use draki_runtime::{
     AppCommand, AppLifecycle, CommandReceiver, HostWindowConfig, PRIMARY_WINDOW_LABEL, SystemEvent,
     ThemeMessage, ThemeMode, WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
-#[cfg(not(target_family = "wasm"))]
-use gpui::WindowBounds;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Pixels, Render,
-    TaskExt as _, TitlebarOptions, Window, WindowBackgroundAppearance, WindowId, WindowKind,
-    WindowOptions, point, px, size,
+    TaskExt as _, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowId,
+    WindowKind, WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -195,10 +193,12 @@ fn create_gpui_application() -> gpui::Application {
     }
 }
 
-/// Builds GPUI [`WindowOptions`] from a [`WindowConfig`] using precomputed window bounds.
-fn build_window_options_with_bounds(
+/// Builds GPUI [`WindowOptions`] from a [`WindowConfig`] for either desktop (`is_wasm = false`)
+/// or WebAssembly (`is_wasm = true`) targets using precomputed window bounds.
+fn build_window_options_for_target(
     config: &WindowConfig,
     bounds: Bounds<Pixels>,
+    is_wasm: bool,
 ) -> WindowOptions {
     let traffic_light_position = if config.transparent_titlebar {
         config
@@ -208,20 +208,18 @@ fn build_window_options_with_bounds(
         None
     };
 
-    #[cfg(target_family = "wasm")]
-    let (window_bounds, kind) = {
-        let _ = bounds;
+    let (window_bounds, kind) = if is_wasm {
         (None, WindowKind::Normal)
+    } else {
+        (
+            Some(WindowBounds::Windowed(bounds)),
+            if config.always_on_top {
+                WindowKind::PopUp
+            } else {
+                WindowKind::Normal
+            },
+        )
     };
-    #[cfg(not(target_family = "wasm"))]
-    let (window_bounds, kind) = (
-        Some(WindowBounds::Windowed(bounds)),
-        if config.always_on_top {
-            WindowKind::PopUp
-        } else {
-            WindowKind::Normal
-        },
-    );
 
     WindowOptions {
         window_bounds,
@@ -249,6 +247,14 @@ fn build_window_options_with_bounds(
         },
         ..Default::default()
     }
+}
+
+/// Builds GPUI [`WindowOptions`] from a [`WindowConfig`] using precomputed window bounds.
+fn build_window_options_with_bounds(
+    config: &WindowConfig,
+    bounds: Bounds<Pixels>,
+) -> WindowOptions {
+    build_window_options_for_target(config, bounds, cfg!(target_family = "wasm"))
 }
 
 /// Builds GPUI [`WindowOptions`] from a [`WindowConfig`].
@@ -1371,47 +1377,115 @@ mod tests {
             .decorations(true)
             .transparent_titlebar(true)
             .blurred_background(true);
-        let popup_opts = build_window_options_with_bounds(&popup_cfg, bounds);
-        assert_eq!(popup_opts.window_bounds, Some(WindowBounds::Windowed(bounds)));
-        assert_eq!(popup_opts.kind, WindowKind::PopUp);
-        assert!(!popup_opts.is_resizable);
-        assert_eq!(popup_opts.app_id.as_deref(), Some("dev.draki.notes"));
-        assert_eq!(popup_opts.window_min_size, Some(size(px(640.0), px(400.0))));
-        assert_eq!(
-            popup_opts.window_background,
-            WindowBackgroundAppearance::Blurred
-        );
-        let titlebar = popup_opts
-            .titlebar
-            .expect("decorated transparent window must include TitlebarOptions");
-        assert!(titlebar.title.is_none());
-        assert!(titlebar.appears_transparent);
-        assert_eq!(titlebar.traffic_light_position, Some(point(px(14.0), px(14.0))));
-
         let opaque_cfg = WindowConfig::new("Draki Notes")
             .decorations(true)
             .transparent_titlebar(false)
             .blurred_background(false)
             .always_on_top(false);
-        let opaque_opts = build_window_options_with_bounds(&opaque_cfg, bounds);
-        assert_eq!(opaque_opts.kind, WindowKind::Normal);
-        assert!(opaque_opts.is_resizable);
+        let frameless_cfg = WindowConfig::new("Frameless")
+            .decorations(false)
+            .transparent_titlebar(true);
+
+        // Desktop target (`is_wasm = false`): windowed bounds and PopUp for always-on-top.
+        let popup_desktop = build_window_options_for_target(&popup_cfg, bounds, false);
         assert_eq!(
-            opaque_opts.window_background,
+            popup_desktop.window_bounds,
+            Some(WindowBounds::Windowed(bounds))
+        );
+        assert_eq!(popup_desktop.kind, WindowKind::PopUp);
+        assert!(!popup_desktop.is_resizable);
+        assert_eq!(popup_desktop.app_id.as_deref(), Some("dev.draki.notes"));
+        assert_eq!(
+            popup_desktop.window_min_size,
+            Some(size(px(640.0), px(400.0)))
+        );
+        assert_eq!(
+            popup_desktop.window_background,
+            WindowBackgroundAppearance::Blurred
+        );
+        let titlebar = popup_desktop
+            .titlebar
+            .expect("decorated transparent window must include TitlebarOptions");
+        assert!(titlebar.title.is_none());
+        assert!(titlebar.appears_transparent);
+        assert_eq!(
+            titlebar.traffic_light_position,
+            Some(point(px(14.0), px(14.0)))
+        );
+
+        let opaque_desktop = build_window_options_for_target(&opaque_cfg, bounds, false);
+        assert_eq!(
+            opaque_desktop.window_bounds,
+            Some(WindowBounds::Windowed(bounds))
+        );
+        assert_eq!(opaque_desktop.kind, WindowKind::Normal);
+        assert!(opaque_desktop.is_resizable);
+        assert_eq!(
+            opaque_desktop.window_background,
             WindowBackgroundAppearance::Opaque
         );
-        let opaque_bar = opaque_opts
+        let opaque_bar = opaque_desktop
             .titlebar
             .expect("decorated opaque window must include TitlebarOptions");
         assert_eq!(opaque_bar.title.as_deref(), Some("Draki Notes"));
         assert!(!opaque_bar.appears_transparent);
         assert_eq!(opaque_bar.traffic_light_position, None);
 
-        let frameless_cfg = WindowConfig::new("Frameless")
-            .decorations(false)
-            .transparent_titlebar(true);
-        let frameless_opts = build_window_options_with_bounds(&frameless_cfg, bounds);
-        assert!(frameless_opts.titlebar.is_none());
+        let frameless_desktop = build_window_options_for_target(&frameless_cfg, bounds, false);
+        assert_eq!(
+            frameless_desktop.window_bounds,
+            Some(WindowBounds::Windowed(bounds))
+        );
+        assert_eq!(frameless_desktop.kind, WindowKind::Normal);
+        assert!(frameless_desktop.titlebar.is_none());
+
+        // WebAssembly target (`is_wasm = true`): browser-managed bounds (`None`) and Normal kind.
+        let popup_wasm = build_window_options_for_target(&popup_cfg, bounds, true);
+        assert!(popup_wasm.window_bounds.is_none());
+        assert_eq!(popup_wasm.kind, WindowKind::Normal);
+        assert!(!popup_wasm.is_resizable);
+        assert_eq!(popup_wasm.app_id.as_deref(), Some("dev.draki.notes"));
+        assert_eq!(popup_wasm.window_min_size, Some(size(px(640.0), px(400.0))));
+        assert_eq!(
+            popup_wasm.window_background,
+            WindowBackgroundAppearance::Blurred
+        );
+        let wasm_titlebar = popup_wasm
+            .titlebar
+            .expect("wasm decorated transparent window preserves TitlebarOptions");
+        assert!(wasm_titlebar.title.is_none());
+        assert!(wasm_titlebar.appears_transparent);
+        assert_eq!(
+            wasm_titlebar.traffic_light_position,
+            Some(point(px(14.0), px(14.0)))
+        );
+
+        let opaque_wasm = build_window_options_for_target(&opaque_cfg, bounds, true);
+        assert!(opaque_wasm.window_bounds.is_none());
+        assert_eq!(opaque_wasm.kind, WindowKind::Normal);
+        assert!(opaque_wasm.is_resizable);
+        assert_eq!(
+            opaque_wasm.window_background,
+            WindowBackgroundAppearance::Opaque
+        );
+        assert!(opaque_wasm.titlebar.is_some());
+
+        let frameless_wasm = build_window_options_for_target(&frameless_cfg, bounds, true);
+        assert!(frameless_wasm.window_bounds.is_none());
+        assert_eq!(frameless_wasm.kind, WindowKind::Normal);
+        assert!(frameless_wasm.titlebar.is_none());
+
+        // Host wrapper delegates using `cfg!(target_family = "wasm")`.
+        for cfg in [&popup_cfg, &opaque_cfg, &frameless_cfg] {
+            let wrapped = build_window_options_with_bounds(cfg, bounds);
+            let expected =
+                build_window_options_for_target(cfg, bounds, cfg!(target_family = "wasm"));
+            assert_eq!(wrapped.window_bounds, expected.window_bounds);
+            assert_eq!(wrapped.kind, expected.kind);
+            assert_eq!(wrapped.is_resizable, expected.is_resizable);
+            assert_eq!(wrapped.window_background, expected.window_background);
+            assert_eq!(wrapped.titlebar.is_some(), expected.titlebar.is_some());
+        }
     }
 
     #[derive(Default)]

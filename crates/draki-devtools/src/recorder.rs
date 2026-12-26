@@ -1289,28 +1289,31 @@ mod tests {
         assert_eq!(sanitize_filename("-_-"), "recording");
         assert_eq!(sanitize_filename("my-app"), "my-app");
 
-        // Auto-export format inference using isolated TempDirGuard for missing stem & existing dir.
-        let dir = TempDirGuard::new("resolve-export-target");
-        assert_eq!(
-            resolve_auto_export_target(&dir.path().join("a.MP4")),
-            ("mp4", dir.path().join("a.MP4"))
-        );
-        assert_eq!(
-            resolve_auto_export_target(&dir.path().join("a.gif")),
-            ("gif", dir.path().join("a.gif"))
-        );
-        assert_eq!(
-            resolve_auto_export_target(&dir.path().join("a.json")),
-            ("trace", dir.path().join("a.json"))
-        );
-        assert_eq!(
-            resolve_auto_export_target(&dir.path().join("run")),
-            ("trace", dir.path().join("run.draki-trace.json"))
-        );
-        assert_eq!(
-            resolve_auto_export_target(dir.path()),
-            ("trace", dir.path().join("recording.draki-trace.json"))
-        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Auto-export format inference using isolated TempDirGuard for missing stem & existing dir.
+            let dir = TempDirGuard::new("resolve-export-target");
+            assert_eq!(
+                resolve_auto_export_target(&dir.path().join("a.MP4")),
+                ("mp4", dir.path().join("a.MP4"))
+            );
+            assert_eq!(
+                resolve_auto_export_target(&dir.path().join("a.gif")),
+                ("gif", dir.path().join("a.gif"))
+            );
+            assert_eq!(
+                resolve_auto_export_target(&dir.path().join("a.json")),
+                ("trace", dir.path().join("a.json"))
+            );
+            assert_eq!(
+                resolve_auto_export_target(&dir.path().join("run")),
+                ("trace", dir.path().join("run.draki-trace.json"))
+            );
+            assert_eq!(
+                resolve_auto_export_target(dir.path()),
+                ("trace", dir.path().join("recording.draki-trace.json"))
+            );
+        }
     }
 
     #[test]

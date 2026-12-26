@@ -816,6 +816,7 @@ impl DevToolsHub {
 
     /// Exports a recording to a process-local path configured via `DRAKI_DEVTOOLS_RECORD_OUT`
     /// without expanding the confinement directory for remote HTTP/WS clients.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn export_recording_to_local_path(
         &self,
         format: &str,
@@ -977,6 +978,7 @@ fn write_export_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     use draki_runtime::ChartOverride;
 
     #[test]
@@ -1067,6 +1069,7 @@ mod tests {
         assert!(hub.drain_commands().is_empty());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hub_applies_chart_and_anim_commands_and_notifies_subscribers() {
         let _debug_guard = crate::test_support::RuntimeDebugGuard::lock();
@@ -1316,27 +1319,30 @@ mod tests {
         );
         assert!(!outside_target.exists());
 
-        // Local env export writes outside allowed_dir without expanding remote confinement.
-        let local_target = outside.path().join("local-env.draki-trace.json");
-        let saved_local = hub
-            .export_recording_to_local_path("trace", &local_target, true)
-            .expect("local env export succeeds");
-        assert_eq!(saved_local, local_target);
-        assert_eq!(
-            DrakiTraceBundle::load_from_path(&saved_local)
-                .expect("load local trace")
-                .events
-                .len(),
-            1
-        );
-        let flag_local_err = hub
-            .export_recording_to_local_path("trace", &outside.path().join("-flag.json"), true)
-            .expect_err("local env export still rejects leading '-'");
-        assert!(flag_local_err.contains("must not start with '-'"));
-        // Remote export_recording remains strictly confined to `allowed`.
-        let still_blocked = hub
-            .export_recording("trace", Some(&outside_target), true)
-            .expect_err("confinement must not expand after local export");
-        assert!(still_blocked.contains("outside allowed export directory"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Local env export writes outside allowed_dir without expanding remote confinement.
+            let local_target = outside.path().join("local-env.draki-trace.json");
+            let saved_local = hub
+                .export_recording_to_local_path("trace", &local_target, true)
+                .expect("local env export succeeds");
+            assert_eq!(saved_local, local_target);
+            assert_eq!(
+                DrakiTraceBundle::load_from_path(&saved_local)
+                    .expect("load local trace")
+                    .events
+                    .len(),
+                1
+            );
+            let flag_local_err = hub
+                .export_recording_to_local_path("trace", &outside.path().join("-flag.json"), true)
+                .expect_err("local env export still rejects leading '-'");
+            assert!(flag_local_err.contains("must not start with '-'"));
+            // Remote export_recording remains strictly confined to `allowed`.
+            let still_blocked = hub
+                .export_recording("trace", Some(&outside_target), true)
+                .expect_err("confinement must not expand after local export");
+            assert!(still_blocked.contains("outside allowed export directory"));
+        }
     }
 }

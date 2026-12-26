@@ -1,77 +1,27 @@
 #!/usr/bin/env bash
-set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
 
 OUT_ROOT="${DRAKI_WASM_OUT_DIR:-$ROOT_DIR/website/public/wasm-examples}"
 PROFILE="${DRAKI_WASM_PROFILE:-wasm-release}"
 
-EXAMPLES=(
-  "counter:gpui-wasm-counter:gpui_wasm_counter:Reactive State & draki_ops Workbench"
-  "charts:gpui-wasm-charts:gpui_wasm_charts:GPU Telemetry, Charts & Spring Motion"
-  "studio:gpui-wasm-studio:gpui_wasm_studio:Multi-Route Markdown & App Router Studio"
-)
+resolve_target_dir() {
+  local root_dir="$1"
+  printf '%s\n' "${CARGO_TARGET_DIR:-$root_dir/target}"
+}
 
-if ! command -v wasm-bindgen >/dev/null 2>&1; then
-  echo "error: wasm-bindgen CLI not found on PATH. Install matching version via: cargo install --locked wasm-bindgen-cli --version 0.2.131" >&2
-  exit 1
-fi
+resolve_profile_dir() {
+  case "$1" in
+    dev|test) printf 'debug\n' ;;
+    bench) printf 'release\n' ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
 
-echo "==> Building draki CLI"
-cargo build -p draki-cli --bin draki
-DRAKI_BIN="$ROOT_DIR/target/debug/draki"
-
-echo "==> Running TSX -> Rust GPUI codegen for WASM examples"
-for entry in "${EXAMPLES[@]}"; do
-  IFS=":" read -r slug pkg _mod _title <<<"$entry"
-  echo "  -> codegen examples/$pkg"
-  "$DRAKI_BIN" build --codegen-only --config "examples/$pkg/draki.json"
-done
-
-echo "==> Compiling GPUI WASM targets (wasm32-unknown-unknown, profile=$PROFILE)"
-cargo build \
-  --target wasm32-unknown-unknown \
-  --profile "$PROFILE" \
-  --lib \
-  -p gpui-wasm-counter \
-  -p gpui-wasm-charts \
-  -p gpui-wasm-studio
-
-WASM_TARGET_DIR="$ROOT_DIR/target/wasm32-unknown-unknown/$PROFILE"
-mkdir -p "$OUT_ROOT"
-
-for entry in "${EXAMPLES[@]}"; do
-  IFS=":" read -r slug pkg mod title <<<"$entry"
-  dest="$OUT_ROOT/$slug"
-  rm -rf "$dest"
-  mkdir -p "$dest"
-
-  wasm_src="$WASM_TARGET_DIR/${mod}.wasm"
-  if [ ! -f "$wasm_src" ]; then
-    echo "error: expected compiled wasm binary at $wasm_src" >&2
-    exit 1
-  fi
-
-  echo "==> Running wasm-bindgen for $pkg -> $dest"
-  wasm-bindgen \
-    --target web \
-    --no-typescript \
-    --out-dir "$dest" \
-    --out-name app \
-    "$wasm_src"
-
-  if [ "${DRAKI_WASM_OPT:-0}" = "1" ] && command -v wasm-opt >/dev/null 2>&1; then
-    echo "  -> optimizing app_bg.wasm with wasm-opt -Oz"
-    wasm-opt -Oz \
-      --enable-bulk-memory \
-      --enable-sign-ext \
-      --enable-nontrapping-float-to-int \
-      --enable-reference-types \
-      -o "$dest/app_bg.wasm" "$dest/app_bg.wasm"
-  fi
-
-  cat >"$dest/index.html" <<EOF
+render_host_html() {
+  local slug="$1"
+  local title="$2"
+  cat <<EOF
 <!doctype html>
 <html lang="en">
   <head>
@@ -152,14 +102,7 @@ for entry in "${EXAMPLES[@]}"; do
       const bootEl = document.getElementById('draki-boot');
       const subEl = document.getElementById('draki-boot-sub');
       const slug = '${slug}';
-
-      const notifyReady = () => {
-        if (bootEl && !bootEl.classList.contains('hidden')) {
-          bootEl.classList.add('hidden');
-          setTimeout(() => bootEl.remove(), 260);
-        }
-        window.parent?.postMessage({ type: 'draki-wasm-ready', slug }, '*');
-      };
+      let settled = false;
 
       const observer = new MutationObserver(() => {
         const canvas = document.querySelector('canvas');
@@ -168,9 +111,21 @@ for entry in "${EXAMPLES[@]}"; do
           requestAnimationFrame(() => requestAnimationFrame(notifyReady));
         }
       });
-      observer.observe(document.body, { childList: true, subtree: true });
+
+      const notifyReady = () => {
+        if (settled) return;
+        settled = true;
+        observer.disconnect();
+        if (bootEl && !bootEl.classList.contains('hidden')) {
+          bootEl.classList.add('hidden');
+          setTimeout(() => bootEl.remove(), 260);
+        }
+        window.parent?.postMessage({ type: 'draki-wasm-ready', slug }, '*');
+      };
 
       const showError = (err) => {
+        if (settled) return;
+        settled = true;
         observer.disconnect();
         const msg = err instanceof Error ? err.message : String(err);
         if (bootEl) {
@@ -182,9 +137,16 @@ for entry in "${EXAMPLES[@]}"; do
         window.parent?.postMessage({ type: 'draki-wasm-error', slug, message: msg }, '*');
       };
 
+      observer.observe(document.body, { childList: true, subtree: true });
+
       window.addEventListener('error', (ev) => {
-        if (document.querySelector('canvas')) return;
+        if (settled) return;
         showError(ev.error || ev.message || 'Runtime error during WASM initialization');
+      });
+
+      window.addEventListener('unhandledrejection', (ev) => {
+        if (settled) return;
+        showError(ev.reason || 'Unhandled rejection during WASM initialization');
       });
 
       try {
@@ -200,7 +162,86 @@ for entry in "${EXAMPLES[@]}"; do
   </body>
 </html>
 EOF
-done
+}
 
-echo "==> GPUI WASM example bundle sizes:"
-ls -lh "$OUT_ROOT"/*/app_bg.wasm
+EXAMPLES=(
+  "counter:gpui-wasm-counter:gpui_wasm_counter:Reactive State & draki_ops Workbench"
+  "charts:gpui-wasm-charts:gpui_wasm_charts:GPU Telemetry, Charts & Spring Motion"
+  "studio:gpui-wasm-studio:gpui_wasm_studio:Multi-Route Markdown & App Router Studio"
+)
+
+main() {
+  cd "$ROOT_DIR"
+  local target_dir profile_dir draki_bin wasm_target_dir
+  target_dir="$(resolve_target_dir "$ROOT_DIR")"
+  profile_dir="$(resolve_profile_dir "$PROFILE")"
+
+  if ! command -v wasm-bindgen >/dev/null 2>&1; then
+    echo "error: wasm-bindgen CLI not found on PATH. Install matching version via: cargo install --locked wasm-bindgen-cli --version 0.2.131" >&2
+    exit 1
+  fi
+
+  echo "==> Building draki CLI"
+  cargo build -p draki-cli --bin draki
+  draki_bin="$target_dir/debug/draki"
+
+  echo "==> Running TSX -> Rust GPUI codegen for WASM examples"
+  for entry in "${EXAMPLES[@]}"; do
+    IFS=":" read -r slug pkg _mod _title <<<"$entry"
+    echo "  -> codegen examples/$pkg"
+    "$draki_bin" build --codegen-only --config "examples/$pkg/draki.json"
+  done
+
+  echo "==> Compiling GPUI WASM targets (wasm32-unknown-unknown, profile=$PROFILE)"
+  cargo build \
+    --target wasm32-unknown-unknown \
+    --profile "$PROFILE" \
+    --lib \
+    -p gpui-wasm-counter \
+    -p gpui-wasm-charts \
+    -p gpui-wasm-studio
+
+  wasm_target_dir="$target_dir/wasm32-unknown-unknown/$profile_dir"
+  mkdir -p "$OUT_ROOT"
+
+  for entry in "${EXAMPLES[@]}"; do
+    IFS=":" read -r slug pkg mod title <<<"$entry"
+    local dest="$OUT_ROOT/$slug"
+    rm -rf "$dest"
+    mkdir -p "$dest"
+
+    local wasm_src="$wasm_target_dir/${mod}.wasm"
+    if [ ! -f "$wasm_src" ]; then
+      echo "error: expected compiled wasm binary at $wasm_src" >&2
+      exit 1
+    fi
+
+    echo "==> Running wasm-bindgen for $pkg -> $dest"
+    wasm-bindgen \
+      --target web \
+      --no-typescript \
+      --out-dir "$dest" \
+      --out-name app \
+      "$wasm_src"
+
+    if [ "${DRAKI_WASM_OPT:-0}" = "1" ] && command -v wasm-opt >/dev/null 2>&1; then
+      echo "  -> optimizing app_bg.wasm with wasm-opt -Oz"
+      wasm-opt -Oz \
+        --enable-bulk-memory \
+        --enable-sign-ext \
+        --enable-nontrapping-float-to-int \
+        --enable-reference-types \
+        -o "$dest/app_bg.wasm" "$dest/app_bg.wasm"
+    fi
+
+    render_host_html "$slug" "$title" >"$dest/index.html"
+  done
+
+  echo "==> GPUI WASM example bundle sizes:"
+  ls -lh "$OUT_ROOT"/*/app_bg.wasm
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  main "$@"
+fi

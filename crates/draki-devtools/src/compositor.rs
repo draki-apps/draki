@@ -46,6 +46,7 @@ impl FfmpegProbeCache {
         self.value.get().copied()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn try_begin_probe(&self) -> bool {
         if self.value.get().is_some() {
             return false;
@@ -60,6 +61,7 @@ impl FfmpegProbeCache {
         self.in_flight.store(false, Ordering::Release);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn abort_probe(&self) {
         self.in_flight.store(false, Ordering::Release);
     }
@@ -273,6 +275,7 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Strin
     Ok((info.width, info.height, rgba))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn probe_ffmpeg_binary() -> bool {
     Command::new("ffmpeg")
         .arg("-version")
@@ -281,6 +284,11 @@ fn probe_ffmpeg_binary() -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn probe_ffmpeg_binary() -> bool {
+    false
 }
 
 /// Probes whether `ffmpeg` is executable on `PATH`, caching the result for process lifetime.
@@ -298,17 +306,24 @@ pub fn cached_ffmpeg_available() -> Option<bool> {
 /// Starts a one-time background probe of `ffmpeg` availability so render threads reading
 /// [`cached_ffmpeg_available`] never block on subprocess execution.
 pub fn warm_ffmpeg_availability_async() {
-    if !FFMPEG_PROBE.try_begin_probe() {
-        return;
+    #[cfg(target_arch = "wasm32")]
+    {
+        FFMPEG_PROBE.finish_probe(false);
     }
-    let spawned = std::thread::Builder::new()
-        .name("draki-ffmpeg-probe".to_string())
-        .spawn(|| {
-            let available = probe_ffmpeg_binary();
-            FFMPEG_PROBE.finish_probe(available);
-        });
-    if spawned.is_err() {
-        FFMPEG_PROBE.abort_probe();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !FFMPEG_PROBE.try_begin_probe() {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("draki-ffmpeg-probe".to_string())
+            .spawn(|| {
+                let available = probe_ffmpeg_binary();
+                FFMPEG_PROBE.finish_probe(available);
+            });
+        if spawned.is_err() {
+            FFMPEG_PROBE.abort_probe();
+        }
     }
 }
 
@@ -1402,6 +1417,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn ffmpeg_probe_cache_deduplicates_async_probes_and_recovers_from_spawn_failure() {
         use std::sync::atomic::AtomicUsize;
@@ -1449,6 +1465,52 @@ mod tests {
             !cache.try_begin_probe(),
             "completed cache must never start another probe"
         );
+    }
+
+    #[test]
+    fn ffmpeg_probe_cache_finish_probe_short_circuits_get_or_probe_and_is_idempotent() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Direct `finish_probe(false)` (used on wasm32 without `try_begin_probe`) populates the
+        // cache, stays idempotent on subsequent calls, and short-circuits `get_or_probe`.
+        let pre_finished = FfmpegProbeCache::new();
+        assert_eq!(pre_finished.cached(), None);
+        pre_finished.finish_probe(false);
+        assert_eq!(pre_finished.cached(), Some(false));
+        pre_finished.finish_probe(true);
+        assert_eq!(
+            pre_finished.cached(),
+            Some(false),
+            "first finish_probe value must stick across repeated calls"
+        );
+
+        let probe_calls = AtomicUsize::new(0);
+        let available = pre_finished.get_or_probe(|| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        assert!(!available);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            0,
+            "get_or_probe must not invoke probe closure once cached"
+        );
+
+        // Cold cache invokes the probe closure exactly once across repeated `get_or_probe` calls.
+        let cold = FfmpegProbeCache::new();
+        let cold_calls = AtomicUsize::new(0);
+        let first = cold.get_or_probe(|| {
+            cold_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let second = cold.get_or_probe(|| {
+            cold_calls.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        assert!(first);
+        assert!(second);
+        assert_eq!(cold.cached(), Some(true));
+        assert_eq!(cold_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

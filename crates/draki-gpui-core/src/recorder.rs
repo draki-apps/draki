@@ -593,6 +593,25 @@ struct CapturerWorker {
     stop_signal: Arc<StopSignal>,
 }
 
+impl CapturerWorker {
+    fn is_finished(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.join_handle.is_finished()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            true
+        }
+    }
+
+    fn stop_and_join(self) {
+        self.stop_signal.request_stop();
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = self.join_handle.join();
+    }
+}
+
 #[derive(Default)]
 struct WorkerSlot {
     active: Option<CapturerWorker>,
@@ -866,7 +885,7 @@ impl GpuiFrameCapturer {
         let (reaped_worker, should_spawn) = {
             let mut guard = self.worker.lock().expect("capturer worker lock poisoned");
             match guard.active.as_ref() {
-                Some(worker) if worker.join_handle.is_finished() => {
+                Some(worker) if worker.is_finished() => {
                     let finished = guard.active.take().expect("finished worker just checked");
                     let respawn = finished.session_id != session_id;
                     guard.finished_session_id = if respawn {
@@ -890,9 +909,7 @@ impl GpuiFrameCapturer {
         };
 
         if let Some(worker) = reaped_worker {
-            worker.stop_signal.request_stop();
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = worker.join_handle.join();
+            worker.stop_and_join();
         }
 
         if !should_spawn || !self.hub.is_recording() || self.hub.recording_session_id() != session_id
@@ -920,8 +937,7 @@ impl GpuiFrameCapturer {
         };
 
         if let Some(worker) = discarded {
-            worker.stop_signal.request_stop();
-            let _ = worker.join_handle.join();
+            worker.stop_and_join();
         }
     }
 
@@ -933,9 +949,7 @@ impl GpuiFrameCapturer {
             guard.active.take()
         };
         if let Some(worker) = worker {
-            worker.stop_signal.request_stop();
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = worker.join_handle.join();
+            worker.stop_and_join();
         }
         #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
         {
@@ -961,19 +975,12 @@ impl GpuiFrameCapturer {
 
     /// Returns `true` when a capture worker thread is actively running.
     pub fn is_worker_running(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.worker
-                .lock()
-                .expect("capturer worker lock poisoned")
-                .active
-                .as_ref()
-                .is_some_and(|worker| !worker.join_handle.is_finished())
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
+        self.worker
+            .lock()
+            .expect("capturer worker lock poisoned")
+            .active
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1089,11 +1096,15 @@ fn run_capture_loop(
 mod tests {
     use super::*;
     use draki_devtools::RecorderConfig;
+    #[cfg(not(target_arch = "wasm32"))]
     use draki_plugin_screenshot::{CapturedImage, MonitorInfo};
     use gpui::NavigationDirection;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::sync::atomic::AtomicUsize;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::sync::mpsc::{self, SyncSender};
 
+    #[cfg(not(target_arch = "wasm32"))]
     struct MockCaptureBackend {
         permission_granted: Arc<AtomicBool>,
         monitors: Vec<MonitorInfo>,
@@ -1107,6 +1118,7 @@ mod tests {
         on_permission_check: Option<Mutex<SyncSender<()>>>,
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl CaptureBackend for MockCaptureBackend {
         fn list_monitors(&self) -> Result<Vec<MonitorInfo>, ScreenshotError> {
             Ok(self.monitors.clone())
@@ -1160,6 +1172,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn sample_rgba_frame(width: u32, height: u32) -> CapturedImage {
         let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
         for _ in 0..(width * height) {
@@ -1284,6 +1297,32 @@ mod tests {
     }
 
     #[test]
+    fn frame_capturer_updates_title_and_stays_idle_without_worker() {
+        let hub = DevToolsHub::new("gpui", "Idle App", "{}");
+        let capturer = GpuiFrameCapturer::new(Arc::clone(&hub), "Initial Title");
+        assert_eq!(capturer.window_title(), "Initial Title");
+        capturer.set_window_title("Updated Title");
+        assert_eq!(capturer.window_title(), "Updated Title");
+        assert_eq!(capturer.missed_window_matches(), 0);
+        capturer.sync();
+        assert!(!capturer.has_worker());
+        assert!(!capturer.is_worker_running());
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            hub.start_recording(RecorderConfig::default());
+            capturer.sync();
+            assert!(!capturer.has_worker());
+            assert!(!capturer.is_worker_running());
+        }
+
+        capturer.stop();
+        assert!(!capturer.has_worker());
+        assert!(!capturer.is_worker_running());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn frame_capturer_skips_unmatched_windows_without_leaking_foreign_or_desktop_captures() {
         let hub = DevToolsHub::new("gpui", "My Private Draki App", "{}");
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1347,6 +1386,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn frame_capturer_spawns_lazily_records_frames_and_stops_cleanly_on_stop_and_drop() {
         let hub = DevToolsHub::new("gpui", "Capture Test", "{}");
@@ -1432,6 +1472,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn frame_capturer_respawns_for_new_session_after_stop_and_start_without_intermediate_sync() {
         let hub = DevToolsHub::new("gpui", "Session Restart", "{}");
@@ -1502,6 +1543,7 @@ mod tests {
         capturer.stop();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn frame_capturer_bails_out_after_consecutive_capture_failures() {
         let hub = DevToolsHub::new("gpui", "Failing Backend", "{}");
@@ -1551,6 +1593,7 @@ mod tests {
         assert_eq!(hub.recorder_status().frame_count, 0);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn frame_capturer_reaps_finished_worker_and_restarts_when_permission_is_granted() {
         let hub = DevToolsHub::new("gpui", "Permission Test", "{}");

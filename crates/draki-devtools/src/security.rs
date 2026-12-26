@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 static EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -113,6 +113,7 @@ pub fn validate_origin_header(origin: Option<&str>, port: u16) -> Result<(), &'s
 }
 
 /// Compares two non-empty token strings in constant time using `aws-lc-rs`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
     if provided.is_empty() || expected.is_empty() {
         return false;
@@ -122,6 +123,7 @@ pub fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
 }
 
 /// Authorizes an HTTP API request using `Authorization: Bearer <token>` when a token is configured.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn authorize_http_request(
     expected_token: Option<&str>,
     authorization_header: Option<&str>,
@@ -140,6 +142,7 @@ pub fn authorize_http_request(
 }
 
 /// Authorizes a WebSocket upgrade request via `Authorization: Bearer <token>` or `?token=<token>`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn authorize_ws_request(
     expected_token: Option<&str>,
     authorization_header: Option<&str>,
@@ -162,6 +165,7 @@ pub fn authorize_ws_request(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_bearer_token(authorization_header: Option<&str>) -> Option<&str> {
     let header = authorization_header?.trim_matches(HTTP_OWS);
     if header.chars().any(|c| c.is_control() && c != '\t') {
@@ -182,6 +186,7 @@ fn extract_bearer_token(authorization_header: Option<&str>) -> Option<&str> {
     Some(token)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> {
     let query = query?;
     let mut found: Option<String> = None;
@@ -207,6 +212,7 @@ fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> 
     found
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -228,6 +234,7 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -885,8 +892,17 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn token_auth_validates_bearer_headers_boundary_controls_and_ws_query_tokens() {
+        // Direct checks on `constant_time_token_eq` including empty-slice guards.
+        assert!(!constant_time_token_eq("", ""));
+        assert!(!constant_time_token_eq("s3cr3t", ""));
+        assert!(!constant_time_token_eq("", "s3cr3t"));
+        assert!(!constant_time_token_eq("s3cr3t", "s3cr3x"));
+        assert!(!constant_time_token_eq("s3cr3t", "s3cr3t-extra"));
+        assert!(constant_time_token_eq("s3cr3t", "s3cr3t"));
+
         assert_eq!(authorize_http_request(None, None), Ok(()));
         assert_eq!(
             authorize_http_request(Some("s3cr3t"), Some("Bearer s3cr3t")),
@@ -907,6 +923,7 @@ mod tests {
             (Some("s3cr3t"), Some("\x0bBearer s3cr3t")),
             (Some("s3cr3t"), Some("Bearer s3cr3t\u{00a0}")),
             (Some(""), Some("Bearer ")),
+            (Some(""), Some("Bearer any-token")),
         ] {
             assert_eq!(
                 authorize_http_request(expected, header),
@@ -942,6 +959,8 @@ mod tests {
             (Some("my-tok"), None, Some("token=%2")),
             (Some("my-tok"), None, None),
             (Some(""), None, Some("token=")),
+            (Some(""), None, Some("token=any-token")),
+            (Some(""), Some("Bearer any-token"), None),
         ] {
             assert_eq!(
                 authorize_ws_request(expected, auth, query),
@@ -956,10 +975,47 @@ mod tests {
         let dir = TempDirGuard::new("security-export");
         let outside = TempDirGuard::new("security-outside");
 
-        // Auto-generated path stays inside canonical allowed_dir and normalizes leading '.'.
-        let auto = resolve_safe_export_path(dir.path(), None, ".mp4").expect("auto path");
-        assert!(auto.starts_with(dir.path()));
-        assert_eq!(auto.extension().and_then(OsStr::to_str), Some("mp4"));
+        // Auto-generated paths stay inside canonical allowed_dir, normalize leading '.',
+        // produce distinct monotonically sequenced stems, and embed a real Unix timestamp.
+        let parse_auto_stem = |path: &Path| -> (u32, u64, u64) {
+            let stem = path
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .expect("auto export path has UTF-8 stem");
+            let rest = stem
+                .strip_prefix("draki-export-")
+                .expect("auto export stem starts with draki-export-");
+            let parts: Vec<&str> = rest.split('-').collect();
+            assert_eq!(parts.len(), 3, "unexpected auto export stem format: {stem}");
+            let pid: u32 = parts[0].parse().expect("valid pid in auto export stem");
+            let ts: u64 = parts[1].parse().expect("valid timestamp in auto export stem");
+            let seq: u64 = parts[2].parse().expect("valid sequence in auto export stem");
+            (pid, ts, seq)
+        };
+
+        let auto_1 = resolve_safe_export_path(dir.path(), None, ".mp4").expect("auto path 1");
+        let auto_2 = resolve_safe_export_path(dir.path(), None, ".mp4").expect("auto path 2");
+        assert!(auto_1.starts_with(dir.path()));
+        assert!(auto_2.starts_with(dir.path()));
+        assert_eq!(auto_1.extension().and_then(OsStr::to_str), Some("mp4"));
+        assert_eq!(auto_2.extension().and_then(OsStr::to_str), Some("mp4"));
+        assert_ne!(auto_1, auto_2);
+        let (pid_1, ts_1, seq_1) = parse_auto_stem(&auto_1);
+        let (pid_2, ts_2, seq_2) = parse_auto_stem(&auto_2);
+        assert_eq!(pid_1, std::process::id());
+        assert_eq!(pid_2, std::process::id());
+        assert!(
+            ts_1 > 0,
+            "expected real unix timestamp from web_time::SystemTime"
+        );
+        assert!(
+            ts_2 >= ts_1,
+            "expected monotonic unix timestamp: {ts_2} < {ts_1}"
+        );
+        assert!(
+            seq_2 > seq_1,
+            "expected monotonic export sequence: {seq_2} <= {seq_1}"
+        );
 
         // Invalid extensions are rejected with exact causes.
         for bad_ext in ["", "...", "-mp4", "a..b", "mp4/foo", "mp4\\foo"] {
