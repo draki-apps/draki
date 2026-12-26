@@ -2,7 +2,7 @@ import type { ImageRef } from "../images.ts";
 import { jsx } from "../jsx-runtime.ts";
 import type { BoolInput, ListInput, StrInput } from "../ops.ts";
 import { Show, definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
-import type { DrakiStyleObject } from "../style/plugin.ts";
+import { getActiveStylePlugin, type DrakiStyleObject } from "../style/plugin.ts";
 import type {
   Alignment,
   DrakiChild,
@@ -327,6 +327,30 @@ export interface ModalProps {
   children?: DrakiChild;
 }
 
+const DEFAULT_MODAL_BACKDROP_CLASS =
+  "w-full h-full bg-black/60 justify-center content-center p-6";
+const DEFAULT_MODAL_CARD_CLASS =
+  "w-full max-w-md p-6 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-2xl";
+
+const DEFAULT_MODAL_BACKDROP_STYLE: DrakiStyleObject = {
+  width: "100%",
+  height: "100%",
+  backgroundColor: "rgba(0, 0, 0, 0.6)",
+  justifyContent: "center",
+  alignContent: "center",
+  padding: 24,
+};
+
+const DEFAULT_MODAL_CARD_STYLE: DrakiStyleObject = {
+  width: "100%",
+  maxWidth: 448,
+  padding: 24,
+  borderRadius: 12,
+  backgroundColor: "#ffffff",
+  border: "1px solid #e5e5e5",
+  boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.25)",
+};
+
 /**
  * Ergonomic zero-cost modal overlay composed directly from native `<Show>`,
  * `<Opaque>`, `<MouseArea>`, and `<Container>` (place inside a `<Stack>`).
@@ -334,22 +358,32 @@ export interface ModalProps {
 export function Modal({
   open,
   onClose,
-  backdropClass = "w-full h-full bg-black/60 justify-center content-center p-6",
-  cardClass = "w-full max-w-md p-6 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-2xl",
+  backdropClass,
+  cardClass,
   backdropStyle,
   cardStyle,
   children,
 }: ModalProps): RawHNode {
+  const hasStylePlugin = getActiveStylePlugin() !== null;
+  const resolvedBackdropClass =
+    backdropClass ?? (!backdropStyle && hasStylePlugin ? DEFAULT_MODAL_BACKDROP_CLASS : undefined);
+  const resolvedBackdropStyle =
+    backdropStyle ?? (resolvedBackdropClass === undefined ? DEFAULT_MODAL_BACKDROP_STYLE : undefined);
+  const resolvedCardClass =
+    cardClass ?? (!cardStyle && hasStylePlugin ? DEFAULT_MODAL_CARD_CLASS : undefined);
+  const resolvedCardStyle =
+    cardStyle ?? (resolvedCardClass === undefined ? DEFAULT_MODAL_CARD_STYLE : undefined);
+
   const card = jsx(Opaque, {
     children: jsx(Container, {
-      ...(cardClass ? { class: cardClass } : {}),
-      ...(cardStyle ? { style: cardStyle } : {}),
+      ...(resolvedCardClass ? { class: resolvedCardClass } : {}),
+      ...(resolvedCardStyle ? { style: resolvedCardStyle } : {}),
       children,
     }),
   });
   const backdrop = jsx(Container, {
-    ...(backdropClass ? { class: backdropClass } : {}),
-    ...(backdropStyle ? { style: backdropStyle } : {}),
+    ...(resolvedBackdropClass ? { class: resolvedBackdropClass } : {}),
+    ...(resolvedBackdropStyle ? { style: resolvedBackdropStyle } : {}),
     children: card,
   });
   const interactiveBackdrop = onClose

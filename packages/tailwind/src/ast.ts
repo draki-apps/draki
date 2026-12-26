@@ -1,15 +1,15 @@
-import {
-  StaticEvalError,
-  type CompiledStyleRule,
-  type CssDeclaration,
-  type CssRuleSelector,
-  type InteractionState,
+import type {
+  CompiledStyleRule,
+  CssDeclaration,
+  CssRuleSelector,
+  InteractionState,
 } from "@draki/core";
 import * as lightningcss from "lightningcss";
 
 export interface ParsedTailwindCss {
   themeVars: Map<string, string>;
   rulesByToken: Map<string, Array<{ order: number; rule: CompiledStyleRule }>>;
+  errorsByToken: Map<string, string>;
 }
 
 function buildLineOffsets(src: string): number[] {
@@ -236,7 +236,7 @@ function parseUtilitySelector(
   selectorComponents: any[],
   mediaDark: boolean,
   unsupportedMedia?: string,
-): { token: string; selector: CssRuleSelector } | null {
+): { token: string; selector?: CssRuleSelector; error?: string } | null {
   if (!Array.isArray(selectorComponents) || selectorComponents.length === 0) return null;
 
   let token: string | undefined;
@@ -244,20 +244,16 @@ function parseUtilitySelector(
   let state: InteractionState | undefined;
   let dataAttr: string | undefined;
   let dataValue: string | undefined;
+  let errorReason: string | undefined;
 
-  const failSelector = (reason: string): never => {
-    const label = token ? `"${token}"` : "selector";
-    throw new StaticEvalError(
-      `Unsupported Tailwind variant/selector (${reason}) in class ${label}. ` +
-        `Supported variants: dark:, hover:, active:, disabled:, data-[...]:.`,
-      { prop: "class" },
-    );
+  const recordError = (reason: string): void => {
+    errorReason ??= reason;
   };
 
   for (const comp of selectorComponents) {
     if (comp.type === "class") {
-      if (token !== undefined) failSelector(`chained class ".${comp.name}"`);
-      token = comp.name;
+      if (token !== undefined) recordError(`chained class ".${comp.name}"`);
+      else token = comp.name;
       continue;
     }
 
@@ -266,9 +262,10 @@ function parseUtilitySelector(
         const mapped: InteractionState =
           comp.kind === "hover" ? "hovered" : comp.kind === "active" ? "pressed" : "disabled";
         if (state && state !== mapped) {
-          failSelector(`stacked interactive pseudo-classes :${comp.kind}`);
+          recordError(`stacked interactive pseudo-classes :${comp.kind}`);
+        } else {
+          state = mapped;
         }
-        state = mapped;
         continue;
       }
 
@@ -285,10 +282,12 @@ function parseUtilitySelector(
           dark = true;
           continue;
         }
-        failSelector(`:${comp.kind}(...)`);
+        recordError(`:${comp.kind}(...)`);
+        continue;
       }
 
-      failSelector(`:${comp.kind}`);
+      recordError(`:${comp.kind}`);
+      continue;
     }
 
     if (comp.type === "attribute") {
@@ -298,27 +297,39 @@ function parseUtilitySelector(
         continue;
       }
       if (!attrName.startsWith("data-")) {
-        failSelector(`[${attrName}]`);
+        recordError(`[${attrName}]`);
+        continue;
       }
       if (dataAttr !== undefined) {
-        failSelector(`duplicate data attribute [${attrName}]`);
+        recordError(`duplicate data attribute [${attrName}]`);
+        continue;
       }
       dataAttr = attrName.slice(5);
       if (comp.operation) {
         if (comp.operation.operator !== "equal") {
-          failSelector(`[${attrName} ${comp.operation.operator} ...]`);
+          recordError(`[${attrName} ${comp.operation.operator} ...]`);
+          continue;
         }
         dataValue = String(comp.operation.value);
       }
       continue;
     }
 
-    failSelector(comp.type);
+    recordError(comp.type);
   }
 
   if (!token) return null;
-  if (unsupportedMedia) {
-    failSelector(unsupportedMedia);
+  if (!errorReason && unsupportedMedia) {
+    errorReason = unsupportedMedia;
+  }
+
+  if (errorReason) {
+    return {
+      token,
+      error:
+        `Unsupported Tailwind variant/selector (${errorReason}) in class "${token}". ` +
+        `Supported variants: dark:, hover:, active:, disabled:, data-[...]:.`,
+    };
   }
 
   return {
@@ -348,6 +359,7 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
   const lineOffsets = buildLineOffsets(normCss);
   const themeVars = new Map<string, string>();
   const rulesByToken = new Map<string, Array<{ order: number; rule: CompiledStyleRule }>>();
+  const errorsByToken = new Map<string, string>();
   let orderCounter = 0;
 
   let ast: any;
@@ -362,7 +374,7 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
   });
 
   if (!ast || !Array.isArray(ast.rules)) {
-    return { themeVars, rulesByToken };
+    return { themeVars, rulesByToken, errorsByToken };
   }
 
   const walkRules = (
@@ -433,12 +445,18 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
         for (const selComponents of selectors) {
           const parsedSel = parseUtilitySelector(selComponents, mediaDark, unsupportedMedia);
           if (!parsedSel) continue;
+          if (parsedSel.error) {
+            if (!errorsByToken.has(parsedSel.token)) {
+              errorsByToken.set(parsedSel.token, parsedSel.error);
+            }
+            continue;
+          }
           const entry = rulesByToken.get(parsedSel.token) ?? [];
           entry.push({
             order: orderCounter++,
             rule: {
               token: parsedSel.token,
-              selector: parsedSel.selector,
+              selector: parsedSel.selector!,
               declarations: decls,
             },
           });
@@ -450,5 +468,5 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
 
   walkRules(ast.rules, null, false, undefined);
 
-  return { themeVars, rulesByToken };
+  return { themeVars, rulesByToken, errorsByToken };
 }

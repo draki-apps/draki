@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { afterEach, beforeEach, describe, test } from "node:test";
 import {
   Button,
   Column,
@@ -25,6 +25,7 @@ import {
   Tooltip,
   createContractAction,
   createStateProxy,
+  getActiveStylePlugin,
   renderIrToXml,
   setActiveStylePlugin,
   validateAndLowerNode,
@@ -40,8 +41,18 @@ interface ProfileState {
 }
 
 describe("@draki/core built-in CSS Attribute Transform & standard primitives", () => {
-  test("lowers standard inline style={{ ... }} without any style plugin installed", () => {
+  let savedPlugin: StylePlugin | null = null;
+
+  beforeEach(() => {
+    savedPlugin = getActiveStylePlugin();
     setActiveStylePlugin(null);
+  });
+
+  afterEach(() => {
+    setActiveStylePlugin(savedPlugin);
+  });
+
+  test("lowers standard inline style={{ ... }} without any style plugin installed", () => {
     const state = createStateProxy<ProfileState>();
     const save = createContractAction<[]>("Save");
 
@@ -84,6 +95,28 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
     assert.deepEqual(ir.props.bg, { kind: "color", r: 0x17, g: 0x17, b: 0x17 });
     assert.deepEqual(ir.props.clip, { kind: "boolean", value: true });
 
+    const col = ir.children[0];
+    assert.equal(col?.kind, "node");
+    if (col?.kind === "node") {
+      assert.deepEqual(col.node.props.spacing, { kind: "number", value: 12 });
+      const showNode = col.node.children[1];
+      assert.equal(showNode?.kind, "node");
+      if (showNode?.kind === "node") {
+        const btn = showNode.node.children[0];
+        assert.equal(btn?.kind, "node");
+        if (btn?.kind === "node") {
+          assert.deepEqual(btn.node.props.disabled, { kind: "state", path: ["isBusy"] });
+          assert.deepEqual(btn.node.props.padding, {
+            kind: "padding",
+            top: 8,
+            right: 16,
+            bottom: 8,
+            left: 16,
+          });
+        }
+      }
+    }
+
     const xml = renderIrToXml(ir);
     assert.match(xml, /padding="24"/);
     assert.match(xml, /width="fill"/);
@@ -93,8 +126,7 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
     assert.match(xml, /on_press="ContractAction\(Save\)"/);
   });
 
-  test("evaluates CSS Color 4 (rgb, hsl, oklch, color-mix), calc(), rem, per-corner radii, shadows, and linear-gradients", () => {
-    setActiveStylePlugin(null);
+  test("evaluates CSS Color 4 (rgb, hsl, oklch, oklab, color-mix), calc() arithmetic, rem, per-corner radii, shadows, and linear-gradients", () => {
     const ir = validateAndLowerNode(
       <Container
         style={{
@@ -131,6 +163,7 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
     assert.deepEqual(ir.props.width, { kind: "length", mode: "portion", value: 1 });
     assert.deepEqual(ir.props.max_width, { kind: "number", value: 512 });
     assert.deepEqual(ir.props.max_height, { kind: "number", value: 420 });
+    assert.deepEqual(ir.props.border_width, { kind: "number", value: 1 });
     assert.deepEqual(ir.props.radius, {
       kind: "radius",
       top_left: 12,
@@ -140,12 +173,15 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
     });
     assert.deepEqual(ir.props.bg, { kind: "color", r: 0x0e, g: 0xa5, b: 0xe9, a: 0.2 });
     assert.deepEqual(ir.props.border_color, { kind: "color", r: 0xfb, g: 0x71, b: 0x85, a: 0.5 });
-    assert.equal(ir.props.gradient?.kind, "gradient");
-    if (ir.props.gradient?.kind === "gradient") {
-      assert.equal(ir.props.gradient.angle_deg, 90);
-      assert.equal(ir.props.gradient.stops.length, 3);
-      assert.equal(ir.props.gradient.stops[1]?.offset, 0.5);
-    }
+    assert.deepEqual(ir.props.gradient, {
+      kind: "gradient",
+      angle_deg: 90,
+      stops: [
+        { offset: 0, r: 0x25, g: 0x63, b: 0xeb },
+        { offset: 0.5, r: 0x4f, g: 0x46, b: 0xe5 },
+        { offset: 1, r: 0x93, g: 0x33, b: 0xea },
+      ],
+    });
     assert.deepEqual(ir.props.shadow, {
       kind: "shadow",
       r: 59,
@@ -162,6 +198,7 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
     if (row?.kind === "node") {
       assert.deepEqual(row.node.props.wrap, { kind: "boolean", value: true });
       assert.deepEqual(row.node.props.clip, { kind: "boolean", value: true });
+      assert.deepEqual(row.node.props.spacing, { kind: "number", value: 8 });
       const txt = row.node.children[0];
       assert.equal(txt?.kind, "node");
       if (txt?.kind === "node") {
@@ -174,13 +211,53 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
       assert.equal(ma?.kind, "node");
       if (ma?.kind === "node") {
         assert.deepEqual(ma.node.props.cursor, { kind: "string", value: "pointer" });
+        const innerBox = ma.node.children[0];
+        assert.equal(innerBox?.kind, "node");
+        if (innerBox?.kind === "node") {
+          assert.deepEqual(innerBox.node.props.width, { kind: "length", mode: "fill" });
+          assert.deepEqual(innerBox.node.props.bg, { kind: "color", r: 0, g: 0, b: 0, a: 0 });
+          assert.deepEqual(innerBox.node.props.radius, {
+            kind: "radius",
+            top_left: 0,
+            top_right: 0,
+            bottom_right: 0,
+            bottom_left: 6,
+          });
+        }
+      }
+    }
+
+    // Exercise general evalCalcExpr arithmetic (`+`, `-`, `*`, `/`, parens) plus hsl(), oklch(), and oklab().
+    const calcIr = validateAndLowerNode(
+      <Container
+        style={{
+          width: "calc(10rem + 24px)",
+          padding: "calc((40px - 8px) / 2)",
+          backgroundColor: "hsl(210 100% 50% / 50%)",
+          borderColor: "oklch(62.3% 0.214 259.815 / 0.8)",
+          borderWidth: 1,
+        }}
+      >
+        <Text style={{ color: "oklab(0.7 -0.1 0.1)" }}>Color 4</Text>
+      </Container>,
+    );
+    assert.deepEqual(calcIr.props.width, { kind: "length", mode: "fixed", value: 184 });
+    assert.deepEqual(calcIr.props.padding, { kind: "padding", top: 16, right: 16, bottom: 16, left: 16 });
+    assert.deepEqual(calcIr.props.bg, { kind: "color", r: 0, g: 128, b: 255, a: 0.5 });
+    assert.deepEqual(calcIr.props.border_color, { kind: "color", r: 0x2b, g: 0x7f, b: 0xff, a: 0.8 });
+    const oklabText = calcIr.children[0];
+    assert.equal(oklabText?.kind, "node");
+    if (oklabText?.kind === "node") {
+      assert.equal(oklabText.node.props.color?.kind, "color");
+      if (oklabText.node.props.color?.kind === "color") {
+        // Negative oklab `a` and positive `b` yields a greenish hue (g > r && g > b).
+        assert.ok(oklabText.node.props.color.g > oklabText.node.props.color.r);
+        assert.ok(oklabText.node.props.color.g > oklabText.node.props.color.b);
       }
     }
   });
 
-  test("rejects class/className without a style plugin, removed flat style props, closures, and invalid values", () => {
-    setActiveStylePlugin(null);
-
+  test("rejects class/className without a style plugin, removed flat style props, invalid style values, and closures", () => {
     assert.throws(
       () => validateAndLowerNode(<Container class="p-4" />),
       (err) => err instanceof StaticEvalError && /@draki\/tailwind/.test(err.message),
@@ -199,9 +276,18 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
       () =>
         validateAndLowerNode(
           // @ts-expect-error flat visual props are forbidden
-          <Container bg="#171717" padding={16} />,
+          <Container bg="#171717" />,
         ),
-      (err) => err instanceof StaticEvalError && /Style prop/.test(err.message),
+      (err) => err instanceof StaticEvalError && /Style prop "bg"/.test(err.message),
+    );
+
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          // @ts-expect-error flat visual props are forbidden
+          <Container padding={16} />,
+        ),
+      (err) => err instanceof StaticEvalError && /Style prop "padding"/.test(err.message),
     );
 
     assert.throws(
@@ -211,6 +297,44 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
           <Button hover={{ bg: "#111111" }}>No hover prop</Button>,
         ),
       (err) => err instanceof StaticEvalError && /Style prop "hover"/.test(err.message),
+    );
+
+    // Invalid inline style shapes & values fail fast with concrete diagnostics
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          // @ts-expect-error invalid style type
+          <Container style="padding: 4px" />,
+        ),
+      (err) => err instanceof StaticEvalError && /plain CSS style object/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          // @ts-expect-error array is not a valid style object
+          <Container style={[]} />,
+        ),
+      (err) => err instanceof StaticEvalError && /plain CSS style object/.test(err.message),
+    );
+    assert.throws(
+      () => validateAndLowerNode(<Container style={{ padding: Number.NaN }} />),
+      (err) => err instanceof StaticEvalError && /Invalid value for <Container style/.test(err.message),
+    );
+    assert.throws(
+      () => validateAndLowerNode(<Container style={{ width: "calc(10px / 0)" }} />),
+      (err) => err instanceof StaticEvalError && /Invalid CSS width/.test(err.message),
+    );
+    assert.throws(
+      () => validateAndLowerNode(<Container style={{ opacity: 1.5 }} />),
+      (err) => err instanceof StaticEvalError && /Invalid CSS opacity/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          // @ts-expect-error unsupported CSS property
+          <Container style={{ backdropFilter: "blur(4px)" }} />,
+        ),
+      (err) => err instanceof StaticEvalError && /Unsupported CSS property "backdrop-filter"/.test(err.message),
     );
 
     assert.throws(
@@ -244,11 +368,11 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
             <Text>No spin on Container</Text>
           </Container>,
         ),
-      StaticEvalError,
+      (err) => err instanceof StaticEvalError && /"animate-spin" is only supported on <Svg>/.test(err.message),
     );
   });
 
-  test("integrates cleanly with any pluggable StylePlugin (dark:, states, var() inheritance, style override, and strict guards)", () => {
+  test("integrates with pluggable StylePlugin (dark:, states, var() inheritance, optional decls, data-* negative controls, and exception safety)", () => {
     const save = createContractAction<[]>("Save");
 
     const ir = withStylePlugin(mockStylePlugin, () =>
@@ -259,7 +383,8 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
         >
           <Button
             onClick={save}
-            class="bg-blue-600 hover:bg-blue-500 active:bg-blue-700 disabled:bg-neutral-800 dark:bg-neutral-800 dark:hover:bg-blue-500"
+            data-active={false}
+            class="text-sm bg-blue-600 hover:bg-blue-500 active:bg-blue-700 disabled:bg-neutral-800 dark:bg-neutral-800 dark:hover:bg-blue-500 data-[active]:bg-emerald-600"
           >
             Save
           </Button>
@@ -267,6 +392,7 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
       ),
     );
 
+    assert.deepEqual(ir.props.bg, { kind: "color", r: 255, g: 255, b: 255 });
     assert.deepEqual(ir.props.padding, { kind: "padding", top: 10, right: 20, bottom: 10, left: 20 });
     assert.deepEqual(ir.props.radius, { kind: "number", value: 12 });
     assert.deepEqual(ir.dark?.props?.bg, { kind: "color", r: 0x17, g: 0x17, b: 0x17 });
@@ -274,31 +400,54 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
     const btn = ir.children[0];
     assert.equal(btn?.kind, "node");
     if (btn?.kind === "node") {
+      // Negative control: static `data-active={false}` must NOT fold `data-[active]:bg-emerald-600`!
+      assert.deepEqual(btn.node.props.bg, { kind: "color", r: 0x25, g: 0x63, b: 0xeb });
+      assert.equal(btn.node.data_styles, undefined);
+      // Optional bundled line-height on `text-sm` is ignored on Button while `size` is applied.
+      assert.deepEqual(btn.node.props.size, { kind: "number", value: 14 });
+      assert.equal(btn.node.props.line_height, undefined);
+      assert.deepEqual(btn.node.dark?.props?.bg, { kind: "color", r: 0x26, g: 0x26, b: 0x26 });
       assert.deepEqual(btn.node.states?.hovered?.bg, { kind: "color", r: 0x3b, g: 0x82, b: 0xf6 });
       assert.deepEqual(btn.node.states?.pressed?.bg, { kind: "color", r: 0x1d, g: 0x4e, b: 0xd8 });
       assert.deepEqual(btn.node.states?.disabled?.bg, { kind: "color", r: 0x26, g: 0x26, b: 0x26 });
       assert.deepEqual(btn.node.dark?.states?.hovered?.bg, { kind: "color", r: 0x3b, g: 0x82, b: 0xf6 });
     }
 
-    // Re-evaluating inherited var() when dark: overrides a custom property
+    // Re-evaluating inherited var() when dark: overrides a custom property, plus `initial` fallback & cycle termination
     const varPlugin: StylePlugin = {
       name: "var-test-plugin",
       resolveTokens(tokens) {
         return {
-          themeVars: new Map([["--surface", "#ffffff"]]),
-          rules: tokens.map((t) =>
-            t === "surface"
-              ? {
-                  token: t,
-                  selector: {},
-                  declarations: [{ property: "background-color", value: "var(--surface)" }],
-                }
-              : {
-                  token: t,
-                  selector: { dark: true },
-                  declarations: [{ property: "--surface", value: "#111111" }],
-                },
-          ),
+          themeVars: new Map([
+            ["--surface", "#ffffff"],
+            ["--unset-var", "initial"],
+            ["--cyc-a", "var(--cyc-b)"],
+            ["--cyc-b", "var(--cyc-a)"],
+          ]),
+          rules: tokens.map((t) => {
+            if (t === "surface") {
+              return {
+                token: t,
+                selector: {},
+                declarations: [
+                  { property: "background-color", value: "var(--surface)" },
+                  { property: "border-color", value: "var(--unset-var, #123456)" },
+                ],
+              };
+            }
+            if (t === "cycle-bad") {
+              return {
+                token: t,
+                selector: {},
+                declarations: [{ property: "background-color", value: "var(--cyc-a)" }],
+              };
+            }
+            return {
+              token: t,
+              selector: { dark: true },
+              declarations: [{ property: "--surface", value: "#111111" }],
+            };
+          }),
           unknownTokens: [],
         };
       },
@@ -307,9 +456,26 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
       validateAndLowerNode(<Container class="surface dark:surface-override" />),
     );
     assert.deepEqual(varIr.props.bg, { kind: "color", r: 0xff, g: 0xff, b: 0xff });
+    assert.deepEqual(varIr.props.border_color, { kind: "color", r: 0x12, g: 0x34, b: 0x56 });
     assert.deepEqual(varIr.dark?.props?.bg, { kind: "color", r: 0x11, g: 0x11, b: 0x11 });
 
-    // Strict guards still apply to StylePlugin outputs
+    // Circular CSS custom property terminates cleanly and fails fast instead of hanging.
+    assert.throws(
+      () => withStylePlugin(varPlugin, () => validateAndLowerNode(<Container class="cycle-bad" />)),
+      (err) => err instanceof StaticEvalError && /Invalid CSS background-color/.test(err.message),
+    );
+
+    // `withStylePlugin` restores previous plugin even when callback throws.
+    assert.equal(getActiveStylePlugin(), null);
+    assert.throws(() => {
+      withStylePlugin(mockStylePlugin, () => {
+        assert.equal(getActiveStylePlugin(), mockStylePlugin);
+        throw new Error("unwind-check");
+      });
+    }, /unwind-check/);
+    assert.equal(getActiveStylePlugin(), null);
+
+    // Strict guards apply to StylePlugin outputs with exact diagnostics
     withStylePlugin(mockStylePlugin, () => {
       assert.throws(
         () => validateAndLowerNode(<Container class="p-4 unknown-magic" />),
@@ -317,21 +483,38 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
       );
       assert.throws(
         () => validateAndLowerNode(<Container class="p-4 dark:p-8" />),
-        StaticEvalError,
+        (err) =>
+          err instanceof StaticEvalError &&
+          /"dark:" variant on <Container> cannot override prop "padding"/.test(err.message),
       );
       assert.throws(
         () => validateAndLowerNode(<Container class="hover:bg-neutral-800" />),
-        StaticEvalError,
+        (err) =>
+          err instanceof StaticEvalError &&
+          /Interactive pseudo-class "hovered" is not supported on <Container>/.test(err.message),
       );
       assert.throws(
         () => validateAndLowerNode(<Button class="hover:p-8">No</Button>),
-        StaticEvalError,
+        (err) =>
+          err instanceof StaticEvalError &&
+          /Interactive pseudo-class "hovered" on <Button> cannot override layout prop "padding"/.test(err.message),
+      );
+      assert.throws(
+        () => validateAndLowerNode(<Button class="leading-6">No</Button>),
+        (err) =>
+          err instanceof StaticEvalError &&
+          /Unsupported style attribute "line_height".*<Button>/.test(err.message),
+      );
+      assert.throws(
+        () => validateAndLowerNode(<Button data-active={true} class="data-[active]:p-8">No</Button>),
+        (err) =>
+          err instanceof StaticEvalError &&
+          /"data-\[active\]:" variant on <Button> cannot override prop "padding"/.test(err.message),
       );
     });
   });
 
   test("validates all extended native widgets (Tooltip, Markdown, Stack, Grid, MouseArea, QrCode, TextEditor, ComboBox, Table, PaneGrid, Opaque, Modal) without plugins", () => {
-    setActiveStylePlugin(null);
     interface RichState {
       md: unknown;
       qr: unknown;
@@ -421,14 +604,7 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
             <Text>Overlay Content</Text>
           </Opaque>
         </Column>
-        <Modal
-          open={state.open}
-          onClose={close}
-          backdropClass=""
-          cardClass=""
-          backdropStyle={{ width: "100%", height: "100%", backgroundColor: "rgba(0,0,0,0.6)" }}
-          cardStyle={{ width: "100%", maxWidth: 448, padding: 24, borderRadius: 12, backgroundColor: "#ffffff" }}
-        >
+        <Modal open={state.open} onClose={close}>
           <Text>Dialog</Text>
         </Modal>
       </Stack>,
@@ -462,18 +638,86 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
           "Opaque",
         ],
       );
+      assert.deepEqual(nodes[0]!.props.content, { kind: "string", value: "Helpful hint" });
       assert.deepEqual(nodes[0]!.props.position, { kind: "string", value: "right" });
+      assert.deepEqual(nodes[0]!.props.gap, { kind: "number", value: 6 });
+      assert.deepEqual(nodes[0]!.props.delay, { kind: "number", value: 150 });
+      assert.deepEqual(nodes[1]!.props.handle, { kind: "state", path: ["imgHandle"] });
+      assert.deepEqual(nodes[1]!.props.width, { kind: "length", mode: "fixed", value: 120 });
+      assert.deepEqual(nodes[1]!.props.height, { kind: "length", mode: "fixed", value: 60 });
+      assert.deepEqual(nodes[1]!.props.content_fit, { kind: "string", value: "cover" });
       assert.deepEqual(nodes[1]!.props.opacity, { kind: "number", value: 0.9 });
+      assert.deepEqual(nodes[2]!.props.items, { kind: "state", path: ["md"] });
+      assert.deepEqual(nodes[2]!.props.size, { kind: "number", value: 14 });
+      assert.deepEqual(nodes[2]!.props.on_link_click, {
+        kind: "contract_action",
+        variant: "OnLink",
+        acceptsPayload: true,
+      });
+      assert.deepEqual(nodes[3]!.props.width, { kind: "length", mode: "fixed", value: 200 });
+      assert.deepEqual(nodes[4]!.props.columns, { kind: "number", value: 3 });
+      assert.deepEqual(nodes[4]!.props.spacing, { kind: "number", value: 8 });
       assert.deepEqual(nodes[5]!.props.cursor, { kind: "string", value: "pointer" });
+      assert.deepEqual(nodes[5]!.props.on_press, { kind: "contract_action", variant: "OnClick" });
+      assert.deepEqual(nodes[5]!.props.on_right_press, { kind: "contract_action", variant: "OnRight" });
+      assert.deepEqual(nodes[6]!.props.data, { kind: "state", path: ["qr"] });
+      assert.deepEqual(nodes[6]!.props.cell_size, { kind: "number", value: 4 });
+      assert.deepEqual(nodes[7]!.props.content, { kind: "state", path: ["editor"] });
+      assert.deepEqual(nodes[7]!.props.height, { kind: "length", mode: "fixed", value: 100 });
+      assert.deepEqual(nodes[8]!.props.state, { kind: "state", path: ["combo"] });
+      assert.deepEqual(nodes[8]!.props.value, { kind: "state", path: ["selected"] });
+      assert.deepEqual(nodes[9]!.props.id, { kind: "string", value: "search" });
+      assert.deepEqual(nodes[9]!.props.border_color, { kind: "color", r: 0x3b, g: 0x82, b: 0xf6 });
+      assert.deepEqual(nodes[10]!.props.value, { kind: "state", path: ["pct"] });
       assert.deepEqual(nodes[10]!.props.radius, { kind: "number", value: 9999 });
+      assert.deepEqual(nodes[10]!.props.color, { kind: "color", r: 0x10, g: 0xb9, b: 0x81 });
+      assert.deepEqual(nodes[11]!.props.padding_x, { kind: "number", value: 8 });
+      assert.deepEqual(nodes[11]!.props.separator, { kind: "number", value: 1 });
       assert.equal(nodes[11]!.props.table_spec?.kind, "table_spec");
+      if (nodes[11]!.props.table_spec?.kind === "table_spec") {
+        assert.equal(nodes[11]!.props.table_spec.columns.length, 2);
+      }
+      assert.deepEqual(nodes[12]!.props.axis, { kind: "string", value: "vertical" });
+      assert.deepEqual(nodes[12]!.props.ratio, { kind: "number", value: 0.4 });
       assert.equal(nodes[12]!.props.pane_grid_spec?.kind, "pane_grid_spec");
+      if (nodes[12]!.props.pane_grid_spec?.kind === "pane_grid_spec") {
+        assert.equal(nodes[12]!.props.pane_grid_spec.panes.length, 2);
+      }
+      assert.equal(nodes[13]!.children.length, 1);
     }
 
+    // Default `<Modal>` works cleanly WITHOUT a style plugin and wires backdrop, MouseArea, and card!
     const modal = ir.children[1];
     assert.equal(modal?.kind, "node");
     if (modal?.kind === "node") {
       assert.equal(modal.node.tag, "Show");
+      assert.deepEqual(modal.node.props.when, { kind: "state", path: ["open"] });
+      const outerOpaque = modal.node.children[0];
+      assert.equal(outerOpaque?.kind, "node");
+      if (outerOpaque?.kind === "node") {
+        const mouseArea = outerOpaque.node.children[0];
+        assert.equal(mouseArea?.kind, "node");
+        if (mouseArea?.kind === "node") {
+          assert.equal(mouseArea.node.tag, "MouseArea");
+          assert.deepEqual(mouseArea.node.props.on_press, { kind: "contract_action", variant: "Close" });
+          const backdrop = mouseArea.node.children[0];
+          assert.equal(backdrop?.kind, "node");
+          if (backdrop?.kind === "node") {
+            assert.deepEqual(backdrop.node.props.bg, { kind: "color", r: 0, g: 0, b: 0, a: 0.6 });
+            const innerOpaque = backdrop.node.children[0];
+            assert.equal(innerOpaque?.kind, "node");
+            if (innerOpaque?.kind === "node") {
+              const card = innerOpaque.node.children[0];
+              assert.equal(card?.kind, "node");
+              if (card?.kind === "node") {
+                assert.deepEqual(card.node.props.max_width, { kind: "number", value: 448 });
+                assert.deepEqual(card.node.props.radius, { kind: "number", value: 12 });
+                assert.deepEqual(card.node.props.bg, { kind: "color", r: 255, g: 255, b: 255 });
+              }
+            }
+          }
+        }
+      }
     }
   });
 });

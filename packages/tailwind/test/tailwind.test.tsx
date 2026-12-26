@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { cva, type VariantProps } from "class-variance-authority";
 import { twMerge } from "tailwind-merge";
@@ -16,6 +16,7 @@ import {
   createContractAction,
   createStateProxy,
   fontsource,
+  getActiveStylePlugin,
   prepareStylePluginForProject,
   renderIrToXml,
   setActiveStylePlugin,
@@ -62,6 +63,7 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
 
   after(() => {
     setActiveStylePlugin(null);
+    clearStylePluginCache();
   });
 
   test("compiles cva + twMerge classes through official Tailwind v4 into canonical IR", () => {
@@ -72,7 +74,9 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
       <Panel tone="neutral" className="p-6 w-full">
         <Text class="text-xl font-bold">{state.username}</Text>
         <Show when={state.isEditing}>
-          <Button onClick={save}>Save</Button>
+          <Button class="text-sm" onClick={save}>
+            Save
+          </Button>
         </Show>
       </Panel>,
     );
@@ -89,12 +93,40 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
     assert.deepEqual(ir.props.radius, { kind: "number", value: 6 });
     assert.deepEqual(ir.props.border_width, { kind: "number", value: 1 });
     assert.equal(ir.props.bg?.kind, "color");
+    if (ir.props.bg?.kind === "color") {
+      // neutral-900 is dark neutral gray (distinguishes neutral from red-950 alert variant)
+      assert.ok(ir.props.bg.r < 40 && ir.props.bg.r === ir.props.bg.g && ir.props.bg.g === ir.props.bg.b);
+    }
+    assert.equal(ir.props.border_color?.kind, "color");
+    if (ir.props.border_color?.kind === "color" && ir.props.bg?.kind === "color") {
+      assert.ok(ir.props.border_color.r > ir.props.bg.r, "border-neutral-800 is lighter than bg-neutral-900");
+    }
+
+    const col = ir.children[0];
+    assert.equal(col?.kind, "node");
+    if (col?.kind === "node") {
+      assert.deepEqual(col.node.props.spacing, { kind: "number", value: 12 });
+      const showNode = col.node.children[1];
+      assert.equal(showNode?.kind, "node");
+      if (showNode?.kind === "node") {
+        assert.deepEqual(showNode.node.props.when, { kind: "state", path: ["isEditing"] });
+        const btn = showNode.node.children[0];
+        assert.equal(btn?.kind, "node");
+        if (btn?.kind === "node") {
+          // Optional bundled line-height from Tailwind `text-sm` is cleanly skipped on Button
+          assert.deepEqual(btn.node.props.size, { kind: "number", value: 14 });
+          assert.equal(btn.node.props.line_height, undefined);
+          assert.deepEqual(btn.node.props.on_press, { kind: "contract_action", variant: "Save" });
+        }
+      }
+    }
 
     const xml = renderIrToXml(ir);
     assert.match(xml, /padding="24"/);
     assert.match(xml, /width="fill"/);
     assert.match(xml, /size="20"/);
     assert.match(xml, /weight="bold"/);
+    assert.match(xml, /bind="self\.username"/);
   });
 
   test("inline style={{ ... }} overrides Tailwind classes using standard CSS cascade", () => {
@@ -116,9 +148,26 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
       bottom: 10,
       left: 20,
     });
+    assert.deepEqual(ir.props.width, { kind: "length", mode: "fill" });
     assert.deepEqual(ir.props.radius, { kind: "number", value: 12 });
     assert.deepEqual(ir.props.clip, { kind: "boolean", value: true });
     assert.equal(ir.props.bg?.kind, "color");
+    if (ir.props.bg?.kind === "color") {
+      assert.ok(ir.props.bg.r < 40 && ir.props.bg.r === ir.props.bg.b);
+    }
+
+    const col = ir.children[0];
+    assert.equal(col?.kind, "node");
+    if (col?.kind === "node") {
+      assert.deepEqual(col.node.props.spacing, { kind: "number", value: 8 });
+      const txt = col.node.children[0];
+      assert.equal(txt?.kind, "node");
+      if (txt?.kind === "node") {
+        assert.deepEqual(txt.node.props.size, { kind: "number", value: 18 });
+        assert.deepEqual(txt.node.props.weight, { kind: "string", value: "semibold" });
+        assert.deepEqual(txt.node.props.color, { kind: "color", r: 0x34, g: 0xd3, b: 0x99 });
+      }
+    }
   });
 
   test("lowers dark:, hover:, active:, disabled:, and data-[...]: variants via LightningCSS AST", () => {
@@ -138,26 +187,46 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
       </Container>,
     );
 
+    assert.deepEqual(ir.props.bg, { kind: "color", r: 255, g: 255, b: 255 });
     assert.equal(ir.dark?.props?.bg?.kind, "color");
+    assert.notDeepEqual(ir.dark?.props?.bg, ir.props.bg);
+    if (ir.dark?.props?.bg?.kind === "color") {
+      assert.ok(ir.dark.props.bg.r < 40 && ir.dark.props.bg.r === ir.dark.props.bg.b);
+    }
     assert.equal(ir.dark?.props?.border_color?.kind, "color");
+    assert.notDeepEqual(ir.dark?.props?.border_color, ir.props.border_color);
 
     const btn = ir.children[0];
     assert.equal(btn?.kind, "node");
     if (btn?.kind === "node") {
+      assert.equal(btn.node.props.bg?.kind, "color");
       assert.equal(btn.node.states?.hovered?.bg?.kind, "color");
       assert.equal(btn.node.states?.pressed?.bg?.kind, "color");
       assert.equal(btn.node.states?.disabled?.bg?.kind, "color");
+      assert.equal(btn.node.dark?.props?.bg?.kind, "color");
       assert.equal(btn.node.dark?.states?.hovered?.bg?.kind, "color");
+
+      if (
+        btn.node.props.bg?.kind === "color" &&
+        btn.node.states?.hovered?.bg?.kind === "color" &&
+        btn.node.states?.pressed?.bg?.kind === "color"
+      ) {
+        assert.ok(btn.node.states.hovered.bg.g > btn.node.props.bg.g, "hover blue-500 is brighter than blue-600");
+        assert.ok(btn.node.states.pressed.bg.g < btn.node.props.bg.g, "active blue-700 is darker than blue-600");
+      }
+      assert.notDeepEqual(btn.node.dark?.states?.hovered?.bg, btn.node.dark?.props?.bg);
+
       assert.equal(btn.node.data_styles?.length, 2);
       const activeRule = btn.node.data_styles?.find((r) => r.attr === "active");
-      assert.equal(activeRule?.props?.bg?.kind, "color");
-      if (activeRule?.props?.bg?.kind === "color") {
-        assert.equal(activeRule.props.bg.r, 0x00);
-        assert.equal(activeRule.props.bg.g, 0x6c);
-        assert.equal(activeRule.props.bg.b, 0xec);
-        assert.equal(activeRule.props.bg.a, 0.12);
-      }
-      assert.equal(activeRule?.dark_props?.bg?.kind, "color");
+      assert.deepEqual(activeRule?.cond, { kind: "state", path: ["isActive"] });
+      assert.equal(activeRule?.value, undefined);
+      assert.deepEqual(activeRule?.props?.bg, { kind: "color", r: 0x00, g: 0x6c, b: 0xec, a: 0.12 });
+      assert.deepEqual(activeRule?.dark_props?.bg, { kind: "color", r: 0x1e, g: 0x89, b: 0xfd, a: 0.2 });
+
+      const modeRule = btn.node.data_styles?.find((r) => r.attr === "mode");
+      assert.equal(modeRule?.value, "write");
+      assert.deepEqual(modeRule?.cond, { kind: "state", path: ["mode"] });
+      assert.deepEqual(modeRule?.props?.bg, { kind: "color", r: 255, g: 255, b: 255 });
     }
   });
 
@@ -171,33 +240,73 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
     );
 
     assert.equal(ir.props.gradient?.kind, "gradient");
-    if (ir.props.gradient?.kind === "gradient") {
-      assert.equal(ir.props.gradient.angle_deg, 90);
-      assert.equal(ir.props.gradient.stops.length, 3);
-    }
     assert.equal(ir.dark?.props?.gradient?.kind, "gradient");
-    assert.equal(ir.props.shadow?.kind, "shadow");
-    if (ir.props.shadow?.kind === "shadow") {
-      assert.ok(ir.props.shadow.blur_radius > 0);
-      assert.ok(ir.props.shadow.b > ir.props.shadow.r, "shadow-blue-500/30 should tint shadow blue");
+    if (ir.props.gradient?.kind === "gradient" && ir.dark?.props?.gradient?.kind === "gradient") {
+      assert.equal(ir.props.gradient.angle_deg, 90);
+      assert.deepEqual(
+        ir.props.gradient.stops.map((s) => s.offset),
+        [0, 0.5, 1],
+      );
+      // Dark variant inherits `--tw-gradient-position` (90deg) and overrides stop colors
+      assert.equal(ir.dark.props.gradient.angle_deg, 90);
+      assert.notDeepEqual(ir.dark.props.gradient.stops, ir.props.gradient.stops);
     }
+
+    assert.equal(ir.props.shadow?.kind, "shadow");
     assert.equal(ir.dark?.props?.shadow?.kind, "shadow");
+    if (ir.props.shadow?.kind === "shadow" && ir.dark?.props?.shadow?.kind === "shadow") {
+      assert.ok(ir.props.shadow.offset_y > 0 && ir.props.shadow.blur_radius > 0);
+      assert.ok(ir.props.shadow.b > ir.props.shadow.r, "shadow-blue-500/30 must tint shadow blue");
+      assert.ok(Math.abs(ir.props.shadow.a - 0.3) < 0.02);
+      assert.ok(
+        ir.dark.props.shadow.blur_radius > ir.props.shadow.blur_radius,
+        "dark:shadow-xl should have larger blur radius than shadow-lg",
+      );
+    }
 
     const btn = ir.children[0];
     assert.equal(btn?.kind, "node");
     if (btn?.kind === "node") {
       assert.equal(btn.node.props.gradient?.kind, "gradient");
       assert.equal(btn.node.states?.hovered?.gradient?.kind, "gradient");
-      assert.equal(btn.node.states?.hovered?.shadow?.kind, "shadow");
-      if (btn.node.states?.pressed?.shadow?.kind === "shadow") {
-        assert.equal(btn.node.states.pressed.shadow.a, 0);
+      if (
+        btn.node.props.gradient?.kind === "gradient" &&
+        btn.node.states?.hovered?.gradient?.kind === "gradient"
+      ) {
+        assert.equal(btn.node.props.gradient.angle_deg, 135);
+        assert.equal(btn.node.props.gradient.stops.length, 2);
+        assert.equal(btn.node.states.hovered.gradient.angle_deg, 135);
+        assert.notDeepEqual(
+          btn.node.states.hovered.gradient.stops,
+          btn.node.props.gradient.stops,
+        );
       }
+
+      assert.equal(btn.node.props.shadow?.kind, "shadow");
+      assert.equal(btn.node.states?.hovered?.shadow?.kind, "shadow");
+      if (
+        btn.node.props.shadow?.kind === "shadow" &&
+        btn.node.states?.hovered?.shadow?.kind === "shadow"
+      ) {
+        assert.ok(btn.node.states.hovered.shadow.blur_radius > btn.node.props.shadow.blur_radius);
+      }
+
+      assert.deepEqual(btn.node.states?.pressed?.shadow, {
+        kind: "shadow",
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+        offset_x: 0,
+        offset_y: 0,
+        blur_radius: 0,
+      });
     }
   });
 
-  test("supports custom Tailwind v4 @theme design tokens and custom utilities", async () => {
+  test("supports custom Tailwind v4 @theme design tokens and custom @utility rules", async () => {
     const customPlugin = await createStylePlugin({
-      projectDir: process.cwd(),
+      projectDir: resolve(import.meta.dirname, "../../.."),
       cssSource: `
         @import "tailwindcss";
         @theme {
@@ -205,12 +314,15 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
           --color-paper: #fdfdfe;
           --radius-card: 18px;
         }
+        @utility card-pad {
+          padding: 20px;
+        }
       `,
     });
 
     const ir = withStylePlugin(customPlugin, () =>
       validateAndLowerNode(
-        <Container class="bg-paper rounded-card p-5">
+        <Container class="bg-paper rounded-card card-pad">
           <Container class="bg-brand/20">
             <Text class="text-brand">Branded</Text>
           </Container>
@@ -220,6 +332,7 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
 
     assert.deepEqual(ir.props.bg, { kind: "color", r: 0xfd, g: 0xfd, b: 0xfe });
     assert.deepEqual(ir.props.radius, { kind: "number", value: 18 });
+    assert.deepEqual(ir.props.padding, { kind: "padding", top: 20, right: 20, bottom: 20, left: 20 });
     const inner = ir.children[0];
     assert.equal(inner?.kind, "node");
     if (inner?.kind === "node") {
@@ -233,9 +346,10 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
   });
 
   test("supports fontsource() ref.className directly through official Tailwind font-['...']", () => {
+    const demoDir = resolve(import.meta.dirname, "../../../examples/app-router-demo");
     const mono = fontsource("@fontsource/jetbrains-mono", {
       weights: [400],
-      resolveFrom: join(process.cwd(), "examples/app-router-demo"),
+      resolveFrom: demoDir,
     });
     assert.equal(mono.className, "font-['JetBrains_Mono']");
 
@@ -246,7 +360,7 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
     assert.deepEqual(ir.props.size, { kind: "number", value: 14 });
   });
 
-  test("fails fast on typos, unsupported CSS properties, unsupported variants, and layout props in dark:", () => {
+  test("fails fast on typos, unsupported CSS properties/variants, stacked states, and disallowed props with exact diagnostics", async () => {
     assert.throws(
       () => validateAndLowerNode(<Container class="p-4 bg-not-a-color" />),
       (err) => err instanceof StaticEvalError && /bg-not-a-color/.test(err.message),
@@ -260,30 +374,66 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
       (err) => err instanceof StaticEvalError && /Unsupported Tailwind variant/.test(err.message),
     );
     assert.throws(
+      () => validateAndLowerNode(<Button class="focus:bg-blue-500">X</Button>),
+      (err) => err instanceof StaticEvalError && /:focus/.test(err.message),
+    );
+    assert.throws(
+      () => validateAndLowerNode(<Button class="hover:active:bg-blue-500">X</Button>),
+      (err) => err instanceof StaticEvalError && /stacked interactive pseudo-classes/.test(err.message),
+    );
+    assert.throws(
+      () => validateAndLowerNode(<Button class="aria-[expanded=true]:bg-blue-500">X</Button>),
+      (err) => err instanceof StaticEvalError && /\[aria-expanded\]/.test(err.message),
+    );
+    assert.throws(
       () => validateAndLowerNode(<Button class="data-[a]:data-[b]:bg-white">X</Button>),
       (err) => err instanceof StaticEvalError && /duplicate data attribute/.test(err.message),
     );
     assert.throws(
+      () => validateAndLowerNode(<Button class="leading-6">X</Button>),
+      (err) =>
+        err instanceof StaticEvalError &&
+        /Unsupported style attribute "line_height".*<Button>/.test(err.message),
+    );
+    assert.throws(
       () => validateAndLowerNode(<Container class="p-4 dark:p-8" />),
-      StaticEvalError,
+      (err) =>
+        err instanceof StaticEvalError &&
+        /"dark:" variant on <Container> cannot override prop "padding"/.test(err.message),
     );
     assert.throws(
       () => validateAndLowerNode(<Button class="hover:p-8">X</Button>),
-      StaticEvalError,
+      (err) =>
+        err instanceof StaticEvalError &&
+        /Interactive pseudo-class "hovered" on <Button> cannot override layout prop "padding"/.test(err.message),
     );
     assert.throws(
       () => validateAndLowerNode(<Container class="hover:bg-neutral-800" />),
-      StaticEvalError,
+      (err) =>
+        err instanceof StaticEvalError &&
+        /Interactive pseudo-class "hovered" is not supported on <Container>/.test(err.message),
+    );
+
+    await assert.rejects(
+      () =>
+        createStylePlugin({
+          projectDir: resolve(import.meta.dirname, "../../.."),
+          cssSource: '@import "./does-not-exist.css";',
+        }),
+      (err) => err instanceof StaticEvalError && /Failed to load CSS stylesheet/.test(err.message),
     );
   });
 
-  test("auto-discovers @draki/tailwind only when installed in project package.json", async () => {
+  test("auto-discovers @draki/tailwind only when installed, handles cache/missing-css/multi-plugin conflicts cleanly", async () => {
+    const prevPlugin = getActiveStylePlugin();
     const tmp = await mkdtemp(join(tmpdir(), "draki-style-discovery-"));
     try {
       const noPluginDir = join(tmp, "no-plugin");
       const withPluginDir = join(tmp, "with-plugin");
+      const conflictDir = join(tmp, "conflict-plugins");
       await mkdir(join(noPluginDir, "app"), { recursive: true });
       await mkdir(join(withPluginDir, "app"), { recursive: true });
+      await mkdir(join(conflictDir, "node_modules", "draki-style-alt"), { recursive: true });
 
       await writeFile(
         join(noPluginDir, "package.json"),
@@ -301,11 +451,35 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
         `@import "tailwindcss";\n@theme { --color-accent: #ff3366; }\n`,
       );
 
+      // Fake second style plugin to test multi-plugin conflict detection & explicit disambiguation
+      await writeFile(
+        join(conflictDir, "node_modules", "draki-style-alt", "package.json"),
+        JSON.stringify({
+          name: "draki-style-alt",
+          type: "module",
+          draki: { stylePlugin: "./index.js" },
+        }),
+      );
+      await writeFile(
+        join(conflictDir, "node_modules", "draki-style-alt", "index.js"),
+        `export function createStylePlugin() { return { name: "draki-style-alt", resolveTokens: () => ({ themeVars: new Map(), rules: [], unknownTokens: [] }) }; }\n`,
+      );
+      await writeFile(
+        join(conflictDir, "package.json"),
+        JSON.stringify({
+          name: "conflict-app",
+          dependencies: {
+            "@draki/core": "workspace:*",
+            "@draki/tailwind": "workspace:*",
+            "draki-style-alt": "1.0.0",
+          },
+        }),
+      );
+
       clearStylePluginCache();
       const barePlugin = await prepareStylePluginForProject(noPluginDir);
       assert.equal(barePlugin, null);
 
-      // Without plugin installed, inline style works and class fails fast!
       const bareIr = validateAndLowerNode(
         <Container style={{ padding: 12, backgroundColor: "#112233" }} />,
       );
@@ -321,9 +495,31 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
       const twIr = validateAndLowerNode(<Container class="bg-accent p-3" />);
       assert.deepEqual(twIr.props.bg, { kind: "color", r: 0xff, g: 0x33, b: 0x66 });
       assert.deepEqual(twIr.props.padding, { kind: "padding", top: 12, right: 12, bottom: 12, left: 12 });
+
+      // Cache hit must also restore active plugin after it was cleared externally.
+      setActiveStylePlugin(null);
+      const cachedPlugin = await prepareStylePluginForProject(withPluginDir);
+      assert.equal(cachedPlugin, twPlugin);
+      assert.equal(getActiveStylePlugin(), twPlugin);
+
+      // Missing explicit cssPath fails fast.
+      await assert.rejects(
+        () => prepareStylePluginForProject(withPluginDir, { cssPath: "./app/missing.css" }),
+        (err) => err instanceof StaticEvalError && /Configured CSS entry/.test(err.message),
+      );
+
+      // Multiple installed style plugins fail fast unless disambiguated via `stylePlugin`.
+      await assert.rejects(
+        () => prepareStylePluginForProject(conflictDir),
+        (err) => err instanceof StaticEvalError && /Multiple Draki style plugins/.test(err.message),
+      );
+      const chosenAlt = await prepareStylePluginForProject(conflictDir, {
+        stylePlugin: "draki-style-alt",
+      });
+      assert.equal(chosenAlt?.name, "draki-style-alt");
     } finally {
       clearStylePluginCache();
-      await registerTailwindStylePlugin();
+      setActiveStylePlugin(prevPlugin);
       await rm(tmp, { recursive: true, force: true });
     }
   });

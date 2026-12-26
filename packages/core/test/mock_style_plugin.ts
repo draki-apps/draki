@@ -24,8 +24,12 @@ const MOCK_UTILITIES: Record<string, CssDeclaration[]> = {
   "gap-3": [{ property: "gap", value: "12px" }],
   "gap-4": [{ property: "gap", value: "16px" }],
   "text-xs": [{ property: "font-size", value: "12px" }],
-  "text-sm": [{ property: "font-size", value: "14px" }],
+  "text-sm": [
+    { property: "font-size", value: "14px" },
+    { property: "line-height", value: "1.4286", optional: true },
+  ],
   "text-lg": [{ property: "font-size", value: "18px" }],
+  "leading-6": [{ property: "line-height", value: "24px" }],
   "font-bold": [{ property: "font-weight", value: "700" }],
   italic: [{ property: "font-style", value: "italic" }],
   "bg-white": [{ property: "background-color", value: "#ffffff" }],
@@ -58,6 +62,23 @@ const STATE_PREFIXES: Record<string, InteractionState> = {
   disabled: "disabled",
 };
 
+function splitVariantPrefixes(token: string): string[] {
+  const parts: string[] = [];
+  let bracketDepth = 0;
+  let start = 0;
+  for (let i = 0; i < token.length; i++) {
+    const ch = token[i];
+    if (ch === "[") bracketDepth++;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === ":" && bracketDepth === 0) {
+      parts.push(token.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(token.slice(start));
+  return parts;
+}
+
 /**
  * Minimal dependency-free mock `StylePlugin` used solely inside `@draki/core`'s unit tests
  * so `@draki/core` can verify the `StylePlugin` contract without depending on `@draki/tailwind`.
@@ -67,21 +88,29 @@ export const mockStylePlugin: StylePlugin = {
   resolveTokens(tokens) {
     const rules: CompiledStyleRule[] = [];
     const unknownTokens: string[] = [];
+    const seen = new Set<string>();
 
-    for (const token of tokens) {
-      const parts = token.split(":");
+    for (const raw of tokens) {
+      const token = raw.trim();
+      if (!token || seen.has(token)) continue;
+      seen.add(token);
+
+      const parts = splitVariantPrefixes(token);
       const base = parts.pop()!;
 
       const selector: CssRuleSelector = {};
       let badVariant = false;
       for (const prefix of parts) {
         if (prefix === "dark") {
-          selector.dark = true;
+          if (selector.dark) badVariant = true;
+          else selector.dark = true;
         } else if (prefix in STATE_PREFIXES) {
-          selector.state = STATE_PREFIXES[prefix];
+          const mapped = STATE_PREFIXES[prefix]!;
+          if (selector.state && selector.state !== mapped) badVariant = true;
+          else selector.state = mapped;
         } else {
           const dataMatch = /^data-\[([a-zA-Z0-9_-]+)(?:=([^\]]+))?\]$/.exec(prefix);
-          if (dataMatch) {
+          if (dataMatch && selector.dataAttr === undefined) {
             selector.dataAttr = dataMatch[1]!;
             if (dataMatch[2] !== undefined) selector.dataValue = dataMatch[2];
           } else {
@@ -111,14 +140,11 @@ export const mockStylePlugin: StylePlugin = {
         continue;
       }
 
-      rules.push({ token, selector, declarations: decls });
+      rules.push({ token, selector, declarations: decls.map((d) => ({ ...d })) });
     }
 
     return {
-      themeVars: new Map([
-        ["--brand", "#006cec"],
-        ["--dark-brand", "#1e89fd"],
-      ]),
+      themeVars: new Map(),
       rules,
       unknownTokens,
     };

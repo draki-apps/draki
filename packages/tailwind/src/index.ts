@@ -115,6 +115,7 @@ export async function createStylePlugin(
   const knownTokens = new Set<string>();
   let themeVars = new Map<string, string>();
   let rulesByToken = new Map<string, Array<{ order: number; rule: CompiledStyleRule }>>();
+  let errorsByToken = new Map<string, string>();
 
   function ensureCompiled(tokens: readonly string[]): void {
     const pending: string[] = [];
@@ -131,6 +132,7 @@ export async function createStylePlugin(
     for (const tok of pending) knownTokens.add(tok);
     themeVars = parsed.themeVars;
     rulesByToken = parsed.rulesByToken;
+    errorsByToken = parsed.errorsByToken;
   }
 
   return {
@@ -156,6 +158,10 @@ export async function createStylePlugin(
       const unknownTokens: string[] = [];
 
       for (const tok of uniqueTokens) {
+        const selErr = errorsByToken.get(tok);
+        if (selErr) {
+          throw new StaticEvalError(selErr, { prop: "class" });
+        }
         const entries = rulesByToken.get(tok);
         if (!entries || entries.length === 0) {
           unknownTokens.push(tok);
