@@ -594,3 +594,25 @@ fn driver_returns_false_for_unknown_targets_and_handles_empty_clipboard_and_exit
     driver.pump();
     assert!(driver.is_exited());
 }
+
+#[test]
+fn wait_for_async_succeeds_even_when_spawn_drained_before_wait_and_times_out_when_idle() {
+    let mut driver = WebTestDriver::mount(DemoWebApp::default()).unwrap();
+
+    // Idle driver with no spawned futures returns false on timeout.
+    assert!(!driver.wait_for_async(Duration::from_millis(5)));
+
+    // Trigger an immediately-ready Spawn effect, pump until applied before wait_for_async.
+    assert!(driver.click("async-btn"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while driver.app().async_result != "loaded" && std::time::Instant::now() < deadline {
+        driver.pump();
+        std::thread::yield_now();
+    }
+    assert_eq!(driver.app().async_result, "loaded");
+
+    // wait_for_async still observes the already-drained completion immediately without timing out.
+    assert!(driver.wait_for_async(Duration::from_millis(5)));
+    // Subsequent wait with no additional spawned work times out cleanly.
+    assert!(!driver.wait_for_async(Duration::from_millis(5)));
+}

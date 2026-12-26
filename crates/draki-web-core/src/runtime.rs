@@ -187,6 +187,8 @@ pub struct WebController<A: WebApplication> {
     pending_plugin_results: Vec<(String, PendingPluginCb<A::Message>)>,
     async_tx: flume::Sender<A::Message>,
     async_rx: flume::Receiver<A::Message>,
+    #[cfg(not(target_arch = "wasm32"))]
+    unobserved_async_completions: usize,
     #[cfg(target_arch = "wasm32")]
     async_wake: Option<std::rc::Rc<dyn Fn()>>,
     mounted: bool,
@@ -223,6 +225,8 @@ impl<A: WebApplication> WebController<A> {
             pending_plugin_results: Vec::new(),
             async_tx,
             async_rx,
+            #[cfg(not(target_arch = "wasm32"))]
+            unobserved_async_completions: 0,
             #[cfg(target_arch = "wasm32")]
             async_wake: None,
             mounted: false,
@@ -371,6 +375,11 @@ impl<A: WebApplication> WebController<A> {
     /// Drains queued async messages and host [`AppCommand`]s without blocking.
     pub fn pump_channels(&mut self) {
         while let Ok(msg) = self.async_rx.try_recv() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.unobserved_async_completions =
+                    self.unobserved_async_completions.saturating_add(1);
+            }
             let fx = self.app.update(msg);
             self.run_effect(fx);
         }
@@ -391,6 +400,11 @@ impl<A: WebApplication> WebController<A> {
     /// drains any remaining queued messages/commands, and re-renders. Returns `true` if received.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_for_async(&mut self, timeout: std::time::Duration) -> bool {
+        if self.unobserved_async_completions > 0 {
+            self.unobserved_async_completions -= 1;
+            self.render();
+            return true;
+        }
         if let Ok(msg) = self.async_rx.recv_timeout(timeout) {
             let fx = self.app.update(msg);
             self.run_effect(fx);
