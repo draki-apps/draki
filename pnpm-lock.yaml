@@ -350,6 +350,12 @@ importers:
         specifier: workspace:*
         version: link:../../packages/ui
 
+  packages/a11y:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../core
+
   packages/chart:
     dependencies:
       '@draki/core':

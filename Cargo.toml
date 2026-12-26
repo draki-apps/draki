@@ -28,6 +28,7 @@ members = [
     "plugins/draki-plugin-secret-store",
     "plugins/draki-plugin-dnd",
     "plugins/draki-plugin-virtual",
+    "plugins/draki-plugin-a11y",
     "examples/profile-demo",
     "examples/app-router-demo",
     "examples/markdown-editor",

@@ -1,0 +1,16 @@
+{
+  "name": "@draki/a11y",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "draki": {
+    "crates": {
+      "draki-plugin-a11y": "0.1"
+    }
+  },
+  "dependencies": {
+    "@draki/core": "workspace:*"
+  }
+}
