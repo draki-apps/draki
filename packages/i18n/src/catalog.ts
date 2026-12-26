@@ -71,7 +71,7 @@ function flattenMessageTree(
     if (
       segment.trim().length === 0 ||
       segment !== segment.trim() ||
-      /[\x00-\x1f\x7f]/.test(segment) ||
+      /[\x00-\x1f\x7f-\x9f]/.test(segment) ||
       segment.startsWith(".") ||
       segment.endsWith(".") ||
       segment.includes("..")
@@ -336,18 +336,52 @@ function assertRustIdent(name: string, label: string): string {
   return name;
 }
 
-function escapeRustStringLiteral(raw: string): string {
+export function escapeRustStringLiteral(raw: string): string {
   let out = '"';
-  for (const ch of raw) {
-    const code = ch.codePointAt(0)!;
-    if (ch === "\\") out += "\\\\";
-    else if (ch === '"') out += '\\"';
-    else if (ch === "\n") out += "\\n";
-    else if (ch === "\r") out += "\\r";
-    else if (ch === "\t") out += "\\t";
-    else if (ch === "\0") out += "\\0";
-    else if (code < 0x20 || code === 0x7f) out += `\\u{${code.toString(16)}}`;
-    else out += ch;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    switch (ch) {
+      case "\\":
+        out += "\\\\";
+        continue;
+      case '"':
+        out += '\\"';
+        continue;
+      case "\n":
+        out += "\\n";
+        continue;
+      case "\r":
+        out += "\\r";
+        continue;
+      case "\t":
+        out += "\\t";
+        continue;
+      case "\0":
+        out += "\\0";
+        continue;
+    }
+
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      out += `\\u{${code.toString(16).padStart(2, "0")}}`;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += ch + raw[i + 1]!;
+        i++;
+      } else {
+        out += "\\u{fffd}";
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += "\\u{fffd}";
+    } else if (
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      out += `\\u{${code.toString(16).padStart(4, "0")}}`;
+    } else {
+      out += ch;
+    }
   }
   return `${out}"`;
 }

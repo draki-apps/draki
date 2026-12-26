@@ -436,6 +436,169 @@ fn icu_message_formatter_handles_variables_escapes_plurals_selects_and_boundarie
         .unwrap(),
         "path\\7"
     );
+    // Escaped braces wrapping ICU blocks and inside nested plural/select branches.
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {a, select, x {hi} other {lo}} }}",
+            &i18n_args!("a" => "x")
+        )
+        .unwrap(),
+        "{ hi }"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {a, select, x {hi} other {lo}} }}",
+            &i18n_args!("a" => "y")
+        )
+        .unwrap(),
+        "{ lo }"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {a, select, x {hi} other {lo}}}}",
+            &i18n_args!("a" => "x")
+        )
+        .unwrap(),
+        "{ hi}"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {a, select, x {hi} other {lo}}}}",
+            &i18n_args!("a" => "y")
+        )
+        .unwrap(),
+        "{ lo}"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {n, plural, one {# item} other {# items}} }}",
+            &i18n_args!("n" => 1)
+        )
+        .unwrap(),
+        "{ 1 item }"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {n, plural, one {# item} other {# items}}}}",
+            &i18n_args!("n" => 3)
+        )
+        .unwrap(),
+        "{ 3 items}"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{n, plural, one {{{ {r, select, a {A #} other {B #}} }}} other {{{ # }}}}",
+            &i18n_args!("n" => 1, "r" => "a")
+        )
+        .unwrap(),
+        "{ A 1 }"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{n, plural, one {{{ {r, select, a {A #} other {B #}} }}} other {{{ # }}}}",
+            &i18n_args!("n" => 5, "r" => "a")
+        )
+        .unwrap(),
+        "{ 5 }"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {n, plural, one {{{ {r, select, a {A #} other {B #}} }}} other {{{ # }}}} }}",
+            &i18n_args!("n" => 1, "r" => "b")
+        )
+        .unwrap(),
+        "{ { B 1 } }"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {n, plural, one {{{ {r, select, a {A #} other {B #}} }}} other {{{ # }}}} }}",
+            &i18n_args!("n" => 4, "r" => "b")
+        )
+        .unwrap(),
+        "{ { 4 } }"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{foo}} {role, select, other {close }} here}}",
+            &i18n_args!("role" => "x")
+        )
+        .unwrap(),
+        "{foo} close } here"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{{{ {a, select, x {hi} other {lo}} }}}}",
+            &i18n_args!("a" => "x")
+        )
+        .unwrap(),
+        "{{ hi }}"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {a, select, x {hi} other {lo}} }} {{ {b, select, y {1} other {2}} }}",
+            &i18n_args!("a" => "x", "b" => "z")
+        )
+        .unwrap(),
+        "{ hi } { 2 }"
+    );
+    // Lookahead separates local `{{` from enclosing `{{` across sibling branches.
+    assert_eq!(
+        format_template(&en, "{{ {n, plural, one {a}}} other {b}}", &i18n_args!("n" => 1)).unwrap(),
+        "{ a}"
+    );
+    assert_eq!(
+        format_template(&en, "{{ {n, plural, one {a}}} other {b}}", &i18n_args!("n" => 2)).unwrap(),
+        "{ b"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {n, plural, one {a}}} other {open {{}} }}",
+            &i18n_args!("n" => 1)
+        )
+        .unwrap(),
+        "{ a} }"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {n, plural, one {a}}} other {open {{}} }}",
+            &i18n_args!("n" => 2)
+        )
+        .unwrap(),
+        "{ open { }"
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {role, select, a {x}} } other {y}}",
+            &i18n_args!("role" => "a")
+        )
+        .unwrap(),
+        "{ x} "
+    );
+    assert_eq!(
+        format_template(
+            &en,
+            "{{ {role, select, a {x}} } other {y}}",
+            &i18n_args!("role" => "other")
+        )
+        .unwrap(),
+        "{ y"
+    );
     // 2^63 (`i64::MAX as f64`) must not saturate down to `i64::MAX` (`9223372036854775807`).
     let pow63 = 9_223_372_036_854_775_808.0_f64;
     let rendered_pow63 =
@@ -449,12 +612,19 @@ fn icu_message_formatter_handles_variables_escapes_plurals_selects_and_boundarie
         vec!["count".to_string(), "role".to_string()]
     );
 
+    let huge_digits = format!("1{}", "0".repeat(349));
+    let huge_exact = format!("{{count, plural, ={huge_digits} {{huge}} other {{#}}}}");
+    let huge_offset = format!("{{count, plural, offset:{huge_digits} other {{#}}}}");
+
     for bad in [
         "Hello {unclosed",
         "Stray } brace",
+        "{{ {a, select, x {hi} other {lo}} }",
         "{count, plural, one {# item}}",
         "{role, select, admin {Admin}}",
         "{x, unknown, a {b}}",
+        huge_exact.as_str(),
+        huge_offset.as_str(),
     ] {
         assert!(
             matches!(
@@ -1115,7 +1285,9 @@ fn json_plugin_payloads_typed_arg_hints_drop_raii_and_concurrent_access() {
     }
     let error_events = drain_plugin_events(&cmd_rx);
     assert_eq!(error_events.len(), 4);
-    assert_eq!(error_events[0].0, "error");
+    for ev in &error_events {
+        assert_eq!(ev.0, "error");
+    }
     assert_eq!(error_events[0].1["command"], "load_json");
     assert!(
         error_events[0].1["error"]
@@ -1221,4 +1393,190 @@ fn i18n_supports_web_engine_and_navigator_locale_detection() {
     host.register_plugin(I18nPlugin::with_engine(resolved))
         .expect("i18n plugin must register on EngineKind::Web + TargetPlatform::Wasm");
     host.boot().unwrap();
+}
+
+#[test]
+fn json_resolve_supports_typed_pair_arrays_and_blocks_newline_parameter_smuggling() {
+    // Legacy parse_typed_arg_pair guards empty names (`:str` does not strip to `""`).
+    assert_eq!(
+        parse_typed_arg_pair(":str", "0042"),
+        (":str".to_string(), FormatValue::Int(42))
+    );
+    assert_eq!(
+        parse_typed_arg_pair(":str", "abc"),
+        (":str".to_string(), FormatValue::Str("abc".to_string()))
+    );
+
+    let engine = I18nEngine::new("en").unwrap();
+    engine
+        .load_catalog_json(
+            "en",
+            r#"{
+                "banner": "{role, select, admin {ADMIN: {name} ({count})} other {USER: {name} ({count})}}",
+                "codeMsg": "Code={code}, count={count}, active={active}",
+                "pluralCode": "{count, plural, one {1 item ({code})} other {# items ({code})}}"
+            }"#,
+        )
+        .unwrap();
+
+    let mut host = AppLifecycle::with_target_and_capacity(
+        "I18nSecurity",
+        "dev.draki.i18n.security",
+        EngineKind::Iced,
+        TargetPlatform::Macos,
+        32,
+    );
+    let cmd_rx = host.command_receiver();
+    host.register_plugin(I18nPlugin::with_engine(engine.clone()))
+        .unwrap();
+    host.boot().unwrap();
+
+    // JSON object payload: a dynamic string containing `\nrole:str\nadmin` cannot smuggle or overwrite `role`.
+    let smuggled = "guest\nrole:str\nadmin";
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "resolve",
+        serde_json::json!({
+            "key": "banner",
+            "args": {
+                "name": smuggled,
+                "role": "guest",
+                "count": 3
+            }
+        })
+        .to_string(),
+    )));
+
+    // JSON object payload also supports typed key hints (`count:num`, `code:str`).
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "resolve",
+        serde_json::json!({
+            "key": "pluralCode",
+            "args": {
+                "count:num": "5",
+                "code:str": 42
+            }
+        })
+        .to_string(),
+    )));
+
+    // JSON array-of-pairs payload supports typed hints (`:str`, `:num`, `:bool`) and blocks smuggling.
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "resolve",
+        serde_json::json!({
+            "key": "banner",
+            "args": [
+                ["name:str", smuggled],
+                ["role:str", "guest"],
+                ["count:num", "3"]
+            ]
+        })
+        .to_string(),
+    )));
+
+    // Typed pair edge cases: numeric -> :str coercion, NaN float -> Str("NaN"), native bool, and `:str` empty-name guard.
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "resolve",
+        serde_json::json!({
+            "key": "codeMsg",
+            "args": [
+                ["code:str", 42],
+                ["count:float", "NaN"],
+                ["active:bool", true],
+                [":str", "ignored"]
+            ]
+        })
+        .to_string(),
+    )));
+
+    // JSON `args: null` resolves cleanly with no parameters.
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "resolve",
+        r#"{"key":"codeMsg","args":null}"#,
+    )));
+
+    // JSON set_override handles multiline templates without splitting fields on newlines.
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "set_override",
+        serde_json::json!({
+            "locale": "en",
+            "key": "codeMsg",
+            "template": "Line1 {code}\nLine2"
+        })
+        .to_string(),
+    )));
+    assert_eq!(
+        engine
+            .format("codeMsg", &i18n_args!("code" => "007"))
+            .unwrap(),
+        "Line1 007\nLine2"
+    );
+
+    let events = drain_plugin_events(&cmd_rx);
+    assert_eq!(
+        events,
+        vec![
+            (
+                "resolve_result".to_string(),
+                serde_json::json!("USER: guest\nrole:str\nadmin (3)"),
+            ),
+            (
+                "resolve_result".to_string(),
+                serde_json::json!("5 items (42)"),
+            ),
+            (
+                "resolve_result".to_string(),
+                serde_json::json!("USER: guest\nrole:str\nadmin (3)"),
+            ),
+            (
+                "resolve_result".to_string(),
+                serde_json::json!("Code=42, count=NaN, active=true"),
+            ),
+            (
+                "resolve_result".to_string(),
+                serde_json::json!("Code={code}, count={count}, active={active}"),
+            ),
+            (
+                "override_updated".to_string(),
+                serde_json::json!({"locale": "en", "key": "codeMsg"}),
+            ),
+        ]
+    );
+
+    // Malformed JSON resolve payloads emit structured error events with exact diagnostics.
+    let malformed_cases = [
+        (r#"{"key":""}"#, "translation key must not be empty"),
+        (r#"{"key":"   "}"#, "translation key must not be empty"),
+        (
+            r#"{"key":"banner","args":123}"#,
+            "must be an object or array",
+        ),
+        (r#"{"key":"banner","args":[["only_key"]]}"#, "[key, value] pairs"),
+        (r#"{"key":"banner","args":[[123,"val"]]}"#, "pair key must be a string"),
+        (r#"{"key":"banner","locale":123}"#, "field `locale` must be a string"),
+        (r#"{"args":{"name":"Ada"}}"#, "missing string field `key`"),
+    ];
+    for (payload, _) in &malformed_cases {
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "resolve",
+            *payload,
+        )));
+    }
+    let bad_events = drain_plugin_events(&cmd_rx);
+    assert_eq!(bad_events.len(), malformed_cases.len());
+    for ((kind, body), (_, expected_fragment)) in bad_events.iter().zip(malformed_cases.iter()) {
+        assert_eq!(kind, "error");
+        assert_eq!(body["command"], "resolve");
+        let err_msg = body["error"].as_str().expect("error string");
+        assert!(
+            err_msg.contains(expected_fragment),
+            "expected `{expected_fragment}` in `{err_msg}`"
+        );
+    }
 }

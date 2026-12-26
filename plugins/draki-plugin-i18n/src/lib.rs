@@ -296,6 +296,12 @@ fn parse_resolve_payload(payload: &str) -> Result<ResolvePayload, I18nError> {
     if trimmed.starts_with('{') {
         let obj = parse_json_object("resolve", trimmed)?;
         let key = require_json_str("resolve", &obj, "key")?;
+        if key.trim().is_empty() {
+            return Err(I18nError::InvalidEventPayload {
+                command: "resolve".to_string(),
+                message: "translation key must not be empty".to_string(),
+            });
+        }
         let locale = match obj.get("locale") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
@@ -308,14 +314,39 @@ fn parse_resolve_payload(payload: &str) -> Result<ResolvePayload, I18nError> {
         };
         let mut args = Vec::new();
         if let Some(raw_args) = obj.get("args") {
-            let map = raw_args
-                .as_object()
-                .ok_or_else(|| I18nError::InvalidEventPayload {
-                    command: "resolve".to_string(),
-                    message: "JSON field `args` must be an object".to_string(),
-                })?;
-            for (k, v) in map {
-                args.push((k.clone(), json_to_format_value(v)));
+            match raw_args {
+                Value::Null => {}
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        args.push(parse_json_typed_arg_pair(k, v));
+                    }
+                }
+                Value::Array(entries) => {
+                    for entry in entries {
+                        let pair = entry.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                            I18nError::InvalidEventPayload {
+                                command: "resolve".to_string(),
+                                message: "JSON `args` array entries must be [key, value] pairs"
+                                    .to_string(),
+                            }
+                        })?;
+                        let raw_key =
+                            pair[0]
+                                .as_str()
+                                .ok_or_else(|| I18nError::InvalidEventPayload {
+                                    command: "resolve".to_string(),
+                                    message: "JSON `args` pair key must be a string".to_string(),
+                                })?;
+                        args.push(parse_json_typed_arg_pair(raw_key, &pair[1]));
+                    }
+                }
+                _ => {
+                    return Err(I18nError::InvalidEventPayload {
+                        command: "resolve".to_string(),
+                        message: "JSON field `args` must be an object or array of [key, value] pairs"
+                            .to_string(),
+                    });
+                }
             }
         }
         return Ok((locale, key, args));
@@ -347,7 +378,9 @@ fn parse_resolve_payload(payload: &str) -> Result<ResolvePayload, I18nError> {
 
 fn parse_typed_arg_pair(raw_key: &str, raw_val: &str) -> (String, FormatValue) {
     let trimmed = raw_val.trim();
-    if let Some((name, hint)) = raw_key.rsplit_once(':') {
+    if let Some((name, hint)) = raw_key.rsplit_once(':')
+        && !name.is_empty()
+    {
         match hint {
             "str" => return (name.to_string(), FormatValue::Str(raw_val.to_string())),
             "int" => {
@@ -400,6 +433,51 @@ fn parse_typed_arg_pair(raw_key: &str, raw_val: &str) -> (String, FormatValue) {
             _ => FormatValue::Str(raw_val.to_string()),
         });
     (raw_key.to_string(), inferred)
+}
+
+fn parse_json_typed_arg_pair(raw_key: &str, val: &Value) -> (String, FormatValue) {
+    if let Some((name, hint)) = raw_key.rsplit_once(':')
+        && !name.is_empty()
+    {
+        match hint {
+            "str" => {
+                let s = match val {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                return (name.to_string(), FormatValue::Str(s));
+            }
+            "int" => {
+                let parsed = match val {
+                    Value::Number(n) => n
+                        .as_i64()
+                        .map(FormatValue::Int)
+                        .unwrap_or_else(|| json_to_format_value(val)),
+                    Value::String(s) => parse_typed_arg_pair(raw_key, s).1,
+                    _ => json_to_format_value(val),
+                };
+                return (name.to_string(), parsed);
+            }
+            "num" | "float" => {
+                let parsed = match val {
+                    Value::Number(_) => json_to_format_value(val),
+                    Value::String(s) => parse_typed_arg_pair(raw_key, s).1,
+                    _ => json_to_format_value(val),
+                };
+                return (name.to_string(), parsed);
+            }
+            "bool" => {
+                let parsed = match val {
+                    Value::Bool(b) => FormatValue::Bool(*b),
+                    Value::String(s) => parse_typed_arg_pair(raw_key, s).1,
+                    _ => json_to_format_value(val),
+                };
+                return (name.to_string(), parsed);
+            }
+            _ => {}
+        }
+    }
+    (raw_key.to_string(), json_to_format_value(val))
 }
 
 fn json_to_format_value(v: &Value) -> FormatValue {

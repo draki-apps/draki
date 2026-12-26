@@ -109,6 +109,8 @@ export interface StickyRangeExtractorOptions {
   activeOnly?: boolean;
 }
 
+const stickyIndexProvider = new WeakMap<RangeExtractor, (range: Range) => number[]>();
+
 export function stickyRangeExtractor(
   stickyIndices: readonly number[],
   options: StickyRangeExtractorOptions = {},
@@ -118,29 +120,32 @@ export function stickyRangeExtractor(
     new Set(stickyIndices.filter((idx) => Number.isInteger(idx) && idx >= 0)),
   ).sort((a, b) => a - b);
 
-  return (range: Range): number[] => {
+  const resolveSticky = (range: Range): number[] => {
     if (range.count <= 0) return [];
-    const base = defaultRangeExtractor(range);
-    const merged = new Set<number>(base);
-
     if (activeOnly) {
       for (let i = normalized.length - 1; i >= 0; i--) {
         const idx = normalized[i]!;
         if (idx <= range.startIndex && idx < range.count) {
-          merged.add(idx);
-          break;
+          return [idx];
         }
       }
-    } else {
-      for (const idx of normalized) {
-        if (idx < range.count) {
-          merged.add(idx);
-        }
-      }
+      return [];
     }
+    return normalized.filter((idx) => idx < range.count);
+  };
 
+  const extractor: RangeExtractor = (range: Range): number[] => {
+    if (range.count <= 0) return [];
+    const base = defaultRangeExtractor(range);
+    const merged = new Set<number>(base);
+    for (const idx of resolveSticky(range)) {
+      merged.add(idx);
+    }
     return Array.from(merged).sort((a, b) => a - b);
   };
+
+  stickyIndexProvider.set(extractor, resolveSticky);
+  return extractor;
 }
 
 function assertNonNegativeFinite(field: string, value: number): void {
@@ -224,6 +229,9 @@ export class Virtualizer {
     this.scrollOffset = this.opts.initialOffset;
     this.viewportSize = this.opts.viewportSize;
     this.laneItems = Array.from({ length: this.opts.lanes }, () => []);
+    if (this.scrollOffset > 0) {
+      this.clampScrollOffset();
+    }
   }
 
   public get options(): Readonly<ResolvedOptions> {
@@ -266,6 +274,9 @@ export class Virtualizer {
         if (idx >= next.count) this.measuredSizes.delete(idx);
       }
       this.measurements.length = Math.min(this.measurements.length, next.count);
+      for (const laneVec of this.laneItems) {
+        laneVec.length = Virtualizer.partitionPoint(laneVec, (idx) => idx < next.count);
+      }
       this.dirtyFrom = Math.min(this.dirtyFrom, next.count);
     }
 
@@ -581,16 +592,32 @@ export class Virtualizer {
       }
     }
 
-    const defaultLo = Math.max(range.startIndex - range.overscan, 0);
-    const defaultHi = Math.min(range.endIndex + range.overscan, Math.max(range.count - 1, 0));
-    for (const idx of this.opts.rangeExtractor(range)) {
-      if (
-        Number.isInteger(idx) &&
-        idx >= 0 &&
-        idx < this.opts.count &&
-        (idx < defaultLo || idx > defaultHi)
-      ) {
-        selected.add(idx);
+    const extractor = this.opts.rangeExtractor;
+    if (extractor !== defaultRangeExtractor) {
+      const stickyOnly = stickyIndexProvider.get(extractor);
+      if (stickyOnly) {
+        for (const idx of stickyOnly(range)) {
+          if (Number.isInteger(idx) && idx >= 0 && idx < this.opts.count) {
+            selected.add(idx);
+          }
+        }
+      } else {
+        const defaultSet = new Set(defaultRangeExtractor(range));
+        const extractedSet = new Set(
+          extractor(range).filter(
+            (idx) => Number.isInteger(idx) && idx >= 0 && idx < this.opts.count,
+          ),
+        );
+        for (const idx of defaultSet) {
+          if (!extractedSet.has(idx)) {
+            selected.delete(idx);
+          }
+        }
+        for (const idx of extractedSet) {
+          if (!defaultSet.has(idx)) {
+            selected.add(idx);
+          }
+        }
       }
     }
 

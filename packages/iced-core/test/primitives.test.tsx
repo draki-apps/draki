@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -762,5 +763,271 @@ describe("@draki/iced-core Iced-specific primitives", () => {
       emitBoolExpr({ kind: "loop_item", var_name: "item", path: ["done"] }, ctx, "when"),
       "item.done",
     );
+  });
+
+  test("emits JSON payloads via super::__draki_json_string for i18n plugin effects to prevent newline parameter smuggling", (t) => {
+    const collector = new AutoMessageCollector([
+      { id: "user_input", kind: "string", initial: "" },
+      { id: "dyn_key", kind: "string", initial: "banner" },
+      { id: "dyn_param", kind: "string", initial: "role:str" },
+      { id: "count", kind: "int", initial: 3 },
+      { id: "ratio", kind: "float", initial: 1.5 },
+      { id: "active", kind: "bool", initial: true },
+      { id: "out", kind: "string", initial: "" },
+    ]);
+
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "resolve",
+        args: [
+          { kind: "string", value: "banner" },
+          { kind: "string", value: "name:str" },
+          { kind: "state", field: "user_input" },
+          { kind: "string", value: "count:num" },
+          { kind: "state", field: "count" },
+          { kind: "string", value: "ratio:num" },
+          { kind: "state", field: "ratio" },
+          { kind: "string", value: "active:bool" },
+          { kind: "state", field: "active" },
+        ],
+        target_field: "out",
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "resolve",
+        args: [{ kind: "state", field: "dyn_key" }],
+        target_field: "out",
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "resolve",
+        args: [
+          { kind: "string", value: "banner" },
+          { kind: "state", field: "dyn_param" },
+          { kind: "state", field: "user_input" },
+        ],
+        target_field: "out",
+      },
+    ]);
+    // nativeTypeMatchesHint: false (`count:num` with string state) falls back to pair array.
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "resolve",
+        args: [
+          { kind: "string", value: "banner" },
+          { kind: "string", value: "count:num" },
+          { kind: "state", field: "user_input" },
+        ],
+        target_field: "out",
+      },
+    ]);
+    // Duplicate resolved keys fall back to ordered pair array instead of duplicate JSON object members.
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "resolve",
+        args: [
+          { kind: "string", value: "banner" },
+          { kind: "string", value: "name:str" },
+          { kind: "string", value: "First" },
+          { kind: "string", value: "name:str" },
+          { kind: "string", value: "Second" },
+        ],
+        target_field: "out",
+      },
+    ]);
+    // Numeric literal boundaries (-0, > i32::MAX, float, NaN) and braces in JSON keys.
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "resolve",
+        args: [
+          { kind: "string", value: "metrics" },
+          { kind: "string", value: "negZero:num" },
+          { kind: "number", value: -0 },
+          { kind: "string", value: "bigInt:num" },
+          { kind: "number", value: 3_000_000_000 },
+          { kind: "string", value: "flt:num" },
+          { kind: "number", value: 2.5 },
+          { kind: "string", value: "badNum:num" },
+          { kind: "number", value: Number.NaN },
+          { kind: "string", value: "k{0}:str" },
+          { kind: "string", value: "val" },
+        ],
+        target_field: "out",
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "set_locale",
+        args: [{ kind: "state", field: "user_input" }],
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "clear_overrides",
+        args: [],
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "clear_overrides",
+        args: [{ kind: "state", field: "user_input" }],
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "load_json",
+        args: [
+          { kind: "string", value: "fr" },
+          { kind: "state", field: "user_input" },
+        ],
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "load_file",
+        args: [
+          { kind: "string", value: "fr" },
+          { kind: "state", field: "user_input" },
+        ],
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "set_override",
+        args: [
+          { kind: "string", value: "en" },
+          { kind: "string", value: "greeting" },
+          { kind: "state", field: "user_input" },
+        ],
+      },
+    ]);
+    collector.registerAction([
+      {
+        op: "plugin_effect",
+        plugin: "i18n",
+        command: "remove_override",
+        args: [
+          { kind: "string", value: "en" },
+          { kind: "state", field: "user_input" },
+        ],
+      },
+    ]);
+
+    const mod = emitAutoStateModule("page_i18n_sec", "State", "Message", collector);
+    assert.ok(
+      mod.code.includes(
+        'format!("{{\\"key\\":{},\\"args\\":{{\\"name\\":{},\\"count\\":{},\\"ratio\\":{},\\"active\\":{}}}}}", super::__draki_json_string("banner"), super::__draki_json_string(&self.user_input), self.count, if self.ratio.is_finite() { self.ratio.to_string() } else { super::__draki_json_string(&self.ratio.to_string()) }, self.active)',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes('format!("{{\\"key\\":{}}}", super::__draki_json_string(&self.dyn_key))'),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'format!("{{\\"key\\":{},\\"args\\":[[{},{}]]}}", super::__draki_json_string("banner"), super::__draki_json_string(&self.dyn_param), super::__draki_json_string(&self.user_input))',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'format!("{{\\"key\\":{},\\"args\\":[[{},{}]]}}", super::__draki_json_string("banner"), super::__draki_json_string("count:num"), super::__draki_json_string(&self.user_input))',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'format!("{{\\"key\\":{},\\"args\\":[[{},{}],[{},{}]]}}", super::__draki_json_string("banner"), super::__draki_json_string("name:str"), super::__draki_json_string("First"), super::__draki_json_string("name:str"), super::__draki_json_string("Second"))',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'format!("{{\\"key\\":{},\\"args\\":{{\\"negZero\\":{},\\"bigInt\\":{},\\"flt\\":{},\\"badNum\\":{},\\"k{{0}}\\":{}}}}}", super::__draki_json_string("metrics"), 0, 3000000000_i64, 2.5_f64, super::__draki_json_string("NaN"), super::__draki_json_string("val"))',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'draki_runtime::PluginEvent::new("i18n", "set_locale", format!("{{\\"locale\\":{}}}", super::__draki_json_string(&self.user_input)))',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes('draki_runtime::PluginEvent::new("i18n", "clear_overrides", "{}".to_string())'),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'draki_runtime::PluginEvent::new("i18n", "clear_overrides", format!("{{\\"locale\\":{}}}", super::__draki_json_string(&self.user_input)))',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'format!("{{\\"locale\\":{},\\"json\\":{}}}", super::__draki_json_string("fr"), super::__draki_json_string(&self.user_input))',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'format!("{{\\"locale\\":{},\\"path\\":{}}}", super::__draki_json_string("fr"), super::__draki_json_string(&self.user_input))',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'format!("{{\\"locale\\":{},\\"key\\":{},\\"template\\":{}}}", super::__draki_json_string("en"), super::__draki_json_string("greeting"), super::__draki_json_string(&self.user_input))',
+      ),
+      mod.code,
+    );
+    assert.ok(
+      mod.code.includes(
+        'format!("{{\\"locale\\":{},\\"key\\":{}}}", super::__draki_json_string("en"), super::__draki_json_string(&self.user_input))',
+      ),
+      mod.code,
+    );
+    assert.doesNotMatch(
+      mod.code,
+      /format!\("(?:\{\}\\n)+\{\}"/,
+      "i18n effects must not fall back to newline-delimited payloads",
+    );
+
+    const fmt = spawnSync("rustfmt", ["--edition", "2024", "--emit", "stdout"], {
+      input: mod.code,
+      encoding: "utf8",
+    });
+    if (fmt.error && (fmt.error as NodeJS.ErrnoException).code === "ENOENT") {
+      t.skip("rustfmt not installed; skipped syntax validation");
+      return;
+    }
+    assert.equal(fmt.status, 0, `generated Iced i18n module failed rustfmt:\n${fmt.stderr ?? ""}`);
   });
 });

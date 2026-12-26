@@ -105,36 +105,43 @@ class IcuParser {
   }
 
   public parseTopLevel(): IcuToken[] {
-    const tokens = this.parseTokens(0, false);
+    const tokens = this.parseTokens(0, false, 0);
     if (this.pos < this.src.length) {
       this.fail('unexpected trailing closing brace "}"');
     }
     return tokens;
   }
 
-  private countUnmatchedClosingBracesAhead(startPos: number): number {
+  private countUnmatchedClosingBracesAhead(
+    startPos: number,
+    enclosingEscapedOpen: number,
+  ): number {
     let i = startPos;
     let open = 0;
-    let escapedOpen = 0;
+    let localEscapedOpen = 0;
+    let outerEscapedOpen = enclosingEscapedOpen;
     let unmatchedCloses = 0;
     while (i < this.src.length) {
       const ch = this.src[i]!;
       const next = this.src[i + 1];
       if (ch === "{") {
         if (next === "{") {
-          escapedOpen += 1;
+          localEscapedOpen += 1;
           i += 2;
         } else {
           open += 1;
           i += 1;
         }
       } else if (ch === "}") {
-        if (next === "}" && escapedOpen > 0) {
-          escapedOpen -= 1;
+        if (next === "}" && localEscapedOpen > 0) {
+          localEscapedOpen -= 1;
           i += 2;
         } else if (open > 0) {
           open -= 1;
           i += 1;
+        } else if (next === "}" && outerEscapedOpen > 0) {
+          outerEscapedOpen -= 1;
+          i += 2;
         } else {
           unmatchedCloses += 1;
           i += 1;
@@ -146,10 +153,15 @@ class IcuParser {
     return unmatchedCloses;
   }
 
-  private parseTokens(braceDepth: number, inPlural: boolean): IcuToken[] {
+  private parseTokens(
+    braceDepth: number,
+    inPlural: boolean,
+    enclosingEscapedOpen: number,
+  ): IcuToken[] {
     const stopAtBrace = braceDepth > 0;
     const tokens: IcuToken[] = [];
     let literal = "";
+    let localEscapedOpen = 0;
 
     const flush = () => {
       if (literal.length > 0) {
@@ -164,24 +176,33 @@ class IcuParser {
         if (this.peekSecond() === "{") {
           this.pos += 2;
           literal += "{";
+          localEscapedOpen += 1;
         } else {
           flush();
-          tokens.push(this.parsePlaceholder(braceDepth, inPlural));
+          tokens.push(
+            this.parsePlaceholder(
+              braceDepth,
+              inPlural,
+              enclosingEscapedOpen + localEscapedOpen,
+            ),
+          );
         }
       } else if (ch === "}") {
         if (!stopAtBrace) {
           if (this.peekSecond() === "}") {
             this.pos += 2;
             literal += "}";
+            if (localEscapedOpen > 0) localEscapedOpen -= 1;
           } else {
             this.fail('unmatched closing brace "}"');
           }
         } else if (
           this.peekSecond() === "}" &&
-          this.countUnmatchedClosingBracesAhead(this.pos + 2) >= braceDepth
+          this.countUnmatchedClosingBracesAhead(this.pos + 2, enclosingEscapedOpen) >= braceDepth
         ) {
           this.pos += 2;
           literal += "}";
+          if (localEscapedOpen > 0) localEscapedOpen -= 1;
         } else {
           flush();
           return tokens;
@@ -204,7 +225,11 @@ class IcuParser {
     return tokens;
   }
 
-  private parsePlaceholder(braceDepth: number, inPlural: boolean): IcuToken {
+  private parsePlaceholder(
+    braceDepth: number,
+    inPlural: boolean,
+    enclosingEscapedOpen: number,
+  ): IcuToken {
     this.expectChar("{");
     this.skipWhitespace();
     const variable = this.parseIdentifier();
@@ -222,14 +247,20 @@ class IcuParser {
       this.skipWhitespace();
       this.expectChar(",");
       this.skipWhitespace();
-      if (kind === "plural") return this.parsePlural(variable, braceDepth + 1);
-      if (kind === "select") return this.parseSelect(variable, braceDepth + 1, inPlural);
+      if (kind === "plural") return this.parsePlural(variable, braceDepth + 1, enclosingEscapedOpen);
+      if (kind === "select") {
+        return this.parseSelect(variable, braceDepth + 1, inPlural, enclosingEscapedOpen);
+      }
       this.fail(`unsupported ICU formatter kind "${kind}"`);
     }
     this.fail('expected "}" or "," after placeholder variable name');
   }
 
-  private parsePlural(variable: string, braceDepth: number): IcuToken {
+  private parsePlural(
+    variable: string,
+    braceDepth: number,
+    enclosingEscapedOpen: number,
+  ): IcuToken {
     let offset = 0;
     const branches: PluralBranch[] = [];
     let hasOther = false;
@@ -266,7 +297,7 @@ class IcuParser {
 
       this.skipWhitespace();
       this.expectChar("{");
-      const tokens = this.parseTokens(braceDepth + 1, true);
+      const tokens = this.parseTokens(braceDepth + 1, true, enclosingEscapedOpen);
       this.expectChar("}");
       branches.push({ selector, tokens });
       this.skipWhitespace();
@@ -275,7 +306,12 @@ class IcuParser {
     this.fail("unclosed plural block");
   }
 
-  private parseSelect(variable: string, braceDepth: number, inPlural: boolean): IcuToken {
+  private parseSelect(
+    variable: string,
+    braceDepth: number,
+    inPlural: boolean,
+    enclosingEscapedOpen: number,
+  ): IcuToken {
     const branches: SelectBranch[] = [];
     let hasOther = false;
 
@@ -290,7 +326,7 @@ class IcuParser {
       if (caseName === "other") hasOther = true;
       this.skipWhitespace();
       this.expectChar("{");
-      const tokens = this.parseTokens(braceDepth + 1, inPlural);
+      const tokens = this.parseTokens(braceDepth + 1, inPlural, enclosingEscapedOpen);
       this.expectChar("}");
       branches.push({ caseName, tokens });
       this.skipWhitespace();

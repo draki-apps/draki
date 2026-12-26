@@ -1,7 +1,8 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { describe, test, type TestContext } from "node:test";
 import {
   Button,
   Column,
@@ -471,6 +472,205 @@ describe("@draki/virtual headless TanStack-style virtualizer", () => {
       () => createVirtualizer({ count: 10, estimateSize: null as never }),
       (err: unknown) => err instanceof TypeError && /"estimateSize"/.test(err.message),
     );
+  });
+
+  test("multi-lane setOptions shrink and shrink-then-grow preserve valid laneItems and accurate offsets", () => {
+    const estimateSize = (i: number) => 40 + (i % 5) * 20;
+    const v = createVirtualizer({
+      count: 100,
+      estimateSize,
+      lanes: 3,
+      gap: 8,
+      paddingStart: 10,
+      paddingEnd: 12,
+      viewportSize: 300,
+      overscan: 1,
+    });
+
+    // Measure item 15 before shrinking and verify the 250px override is active before eviction.
+    v.measureElement(15, 250);
+    v.setScrollOffset(400);
+    assert.equal(v.getVirtualItems().find((i) => i.index === 15)?.size, 250);
+    v.setScrollOffset(900);
+    assert.equal(v.getScrollOffset(), 900);
+
+    // Shrink 100 -> 10 must truncate laneItems cleanly without TypeError and clamp scrollOffset to 46.
+    v.setOptions({ count: 10 });
+    assert.equal(v.getTotalSize(), 346);
+    assert.equal(v.getScrollOffset(), 46);
+    const shrunkItems = v.getVirtualItems();
+    assert.equal(shrunkItems.length, 10);
+    for (const item of shrunkItems) {
+      assert.ok(item.index >= 0 && item.index < 10);
+    }
+    const fresh10 = createVirtualizer({
+      count: 10,
+      estimateSize,
+      lanes: 3,
+      gap: 8,
+      paddingStart: 10,
+      paddingEnd: 12,
+      viewportSize: 300,
+      overscan: 1,
+      initialOffset: 46,
+    });
+    assert.equal(v.getTotalSize(), fresh10.getTotalSize());
+    assert.deepEqual(shrunkItems, fresh10.getVirtualItems());
+
+    // Shrink 10 -> grow 20 must evict stale measurement on item 15, reconstruct accurate laneEnds,
+    // and match a fresh 20-item virtualizer identically.
+    v.setOptions({ count: 20 });
+    v.setScrollOffset(0);
+    v.setViewportSize(2_000);
+    const grownItems = v.getVirtualItems();
+    const fresh20 = createVirtualizer({
+      count: 20,
+      estimateSize,
+      lanes: 3,
+      gap: 8,
+      paddingStart: 10,
+      paddingEnd: 12,
+      viewportSize: 2_000,
+      overscan: 1,
+    });
+    assert.equal(v.getTotalSize(), fresh20.getTotalSize());
+    assert.deepEqual(grownItems, fresh20.getVirtualItems());
+    assert.equal(grownItems[15]!.size, estimateSize(15));
+
+    // Shrink to 0 then grow back to 5 also works cleanly.
+    v.setOptions({ count: 0 });
+    assert.deepEqual(v.getVirtualItems(), []);
+    assert.equal(v.getScrollOffset(), 0);
+    v.setOptions({ count: 5 });
+    const fresh5 = createVirtualizer({
+      count: 5,
+      estimateSize,
+      lanes: 3,
+      gap: 8,
+      paddingStart: 10,
+      paddingEnd: 12,
+      viewportSize: 2_000,
+      overscan: 1,
+    });
+    assert.equal(v.getTotalSize(), fresh5.getTotalSize());
+    assert.deepEqual(v.getVirtualItems(), fresh5.getVirtualItems());
+  });
+
+  test("constructor clamps excessive initialOffset including count: 0 and viewportSize > 0", () => {
+    const emptyClamped = createVirtualizer({
+      count: 0,
+      estimateSize: () => 40,
+      viewportSize: 300,
+      initialOffset: 500,
+    });
+    assert.equal(emptyClamped.getScrollOffset(), 0);
+
+    const emptyPaddedZeroViewport = createVirtualizer({
+      count: 0,
+      estimateSize: () => 40,
+      paddingStart: 10,
+      paddingEnd: 15,
+      viewportSize: 0,
+      initialOffset: 500,
+    });
+    assert.equal(emptyPaddedZeroViewport.getScrollOffset(), 25);
+
+    const oversized = createVirtualizer({
+      count: 10,
+      estimateSize: () => 40,
+      viewportSize: 200,
+      overscan: 0,
+      initialOffset: 9_999,
+    });
+    // totalSize = 400, viewportSize = 200 -> maxScrollOffset = 200
+    assert.equal(oversized.getScrollOffset(), 200);
+    assert.deepEqual(oversized.getVirtualIndexes(), [5, 6, 7, 8, 9]);
+
+    const shortList = createVirtualizer({
+      count: 2,
+      estimateSize: () => 40,
+      viewportSize: 300,
+      initialOffset: 100,
+    });
+    // totalSize = 80 < viewportSize = 300 -> maxScrollOffset = 0
+    assert.equal(shortList.getScrollOffset(), 0);
+    assert.deepEqual(shortList.getVirtualIndexes(), [0, 1]);
+  });
+
+  test("multi-lane masonry preserves stickyRangeExtractor and diffs custom rangeExtractor without re-injecting offscreen items", () => {
+    // Lane 0: tall item 0 [0, 1000].
+    // Lane 1: items 1..12 of height 50 each: [0, 50], [50, 100], ..., [550, 600].
+    // At viewport [500, 600], visible per-lane items are {0, 11, 12}, so range is [0, 12].
+    // Sticky index 5 falls inside [defaultLo=0, defaultHi=12] and must NOT be dropped,
+    // while offscreen items 1..4 and 6..10 stay excluded.
+    const estimateSize = (i: number) => (i === 0 ? 1_000 : 50);
+    const v = createVirtualizer({
+      count: 13,
+      estimateSize,
+      lanes: 2,
+      gap: 0,
+      viewportSize: 100,
+      overscan: 0,
+      rangeExtractor: stickyRangeExtractor([5]),
+    });
+
+    v.setScrollOffset(500);
+    assert.deepEqual(v.calculateRange(), {
+      startIndex: 0,
+      endIndex: 12,
+      overscan: 0,
+      count: 13,
+    });
+    assert.deepEqual(v.getVirtualIndexes(), [0, 5, 11, 12]);
+
+    // stickyRangeExtractor with activeOnly: true and overscan > 0 keeps per-lane overscan and pins active sticky index.
+    // Lane 0: 0:[0,300], 7:[300,350], ..., 13:[450,500], 15:[500,550], 17:[550,600], 19:[600,650], ...
+    // Lane 1: 1..6:[0,300], 8:[300,350], ..., 14:[450,500], 16:[500,550], 18:[550,600], 20:[600,650], ...
+    const activeSticky = createVirtualizer({
+      count: 25,
+      estimateSize: (i) => (i === 0 ? 300 : 50),
+      lanes: 2,
+      gap: 0,
+      viewportSize: 100,
+      overscan: 1,
+      rangeExtractor: stickyRangeExtractor([0, 5, 23], { activeOnly: true }),
+    });
+    activeSticky.setScrollOffset(500);
+    assert.deepEqual(activeSticky.calculateRange(), {
+      startIndex: 15,
+      endIndex: 18,
+      overscan: 1,
+      count: 25,
+    });
+    assert.deepEqual(activeSticky.getVirtualIndexes(), [5, 13, 14, 15, 16, 17, 18, 19, 20]);
+
+    // Custom rangeExtractor wrapping defaultRangeExtractor:
+    // Lane 0: tall item 0 [0, 1000], item 21 [1000, 1050].
+    // Lane 1: items 1..20 [0, 50]..[950, 1000].
+    // At viewport [900, 1000], overscan 0 -> per-lane visible = {0, 19, 20}, range = [0, 20].
+    // Custom extractor removes 19 and appends 21 (plus invalid -1 / 999); offscreen 1..18 must NOT be re-injected!
+    const custom = createVirtualizer({
+      count: 22,
+      estimateSize: (i) => (i === 0 ? 1_000 : 50),
+      lanes: 2,
+      gap: 0,
+      viewportSize: 100,
+      overscan: 0,
+      rangeExtractor: (range) => [
+        ...defaultRangeExtractor(range).filter((idx) => idx !== 19),
+        21,
+        -1,
+        999,
+      ],
+    });
+    custom.setScrollOffset(900);
+    assert.deepEqual(custom.calculateRange(), {
+      startIndex: 0,
+      endIndex: 20,
+      overscan: 0,
+      count: 22,
+    });
+    assert.deepEqual(custom.getVirtualIndexes(), [0, 20, 21]);
   });
 });
 
@@ -1022,7 +1222,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     });
   });
 
-  test("emits valid Iced and GPUI Rust code for pages using useVirtualizer and VirtualList", async () => {
+  test("emits valid Iced and GPUI Rust code for pages using useVirtualizer and VirtualList", async (t: TestContext) => {
     const [{ iced }, { gpui }] = await Promise.all([
       import("../../iced-core/src/index.ts"),
       import("../../gpui-core/src/index.ts"),
@@ -1075,20 +1275,62 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       ],
     };
 
+    const assertRustfmtValid = (code: string, label: string) => {
+      const res = spawnSync("rustfmt", ["--edition", "2024", "--emit", "stdout"], {
+        input: code,
+        encoding: "utf8",
+      });
+      if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(`rustfmt not installed; skipped syntax validation for ${label}`);
+        return;
+      }
+      assert.equal(res.status, 0, `${label} failed rustfmt:\n${res.stderr ?? ""}`);
+    };
+
     const icedFiles = await iced({ outDir: "out", format: false }).emitAppRouter(tree, {
       projectDir: "/virtual",
     });
     const icedRust = String(icedFiles[0]!.content);
-    assert.ok(icedRust.includes(`"virtual"`));
-    assert.ok(icedRust.includes(`"scroll_to_index"`));
-    assert.ok(icedRust.includes(`"set_offset"`));
+    assertRustfmtValid(icedRust, "Iced virtual page");
+    assert.ok(icedRust.includes("pub virtual_2026_h_feed_scroll_offset: i32,"));
+    assert.ok(icedRust.includes("self.virtual_2026_h_feed_scroll_offset = 120;"));
+    assert.ok(
+      icedRust.includes(
+        'draki_runtime::PluginEvent::new("virtual", "scroll_to_index", format!("{}\\n{}\\n{}\\n{}", "2026-feed".to_string(), "25".to_string(), "center".to_string(), "smooth".to_string()))',
+      ),
+      icedRust,
+    );
+    assert.ok(
+      icedRust.includes(
+        'draki_runtime::PluginEvent::new("virtual", "set_offset", format!("{}\\n{}", "2026-feed".to_string(), "120".to_string()))',
+      ),
+      icedRust,
+    );
+    for (const row of ['"Row 0"', '"Row 1"', '"Row 2"']) {
+      assert.ok(icedRust.includes(row), `Iced output missing ${row}`);
+    }
 
     const gpuiFiles = await gpui({ outDir: "out", format: false }).emitAppRouter(tree, {
       projectDir: "/virtual",
     });
     const gpuiRust = String(gpuiFiles[0]!.content);
-    assert.ok(gpuiRust.includes(`"virtual"`));
-    assert.ok(gpuiRust.includes(`"scroll_to_index"`));
-    assert.ok(gpuiRust.includes(`"set_offset"`));
+    assertRustfmtValid(gpuiRust, "GPUI virtual page");
+    assert.ok(gpuiRust.includes("pub virtual_2026_h_feed_scroll_offset: i32,"));
+    assert.ok(gpuiRust.includes("self.virtual_2026_h_feed_scroll_offset = 120;"));
+    assert.ok(
+      gpuiRust.includes(
+        'draki_gpui_core::PluginEvent::new("virtual", "scroll_to_index", format!("{}\\n{}\\n{}\\n{}", "2026-feed".to_string(), "25".to_string(), "center".to_string(), "smooth".to_string()))',
+      ),
+      gpuiRust,
+    );
+    assert.ok(
+      gpuiRust.includes(
+        'draki_gpui_core::PluginEvent::new("virtual", "set_offset", format!("{}\\n{}", "2026-feed".to_string(), "120".to_string()))',
+      ),
+      gpuiRust,
+    );
+    for (const row of ['"Row 0"', '"Row 1"', '"Row 2"']) {
+      assert.ok(gpuiRust.includes(row), `GPUI output missing ${row}`);
+    }
   });
 });

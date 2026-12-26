@@ -4,6 +4,73 @@ use std::sync::Arc;
 /// Maximum redirect hops allowed during a single guarded navigation before declaring a redirect loop.
 pub const DEFAULT_MAX_REDIRECT_HOPS: usize = 8;
 
+fn decode_structural_chars(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut cleaned = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            '\t' | '\r' | '\n' => {}
+            '\\' => cleaned.push('/'),
+            _ => cleaned.push(ch),
+        }
+    }
+
+    let bytes = cleaned.as_bytes();
+    let mut decoded = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = bytes[i + 1].to_ascii_lowercase();
+            let h2 = bytes[i + 2].to_ascii_lowercase();
+            match (h1, h2) {
+                (b'2', b'e') => {
+                    decoded.push('.');
+                    i += 3;
+                    continue;
+                }
+                (b'2', b'f') | (b'5', b'c') => {
+                    decoded.push('/');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = cleaned[i..].chars().next().unwrap();
+        decoded.push(ch);
+        i += ch.len_utf8();
+    }
+    decoded
+}
+
+/// Normalizes a URL pathname by trimming outer whitespace, stripping ASCII tabs/newlines,
+/// normalizing backslashes and percent-encoded structural characters (`%2e`/`%2f`/`%5c`),
+/// collapsing consecutive slashes, resolving `.` and `..` segments (clamped at `/`),
+/// ensuring a single leading `/`, and stripping any trailing `/` except for `"/"`.
+pub fn normalize_pathname(raw_path: &str) -> String {
+    let decoded = decode_structural_chars(raw_path);
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            seg => segments.push(seg),
+        }
+    }
+    if segments.is_empty() {
+        "/".to_string()
+    } else {
+        let mut out = String::with_capacity(segments.iter().map(|s| s.len() + 1).sum());
+        for seg in segments {
+            out.push('/');
+            out.push_str(seg);
+        }
+        out
+    }
+}
+
 /// Parsed URL location consisting of a normalized pathname, sorted query map, and optional hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
@@ -23,12 +90,7 @@ impl Location {
             Some((left, right)) => (left, right),
             None => (before_hash, ""),
         };
-        let normalized = raw_path.trim_end_matches('/');
-        let pathname = if normalized.is_empty() {
-            "/".to_string()
-        } else {
-            normalized.to_string()
-        };
+        let pathname = normalize_pathname(raw_path);
         let mut query = BTreeMap::new();
         if !raw_query.is_empty() {
             for pair in raw_query.split('&') {
@@ -52,6 +114,11 @@ impl Location {
         }
     }
 
+    fn normalized(mut self) -> Self {
+        self.pathname = normalize_pathname(&self.pathname);
+        self
+    }
+
     pub fn pathname(&self) -> &str {
         &self.pathname
     }
@@ -65,15 +132,18 @@ impl Location {
     }
 
     pub fn starts_with(&self, prefix: &str) -> bool {
-        let p = prefix.trim_end_matches('/');
-        if p.is_empty() {
+        let p = normalize_pathname(prefix);
+        if p == "/" {
             return true;
         }
-        self.pathname == p || self.pathname.starts_with(&format!("{p}/"))
+        let current = normalize_pathname(&self.pathname);
+        current
+            .strip_prefix(p.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
     pub fn to_url(&self) -> String {
-        let mut out = self.pathname.clone();
+        let mut out = normalize_pathname(&self.pathname);
         if !self.query.is_empty() {
             out.push('?');
             for (idx, (k, v)) in self.query.iter().enumerate() {
@@ -175,7 +245,7 @@ pub struct Router {
 impl Router {
     pub fn new(initial: Location) -> Self {
         Self {
-            history: vec![initial],
+            history: vec![initial.normalized()],
             cursor: 0,
             guards: Vec::new(),
             loading: false,
@@ -262,6 +332,7 @@ impl Router {
     }
 
     pub fn push(&mut self, location: Location) -> bool {
+        let location = location.normalized();
         if self.current() == &location {
             return false;
         }
@@ -274,6 +345,7 @@ impl Router {
     }
 
     pub fn replace(&mut self, location: Location) -> bool {
+        let location = location.normalized();
         if self.current() == &location {
             return false;
         }
@@ -284,6 +356,7 @@ impl Router {
     }
 
     fn evaluate_guards(&self, initial_target: Location) -> NavigationResult {
+        let initial_target = initial_target.normalized();
         let from = self.current().clone();
         if from == initial_target {
             return NavigationResult::Unchanged;
@@ -305,6 +378,7 @@ impl Router {
                             return NavigationResult::Blocked { target, reason };
                         }
                         GuardDecision::Redirect(next) => {
+                            let next = next.normalized();
                             hops += 1;
                             if hops > self.max_redirect_hops {
                                 return NavigationResult::RedirectLoop {
@@ -949,5 +1023,199 @@ mod tests {
         let debug_str = format!("{router:?}");
         assert!(debug_str.contains("Router"));
         assert!(debug_str.contains("guards: 2"));
+    }
+
+    #[test]
+    fn canonical_path_normalization_prevents_traversal_and_guard_bypass() {
+        // Direct normalize_pathname and Location::parse cases.
+        assert_eq!(normalize_pathname(""), "/");
+        assert_eq!(normalize_pathname("/"), "/");
+        assert_eq!(normalize_pathname("///"), "/");
+        assert_eq!(normalize_pathname("///admin//users"), "/admin/users");
+        assert_eq!(normalize_pathname("admin/users"), "/admin/users");
+        assert_eq!(normalize_pathname("/admin/users/"), "/admin/users");
+        assert_eq!(normalize_pathname("/public/../admin"), "/admin");
+        assert_eq!(normalize_pathname("/docs/../../etc/passwd"), "/etc/passwd");
+        assert_eq!(normalize_pathname("/a/./b/../c"), "/a/c");
+        assert_eq!(normalize_pathname("/../../"), "/");
+        assert_eq!(normalize_pathname("."), "/");
+        assert_eq!(normalize_pathname(".."), "/");
+        assert_eq!(normalize_pathname("/admin/."), "/admin");
+        assert_eq!(normalize_pathname("/admin/.."), "/");
+        assert_eq!(normalize_pathname("/admin/foo..bar"), "/admin/foo..bar");
+        assert_eq!(normalize_pathname("/admin/.hidden"), "/admin/.hidden");
+
+        // Encoded traversal, backslashes, surrounding whitespace, and ASCII tabs/newlines.
+        assert_eq!(normalize_pathname("/public/%2e%2e/admin"), "/admin");
+        assert_eq!(normalize_pathname("/public/.%2E/admin"), "/admin");
+        assert_eq!(normalize_pathname("/admin%2fusers"), "/admin/users");
+        assert_eq!(normalize_pathname("/public%2F..%2Fadmin"), "/admin");
+        assert_eq!(normalize_pathname("/public%5c..%5Cadmin"), "/admin");
+        assert_eq!(normalize_pathname("\\public\\..\\admin\\users"), "/admin/users");
+        assert_eq!(normalize_pathname("  /admin/users  "), "/admin/users");
+        assert_eq!(normalize_pathname("/pub\tlic/..\r\n/admin"), "/admin");
+        assert_eq!(normalize_pathname("/public/%2\te%2e/admin"), "/admin");
+        assert_eq!(normalize_pathname("   \t\r\n  "), "/");
+        assert_eq!(normalize_pathname("/café/100%20ok/%2e%2e/用户"), "/café/用户");
+        assert_eq!(normalize_pathname("/100%"), "/100%");
+        assert_eq!(normalize_pathname("/100%2"), "/100%2");
+
+        // Query and hash are split before pathname normalization and preserved verbatim.
+        let traversed = Location::parse(" /public/../admin//users/?next=/a/../b&raw=..#frag/../1 ");
+        assert_eq!(traversed.pathname(), "/admin/users");
+        assert_eq!(traversed.query("next"), Some("/a/../b"));
+        assert_eq!(traversed.query("raw"), Some(".."));
+        assert_eq!(traversed.hash(), Some("frag/../1"));
+        let spaced_query = Location::parse("/admin ?tab=1");
+        assert_eq!(spaced_query.pathname(), "/admin");
+        assert_eq!(spaced_query.query("tab"), Some("1"));
+        assert_eq!(
+            Location::parse("#only-hash"),
+            Location {
+                pathname: "/".to_string(),
+                query: BTreeMap::new(),
+                hash: Some("only-hash".to_string()),
+            }
+        );
+
+        // starts_with normalizes prefixes and respects segment boundaries.
+        let admin_users = Location::parse("///admin//users/");
+        assert!(admin_users.starts_with("/admin"));
+        assert!(admin_users.starts_with("admin"));
+        assert!(admin_users.starts_with("///admin/"));
+        assert!(admin_users.starts_with("/public/../admin"));
+        assert!(admin_users.starts_with("/public/%2e%2e/admin"));
+        assert!(admin_users.starts_with("\\admin\\"));
+        assert!(admin_users.starts_with("/admin/users"));
+        assert!(admin_users.starts_with("/"));
+        assert!(admin_users.starts_with(""));
+        assert!(admin_users.starts_with("///"));
+        assert!(!admin_users.starts_with("/admin/user"));
+
+        let administrator = Location::parse("/administrator");
+        assert!(!administrator.starts_with("/admin"));
+        assert!(!administrator.starts_with("admin"));
+        assert!(!administrator.starts_with("///admin/"));
+        assert!(administrator.starts_with("/administrator"));
+
+        // Raw struct-literal Locations normalize in starts_with, to_url, Router::new/push/replace.
+        let raw_literal = Location {
+            pathname: " /public/%2e%2e\\admin//panel\n ".to_string(),
+            query: BTreeMap::from([("tab".to_string(), "1".to_string())]),
+            hash: Some("top".to_string()),
+        };
+        assert!(raw_literal.starts_with("/admin"));
+        assert!(raw_literal.starts_with("admin"));
+        assert_eq!(raw_literal.to_url(), "/admin/panel?tab=1#top");
+
+        let mut raw_router = Router::new(Location {
+            pathname: "///public/../home//".to_string(),
+            query: BTreeMap::new(),
+            hash: None,
+        });
+        assert_eq!(raw_router.pathname(), "/home");
+        assert!(raw_router.push(Location {
+            pathname: "\\public\\..\\admin%2fusers".to_string(),
+            query: BTreeMap::new(),
+            hash: None,
+        }));
+        assert_eq!(raw_router.pathname(), "/admin/users");
+        assert!(!raw_router.push(Location::parse("/public/../admin/users/")));
+        assert!(raw_router.replace(Location {
+            pathname: "a/./b/%2e%2e/c".to_string(),
+            query: BTreeMap::new(),
+            hash: None,
+        }));
+        assert_eq!(raw_router.pathname(), "/a/c");
+
+        // GuardDecision::Redirect returning a raw unnormalized Location is also normalized.
+        struct UnnormalizedRedirectGuard;
+        impl RouteGuard for UnnormalizedRedirectGuard {
+            fn before_navigate(&self, _from: &Location, to: &Location) -> GuardDecision {
+                if to.pathname() == "/old" {
+                    GuardDecision::Redirect(Location {
+                        pathname: " /legacy/%2e%2e\\login// ".to_string(),
+                        query: BTreeMap::new(),
+                        hash: None,
+                    })
+                } else {
+                    GuardDecision::Allow
+                }
+            }
+        }
+        let mut redirect_router = Router::new(Location::parse("/"));
+        redirect_router.add_guard(Arc::new(UnnormalizedRedirectGuard));
+        assert_eq!(
+            redirect_router.navigate_checked(Location {
+                pathname: "///public/../old".to_string(),
+                query: BTreeMap::new(),
+                hash: None,
+            }),
+            NavigationResult::Redirected {
+                from: Location::parse("/old"),
+                to: Location::parse("/login"),
+                hops: 1,
+            }
+        );
+        assert_eq!(redirect_router.pathname(), "/login");
+
+        // RouteGuard cannot be bypassed with slashes, missing `/`, `..`, `%2e%2e`, `%2f`, `%5c`, `\`, spaces, or tabs/newlines.
+        let bypass_cases: Vec<(Location, &str)> = vec![
+            (Location::parse("///admin/users"), "/admin/users"),
+            (Location::parse("admin/users"), "/admin/users"),
+            (Location::parse("/public/../admin"), "/admin"),
+            (Location::parse("/docs/../../admin/panel"), "/admin/panel"),
+            (Location::parse("/a/./b/../../admin"), "/admin"),
+            (Location::parse("/public/%2e%2e/admin"), "/admin"),
+            (Location::parse("/public/.%2E/admin"), "/admin"),
+            (Location::parse("/admin%2fusers"), "/admin/users"),
+            (Location::parse("/public%5c..%5Cadmin"), "/admin"),
+            (Location::parse("\\public\\..\\admin"), "/admin"),
+            (Location::parse("/admin ?tab=1"), "/admin"),
+            (Location::parse("/pub\tlic/..\n/admin"), "/admin"),
+            (
+                Location {
+                    pathname: "///public/%2e%2e\\admin/secret".to_string(),
+                    query: BTreeMap::new(),
+                    hash: None,
+                },
+                "/admin/secret",
+            ),
+        ];
+
+        for (bypass_attempt, expected_pathname) in bypass_cases {
+            let mut guarded = Router::new(Location::parse("/"));
+            guarded.add_guard(Arc::new(AuthGuard {
+                authenticated: false,
+            }));
+            let expected_from = Location {
+                pathname: expected_pathname.to_string(),
+                query: bypass_attempt.query.clone(),
+                hash: bypass_attempt.hash.clone(),
+            };
+            let res = guarded.navigate_checked(bypass_attempt);
+            assert_eq!(
+                res,
+                NavigationResult::Redirected {
+                    from: expected_from,
+                    to: Location::parse("/login?next=admin"),
+                    hops: 1,
+                }
+            );
+            assert_eq!(guarded.pathname(), "/login");
+        }
+
+        // `/administrator` is NOT under `/admin` and remains allowed.
+        let mut allowed_router = Router::new(Location::parse("/"));
+        allowed_router.add_guard(Arc::new(AuthGuard {
+            authenticated: false,
+        }));
+        let allowed =
+            allowed_router.navigate_checked(Location::parse("///public/%2e%2e/administrator"));
+        assert_eq!(
+            allowed,
+            NavigationResult::Navigated(Location::parse("/administrator"))
+        );
+        assert_eq!(allowed_router.pathname(), "/administrator");
     }
 }

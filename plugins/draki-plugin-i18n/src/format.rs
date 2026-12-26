@@ -378,24 +378,29 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_top_level(&mut self) -> Result<Vec<Token>, I18nError> {
-        let tokens = self.parse_tokens(0, false)?;
+        let tokens = self.parse_tokens(0, false, 0)?;
         if self.pos < self.src.len() {
             return Err(self.err("unexpected trailing closing brace `}`"));
         }
         Ok(tokens)
     }
 
-    fn count_unmatched_closing_braces_ahead(&self, start_pos: usize) -> usize {
+    fn count_unmatched_closing_braces_ahead(
+        &self,
+        start_pos: usize,
+        enclosing_escaped_open: usize,
+    ) -> usize {
         let bytes = self.src.as_bytes();
         let mut i = start_pos;
         let mut open: usize = 0;
-        let mut escaped_open: usize = 0;
+        let mut local_escaped_open: usize = 0;
+        let mut outer_escaped_open: usize = enclosing_escaped_open;
         let mut unmatched_closes: usize = 0;
         while i < bytes.len() {
             match bytes[i] {
                 b'{' => {
                     if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                        escaped_open += 1;
+                        local_escaped_open += 1;
                         i += 2;
                     } else {
                         open += 1;
@@ -403,12 +408,16 @@ impl<'a> Parser<'a> {
                     }
                 }
                 b'}' => {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'}' && escaped_open > 0 {
-                        escaped_open -= 1;
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'}' && local_escaped_open > 0 {
+                        local_escaped_open -= 1;
                         i += 2;
                     } else if open > 0 {
                         open -= 1;
                         i += 1;
+                    } else if i + 1 < bytes.len() && bytes[i + 1] == b'}' && outer_escaped_open > 0
+                    {
+                        outer_escaped_open -= 1;
+                        i += 2;
                     } else {
                         unmatched_closes += 1;
                         i += 1;
@@ -426,10 +435,12 @@ impl<'a> Parser<'a> {
         &mut self,
         brace_depth: usize,
         in_plural: bool,
+        enclosing_escaped_open: usize,
     ) -> Result<Vec<Token>, I18nError> {
         let stop_at_brace = brace_depth > 0;
         let mut tokens = Vec::new();
         let mut literal = String::new();
+        let mut local_escaped_open: usize = 0;
 
         while let Some(ch) = self.peek() {
             match ch {
@@ -438,9 +449,14 @@ impl<'a> Parser<'a> {
                         self.next_char();
                         self.next_char();
                         literal.push('{');
+                        local_escaped_open += 1;
                     } else {
                         flush_literal(&mut literal, &mut tokens);
-                        tokens.push(self.parse_placeholder(brace_depth, in_plural)?);
+                        tokens.push(self.parse_placeholder(
+                            brace_depth,
+                            in_plural,
+                            enclosing_escaped_open + local_escaped_open,
+                        )?);
                     }
                 }
                 '}' => {
@@ -449,15 +465,20 @@ impl<'a> Parser<'a> {
                             self.next_char();
                             self.next_char();
                             literal.push('}');
+                            local_escaped_open = local_escaped_open.saturating_sub(1);
                         } else {
                             return Err(self.err("unmatched closing brace `}`"));
                         }
                     } else if self.peek_second() == Some('}')
-                        && self.count_unmatched_closing_braces_ahead(self.pos + 2) >= brace_depth
+                        && self.count_unmatched_closing_braces_ahead(
+                            self.pos + 2,
+                            enclosing_escaped_open,
+                        ) >= brace_depth
                     {
                         self.next_char();
                         self.next_char();
                         literal.push('}');
+                        local_escaped_open = local_escaped_open.saturating_sub(1);
                     } else {
                         flush_literal(&mut literal, &mut tokens);
                         return Ok(tokens);
@@ -492,6 +513,7 @@ impl<'a> Parser<'a> {
         &mut self,
         brace_depth: usize,
         in_plural: bool,
+        enclosing_escaped_open: usize,
     ) -> Result<Token, I18nError> {
         self.expect_char('{')?;
         self.skip_whitespace();
@@ -511,8 +533,10 @@ impl<'a> Parser<'a> {
                 self.expect_char(',')?;
                 self.skip_whitespace();
                 match kind.as_str() {
-                    "plural" => self.parse_plural(var, brace_depth + 1),
-                    "select" => self.parse_select(var, brace_depth + 1, in_plural),
+                    "plural" => self.parse_plural(var, brace_depth + 1, enclosing_escaped_open),
+                    "select" => {
+                        self.parse_select(var, brace_depth + 1, in_plural, enclosing_escaped_open)
+                    }
                     other => Err(self.err(format!("unsupported ICU formatter kind `{other}`"))),
                 }
             }
@@ -520,7 +544,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_plural(&mut self, var: String, brace_depth: usize) -> Result<Token, I18nError> {
+    fn parse_plural(
+        &mut self,
+        var: String,
+        brace_depth: usize,
+        enclosing_escaped_open: usize,
+    ) -> Result<Token, I18nError> {
         let mut offset = 0.0;
         let mut branches = Vec::new();
         let mut has_other = false;
@@ -561,7 +590,7 @@ impl<'a> Parser<'a> {
 
             self.skip_whitespace();
             self.expect_char('{')?;
-            let body = self.parse_tokens(brace_depth + 1, true)?;
+            let body = self.parse_tokens(brace_depth + 1, true, enclosing_escaped_open)?;
             self.expect_char('}')?;
             branches.push(PluralBranch {
                 selector,
@@ -578,6 +607,7 @@ impl<'a> Parser<'a> {
         var: String,
         brace_depth: usize,
         in_plural: bool,
+        enclosing_escaped_open: usize,
     ) -> Result<Token, I18nError> {
         let mut branches = Vec::new();
         let mut has_other = false;
@@ -598,7 +628,7 @@ impl<'a> Parser<'a> {
             }
             self.skip_whitespace();
             self.expect_char('{')?;
-            let body = self.parse_tokens(brace_depth + 1, in_plural)?;
+            let body = self.parse_tokens(brace_depth + 1, in_plural, enclosing_escaped_open)?;
             self.expect_char('}')?;
             branches.push(SelectBranch { case, tokens: body });
             self.skip_whitespace();
@@ -665,9 +695,13 @@ impl<'a> Parser<'a> {
         if !saw_digit {
             return Err(self.err("expected numeric literal"));
         }
-        self.src[start..self.pos]
+        let val = self.src[start..self.pos]
             .parse::<f64>()
-            .map_err(|_| self.err("invalid numeric literal"))
+            .map_err(|_| self.err("invalid numeric literal"))?;
+        if !val.is_finite() {
+            return Err(self.err("invalid numeric literal"));
+        }
+        Ok(val)
     }
 }
 

@@ -25,6 +25,7 @@ import {
 import { formatRustCode as formatGpuiRust, generateGpuiAppRs } from "../../gpui-core/src/index.ts";
 import { formatRustCode as formatIcedRust, generateAppRouterRs } from "../../iced-core/src/index.ts";
 import { createStylePlugin } from "../../tailwind/src/index.ts";
+import { escapeRustStringLiteral } from "../src/catalog.ts";
 import {
   Trans,
   buildFallbackChain,
@@ -83,6 +84,63 @@ function collectNodesByTag(node: IrNode, tag: string, out: IrNode[] = []): IrNod
     if (child.kind === "node") collectNodesByTag(child.node, tag, out);
   }
   return out;
+}
+
+function extractBindingIr(expr: unknown): import("@draki/core").IrExpr {
+  const binding = (expr as Record<symbol, unknown>)[Symbol.for("draki.binding")] as
+    | { kind?: string; expr?: import("@draki/core").IrExpr }
+    | undefined;
+  assert.equal(binding?.kind, "expr");
+  assert.ok(binding?.expr);
+  return binding.expr;
+}
+
+function evalIr(
+  expr: import("@draki/core").IrExpr,
+  env: Record<string, string | number | boolean>,
+): string | number | boolean {
+  switch (expr.kind) {
+    case "literal_string":
+    case "literal_number":
+    case "literal_bool":
+      return expr.value;
+    case "state": {
+      const key = expr.path.join(".");
+      assert.ok(key in env, `evalIr missing state binding "${key}" in [${Object.keys(env).join(", ")}]`);
+      return env[key]!;
+    }
+    case "op_call": {
+      const args = expr.args.map((a) => evalIr(a, env));
+      switch (expr.op) {
+        case "str_eq":
+          return String(args[0]) === String(args[1]);
+        case "str_contains":
+          return String(args[0]).includes(String(args[1]));
+        case "str_concat":
+          return String(args[0]) + String(args[1]);
+        case "str_fmt":
+          return `${String(args[0])}${String(args[1])}${String(args[2])}`;
+        case "num_eq":
+          return Number(args[0]) === Number(args[1]);
+        case "num_gt":
+          return Number(args[0]) > Number(args[1]);
+        case "num_lt":
+          return Number(args[0]) < Number(args[1]);
+        case "not":
+          return !Boolean(args[0]);
+        case "and":
+          return Boolean(args[0]) && Boolean(args[1]);
+        case "or":
+          return Boolean(args[0]) || Boolean(args[1]);
+        case "select_str":
+          return Boolean(args[0]) ? String(args[1]) : String(args[2]);
+        default:
+          throw new Error(`Unhandled op ${expr.op}`);
+      }
+    }
+    default:
+      throw new Error(`Unhandled expr kind ${expr.kind}`);
+  }
 }
 
 const APP_CATALOG = defineCatalog(
@@ -227,6 +285,98 @@ describe("@draki/i18n compile-time catalog, BCP-47, ICU, and validation", () => 
       formatIcuStatic("en", "{count, plural, other {path\\\\#}}", { count: 7 }),
       "path\\7",
     );
+    // Escaped braces wrapping ICU blocks and inside nested plural/select branches (parity with Rust).
+    assert.equal(
+      formatIcuStatic("en", "{{ {a, select, x {hi} other {lo}} }}", { a: "x" }),
+      "{ hi }",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{ {a, select, x {hi} other {lo}} }}", { a: "y" }),
+      "{ lo }",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{ {a, select, x {hi} other {lo}}}}", { a: "x" }),
+      "{ hi}",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{ {a, select, x {hi} other {lo}}}}", { a: "y" }),
+      "{ lo}",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{ {n, plural, one {# item} other {# items}} }}", { n: 1 }),
+      "{ 1 item }",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{ {n, plural, one {# item} other {# items}}}}", { n: 3 }),
+      "{ 3 items}",
+    );
+    assert.equal(
+      formatIcuStatic(
+        "en",
+        "{n, plural, one {{{ {r, select, a {A #} other {B #}} }}} other {{{ # }}}}",
+        { n: 1, r: "a" },
+      ),
+      "{ A 1 }",
+    );
+    assert.equal(
+      formatIcuStatic(
+        "en",
+        "{n, plural, one {{{ {r, select, a {A #} other {B #}} }}} other {{{ # }}}}",
+        { n: 5, r: "a" },
+      ),
+      "{ 5 }",
+    );
+    assert.equal(
+      formatIcuStatic(
+        "en",
+        "{{ {n, plural, one {{{ {r, select, a {A #} other {B #}} }}} other {{{ # }}}} }}",
+        { n: 1, r: "b" },
+      ),
+      "{ { B 1 } }",
+    );
+    assert.equal(
+      formatIcuStatic(
+        "en",
+        "{{ {n, plural, one {{{ {r, select, a {A #} other {B #}} }}} other {{{ # }}}} }}",
+        { n: 4, r: "b" },
+      ),
+      "{ { 4 } }",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{foo}} {role, select, other {close }} here}}", { role: "x" }),
+      "{foo} close } here",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{{{ {a, select, x {hi} other {lo}} }}}}", { a: "x" }),
+      "{{ hi }}",
+    );
+    assert.equal(
+      formatIcuStatic(
+        "en",
+        "{{ {a, select, x {hi} other {lo}} }} {{ {b, select, y {1} other {2}} }}",
+        { a: "x", b: "z" },
+      ),
+      "{ hi } { 2 }",
+    );
+    // Lookahead separates local `{{` from enclosing `{{` across sibling branches.
+    assert.equal(formatIcuStatic("en", "{{ {n, plural, one {a}}} other {b}}", { n: 1 }), "{ a}");
+    assert.equal(formatIcuStatic("en", "{{ {n, plural, one {a}}} other {b}}", { n: 2 }), "{ b");
+    assert.equal(
+      formatIcuStatic("en", "{{ {n, plural, one {a}}} other {open {{}} }}", { n: 1 }),
+      "{ a} }",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{ {n, plural, one {a}}} other {open {{}} }}", { n: 2 }),
+      "{ open { }",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{ {role, select, a {x}} } other {y}}", { role: "a" }),
+      "{ x} ",
+    );
+    assert.equal(
+      formatIcuStatic("en", "{{ {role, select, a {x}} } other {y}}", { role: "other" }),
+      "{ y",
+    );
     assert.deepEqual([...extractPlaceholders(APP_CATALOG.messages.en.files)].sort(), [
       "count",
       "name",
@@ -330,13 +480,25 @@ describe("@draki/i18n compile-time catalog, BCP-47, ICU, and validation", () => 
         err.message.includes("{user}"),
     );
 
+    // C1 control character (\u0085) in key segment is rejected (parity with Rust char::is_control).
+    assert.throws(
+      () => defineCatalog({ en: { "bad\u0085key": "value" } }),
+      (err: unknown) =>
+        err instanceof StaticEvalError &&
+        err.message.includes('Invalid message key segment "bad\u0085key"'),
+    );
+
     // Malformed ICU templates
+    const hugeDigits = `1${"0".repeat(349)}`;
     for (const [badTpl, expectedFragment] of [
       ["{count, plural, one {# item}}", 'must contain an "other" branch'],
       ["{role, select, admin {A}}", 'must contain an "other" branch'],
       ["Hello {unclosed", 'expected "}" or ","'],
       ["Stray } brace", 'unmatched closing brace "}"'],
+      ["{{ {a, select, x {hi} other {lo}} }", 'unmatched closing brace "}"'],
       ["{x, number, currency}", 'unsupported ICU formatter kind "number"'],
+      [`{count, plural, =${hugeDigits} {huge} other {#}}`, "invalid numeric literal"],
+      [`{count, plural, offset:${hugeDigits} other {#}}`, "invalid numeric literal"],
     ] as const) {
       assert.throws(
         () => defineCatalog({ en: { bad: badTpl } }),
@@ -381,6 +543,31 @@ describe("@draki/i18n compile-time catalog, BCP-47, ICU, and validation", () => 
     assert.match(rustCode, /I18nEngine::new\("en"\)/);
     // Ensure control chars did not emit invalid Rust `\b` / `\f` escapes (JSON escaped them as \\u0008 / \\u000c).
     assert.ok(!rustCode.includes("\\x1b"));
+
+    // Escape all 9 rustc-denied BiDi control characters and lone UTF-16 surrogates cleanly.
+    const bidi = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
+    assert.equal(
+      escapeRustStringLiteral(bidi),
+      '"\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}"',
+    );
+    assert.equal(escapeRustStringLiteral("\uD800"), '"\\u{fffd}"');
+    assert.equal(escapeRustStringLiteral("\uD800a"), '"\\u{fffd}a"');
+    assert.equal(escapeRustStringLiteral("\uDC00"), '"\\u{fffd}"');
+    assert.equal(escapeRustStringLiteral("🚀"), '"🚀"');
+    assert.equal(escapeRustStringLiteral("\uD800🚀"), '"\\u{fffd}🚀"');
+    assert.equal(escapeRustStringLiteral("\x01\x7f"), '"\\u{01}\\u{7f}"');
+
+    const bidiCatalog = defineCatalog({
+      ar: { dirLabel: `prefix${bidi}suffix` },
+    });
+    const bidiRust = emitRustCatalogBootstrap(bidiCatalog);
+    assertValidRustSyntax(bidiRust, "emitRustCatalogBootstrap BiDi", t);
+    assert.ok(
+      bidiRust.includes(
+        "\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}",
+      ),
+    );
+    assert.ok(!/[\u202a-\u202e\u2066-\u2069]/.test(bidiRust));
 
     assert.throws(
       () => emitRustCatalogBootstrap(customCatalog, { registerFnName: "Bad-Ident!" }),
@@ -533,12 +720,34 @@ describe("@draki/i18n compile-time catalog, BCP-47, ICU, and validation", () => 
           err instanceof StaticEvalError && err.message.includes("requires a numeric parameter"),
       );
       // Static folding of modulo rules and non-numeric boolean/blank static coercion.
-      const bindingSym = Symbol.for("draki.binding");
-      const getBindingJson = (expr: unknown) =>
-        JSON.stringify((expr as Record<symbol, unknown>)[bindingSym]);
-      assert.ok(getBindingJson(modI18n.t("items", { count: 21 })).includes("21 файл"));
-      assert.ok(getBindingJson(modI18n.t("items", { count: true })).includes("# items"));
-      assert.ok(getBindingJson(modI18n.t("items", { count: "   " })).includes("# items"));
+      assert.equal(
+        evalIr(extractBindingIr(modI18n.t("items", { count: 21 })), { mod_locale: "ru" }),
+        "21 файл",
+      );
+      assert.equal(
+        evalIr(extractBindingIr(modI18n.t("items", { count: 22 })), { mod_locale: "ru" }),
+        "22 файла",
+      );
+      assert.equal(
+        evalIr(extractBindingIr(modI18n.t("items", { count: 25 })), { mod_locale: "ru" }),
+        "25 файлов",
+      );
+      assert.equal(
+        evalIr(extractBindingIr(modI18n.t("items", { count: 0 })), { mod_locale: "fr" }),
+        "Aucun",
+      );
+      assert.equal(
+        evalIr(extractBindingIr(modI18n.t("items", { count: 1 })), { mod_locale: "fr" }),
+        "1 article",
+      );
+      assert.equal(
+        evalIr(extractBindingIr(modI18n.t("items", { count: true })), { mod_locale: "en" }),
+        "# items",
+      );
+      assert.equal(
+        evalIr(extractBindingIr(modI18n.t("items", { count: "   " })), { mod_locale: "en" }),
+        "# items",
+      );
       // Nested plural `#` belongs to inner `b`, not outer `a` with offset:1.
       const nestedExpr = modI18n.t("nested", { a: count, b: 1 });
       const boolSelectExpr = modI18n.t("flagSelect", { flag });
@@ -594,13 +803,36 @@ describe("@draki/i18n compile-time catalog, BCP-47, ICU, and validation", () => 
 
     const showNodes = collectNodesByTag(doc.root, "Show");
     assert.equal(showNodes.length, 1);
+    const partialShowWhen = showNodes[0]?.props.when;
+    assert.equal(partialShowWhen?.kind, "expr");
+    assert.equal(evalIr(partialShowWhen.expr, { lang: "en" }), true);
+    assert.equal(evalIr(partialShowWhen.expr, { lang: "en-US" }), true);
+    assert.equal(evalIr(partialShowWhen.expr, { lang: "ar-SA" }), true);
+    assert.equal(evalIr(partialShowWhen.expr, { lang: "zh-Hant" }), false);
+    assert.equal(evalIr(partialShowWhen.expr, { lang: "fr" }), false);
+
+    // BoolExpr passed to select must wrap through str_fmt and evaluate accurately across locales.
+    const boolSelectChild = textNodes[4]?.children[0];
+    assert.equal(boolSelectChild?.kind, "expr");
     assert.ok(
-      JSON.stringify(showNodes[0]?.props.when).includes('"^en-"'),
-      "directionOverrides: { en: 'rtl' } must include '^en-' prefix match in isRtl condition",
+      JSON.stringify(boolSelectChild.expr).includes('"str_fmt"') &&
+        JSON.stringify(boolSelectChild.expr).includes('"str_eq"'),
     );
-    // BoolExpr passed to select must wrap through str_fmt so Rust compiles cleanly.
-    const boolSelectJson = JSON.stringify(textNodes[4]?.children[0]);
-    assert.ok(boolSelectJson.includes('"str_fmt"') && boolSelectJson.includes('"str_eq"'));
+    assert.equal(evalIr(boolSelectChild.expr, { mod_locale: "en", flag: true }), "Enabled");
+    assert.equal(evalIr(boolSelectChild.expr, { mod_locale: "en", flag: false }), "Disabled");
+    assert.equal(evalIr(boolSelectChild.expr, { mod_locale: "fr", flag: true }), "Actif");
+    assert.equal(evalIr(boolSelectChild.expr, { mod_locale: "fr", flag: false }), "Inactif");
+    assert.equal(evalIr(boolSelectChild.expr, { mod_locale: "ru", flag: true }), "Вкл");
+    assert.equal(evalIr(boolSelectChild.expr, { mod_locale: "ru", flag: false }), "Выкл");
+
+    // Nested plural `#` belongs to inner `b`, not outer `a` with offset:1.
+    const nestedChild = textNodes[5]?.children[0];
+    assert.equal(nestedChild?.kind, "expr");
+    assert.equal(evalIr(nestedChild.expr, { mod_locale: "en", count: 2 }), "1 inner");
+    assert.equal(evalIr(nestedChild.expr, { mod_locale: "en", count: 5 }), "many");
+    assert.equal(evalIr(nestedChild.expr, { mod_locale: "fr", count: 2 }), "1");
+    assert.equal(evalIr(nestedChild.expr, { mod_locale: "fr", count: 5 }), "plusieurs");
+    assert.equal(evalIr(nestedChild.expr, { mod_locale: "ru", count: 2 }), "1");
 
     const buttons = collectNodesByTag(doc.root, "Button");
     assert.deepEqual(buttons[0]?.props.on_press, {
@@ -782,52 +1014,7 @@ describe("@draki/i18n TSX evaluation and Iced + GPUI Rust codegen", () => {
     assert.equal(titleChild.expr.op, "select_str");
     assert.ok(JSON.stringify(titleChild.expr).includes("Draki 工作台"));
 
-    // 2. Semantic evaluation helper over lowered IrExpr validating regional RTL, plural, and select behavior.
-    const evalIr = (
-      expr: import("@draki/core").IrExpr,
-      env: Record<string, string | number | boolean>,
-    ): string | number | boolean => {
-      switch (expr.kind) {
-        case "literal_string":
-        case "literal_number":
-        case "literal_bool":
-          return expr.value;
-        case "state":
-          return env[expr.path.join(".")]!;
-        case "op_call": {
-          const args = expr.args.map((a) => evalIr(a, env));
-          switch (expr.op) {
-            case "str_eq":
-              return String(args[0]) === String(args[1]);
-            case "str_contains":
-              return String(args[0]).includes(String(args[1]));
-            case "str_concat":
-              return String(args[0]) + String(args[1]);
-            case "str_fmt":
-              return `${String(args[0])}${String(args[1])}${String(args[2])}`;
-            case "num_eq":
-              return Number(args[0]) === Number(args[1]);
-            case "num_gt":
-              return Number(args[0]) > Number(args[1]);
-            case "num_lt":
-              return Number(args[0]) < Number(args[1]);
-            case "not":
-              return !Boolean(args[0]);
-            case "and":
-              return Boolean(args[0]) && Boolean(args[1]);
-            case "or":
-              return Boolean(args[0]) || Boolean(args[1]);
-            case "select_str":
-              return Boolean(args[0]) ? String(args[1]) : String(args[2]);
-            default:
-              throw new Error(`Unhandled op ${expr.op}`);
-          }
-        }
-        default:
-          throw new Error(`Unhandled expr kind ${expr.kind}`);
-      }
-    };
-
+    // 2. Semantic evaluation over lowered IrExpr validating regional RTL, plural, and select behavior.
     assert.equal(doc.root.tag, "Container");
     assert.equal(doc.root.data_styles?.length, 1);
     const dirRule = doc.root.data_styles?.[0];
@@ -1045,6 +1232,12 @@ describe("@draki/i18n TSX evaluation and Iced + GPUI Rust codegen", () => {
           `${label} dispatches pluginEffect("i18n", "${cmd}")`,
         );
       }
+      // Verify JSON transport via __draki_json_string prevents dynamic newline parameter smuggling.
+      assert.match(
+        rs,
+        /PluginEvent::new\(\s*"i18n",\s*"resolve",\s*format!\(\s*"\{\{\\"key\\":\{\},\\"args\\":\{\{\\"name\\":\{\},\\"count\\":\{\}\}\}\}\}",\s*super::__draki_json_string\("banner"\),\s*super::__draki_json_string\(&self\.role\),\s*3,?\s*\),?\s*\)/,
+        `${label} encodes i18n resolve args as JSON via __draki_json_string`,
+      );
     }
   });
 });
