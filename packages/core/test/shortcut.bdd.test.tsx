@@ -133,16 +133,166 @@ function assertValidRustSyntax(code: string): void {
   assert.equal(res.status, 0, `Generated Rust failed rustfmt:\n${res.stderr}`);
 }
 
-function extractMatchShortcutBody(rs: string, label: string): string {
-  const start = rs.indexOf("fn match_shortcut(");
-  assert.ok(start > 0, `${label}: missing match_shortcut`);
-  const after = rs.slice(start);
-  const nextFn = after.indexOf("\n    pub fn ", 32);
-  const nextAllow = after.indexOf("\n    #[allow(", 32);
-  const candidates = [nextFn, nextAllow].filter((i) => i > 0);
-  const end = candidates.length > 0 ? Math.min(...candidates) : after.length;
-  return after.slice(0, end);
+/**
+ * Extracts a brace-balanced Rust block starting at `signature`, skipping line/block comments,
+ * regular and raw string literals, and Rust char literals (while ignoring Rust lifetimes).
+ */
+function extractRustBlock(rs: string, signature: string, label: string): string {
+  const start = rs.indexOf(signature);
+  assert.ok(start >= 0, `${label}: missing "${signature}"`);
+  const openBrace = rs.indexOf("{", start + signature.length);
+  assert.ok(openBrace >= 0, `${label}: missing opening "{" after "${signature}"`);
+
+  const isIdentChar = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_]/.test(c);
+  let depth = 0;
+  let inString = false;
+  let rawStringHashes = -1;
+  let inLineComment = false;
+  let blockCommentDepth = 0;
+
+  for (let i = openBrace; i < rs.length; i++) {
+    const ch = rs[i]!;
+    const next = rs[i + 1];
+
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (blockCommentDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockCommentDepth++;
+        i++;
+      } else if (ch === "*" && next === "/") {
+        blockCommentDepth--;
+        i++;
+      }
+      continue;
+    }
+    if (rawStringHashes >= 0) {
+      if (ch === '"') {
+        let matched = true;
+        for (let h = 1; h <= rawStringHashes; h++) {
+          if (rs[i + h] !== "#") {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          i += rawStringHashes;
+          rawStringHashes = -1;
+        }
+      }
+      continue;
+    }
+    if (inString) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      blockCommentDepth = 1;
+      i++;
+      continue;
+    }
+    // Raw string literal: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#` (never inside an identifier).
+    if (
+      (ch === "r" && !isIdentChar(rs[i - 1])) ||
+      (ch === "b" && next === "r" && !isIdentChar(rs[i - 1]))
+    ) {
+      const rPos = ch === "b" ? i + 1 : i;
+      let j = rPos + 1;
+      while (rs[j] === "#") j++;
+      if (rs[j] === '"') {
+        rawStringHashes = j - (rPos + 1);
+        i = j;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    // Rust char literal (`'{'`, `'}'`, `'"'`, `'\\'`, `'\''`, `'\u{7b}'`), distinguishing from lifetimes (`'a`, `'static`).
+    if (ch === "'") {
+      if (next === "\\") {
+        let j = i + 2;
+        if (j < rs.length) j++;
+        while (j < rs.length && rs[j] !== "'") j++;
+        if (j < rs.length) {
+          i = j;
+          continue;
+        }
+      } else if (next !== undefined && next !== "'" && rs[i + 2] === "'") {
+        i += 2;
+        continue;
+      }
+    }
+
+    if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        return rs.slice(start, i + 1);
+      }
+    }
+  }
+  assert.fail(`${label}: unbalanced braces while extracting "${signature}"`);
 }
+
+function buildSingleShortcutTree(shortcutSpec: string): AppIrTree {
+  const ir = runWithEvalContext({}, (ctx) => {
+    const [triggered, setTriggered] = useUiState(false, "triggered");
+    useShortcut(shortcutSpec, setTriggered(true));
+    return {
+      version: 1 as const,
+      kind: "page" as const,
+      source: "app/page.tsx",
+      local_states: ctx.localStates.decls,
+      shortcuts: ctx.localStates.shortcuts,
+      root: validateAndLowerNode(<Text>{triggered.select("yes", "no")}</Text>),
+    };
+  });
+  return {
+    appDir: "/tmp/draki-shortcut-single/app",
+    layouts: [],
+    parallelSlots: [],
+    pages: [
+      {
+        segments: [],
+        tsxPath: "app/page.tsx",
+        variantName: "Home",
+        moduleName: "page_home",
+        appMsgVariant: "PageHome",
+        viewFnName: "view_page_home",
+        params: [],
+        layoutIndices: [],
+        ir,
+      },
+    ],
+  };
+}
+
+const INVALID_SHORTCUT_PATTERNS: Readonly<Record<string, RegExp>> = {
+  "": /non-empty shortcut string/,
+  "Ctrl+Shift": /non-modifier main key/,
+  "Ctrl+Control+A": /duplicate or conflicting modifier/,
+  "CmdOrCtrl+Cmd+K": /duplicate or conflicting modifier/,
+  "CmdOrCtrl+Ctrl+K": /duplicate or conflicting modifier/,
+  "Ctrl+A+B": /multiple main keys/,
+  "Ctrl+A+Shift": /must appear before the main key/,
+  "Ctrl++A": /empty token/,
+  "Ctrl+UnknownKey": /unrecognized modifier or key/,
+};
 
 function buildShortcutDemoTree(): AppIrTree {
   const layoutIr = runWithEvalContext({}, (ctx) => {
@@ -320,12 +470,17 @@ function buildZeroShortcutTree(): AppIrTree {
 
 interface CodegenWorld {
   parsedSpec?: ParsedShortcutSpec;
+  targetPlatformRows: Array<{ platform: string; expected: string }>;
+  singleIcedRs?: string;
+  singleGpuiRs?: string;
   invalidInputs: string[];
   parseErrors: Array<{ input: string; err: unknown }>;
   shortcutTree?: AppIrTree;
   emptyTree?: AppIrTree;
   icedShortcutRs?: string;
   gpuiShortcutRs?: string;
+  icedDevtoolsRs?: string;
+  gpuiDevtoolsRs?: string;
   icedEmptyRs?: string;
   gpuiEmptyRs?: string;
 }
@@ -351,7 +506,11 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
 
   for (const scenario of codegenScenarios) {
     test(`Scenario: ${scenario.name}`, () => {
-      const world: CodegenWorld = { invalidInputs: [], parseErrors: [] };
+      const world: CodegenWorld = {
+        targetPlatformRows: [],
+        invalidInputs: [],
+        parseErrors: [],
+      };
 
       for (const step of scenario.steps) {
         const text = step.text;
@@ -363,19 +522,53 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
         }
 
         if (text === "resolved for target platforms:") {
-          assert.ok(world.parsedSpec);
-          assert.ok(step.table.length >= 2);
+          assert.ok(world.parsedSpec, "declarative shortcut must be parsed before platform resolution");
+          world.targetPlatformRows = step.table.slice(1).map((row) => ({
+            platform: row[0]!,
+            expected: row[1]!,
+          }));
+          assert.deepEqual(
+            world.targetPlatformRows.map((r) => r.platform),
+            ["macos", "linux", "windows"],
+          );
+          const singleTree = buildSingleShortcutTree(world.parsedSpec.raw);
+          world.singleIcedRs = formatRustCode(
+            generateAppRouterRs(singleTree, "/tmp/draki-shortcut-single/src", { devtools: false }),
+          );
+          world.singleGpuiRs = formatRustCode(
+            generateGpuiAppRs(singleTree, "/tmp/draki-shortcut-single/src", { devtools: false }),
+          );
           continue;
         }
 
         if (text === "the TypeScript IR keeps cmd_or_ctrl unresolved for target-portable codegen") {
-          assert.ok(world.parsedSpec);
-          assert.equal(world.parsedSpec.cmd_or_ctrl, true);
-          assert.equal(world.parsedSpec.ctrl, false);
-          assert.equal(world.parsedSpec.meta, false);
-          assert.equal(world.parsedSpec.shift, true);
-          assert.equal(world.parsedSpec.key, "KeyK");
-          assert.equal(formatCanonicalShortcut(world.parsedSpec), "CmdOrCtrl+Shift+KeyK");
+          const spec = world.parsedSpec;
+          assert.ok(spec);
+          assert.equal(spec.cmd_or_ctrl, true);
+          assert.equal(spec.ctrl, false);
+          assert.equal(spec.meta, false);
+          assert.equal(spec.shift, true);
+          assert.equal(spec.key, "KeyK");
+          assert.equal(formatCanonicalShortcut(spec), "CmdOrCtrl+Shift+KeyK");
+          for (const [label, rs] of [
+            ["iced", world.singleIcedRs!],
+            ["gpui", world.singleGpuiRs!],
+          ] as const) {
+            assertValidRustSyntax(rs);
+            const matchBody = extractRustBlock(rs, "fn match_shortcut(", label);
+            assert.match(
+              matchBody,
+              new RegExp(
+                `ShortcutBinding::new\\(\\s*draki_runtime::shortcut::ShortcutModifiers::SHIFT,\\s*true,\\s*draki_runtime::shortcut::KeyCode::${spec.key},\\s*false,\\s*false,?\\s*\\)`,
+              ),
+              `${label}: codegen must emit cmd_or_ctrl = true without baking host META/CONTROL`,
+            );
+            assert.ok(
+              !matchBody.includes("ShortcutModifiers::META") &&
+                !matchBody.includes("ShortcutModifiers::CONTROL"),
+              `${label}: CmdOrCtrl codegen must not bake concrete META or CONTROL modifiers`,
+            );
+          }
           continue;
         }
 
@@ -383,7 +576,23 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
           text ===
           "Rust ShortcutBinding resolves each target platform identically to Shortcut::parse_for_platform"
         ) {
-          // Cross-checked directly in crates/draki-runtime/tests/bdd_shortcuts.rs.
+          const spec = world.parsedSpec;
+          assert.ok(spec, "declarative shortcut must be parsed before checking platform rows");
+          assert.ok(world.targetPlatformRows.length >= 2, "expected at least 2 target platform rows");
+          for (const { platform, expected } of world.targetPlatformRows) {
+            const parsedExpected = parseShortcutString(expected);
+            assert.equal(parsedExpected.cmd_or_ctrl, false);
+            assert.equal(parsedExpected.shift, spec.shift);
+            assert.equal(parsedExpected.alt, spec.alt);
+            assert.equal(parsedExpected.key, spec.key);
+            if (platform === "macos") {
+              assert.equal(parsedExpected.meta, spec.meta || spec.cmd_or_ctrl);
+              assert.equal(parsedExpected.ctrl, spec.ctrl);
+            } else {
+              assert.equal(parsedExpected.ctrl, spec.ctrl || spec.cmd_or_ctrl);
+              assert.equal(parsedExpected.meta, spec.meta);
+            }
+          }
           continue;
         }
 
@@ -410,9 +619,11 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
         ) {
           assert.ok(world.parseErrors.length > 0);
           for (const { input, err } of world.parseErrors) {
+            const pattern = INVALID_SHORTCUT_PATTERNS[input];
+            assert.ok(pattern, `missing expected diagnostic regex for invalid input "${input}"`);
             assert.ok(
-              err instanceof StaticEvalError,
-              `expected StaticEvalError for "${input}", got ${String(err)}`,
+              err instanceof StaticEvalError && pattern.test(err.message),
+              `expected StaticEvalError matching ${pattern} for "${input}", got ${String(err)}`,
             );
             const expectedPattern = INVALID_SHORTCUT_PATTERNS[input];
             assert.ok(
@@ -457,6 +668,16 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
                 devtools: false,
               }),
             );
+            world.icedDevtoolsRs = formatRustCode(
+              generateAppRouterRs(world.shortcutTree, "/tmp/draki-shortcut-bdd/src", {
+                devtools: true,
+              }),
+            );
+            world.gpuiDevtoolsRs = formatRustCode(
+              generateGpuiAppRs(world.shortcutTree, "/tmp/draki-shortcut-bdd/src", {
+                devtools: true,
+              }),
+            );
           }
           if (world.emptyTree) {
             world.icedEmptyRs = formatRustCode(
@@ -477,6 +698,40 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
           assert.ok(world.icedShortcutRs && world.gpuiShortcutRs);
           assertValidRustSyntax(world.icedShortcutRs);
           assertValidRustSyntax(world.gpuiShortcutRs);
+          assertValidRustSyntax(world.icedDevtoolsRs!);
+          assertValidRustSyntax(world.gpuiDevtoolsRs!);
+
+          const icedDevtoolsUpdate = extractRustBlock(
+            world.icedDevtoolsRs!,
+            "pub fn update(&mut self, message: AppMessage)",
+            "iced devtools App::update",
+          );
+          assert.ok(
+            icedDevtoolsUpdate.includes("AppMessage::ShortcutKey(") &&
+              icedDevtoolsUpdate.includes("self.handle_shortcut_key(") &&
+              icedDevtoolsUpdate.includes("AppMessage::ShortcutFocusResolved("),
+            "devtools: true Iced update() must preserve ShortcutKey, handle_shortcut_key, and ShortcutFocusResolved",
+          );
+
+          const gpuiDevtoolsIntercept = extractRustBlock(
+            world.gpuiDevtoolsRs!,
+            "cx.intercept_keystrokes(",
+            "gpui devtools intercept_keystrokes",
+          );
+          const gpuiDevtoolsRender = extractRustBlock(
+            world.gpuiDevtoolsRs!,
+            "fn render(",
+            "gpui devtools render",
+          );
+          assert.ok(
+            gpuiDevtoolsIntercept.includes("app.state.match_shortcut("),
+            "devtools: true GPUI intercept_keystrokes must dispatch through app.state.match_shortcut(",
+          );
+          assert.ok(
+            gpuiDevtoolsRender.includes(".track_focus(&self.shortcut_focus)") &&
+              gpuiDevtoolsRender.includes(".capture_key_up("),
+            "devtools: true GPUI render() must preserve shortcut_focus tracking and capture_key_up",
+          );
           continue;
         }
 
@@ -488,13 +743,34 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
             ["iced", world.icedShortcutRs!],
             ["gpui", world.gpuiShortcutRs!],
           ] as const) {
-            const matchSlice = extractMatchShortcutBody(rs, label);
-            const pageKeyKIdx = matchSlice.indexOf("KeyCode::KeyK");
-            const slotIdx = matchSlice.indexOf("match_slot_panel_shortcut(");
-            const layoutIdx = matchSlice.indexOf("self.match_layout_root_shortcut(");
+            const matchSlice = extractRustBlock(rs, "fn match_shortcut(", label);
+            const homeArm = extractRustBlock(
+              matchSlice,
+              "PageState::Home(state) =>",
+              `${label} Home arm`,
+            );
+            const pageKeyKIdx = homeArm.indexOf("KeyCode::KeyK");
+            const slotIdx = homeArm.indexOf("match_slot_panel_shortcut(");
+            const layoutIdx = homeArm.indexOf("self.match_layout_root_shortcut(");
             assert.ok(
               pageKeyKIdx > 0 && slotIdx > pageKeyKIdx && layoutIdx > slotIdx,
-              `${label}: expected page -> slot -> layout order (page=${pageKeyKIdx}, slot=${slotIdx}, layout=${layoutIdx})`,
+              `${label}: expected Home arm page -> slot -> layout order (page=${pageKeyKIdx}, slot=${slotIdx}, layout=${layoutIdx})`,
+            );
+
+            const settingsArm = extractRustBlock(
+              matchSlice,
+              "PageState::Settings =>",
+              `${label} Settings arm`,
+            );
+            assert.ok(
+              !settingsArm.includes("KeyCode::KeyK") && !settingsArm.includes("PageHome"),
+              `${label}: PageState::Settings arm must remain isolated from Home shortcuts`,
+            );
+            const settingsSlotIdx = settingsArm.indexOf("match_slot_panel_shortcut(");
+            const settingsLayoutIdx = settingsArm.indexOf("self.match_layout_root_shortcut(");
+            assert.ok(
+              settingsSlotIdx > 0 && settingsLayoutIdx > settingsSlotIdx,
+              `${label}: PageState::Settings arm must delegate slot -> layout (slot=${settingsSlotIdx}, layout=${settingsLayoutIdx})`,
             );
           }
           continue;
@@ -508,42 +784,108 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
             ["iced", world.icedShortcutRs!],
             ["gpui", world.gpuiShortcutRs!],
           ] as const) {
-            const matchSlice = extractMatchShortcutBody(rs, label);
-            const modalIdx = matchSlice.indexOf("state.modal_open");
-            const clearErrIdx = matchSlice.indexOf("RouterMessage::ClearError");
-            const queryIdx = matchSlice.indexOf("state.query");
+            const matchSlice = extractRustBlock(rs, "fn match_shortcut(", label);
+            const homeArm = extractRustBlock(matchSlice, "PageState::Home(state) =>", `${label} Home arm`);
+            const modalMatch = homeArm.match(
+              /ShortcutBinding::new\(\s*draki_runtime::shortcut::ShortcutModifiers::NONE,\s*false,\s*draki_runtime::shortcut::KeyCode::Escape,\s*true,\s*false,?\s*\)\s*\.matches_event\(event,\s*input_focused\)\s*&&\s*\(state\.modal_open\)\s*\{\s*return Some\(AppMessage::PageHome\(page_home::Message::SetModalOpen\)\);/,
+            );
+            const clearErrMatch = homeArm.match(
+              /ShortcutBinding::new\(\s*draki_runtime::shortcut::ShortcutModifiers::NONE,\s*false,\s*draki_runtime::shortcut::KeyCode::Escape,\s*false,\s*false,?\s*\)\s*\.matches_event\(event,\s*input_focused\)\s*&&\s*\(router\.error\(\)\.is_some\(\)\)\s*\{\s*return Some\(AppMessage::Router\(RouterMessage::ClearError\)\);/,
+            );
+            const clearQueryMatch = homeArm.match(
+              /ShortcutBinding::new\(\s*draki_runtime::shortcut::ShortcutModifiers::NONE,\s*false,\s*draki_runtime::shortcut::KeyCode::Escape,\s*false,\s*false,?\s*\)\s*\.matches_event\(event,\s*input_focused\)\s*&&\s*\(draki_ops::not\(draki_ops::str_is_empty\(&state\.query\)\)\)\s*\{\s*return Some\(AppMessage::PageHome\(page_home::Message::ClearQuery\)\);/,
+            );
+            assert.ok(modalMatch?.index !== undefined, `${label}: missing allowInInput Escape modal guard`);
+            assert.ok(clearErrMatch?.index !== undefined, `${label}: missing route.hasError Escape clearError guard`);
+            assert.ok(clearQueryMatch?.index !== undefined, `${label}: missing !query.isEmpty() Escape clearQuery guard`);
             assert.ok(
-              modalIdx > 0 && clearErrIdx > modalIdx && queryIdx > clearErrIdx,
-              `${label}: expected LIFO Escape order (modal_open=${modalIdx}, ClearError=${clearErrIdx}, query=${queryIdx})`,
+              modalMatch.index < clearErrMatch.index && clearErrMatch.index < clearQueryMatch.index,
+              `${label}: expected LIFO Escape order (modal=${modalMatch.index}, clearError=${clearErrMatch.index}, clearQuery=${clearQueryMatch.index})`,
             );
           }
           continue;
         }
 
-        if (
-          text ===
-          "Iced emits non-short-circuiting is_focused focus probes chained to ShortcutFocusComplete"
-        ) {
+        if (text === "Iced emits live focusable::count focus probes routed to ShortcutFocusResolved") {
           const rs = world.icedShortcutRs!;
-          assert.ok(rs.includes("iced::widget::operation::is_focused"));
-          assert.ok(rs.includes("ShortcutFocusProbe"));
-          assert.match(
-            rs,
-            /probes\.chain\(\s*iced::Task::done\(\s*AppMessage::ShortcutFocusComplete\(\s*probe_id\s*,?\s*\)\s*,?\s*\)\s*,?\s*\)/,
+          const handleKeyBlock = extractRustBlock(rs, "fn handle_shortcut_key(", "iced handle_shortcut_key");
+          assert.ok(
+            handleKeyBlock.includes("iced::advanced::widget::operation::focusable::count()"),
+            "Iced must probe live focusable widgets via focusable::count()",
+          );
+          assert.ok(
+            handleKeyBlock.includes("iced::advanced::widget::operation::scope("),
+            "Iced multi-window focus probe must be scoped to the active window root",
+          );
+          assert.ok(
+            handleKeyBlock.includes("AppMessage::ShortcutFocusResolved("),
+            "Iced focus probe must resolve into AppMessage::ShortcutFocusResolved",
+          );
+          assert.ok(
+            !rs.includes("ShortcutFocusComplete("),
+            "Iced must not emit deprecated ShortcutFocusComplete probe path",
           );
           continue;
         }
 
         if (
           text ===
-          "GPUI emits InputHost begin_frame, has_focused_input, intercept_keystrokes, stop_propagation, and prevent_default"
+          "GPUI emits InputHost begin_frame/end_frame, has_focused_input, intercept_keystrokes, held_shortcut_keys repeat tracking, stop_propagation, and prevent_default"
         ) {
           const rs = world.gpuiShortcutRs!;
-          assert.ok(rs.includes("self.inputs.begin_frame();"));
-          assert.ok(rs.includes("app.inputs.has_focused_input(window, cx)"));
-          assert.ok(rs.includes("cx.intercept_keystrokes("));
-          assert.ok(rs.includes("cx.stop_propagation();"));
-          assert.ok(rs.includes("window.prevent_default();"));
+
+          const renderBlock = extractRustBlock(rs, "fn render(", "gpui render");
+          const beginIdx = renderBlock.indexOf("self.inputs.begin_frame();");
+          const pageMatchIdx = renderBlock.indexOf("match &self.state.page");
+          const endIdx = renderBlock.indexOf("self.inputs.end_frame();");
+          assert.ok(
+            beginIdx > 0 && pageMatchIdx > beginIdx && endIdx > pageMatchIdx,
+            `gpui render(): expected begin_frame -> match &self.state.page -> end_frame (begin=${beginIdx}, page=${pageMatchIdx}, end=${endIdx})`,
+          );
+          const keyUpBlock = extractRustBlock(renderBlock, ".capture_key_up(", "gpui capture_key_up");
+          assert.match(
+            keyUpBlock,
+            /held_shortcut_keys\s*\.remove\(/,
+            "gpui render(): capture_key_up must clear released key from held_shortcut_keys",
+          );
+
+          const interceptBlock = extractRustBlock(
+            rs,
+            "cx.intercept_keystrokes(",
+            "gpui intercept_keystrokes",
+          );
+          assert.ok(
+            interceptBlock.includes("window.window_handle().window_id() != __shortcut_window_id"),
+            "gpui intercept_keystrokes must filter events to the owning window_id",
+          );
+          assert.ok(
+            interceptBlock.includes("keystroke_to_shortcut_event(&ev.keystroke, false)"),
+            "gpui intercept_keystrokes must convert keystrokes via keystroke_to_shortcut_event",
+          );
+          const insertIdx = interceptBlock.search(/held_shortcut_keys\s*\.insert\(/);
+          const repeatIdx = interceptBlock.indexOf("key_event.repeat = is_repeat;");
+          const focusIdx = interceptBlock.indexOf("app.inputs.has_focused_input(window, cx)");
+          const matchIdx = interceptBlock.indexOf("app.state.match_shortcut(key_event, input_focused)");
+          assert.ok(
+            insertIdx > 0 && repeatIdx > insertIdx && focusIdx > repeatIdx && matchIdx > focusIdx,
+            `gpui intercept_keystrokes: expected insert -> repeat -> has_focused_input -> match_shortcut order (insert=${insertIdx}, repeat=${repeatIdx}, focus=${focusIdx}, match=${matchIdx})`,
+          );
+
+          const matchedStart = interceptBlock.indexOf("if let Some(msg) = matched");
+          assert.ok(matchedStart > 0, "gpui intercept_keystrokes: missing matched dispatch branch");
+          const beforeMatched = interceptBlock.slice(0, matchedStart);
+          assert.ok(
+            !beforeMatched.includes("stop_propagation") && !beforeMatched.includes("prevent_default"),
+            "gpui intercept_keystrokes must not stop propagation or prevent default before a shortcut matches",
+          );
+          const matchedBlock = extractRustBlock(
+            interceptBlock,
+            "if let Some(msg) = matched",
+            "gpui matched branch",
+          );
+          assert.ok(matchedBlock.includes("cx.stop_propagation();"));
+          assert.ok(matchedBlock.includes("window.prevent_default();"));
+          assert.ok(matchedBlock.includes("app.dispatch(msg, window, cx);"));
           continue;
         }
 
@@ -555,11 +897,14 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
             ["iced", world.icedShortcutRs!],
             ["gpui", world.gpuiShortcutRs!],
           ] as const) {
-            const matchIdx = rs.indexOf("fn match_shortcut(");
-            const matchSlice = rs.slice(matchIdx, matchIdx + 500);
+            const matchSlice = extractRustBlock(rs, "fn match_shortcut(", label);
             assert.ok(
               matchSlice.includes("if router.current_route::<Route>().is_some()"),
               `${label}: match_shortcut must guard active page matching on unmatched 404 routes`,
+            );
+            assert.ok(
+              matchSlice.includes("self.match_not_found_shortcut(event, input_focused)"),
+              `${label}: match_shortcut must delegate unmatched 404 routes to match_not_found_shortcut`,
             );
           }
           continue;
@@ -569,14 +914,28 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
           text ===
           "the zero-shortcut apps omit match_shortcut, ShortcutKeyEvent, and intercept_keystrokes completely"
         ) {
+          const forbiddenTokens = [
+            "match_shortcut",
+            "ShortcutKeyEvent",
+            "ShortcutKey(",
+            "ShortcutFocusResolved",
+            "DRAKI_DECLARED_SHORTCUTS",
+            "intercept_keystrokes",
+            "held_shortcut_keys",
+            "_shortcut_sub",
+            "keystroke_to_shortcut_event",
+          ] as const;
           for (const [label, rs] of [
             ["iced", world.icedEmptyRs!],
             ["gpui", world.gpuiEmptyRs!],
           ] as const) {
             assertValidRustSyntax(rs);
-            assert.ok(!rs.includes("match_shortcut"), `${label}: zero-shortcut app leaked match_shortcut`);
-            assert.ok(!rs.includes("ShortcutKeyEvent"), `${label}: zero-shortcut app leaked ShortcutKeyEvent`);
-            assert.ok(!rs.includes("intercept_keystrokes"), `${label}: zero-shortcut app leaked intercept_keystrokes`);
+            for (const token of forbiddenTokens) {
+              assert.ok(
+                !rs.includes(token),
+                `${label}: zero-shortcut app leaked "${token}"`,
+              );
+            }
           }
           continue;
         }

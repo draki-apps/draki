@@ -175,12 +175,7 @@ struct InputRecord<E, S> {
 }
 
 impl<E, S> InputRecord<E, S> {
-    fn compute_prop_diff(
-        &mut self,
-        value: &str,
-        placeholder: &str,
-        masked: bool,
-    ) -> InputPropDiff {
+    fn compute_prop_diff(&mut self, value: &str, placeholder: &str, masked: bool) -> InputPropDiff {
         let value_changed = { self.sync.borrow_mut().take_programmatic_sync(value) };
         let placeholder_changed = if self.last_placeholder != placeholder {
             self.last_placeholder.clear();
@@ -264,12 +259,32 @@ impl<I, T, S> KeyedInputStore<I, T, S> {
         if self.frame_tracking {
             self.touched_inputs.insert(key.to_string());
         }
+        if let Some(entry) = self.inputs.get_mut(key) {
+            entry.last_seen_frame = self.frame_seq;
+        }
     }
 
     fn mark_textarea_touched(&mut self, key: &str) {
         if self.frame_tracking {
             self.touched_textareas.insert(key.to_string());
         }
+        if let Some(entry) = self.textareas.get_mut(key) {
+            entry.last_seen_frame = self.frame_seq;
+        }
+    }
+
+    fn has_focused_entry(
+        &self,
+        is_input_focused: impl Fn(&I) -> bool,
+        is_textarea_focused: impl Fn(&T) -> bool,
+    ) -> bool {
+        let active_frame = self.frame_seq;
+        self.inputs
+            .values()
+            .any(|entry| entry.last_seen_frame == active_frame && is_input_focused(&entry.entity))
+            || self.textareas.values().any(|entry| {
+                entry.last_seen_frame == active_frame && is_textarea_focused(&entry.entity)
+            })
     }
 
     fn remove(&mut self, key: &str) -> bool {
@@ -345,23 +360,47 @@ impl fmt::Debug for InputHost {
     }
 }
 
+/// Returns `true` if `ctx` belongs to a `gpui-component` / `gpui-base` text-entry surface
+/// (`Input`, `Textarea`, `Editor`, `NumberInput`, `TimeField`).
+fn is_text_input_context(ctx: &gpui::KeyContext) -> bool {
+    ctx.contains("Input") || ctx.contains("NumberInput") || ctx.contains("TimeField")
+}
+
+/// Checks whether the currently focused element in `window` sits inside a non-`InputHost`
+/// GPUI text input context (such as dialogs, sheets, search panels, or the GPUI Inspector's
+/// `Editor` fields) without requiring `&mut App` or panicking when `gpui_component::Root` is absent.
+///
+/// Checking `focused.is_rendered(window)` before calling `window.context_stack()` also guards
+/// against pre-first-draw dispatch trees (where `nodes[0]` does not yet exist) and unmounted
+/// focus handles falling back to the root node context.
+fn has_focused_text_context(window: &Window, cx: &gpui::App) -> bool {
+    let Some(focused) = window.focused(cx) else {
+        return false;
+    };
+    if !focused.is_rendered(window) {
+        return false;
+    }
+    window.context_stack().iter().any(is_text_input_context)
+}
+
 impl InputHost {
     /// Creates an empty [`InputHost`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns `true` if any mounted single-line input or multi-line textarea currently holds focus.
+    /// Returns `true` if any mounted `InputHost` input/textarea or any other GPUI text input
+    /// surface (dialogs, sheets, Inspector editors, `NumberInput`, `TimeField`) currently holds focus.
+    ///
+    /// Uses `window.context_stack()` alongside `self.store` rather than
+    /// `gpui_component::WindowExt::has_focused_input`, because `WindowExt` requires `(&mut Window, &mut App)`
+    /// and panics if `gpui_component::Root` is not mounted in the window.
     pub fn has_focused_input(&self, window: &Window, cx: &gpui::App) -> bool {
         use gpui::Focusable as _;
-        let active_frame = self.store.frame_seq;
-        self.store.inputs.values().any(|entry| {
-            entry.last_seen_frame == active_frame
-                && entry.entity.read(cx).focus_handle(cx).is_focused(window)
-        }) || self.store.textareas.values().any(|entry| {
-            entry.last_seen_frame == active_frame
-                && entry.entity.read(cx).focus_handle(cx).is_focused(window)
-        })
+        self.store.has_focused_entry(
+            |entity| entity.read(cx).focus_handle(cx).is_focused(window),
+            |entity| entity.read(cx).focus_handle(cx).is_focused(window),
+        ) || has_focused_text_context(window, cx)
     }
 
     /// Returns the total number of cached input and textarea entities.
@@ -692,7 +731,11 @@ mod tests {
                 masked: true,
             }
         );
-        assert!(!input.compute_prop_diff("secret", "New placeholder", false).any());
+        assert!(
+            !input
+                .compute_prop_diff("secret", "New placeholder", false)
+                .any()
+        );
 
         let val_only = input.compute_prop_diff("updated", "New placeholder", false);
         assert!(val_only.any());
@@ -834,5 +877,240 @@ mod tests {
         assert!(store.is_empty());
         assert_eq!(drops.get(), 9);
         assert_eq!(store.end_frame(), 0);
+    }
+
+    #[test]
+    fn frame_seq_filters_stale_entries_before_end_frame_and_prunes_unmounted_entries() {
+        struct Probe {
+            focused: Rc<Cell<bool>>,
+            drops: Rc<Cell<usize>>,
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let mut store = KeyedInputStore::<Probe, Probe, ()>::default();
+
+        let search_focused = Rc::new(Cell::new(false));
+        let notes_focused = Rc::new(Cell::new(false));
+        let dialog_focused = Rc::new(Cell::new(false));
+
+        let insert_input =
+            |store: &mut KeyedInputStore<Probe, Probe, ()>, key: &str, focused: &Rc<Cell<bool>>| {
+                store.mark_input_touched(key);
+                store.inputs.insert(
+                    key.to_string(),
+                    InputRecord {
+                        entity: Probe {
+                            focused: Rc::clone(focused),
+                            drops: Rc::clone(&drops),
+                        },
+                        sync: Rc::new(RefCell::new(SyncTracker::new(""))),
+                        last_seen_frame: store.frame_seq,
+                        last_placeholder: String::new(),
+                        last_masked: false,
+                        callbacks: Rc::new(CallbackSlot::new(())),
+                        _subscription: (),
+                    },
+                );
+            };
+        let insert_textarea =
+            |store: &mut KeyedInputStore<Probe, Probe, ()>, key: &str, focused: &Rc<Cell<bool>>| {
+                store.mark_textarea_touched(key);
+                store.textareas.insert(
+                    key.to_string(),
+                    TextareaRecord {
+                        entity: Probe {
+                            focused: Rc::clone(focused),
+                            drops: Rc::clone(&drops),
+                        },
+                        sync: Rc::new(RefCell::new(SyncTracker::new(""))),
+                        last_seen_frame: store.frame_seq,
+                        last_placeholder: String::new(),
+                        callbacks: Rc::new(CallbackSlot::new(())),
+                        _subscription: (),
+                    },
+                );
+            };
+
+        // Frame 0: both entries belong to active frame_seq == 0.
+        assert_eq!(store.frame_seq, 0);
+        insert_input(&mut store, "search", &search_focused);
+        insert_textarea(&mut store, "notes", &notes_focused);
+        assert_eq!(store.inputs["search"].last_seen_frame, 0);
+        assert_eq!(store.textareas["notes"].last_seen_frame, 0);
+
+        assert!(!store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        search_focused.set(true);
+        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        search_focused.set(false);
+        notes_focused.set(true);
+        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+
+        // Frame 1 begins: untouched entries remain cached until end_frame() but are immediately
+        // excluded by last_seen_frame != frame_seq.
+        store.begin_frame();
+        assert_eq!(store.frame_seq, 1);
+        assert_eq!(store.len(), 2);
+        assert!(!store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+
+        // Re-touching "search" advances its last_seen_frame to 1 while "notes" stays stale at 0.
+        store.mark_input_touched("search");
+        assert_eq!(store.inputs["search"].last_seen_frame, 1);
+        assert_eq!(store.textareas["notes"].last_seen_frame, 0);
+        assert!(!store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+
+        search_focused.set(true);
+        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        search_focused.set(false);
+
+        // Newly inserted entries in frame 1 immediately receive last_seen_frame == 1.
+        insert_textarea(&mut store, "dialog/body", &dialog_focused);
+        assert_eq!(store.textareas["dialog/body"].last_seen_frame, 1);
+        dialog_focused.set(true);
+        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+
+        // Completing frame 1 prunes only unmounted "notes" and preserves active entries.
+        assert_eq!(store.end_frame(), 1);
+        assert_eq!(drops.get(), 1);
+        assert_eq!(store.len(), 2);
+        assert!(!store.textareas.contains_key("notes"));
+        assert!(store.inputs.contains_key("search"));
+        assert!(store.textareas.contains_key("dialog/body"));
+        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+
+        // Verify frame_seq wrapping across u64::MAX -> 0 preserves focus tracking and pruning.
+        store.frame_seq = u64::MAX;
+        store.begin_frame();
+        assert_eq!(store.frame_seq, 0);
+        assert!(!store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        store.mark_textarea_touched("dialog/body");
+        assert_eq!(store.textareas["dialog/body"].last_seen_frame, 0);
+        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert_eq!(store.end_frame(), 1);
+        assert_eq!(drops.get(), 2);
+        assert!(!store.inputs.contains_key("search"));
+        assert!(store.textareas.contains_key("dialog/body"));
+    }
+
+    #[test]
+    fn consecutive_begin_frame_without_end_frame_tracks_remounts_and_excludes_unmounted_focus() {
+        let mut store = KeyedInputStore::<Rc<Cell<bool>>, Rc<Cell<bool>>, ()>::default();
+        let search_focused = Rc::new(Cell::new(true));
+        let editor_focused = Rc::new(Cell::new(true));
+
+        let insert_input = |store: &mut KeyedInputStore<Rc<Cell<bool>>, Rc<Cell<bool>>, ()>,
+                            key: &str,
+                            focused: &Rc<Cell<bool>>| {
+            store.mark_input_touched(key);
+            store.inputs.insert(
+                key.to_string(),
+                InputRecord {
+                    entity: Rc::clone(focused),
+                    sync: Rc::new(RefCell::new(SyncTracker::new(""))),
+                    last_seen_frame: store.frame_seq,
+                    last_placeholder: String::new(),
+                    last_masked: false,
+                    callbacks: Rc::new(CallbackSlot::new(())),
+                    _subscription: (),
+                },
+            );
+        };
+        let insert_textarea = |store: &mut KeyedInputStore<Rc<Cell<bool>>, Rc<Cell<bool>>, ()>,
+                               key: &str,
+                               focused: &Rc<Cell<bool>>| {
+            store.mark_textarea_touched(key);
+            store.textareas.insert(
+                key.to_string(),
+                TextareaRecord {
+                    entity: Rc::clone(focused),
+                    sync: Rc::new(RefCell::new(SyncTracker::new(""))),
+                    last_seen_frame: store.frame_seq,
+                    last_placeholder: String::new(),
+                    callbacks: Rc::new(CallbackSlot::new(())),
+                    _subscription: (),
+                },
+            );
+        };
+
+        // Frame 1: mount both inputs, omit end_frame() (e.g. interrupted render pass).
+        store.begin_frame();
+        assert_eq!(store.frame_seq, 1);
+        insert_input(&mut store, "search", &search_focused);
+        insert_textarea(&mut store, "editor", &editor_focused);
+        assert!(store.has_focused_entry(|f| f.get(), |f| f.get()));
+
+        // Frame 2 begins without a prior end_frame(): both prior entries remain cached but must
+        // not report focus until re-touched in frame 2.
+        store.begin_frame();
+        assert_eq!(store.frame_seq, 2);
+        assert_eq!(store.len(), 2);
+        assert!(!store.has_focused_entry(|f| f.get(), |f| f.get()));
+
+        // Re-touch only "editor" (leaving "search" unmounted even though its probe says focused).
+        store.mark_textarea_touched("editor");
+        assert_eq!(store.inputs["search"].last_seen_frame, 1);
+        assert_eq!(store.textareas["editor"].last_seen_frame, 2);
+        assert!(store.has_focused_entry(|f| f.get(), |f| f.get()));
+
+        editor_focused.set(false);
+        assert!(!store.has_focused_entry(|f| f.get(), |f| f.get()));
+
+        // Frame 3 begins (still without end_frame()): "search" remounts while "editor" unmounts.
+        store.begin_frame();
+        assert_eq!(store.frame_seq, 3);
+        assert!(!store.has_focused_entry(|f| f.get(), |f| f.get()));
+        store.mark_input_touched("search");
+        assert_eq!(store.inputs["search"].last_seen_frame, 3);
+        assert_eq!(store.textareas["editor"].last_seen_frame, 2);
+        assert!(store.has_focused_entry(|f| f.get(), |f| f.get()));
+
+        // Now end_frame() sweeps "editor" and keeps only frame-3's remounted "search".
+        assert_eq!(store.end_frame(), 1);
+        assert_eq!(store.len(), 1);
+        assert!(store.inputs.contains_key("search"));
+        assert!(!store.textareas.contains_key("editor"));
+        assert!(store.has_focused_entry(|f| f.get(), |f| f.get()));
+    }
+
+    #[test]
+    fn text_input_context_detection_matches_input_surfaces_and_ignores_containers() {
+        for raw in [
+            "Input",
+            "Input mode=editor",
+            "NumberInput",
+            "TimeField",
+            "Dialog Input",
+            "Form NumberInput",
+            "Popover TimeField",
+        ] {
+            let ctx = gpui::KeyContext::parse(raw).expect("valid key context");
+            assert!(
+                is_text_input_context(&ctx),
+                "expected `{raw}` to be recognized as a text input context"
+            );
+        }
+        for raw in [
+            "Root",
+            "Dialog",
+            "List",
+            "Combobox",
+            "DataTable",
+            "InputGroup",
+            "TextInput",
+            "input",
+            "INPUT",
+            "",
+        ] {
+            let ctx = gpui::KeyContext::parse(raw).expect("valid key context");
+            assert!(
+                !is_text_input_context(&ctx),
+                "expected `{raw}` NOT to be treated as a text input context"
+            );
+        }
     }
 }

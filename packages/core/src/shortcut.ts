@@ -1,11 +1,13 @@
+import { getActiveLocalStateCollector } from "./context.ts";
 import type { ContractActionFn } from "./contract.ts";
-import type { BoolInput } from "./ops.ts";
+import { DRAKI_EXPR_KIND_SYMBOL, type BoolInput } from "./ops.ts";
 import { extractBinding } from "./proxy.ts";
 import {
   DRAKI_BINDING_SYMBOL,
   StaticEvalError,
   type CombinedActionBinding,
   type ContractActionBinding,
+  type IrExpr,
   type IrShortcutDecl,
   type IrValue,
   type LocalActionBinding,
@@ -251,6 +253,85 @@ export function navigate(
   });
 }
 
+const EMPTY_BOUND_VARS: ReadonlySet<string> = new Set();
+
+function getExprKind(value: unknown): unknown {
+  if ((typeof value !== "object" && typeof value !== "function") || value === null) {
+    return undefined;
+  }
+  return (value as Record<symbol, unknown>)[DRAKI_EXPR_KIND_SYMBOL];
+}
+
+function assertNoLoopScopedIrExpr(
+  expr: IrExpr,
+  keysLabel: string,
+  contextLabel: "action" | "when",
+  boundVars: ReadonlySet<string>,
+): void {
+  switch (expr.kind) {
+    case "loop_item":
+      throw new StaticEvalError(
+        `useShortcut("${keysLabel}") ${contextLabel} cannot reference loop-scoped item "${expr.var_name}" because shortcuts are registered at page/layout scope outside <For> loops.`,
+      );
+    case "loop_index":
+      throw new StaticEvalError(
+        `useShortcut("${keysLabel}") ${contextLabel} cannot reference loop-scoped index "${expr.var_name}" because shortcuts are registered at page/layout scope outside <For> loops.`,
+      );
+    case "op_var":
+      if (!boundVars.has(expr.name)) {
+        throw new StaticEvalError(
+          `useShortcut("${keysLabel}") ${contextLabel} cannot reference unbound lambda variable "${expr.name}" outside its enclosing expression.`,
+        );
+      }
+      return;
+    case "op_call":
+    case "method_call":
+      for (const arg of expr.args) {
+        assertNoLoopScopedIrExpr(arg, keysLabel, contextLabel, boundVars);
+      }
+      return;
+    case "op_lambda": {
+      const nextBound = new Set(boundVars);
+      for (const param of expr.params) {
+        nextBound.add(param);
+      }
+      assertNoLoopScopedIrExpr(expr.body, keysLabel, contextLabel, nextBound);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+function validateShortcutAction(action: ShortcutActionIrValue, keysLabel: string): void {
+  if (action.kind === "contract_action") {
+    if (action.acceptsPayload && (!action.args || action.args.length === 0)) {
+      throw new StaticEvalError(
+        `useShortcut("${keysLabel}") received payload-taking contract action "${action.variant}" without arguments. Call it with arguments (e.g. actions.${action.variant}(...)).`,
+      );
+    }
+    for (const arg of action.args ?? []) {
+      assertNoLoopScopedIrExpr(arg, keysLabel, "action", EMPTY_BOUND_VARS);
+    }
+    return;
+  }
+  if (action.kind === "local_action") {
+    for (const op of action.ops) {
+      if (op.op === "remove_at" && op.index_var !== undefined) {
+        throw new StaticEvalError(
+          `useShortcut("${keysLabel}") action cannot use loop-scoped index "${op.index_var}" in removeAt() because shortcuts are registered at page/layout scope outside <For> loops.`,
+        );
+      }
+    }
+    return;
+  }
+  if (action.kind === "combined_action") {
+    for (const sub of action.actions) {
+      validateShortcutAction(sub, keysLabel);
+    }
+  }
+}
+
 export function lowerShortcutAction(
   action: unknown,
   keysLabel: string,
@@ -261,21 +342,15 @@ export function lowerShortcutAction(
       `useShortcut("${keysLabel}", action) requires a declarative action (useUiState action, contract action, batch(...), theme.*, route.push/goBack/goForward, or navigate(...)).`,
     );
   }
-  if (binding.kind === "contract_action") {
-    if (binding.acceptsPayload && (!binding.args || binding.args.length === 0)) {
-      throw new StaticEvalError(
-        `useShortcut("${keysLabel}") received payload-taking contract action "${binding.variant}" without arguments. Call it with arguments (e.g. actions.${binding.variant}(...)).`,
-      );
-    }
-    return binding;
-  }
   if (
+    binding.kind === "contract_action" ||
     binding.kind === "local_action" ||
     binding.kind === "combined_action" ||
     binding.kind === "theme_action" ||
     binding.kind === "router_action" ||
     binding.kind === "route_action"
   ) {
+    validateShortcutAction(binding, keysLabel);
     return binding;
   }
   throw new StaticEvalError(
@@ -294,11 +369,45 @@ export function lowerShortcutWhen(
     return { skip: true };
   }
   const binding = extractBinding(when);
-  if (binding?.kind === "state") {
+  if (!binding) {
+    throw new StaticEvalError(
+      `useShortcut("${keysLabel}", ..., { when }) expects a boolean literal or symbolic boolean expression.`,
+    );
+  }
+  if (binding.kind === "loop_item" || binding.kind === "loop_index") {
+    throw new StaticEvalError(
+      `useShortcut("${keysLabel}", ..., { when }) cannot reference loop-scoped "${binding.kind}" ("${binding.varName}") because shortcuts are registered at page/layout scope outside <For> loops.`,
+    );
+  }
+
+  const exprKind = getExprKind(when);
+  if (exprKind !== undefined && exprKind !== "bool") {
+    throw new StaticEvalError(
+      `useShortcut("${keysLabel}", ..., { when }) requires a boolean expression, received "${String(exprKind)}" expression.`,
+    );
+  }
+
+  if (binding.kind === "state") {
     if (binding.path.length === 0) {
       throw new StaticEvalError(
         `useShortcut("${keysLabel}", ..., { when }) cannot bind root state directly; pass a boolean field or expression.`,
       );
+    }
+    const collector = getActiveLocalStateCollector();
+    if (collector && binding.source !== "data") {
+      const decl = collector.decls.find((d) => d.id === binding.path[0]);
+      if (decl) {
+        if (decl.kind !== "bool") {
+          throw new StaticEvalError(
+            `useShortcut("${keysLabel}", ..., { when }) requires a boolean state, but "${decl.id}" has non-boolean kind "${decl.kind}".`,
+          );
+        }
+        if (binding.path.length !== 1) {
+          throw new StaticEvalError(
+            `useShortcut("${keysLabel}", ..., { when }) cannot access nested path "${binding.path.join(".")}" on boolean local state "${decl.id}".`,
+          );
+        }
+      }
     }
     return {
       skip: false,
@@ -309,20 +418,26 @@ export function lowerShortcutWhen(
       },
     };
   }
-  if (binding?.kind === "expr") {
+  if (binding.kind === "expr") {
+    if (exprKind !== "bool") {
+      throw new StaticEvalError(
+        `useShortcut("${keysLabel}", ..., { when }) requires a boolean expression, received untyped expression.`,
+      );
+    }
+    assertNoLoopScopedIrExpr(binding.expr, keysLabel, "when", EMPTY_BOUND_VARS);
     return { skip: false, value: { kind: "expr", expr: binding.expr } };
   }
   if (
-    binding?.kind === "route_is" ||
-    binding?.kind === "route_starts_with" ||
-    binding?.kind === "route_query_has" ||
-    binding?.kind === "route_can_go_back" ||
-    binding?.kind === "route_can_go_forward" ||
-    binding?.kind === "route_is_loading" ||
-    binding?.kind === "route_has_error" ||
-    binding?.kind === "theme_is_dark" ||
-    binding?.kind === "theme_is_light" ||
-    binding?.kind === "theme_is_system"
+    binding.kind === "route_is" ||
+    binding.kind === "route_starts_with" ||
+    binding.kind === "route_query_has" ||
+    binding.kind === "route_can_go_back" ||
+    binding.kind === "route_can_go_forward" ||
+    binding.kind === "route_is_loading" ||
+    binding.kind === "route_has_error" ||
+    binding.kind === "theme_is_dark" ||
+    binding.kind === "theme_is_light" ||
+    binding.kind === "theme_is_system"
   ) {
     return { skip: false, value: binding };
   }

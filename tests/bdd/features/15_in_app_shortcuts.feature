@@ -37,6 +37,7 @@ Feature: Cross-Engine In-App Keyboard Shortcuts
       | name        | shortcut    | allow_in_input | repeat | when |
       | open_search | CmdOrCtrl+K | false          | false  | true |
       | quick_save  | CmdOrCtrl+S | true           | false  | true |
+      | step_hold   | Alt+M       | false          | true   | true |
     When I press "Ctrl+K" on "linux" with input_focused "true" and captured "false" and repeat "false"
     Then no shortcut triggers
     When I press "Ctrl+K" on "linux" with input_focused "false" and captured "true" and repeat "false"
@@ -47,6 +48,16 @@ Feature: Cross-Engine In-App Keyboard Shortcuts
     Then shortcut "quick_save" triggers
     When I press "Ctrl+K" on "linux" with input_focused "false" and captured "false" and repeat "false"
     Then shortcut "open_search" triggers
+    When I press "Ctrl+K" on "macos" with input_focused "false" and captured "false" and repeat "false"
+    Then no shortcut triggers
+    When I press "Meta+K" on "macos" with input_focused "false" and captured "false" and repeat "false"
+    Then shortcut "open_search" triggers
+    When I press "Meta+K" on "windows" with input_focused "false" and captured "false" and repeat "false"
+    Then no shortcut triggers
+    When I press "Ctrl+K" on "windows" with input_focused "false" and captured "false" and repeat "false"
+    Then shortcut "open_search" triggers
+    When I press "Alt+M" on "linux" with input_focused "true" and captured "false" and repeat "true"
+    Then no shortcut triggers
 
   @runtime
   Scenario: Key repeat events are ignored by default and fire only when repeat is enabled
@@ -77,17 +88,31 @@ Feature: Cross-Engine In-App Keyboard Shortcuts
     Then no shortcut triggers
 
   @gpui-adapter
-  Scenario: GPUI keystroke adapter maps modifiers, shifted symbols, navigation keys, and ignores bare modifiers
+  Scenario: GPUI keystroke adapter maps modifiers, shifted symbols, navigation keys, and ignores dead keys, IME composition, and bare modifiers
     Given GPUI keystroke adapter test cases:
-      | key       | key_char | control | shift | alt   | platform | expected_shortcut |
-      | k         |          | true    | true  | false | false    | Ctrl+Shift+K      |
-      | p         |          | false   | false | true  | true     | Meta+Alt+P        |
-      | ?         |          | false   | true  | false | false    | Shift+/           |
-      | left      |          | false   | false | true  | false    | Alt+ArrowLeft     |
-      | dead      | /        | true    | false | false | false    | Ctrl+/            |
-      | dead      | !        | false   | true  | false | false    | Shift+1           |
-      | shift     |          | false   | true  | false | false    | NONE              |
-      | control   |          | true    | false | false | false    | NONE              |
+      | key        | key_char | control | shift | alt   | platform | expected_shortcut |
+      | k          |          | true    | true  | false | false    | Ctrl+Shift+K      |
+      | p          |          | false   | false | true  | true     | Meta+Alt+P        |
+      | ?          | ?        | false   | false | false | false    | Shift+/           |
+      | ?          |          | false   | false | false | true     | Meta+Shift+/      |
+      | ?          | ?        | false   | true  | false | false    | Shift+/           |
+      | /          | /        | false   | false | false | false    | /                 |
+      | enter      |          | false   | false | false | false    | Enter             |
+      | tab        |          | false   | true  | false | false    | Shift+Tab         |
+      | p          | π        | false   | false | true  | false    | Alt+P             |
+      | k          | K        | false   | true  | false | false    | Shift+K           |
+      | left       |          | false   | false | true  | false    | Alt+ArrowLeft     |
+      | dead       | /        | true    | false | false | false    | NONE              |
+      | dead       | !        | false   | true  | false | false    | NONE              |
+      | dead_grave | `        | false   | false | false | false    | NONE              |
+      | dead_acute | ´        | true    | false | false | false    | NONE              |
+      | dead_tilde | ~        | false   | true  | false | false    | NONE              |
+      | a          |          | false   | false | false | false    | NONE              |
+      | ?          |          | false   | false | false | false    | NONE              |
+      | space      |          | false   | false | false | false    | NONE              |
+      | shift      |          | false   | true  | false | false    | NONE              |
+      | control    |          | true    | false | false | false    | NONE              |
+      | function   |          | false   | false | false | false    | NONE              |
     When each GPUI keystroke is converted via keystroke_to_shortcut_event
     Then every keystroke produces the expected Shortcut or None
 
@@ -98,8 +123,8 @@ Feature: Cross-Engine In-App Keyboard Shortcuts
     Then both generated Rust modules pass rustfmt edition 2024 syntax verification
     And both engines dispatch active page shortcuts before active parallel slots and layouts
     And both engines emit LIFO Escape ordering with reactive when guards and route.clearError support
-    And Iced emits non-short-circuiting is_focused focus probes chained to ShortcutFocusComplete
-    And GPUI emits InputHost begin_frame, has_focused_input, intercept_keystrokes, stop_propagation, and prevent_default
+    And Iced emits live focusable::count focus probes routed to ShortcutFocusResolved
+    And GPUI emits InputHost begin_frame/end_frame, has_focused_input, intercept_keystrokes, held_shortcut_keys repeat tracking, stop_propagation, and prevent_default
 
   @codegen
   Scenario: Dual-engine codegen guards unmatched 404 routes and omits shortcut runtime when unused
