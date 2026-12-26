@@ -729,7 +729,7 @@ fn spawn_windows_listener(
     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
     let (ready_tx, ready_rx) = flume::bounded::<()>(1);
 
-    let thread = thread::Builder::new()
+    let thread = match thread::Builder::new()
         .name("draki-single-instance".to_string())
         .spawn(move || {
             let _ = ready_tx.send(());
@@ -759,16 +759,18 @@ fn spawn_windows_listener(
                     Err(_) => break,
                 }
             }
-        })
-        .map_err(|source| {
+        }) {
+        Ok(thread) => thread,
+        Err(source) => {
             let _ = std::fs::remove_file(&addr_path);
             let _ = std::fs::remove_file(&endpoint_path);
             drop(lock_file);
-            SingleInstanceError::LockFailed {
-                path: endpoint_path.clone(),
+            return Err(SingleInstanceError::LockFailed {
+                path: endpoint_path,
                 source,
-            }
-        })?;
+            });
+        }
+    };
 
     let _ = ready_rx.recv();
 
