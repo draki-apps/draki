@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -640,7 +640,8 @@ pub fn plan_project_sync(
     plan_packages_sync(project_dir, project_engine, &draki_packages)
 }
 
-/// Plans Cargo sync actions for a specific list of npm package names (ignoring non-Draki packages).
+/// Plans Cargo sync actions for a specific list of npm package names (ignoring non-Draki packages),
+/// recursively traversing transitive Draki-prefixed dependencies with a cycle guard.
 pub fn plan_packages_sync(
     project_dir: &Path,
     project_engine: Engine,
@@ -650,38 +651,67 @@ pub fn plan_packages_sync(
     let existing_deps = read_cargo_dependencies(&abs_project_dir.join("Cargo.toml"))?;
 
     let mut entries = Vec::new();
-    let mut inspected_packages = Vec::new();
-    let mut missing_packages = Vec::new();
+    let mut inspected_set = BTreeSet::new();
+    let mut missing_set = BTreeSet::new();
+    let mut queued: HashSet<(String, PathBuf)> = HashSet::new();
+    let mut visited_paths: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<(String, PathBuf)> = VecDeque::new();
 
-    let filtered: BTreeSet<&str> = package_names
+    let initial: BTreeSet<&str> = package_names
         .iter()
         .map(|s| extract_package_name(s))
         .filter(|name| is_draki_package_name(name))
         .collect();
 
-    for pkg_name in filtered {
-        match find_installed_package_json(&abs_project_dir, pkg_name) {
+    for pkg_name in initial {
+        let key = (pkg_name.to_string(), abs_project_dir.clone());
+        if queued.insert(key.clone()) {
+            queue.push_back(key);
+        }
+    }
+
+    while let Some((pkg_name, search_dir)) = queue.pop_front() {
+        match resolve_installed_package_json(&search_dir, &abs_project_dir, &pkg_name) {
             Some(path) => {
+                let canonical_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if !visited_paths.insert(canonical_path) {
+                    inspected_set.insert(pkg_name);
+                    continue;
+                }
                 let pkg = read_package_json(&path)?;
-                inspected_packages.push(pkg_name.to_string());
+                inspected_set.insert(pkg_name.clone());
+                let pkg_dir = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| abs_project_dir.clone());
+                for dep_name in pkg.dependencies.keys() {
+                    if is_draki_package_name(dep_name) {
+                        let next_key = (dep_name.clone(), pkg_dir.clone());
+                        if queued.insert(next_key.clone()) {
+                            queue.push_back(next_key);
+                        }
+                    }
+                }
                 if let Some(manifest) = pkg.draki {
                     entries.push(PackageManifestEntry {
-                        package_name: pkg_name.to_string(),
+                        package_name: pkg_name,
                         manifest,
                     });
                 }
             }
             None => {
-                missing_packages.push(pkg_name.to_string());
+                missing_set.insert(pkg_name);
             }
         }
     }
 
+    missing_set.retain(|name| !inspected_set.contains(name));
+
     let actions = plan_crate_sync(project_engine, &entries, &existing_deps, &abs_project_dir)?;
     Ok(SyncPlan {
         actions,
-        inspected_packages,
-        missing_packages,
+        inspected_packages: inspected_set.into_iter().collect(),
+        missing_packages: missing_set.into_iter().collect(),
     })
 }
 
@@ -694,6 +724,26 @@ pub fn read_package_json(path: &Path) -> Result<PackageJson, ManifestError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn resolve_installed_package_json(
+    search_dir: &Path,
+    abs_project_dir: &Path,
+    package_name: &str,
+) -> Option<PathBuf> {
+    if let Some(found) = find_installed_package_json(search_dir, package_name) {
+        return Some(found);
+    }
+    if let Ok(canonical_search) = fs::canonicalize(search_dir)
+        && canonical_search != search_dir
+        && let Some(found) = find_installed_package_json(&canonical_search, package_name)
+    {
+        return Some(found);
+    }
+    if search_dir != abs_project_dir {
+        return find_installed_package_json(abs_project_dir, package_name);
+    }
+    None
 }
 
 fn find_installed_package_json(abs_project_dir: &Path, package_name: &str) -> Option<PathBuf> {
@@ -1230,7 +1280,6 @@ rt = { package = "draki-runtime", version = "0.1" }
         );
         assert_eq!(update_actions[1].to_cargo_args(), vec!["add", "draki-motion@0.1"]);
     }
-
     #[test]
     fn merges_compiler_plugin_base_crate_with_engine_specific_features() {
         let dir = TempDir::new().expect("create temp dir");
@@ -1412,5 +1461,370 @@ rt = { package = "draki-runtime", version = "0.1" }
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn traverses_transitive_draki_dependencies_while_ignoring_non_draki_and_transitive_dev_deps() {
+        let root = TempDir::new().expect("create temp dir");
+        fs::write(
+            root.path().join("package.json"),
+            r#"{
+                "name": "demo-gpui",
+                "dependencies": {
+                    "@draki/gpui-kit": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndraki-gpui-core = { path = \"../../crates/draki-gpui-core\" }\n",
+        )
+        .unwrap();
+
+        let gpui_kit = root.path().join("node_modules/@draki/gpui-kit");
+        let motion = root.path().join("node_modules/@draki/motion");
+        let nested_charts = motion.join("node_modules/draki-charts");
+        let third_party = root.path().join("node_modules/@acme/draki-easing");
+        let non_draki = root.path().join("node_modules/tailwind-merge");
+        let dev_only_draki = root.path().join("node_modules/@draki/dev-only");
+
+        for dir in [
+            &gpui_kit,
+            &motion,
+            &nested_charts,
+            &third_party,
+            &non_draki,
+            &dev_only_draki,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        fs::write(
+            gpui_kit.join("package.json"),
+            r#"{
+                "name": "@draki/gpui-kit",
+                "draki": {
+                    "engine": "gpui",
+                    "crates": { "gpui-component": "1.1" }
+                },
+                "dependencies": {
+                    "@draki/motion": "0.1.0",
+                    "tailwind-merge": "3.0.1"
+                },
+                "devDependencies": {
+                    "@draki/dev-only": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            motion.join("package.json"),
+            r#"{
+                "name": "@draki/motion",
+                "draki": {
+                    "crates": { "draki-motion": "0.1" },
+                    "engineCrates": {
+                        "gpui": { "draki-gpui-core": { "version": "0.1", "features": ["motion"] } }
+                    }
+                },
+                "dependencies": {
+                    "draki-charts": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            nested_charts.join("package.json"),
+            r#"{
+                "name": "draki-charts",
+                "dependencies": {
+                    "@acme/draki-easing": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            third_party.join("package.json"),
+            r#"{
+                "name": "@acme/draki-easing",
+                "draki": {
+                    "crates": { "bezier-math": "0.3" }
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            non_draki.join("package.json"),
+            r#"{
+                "name": "tailwind-merge",
+                "draki": { "crates": { "must-not-sync": "1.0" } }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dev_only_draki.join("package.json"),
+            r#"{
+                "name": "@draki/dev-only",
+                "draki": { "crates": { "must-not-sync-dev": "1.0" } }
+            }"#,
+        )
+        .unwrap();
+
+        let plan = plan_project_sync(root.path(), Engine::Gpui)
+            .expect("transitive sync should succeed");
+        assert_eq!(
+            plan.inspected_packages,
+            vec![
+                "@acme/draki-easing",
+                "@draki/gpui-kit",
+                "@draki/motion",
+                "draki-charts",
+            ]
+        );
+        assert!(plan.missing_packages.is_empty());
+
+        let args: Vec<Vec<String>> = plan.actions.iter().map(CargoAddAction::to_cargo_args).collect();
+        assert_eq!(
+            args,
+            vec![
+                vec!["add", "bezier-math@0.3"],
+                vec![
+                    "add",
+                    "--path",
+                    "../../crates/draki-gpui-core",
+                    "draki-gpui-core",
+                    "--features",
+                    "motion",
+                ],
+                vec!["add", "draki-motion@0.1"],
+                vec!["add", "gpui-component@1.1"],
+            ]
+        );
+    }
+
+    #[test]
+    fn transitive_sync_terminates_cleanly_on_cyclic_and_self_referential_draki_dependencies() {
+        let root = TempDir::new().expect("create temp dir");
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"cycle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n",
+        )
+        .unwrap();
+
+        let pkg_a = root.path().join("node_modules/@draki/alpha");
+        let pkg_b = root.path().join("node_modules/@draki/beta");
+        fs::create_dir_all(&pkg_a).unwrap();
+        fs::create_dir_all(&pkg_b).unwrap();
+
+        fs::write(
+            pkg_a.join("package.json"),
+            r#"{
+                "name": "@draki/alpha",
+                "draki": { "crates": { "crate-a": "0.1" } },
+                "dependencies": {
+                    "@draki/alpha": "0.1.0",
+                    "@draki/beta": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_b.join("package.json"),
+            r#"{
+                "name": "@draki/beta",
+                "draki": { "crates": { "crate-b": "0.2" } },
+                "dependencies": {
+                    "@draki/alpha": "0.1.0",
+                    "@draki/missing-leaf": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let plan = plan_packages_sync(
+            root.path(),
+            Engine::Iced,
+            &["@draki/alpha@^0.1.0".to_string()],
+        )
+        .expect("cyclic draki graph must terminate cleanly");
+
+        assert_eq!(plan.inspected_packages, vec!["@draki/alpha", "@draki/beta"]);
+        assert_eq!(plan.missing_packages, vec!["@draki/missing-leaf"]);
+        let args: Vec<Vec<String>> = plan.actions.iter().map(CargoAddAction::to_cargo_args).collect();
+        assert_eq!(
+            args,
+            vec![vec!["add", "crate-a@0.1"], vec!["add", "crate-b@0.2"]]
+        );
+    }
+
+    #[test]
+    fn missing_dep_in_one_package_does_not_shadow_nested_dep_in_another_and_errors_propagate() {
+        let root = TempDir::new().expect("create temp dir");
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"shadow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n",
+        )
+        .unwrap();
+
+        // Package A (sorted first alphabetically) depends on `@draki/shared`, which is NOT hoisted
+        // at root. Package B also depends on `@draki/shared`, which IS installed nested under B.
+        let pkg_a = root.path().join("node_modules/@draki/aaa");
+        let pkg_b = root.path().join("node_modules/@draki/bbb");
+        let nested_shared = pkg_b.join("node_modules/@draki/shared");
+        for dir in [&pkg_a, &pkg_b, &nested_shared] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@draki/aaa","dependencies":{"@draki/shared":"0.1.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_b.join("package.json"),
+            r#"{"name":"@draki/bbb","dependencies":{"@draki/shared":"0.1.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            nested_shared.join("package.json"),
+            r#"{"name":"@draki/shared","draki":{"crates":{"shared-crate":"0.4"}}}"#,
+        )
+        .unwrap();
+
+        let plan = plan_packages_sync(
+            root.path(),
+            Engine::Iced,
+            &["@draki/aaa".to_string(), "@draki/bbb".to_string()],
+        )
+        .expect("nested transitive package must not be shadowed");
+        assert_eq!(
+            plan.inspected_packages,
+            vec!["@draki/aaa", "@draki/bbb", "@draki/shared"]
+        );
+        assert!(plan.missing_packages.is_empty());
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(
+            plan.actions[0].to_cargo_args(),
+            vec!["add", "shared-crate@0.4"]
+        );
+
+        // Transitive IncompatibleEngine error propagates cleanly.
+        let wrapper = root.path().join("node_modules/@draki/wrapper");
+        let gpui_only = root.path().join("node_modules/@draki/gpui-only");
+        fs::create_dir_all(&wrapper).unwrap();
+        fs::create_dir_all(&gpui_only).unwrap();
+        fs::write(
+            wrapper.join("package.json"),
+            r#"{"name":"@draki/wrapper","dependencies":{"@draki/gpui-only":"0.1.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            gpui_only.join("package.json"),
+            r#"{"name":"@draki/gpui-only","draki":{"engine":"gpui","crates":{"gpui":"0.3"}}}"#,
+        )
+        .unwrap();
+
+        let compat_err = plan_packages_sync(
+            root.path(),
+            Engine::Iced,
+            &["@draki/wrapper".to_string()],
+        )
+        .expect_err("transitive engine incompatibility must fail");
+        assert!(matches!(
+            compat_err,
+            ManifestError::IncompatibleEngine {
+                ref package,
+                project_engine: Engine::Iced,
+                ..
+            } if package == "@draki/gpui-only"
+        ));
+
+        // Malformed JSON in a transitive Draki dependency propagates ManifestError::Json.
+        let broken_parent = root.path().join("node_modules/@draki/broken-parent");
+        let broken_child = root.path().join("node_modules/@draki/broken-child");
+        fs::create_dir_all(&broken_parent).unwrap();
+        fs::create_dir_all(&broken_child).unwrap();
+        fs::write(
+            broken_parent.join("package.json"),
+            r#"{"name":"@draki/broken-parent","dependencies":{"@draki/broken-child":"0.1.0"}}"#,
+        )
+        .unwrap();
+        fs::write(broken_child.join("package.json"), "{ invalid json").unwrap();
+
+        let json_err = plan_packages_sync(
+            root.path(),
+            Engine::Iced,
+            &["@draki/broken-parent".to_string()],
+        )
+        .expect_err("malformed transitive package.json must return ManifestError::Json");
+        assert!(matches!(json_err, ManifestError::Json { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_symlinked_pnpm_virtual_store_and_project_root_fallback() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().expect("create temp dir");
+        let app_dir = root.path().join("apps/demo");
+        let pnpm_kit_dir = root
+            .path()
+            .join("store/.pnpm/@draki+kit@0.1.0/node_modules/@draki/kit");
+        let pnpm_peer_motion = root
+            .path()
+            .join("store/.pnpm/@draki+kit@0.1.0/node_modules/@draki/motion");
+        let app_hoisted_extra = app_dir.join("node_modules/@draki/extra");
+
+        for dir in [&app_dir, &pnpm_kit_dir, &pnpm_peer_motion, &app_hoisted_extra] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(
+            app_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n",
+        )
+        .unwrap();
+
+        // Symlink `apps/demo/node_modules/@draki/kit` -> external `.pnpm` store entry.
+        fs::create_dir_all(app_dir.join("node_modules/@draki")).unwrap();
+        symlink(&pnpm_kit_dir, app_dir.join("node_modules/@draki/kit"))
+            .expect("create pnpm symlink");
+
+        fs::write(
+            pnpm_kit_dir.join("package.json"),
+            r#"{
+                "name": "@draki/kit",
+                "dependencies": {
+                    "@draki/motion": "0.1.0",
+                    "@draki/extra": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            pnpm_peer_motion.join("package.json"),
+            r#"{"name":"@draki/motion","draki":{"crates":{"draki-motion":"0.1"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            app_hoisted_extra.join("package.json"),
+            r#"{"name":"@draki/extra","draki":{"crates":{"extra-crate":"0.2"}}}"#,
+        )
+        .unwrap();
+
+        let plan = plan_packages_sync(&app_dir, Engine::Gpui, &["@draki/kit".to_string()])
+            .expect("pnpm symlinked store + project root fallback must resolve");
+        assert_eq!(
+            plan.inspected_packages,
+            vec!["@draki/extra", "@draki/kit", "@draki/motion"]
+        );
+        assert!(plan.missing_packages.is_empty());
+        let args: Vec<Vec<String>> = plan.actions.iter().map(CargoAddAction::to_cargo_args).collect();
+        assert_eq!(
+            args,
+            vec![
+                vec!["add", "draki-motion@0.1"],
+                vec!["add", "extra-crate@0.2"],
+            ]
+        );
     }
 }

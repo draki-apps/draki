@@ -171,12 +171,7 @@ fn render_main_rs(engine: Engine) -> &'static str {
 use generated::App;
 
 pub fn main() -> iced::Result {
-    iced::application(App::boot, App::update, App::view)
-        .title(App::title)
-        .theme(App::theme)
-        .subscription(App::subscription)
-        .window_size((800.0, 600.0))
-        .run()
+    App::run()
 }
 "#
         }
@@ -346,7 +341,10 @@ mod tests {
                 .expect("valid tsconfig.json");
 
         let main_rs = fs::read_to_string(dir.0.join("src/main.rs")).unwrap();
-        assert!(main_rs.contains("iced::application"));
+        assert!(main_rs.contains("pub fn main() -> iced::Result"));
+        assert!(main_rs.contains("App::run()"));
+        assert!(!main_rs.contains("iced::application"));
+        assert!(!main_rs.contains("window_size"));
     }
 
     #[test]
