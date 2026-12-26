@@ -23,6 +23,7 @@ import { emitInitialUrl, type RouterEmitCollector } from "./router/helpers.ts";
 import { emitLayoutsCode } from "./router/layouts_emit.ts";
 import { emitPagesCode } from "./router/pages_emit.ts";
 import { emitRouterAndThemeRuntime } from "./router/runtime_emit.ts";
+import { emitIcedShortcutHelpers } from "./router/shortcuts_emit.ts";
 import { emitParallelSlotCode } from "./router/slots_emit.ts";
 import { emitAppTaskTrait } from "./state_emit.ts";
 
@@ -72,9 +73,23 @@ export function generateAppRouterRs(
   let themeTransitionEase = "in-out";
   let sawTransitionConfig = false;
 
+  const allShortcuts = [
+    ...tree.layouts.flatMap((l) => l.ir.shortcuts ?? []),
+    ...tree.pages.flatMap((p) => p.ir.shortcuts ?? []),
+    ...tree.parallelSlots.flatMap((s) => [
+      ...s.pages.flatMap((p) => p.ir.shortcuts ?? []),
+      ...(s.fallback?.ir.shortcuts ?? []),
+    ]),
+  ];
+  const hasAnyShortcuts = allShortcuts.length > 0;
+  const trackShortcutInputs = allShortcuts.some((s) => !s.allow_in_input);
+
   const col: RouterEmitCollector = {
     outDir,
     devtools,
+    hasAnyShortcuts,
+    trackShortcutInputs,
+    allShortcuts,
     devtoolsRoutes,
     devtoolsRouteMetaArms: [],
     modDecls: [],
@@ -89,10 +104,15 @@ export function generateAppRouterRs(
     layoutHasContinuousAnim: [],
     boundaryStateFields: [],
     boundaryMountExprs: [],
+    layoutShortcutHelpers: [],
+    layoutShortcutHelperDefs: [],
+    layoutInputIds: [],
     pageStateVariants: [],
     fromRouteArms: [],
     pageMountArms: [],
     animatedPagePatterns: [],
+    shortcutMatchArms: [],
+    shortcutInputIdArms: [],
     updateArms: [],
     viewArms: [],
     titleArms: [],
@@ -232,7 +252,9 @@ export function generateAppRouterRs(
       col.routeToPathArms,
       col.appMsgVariants,
       devtools,
+      hasAnyShortcuts,
     ),
+    ...(hasAnyShortcuts ? ["", ...emitIcedShortcutHelpers(allShortcuts)] : []),
     "",
     "#[derive(Debug, Default)]",
     "pub struct LayoutStates {",
@@ -335,8 +357,16 @@ export function generateAppRouterRs(
       devtools,
       devtoolsRouteMetaArms: col.devtoolsRouteMetaArms,
       windowConfig,
+      hasAnyShortcuts,
+      shortcutMatchArms: col.shortcutMatchArms,
+      shortcutInputIdArms: col.shortcutInputIdArms,
+      layoutShortcutHelperDefs: col.layoutShortcutHelperDefs,
     }),
     "",
+    ...slotMeta.flatMap((s) => [
+      ...(s.shortcutMatcherDef ? [s.shortcutMatcherDef, ""] : []),
+      ...(s.inputIdsFnDef ? [s.inputIdsFnDef, ""] : []),
+    ]),
     ...slotRenderFnDefs,
     "",
     ...col.viewFns,

@@ -81,12 +81,14 @@ impl SyncTracker {
 struct InputEntry {
     entity: Entity<InputState>,
     sync: Rc<RefCell<SyncTracker>>,
+    last_seen_frame: u64,
     _subscription: Subscription,
 }
 
 struct TextareaEntry {
     entity: Entity<TextareaState>,
     sync: Rc<RefCell<SyncTracker>>,
+    last_seen_frame: u64,
     _subscription: Subscription,
 }
 
@@ -94,6 +96,7 @@ struct TextareaEntry {
 /// across render frames while synchronizing programmatic Rust state updates cleanly.
 #[derive(Default)]
 pub struct InputHost {
+    frame_seq: u64,
     inputs: HashMap<String, InputEntry>,
     textareas: HashMap<String, TextareaEntry>,
 }
@@ -113,6 +116,24 @@ impl InputHost {
         Self::default()
     }
 
+    /// Advances the active render frame generation so unmounted inputs no longer count as focused.
+    pub fn begin_frame(&mut self) {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+    }
+
+    /// Returns `true` if any mounted single-line input or multi-line textarea currently holds focus.
+    pub fn has_focused_input(&self, window: &Window, cx: &gpui::App) -> bool {
+        use gpui::Focusable as _;
+        let active_frame = self.frame_seq;
+        self.inputs.values().any(|entry| {
+            entry.last_seen_frame == active_frame
+                && entry.entity.read(cx).focus_handle(cx).is_focused(window)
+        }) || self.textareas.values().any(|entry| {
+            entry.last_seen_frame == active_frame
+                && entry.entity.read(cx).focus_handle(cx).is_focused(window)
+        })
+    }
+
     /// Returns (or lazily creates and subscribes to) a single-line [`InputState`] entity.
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_input<A: 'static>(
@@ -126,7 +147,8 @@ impl InputHost {
         on_change: Option<InputChangeCallback<A>>,
         on_submit: Option<InputSubmitCallback<A>>,
     ) -> Entity<InputState> {
-        if let Some(entry) = self.inputs.get(key) {
+        if let Some(entry) = self.inputs.get_mut(key) {
+            entry.last_seen_frame = self.frame_seq;
             let needs_sync = { entry.sync.borrow_mut().take_programmatic_sync(value) };
             if needs_sync {
                 let next_val = value.to_string();
@@ -173,6 +195,7 @@ impl InputHost {
             InputEntry {
                 entity: entity.clone(),
                 sync,
+                last_seen_frame: self.frame_seq,
                 _subscription: subscription,
             },
         );
@@ -189,7 +212,8 @@ impl InputHost {
         cx: &mut Context<A>,
         on_change: Option<InputChangeCallback<A>>,
     ) -> Entity<TextareaState> {
-        if let Some(entry) = self.textareas.get(key) {
+        if let Some(entry) = self.textareas.get_mut(key) {
+            entry.last_seen_frame = self.frame_seq;
             let needs_sync = { entry.sync.borrow_mut().take_programmatic_sync(value) };
             if needs_sync {
                 let next_val = value.to_string();
@@ -229,6 +253,7 @@ impl InputHost {
             TextareaEntry {
                 entity: entity.clone(),
                 sync,
+                last_seen_frame: self.frame_seq,
                 _subscription: subscription,
             },
         );

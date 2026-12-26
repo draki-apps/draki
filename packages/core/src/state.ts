@@ -42,6 +42,7 @@ import {
   StaticEvalError,
   DRAKI_BINDING_SYMBOL,
   type IrChild,
+  type IrShortcutDecl,
   type LocalActionBinding,
   type LocalSetterBinding,
   type LocalStateDecl,
@@ -84,6 +85,7 @@ export {
 
 export class LocalStateCollector {
   public readonly decls: LocalStateDecl[] = [];
+  public readonly shortcuts: IrShortcutDecl[] = [];
   public windowTitle?: IrChild[];
   private readonly usedNames = new Set<string>();
   private stateCounter = 0;

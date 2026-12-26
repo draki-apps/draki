@@ -68,7 +68,7 @@ export async function evaluatePageFile(
 
   const slotNames = kind === "layout" ? ["children", ...(options.slotNames ?? [])] : [];
 
-  const { root, localStates, windowTitle } = runWithEvalContext(
+  const { root, localStates, windowTitle, shortcuts } = runWithEvalContext(
     { allowedParams: options.params },
     ({ params, localStates: collector }) => {
       const props: Record<string, unknown> = { params };
@@ -91,6 +91,7 @@ export async function evaluatePageFile(
         root: lowered,
         localStates: collector.decls,
         windowTitle: collector.windowTitle,
+        shortcuts: collector.shortcuts,
       };
     },
   );
@@ -101,6 +102,7 @@ export async function evaluatePageFile(
     source: options.entry,
     ...(localStates.length > 0 ? { local_states: localStates } : {}),
     ...(windowTitle && windowTitle.length > 0 ? { window_title: windowTitle } : {}),
+    ...(shortcuts.length > 0 ? { shortcuts } : {}),
     root,
   };
 }

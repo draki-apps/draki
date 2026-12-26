@@ -2,6 +2,7 @@ import type { IrDebugMeta, IrMotionSpec, PrimitiveTag, RawHNode } from "./base.t
 import type { IrChartSpec } from "./chart.ts";
 import type { ExprBinding, IrExpr, LoopIndexBinding, StateSource } from "./expr.ts";
 import type { IrLottieAssetValue } from "./lottie.ts";
+import type { IrShortcutDecl } from "./shortcut.ts";
 
 export interface StateBinding {
   kind: "state";
@@ -73,6 +74,11 @@ export type RouterActionBinding =
   | { kind: "router_action"; action: "set_loading"; value: boolean }
   | { kind: "router_action"; action: "set_error"; message: string | null };
 
+export interface RouteActionBinding {
+  kind: "route_action";
+  action: "push" | "replace" | "back" | "forward";
+  href?: string;
+}
 export interface ThemeIsDarkBinding {
   kind: "theme_is_dark";
 }
@@ -106,7 +112,8 @@ export type RouteExprBinding =
   | RouteIsLoadingBinding
   | RouteHasErrorBinding
   | RouteErrorMessageBinding
-  | RouterActionBinding;
+  | RouterActionBinding
+  | RouteActionBinding;
 
 export type ThemeExprBinding =
   | ThemeIsDarkBinding
@@ -313,6 +320,7 @@ export type IrValue =
   | { kind: "route_has_error" }
   | { kind: "route_error_message" }
   | RouterActionBinding
+  | RouteActionBinding
   | { kind: "theme_is_dark" }
   | { kind: "theme_is_light" }
   | { kind: "theme_is_system" }
@@ -368,6 +376,7 @@ export interface IrDocument {
   source: string;
   local_states?: LocalStateDecl[];
   window_title?: IrChild[];
+  shortcuts?: IrShortcutDecl[];
   root: IrNode;
 }
 
@@ -393,8 +402,12 @@ export interface SymbolicRoute {
   readonly clearError: RouterActionBinding;
   setLoading(loading: boolean): RouterActionBinding;
   setError(message: string | null): RouterActionBinding;
+  readonly goBack: RouteActionBinding;
+  readonly goForward: RouteActionBinding;
   is(href: string): boolean;
   startsWith(prefix: string): boolean;
+  push(href: string): RouteActionBinding;
+  replace(href: string): RouteActionBinding;
 }
 
 export interface SymbolicTheme {

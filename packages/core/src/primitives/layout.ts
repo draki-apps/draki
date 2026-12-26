@@ -10,6 +10,7 @@ import type {
   ContractActionBinding,
   LocalActionBinding,
   LocalSetterBinding,
+  RouteActionBinding,
   RouterActionBinding,
   ThemeActionBinding,
 } from "../types.ts";
@@ -17,6 +18,7 @@ import type {
 export type EventHandler =
   | RouterActionBinding
   | ThemeActionBinding
+  | RouteActionBinding
   | LocalActionBinding
   | LocalSetterBinding
   | ContractActionBinding

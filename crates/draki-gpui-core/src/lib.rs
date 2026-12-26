@@ -10,6 +10,7 @@ pub mod markdown;
 #[cfg(feature = "motion")]
 pub mod motion;
 pub mod recorder;
+pub mod shortcut;
 pub mod theme;
 pub mod widgets;
 
@@ -23,8 +24,9 @@ pub use draki_devtools;
 pub use draki_runtime::{
     AnimClock, AppCommand, AppHandle, AppLifecycle, BootContext, DEFAULT_MAX_REDIRECT_HOPS,
     DrakiPlugin, DrakiRoute, DummySystemEventListener, EngineKind, GuardDecision, HostWindowConfig,
-    Location, NavigationResult, PRIMARY_WINDOW_LABEL, PluginError, PluginEvent, RouteEvent,
-    RouteGuard, Router, RouterMessage, SystemEvent, SystemEventListener, TargetPlatform,
+    KeyCode, Location, NavigationResult, PRIMARY_WINDOW_LABEL, PluginError, PluginEvent,
+    RouteEvent, RouteGuard, Router, RouterMessage, Shortcut, ShortcutBinding, ShortcutKeyEvent,
+    ShortcutModifiers, ShortcutParseError, SystemEvent, SystemEventListener, TargetPlatform,
     ThemeContext, ThemeMessage, ThemeMode, ThemePreference, WindowCommand, WindowHandleRef,
     WindowOpenOptions,
 };

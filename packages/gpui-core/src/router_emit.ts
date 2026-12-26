@@ -14,6 +14,7 @@ import {
   type DrakiWindowConfig,
   type IrDocument,
   type IrNode,
+  type IrShortcutDecl,
   type IrValue,
   type PageIrEntry,
   type ParallelSlotEntry,
@@ -42,6 +43,7 @@ import {
   emitGpuiMotionCurveConstants,
   emitGpuiMotionTrackConstants,
 } from "./motion_emit.ts";
+import { emitGpuiUnitShortcutChecks } from "./shortcuts_emit.ts";
 
 function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/");
@@ -75,7 +77,10 @@ function irValueHasLocalAction(val: IrValue): boolean {
   return false;
 }
 
-function irHasLocalActions(node: IrNode): boolean {
+function irHasLocalActions(node: IrNode, shortcuts?: readonly IrShortcutDecl[]): boolean {
+  if (shortcuts && shortcuts.some((s) => irValueHasLocalAction(s.action))) {
+    return true;
+  }
   for (const val of Object.values(node.props)) {
     if (irValueHasLocalAction(val)) return true;
   }
@@ -286,11 +291,13 @@ interface EmittedUnit {
   hasNewConstructor: boolean;
   updateParams: string[];
   updateNeedsPathname: boolean;
+  shortcutCheckLines: string[];
 }
 
 interface Collector {
   outDir: string;
   devtools: boolean;
+  hasAnyShortcuts: boolean;
   modDecls: string[];
   paramsStructs: string[];
   routeVariants: string[];
@@ -302,11 +309,14 @@ interface Collector {
   layoutHasState: boolean[];
   boundaryStateFields: string[];
   boundaryMountExprs: string[];
+  layoutShortcutHelpers: Array<string | undefined>;
+  layoutShortcutHelperDefs: string[];
   pageStateVariants: string[];
   fromRouteArms: string[];
   pageMountArms: string[];
   pageActiveLayoutsArms: string[];
   pageActiveSlotsArms: string[];
+  shortcutMatchArms: string[];
   updateArms: string[];
   viewArms: string[];
   titleArms: string[];
@@ -340,7 +350,8 @@ function emitUnit(
     );
   }
 
-  const needsUiAutoModule = localStates.length > 0 || irHasLocalActions(ir.root);
+  const needsUiAutoModule =
+    localStates.length > 0 || irHasLocalActions(ir.root, ir.shortcuts);
   const isCombined = Boolean(contract) && needsUiAutoModule;
   const isAutoState = !contract && needsUiAutoModule;
   const autoMessages = isCombined
@@ -360,7 +371,7 @@ function emitUnit(
         : undefined;
 
   const hoistPool = createViewHoistPool(ir.root);
-  const body = emitGpuiNode(ir.root, {
+  const viewCtx = {
     ...(combinedFields ? combinedFields.ctxFields : {}),
     mode: {
       kind: modeKind,
@@ -377,7 +388,13 @@ function emitUnit(
     autoMessages,
     idCounter: new ViewIdCounter(),
     devtools: col.devtools,
-  });
+  };
+  const body = emitGpuiNode(ir.root, viewCtx);
+  const shortcutCheckLines = emitGpuiUnitShortcutChecks(
+    ir.shortcuts,
+    { ...viewCtx, hoistPool: undefined },
+    "                ",
+  );
 
   let stateModName = moduleName;
   let stateType = contract?.structName;
@@ -449,6 +466,7 @@ function emitUnit(
     hasNewConstructor: dataHasNewConstructor,
     updateParams,
     updateNeedsPathname,
+    shortcutCheckLines,
   };
 }
 
@@ -458,6 +476,8 @@ interface EmittedSlot {
   enumDef: string;
   renderFnName: string;
   renderFnDef: string;
+  shortcutMatcherFnName?: string;
+  shortcutMatcherDef?: string;
 }
 
 function emitParallelSlot(
@@ -472,6 +492,7 @@ function emitParallelSlot(
   const matchBlocks: string[] = [];
   const viewArms: string[] = [];
   const mountArms: string[] = [];
+  const shortcutArms: string[] = [];
 
   const sortedSlotPages = [...slot.pages].sort((a, b) =>
     compareRouteSpecificity(a.segments, b.segments),
@@ -638,6 +659,17 @@ function emitParallelSlot(
             ? `${enumName}::${page.variantName}(state)`
             : `${enumName}::${page.variantName} { state, ${page.params.join(", ")} }`;
     viewArms.push(`        ${pat} => ${page.viewFnName}(${callArgs.join(", ")}),`);
+    if (unit.shortcutCheckLines.length > 0) {
+      const paramBind = paramsType
+        ? [`            let params = ${paramsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} };`]
+        : [];
+      const bodyLines = unit.shortcutCheckLines.map((line) =>
+        line.startsWith("    ") ? line.slice(4) : line,
+      );
+      shortcutArms.push(
+        [`        ${pat} => {`, ...paramBind, ...bodyLines, "        }"].join("\n"),
+      );
+    }
   }
 
   let fallbackConstruct = "Self::Default";
@@ -714,6 +746,12 @@ function emitParallelSlot(
       ...(col.devtools ? ["devtools_hub"] : []),
     ].join(", ");
     viewArms.push(`        ${pat} => ${fb.viewFnName}(${callArgs}),`);
+    if (unit.shortcutCheckLines.length > 0) {
+      const bodyLines = unit.shortcutCheckLines.map((line) =>
+        line.startsWith("    ") ? line.slice(4) : line,
+      );
+      shortcutArms.push([`        ${pat} => {`, ...bodyLines, "        }"].join("\n"));
+    }
   } else {
     variants.push("    Default,");
     keyArms.push(`            Self::Default => "Default".to_string(),`);
@@ -770,7 +808,30 @@ function emitParallelSlot(
     "}",
   ].join("\n");
 
-  return { fieldName: slot.fieldName, enumName, enumDef, renderFnName, renderFnDef };
+  let shortcutMatcherFnName: string | undefined;
+  let shortcutMatcherDef: string | undefined;
+  if (shortcutArms.length > 0) {
+    shortcutMatcherFnName = `match_slot_${slot.fieldName}_shortcut`;
+    shortcutMatcherDef = [
+      "#[allow(unused_variables, unreachable_patterns, clippy::needless_borrows_for_generic_args)]",
+      `fn ${shortcutMatcherFnName}(slot: &${enumName}, router: &Router, theme_mode: ThemeContext, event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<AppMessage> {`,
+      "    match slot {",
+      ...shortcutArms,
+      "        _ => {}",
+      "    }",
+      "    None",
+      "}",
+    ].join("\n");
+  }
+
+  return {
+    fieldName: slot.fieldName,
+    enumName,
+    enumDef,
+    renderFnName,
+    renderFnDef,
+    ...(shortcutMatcherFnName ? { shortcutMatcherFnName, shortcutMatcherDef } : {}),
+  };
 }
 
 interface EmittedGpuiBoundaryMeta {
@@ -999,9 +1060,19 @@ export function generateGpuiAppRs(
     });
   }
 
+  const hasAnyShortcuts =
+    tree.layouts.some((l) => (l.ir.shortcuts?.length ?? 0) > 0) ||
+    tree.pages.some((p) => (p.ir.shortcuts?.length ?? 0) > 0) ||
+    tree.parallelSlots.some(
+      (s) =>
+        s.pages.some((p) => (p.ir.shortcuts?.length ?? 0) > 0) ||
+        (s.fallback?.ir.shortcuts?.length ?? 0) > 0,
+    );
+
   const col: Collector = {
     outDir,
     devtools,
+    hasAnyShortcuts,
     modDecls: [],
     paramsStructs: [],
     routeVariants: [],
@@ -1013,11 +1084,14 @@ export function generateGpuiAppRs(
     layoutHasState: [],
     boundaryStateFields: [],
     boundaryMountExprs: [],
+    layoutShortcutHelpers: [],
+    layoutShortcutHelperDefs: [],
     pageStateVariants: [],
     fromRouteArms: [],
     pageMountArms: [],
     pageActiveLayoutsArms: [],
     pageActiveSlotsArms: [],
+    shortcutMatchArms: [],
     updateArms: [],
     viewArms: [],
     titleArms: [],
@@ -1063,6 +1137,31 @@ export function generateGpuiAppRs(
       col.layoutStateFields.push(
         `    pub ${layout.fieldName}: ${unit.stateModName}::${unit.stateType},`,
       );
+    }
+
+    if (unit.shortcutCheckLines.length > 0) {
+      const helperName = `match_layout_${layout.fieldName}_shortcut`;
+      col.layoutShortcutHelpers.push(helperName);
+      const stateBind = unit.hasState
+        ? [`        let state = &self.layouts.${layout.fieldName};`]
+        : [];
+      const bodyLines = unit.shortcutCheckLines.map((line) =>
+        line.startsWith("        ") ? line.slice(8) : line,
+      );
+      col.layoutShortcutHelperDefs.push(
+        [
+          "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
+          `    fn ${helperName}(&self, event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<AppMessage> {`,
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          ...stateBind,
+          ...bodyLines,
+          "        None",
+          "    }",
+        ].join("\n"),
+      );
+    } else {
+      col.layoutShortcutHelpers.push(undefined);
     }
 
     const isTrueRootLayout = layout.fsSegments
@@ -1437,17 +1536,51 @@ export function generateGpuiAppRs(
           : page.params.length === 0
             ? `PageState::${page.variantName}(state)`
             : `PageState::${page.variantName} { state, ${page.params.join(", ")} }`;
+    const wildPat =
+      !unit.hasState && page.params.length === 0
+        ? `PageState::${page.variantName}`
+        : !unit.hasState
+          ? `PageState::${page.variantName} { .. }`
+          : page.params.length === 0
+            ? `PageState::${page.variantName}(_)`
+            : `PageState::${page.variantName} { .. }`;
     col.viewArms.push(`            ${pat} => ${wrapExpr},`);
 
+    if (col.hasAnyShortcuts) {
+      const armBody: string[] = [];
+      if (pageParamsType && unit.shortcutCheckLines.length > 0) {
+        armBody.push(
+          `                let params = ${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} };`,
+        );
+      }
+      armBody.push(...unit.shortcutCheckLines);
+      for (let i = page.layoutIndices.length - 1; i >= 0; i--) {
+        const layoutIdx = page.layoutIndices[i]!;
+        const layout = tree.layouts[layoutIdx]!;
+        for (const slotIdx of layout.parallelSlotIndices) {
+          const sm = slotMeta[slotIdx]!;
+          if (sm.shortcutMatcherFnName) {
+            armBody.push(
+              `                if let Some(msg) = ${sm.shortcutMatcherFnName}(&self.slots.${sm.fieldName}, router, theme_mode, event, input_focused) { return Some(msg); }`,
+            );
+          }
+        }
+        const layoutHelper = col.layoutShortcutHelpers[layoutIdx];
+        if (layoutHelper) {
+          armBody.push(
+            `                if let Some(msg) = self.${layoutHelper}(event, input_focused) { return Some(msg); }`,
+          );
+        }
+      }
+      if (armBody.length > 0) {
+        const matchPat = unit.shortcutCheckLines.length > 0 ? pat : wildPat;
+        col.shortcutMatchArms.push(
+          [`            ${matchPat} => {`, ...armBody, "            }"].join("\n"),
+        );
+      }
+    }
+
     if (devtoolsManifest) {
-      const wildPat =
-        !unit.hasState && page.params.length === 0
-          ? `PageState::${page.variantName}`
-          : !unit.hasState
-            ? `PageState::${page.variantName} { .. }`
-            : page.params.length === 0
-              ? `PageState::${page.variantName}(_)`
-              : `PageState::${page.variantName} { .. }`;
       const routeEntry = devtoolsManifest.routes[pageIdx];
       const layoutExpr =
         routeEntry && routeEntry.layoutIds.length > 0
@@ -1752,6 +1885,43 @@ export function generateGpuiAppRs(
     "            preference: self.theme_pref,",
     "        }",
     "    }",
+    ...(hasAnyShortcuts
+      ? [
+          "",
+          ...col.layoutShortcutHelperDefs,
+          "",
+          "    #[allow(unused_variables, unreachable_patterns, clippy::needless_borrows_for_generic_args)]",
+          "    pub fn match_shortcut(",
+          "        &self,",
+          "        event: draki_runtime::shortcut::ShortcutKeyEvent,",
+          "        input_focused: bool,",
+          "    ) -> Option<AppMessage> {",
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          "        if router.current_route::<Route>().is_some() {",
+          "            match &self.page {",
+          ...col.shortcutMatchArms,
+          "                _ => {}",
+          "            }",
+          "        }",
+          "        if !input_focused && !event.captured && !event.repeat {",
+          "            if event.shortcut == draki_runtime::shortcut::Shortcut::new(",
+          "                draki_runtime::shortcut::ShortcutModifiers::ALT,",
+          "                draki_runtime::shortcut::KeyCode::ArrowLeft,",
+          "            ) {",
+          "                return Some(AppMessage::Router(RouterMessage::Back));",
+          "            }",
+          "            if event.shortcut == draki_runtime::shortcut::Shortcut::new(",
+          "                draki_runtime::shortcut::ShortcutModifiers::ALT,",
+          "                draki_runtime::shortcut::KeyCode::ArrowRight,",
+          "            ) {",
+          "                return Some(AppMessage::Router(RouterMessage::Forward));",
+          "            }",
+          "        }",
+          "        None",
+          "    }",
+        ]
+      : []),
     "",
     "    #[allow(unused_variables)]",
     "    pub fn title(&self) -> String {",
@@ -2271,6 +2441,7 @@ export function generateGpuiAppRs(
     "    title_override: Option<String>,",
     "    lifecycle: Option<std::sync::Arc<std::sync::Mutex<AppLifecycle>>>,",
     "    pending_plugin_results: Vec<(String, __DrakiPluginResultCb)>,",
+    ...(hasAnyShortcuts ? ["    _shortcut_sub: gpui::Subscription,"] : []),
     ...(devtools
       ? [
           "    devtools: Option<draki_gpui_core::devtools::GpuiDevTools>,",
@@ -2332,6 +2503,35 @@ export function generateGpuiAppRs(
           "            });",
         ]
       : []),
+    ...(hasAnyShortcuts
+      ? [
+          "        let __shortcut_window_id = window.window_handle().window_id();",
+          "        let __shortcut_app = cx.weak_entity();",
+          "        let _shortcut_sub = cx.intercept_keystrokes(move |ev, window, cx| {",
+          "            if window.window_handle().window_id() != __shortcut_window_id {",
+          "                return;",
+          "            }",
+          "            let Some(key_event) = draki_gpui_core::shortcut::keystroke_to_shortcut_event(&ev.keystroke, false) else {",
+          "                return;",
+          "            };",
+          "            let Some(entity) = __shortcut_app.upgrade() else {",
+          "                return;",
+          "            };",
+          "            let matched = {",
+          "                let app = entity.read(cx);",
+          "                let input_focused = app.inputs.has_focused_input(window, cx);",
+          "                app.state.match_shortcut(key_event, input_focused)",
+          "            };",
+          "            if let Some(msg) = matched {",
+          "                cx.stop_propagation();",
+          "                window.prevent_default();",
+          "                entity.update(cx, |app, cx| {",
+          "                    app.dispatch(msg, window, cx);",
+          "                });",
+          "            }",
+          "        });",
+        ]
+      : []),
     "        let mut app = Self {",
     "            state,",
     "            inputs: draki_gpui_core::InputHost::new(),",
@@ -2340,6 +2540,7 @@ export function generateGpuiAppRs(
     "            title_override,",
     "            lifecycle,",
     "            pending_plugin_results: Vec::new(),",
+    ...(hasAnyShortcuts ? ["            _shortcut_sub,"] : []),
     ...(devtools ? ["            devtools,", "            devtools_hub,"] : []),
     "        };",
     ...(devtools ? ["        app.sync_devtools();"] : []),
@@ -2633,6 +2834,7 @@ export function generateGpuiAppRs(
     "",
     "impl gpui::Render for App {",
     "    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {",
+    "        self.inputs.begin_frame();",
     "        let next_title = self.title();",
     "        if next_title != self.last_title {",
     "            window.set_window_title(&next_title);",
@@ -2679,6 +2881,7 @@ export function generateGpuiAppRs(
     ...notFoundRenderBody,
     "}",
     "",
+    ...slotMeta.flatMap((s) => (s.shortcutMatcherDef ? [s.shortcutMatcherDef, ""] : [])),
     ...slotMeta.map((s) => s.renderFnDef),
     "",
     ...col.viewFns,

@@ -34,6 +34,7 @@ import {
   createContractAction,
   createContractModelProxy,
   dialog,
+  navigate,
   notify,
   opener,
   pluginEffect,
@@ -43,6 +44,8 @@ import {
   useMarkdown,
   useParams,
   useRoute,
+  useShortcut,
+  useShortcuts,
   useTextEditor,
   useTheme,
   useUiState,
@@ -2572,5 +2575,225 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     });
     assertValidRustSyntax(emptyNfCode);
     assert.ok(emptyNfCode.includes("404 — Page Not Found"));
+  });
+
+  test("emits GPUI in-app shortcuts via AppState::match_shortcut and cx.intercept_keystrokes with input focus guard", () => {
+    const layoutEval = runWithEvalContext({}, (ctx) => {
+      const [sidebarOpen, setSidebarOpen] = useUiState(true, "sidebarOpen");
+      const theme = useTheme();
+      const route = useRoute();
+      useShortcuts({
+        "CmdOrCtrl+B": setSidebarOpen.toggle,
+        "CmdOrCtrl+Shift+D": theme.toggle,
+        "Alt+2": route.push("/settings"),
+      });
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [jsx(Text, { children: sidebarOpen.select("open", "closed") })],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/layout.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    const homeEval = runWithEvalContext({}, (ctx) => {
+      const [count, setCount] = useUiState(0, "count");
+      const [modalOpen, setModalOpen] = useUiState(false, "modalOpen");
+      const [query, setQuery] = useUiState("", "query");
+
+      useShortcut("Escape", setQuery.clear, { when: query.isEmpty().not() });
+      useShortcut("Escape", setModalOpen(false), { when: modalOpen, allowInInput: true });
+      useShortcut("CmdOrCtrl+K", batch(setCount.inc(1), setModalOpen.toggle));
+      useShortcut("Alt+1", navigate("/"));
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Input, { value: query, onChange: setQuery, placeholder: "Search" }),
+            jsx(Text, { children: count }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    const settingsEval = runWithEvalContext({}, () => ({
+      version: 1 as const,
+      kind: "page" as const,
+      source: "app/settings/page.tsx",
+      root: validateAndLowerNode(jsx(Text, { children: "Settings" })),
+    }));
+
+    const inspectorEval = runWithEvalContext({}, (ctx) => {
+      const [pinned, setPinned] = useUiState(false, "pinned");
+      useShortcut("CmdOrCtrl+Shift+I", setPinned.toggle, { repeat: true });
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/@inspector/default.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: pinned.select("pinned", "free") })),
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [
+          {
+            segments: [],
+            tsxPath: "app/layout.tsx",
+            moduleName: "layout_root",
+            fieldName: "root",
+            appMsgVariant: "LayoutRoot",
+            viewFnName: "view_layout_root",
+            params: [],
+            slotNames: ["inspector"],
+            parallelSlotIndices: [0],
+            ir: layoutEval,
+          },
+        ],
+        parallelSlots: [
+          {
+            name: "inspector",
+            fieldName: "inspector",
+            pascalId: "Inspector",
+            pages: [],
+            fallback: {
+              tsxPath: "app/@inspector/default.tsx",
+              moduleName: "slot_inspector_default",
+              appMsgVariant: "SlotInspectorDefault",
+              viewFnName: "view_slot_inspector_default",
+              ir: inspectorEval,
+            },
+          },
+        ],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [0],
+            ir: homeEval,
+          },
+          {
+            segments: [{ kind: "static", name: "settings" }],
+            tsxPath: "app/settings/page.tsx",
+            variantName: "Settings",
+            moduleName: "page_settings",
+            appMsgVariant: "PageSettings",
+            viewFnName: "view_page_settings",
+            params: [],
+            layoutIndices: [0],
+            ir: settingsEval,
+          },
+        ],
+      },
+      "/tmp/src/generated",
+      { devtools: true },
+    );
+
+    assertValidRustSyntax(code);
+    assert.ok(code.includes("_shortcut_sub: gpui::Subscription"));
+    assert.ok(code.includes("self.inputs.begin_frame();"));
+    assert.ok(code.includes("fn match_slot_inspector_shortcut("));
+
+    // Verify intercept_keystrokes wires conversion, focus guard, propagation stop, prevent_default, and dispatch.
+    assert.match(
+      code,
+      /cx\.intercept_keystrokes\([\s\S]*?keystroke_to_shortcut_event\(&ev\.keystroke,\s*false\)[\s\S]*?app\.inputs\.has_focused_input\(window,\s*cx\)[\s\S]*?app\.state\.match_shortcut\(key_event,\s*input_focused\)[\s\S]*?cx\.stop_propagation\(\);[\s\S]*?window\.prevent_default\(\);[\s\S]*?app\.dispatch\(msg,\s*window,\s*cx\);/,
+    );
+
+    // Verify layout shortcuts (CmdOrCtrl+B, CmdOrCtrl+Shift+D, Alt+2).
+    const layoutStart = code.indexOf("fn match_layout_root_shortcut(");
+    const matchStart = code.indexOf("pub fn match_shortcut(");
+    const titleStart = code.indexOf("pub fn title(&self)", matchStart);
+    assert.ok(layoutStart > 0 && matchStart > layoutStart && titleStart > matchStart);
+
+    const layoutBody = code.slice(layoutStart, matchStart);
+    assert.match(
+      layoutBody,
+      /ShortcutBinding::new\(draki_runtime::shortcut::ShortcutModifiers::NONE,\s*true,\s*draki_runtime::shortcut::KeyCode::KeyB,\s*false,\s*false\)[\s\S]*?AppMessage::LayoutRoot\(/,
+    );
+    assert.match(
+      layoutBody,
+      /ShortcutBinding::new\(draki_runtime::shortcut::ShortcutModifiers::SHIFT,\s*true,\s*draki_runtime::shortcut::KeyCode::KeyD,\s*false,\s*false\)[\s\S]*?AppMessage::Theme\(ThemeMessage::Toggle\)/,
+    );
+    assert.match(
+      layoutBody,
+      /ShortcutBinding::new\(draki_runtime::shortcut::ShortcutModifiers::ALT,\s*false,\s*draki_runtime::shortcut::KeyCode::Digit2,\s*false,\s*false\)[\s\S]*?AppMessage::Router\(RouterMessage::Push\(Location::parse\("\/settings"\)\)\)/,
+    );
+
+    // Verify slot repeat flag.
+    assert.match(
+      code,
+      /ShortcutBinding::new\(draki_runtime::shortcut::ShortcutModifiers::SHIFT,\s*true,\s*draki_runtime::shortcut::KeyCode::KeyI,\s*false,\s*true\)/,
+    );
+
+    // Verify LIFO precedence, when guards, CmdOrCtrl+K, and page-before-slot-before-layout delegation inside match_shortcut.
+    const matchBody = code.slice(matchStart, titleStart);
+    assert.match(
+      matchBody,
+      /ShortcutBinding::new\(draki_runtime::shortcut::ShortcutModifiers::NONE,\s*true,\s*draki_runtime::shortcut::KeyCode::KeyK,\s*false,\s*false\)[\s\S]*?AppMessage::PageHome\(/,
+    );
+    const modalEscIdx = matchBody.search(
+      /KeyCode::Escape,\s*true,\s*false\)\.matches_event\(event,\s*input_focused\)\s*&&\s*\(state\.modal_open\)/,
+    );
+    const queryEscIdx = matchBody.search(
+      /KeyCode::Escape,\s*false,\s*false\)\.matches_event\(event,\s*input_focused\)\s*&&\s*\(draki_ops::not\(draki_ops::str_is_empty\(&state\.query\)\)\)/,
+    );
+    const slotIdx = matchBody.indexOf("match_slot_inspector_shortcut(&self.slots.inspector");
+    const layoutIdx = matchBody.indexOf("self.match_layout_root_shortcut(event, input_focused)");
+    assert.ok(modalEscIdx > 0 && queryEscIdx > 0 && modalEscIdx < queryEscIdx);
+    assert.ok(slotIdx > queryEscIdx && layoutIdx > slotIdx);
+    assert.match(
+      matchBody,
+      /PageState::Settings => \{\s*if let Some\(msg\) = match_slot_inspector_shortcut\([\s\S]*?if let Some\(msg\) = self\.match_layout_root_shortcut/,
+    );
+
+    // Negative control: app without shortcuts does not register intercept_keystrokes or match_shortcut.
+    const plainCode = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "app/settings/page.tsx",
+            variantName: "Settings",
+            moduleName: "page_settings",
+            appMsgVariant: "PageSettings",
+            viewFnName: "view_page_settings",
+            params: [],
+            layoutIndices: [],
+            ir: settingsEval,
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+    assertValidRustSyntax(plainCode);
+    assert.ok(!plainCode.includes("_shortcut_sub"));
+    assert.ok(!plainCode.includes("intercept_keystrokes"));
+    assert.ok(!plainCode.includes("match_shortcut"));
   });
 });

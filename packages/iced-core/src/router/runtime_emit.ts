@@ -8,6 +8,7 @@ export function emitRouterAndThemeRuntime(
   routeToPathArms: string[],
   appMsgVariants: string[],
   devtools = false,
+  hasAnyShortcuts = false,
 ): string[] {
   return [
     "#[allow(unused_imports)]",
@@ -77,6 +78,13 @@ export function emitRouterAndThemeRuntime(
     "    WindowCloseRequested(iced::window::Id),",
     "    WindowMessage(iced::window::Id, Box<AppMessage>),",
     "    Noop,",
+    ...(hasAnyShortcuts
+      ? [
+          "    ShortcutKey(draki_runtime::shortcut::ShortcutKeyEvent),",
+          "    ShortcutFocusProbe(u64, bool),",
+          "    ShortcutFocusComplete(u64),",
+        ]
+      : []),
     ...(devtools
       ? [
           "    DevToolsPoll,",

@@ -16,6 +16,7 @@ import type { ViewHoistPool } from "../emit/hoist.ts";
 import { AutoMessageCollector, emitAutoStateModule } from "../state_emit.ts";
 import { buildCombinedViewFields, emitCombinedStateModule } from "./combined_emit.ts";
 import { irHasLocalActions, toPosixPath, type RouterEmitCollector } from "./helpers.ts";
+import { emitUnitShortcutChecks } from "./shortcuts_emit.ts";
 
 export interface EmitRoutedUnitOptions {
   moduleName: string;
@@ -47,6 +48,8 @@ export interface EmittedRoutedUnit {
   hasNewConstructor: boolean;
   updateParams: string[];
   updateNeedsPathname: boolean;
+  shortcutCheckLines: string[];
+  inputIds: string[];
 }
 
 /**
@@ -66,7 +69,8 @@ export function emitRoutedUnitViewAndState(
     );
   }
 
-  const needsUiAutoModule = localStates.length > 0 || irHasLocalActions(ir.root);
+  const needsUiAutoModule =
+    localStates.length > 0 || irHasLocalActions(ir.root, ir.shortcuts);
   const isCombined = Boolean(contract) && needsUiAutoModule;
   const isAutoState = !contract && needsUiAutoModule;
   const autoMessages = isCombined
@@ -93,19 +97,22 @@ export function emitRoutedUnitViewAndState(
   col.recordTransitionConfig(anim);
 
   const hoistPool = createViewHoistPool(ir.root);
-  const body = emitNode(ir.root, {
+  const inputIdCollector = col.trackShortcutInputs
+    ? { prefix: moduleName, next: 0, ids: [] as string[] }
+    : undefined;
+  const viewCtx = {
     ...(combinedFields ? combinedFields.ctxFields : {}),
     mode:
       modeKind === "routed_layout"
         ? {
-            kind: "routed_layout",
+            kind: "routed_layout" as const,
             pages,
             msgPath: tentativeMsgPath,
             appMsgVariant: tentativeMsgPath ? appMsgVariant : undefined,
             ...(contract ? { stateModPath: moduleName } : {}),
           }
         : {
-            kind: "routed_page",
+            kind: "routed_page" as const,
             pages,
             msgPath: tentativeMsgPath,
             ...(contract ? { stateModPath: moduleName } : {}),
@@ -118,7 +125,15 @@ export function emitRoutedUnitViewAndState(
     hoistPool,
     autoMessages,
     devtools: col.devtools,
-  });
+    ...(inputIdCollector ? { inputIdCollector } : {}),
+  };
+  const body = emitNode(ir.root, viewCtx);
+  const shortcutCheckLines = emitUnitShortcutChecks(
+    ir.shortcuts,
+    { ...viewCtx, hoistPool: undefined, inputIdCollector: undefined },
+    appMsgVariant,
+    "                ",
+  );
 
   let stateModName = moduleName;
   let stateType = contract?.structName;
@@ -204,5 +219,7 @@ export function emitRoutedUnitViewAndState(
     hasNewConstructor: dataHasNewConstructor,
     updateParams,
     updateNeedsPathname,
+    shortcutCheckLines,
+    inputIds: inputIdCollector ? inputIdCollector.ids : [],
   };
 }

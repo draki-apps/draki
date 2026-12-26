@@ -8,6 +8,7 @@ import {
   StaticEvalError,
   DRAKI_BINDING_SYMBOL,
   type ParamBinding,
+  type RouteActionBinding,
   type RouteExprBinding,
   type RouterActionBinding,
   type SymbolicRoute,
@@ -193,6 +194,18 @@ export function createRouteProxy(): SymbolicRoute {
         `route.setError(${JSON.stringify(message)})`,
       );
     },
+    get goBack(): RouteActionBinding {
+      return createRouteValueProxy<RouteActionBinding>(
+        { kind: "route_action", action: "back" },
+        "route.goBack",
+      );
+    },
+    get goForward(): RouteActionBinding {
+      return createRouteValueProxy<RouteActionBinding>(
+        { kind: "route_action", action: "forward" },
+        "route.goForward",
+      );
+    },
     is(href: string): boolean {
       if (typeof href !== "string" || !href.startsWith("/")) {
         throw new StaticEvalError(`route.is(href) requires a static route string starting with "/".`);
@@ -206,6 +219,24 @@ export function createRouteProxy(): SymbolicRoute {
       return createRouteValueProxy<boolean>(
         { kind: "route_starts_with", prefix },
         `route.startsWith("${prefix}")`,
+      );
+    },
+    push(href: string): RouteActionBinding {
+      if (typeof href !== "string" || !href.startsWith("/")) {
+        throw new StaticEvalError(`route.push(href) requires a static route string starting with "/".`);
+      }
+      return createRouteValueProxy<RouteActionBinding>(
+        { kind: "route_action", action: "push", href },
+        `route.push("${href}")`,
+      );
+    },
+    replace(href: string): RouteActionBinding {
+      if (typeof href !== "string" || !href.startsWith("/")) {
+        throw new StaticEvalError(`route.replace(href) requires a static route string starting with "/".`);
+      }
+      return createRouteValueProxy<RouteActionBinding>(
+        { kind: "route_action", action: "replace", href },
+        `route.replace("${href}")`,
       );
     },
   };

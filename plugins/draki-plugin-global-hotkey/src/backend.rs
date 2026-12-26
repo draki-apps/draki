@@ -136,7 +136,7 @@ impl NativeHotkeyBackend {
 #[cfg(not(target_arch = "wasm32"))]
 impl HotkeyBackend for NativeHotkeyBackend {
     fn register(&self, shortcut: &Shortcut) -> Result<u32, HotkeyError> {
-        let native = shortcut.to_native_hotkey();
+        let native = crate::shortcut::to_native_hotkey(*shortcut);
         let native_id = native.id();
         MAIN_THREAD_HOTKEYS.with(|cell| {
             let mut state = cell.borrow_mut();

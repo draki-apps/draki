@@ -44,6 +44,7 @@ export function emitPagesCode(
       contract: page.contract,
       ir: page.ir,
       modeKind: "routed_page",
+      appMsgVariant: page.appMsgVariant,
       routeParams: page.params,
       pages: tree.pages,
       col,
@@ -273,6 +274,80 @@ export function emitPagesCode(
 
     if (pageTreeHasContinuousAnim) col.animatedPagePatterns.push(animPat);
     col.viewArms.push(`            ${pat} => ${wrapExpr},`);
+
+    if (col.hasAnyShortcuts) {
+      const armBody: string[] = [];
+      if (pageParamsType && unit.shortcutCheckLines.length > 0) {
+        armBody.push(
+          `                let params = ${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} };`,
+        );
+      }
+      armBody.push(...unit.shortcutCheckLines);
+      // Active parallel slots & layouts from innermost to outermost.
+      for (let i = page.layoutIndices.length - 1; i >= 0; i--) {
+        const layoutIdx = page.layoutIndices[i]!;
+        const layout = tree.layouts[layoutIdx]!;
+        for (const slotIdx of layout.parallelSlotIndices) {
+          const sm = slotMeta[slotIdx]!;
+          if (sm.shortcutMatcherFnName) {
+            armBody.push(
+              `                if let Some(msg) = ${sm.shortcutMatcherFnName}(&self.slots.${sm.fieldName}, router, theme_mode, event, input_focused) { return Some(msg); }`,
+            );
+          }
+        }
+        const layoutHelper = col.layoutShortcutHelpers[layoutIdx];
+        if (layoutHelper) {
+          armBody.push(
+            `                if let Some(msg) = self.${layoutHelper}(event, input_focused) { return Some(msg); }`,
+          );
+        }
+      }
+      if (armBody.length > 0) {
+        const matchPat = unit.shortcutCheckLines.length > 0 ? pat : animPat;
+        col.shortcutMatchArms.push(
+          [`            ${matchPat} => {`, ...armBody, "            }"].join("\n"),
+        );
+      }
+
+      if (col.trackShortcutInputs) {
+        const staticIds: string[] = [...unit.inputIds];
+        const slotIdExprs: string[] = [];
+        for (let i = page.layoutIndices.length - 1; i >= 0; i--) {
+          const layoutIdx = page.layoutIndices[i]!;
+          const layout = tree.layouts[layoutIdx]!;
+          for (const id of col.layoutInputIds[layoutIdx] ?? []) {
+            if (!staticIds.includes(id)) staticIds.push(id);
+          }
+          for (const slotIdx of layout.parallelSlotIndices) {
+            const sm = slotMeta[slotIdx]!;
+            if (sm.inputIdsFnName) {
+              slotIdExprs.push(
+                `                ids.extend_from_slice(${sm.inputIdsFnName}(&self.slots.${sm.fieldName}));`,
+              );
+            }
+          }
+        }
+        if (staticIds.length > 0 || slotIdExprs.length > 0) {
+          const initVec =
+            staticIds.length > 0
+              ? `vec![${staticIds.map((id) => JSON.stringify(id)).join(", ")}]`
+              : "Vec::new()";
+          if (slotIdExprs.length === 0) {
+            col.shortcutInputIdArms.push(`            ${animPat} => ${initVec},`);
+          } else {
+            col.shortcutInputIdArms.push(
+              [
+                `            ${animPat} => {`,
+                `                let mut ids = ${initVec};`,
+                ...slotIdExprs,
+                "                ids",
+                "            }",
+              ].join("\n"),
+            );
+          }
+        }
+      }
+    }
 
     if (col.devtools) {
       const routeEntry = col.devtoolsRoutes?.get(page.variantName);

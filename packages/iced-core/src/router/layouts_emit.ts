@@ -37,10 +37,36 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
     }
 
     col.layoutHasState.push(unit.hasState);
+    col.layoutInputIds.push(unit.inputIds);
     if (unit.hasState) {
       col.layoutStateFields.push(
         `    pub ${layout.fieldName}: ${unit.stateModName}::${unit.stateType},`,
       );
+    }
+
+    if (unit.shortcutCheckLines.length > 0) {
+      const helperName = `match_layout_${layout.fieldName}_shortcut`;
+      col.layoutShortcutHelpers.push(helperName);
+      const stateBind = unit.hasState
+        ? [`        let state = &self.layouts.${layout.fieldName};`]
+        : [];
+      const bodyLines = unit.shortcutCheckLines.map((line) =>
+        line.startsWith("        ") ? line.slice(8) : line,
+      );
+      col.layoutShortcutHelperDefs.push(
+        [
+          "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
+          `    fn ${helperName}(&self, event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<AppMessage> {`,
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          ...stateBind,
+          ...bodyLines,
+          "        None",
+          "    }",
+        ].join("\n"),
+      );
+    } else {
+      col.layoutShortcutHelpers.push(undefined);
     }
 
     const isTrueRootLayout = layout.fsSegments

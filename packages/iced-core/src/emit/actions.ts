@@ -129,6 +129,19 @@ function emitLocalUiAction(
   return ctx.uiMsgWrap ? ctx.uiMsgWrap(inner) : inner;
 }
 
+function emitRouteMessage(val: Extract<IrValue, { kind: "route_action" }>): string {
+  switch (val.action) {
+    case "push":
+      return `RouterMessage::Push(Location::parse(${escapeRustString(val.href ?? "/")}))`;
+    case "replace":
+      return `RouterMessage::Replace(Location::parse(${escapeRustString(val.href ?? "/")}))`;
+    case "back":
+      return "RouterMessage::Back";
+    case "forward":
+      return "RouterMessage::Forward";
+  }
+}
+
 export function emitUnitMessageExpr(
   val: IrValue,
   tag: PrimitiveTag,
@@ -160,6 +173,12 @@ export function emitUnitMessageExpr(
     return ctx.mode.kind === "routed_page"
       ? `RouteEvent::Theme(${themeVariant})`
       : `AppMessage::Theme(${themeVariant})`;
+  }
+  if (val.kind === "route_action") {
+    const routeMsg = emitRouteMessage(val);
+    return ctx.mode.kind === "routed_page"
+      ? `RouteEvent::Router(${routeMsg})`
+      : `AppMessage::Router(${routeMsg})`;
   }
   if (val.kind === "local_action") {
     return wrapOuterLocalMessage(emitLocalUiAction(val, tag, propName, ctx), tag, propName, ctx);
@@ -197,7 +216,82 @@ export function emitUnitMessageExpr(
     );
   }
   throw new StaticEvalError(
-    `<${tag} ${propName}> expected contract action, useUiState() action, router action (useRoute()), or theme action binding.`,
+    `<${tag} ${propName}> expected contract action, useUiState() action, router/route action (useRoute()), or theme action binding.`,
+  );
+}
+
+/**
+ * Emits a direct `AppMessage` expression (bypassing `RouteEvent`) for top-level app handlers
+ * such as in-app keyboard shortcuts evaluated inside `App::match_shortcut`.
+ */
+export function emitDirectAppMessageExpr(
+  val: IrValue,
+  tag: PrimitiveTag,
+  propName: string,
+  ctx: EmitViewContext,
+  appMsgVariant?: string,
+): string {
+  if (val.kind === "router_action") {
+    const routerVariant =
+      val.action === "clear_error"
+        ? "RouterMessage::ClearError"
+        : val.action === "set_loading"
+          ? `RouterMessage::SetLoading(${val.value})`
+          : val.message === null
+            ? "RouterMessage::SetError(None)"
+            : `RouterMessage::SetError(Some(${escapeRustString(val.message)}.to_string()))`;
+    return `AppMessage::Router(${routerVariant})`;
+  }
+  if (val.kind === "theme_action") {
+    const themeVariant =
+      val.action === "toggle"
+        ? "ThemeMessage::Toggle"
+        : val.action === "set_light"
+          ? "ThemeMessage::SetLight"
+          : val.action === "set_system"
+            ? "ThemeMessage::SetSystem"
+            : "ThemeMessage::SetDark";
+    return `AppMessage::Theme(${themeVariant})`;
+  }
+  if (val.kind === "route_action") {
+    return `AppMessage::Router(${emitRouteMessage(val)})`;
+  }
+  const targetVariant = appMsgVariant ?? (ctx.mode.kind === "routed_layout" ? ctx.mode.appMsgVariant : undefined);
+  const wrapApp = (inner: string): string => {
+    if (!targetVariant) {
+      throw new StaticEvalError(
+        `<${tag} ${propName}> requires an enclosing page, layout, or slot AppMessage variant.`,
+      );
+    }
+    return `AppMessage::${targetVariant}(${inner})`;
+  };
+  if (val.kind === "local_action") {
+    return wrapApp(emitLocalUiAction(val, tag, propName, ctx));
+  }
+  if (val.kind === "contract_action") {
+    return wrapApp(emitLocalContractAction(val, tag, propName, ctx));
+  }
+  if (val.kind === "combined_action") {
+    if (val.actions.length === 0) {
+      throw new StaticEvalError(`<${tag} ${propName}> combined action cannot be empty.`);
+    }
+    const innerMsgs = val.actions.map((act) =>
+      act.kind === "contract_action"
+        ? emitLocalContractAction(act, tag, propName, ctx)
+        : emitLocalUiAction(act, tag, propName, ctx),
+    );
+    if (innerMsgs.length === 1) {
+      return wrapApp(innerMsgs[0]!);
+    }
+    if (!ctx.batchMsgCtor) {
+      throw new StaticEvalError(
+        `<${tag} ${propName}> combines multiple actions across contract/UI state without a Batch message enum.`,
+      );
+    }
+    return wrapApp(`${ctx.batchMsgCtor}(vec![${innerMsgs.join(", ")}])`);
+  }
+  throw new StaticEvalError(
+    `<${tag} ${propName}> expected contract action, useUiState() action, router/route action (useRoute()), or theme action binding.`,
   );
 }
 
@@ -211,6 +305,7 @@ export function emitPayloadMessageClosure(
   if (
     val.kind === "router_action" ||
     val.kind === "theme_action" ||
+    val.kind === "route_action" ||
     val.kind === "local_action" ||
     val.kind === "combined_action" ||
     (val.kind === "contract_action" &&

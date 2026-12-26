@@ -5,6 +5,7 @@ import {
   isSegmentPrefix,
   type DevToolsRouteEntry,
   type IrNode,
+  type IrShortcutDecl,
   type IrValue,
   type PageIrEntry,
   type RouteBoundaryEntry,
@@ -32,7 +33,10 @@ function irValueHasLocalAction(val: IrValue): boolean {
   return false;
 }
 
-export function irHasLocalActions(node: IrNode): boolean {
+export function irHasLocalActions(node: IrNode, shortcuts?: readonly IrShortcutDecl[]): boolean {
+  if (shortcuts && shortcuts.some((s) => irValueHasLocalAction(s.action))) {
+    return true;
+  }
   for (const val of Object.values(node.props)) {
     if (irValueHasLocalAction(val)) return true;
   }
@@ -301,6 +305,10 @@ export interface EmittedSlotMeta {
   renderFnName: string;
   renderFnDef: string;
   animatedVariantPatterns: string[];
+  shortcutMatcherFnName?: string;
+  shortcutMatcherDef?: string;
+  inputIdsFnName?: string;
+  inputIdsFnDef?: string;
 }
 
 export interface EmittedBoundaryMeta {
@@ -323,6 +331,9 @@ export interface EmittedBoundaries {
 export interface RouterEmitCollector {
   outDir: string;
   devtools: boolean;
+  hasAnyShortcuts: boolean;
+  trackShortcutInputs: boolean;
+  allShortcuts: IrShortcutDecl[];
   devtoolsRoutes?: Map<string, DevToolsRouteEntry>;
   devtoolsRouteMetaArms: string[];
   modDecls: string[];
@@ -337,10 +348,15 @@ export interface RouterEmitCollector {
   layoutHasContinuousAnim: boolean[];
   boundaryStateFields: string[];
   boundaryMountExprs: string[];
+  layoutShortcutHelpers: Array<string | undefined>;
+  layoutShortcutHelperDefs: string[];
+  layoutInputIds: string[][];
   pageStateVariants: string[];
   fromRouteArms: string[];
   pageMountArms: string[];
   animatedPagePatterns: string[];
+  shortcutMatchArms: string[];
+  shortcutInputIdArms: string[];
   updateArms: string[];
   viewArms: string[];
   titleArms: string[];

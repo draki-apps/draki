@@ -28,6 +28,8 @@ export function emitParallelSlotCode(
   const viewArms: string[] = [];
   const mountArms: string[] = [];
   const animatedVariantPatterns: string[] = [];
+  const shortcutArms: string[] = [];
+  const inputIdArms: string[] = [];
 
   const sortedSlotPages = [...slot.pages].sort((a, b) =>
     compareRouteSpecificity(a.segments, b.segments),
@@ -39,6 +41,7 @@ export function emitParallelSlotCode(
       contract: page.contract,
       ir: page.ir,
       modeKind: "routed_page",
+      appMsgVariant: page.appMsgVariant,
       routeParams: page.params,
       pages: tree.pages,
       col,
@@ -213,6 +216,22 @@ export function emitParallelSlotCode(
     viewArms.push(
       `        ${pat} => ${page.viewFnName}(${callArgs.join(", ")}).map(${mapClosure}),`,
     );
+    if (unit.shortcutCheckLines.length > 0) {
+      const paramBind = paramsType
+        ? [`            let params = ${paramsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} };`]
+        : [];
+      const bodyLines = unit.shortcutCheckLines.map((line) =>
+        line.startsWith("    ") ? line.slice(4) : line,
+      );
+      shortcutArms.push(
+        [`        ${pat} => {`, ...paramBind, ...bodyLines, "        }"].join("\n"),
+      );
+    }
+    if (unit.inputIds.length > 0) {
+      inputIdArms.push(
+        `        ${animPat} => &[${unit.inputIds.map((id) => JSON.stringify(id)).join(", ")}],`,
+      );
+    }
   }
 
   const fb = emitSlotFallback(slot, enumName, tree, col);
@@ -221,6 +240,8 @@ export function emitParallelSlotCode(
   viewArms.push(...fb.viewArms);
   mountArms.push(...fb.mountArms);
   animatedVariantPatterns.push(...fb.animatedVariantPatterns);
+  shortcutArms.push(...fb.shortcutArms);
+  inputIdArms.push(...fb.inputIdArms);
 
   const enumDef = [
     "#[derive(Debug)]",
@@ -278,6 +299,37 @@ export function emitParallelSlotCode(
     "}",
   ].join("\n");
 
+  let shortcutMatcherFnName: string | undefined;
+  let shortcutMatcherDef: string | undefined;
+  if (shortcutArms.length > 0) {
+    shortcutMatcherFnName = `match_slot_${slot.fieldName}_shortcut`;
+    shortcutMatcherDef = [
+      "#[allow(unused_variables, unreachable_patterns, clippy::needless_borrows_for_generic_args)]",
+      `fn ${shortcutMatcherFnName}(slot: &${enumName}, router: &Router, theme_mode: ThemeContext, event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<AppMessage> {`,
+      "    match slot {",
+      ...shortcutArms,
+      "        _ => {}",
+      "    }",
+      "    None",
+      "}",
+    ].join("\n");
+  }
+
+  let inputIdsFnName: string | undefined;
+  let inputIdsFnDef: string | undefined;
+  if (inputIdArms.length > 0) {
+    inputIdsFnName = `slot_${slot.fieldName}_input_ids`;
+    inputIdsFnDef = [
+      "#[allow(dead_code, unreachable_patterns)]",
+      `fn ${inputIdsFnName}(slot: &${enumName}) -> &'static [&'static str] {`,
+      "    match slot {",
+      ...inputIdArms,
+      "        _ => &[],",
+      "    }",
+      "}",
+    ].join("\n");
+  }
+
   return {
     fieldName: slot.fieldName,
     enumName,
@@ -285,5 +337,7 @@ export function emitParallelSlotCode(
     renderFnName,
     renderFnDef,
     animatedVariantPatterns,
+    ...(shortcutMatcherFnName ? { shortcutMatcherFnName, shortcutMatcherDef } : {}),
+    ...(inputIdsFnName ? { inputIdsFnName, inputIdsFnDef } : {}),
   };
 }

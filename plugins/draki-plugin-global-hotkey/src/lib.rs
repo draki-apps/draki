@@ -16,7 +16,7 @@ use thiserror::Error;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::NativeHotkeyBackend;
 pub use backend::{ChannelHotkeyEventSource, HotkeyBackend, HotkeyEventSource, RawHotkeyEvent};
-pub use shortcut::{KeyCode, Shortcut, ShortcutModifiers};
+pub use shortcut::{KeyCode, Shortcut, ShortcutModifiers, ShortcutParseError};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "global-hotkey";
@@ -38,6 +38,17 @@ pub enum HotkeyError {
 
     #[error("hotkey `{id}` is not registered")]
     NotRegistered { id: String },
+}
+
+impl From<ShortcutParseError> for HotkeyError {
+    fn from(err: ShortcutParseError) -> Self {
+        match err {
+            ShortcutParseError::EmptyShortcut => Self::EmptyShortcut,
+            ShortcutParseError::InvalidShortcut { input, reason } => {
+                Self::InvalidShortcut { input, reason }
+            }
+        }
+    }
 }
 
 /// Key press transition reported by a global shortcut trigger.
@@ -527,7 +538,7 @@ mod tests {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use global_hotkey::hotkey::{Code, Modifiers};
-            let native = all_mods.to_native_hotkey();
+            let native = crate::shortcut::to_native_hotkey(all_mods);
             assert_eq!(
                 native.mods,
                 Modifiers::META | Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT
@@ -537,7 +548,7 @@ mod tests {
 
         assert!(matches!(
             Shortcut::parse_for_platform("   ", TargetPlatform::Macos),
-            Err(HotkeyError::EmptyShortcut)
+            Err(ShortcutParseError::EmptyShortcut)
         ));
 
         let invalid_cases = [
@@ -558,7 +569,7 @@ mod tests {
             assert!(
                 matches!(
                     err,
-                    HotkeyError::InvalidShortcut { ref input, ref reason }
+                    ShortcutParseError::InvalidShortcut { ref input, ref reason }
                         if input == invalid && reason.contains(expected_reason)
                 ),
                 "unexpected error for `{invalid}`: {err:?}"

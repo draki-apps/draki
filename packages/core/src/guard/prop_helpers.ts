@@ -109,6 +109,7 @@ export function lowerEventHandler(tag: string, rawKey: string, value: unknown): 
   if (
     binding?.kind === "router_action" ||
     binding?.kind === "theme_action" ||
+    binding?.kind === "route_action" ||
     binding?.kind === "local_action" ||
     binding?.kind === "local_setter" ||
     binding?.kind === "local_widget_action" ||
@@ -119,7 +120,7 @@ export function lowerEventHandler(tag: string, rawKey: string, value: unknown): 
   }
   throw new StaticEvalError(
     `Non-statically-evaluable value in <${tag} ${rawKey}={...}>: found ${describeInvalidValue(value)}. ` +
-      `Event handlers must bind to a contract action (actions.*), useUiState() setter/action, router action (useRoute()), or theme action.`,
+      `Event handlers must bind to a contract action (actions.*), useUiState() setter/action, router/route action (useRoute()), or theme action.`,
     { tag, prop: rawKey },
   );
 }

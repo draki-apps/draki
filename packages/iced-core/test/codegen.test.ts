@@ -2,12 +2,27 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
 import {
+  Column,
+  Input,
   StaticEvalError,
+  Text,
+  TextEditor,
+  batch,
   localLottie,
+  navigate,
+  runWithEvalContext,
+  useRoute,
+  useShortcut,
+  useShortcuts,
+  useTextEditor,
+  useTheme,
+  useUiState,
+  validateAndLowerNode,
   type AppIrTree,
   type IrDocument,
   type RustContractSpec,
 } from "@draki/core";
+import { jsx } from "@draki/core/jsx-runtime";
 import { emitContractRustModule } from "../src/contract_emit.ts";
 import { formatRustCode, generateAppRouterRs, iced } from "../src/index.ts";
 
@@ -3987,5 +4002,281 @@ describe("@draki/iced-core codegen", () => {
     );
     assertValidRustSyntax(emptyNfCode);
     assert.ok(emptyNfCode.includes("404 — Page Not Found"));
+  });
+
+  test("emits platform-portable Iced in-app shortcuts with LIFO precedence, input focus probes, and zero-shortcut omission", () => {
+    const layoutEval = runWithEvalContext({}, (ctx) => {
+      const [sidebarOpen, setSidebarOpen] = useUiState(true, "sidebarOpen");
+      const theme = useTheme();
+      const route = useRoute();
+      useShortcuts({
+        "CmdOrCtrl+B": setSidebarOpen.toggle,
+        "CmdOrCtrl+Shift+D": theme.toggle,
+        "Alt+2": route.push("/settings"),
+      });
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Text, { children: sidebarOpen.select("open", "closed") }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/layout.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    const homeEval = runWithEvalContext({}, (ctx) => {
+      const [count, setCount] = useUiState(0, "count");
+      const [modalOpen, setModalOpen] = useUiState(false, "modalOpen");
+      const [query, setQuery] = useUiState("", "query");
+      const editor = useTextEditor("", "editor");
+
+      useShortcut("Escape", setQuery.clear, { when: query.isEmpty().not() });
+      useShortcut("Escape", setModalOpen(false), { when: modalOpen, allowInInput: true });
+      useShortcut("CmdOrCtrl+K", batch(setCount.inc(1), setModalOpen.toggle));
+      useShortcut("Alt+1", navigate("/"));
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Input, { value: query, onChange: setQuery, placeholder: "Search" }),
+            jsx(TextEditor, { content: editor, placeholder: "Notes" }),
+            jsx(Text, { children: count }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    const settingsEval = runWithEvalContext({}, () => ({
+      version: 1 as const,
+      kind: "page" as const,
+      source: "app/settings/page.tsx",
+      root: validateAndLowerNode(jsx(Text, { children: "Settings" })),
+    }));
+
+    const inspectorEval = runWithEvalContext({}, (ctx) => {
+      const [pinned, setPinned] = useUiState(false, "pinned");
+      const [slotFilter, setSlotFilter] = useUiState("", "slotFilter");
+      useShortcut("CmdOrCtrl+Shift+I", setPinned.toggle, { repeat: true });
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Input, { id: "slot-filter", value: slotFilter, onChange: setSlotFilter }),
+            jsx(Text, { children: pinned.select("yes", "no") }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/@inspector/default.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: ["inspector"],
+          parallelSlotIndices: [0],
+          ir: layoutEval,
+        },
+      ],
+      parallelSlots: [
+        {
+          name: "inspector",
+          fieldName: "inspector",
+          pascalId: "Inspector",
+          pages: [],
+          fallback: {
+            tsxPath: "app/@inspector/default.tsx",
+            moduleName: "slot_inspector_default",
+            appMsgVariant: "SlotInspectorDefault",
+            viewFnName: "view_slot_inspector_default",
+            ir: inspectorEval,
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [0],
+          ir: homeEval,
+        },
+        {
+          segments: [{ kind: "static", name: "settings" }],
+          tsxPath: "app/settings/page.tsx",
+          variantName: "Settings",
+          moduleName: "page_settings",
+          appMsgVariant: "PageSettings",
+          viewFnName: "view_page_settings",
+          params: [],
+          layoutIndices: [0],
+          ir: settingsEval,
+        },
+      ],
+    };
+
+    // Verify both devtools: false and devtools: true branches emit valid, complete shortcut wiring.
+    for (const devtools of [false, true]) {
+      const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out", { devtools }));
+      assertValidRustSyntax(code);
+      assert.ok(code.includes("const DRAKI_DECLARED_SHORTCUTS:"));
+      assert.ok(code.includes("ShortcutKey(draki_runtime::shortcut::ShortcutKeyEvent)"));
+      assert.ok(code.includes("ShortcutFocusProbe(u64, bool)"));
+      assert.ok(code.includes("ShortcutFocusComplete(u64)"));
+      assert.ok(code.includes("iced::widget::operation::is_focused"));
+      assert.ok(code.includes("fn match_slot_inspector_shortcut("));
+      assert.ok(code.includes("fn slot_inspector_input_ids("));
+
+      // Verify platform-portable ShortcutBinding emissions (cmd_or_ctrl: true, exact modifiers & flags).
+      assert.match(
+        code,
+        /ShortcutBinding::new\(\s*draki_runtime::shortcut::ShortcutModifiers::NONE,\s*true,\s*draki_runtime::shortcut::KeyCode::KeyK,\s*false,\s*false,?\s*\)/,
+      );
+      assert.match(
+        code,
+        /ShortcutBinding::new\(\s*draki_runtime::shortcut::ShortcutModifiers::NONE,\s*true,\s*draki_runtime::shortcut::KeyCode::KeyB,\s*false,\s*false,?\s*\)/,
+      );
+      assert.match(
+        code,
+        /ShortcutBinding::new\(\s*draki_runtime::shortcut::ShortcutModifiers::SHIFT,\s*true,\s*draki_runtime::shortcut::KeyCode::KeyD,\s*false,\s*false,?\s*\)\s*\.matches_event\(event,\s*input_focused\)\s*\{\s*return Some\(AppMessage::Theme\(ThemeMessage::Toggle\)\);/,
+      );
+      assert.match(
+        code,
+        /ShortcutBinding::new\(\s*draki_runtime::shortcut::ShortcutModifiers::SHIFT,\s*true,\s*draki_runtime::shortcut::KeyCode::KeyI,\s*false,\s*true,?\s*\)/,
+      );
+      assert.match(code, /RouterMessage::Push\(\s*Location::parse\(\s*"\/settings",?\s*\),?\s*\)/);
+
+      // Correlate widget .id(...) emissions with active_shortcut_input_ids() and slot_inspector_input_ids().
+      assert.match(code, /text_input\([\s\S]*?\.id\(iced::widget::Id::new\("__draki_in_page_home_0"\)\)/);
+      assert.match(code, /text_editor\([\s\S]*?\.id\(iced::widget::Id::new\("__draki_ed_page_home_1"\)\)/);
+      assert.match(code, /text_input\([\s\S]*?\.id\(iced::widget::Id::new\("slot-filter"\)\)/);
+      const idsStart = code.indexOf("fn active_shortcut_input_ids(");
+      const idsEnd = code.indexOf("fn handle_shortcut_key(", idsStart);
+      assert.ok(idsStart > 0 && idsEnd > idsStart);
+      const idsBody = code.slice(idsStart, idsEnd);
+      assert.match(idsBody, /vec!\["__draki_in_page_home_0",\s*"__draki_ed_page_home_1"\]/);
+      assert.ok(idsBody.includes("slot_inspector_input_ids(&self.slots.inspector)"));
+
+      // Scope LIFO + when-guard + page-before-slot-before-layout assertions strictly to fn match_shortcut.
+      const matchStart = code.indexOf("fn match_shortcut(");
+      const matchEnd = code.indexOf("fn active_shortcut_input_ids(", matchStart);
+      assert.ok(matchStart > 0 && matchEnd > matchStart);
+      const matchBody = code.slice(matchStart, matchEnd);
+
+      const modalEscIdx = matchBody.search(
+        /KeyCode::Escape,\s*true,\s*false,?\s*\)\s*\.matches_event\(event,\s*input_focused\)\s*&&\s*\(state\.modal_open\)/,
+      );
+      const queryEscIdx = matchBody.search(
+        /KeyCode::Escape,\s*false,\s*false,?\s*\)\s*\.matches_event\(event,\s*input_focused\)\s*&&\s*\(draki_ops::not\(draki_ops::str_is_empty\(&state\.query\)\)\)/,
+      );
+      const slotIdx = matchBody.search(/match_slot_inspector_shortcut\(\s*&self\.slots\.inspector/);
+      const layoutIdx = matchBody.indexOf("self.match_layout_root_shortcut(event, input_focused)");
+      assert.ok(modalEscIdx > 0 && queryEscIdx > 0 && modalEscIdx < queryEscIdx);
+      assert.ok(slotIdx > queryEscIdx && layoutIdx > slotIdx);
+      assert.match(
+        matchBody,
+        /PageState::Settings => \{\s*if let Some\(msg\) = match_slot_inspector_shortcut\([\s\S]*?if let Some\(msg\) = self\.match_layout_root_shortcut/,
+      );
+    }
+
+    // Negative control: app where all shortcuts set allowInInput: true skips input ID tracking.
+    const allowInInputPage = runWithEvalContext({}, (ctx) => {
+      const [val, setVal] = useUiState("", "val");
+      useShortcut("Escape", setVal.clear, { allowInInput: true });
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Input, { value: val, onChange: setVal })),
+      };
+    });
+    const allowAllCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "app/page.tsx",
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [],
+              ir: allowInInputPage,
+            },
+          ],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(allowAllCode);
+    assert.ok(!allowAllCode.includes("__draki_in_"));
+
+    // Negative control: app without shortcuts emits zero shortcut runtime boilerplate.
+    const plainCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "app/settings/page.tsx",
+              variantName: "Settings",
+              moduleName: "page_settings",
+              appMsgVariant: "PageSettings",
+              viewFnName: "view_page_settings",
+              params: [],
+              layoutIndices: [],
+              ir: settingsEval,
+            },
+          ],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(plainCode);
+    assert.ok(!plainCode.includes("DRAKI_DECLARED_SHORTCUTS"));
+    assert.ok(!plainCode.includes("ShortcutKey("));
+    assert.ok(!plainCode.includes("fn match_shortcut("));
   });
 });

@@ -19,6 +19,10 @@ export interface AppEmitParams {
   devtools: boolean;
   devtoolsRouteMetaArms: string[];
   windowConfig?: DrakiWindowConfig;
+  hasAnyShortcuts: boolean;
+  shortcutMatchArms: string[];
+  shortcutInputIdArms: string[];
+  layoutShortcutHelperDefs: string[];
 }
 
 function formatRustF32(n: number): string {
@@ -586,6 +590,36 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
   const computeTitleDefaultExpr = p.defaultTitleExpr.replace(/\bself\.layouts\./g, "layouts.");
   const hostCommandDispatch = p.devtools ? "self.apply_message" : "self.update";
 
+  const shortcutUpdateArms = p.hasAnyShortcuts
+    ? [
+        "            AppMessage::ShortcutKey(event) => self.handle_shortcut_key(event),",
+        "            AppMessage::ShortcutFocusProbe(probe_id, focused) => {",
+        "                if focused",
+        "                    && let Some((_, _, any_focused)) = self",
+        "                        .pending_shortcut_probes",
+        "                        .iter_mut()",
+        "                        .find(|(id, _, _)| *id == probe_id)",
+        "                {",
+        "                    *any_focused = true;",
+        "                }",
+        "                iced::Task::none()",
+        "            }",
+        "            AppMessage::ShortcutFocusComplete(probe_id) => {",
+        "                if let Some(pos) = self",
+        "                    .pending_shortcut_probes",
+        "                    .iter()",
+        "                    .position(|(id, _, _)| *id == probe_id)",
+        "                {",
+        "                    let (_, event, any_focused) = self.pending_shortcut_probes.remove(pos);",
+        "                    if let Some(msg) = self.match_shortcut(event, any_focused) {",
+        "                        return self.update(msg);",
+        "                    }",
+        "                }",
+        "                iced::Task::none()",
+        "            }",
+      ]
+    : [];
+
   const applyMessageBodyLines = [
     "        match message {",
     "            AppMessage::Router(router_msg) => {",
@@ -824,6 +858,14 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "                }",
     "            },",
     "            AppMessage::Noop => iced::Task::none(),",
+    ...(!p.devtools ? shortcutUpdateArms : []),
+    ...(p.hasAnyShortcuts && p.devtools
+      ? [
+          "            AppMessage::ShortcutKey(_)",
+          "            | AppMessage::ShortcutFocusProbe(_, _)",
+          "            | AppMessage::ShortcutFocusComplete(_) => iced::Task::none(),",
+        ]
+      : []),
     ...(p.devtools
       ? [
           "            AppMessage::DevToolsPoll",
@@ -874,6 +916,12 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    window_labels: std::collections::BTreeMap<String, iced::window::Id>,",
     "    ready_windows: std::collections::BTreeSet<iced::window::Id>,",
     "    active_update_window: Option<iced::window::Id>,",
+    ...(p.hasAnyShortcuts
+      ? [
+          "    next_shortcut_probe_id: u64,",
+          "    pending_shortcut_probes: Vec<(u64, draki_runtime::shortcut::ShortcutKeyEvent, bool)>,",
+        ]
+      : []),
     ...(p.devtools
       ? [
           "    devtools: draki_iced_core::devtools::IcedDevTools,",
@@ -958,6 +1006,12 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "            window_labels: std::collections::BTreeMap::new(),",
     "            ready_windows: std::collections::BTreeSet::new(),",
     "            active_update_window: None,",
+    ...(p.hasAnyShortcuts
+      ? [
+          "            next_shortcut_probe_id: 0,",
+          "            pending_shortcut_probes: Vec::new(),",
+        ]
+      : []),
     ...(p.devtools
       ? [
           "            devtools,",
@@ -1374,22 +1428,106 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    pub fn has_active_animation(&self) -> bool {",
     `        ${p.hasActiveAnimExpr}`,
     "    }",
+    ...(p.hasAnyShortcuts
+      ? [
+          "",
+          ...p.layoutShortcutHelperDefs,
+          "",
+          "    #[allow(unused_variables, unreachable_patterns, clippy::needless_borrows_for_generic_args)]",
+          "    fn match_shortcut(",
+          "        &self,",
+          "        event: draki_runtime::shortcut::ShortcutKeyEvent,",
+          "        input_focused: bool,",
+          "    ) -> Option<AppMessage> {",
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          "        if router.current_route::<Route>().is_some() {",
+          "            match &self.page {",
+          ...p.shortcutMatchArms,
+          "                _ => {}",
+          "            }",
+          "        }",
+          "        if !input_focused && !event.captured && !event.repeat {",
+          "            if event.shortcut == draki_runtime::shortcut::Shortcut::new(",
+          "                draki_runtime::shortcut::ShortcutModifiers::ALT,",
+          "                draki_runtime::shortcut::KeyCode::ArrowLeft,",
+          "            ) {",
+          "                return Some(AppMessage::Router(RouterMessage::Back));",
+          "            }",
+          "            if event.shortcut == draki_runtime::shortcut::Shortcut::new(",
+          "                draki_runtime::shortcut::ShortcutModifiers::ALT,",
+          "                draki_runtime::shortcut::KeyCode::ArrowRight,",
+          "            ) {",
+          "                return Some(AppMessage::Router(RouterMessage::Forward));",
+          "            }",
+          "        }",
+          "        None",
+          "    }",
+          "",
+          "    #[allow(unreachable_patterns)]",
+          "    fn active_shortcut_input_ids(&self) -> Vec<&'static str> {",
+          ...(p.shortcutInputIdArms.length > 0
+            ? [
+                "        match &self.page {",
+                ...p.shortcutInputIdArms,
+                "            _ => Vec::new(),",
+                "        }",
+              ]
+            : ["        Vec::new()"]),
+          "    }",
+          "",
+          "    fn handle_shortcut_key(",
+          "        &mut self,",
+          "        event: draki_runtime::shortcut::ShortcutKeyEvent,",
+          "    ) -> iced::Task<AppMessage> {",
+          "        if event.captured {",
+          "            return match self.match_shortcut(event, true) {",
+          "                Some(msg) => self.update(msg),",
+          "                None => iced::Task::none(),",
+          "            };",
+          "        }",
+          "        let input_ids = self.active_shortcut_input_ids();",
+          "        if input_ids.is_empty() {",
+          "            return match self.match_shortcut(event, false) {",
+          "                Some(msg) => self.update(msg),",
+          "                None => iced::Task::none(),",
+          "            };",
+          "        }",
+          "        let probe_id = self.next_shortcut_probe_id;",
+          "        self.next_shortcut_probe_id = self.next_shortcut_probe_id.wrapping_add(1);",
+          "        self.pending_shortcut_probes.push((probe_id, event, false));",
+          "        let probes = iced::Task::batch(input_ids.into_iter().map(move |id| {",
+          "            iced::widget::operation::is_focused(iced::widget::Id::new(id))",
+          "                .map(move |focused| AppMessage::ShortcutFocusProbe(probe_id, focused))",
+          "        }));",
+          "        probes.chain(iced::Task::done(AppMessage::ShortcutFocusComplete(probe_id)))",
+          "    }",
+        ]
+      : []),
     "",
     "    pub fn subscription(&self) -> iced::Subscription<AppMessage> {",
     "        let mut subs = vec![",
     "            iced::window::close_events().map(AppMessage::WindowClosed),",
     "            iced::system::theme_changes().map(AppMessage::SystemThemeChanged),",
-    "            iced::keyboard::listen().filter_map(|event| match event {",
-    "                iced::keyboard::Event::KeyPressed {",
-    "                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowLeft),",
-    "                    modifiers, ..",
-    "                } if modifiers.alt() => Some(AppMessage::Router(RouterMessage::Back)),",
-    "                iced::keyboard::Event::KeyPressed {",
-    "                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowRight),",
-    "                    modifiers, ..",
-    "                } if modifiers.alt() => Some(AppMessage::Router(RouterMessage::Forward)),",
-    "                _ => None,",
-    "            }),",
+    ...(p.hasAnyShortcuts
+      ? [
+          "            iced::event::listen_with(|event, status, _window| {",
+          "                __draki_iced_key_event(&event, status).map(AppMessage::ShortcutKey)",
+          "            }),",
+        ]
+      : [
+          "            iced::keyboard::listen().filter_map(|event| match event {",
+          "                iced::keyboard::Event::KeyPressed {",
+          "                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowLeft),",
+          "                    modifiers, ..",
+          "                } if modifiers.alt() => Some(AppMessage::Router(RouterMessage::Back)),",
+          "                iced::keyboard::Event::KeyPressed {",
+          "                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowRight),",
+          "                    modifiers, ..",
+          "                } if modifiers.alt() => Some(AppMessage::Router(RouterMessage::Forward)),",
+          "                _ => None,",
+          "            }),",
+        ]),
     "        ];",
     ...(p.devtools
       ? [
@@ -1460,6 +1598,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "                draki_iced_core::recorder::record_screenshot(&shot, self.devtools.hub());",
           "                iced::Task::none()",
           "            }",
+          ...shortcutUpdateArms,
           "            AppMessage::DevToolsPoll => {",
           "                let cmds = self.devtools.hub().drain_commands();",
           "                let mut tasks = Vec::new();",

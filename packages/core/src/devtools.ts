@@ -402,6 +402,8 @@ function summarizeIrValue(key: string, val: IrValue): string {
       return "route.errorMessage";
     case "router_action":
       return `route.${val.action}`;
+    case "route_action":
+      return val.href ? `route.${val.action}(${val.href})` : `route.${val.action}`;
     case "theme_is_dark":
       return "theme.isDark";
     case "theme_is_light":

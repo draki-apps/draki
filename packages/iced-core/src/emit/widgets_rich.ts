@@ -10,6 +10,7 @@ import {
   emitFontStruct,
   emitLength,
   emitPadding,
+  escapeRustString,
   formatFloat,
   formatIntOrFloat,
   readBool,
@@ -245,6 +246,11 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
     );
   }
   let expr = `iced::widget::text_editor(&${statePathExpr(contentProp.path, ctx, contentProp.source)})`;
+  if (ctx.inputIdCollector && ctx.loopItemOwned === undefined) {
+    const editorId = `__draki_ed_${ctx.inputIdCollector.prefix}_${ctx.inputIdCollector.next++}`;
+    ctx.inputIdCollector.ids.push(editorId);
+    expr += `.id(iced::widget::Id::new(${escapeRustString(editorId)}))`;
+  }
   if (node.props.placeholder) {
     expr += `.placeholder(${emitStringRefExpr(node.props.placeholder, ctx)})`;
   }

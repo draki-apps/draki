@@ -15,6 +15,11 @@ import {
   extractBinding,
 } from "./proxy.ts";
 import {
+  buildShortcutDecls,
+  type ShortcutAction,
+  type ShortcutOptions,
+} from "./shortcut.ts";
+import {
   LocalStateCollector,
   type BoolSetter,
   type NumberSetter,
@@ -176,4 +181,39 @@ export function useWindowTitle(
     }
   }
   ctx.localStates.windowTitle = lowered;
+}
+
+/**
+ * Registers an in-app keyboard shortcut scoped to the current page, layout, or parallel slot.
+ *
+ * Accepts cross-platform shortcut strings (e.g. `"CmdOrCtrl+K"`, `"CmdOrCtrl+Shift+P"`, `"Escape"`, `"/"`)
+ * and any declarative Draki unit action (`useUiState` action, `actions.*`, `batch(...)`, `theme.*`,
+ * `route.push(...)`, `route.goBack`, `route.goForward`, or `navigate(...)`).
+ */
+export function useShortcut(
+  keys: string | readonly string[],
+  action: ShortcutAction,
+  options?: ShortcutOptions,
+): void {
+  const ctx = currentEvalContext("useShortcut");
+  const decls = buildShortcutDecls(keys, action, options);
+  ctx.localStates.shortcuts.push(...decls);
+}
+
+/**
+ * Registers multiple in-app keyboard shortcuts sharing optional common guard options.
+ */
+export function useShortcuts(
+  bindings: Readonly<Record<string, ShortcutAction>>,
+  options?: ShortcutOptions,
+): void {
+  const ctx = currentEvalContext("useShortcuts");
+  const entries = Object.entries(bindings);
+  if (entries.length === 0) {
+    throw new StaticEvalError(`useShortcuts() requires at least one shortcut binding entry.`);
+  }
+  for (const [keys, action] of entries) {
+    const decls = buildShortcutDecls(keys, action, options);
+    ctx.localStates.shortcuts.push(...decls);
+  }
 }

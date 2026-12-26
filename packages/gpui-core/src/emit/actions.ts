@@ -126,6 +126,19 @@ function emitLocalUiAction(
   return ctx.uiMsgWrap ? ctx.uiMsgWrap(inner) : inner;
 }
 
+function emitRouteMessage(val: Extract<IrValue, { kind: "route_action" }>): string {
+  switch (val.action) {
+    case "push":
+      return `RouterMessage::Push(Location::parse(${escapeRustString(val.href ?? "/")}))`;
+    case "replace":
+      return `RouterMessage::Replace(Location::parse(${escapeRustString(val.href ?? "/")}))`;
+    case "back":
+      return "RouterMessage::Back";
+    case "forward":
+      return "RouterMessage::Forward";
+  }
+}
+
 /** Emits an owned `AppMessage` expression for a unit event handler (click, press, submit). */
 export function emitAppMessageExpr(
   val: IrValue,
@@ -154,6 +167,9 @@ export function emitAppMessageExpr(
             ? "ThemeMessage::SetSystem"
             : "ThemeMessage::SetDark";
     return `AppMessage::Theme(${themeVariant})`;
+  }
+  if (val.kind === "route_action") {
+    return `AppMessage::Router(${emitRouteMessage(val)})`;
   }
   if (val.kind === "local_action") {
     return wrapAppMessage(emitLocalUiAction(val, tag, propName, ctx), tag, propName, ctx);
@@ -186,7 +202,7 @@ export function emitAppMessageExpr(
     );
   }
   throw new StaticEvalError(
-    `<${tag} ${propName}> expected contract action, useUiState() action, router action (useRoute()), or theme action binding.`,
+    `<${tag} ${propName}> expected contract action, useUiState() action, router/route action (useRoute()), or theme action binding.`,
   );
 }
 
@@ -201,6 +217,7 @@ export function emitPayloadAppMessageExpr(
   if (
     val.kind === "router_action" ||
     val.kind === "theme_action" ||
+    val.kind === "route_action" ||
     val.kind === "local_action" ||
     val.kind === "combined_action" ||
     (val.kind === "contract_action" &&

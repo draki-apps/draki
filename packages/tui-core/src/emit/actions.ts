@@ -153,6 +153,18 @@ export function emitAppMessageExpr(
         return "AppMessage::Router(RouterMessage::ClearError)";
     }
   }
+  if (val.kind === "route_action") {
+    switch (val.action) {
+      case "back":
+        return "AppMessage::Router(RouterMessage::Back)";
+      case "forward":
+        return "AppMessage::Router(RouterMessage::Forward)";
+      case "push":
+        return `AppMessage::Router(RouterMessage::Push(Location::parse(${escapeRustString(val.href ?? "/")})))`;
+      case "replace":
+        return `AppMessage::Router(RouterMessage::Replace(Location::parse(${escapeRustString(val.href ?? "/")})))`;
+    }
+  }
   if (val.kind === "theme_action") {
     const themeVariant =
       val.action === "toggle"
@@ -208,6 +220,8 @@ export function emitPayloadAppMessageExpr(
   payloadExpr: string,
 ): string {
   if (
+    val.kind === "router_action" ||
+    val.kind === "route_action" ||
     val.kind === "theme_action" ||
     val.kind === "local_action" ||
     val.kind === "combined_action" ||
@@ -269,6 +283,8 @@ export function emitValueCallbackExpr(
 ): string {
   if (!val) return "None";
   if (
+    val.kind === "router_action" ||
+    val.kind === "route_action" ||
     val.kind === "theme_action" ||
     val.kind === "local_action" ||
     val.kind === "combined_action" ||

@@ -129,6 +129,8 @@ function formatAttrValue(val: IrValue): string | null {
       return "route.error_message";
     case "router_action":
       return `Router::${val.action}`;
+    case "route_action":
+      return val.href ? `Router::${val.action}(${val.href})` : `Router::${val.action}`;
     case "theme_is_dark":
       return "theme.is_dark";
     case "theme_is_light":

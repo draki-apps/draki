@@ -13,6 +13,8 @@ export interface SlotFallbackOutput {
   viewArms: string[];
   mountArms: string[];
   animatedVariantPatterns: string[];
+  shortcutArms: string[];
+  inputIdArms: string[];
 }
 
 export function emitSlotFallback(
@@ -26,6 +28,8 @@ export function emitSlotFallback(
   const viewArms: string[] = [];
   const mountArms: string[] = [];
   const animatedVariantPatterns: string[] = [];
+  const shortcutArms: string[] = [];
+  const inputIdArms: string[] = [];
 
   if (!slot.fallback) {
     variants.push("    Empty,");
@@ -38,6 +42,8 @@ export function emitSlotFallback(
       viewArms,
       mountArms,
       animatedVariantPatterns,
+      shortcutArms,
+      inputIdArms,
     };
   }
 
@@ -48,6 +54,7 @@ export function emitSlotFallback(
     contract: fb.contract,
     ir: fb.ir,
     modeKind: "routed_page",
+    appMsgVariant: fb.appMsgVariant,
     pages: tree.pages,
     col,
   });
@@ -128,6 +135,20 @@ export function emitSlotFallback(
       : `        ${enumName}::Default => ${fb.viewFnName}(${fbCallTail}).map(${mapClosure}),`,
   );
 
+  if (unit.shortcutCheckLines.length > 0) {
+    const fbPat = unit.hasState ? `${enumName}::Default(state)` : `${enumName}::Default`;
+    const bodyLines = unit.shortcutCheckLines.map((line) =>
+      line.startsWith("    ") ? line.slice(4) : line,
+    );
+    shortcutArms.push([`        ${fbPat} => {`, ...bodyLines, "        }"].join("\n"));
+  }
+  if (unit.inputIds.length > 0) {
+    const fbAnimPat = unit.hasState ? `${enumName}::Default(_)` : `${enumName}::Default`;
+    inputIdArms.push(
+      `        ${fbAnimPat} => &[${unit.inputIds.map((id) => JSON.stringify(id)).join(", ")}],`,
+    );
+  }
+
   return {
     fallbackConstruct,
     variants,
@@ -135,5 +156,7 @@ export function emitSlotFallback(
     viewArms,
     mountArms,
     animatedVariantPatterns,
+    shortcutArms,
+    inputIdArms,
   };
 }

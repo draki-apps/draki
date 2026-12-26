@@ -6,6 +6,7 @@ pub mod clock;
 pub mod lifecycle;
 pub mod plugin;
 pub mod router;
+pub mod shortcut;
 pub mod target;
 pub mod theme;
 
@@ -31,6 +32,9 @@ pub use plugin::{
 pub use router::{
     DEFAULT_MAX_REDIRECT_HOPS, DrakiRoute, GuardDecision, Location, NavigationResult, RouteEvent,
     RouteGuard, Router, RouterMessage,
+};
+pub use shortcut::{
+    KeyCode, Shortcut, ShortcutBinding, ShortcutKeyEvent, ShortcutModifiers, ShortcutParseError,
 };
 pub use target::{
     ALL_TARGETS, BundleFormat, CARGO_ENCODED_RUSTFLAGS_SEP, DESKTOP_TARGETS, EngineCapabilities,

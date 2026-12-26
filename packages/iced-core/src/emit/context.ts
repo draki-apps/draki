@@ -45,6 +45,8 @@ export interface EmitViewContext {
   loopItemLocalBorrow?: boolean;
   /** Enable embedded DevTools element wrappers and live chart instrumentation. */
   devtools?: boolean;
+  /** Collects static input/editor widget IDs for in-app shortcut focus guards. */
+  inputIdCollector?: { prefix: string; next: number; ids: string[] };
 }
 
 export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;
