@@ -15,29 +15,33 @@ export interface EmittedMsgVariant {
   effectExprs: string[];
 }
 
+function sanitizeVariantSeed(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9]+/g, "_");
+}
+
 function preferredActionVariantName(ops: readonly LocalStateOp[], fallbackIdx: number): string {
   if (ops.length === 1) {
     const only = ops[0]!;
     switch (only.op) {
-      case "toggle": return `Toggle_${only.field}`;
-      case "inc": return `Inc_${only.field}`;
-      case "dec": return `Dec_${only.field}`;
+      case "toggle": return sanitizeVariantSeed(`Toggle_${only.field}`);
+      case "inc": return sanitizeVariantSeed(`Inc_${only.field}`);
+      case "dec": return sanitizeVariantSeed(`Dec_${only.field}`);
       case "clear_list":
-      case "clear_string": return `Clear_${only.field}`;
-      case "cycle_string": return `Cycle_${only.field}`;
+      case "clear_string": return sanitizeVariantSeed(`Clear_${only.field}`);
+      case "cycle_string": return sanitizeVariantSeed(`Cycle_${only.field}`);
       case "set_bool":
       case "set_number":
-      case "set_string": return `Set_${only.field}`;
+      case "set_string": return sanitizeVariantSeed(`Set_${only.field}`);
       case "push_literal":
-      case "push_from": return `Push_${only.field}`;
-      case "remove_at": return `Remove_${only.field}`;
+      case "push_from": return sanitizeVariantSeed(`Push_${only.field}`);
+      case "remove_at": return sanitizeVariantSeed(`Remove_${only.field}`);
       case "clipboard_write": return "Clipboard_write";
-      case "clipboard_read": return `Clipboard_read_${only.target_field}`;
-      case "widget_focus": return `Focus_${only.target_id}`;
+      case "clipboard_read": return sanitizeVariantSeed(`Clipboard_read_${only.target_field}`);
+      case "widget_focus": return sanitizeVariantSeed(`Focus_${only.target_id}`);
       case "widget_focus_next": return "Focus_next";
       case "widget_focus_previous": return "Focus_previous";
-      case "widget_snap_to_end": return `Snap_end_${only.target_id}`;
-      case "plugin_effect": return `Plugin_${only.plugin}_${only.command}`;
+      case "widget_snap_to_end": return sanitizeVariantSeed(`Snap_end_${only.target_id}`);
+      case "plugin_effect": return sanitizeVariantSeed(`Plugin_${only.plugin}_${only.command}`);
     }
   }
   if (ops.length > 1) {
@@ -52,7 +56,7 @@ function preferredActionVariantName(ops: readonly LocalStateOp[], fallbackIdx: n
             : "plugin" in first
               ? `${first.plugin}_${first.command}`
               : "effect";
-    return `Batch_${label}`;
+    return sanitizeVariantSeed(`Batch_${label}`);
   }
   return `Action${fallbackIdx}`;
 }
@@ -80,7 +84,11 @@ export class AutoMessageCollector {
   }
 
   private allocateVariantName(preferred: string): string {
-    const clean = toPascalCase(preferred) || "Action";
+    const sanitized = sanitizeVariantSeed(preferred);
+    let clean = toPascalCase(sanitized) || "Action";
+    if (/^[0-9]/.test(clean)) {
+      clean = `Action${clean}`;
+    }
     if (!this.usedNames.has(clean)) {
       this.usedNames.add(clean);
       return clean;
@@ -135,10 +143,26 @@ export class AutoMessageCollector {
         return `${escapeRustString(String(arg.value))}.to_string()`;
       case "state": {
         const decl = this.getDecl(arg.field);
-        if (decl.kind === "string") return `self.${arg.field}.clone()`;
-        if (decl.kind === "text_editor") return `self.${arg.field}.text().to_string()`;
-        if (decl.kind === "string_list") return `self.${arg.field}.join(",")`;
-        return `self.${arg.field}.to_string()`;
+        switch (decl.kind) {
+          case "string":
+          case "markdown_items":
+          case "qr_data":
+            return `self.${arg.field}.clone()`;
+          case "text_editor":
+            return `self.${arg.field}.text().to_string()`;
+          case "string_list":
+          case "combo_box":
+            return `self.${arg.field}.join(",")`;
+          case "bool":
+          case "int":
+          case "float":
+          case "pane_grid":
+            return `self.${arg.field}.to_string()`;
+          default: {
+            const _exhaustive: never = decl;
+            throw new StaticEvalError(`Unsupported state kind: ${String(_exhaustive)}`);
+          }
+        }
       }
       case "param":
         this.updateParamSet.add(arg.name);
@@ -147,6 +171,39 @@ export class AutoMessageCollector {
         this.updateNeedsPathname = true;
         return `route_pathname.to_string()`;
     }
+  }
+
+  private emitEffectArgAsStrRef(arg: EffectArgExpr): string {
+    const raw = this.emitEffectArgAsString(arg);
+    if (raw.startsWith('"') && raw.endsWith(".to_string()")) {
+      return raw.slice(0, -".to_string()".length);
+    }
+    if (raw === "route_pathname.to_string()") {
+      return "route_pathname";
+    }
+    if (/^param_[A-Za-z0-9_]+\.to_string\(\)$/.test(raw)) {
+      return raw.slice(0, -".to_string()".length);
+    }
+    if (raw.endsWith(".clone()")) {
+      return `&${raw.slice(0, -".clone()".length)}`;
+    }
+    return `&${raw}`;
+  }
+
+  private emitPluginPayloadExpr(op: Extract<LocalStateOp, { op: "plugin_effect" }>): string {
+    if (op.plugin === "notification" && op.command === "send") {
+      if (op.args.length === 0) return '"{}".to_string()';
+      if (op.args.length === 1) {
+        return `format!("{{\\"title\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}))`;
+      }
+      return `format!("{{\\"title\\":{},\\"body\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!)}))`;
+    }
+    if (op.plugin === "dialog" && op.args.length === 0) {
+      return '"{}".to_string()';
+    }
+    if (op.args.length === 0) return "String::new()";
+    if (op.args.length === 1) return this.emitEffectArgAsString(op.args[0]!);
+    return `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => this.emitEffectArgAsString(a)).join(", ")})`;
   }
 
   private ensureClipboardReadVariant(targetField: string): string {
@@ -275,12 +332,7 @@ export class AutoMessageCollector {
         return { bodyLines: [] };
       case "plugin_effect": {
         this.hasAsyncOps = true;
-        const payloadExpr =
-          op.args.length === 0
-            ? "String::new()"
-            : op.args.length === 1
-              ? this.emitEffectArgAsString(op.args[0]!)
-              : `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => this.emitEffectArgAsString(a)).join(", ")})`;
+        const payloadExpr = this.emitPluginPayloadExpr(op);
         const onResultExpr = op.target_field
           ? `Some(Box::new(${this.messageType}::${this.ensurePluginResultVariant(op.target_field)}))`
           : "None";

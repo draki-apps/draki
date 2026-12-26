@@ -27,18 +27,15 @@ pub fn build_app_bundle(options: &BundleOptions, parent_dir: &Path) -> Result<(P
     fs::create_dir_all(&macos_dir).map_err(|err| BundlerError::io(&macos_dir, err))?;
     fs::create_dir_all(&resources_dir).map_err(|err| BundlerError::io(&resources_dir, err))?;
 
-    // Copy executable and enforce 0o755 permissions on Unix hosts.
     let exec_dest = macos_dir.join(&options.binary_name);
     fs::copy(&options.binary_path, &exec_dest)
         .map_err(|err| BundlerError::io(&options.binary_path, err))?;
     set_executable_permissions(&exec_dest)?;
 
-    // Generate and write Contents/Resources/AppIcon.icns.
     let icns_bytes = build_icns_bytes(&options.project_dir, options.config.icon.as_deref())?;
     let icns_path = resources_dir.join(ICON_FILE_NAME);
     fs::write(&icns_path, &icns_bytes).map_err(|err| BundlerError::io(&icns_path, err))?;
 
-    // Copy configured extra resources into Contents/Resources/.
     for res in &options.config.resources {
         let src = resolve_project_path(&options.project_dir, res);
         let file_name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
@@ -47,7 +44,6 @@ pub fn build_app_bundle(options: &BundleOptions, parent_dir: &Path) -> Result<(P
         copy_path_recursive(&src, &resources_dir.join(file_name))?;
     }
 
-    // Copy configured frameworks into Contents/Frameworks/ when present.
     if !options.config.macos.frameworks.is_empty() {
         let frameworks_dir = contents_dir.join("Frameworks");
         fs::create_dir_all(&frameworks_dir)
@@ -61,12 +57,10 @@ pub fn build_app_bundle(options: &BundleOptions, parent_dir: &Path) -> Result<(P
         }
     }
 
-    // Write Contents/Info.plist with merged plugin & user metadata.
     let plist_dict = build_info_plist(options, &product_name);
     let plist_path = contents_dir.join("Info.plist");
     plist::to_file_xml(&plist_path, &Value::Dictionary(plist_dict))?;
 
-    // Sign the `.app` bundle on macOS hosts unless `--no-sign` was requested.
     if !options.no_sign {
         sign_app_bundle(&app_dir, options)?;
     }
@@ -143,12 +137,10 @@ pub fn build_info_plist(options: &BundleOptions, product_name: &str) -> Dictiona
         );
     }
 
-    // Merge plugin-contributed Info.plist keys (e.g. NSScreenCaptureUsageDescription).
     for (key, value) in &options.plugin_metadata.macos_info_plist {
         dict.insert(key.clone(), Value::String(value.clone()));
     }
 
-    // Merge URL schemes from both plugin metadata and bundle config.
     let schemes = collect_macos_url_schemes(&options.plugin_metadata, &cfg.url_schemes);
     if !schemes.is_empty() {
         let mut url_type = Dictionary::new();
@@ -163,7 +155,6 @@ pub fn build_info_plist(options: &BundleOptions, product_name: &str) -> Dictiona
         );
     }
 
-    // Merge document file associations into CFBundleDocumentTypes.
     if !cfg.file_associations.is_empty() {
         let doc_types: Vec<Value> = cfg
             .file_associations
@@ -200,7 +191,7 @@ pub fn build_info_plist(options: &BundleOptions, product_name: &str) -> Dictiona
         dict.insert("CFBundleDocumentTypes".to_string(), Value::Array(doc_types));
     }
 
-    // User-provided macos.infoPlist overrides take highest priority.
+    // Apply user overrides last so explicit config takes precedence over plugin defaults.
     for (key, value) in &cfg.macos.info_plist {
         dict.insert(key.clone(), Value::String(value.clone()));
     }
@@ -226,9 +217,74 @@ fn collect_macos_url_schemes(
     merged
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn merge_entitlements_dict(options: &BundleOptions) -> Result<Option<Dictionary>> {
+    let has_plugin_ents = !options.plugin_metadata.entitlements.is_empty();
+    let user_path = options
+        .config
+        .macos
+        .entitlements
+        .as_deref()
+        .map(|path| resolve_project_path(&options.project_dir, path));
+
+    if user_path.is_none() && !has_plugin_ents {
+        return Ok(None);
+    }
+
+    let mut dict = Dictionary::new();
+    let mut keychain_groups: Vec<String> = Vec::new();
+    for raw_entry in &options.plugin_metadata.entitlements {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some(raw_group) = entry.strip_prefix("keychain-access-groups:") {
+            let group = raw_group.trim();
+            if !group.is_empty() && !keychain_groups.iter().any(|g| g == group) {
+                keychain_groups.push(group.to_string());
+            }
+        } else {
+            dict.insert(entry.to_string(), Value::Boolean(true));
+        }
+    }
+    if !keychain_groups.is_empty() {
+        dict.insert(
+            "keychain-access-groups".to_string(),
+            Value::Array(keychain_groups.into_iter().map(Value::String).collect()),
+        );
+    }
+
+    if let Some(path) = user_path {
+        let user_val = Value::from_file(&path)?;
+        let user_dict = user_val
+            .into_dictionary()
+            .ok_or_else(|| BundlerError::InvalidConfig {
+                message: format!(
+                    "macOS entitlements plist at {} must have a root dictionary",
+                    path.display()
+                ),
+            })?;
+        // User keys overwrite plugin defaults when both specify the same entitlement.
+        for (key, val) in user_dict {
+            dict.insert(key, val);
+        }
+    }
+
+    Ok(Some(dict))
+}
+
 #[cfg(target_os = "macos")]
 fn sign_app_bundle(app_dir: &Path, options: &BundleOptions) -> Result<()> {
     use std::process::Command;
+
+    use crate::runner::find_tool;
+
+    let Some(codesign) = find_tool("codesign", options.tool_search_paths.as_deref()) else {
+        return Err(BundlerError::MissingExternalTool {
+            tool: "codesign".to_string(),
+            purpose: "signing macOS .app bundle".to_string(),
+        });
+    };
 
     let identity = options
         .config
@@ -237,43 +293,35 @@ fn sign_app_bundle(app_dir: &Path, options: &BundleOptions) -> Result<()> {
         .as_deref()
         .unwrap_or("-");
 
-    let mut temp_entitlements: Option<tempfile::NamedTempFile> = None;
-    let entitlements_path: Option<PathBuf> = if let Some(path) = &options.config.macos.entitlements {
-        Some(resolve_project_path(&options.project_dir, path))
-    } else if !options.plugin_metadata.entitlements.is_empty() {
-        let mut dict = Dictionary::new();
-        for key in &options.plugin_metadata.entitlements {
-            dict.insert(key.clone(), Value::Boolean(true));
-        }
-        let file = tempfile::NamedTempFile::new()
-            .map_err(|err| BundlerError::io("entitlements.plist", err))?;
-        plist::to_file_xml(file.path(), &Value::Dictionary(dict))?;
-        let path = file.path().to_path_buf();
-        temp_entitlements = Some(file);
-        Some(path)
-    } else {
-        None
-    };
+    let (_temp_entitlements_dir, entitlements_path) =
+        if options.plugin_metadata.entitlements.is_empty() {
+            (
+                None,
+                options
+                    .config
+                    .macos
+                    .entitlements
+                    .as_deref()
+                    .map(|path| resolve_project_path(&options.project_dir, path)),
+            )
+        } else if let Some(merged_dict) = merge_entitlements_dict(options)? {
+            let dir = tempfile::TempDir::new()
+                .map_err(|err| BundlerError::io("entitlements-temp", err))?;
+            let path = dir.path().join("entitlements.plist");
+            plist::to_file_xml(&path, &Value::Dictionary(merged_dict))?;
+            (Some(dir), Some(path))
+        } else {
+            (None, None)
+        };
 
-    let mut cmd = Command::new("codesign");
+    let mut cmd = Command::new(&codesign);
     cmd.args(["--force", "--deep", "--sign", identity]);
     if let Some(ent_path) = &entitlements_path {
         cmd.arg("--entitlements").arg(ent_path);
     }
     cmd.arg(app_dir);
 
-    let output = cmd.output().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            BundlerError::MissingExternalTool {
-                tool: "codesign".to_string(),
-                purpose: "signing macOS .app bundle".to_string(),
-            }
-        } else {
-            BundlerError::io(app_dir, err)
-        }
-    })?;
-
-    drop(temp_entitlements);
+    let output = cmd.output().map_err(|err| BundlerError::io(&codesign, err))?;
 
     if !output.status.success() {
         return Err(BundlerError::CommandFailed {
@@ -317,17 +365,222 @@ fn resolve_project_path(project_dir: &Path, path: &Path) -> PathBuf {
 
 pub(crate) fn copy_path_recursive(src: &Path, dst: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(src).map_err(|err| BundlerError::io(src, err))?;
-    if meta.is_dir() {
-        fs::create_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
-        for entry in fs::read_dir(src).map_err(|err| BundlerError::io(src, err))? {
-            let entry = entry.map_err(|err| BundlerError::io(src, err))?;
-            copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
+            }
+            if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+                if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
+                    fs::remove_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
+                } else {
+                    fs::remove_file(dst).map_err(|err| BundlerError::io(dst, err))?;
+                }
+            }
+            let target = fs::read_link(src).map_err(|err| BundlerError::io(src, err))?;
+            std::os::unix::fs::symlink(&target, dst)
+                .map_err(|err| BundlerError::io(dst, err))?;
+            return Ok(());
         }
+        #[cfg(not(unix))]
+        {
+            let target_meta = fs::metadata(src).map_err(|err| BundlerError::io(src, err))?;
+            if target_meta.is_dir() {
+                return copy_dir_recursive(src, dst);
+            }
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
+            }
+            fs::copy(src, dst).map_err(|err| BundlerError::io(src, err))?;
+            return Ok(());
+        }
+    }
+
+    if meta.is_dir() {
+        copy_dir_recursive(src, dst)
     } else {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
         }
         fs::copy(src, dst).map_err(|err| BundlerError::io(src, err))?;
+        Ok(())
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
+    for entry in fs::read_dir(src).map_err(|err| BundlerError::io(src, err))? {
+        let entry = entry.map_err(|err| BundlerError::io(src, err))?;
+        copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BundleConfig;
+    use draki_runtime::{BundleFormat, TargetPlatform};
+    use tempfile::TempDir;
+
+    #[test]
+    fn merges_plugin_and_user_entitlements_with_user_precedence() {
+        let tmp = TempDir::new().expect("temp dir");
+        let ent_path = tmp.path().join("custom.entitlements.plist");
+
+        let mut user_dict = Dictionary::new();
+        user_dict.insert(
+            "com.apple.security.network.client".to_string(),
+            Value::Boolean(false),
+        );
+        user_dict.insert(
+            "com.apple.security.app-sandbox".to_string(),
+            Value::Boolean(true),
+        );
+        plist::to_file_xml(&ent_path, &Value::Dictionary(user_dict)).unwrap();
+
+        let mut config = BundleConfig::default();
+        config.macos.entitlements = Some(PathBuf::from("custom.entitlements.plist"));
+
+        let options = BundleOptions {
+            project_dir: tmp.path().to_path_buf(),
+            binary_path: tmp.path().join("bin"),
+            binary_name: "demo".to_string(),
+            out_dir: tmp.path().join("out"),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::App],
+            config,
+            plugin_metadata: PluginBundleMetadata {
+                entitlements: vec![
+                    "com.apple.security.network.client".to_string(),
+                    "com.apple.security.device.audio-input".to_string(),
+                ],
+                ..PluginBundleMetadata::default()
+            },
+            no_sign: true,
+            emit_updater_manifest: false,
+            tool_search_paths: Some(Vec::new()),
+        };
+
+        let merged = merge_entitlements_dict(&options)
+            .expect("merge entitlements")
+            .expect("merged dictionary present");
+
+        assert_eq!(
+            merged
+                .get("com.apple.security.network.client")
+                .and_then(Value::as_boolean),
+            Some(false),
+            "user entitlement value must override plugin default"
+        );
+        assert_eq!(
+            merged
+                .get("com.apple.security.device.audio-input")
+                .and_then(Value::as_boolean),
+            Some(true),
+            "plugin-only entitlements must be retained when user entitlements are present"
+        );
+        assert_eq!(
+            merged
+                .get("com.apple.security.app-sandbox")
+                .and_then(Value::as_boolean),
+            Some(true),
+            "user-only entitlements must be retained"
+        );
+    }
+
+    #[test]
+    fn parses_keychain_access_groups_into_plist_string_array_with_user_precedence() {
+        let tmp = TempDir::new().expect("temp dir");
+
+        let plugin_metadata = PluginBundleMetadata {
+            entitlements: vec![
+                "com.apple.security.network.client".to_string(),
+                "keychain-access-groups: $(AppIdentifierPrefix)dev.draki.app ".to_string(),
+                "keychain-access-groups:$(AppIdentifierPrefix)dev.draki.app".to_string(),
+                "keychain-access-groups: TEAMID.dev.draki.shared".to_string(),
+                "keychain-access-groups:   ".to_string(),
+            ],
+            ..PluginBundleMetadata::default()
+        };
+
+        let options = BundleOptions {
+            project_dir: tmp.path().to_path_buf(),
+            binary_path: tmp.path().join("bin"),
+            binary_name: "demo".to_string(),
+            out_dir: tmp.path().join("out"),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::App],
+            config: BundleConfig::default(),
+            plugin_metadata: plugin_metadata.clone(),
+            no_sign: true,
+            emit_updater_manifest: false,
+            tool_search_paths: Some(Vec::new()),
+        };
+
+        let merged = merge_entitlements_dict(&options)
+            .expect("merge entitlements")
+            .expect("merged dictionary present");
+
+        assert_eq!(
+            merged
+                .get("com.apple.security.network.client")
+                .and_then(Value::as_boolean),
+            Some(true),
+            "boolean entitlements must remain booleans"
+        );
+        assert!(
+            !merged.keys().any(|k| k.starts_with("keychain-access-groups:")),
+            "prefixed keychain-access-groups entries must not be inserted as boolean keys"
+        );
+        assert_eq!(
+            merged.get("keychain-access-groups"),
+            Some(&Value::Array(vec![
+                Value::String("$(AppIdentifierPrefix)dev.draki.app".to_string()),
+                Value::String("TEAMID.dev.draki.shared".to_string()),
+            ]))
+        );
+
+        let mut xml = Vec::new();
+        plist::to_writer_xml(&mut xml, &Value::Dictionary(merged)).expect("serialize xml");
+        let xml_str = String::from_utf8(xml).expect("utf-8 plist xml");
+        assert!(xml_str.contains("<key>keychain-access-groups</key>"));
+        assert!(xml_str.contains("<string>$(AppIdentifierPrefix)dev.draki.app</string>"));
+        assert!(xml_str.contains("<string>TEAMID.dev.draki.shared</string>"));
+
+        // Explicit user plist keychain-access-groups must override plugin defaults.
+        let ent_path = tmp.path().join("user.entitlements.plist");
+        let mut user_dict = Dictionary::new();
+        user_dict.insert(
+            "keychain-access-groups".to_string(),
+            Value::Array(vec![Value::String("USER.custom.group".to_string())]),
+        );
+        plist::to_file_xml(&ent_path, &Value::Dictionary(user_dict)).unwrap();
+
+        let mut user_cfg = BundleConfig::default();
+        user_cfg.macos.entitlements = Some(PathBuf::from("user.entitlements.plist"));
+        let overridden = merge_entitlements_dict(&BundleOptions {
+            config: user_cfg,
+            plugin_metadata,
+            ..options
+        })
+        .expect("merge with user keychain override")
+        .expect("merged dictionary present");
+
+        assert_eq!(
+            overridden.get("keychain-access-groups"),
+            Some(&Value::Array(vec![Value::String(
+                "USER.custom.group".to_string()
+            )]))
+        );
+        assert_eq!(
+            overridden
+                .get("com.apple.security.network.client")
+                .and_then(Value::as_boolean),
+            Some(true)
+        );
+    }
 }

@@ -3,7 +3,7 @@
 //! Supports pure-Rust packaging across host operating systems:
 //! - macOS: `.app` bundles + compressed UDIF `.dmg` images (HFS+ via `fstool` + `.DS_Store` + `udif`)
 //! - Linux: `.deb`, `.rpm`, and `.AppImage` / `.AppDir`
-//! - Windows: portable `.zip`, NSIS `.nsi` (`makensis`), and WiX `.wxs` (`wix` / `candle`+`light`)
+//! - Windows: portable `.zip`, NSIS `.nsi` (`makensis`), and WiX v4 `.wxs` (`wix`)
 //! - WebAssembly: static web distribution (`bundle/wasm/`)
 //! - Optional updater manifest (`update-manifest.json`) hashed with `aws-lc-rs::digest::SHA256`
 
@@ -26,8 +26,9 @@ pub use config::{
 };
 pub use error::{BundlerError, Result};
 pub use runner::{
-    BuildCommandSpec, arch_from_triple, execute_build_step, host_target_triple, plan_build_command,
-    resolve_runner, resolve_target_triple,
+    BuildCommandSpec, BuildPlanInput, arch_from_triple, execute_build_step, find_tool,
+    host_target_triple, plan_build_command, resolve_built_binary_path, resolve_runner,
+    resolve_target_triple,
 };
 pub use updater::{UpdateArtifactEntry, UpdateManifest, sha256_bytes, sha256_file};
 
@@ -75,6 +76,10 @@ pub struct BundleOptions {
     pub plugin_metadata: PluginBundleMetadata,
     pub no_sign: bool,
     pub emit_updater_manifest: bool,
+    /// Optional explicit directories to search for external packaging tools.
+    /// When `None`, tools are looked up on ambient `PATH`; when `Some(dirs)`,
+    /// only those directories are searched.
+    pub tool_search_paths: Option<Vec<PathBuf>>,
 }
 
 /// A single distributable artifact produced by [`bundle_project`].
@@ -141,15 +146,15 @@ pub fn plan_bundle(req: &BundlePlanRequest) -> Result<BundlePlan> {
     let (build_command, binary_path) = if let Some(explicit_bin) = &req.explicit_binary {
         (None, explicit_bin.clone())
     } else {
-        let cmd = plan_build_command(
-            &req.target_dir,
-            &req.binary_name,
-            &req.host_triple,
-            &target_triple,
+        let cmd = plan_build_command(&BuildPlanInput {
+            target_dir: &req.target_dir,
+            binary_name: &req.binary_name,
+            host_triple: &req.host_triple,
+            target_triple: &target_triple,
             target_platform,
-            req.runner,
-            req.release,
-        );
+            requested_runner: req.runner,
+            release: req.release,
+        });
         let expected_bin = cmd.expected_binary_path.clone();
         (Some(cmd), expected_bin)
     };

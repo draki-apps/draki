@@ -171,13 +171,27 @@ mod tests {
 
     #[test]
     fn clap_rejects_missing_add_packages_and_unknown_engine() {
-        assert!(Cli::try_parse_from(normalize_argv(os_args(&["draki", "add"]))).is_err());
-        assert!(
-            Cli::try_parse_from(normalize_argv(os_args(&[
-                "draki", "init", "app", "--engine", "gtk"
-            ])))
-            .is_err()
+        let missing_add = Cli::try_parse_from(normalize_argv(os_args(&["draki", "add"])))
+            .expect_err("`draki add` without packages must fail");
+        assert_eq!(
+            missing_add.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
         );
+
+        let unknown_engine = Cli::try_parse_from(normalize_argv(os_args(&[
+            "draki", "init", "app", "--engine", "gtk",
+        ])))
+        .expect_err("unknown engine must fail");
+        assert_eq!(unknown_engine.kind(), clap::error::ErrorKind::InvalidValue);
+
+        let unknown_bundle = Cli::try_parse_from(normalize_argv(os_args(&[
+            "draki",
+            "bundle",
+            "--bundles",
+            "bogus",
+        ])))
+        .expect_err("unknown bundle format must fail");
+        assert_eq!(unknown_bundle.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[test]
@@ -229,7 +243,10 @@ mod tests {
                 assert_eq!(target.as_deref(), Some("x86_64-pc-windows-msvc"));
                 assert_eq!(
                     bundles,
-                    Some(vec!["zip".to_string(), "nsis".to_string()])
+                    Some(vec![
+                        crate::cli::CliBundleFormat::PortableZip,
+                        crate::cli::CliBundleFormat::Nsis,
+                    ])
                 );
                 assert_eq!(runner, crate::bundle::CliBuildRunner::CargoXwin);
                 assert!(no_sign);

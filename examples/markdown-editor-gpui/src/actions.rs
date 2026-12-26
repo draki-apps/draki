@@ -4,6 +4,9 @@ use std::sync::{OnceLock, RwLock};
 #[derive(Debug, Clone)]
 pub struct ProjectRecord {
     pub name: String,
+    pub path: String,
+    pub description: String,
+    pub pinned: bool,
     pub files: Vec<String>,
     pub contents: HashMap<String, String>,
 }
@@ -102,11 +105,21 @@ fn default_store() -> WorkspaceStore {
         "# iOS 26 Liquid Glass Guidelines\n\n- Keep the writing canvas strictly opaque paper\n- Reserve frosted translucent glass for floating sidebar, toolbar capsule, and status pill\n- Budget a single System Blue primary action (`Save`)\n".to_string(),
     );
 
+    let mut journal_contents = HashMap::new();
+    journal_contents.insert(
+        "2026-12-26.md".to_string(),
+        "# Daily Log — 2026-12-26\n\nAligned GPUI and Iced DrakiMark studios with iOS 26 Liquid Glass.\n".to_string(),
+    );
+
     WorkspaceStore {
         active_project: "draki-docs".to_string(),
         projects: vec![
             ProjectRecord {
                 name: "draki-docs".to_string(),
+                path: "~/workspaces/draki-docs".to_string(),
+                description: "Core architecture guides, RFCs, and release notes for Draki."
+                    .to_string(),
+                pinned: true,
                 files: vec![
                     "README.md".to_string(),
                     "architecture.md".to_string(),
@@ -117,13 +130,30 @@ fn default_store() -> WorkspaceStore {
             },
             ProjectRecord {
                 name: "rust-notes".to_string(),
+                path: "~/workspaces/rust-notes".to_string(),
+                description: "Engineering notes on Rust, GPUI 0.3, and gpui-component."
+                    .to_string(),
+                pinned: true,
                 files: vec!["gpui-notes.md".to_string(), "ownership.md".to_string()],
                 contents: rust_contents,
             },
             ProjectRecord {
                 name: "product-specs".to_string(),
+                path: "~/workspaces/product-specs".to_string(),
+                description: "Design system specifications and Typora studio guidelines."
+                    .to_string(),
+                pinned: false,
                 files: vec!["liquid-glass.md".to_string()],
                 contents: spec_contents,
+            },
+            ProjectRecord {
+                name: "daily-journal".to_string(),
+                path: "~/workspaces/daily-journal".to_string(),
+                description: "Daily writing journal, reading notes, and quick scratchpads."
+                    .to_string(),
+                pinned: false,
+                files: vec!["2026-12-26.md".to_string()],
+                contents: journal_contents,
             },
         ],
     }
@@ -164,6 +194,81 @@ pub fn extract_outline(md: &str) -> Vec<String> {
     } else {
         items
     }
+}
+
+pub fn active_project_name() -> String {
+    store().read().expect("workspace lock").active_project.clone()
+}
+
+pub fn is_project_pinned(name: &str) -> bool {
+    let guard = store().read().expect("workspace lock");
+    guard
+        .projects
+        .iter()
+        .find(|p| p.name == name)
+        .is_some_and(|p| p.pinned)
+}
+
+pub fn project_description(name: &str) -> String {
+    let guard = store().read().expect("workspace lock");
+    guard
+        .projects
+        .iter()
+        .find(|p| p.name == name)
+        .map_or_else(
+            || "Custom Markdown workspace".to_string(),
+            |p| p.description.clone(),
+        )
+}
+
+pub fn project_meta(name: &str) -> String {
+    let guard = store().read().expect("workspace lock");
+    guard
+        .projects
+        .iter()
+        .find(|p| p.name == name)
+        .map_or_else(
+            || "0 files".to_string(),
+            |p| {
+                let words: usize = p
+                    .contents
+                    .values()
+                    .map(|c| c.split_whitespace().count())
+                    .sum();
+                let pin_label = if p.pinned { " · Pinned" } else { "" };
+                format!("{} files · {} words{pin_label}", p.files.len(), words)
+            },
+        )
+}
+
+pub fn project_path(name: &str) -> String {
+    let guard = store().read().expect("workspace lock");
+    guard
+        .projects
+        .iter()
+        .find(|p| p.name == name)
+        .map_or_else(|| format!("~/workspaces/{name}"), |p| p.path.clone())
+}
+
+pub fn workspace_total_notes(projects: &[String]) -> usize {
+    let guard = store().read().expect("workspace lock");
+    guard
+        .projects
+        .iter()
+        .filter(|p| projects.contains(&p.name))
+        .map(|p| p.files.len())
+        .sum()
+}
+
+pub fn workspace_total_words(projects: &[String]) -> usize {
+    let guard = store().read().expect("workspace lock");
+    guard
+        .projects
+        .iter()
+        .filter(|p| projects.contains(&p.name))
+        .flat_map(|p| p.contents.values())
+        .map(|c| c.split_whitespace().count())
+        .sum()
 }
 
 pub fn load_file(project: &str, filename: &str) -> String {
@@ -216,16 +321,67 @@ pub fn delete_file(project: &str, filename: &str) -> (String, String) {
 
 pub fn switch_project(next_project: &str) -> Option<ProjectSnapshot> {
     let mut guard = store().write().expect("workspace lock");
-    guard.active_project = next_project.to_string();
-    let proj = guard.projects.iter().find(|p| p.name == next_project)?;
-    let active_file = proj.files.first().cloned().unwrap_or_default();
-    let content = proj.contents.get(&active_file).cloned().unwrap_or_default();
-    Some(ProjectSnapshot {
-        name: proj.name.clone(),
-        files: proj.files.clone(),
-        active_file,
-        content,
-    })
+    let snapshot = {
+        let proj = guard.projects.iter().find(|p| p.name == next_project)?;
+        let active_file = proj.files.first().cloned().unwrap_or_default();
+        let content = proj.contents.get(&active_file).cloned().unwrap_or_default();
+        ProjectSnapshot {
+            name: proj.name.clone(),
+            files: proj.files.clone(),
+            active_file,
+            content,
+        }
+    };
+    guard.active_project = snapshot.name.clone();
+    Some(snapshot)
+}
+
+pub fn activate_project(name: &str) -> bool {
+    let mut guard = store().write().expect("workspace lock");
+    if guard.projects.iter().any(|p| p.name == name) {
+        guard.active_project = name.to_string();
+        true
+    } else {
+        false
+    }
+}
+
+pub fn toggle_pin_project(name: &str) -> Option<bool> {
+    let mut guard = store().write().expect("workspace lock");
+    let proj = guard.projects.iter_mut().find(|p| p.name == name)?;
+    proj.pinned = !proj.pinned;
+    Some(proj.pinned)
+}
+
+pub fn create_project(raw_name: &str, raw_desc: &str, template: &str) -> Option<String> {
+    let name = raw_name.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let desc = if raw_desc.trim().is_empty() {
+        format!("{template} Markdown workspace")
+    } else {
+        raw_desc.trim().to_string()
+    };
+    let mut contents = HashMap::new();
+    let starter_file = "README.md".to_string();
+    contents.insert(
+        starter_file.clone(),
+        format!("# {name}\n\n{desc}\n\nTemplate: **{template}**\n"),
+    );
+    let mut guard = store().write().expect("workspace lock");
+    if !guard.projects.iter().any(|p| p.name == name) {
+        guard.projects.push(ProjectRecord {
+            name: name.clone(),
+            path: format!("~/workspaces/{name}"),
+            description: desc,
+            pinned: false,
+            files: vec![starter_file],
+            contents,
+        });
+    }
+    guard.active_project = name.clone();
+    Some(name)
 }
 
 pub fn save_document(project: &str, filename: &str, content: &str) -> Result<String, String> {

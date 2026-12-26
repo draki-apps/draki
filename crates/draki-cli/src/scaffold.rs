@@ -114,6 +114,7 @@ fn render_package_json(pkg_name: &str, engine: Engine) -> String {
   }},
   "dependencies": {{
     "@draki/core": "^0.1.0",
+    "@draki/tailwind": "^0.1.0",
     "{engine_pkg}": "^0.1.0"
   }},
   "devDependencies": {{

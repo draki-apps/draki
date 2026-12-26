@@ -1,7 +1,7 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import {
   Column,
   Row,
@@ -11,12 +11,14 @@ import {
   createContractAction,
   createContractModelProxy,
   runWithEvalContext,
+  setActiveStylePlugin,
   useMarkdown,
   useTextEditor,
   useTheme,
   useUiState,
   validateAndLowerNode,
 } from "@draki/core";
+import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { formatRustCode, generateGpuiAppRs } from "@draki/gpui-core";
 import {
   GlassCapsule,
@@ -47,6 +49,14 @@ import {
 } from "../src/index.tsx";
 
 describe("@draki/gpui-kit Liquid Glass + Typora component kit", () => {
+  before(async () => {
+    await registerTailwindStylePlugin();
+  });
+
+  after(() => {
+    setActiveStylePlugin(null);
+  });
+
   test("lowers and emits all GPUI Kit glass, navigation, control, surface, and markdown components", () => {
     const pageIr = runWithEvalContext({}, (ctx) => {
       const [sidebarCollapsed, setSidebarCollapsed] = useUiState(false, "sidebarCollapsed");

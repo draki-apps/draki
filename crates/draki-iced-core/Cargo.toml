@@ -7,12 +7,13 @@ license.workspace = true
 [features]
 default = ["host"]
 host = ["dep:iced"]
-motion = ["host", "iced/advanced"]
+motion = ["host", "iced/advanced", "dep:draki-motion"]
 chart = ["host", "iced/canvas"]
 lottie = ["host", "iced/canvas"]
 devtools = ["host", "dep:draki-devtools"]
 
 [dependencies]
 draki-runtime = { path = "../draki-runtime" }
+draki-motion = { path = "../draki-motion", optional = true }
 draki-devtools = { path = "../draki-devtools", optional = true }
 iced = { version = "0.14", optional = true }

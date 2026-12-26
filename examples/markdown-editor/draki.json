@@ -2,5 +2,25 @@
   "engine": "iced",
   "appDir": "./app",
   "outDir": "./src/generated",
-  "defaultTheme": "light"
+  "defaultTheme": "light",
+  "window": {
+    "width": 1360,
+    "height": 860,
+    "decorations": true,
+    "transparentTitlebar": true,
+    "blurredBackground": false
+  },
+  "bundle": {
+    "productName": "DrakiMark",
+    "identifier": "dev.draki.drakimark",
+    "description": "Zero-JS native Markdown studio built with Draki and Iced",
+    "category": "Office",
+    "fileAssociations": [
+      {
+        "ext": ["md", "markdown"],
+        "name": "Markdown Document",
+        "mimeType": "text/markdown"
+      }
+    ]
+  }
 }

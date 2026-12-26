@@ -38,6 +38,7 @@ function emitContainerStyleStruct(
   props: Record<string, IrValue>,
   fallback: string,
   borderFallback: string,
+  perSideOnly = false,
 ): string | null {
   const textColor = readColor(props, "color", "Container");
   const bg = readColor(props, "bg", "Container");
@@ -51,7 +52,11 @@ function emitContainerStyleStruct(
   if (textColor) fields.push(`text_color: Some(${emitColor(textColor)})`);
   const bgExpr = emitBackgroundExpr(bg, gradient);
   if (bgExpr) fields.push(`background: Some(${bgExpr})`);
-  if (borderColor || borderWidth !== undefined || radius !== undefined) {
+  if (perSideOnly) {
+    if (radius !== undefined) {
+      fields.push(`border: ${emitBorder(undefined, undefined, radius, borderFallback)}`);
+    }
+  } else if (borderColor || borderWidth !== undefined || radius !== undefined) {
     fields.push(`border: ${emitBorder(borderColor, borderWidth, radius, borderFallback)}`);
   }
   if (shadow) fields.push(`shadow: ${emitShadow(shadow)}`);
@@ -91,14 +96,22 @@ export function emitContainer(
   const clip = readBool(node.props, "clip", "Container");
   if (clip !== undefined) expr += `.clip(${clip})`;
 
+  const perSideOnly =
+    readNumber(node.props, "border_width", "Container") === undefined &&
+    (readNumber(node.props, "border_left", "Container") !== undefined ||
+      readNumber(node.props, "border_right", "Container") !== undefined ||
+      readNumber(node.props, "border_top", "Container") !== undefined ||
+      readNumber(node.props, "border_bottom", "Container") !== undefined);
+
   const baseStyle = emitContainerStyleStruct(
     node.props,
     "Default::default()",
     "Default::default()",
+    perSideOnly,
   );
   const effectiveDarkProps = diffDarkProps(node.props, node.dark?.props);
   const darkStyle = effectiveDarkProps
-    ? emitContainerStyleStruct(effectiveDarkProps, "base", "base.border")
+    ? emitContainerStyleStruct(effectiveDarkProps, "base", "base.border", perSideOnly)
     : null;
   const pulse = isPulseAnimated(node);
   const colorTransition = hasColorTransition(node) && Boolean(effectiveDarkProps);
@@ -267,7 +280,72 @@ export function emitContainer(
     expr += `.style(|_theme| ${baseStyle})`;
   }
 
-  return dataConds && hasDataStyles && dataMut
-    ? wrapWithDataConds(expr, dataConds.lets, dataMut.usedIndices)
-    : expr;
+  const finalExpr =
+    dataConds && hasDataStyles && dataMut
+      ? wrapWithDataConds(expr, dataConds.lets, dataMut.usedIndices)
+      : expr;
+  return wrapPerSideBorders(finalExpr, node);
+}
+
+function emitPerSideBarStyle(node: IrNode): string {
+  const light = readColor(node.props, "border_color", "Container") ?? {
+    r: 212,
+    g: 212,
+    b: 216,
+  };
+  const dark = node.dark?.props
+    ? readColor(node.dark.props, "border_color", "Container")
+    : undefined;
+  if (dark) {
+    return `.style(|theme: &iced::Theme| iced::widget::container::Style { background: Some(if theme.extended_palette().is_dark { ${emitColor(dark)} } else { ${emitColor(light)} }.into()), ..Default::default() })`;
+  }
+  return `.style(|_theme| iced::widget::container::Style { background: Some(${emitColor(light)}.into()), ..Default::default() })`;
+}
+
+function wrapPerSideBorders(innerExpr: string, node: IrNode): string {
+  if (readNumber(node.props, "border_width", "Container") !== undefined) {
+    return innerExpr;
+  }
+  const bLeft = readNumber(node.props, "border_left", "Container") ?? 0;
+  const bRight = readNumber(node.props, "border_right", "Container") ?? 0;
+  const bTop = readNumber(node.props, "border_top", "Container") ?? 0;
+  const bBottom = readNumber(node.props, "border_bottom", "Container") ?? 0;
+  if (bLeft <= 0 && bRight <= 0 && bTop <= 0 && bBottom <= 0) {
+    return innerExpr;
+  }
+
+  const barStyle = emitPerSideBarStyle(node);
+  const width = readLength(node.props, "width", "Container");
+  let out = innerExpr;
+
+  if (bLeft > 0 || bRight > 0) {
+    let stack = `iced::widget::Stack::new().push(${out})`;
+    if (bLeft > 0) {
+      const leftBar = `iced::widget::container(iced::widget::Space::new()).width(iced::Length::Fixed(${formatFloat(bLeft)})).height(iced::Length::Fill)${barStyle}`;
+      stack += `.push(${leftBar})`;
+    }
+    if (bRight > 0) {
+      const rightBar = `iced::widget::container(iced::widget::container(iced::widget::Space::new()).width(iced::Length::Fixed(${formatFloat(bRight)})).height(iced::Length::Fill)${barStyle}).width(iced::Length::Fill).height(iced::Length::Fill).align_x(iced::alignment::Horizontal::Right)`;
+      stack += `.push(${rightBar})`;
+    }
+    if (width) stack += `.width(${emitLength(width)})`;
+    out = stack;
+  }
+
+  if (bTop > 0 || bBottom > 0) {
+    let col = "iced::widget::Column::new()";
+    if (bTop > 0) {
+      const topBar = `iced::widget::container(iced::widget::Space::new()).width(iced::Length::Fill).height(iced::Length::Fixed(${formatFloat(bTop)}))${barStyle}`;
+      col += `.push(${topBar})`;
+    }
+    col += `.push(${out})`;
+    if (bBottom > 0) {
+      const bottomBar = `iced::widget::container(iced::widget::Space::new()).width(iced::Length::Fill).height(iced::Length::Fixed(${formatFloat(bBottom)}))${barStyle}`;
+      col += `.push(${bottomBar})`;
+    }
+    if (width) col += `.width(${emitLength(width)})`;
+    out = col;
+  }
+
+  return out;
 }

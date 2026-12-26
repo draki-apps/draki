@@ -137,7 +137,9 @@ pub(crate) fn sanitize_linux_package_name(raw: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() || !trimmed.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+    if trimmed.is_empty() {
+        "draki-app".to_string()
+    } else if !trimmed.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
         format!("draki-{trimmed}")
     } else {
         trimmed
@@ -165,5 +167,19 @@ pub(crate) fn rpm_arch_from_triple(triple: &str) -> &'static str {
         "i686" | "i586" => "i686",
         "riscv64gc" | "riscv64" => "riscv64",
         _ => "x86_64",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_linux_package_name_handles_empty_and_punctuation() {
+        assert_eq!(sanitize_linux_package_name(""), "draki-app");
+        assert_eq!(sanitize_linux_package_name("---"), "draki-app");
+        assert_eq!(sanitize_linux_package_name("   "), "draki-app");
+        assert_eq!(sanitize_linux_package_name(".hidden"), "draki-.hidden");
+        assert_eq!(sanitize_linux_package_name("My_Cool App!"), "my-cool-app");
     }
 }

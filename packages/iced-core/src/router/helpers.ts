@@ -44,10 +44,20 @@ export function emitPluginDispatchUpdateArm(
   if (!unit.pluginDispatchVariant || !unit.messageType) return undefined;
   const pat =
     unit.isCombined && unit.uiModName
-      ? `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::Ui(${unit.uiModName}::UiMessage::${unit.pluginDispatchVariant}(event)))`
-      : `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::${unit.pluginDispatchVariant}(event))`;
+      ? `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::Ui(${unit.uiModName}::UiMessage::${unit.pluginDispatchVariant}(event, on_result)))`
+      : `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::${unit.pluginDispatchVariant}(event, on_result))`;
+  const wrapResultExpr =
+    unit.isCombined && unit.uiModName
+      ? `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::Ui(cb(val)))`
+      : `AppMessage::${appMsgVariant}(cb(val))`;
   return [
     `            ${pat} => {`,
+    "                if let Some(cb) = on_result {",
+    "                    self.pending_plugin_results.push((",
+    "                        event.plugin.clone(),",
+    `                        Box::new(move |val| ${wrapResultExpr}),`,
+    "                    ));",
+    "                }",
     "                self.notify_lifecycle_event(&SystemEvent::Plugin(event));",
     "                iced::Task::none()",
     "            }",

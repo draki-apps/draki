@@ -20,9 +20,8 @@ pub fn bundle_macos(options: &BundleOptions, formats: &[BundleFormat]) -> Result
     let want_dmg = formats.contains(&BundleFormat::Dmg);
 
     let mut artifacts = Vec::new();
-    let mut temp_app_stage: Option<TempDir> = None;
 
-    let (app_dir, icns_bytes) = if want_app {
+    let (_temp_app_stage, app_dir, icns_bytes) = if want_app {
         let app_parent = options.out_dir.join("macos");
         fs::create_dir_all(&app_parent).map_err(|err| BundlerError::io(&app_parent, err))?;
         let (path, icns) = app::build_app_bundle(options, &app_parent)?;
@@ -35,25 +34,30 @@ pub fn bundle_macos(options: &BundleOptions, formats: &[BundleFormat]) -> Result
                 Vec::new()
             },
         });
-        (path, icns)
+        (None, path, icns)
     } else if want_dmg {
         let stage = TempDir::new().map_err(|err| BundlerError::io(&options.out_dir, err))?;
         let (path, icns) = app::build_app_bundle(options, stage.path())?;
-        temp_app_stage = Some(stage);
-        (path, icns)
+        (Some(stage), path, icns)
     } else {
         return Ok(artifacts);
     };
 
     if want_dmg {
         let dmg_path = dmg::build_dmg_bundle(options, &app_dir, Some(&icns_bytes))?;
+        let mut notes = Vec::new();
+        if let Some(bg) = &options.config.macos.dmg_background {
+            notes.push(format!(
+                "macos.dmgBackground ({}) was skipped because custom background rendering is not yet applied in .DS_Store",
+                bg.display()
+            ));
+        }
         artifacts.push(BundleArtifact {
             format: BundleFormat::Dmg,
             path: dmg_path,
-            notes: Vec::new(),
+            notes,
         });
     }
 
-    drop(temp_app_stage);
     Ok(artifacts)
 }

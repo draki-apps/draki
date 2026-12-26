@@ -74,6 +74,7 @@ export interface DevToolsMotionSpec {
   componentStack: string[];
   initial: ResolvedMotionPose;
   animate: ResolvedMotionPose;
+  exit?: ResolvedMotionPose;
   whileHover?: ResolvedMotionPose;
   whileTap?: ResolvedMotionPose;
   duration: number;
@@ -81,6 +82,11 @@ export interface DevToolsMotionSpec {
   repeat: number;
   repeatType: "loop" | "reverse";
   curve: number[];
+  spring?: { stiffness: number; damping: number; mass: number };
+  clip?: boolean;
+  unmountOnExit?: boolean;
+  layout?: boolean;
+  layoutId?: string;
   hasKeyframes: boolean;
   orchestratorOnly?: boolean;
 }
@@ -476,22 +482,27 @@ function collectNodeDataAttrs(node: IrNode): string[] {
   return out;
 }
 
+interface NodeVisitMeta {
+  nodeId: string;
+  scope: string;
+  source?: DevToolsSourceLocation;
+  componentStack: string[];
+}
+
 function collectMotionSpec(
   node: IrNode,
-  nodeId: string,
-  scope: string,
-  source: DevToolsSourceLocation | undefined,
-  componentStack: string[],
+  meta: NodeVisitMeta,
 ): DevToolsMotionSpec | undefined {
   if (node.tag !== "Motion" || node.props.motion?.kind !== "motion") return undefined;
   const spec = node.props.motion;
   return {
-    nodeId,
-    scope,
-    ...(source ? { source } : {}),
-    componentStack: [...componentStack],
+    nodeId: meta.nodeId,
+    scope: meta.scope,
+    ...(meta.source ? { source: meta.source } : {}),
+    componentStack: [...meta.componentStack],
     initial: { ...spec.initial },
     animate: { ...spec.animate },
+    ...(spec.exit ? { exit: { ...spec.exit } } : {}),
     ...(spec.while_hover ? { whileHover: { ...spec.while_hover } } : {}),
     ...(spec.while_tap ? { whileTap: { ...spec.while_tap } } : {}),
     duration: spec.duration,
@@ -499,6 +510,11 @@ function collectMotionSpec(
     repeat: spec.repeat,
     repeatType: spec.repeat_type,
     curve: [...spec.curve],
+    ...(spec.spring ? { spring: { ...spec.spring } } : {}),
+    ...(spec.clip ? { clip: true } : {}),
+    ...(spec.unmount_on_exit ? { unmountOnExit: true } : {}),
+    ...(spec.layout ? { layout: true } : {}),
+    ...(spec.layout_id ? { layoutId: spec.layout_id } : {}),
     hasKeyframes: Boolean(spec.keyframes && spec.keyframes.length > 0),
     ...(spec.orchestrator_only ? { orchestratorOnly: true } : {}),
   };
@@ -506,9 +522,7 @@ function collectMotionSpec(
 
 function collectLottieSpec(
   node: IrNode,
-  nodeId: string,
-  scope: string,
-  source: DevToolsSourceLocation | undefined,
+  meta: NodeVisitMeta,
 ): DevToolsLottieSpec | undefined {
   if (node.tag !== "Lottie" || node.props.src?.kind !== "lottie_asset") return undefined;
   const assetId = node.props.src.asset_id;
@@ -524,9 +538,9 @@ function collectLottieSpec(
   }
 
   return {
-    nodeId,
-    scope,
-    ...(source ? { source } : {}),
+    nodeId: meta.nodeId,
+    scope: meta.scope,
+    ...(meta.source ? { source: meta.source } : {}),
     assetId,
     width: asset?.width ?? 0,
     height: asset?.height ?? 0,
@@ -543,16 +557,14 @@ function collectLottieSpec(
 
 function collectChartSpec(
   node: IrNode,
-  nodeId: string,
-  scope: string,
-  source: DevToolsSourceLocation | undefined,
+  meta: NodeVisitMeta,
 ): DevToolsChartSpec | undefined {
   if (node.tag !== "Chart" || node.props.chart_spec?.kind !== "chart_spec") return undefined;
   const spec = node.props.chart_spec;
   return {
-    nodeId,
-    scope,
-    ...(source ? { source } : {}),
+    nodeId: meta.nodeId,
+    scope: meta.scope,
+    ...(meta.source ? { source: meta.source } : {}),
     chartType: spec.chart_type,
     labels: spec.labels ? [...spec.labels] : [],
     series: spec.series.map((s) => ({
@@ -575,9 +587,7 @@ function collectChartSpec(
 
 function collectCssAnimationSpec(
   node: IrNode,
-  nodeId: string,
-  scope: string,
-  source: DevToolsSourceLocation | undefined,
+  meta: NodeVisitMeta,
 ): DevToolsCssAnimationSpec | undefined {
   const rawAnimate = node.props.animate?.kind === "string" ? node.props.animate.value : undefined;
   const animate =
@@ -594,10 +604,10 @@ function collectCssAnimationSpec(
 
   const durationMs = node.props.duration?.kind === "number" ? node.props.duration.value : undefined;
   return {
-    nodeId,
-    scope,
+    nodeId: meta.nodeId,
+    scope: meta.scope,
     tag: node.tag,
-    ...(source ? { source } : {}),
+    ...(meta.source ? { source: meta.source } : {}),
     ...(animate ? { animate } : {}),
     ...(transition ? { transition } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
@@ -620,17 +630,18 @@ function walkElementTree(
   const nodeId = node.debug?.id ?? `${scope}#0`;
   const componentStack = node.debug?.componentStack ? [...node.debug.componentStack] : [];
   const source = normalizeSourceLocation(node.debug?.source, acc.projectDir);
+  const meta: NodeVisitMeta = { nodeId, scope, source, componentStack };
 
-  const motion = collectMotionSpec(node, nodeId, scope, source, componentStack);
+  const motion = collectMotionSpec(node, meta);
   if (motion) acc.motions.push(motion);
 
-  const lottie = collectLottieSpec(node, nodeId, scope, source);
+  const lottie = collectLottieSpec(node, meta);
   if (lottie) acc.lotties.push(lottie);
 
-  const chart = collectChartSpec(node, nodeId, scope, source);
+  const chart = collectChartSpec(node, meta);
   if (chart) acc.charts.push(chart);
 
-  const cssAnim = collectCssAnimationSpec(node, nodeId, scope, source);
+  const cssAnim = collectCssAnimationSpec(node, meta);
   if (cssAnim) acc.cssAnimations.push(cssAnim);
 
   const children = getChildIrNodes(node).map((child) => walkElementTree(child, scope, acc));

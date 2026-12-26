@@ -1,0 +1,454 @@
+import {
+  StaticEvalError,
+  type CompiledStyleRule,
+  type CssDeclaration,
+  type CssRuleSelector,
+  type InteractionState,
+} from "@draki/core";
+import * as lightningcss from "lightningcss";
+
+export interface ParsedTailwindCss {
+  themeVars: Map<string, string>;
+  rulesByToken: Map<string, Array<{ order: number; rule: CompiledStyleRule }>>;
+}
+
+function buildLineOffsets(src: string): number[] {
+  const offsets: number[] = [0];
+  for (let i = 0; i < src.length; i++) {
+    if (src.charCodeAt(i) === 10 /* \n */) {
+      offsets.push(i + 1);
+    }
+  }
+  return offsets;
+}
+
+function offsetFromLoc(
+  lineOffsets: readonly number[],
+  loc: { line: number; column: number } | undefined,
+): number {
+  if (!loc) return -1;
+  const lineStart = lineOffsets[loc.line] ?? 0;
+  return lineStart + Math.max(0, loc.column - 1);
+}
+
+/**
+ * Extracts the top-level `{ ... }` body starting at or after `startIdx` in normalized CSS,
+ * returning only direct `property: value` declarations (skipping nested `{ ... }` at-rules).
+ */
+function extractDirectDeclarationsFromSlice(css: string, startIdx: number): CssDeclaration[] {
+  if (startIdx < 0 || startIdx >= css.length) return [];
+
+  // Advance to the opening `{` of this rule (respecting strings and parens).
+  // If we encounter `}` before `{`, `startIdx` is already inside a `{ ... }` block.
+  let i = startIdx;
+  let parenDepth = 0;
+  let quote: string | null = null;
+  let alreadyInsideBlock = false;
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (quote) {
+      if (ch === "\\" && i + 1 < css.length) { i += 2; continue; }
+      if (ch === quote) quote = null;
+    } else if (ch === "\\" && i + 1 < css.length) {
+      i += 2;
+      continue;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (ch === "{" && parenDepth === 0) {
+      break;
+    } else if (ch === "}" && parenDepth === 0) {
+      alreadyInsideBlock = true;
+      break;
+    }
+    i++;
+  }
+  if (!alreadyInsideBlock) {
+    if (i >= css.length || css[i] !== "{") return [];
+    i++;
+  } else {
+    i = startIdx;
+  }
+
+  // Scan inside `{ ... }` collecting top-level declarations and skipping nested blocks.
+  const decls: CssDeclaration[] = [];
+  let stmtStart = i;
+  let braceDepth = 0;
+  parenDepth = 0;
+  quote = null;
+
+  const flushStmt = (rawStmt: string): void => {
+    const trimmed = rawStmt.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("@")) return;
+    const colon = trimmed.indexOf(":");
+    if (colon <= 0) return;
+    const property = trimmed.slice(0, colon).trim();
+    const value = trimmed.slice(colon + 1).trim();
+    if (property.length > 0) {
+      decls.push({ property, value });
+    }
+  };
+
+  while (i < css.length) {
+    const ch = css[i]!;
+    if (quote) {
+      if (ch === "\\" && i + 1 < css.length) { i += 2; continue; }
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < css.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (braceDepth === 0) {
+        flushStmt(css.slice(stmtStart, i));
+        break;
+      }
+      braceDepth--;
+      if (braceDepth === 0) {
+        // Finished a nested `@supports { ... }` or nested rule block; reset statement start.
+        stmtStart = i + 1;
+      }
+      i++;
+      continue;
+    }
+    if (ch === ";" && braceDepth === 0 && parenDepth === 0) {
+      flushStmt(css.slice(stmtStart, i));
+      stmtStart = i + 1;
+    }
+    i++;
+  }
+
+  return decls;
+}
+
+/**
+ * Extracts declarations from a LightningCSS `style` rule including any nested
+ * `@supports (...) { ... }` progressive-enhancement blocks in source order.
+ */
+function extractRuleDeclarations(
+  css: string,
+  lineOffsets: readonly number[],
+  styleRuleValue: Record<string, any>,
+): CssDeclaration[] {
+  const decls = extractDirectDeclarationsFromSlice(css, offsetFromLoc(lineOffsets, styleRuleValue.loc));
+
+  const walkNested = (nestedRules: any[] | undefined): void => {
+    if (!Array.isArray(nestedRules)) return;
+    for (const sub of nestedRules) {
+      if (sub.type === "supports") {
+        decls.push(
+          ...extractDirectDeclarationsFromSlice(css, offsetFromLoc(lineOffsets, sub.value?.loc)),
+        );
+        walkNested(sub.value?.rules);
+      }
+    }
+  };
+  walkNested(styleRuleValue.rules);
+
+  // Mark Tailwind v4's bundled secondary defaults as optional so e.g. `text-sm` works on
+  // `<Button>` (which allows `size` but not `line_height`) while standalone `leading-*` still fails fast.
+  const hasFontSize = decls.some((d) => d.property === "font-size");
+  const hasTransitionProp = decls.some((d) => d.property === "transition-property");
+
+  for (const d of decls) {
+    if (hasFontSize && d.property === "line-height" && d.value.includes("--tw-leading")) {
+      d.optional = true;
+    }
+    if (
+      hasTransitionProp &&
+      ((d.property === "transition-duration" && d.value.includes("--default-transition-duration")) ||
+        (d.property === "transition-timing-function" &&
+          d.value.includes("--default-transition-timing-function")))
+    ) {
+      d.optional = true;
+    }
+  }
+
+  return decls;
+}
+
+function isRootOrHostSelector(selectors: any[]): boolean {
+  if (!Array.isArray(selectors) || selectors.length === 0) return false;
+  return selectors.some(
+    (sel) =>
+      Array.isArray(sel) &&
+      sel.length === 1 &&
+      sel[0]?.type === "pseudo-class" &&
+      (sel[0]?.kind === "root" || sel[0]?.kind === "host"),
+  );
+}
+
+function parseMediaContext(
+  mediaValue: any,
+  inheritedDark: boolean,
+): { dark: boolean; unsupportedMedia?: string } {
+  const queries = mediaValue?.query?.mediaQueries;
+  if (!Array.isArray(queries) || queries.length !== 1) {
+    return { dark: inheritedDark, unsupportedMedia: "complex @media query" };
+  }
+  const q = queries[0];
+  if (q.qualifier !== null || (q.mediaType !== "all" && q.mediaType !== "screen")) {
+    return { dark: inheritedDark, unsupportedMedia: `@media ${q.mediaType}` };
+  }
+  const cond = q.condition;
+  if (cond?.type === "feature" && cond.value?.type === "plain") {
+    const name = cond.value.name;
+    const ident = cond.value.value?.type === "ident" ? cond.value.value.value : undefined;
+    // Tailwind v4 wraps `:hover` utilities in `@media (hover: hover)`.
+    if (name === "hover" && ident === "hover") {
+      return { dark: inheritedDark };
+    }
+    if (name === "prefers-color-scheme" && ident === "dark") {
+      return { dark: true };
+    }
+  }
+  const featureName = cond?.value?.name ?? cond?.type ?? "media";
+  return { dark: inheritedDark, unsupportedMedia: `@media (${featureName})` };
+}
+
+function parseUtilitySelector(
+  selectorComponents: any[],
+  mediaDark: boolean,
+  unsupportedMedia?: string,
+): { token: string; selector: CssRuleSelector } | null {
+  if (!Array.isArray(selectorComponents) || selectorComponents.length === 0) return null;
+
+  let token: string | undefined;
+  let dark = mediaDark;
+  let state: InteractionState | undefined;
+  let dataAttr: string | undefined;
+  let dataValue: string | undefined;
+
+  const failSelector = (reason: string): never => {
+    const label = token ? `"${token}"` : "selector";
+    throw new StaticEvalError(
+      `Unsupported Tailwind variant/selector (${reason}) in class ${label}. ` +
+        `Supported variants: dark:, hover:, active:, disabled:, data-[...]:.`,
+      { prop: "class" },
+    );
+  };
+
+  for (const comp of selectorComponents) {
+    if (comp.type === "class") {
+      if (token !== undefined) failSelector(`chained class ".${comp.name}"`);
+      token = comp.name;
+      continue;
+    }
+
+    if (comp.type === "pseudo-class") {
+      if (comp.kind === "hover" || comp.kind === "active" || comp.kind === "disabled") {
+        const mapped: InteractionState =
+          comp.kind === "hover" ? "hovered" : comp.kind === "active" ? "pressed" : "disabled";
+        if (state && state !== mapped) {
+          failSelector(`stacked interactive pseudo-classes :${comp.kind}`);
+        }
+        state = mapped;
+        continue;
+      }
+
+      if (comp.kind === "where" || comp.kind === "is") {
+        const innerSels = comp.selectors;
+        if (
+          Array.isArray(innerSels) &&
+          innerSels.length === 1 &&
+          Array.isArray(innerSels[0]) &&
+          innerSels[0].length === 1 &&
+          innerSels[0][0]?.type === "attribute" &&
+          innerSels[0][0]?.name === "data-draki-dark"
+        ) {
+          dark = true;
+          continue;
+        }
+        failSelector(`:${comp.kind}(...)`);
+      }
+
+      failSelector(`:${comp.kind}`);
+    }
+
+    if (comp.type === "attribute") {
+      const attrName: string = comp.name;
+      if (attrName === "data-draki-dark") {
+        dark = true;
+        continue;
+      }
+      if (!attrName.startsWith("data-")) {
+        failSelector(`[${attrName}]`);
+      }
+      if (dataAttr !== undefined) {
+        failSelector(`duplicate data attribute [${attrName}]`);
+      }
+      dataAttr = attrName.slice(5);
+      if (comp.operation) {
+        if (comp.operation.operator !== "equal") {
+          failSelector(`[${attrName} ${comp.operation.operator} ...]`);
+        }
+        dataValue = String(comp.operation.value);
+      }
+      continue;
+    }
+
+    failSelector(comp.type);
+  }
+
+  if (!token) return null;
+  if (unsupportedMedia) {
+    failSelector(unsupportedMedia);
+  }
+
+  return {
+    token,
+    selector: {
+      ...(dark ? { dark: true } : {}),
+      ...(state ? { state } : {}),
+      ...(dataAttr !== undefined ? { dataAttr } : {}),
+      ...(dataValue !== undefined ? { dataValue } : {}),
+    },
+  };
+}
+
+/**
+ * Parses compiled Tailwind CSS v4 output using Rust `lightningcss` into theme variables
+ * and cascade-ordered `CompiledStyleRule` entries indexed by unescaped candidate token.
+ */
+export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
+  const normCss = lightningcss
+    .transform({
+      filename: "draki-tailwind.css",
+      code: Buffer.from(rawCss),
+      minify: false,
+    })
+    .code.toString();
+
+  const lineOffsets = buildLineOffsets(normCss);
+  const themeVars = new Map<string, string>();
+  const rulesByToken = new Map<string, Array<{ order: number; rule: CompiledStyleRule }>>();
+  let orderCounter = 0;
+
+  let ast: any;
+  lightningcss.transform({
+    filename: "draki-tailwind.css",
+    code: Buffer.from(normCss),
+    visitor: {
+      StyleSheet(sheet) {
+        ast = sheet;
+      },
+    },
+  });
+
+  if (!ast || !Array.isArray(ast.rules)) {
+    return { themeVars, rulesByToken };
+  }
+
+  const walkRules = (
+    rules: any[],
+    layerName: string | null,
+    mediaDark: boolean,
+    unsupportedMedia?: string,
+  ): void => {
+    for (const rule of rules) {
+      if (rule.type === "layer-block") {
+        const name = Array.isArray(rule.value?.name) ? rule.value.name.join(".") : null;
+        // Skip Tailwind's `@layer properties` browser-fallback reset block (we read `@property` directly).
+        if (name === "properties") continue;
+        walkRules(rule.value?.rules ?? [], name ?? layerName, mediaDark, unsupportedMedia);
+        continue;
+      }
+
+      if (rule.type === "property") {
+        const propName = rule.value?.name;
+        if (typeof propName === "string" && propName.startsWith("--")) {
+          const decls = extractDirectDeclarationsFromSlice(
+            normCss,
+            offsetFromLoc(lineOffsets, rule.value?.loc),
+          );
+          const initDecl = decls.find((d) => d.property === "initial-value");
+          if (initDecl && !themeVars.has(propName)) {
+            themeVars.set(propName, initDecl.value);
+          }
+        }
+        continue;
+      }
+
+      if (rule.type === "media") {
+        const ctx = parseMediaContext(rule.value, mediaDark);
+        walkRules(
+          rule.value?.rules ?? [],
+          layerName,
+          ctx.dark,
+          unsupportedMedia ?? ctx.unsupportedMedia,
+        );
+        continue;
+      }
+
+      if (rule.type === "supports") {
+        walkRules(rule.value?.rules ?? [], layerName, mediaDark, unsupportedMedia);
+        continue;
+      }
+
+      if (rule.type === "style") {
+        const selectors = rule.value?.selectors;
+        if (!Array.isArray(selectors)) continue;
+
+        // Collect theme / `:root` custom properties.
+        if (isRootOrHostSelector(selectors)) {
+          const decls = extractRuleDeclarations(normCss, lineOffsets, rule.value);
+          for (const d of decls) {
+            if (d.property.startsWith("--")) {
+              themeVars.set(d.property, d.value);
+            }
+          }
+          continue;
+        }
+
+        // Skip keyframes/base resets outside utilities & unlayered user rules.
+        if (layerName === "base" || layerName === "theme") continue;
+
+        const decls = extractRuleDeclarations(normCss, lineOffsets, rule.value);
+        for (const selComponents of selectors) {
+          const parsedSel = parseUtilitySelector(selComponents, mediaDark, unsupportedMedia);
+          if (!parsedSel) continue;
+          const entry = rulesByToken.get(parsedSel.token) ?? [];
+          entry.push({
+            order: orderCounter++,
+            rule: {
+              token: parsedSel.token,
+              selector: parsedSel.selector,
+              declarations: decls,
+            },
+          });
+          rulesByToken.set(parsedSel.token, entry);
+        }
+      }
+    }
+  };
+
+  walkRules(ast.rules, null, false, undefined);
+
+  return { themeVars, rulesByToken };
+}

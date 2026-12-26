@@ -1,7 +1,7 @@
 import {
   twMerge } from "tailwind-merge";
-import { Motion,
-  useUiState } from "@draki/core";
+import { useUiState } from "@draki/core";
+import { Motion } from "@draki/motion";
 import { Button,
   Column,
   Container,

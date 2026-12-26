@@ -2,15 +2,12 @@ import {
   definePrimitive,
   type BaseStyleSugarProps,
   type EventHandler,
-  type LengthInput,
   type NumInput,
 } from "@draki/core";
 
 export interface PinProps extends BaseStyleSugarProps {
   x?: number;
   y?: number;
-  width?: LengthInput;
-  height?: LengthInput;
 }
 
 /** Iced-specific `iced::widget::pin`: positions a child at explicit `(x, y)` coordinates. */
@@ -37,12 +34,6 @@ export interface VerticalSliderProps extends BaseStyleSugarProps {
   step?: number;
   value: NumInput;
   onChange?: EventHandler;
-  width?: LengthInput;
-  height?: LengthInput;
-  bg?: string;
-  color?: string;
-  borderColor?: string;
-  borderWidth?: number;
 }
 
 /** Iced-specific `iced::widget::vertical_slider` range input. */

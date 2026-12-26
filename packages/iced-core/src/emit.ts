@@ -16,6 +16,7 @@ import {
 import { createViewHoistPool } from "./emit/hoist.ts";
 import { emitTextChildren } from "./emit/messages.ts";
 import { assertIdent, readString } from "./emit/primitives.ts";
+import { emitRichText } from "./emit/rich_text.ts";
 import {
   emitDivider,
   emitForIterExpr,
@@ -75,6 +76,7 @@ export function emitNode(node: IrNode, ctx: EmitViewContext): string {
     case "Column": expr = emitStack(node, "Column", ctx, emitNode); break;
     case "Row": expr = emitStack(node, "Row", ctx, emitNode); break;
     case "Text": expr = emitText(node, ctx); break;
+    case "RichText": expr = emitRichText(node, ctx); break;
     case "Button": expr = emitButton(node, ctx, emitNode); break;
     case "Svg": expr = emitSvg(node, ctx); break;
     case "Motion": expr = emitMotion(node, ctx, emitNode); break;

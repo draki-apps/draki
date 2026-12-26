@@ -1,8 +1,10 @@
 import {
   twMerge } from "tailwind-merge";
-import { Motion,
+import {
   batch,
-  useUiState } from "@draki/core";
+  useUiState,
+} from "@draki/core";
+import { Motion } from "@draki/motion";
 import { Button,
   Column,
   Container,
@@ -76,7 +78,7 @@ export default function IconsShowcasePage() {
             Route: /icons — compile-time SVG tree-shaking &amp; deduplication into native Iced Svg handles
           </Text>
           <Text
-            font={mono}
+            style={{ fontFamily: mono }}
             class="text-xs text-emerald-600 dark:text-emerald-400"
           >
             Selected pack: {selectedIcon} (interactions: {clicks})

@@ -1,7 +1,5 @@
 //! Custom URL scheme registration, parsing, and deep-link dispatch plugin for Draki.
 
-use std::sync::Arc;
-
 use draki_runtime::{
     AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginBundleMetadata, PluginError,
     SystemEvent, TargetPlatform,
@@ -59,6 +57,12 @@ impl DeepLinkUrl {
 /// Observer invoked whenever a validated deep-link URL is dispatched.
 pub trait DeepLinkListener: Send + Sync {
     fn on_deep_link(&self, url: &DeepLinkUrl);
+}
+
+impl<L: DeepLinkListener + ?Sized> DeepLinkListener for Box<L> {
+    fn on_deep_link(&self, url: &DeepLinkUrl) {
+        (**self).on_deep_link(url);
+    }
 }
 
 /// Null Object implementation of [`DeepLinkListener`] that discards all notifications.
@@ -184,8 +188,8 @@ struct SingleInstanceArgsEnvelope {
 pub struct DeepLinkPlugin {
     schemes: Vec<String>,
     initial_args: Vec<String>,
-    listener: Arc<dyn DeepLinkListener>,
-    route_mapper: Arc<dyn DeepLinkRouteMapper>,
+    listener: Box<dyn DeepLinkListener>,
+    route_mapper: Box<dyn DeepLinkRouteMapper>,
 }
 
 impl DeepLinkPlugin {
@@ -204,8 +208,8 @@ impl DeepLinkPlugin {
         Self {
             schemes: config.schemes,
             initial_args: Vec::new(),
-            listener: Arc::new(DummyDeepLinkListener),
-            route_mapper: Arc::new(NoopRouteMapper),
+            listener: Box::new(DummyDeepLinkListener),
+            route_mapper: Box::new(NoopRouteMapper),
         }
     }
 
@@ -214,13 +218,13 @@ impl DeepLinkPlugin {
         self
     }
 
-    pub fn with_listener(mut self, listener: Arc<dyn DeepLinkListener>) -> Self {
-        self.listener = listener;
+    pub fn with_listener<L: DeepLinkListener + 'static>(mut self, listener: L) -> Self {
+        self.listener = Box::new(listener);
         self
     }
 
     pub fn with_route_mapper<M: DeepLinkRouteMapper + 'static>(mut self, mapper: M) -> Self {
-        self.route_mapper = Arc::new(mapper);
+        self.route_mapper = Box::new(mapper);
         self
     }
 
@@ -338,20 +342,21 @@ impl DrakiPlugin for DeepLinkPlugin {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use draki_runtime::{AppCommand, AppLifecycle, EngineKind, Location, PluginEvent};
 
     use super::*;
 
+    #[derive(Clone)]
     struct RecordingListener {
-        received: Mutex<Vec<DeepLinkUrl>>,
+        received: Arc<Mutex<Vec<DeepLinkUrl>>>,
     }
 
     impl RecordingListener {
         fn new() -> Self {
             Self {
-                received: Mutex::new(Vec::new()),
+                received: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -526,7 +531,7 @@ mod tests {
 
     #[test]
     fn lifecycle_pipes_single_instance_event_and_cold_start_args_into_deep_link_dispatch() {
-        let listener = Arc::new(RecordingListener::new());
+        let listener = RecordingListener::new();
         let mut host = AppLifecycle::with_target_and_capacity(
             "DrakiMark",
             "dev.draki.mark",
@@ -542,7 +547,7 @@ mod tests {
                 "draki".to_string(),
                 "draki://docs/intro".to_string(),
             ])
-            .with_listener(Arc::clone(&listener) as Arc<dyn DeepLinkListener>)
+            .with_listener(listener.clone())
             .with_route_mapper(|url: &DeepLinkUrl| {
                 let host_seg = url.host.as_deref().unwrap_or("");
                 Some(format!("/{host_seg}{}", url.path))
@@ -646,7 +651,11 @@ mod tests {
             cmd_rx.try_recv().expect("third navigate command"),
             AppCommand::Navigate(Location::parse("/projects/alpha"))
         );
-        assert!(cmd_rx.try_recv().is_err(), "no extra commands should be emitted");
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty),
+            "no extra commands should be emitted"
+        );
 
         let observed = listener.snapshot();
         assert_eq!(observed.len(), 3);
@@ -656,10 +665,10 @@ mod tests {
 
         // Verify handle_url directly rejects unregistered schemes without emitting commands,
         // and succeeds with default NoopRouteMapper (emits EVENT_OPENED, no Navigate).
-        let direct_listener = Arc::new(RecordingListener::new());
+        let direct_listener = RecordingListener::new();
         let direct = DeepLinkPlugin::new(["draki"])
             .unwrap()
-            .with_listener(Arc::clone(&direct_listener) as Arc<dyn DeepLinkListener>);
+            .with_listener(Box::new(direct_listener.clone()) as Box<dyn DeepLinkListener>);
         let err = direct
             .handle_url("mailto:test@example.com", &host.handle())
             .expect_err("unregistered scheme must fail");
@@ -669,7 +678,10 @@ mod tests {
                 scheme: "mailto".to_string()
             }
         );
-        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
 
         let handled = direct
             .handle_url("draki://settings/profile?section=keys", &host.handle())
@@ -690,8 +702,9 @@ mod tests {
             }
             other => panic!("expected PluginEvent, got {other:?}"),
         }
-        assert!(
-            cmd_rx.try_recv().is_err(),
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty),
             "default NoopRouteMapper must not emit AppCommand::Navigate"
         );
         assert_eq!(direct_listener.snapshot(), vec![handled]);

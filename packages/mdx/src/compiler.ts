@@ -1,0 +1,203 @@
+import { readdir, readFile } from "node:fs/promises";
+import { extname, join, resolve } from "node:path";
+import { compile } from "@mdx-js/mdx";
+import remarkFrontmatter from "remark-frontmatter";
+import remarkGfm from "remark-gfm";
+import { parse as parseYaml } from "yaml";
+import type { PluggableList } from "unified";
+
+export interface CompileMdxOptions {
+  /** Source file path for diagnostics. */
+  filepath?: string;
+  /** JSX automatic runtime import source (defaults to `"@draki/core"`). */
+  jsxImportSource?: string;
+  /** MDX component provider import source (defaults to `"@draki/mdx"`). */
+  providerImportSource?: string;
+  /** Enable GitHub Flavored Markdown via `remark-gfm` (default: `true`). */
+  gfm?: boolean;
+  /** Enable YAML / TOML frontmatter parsing via `remark-frontmatter` (default: `true`). */
+  frontmatter?: boolean;
+  /** Additional custom remark plugins. */
+  remarkPlugins?: PluggableList;
+  /** Additional custom rehype plugins. */
+  rehypePlugins?: PluggableList;
+  /** Emit JSX development metadata (default: `false`). */
+  development?: boolean;
+}
+
+export interface CompiledMdx {
+  /** Compiled ESM JavaScript ready for `@draki/core` compile-time partial evaluation. */
+  code: string;
+  /** Parsed frontmatter object if YAML/TOML frontmatter was present. */
+  frontmatter?: Record<string, unknown>;
+  /** Sorted unique fenced code block language tags discovered in the MDX document. */
+  languages: string[];
+}
+
+interface MdastNode {
+  type: string;
+  value?: string;
+  lang?: string | null;
+  meta?: string | null;
+  data?: Record<string, unknown>;
+  children?: MdastNode[];
+}
+
+function parseSimpleTomlValue(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^-?\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
+  if (/^-?\d+\.\d+$/.test(trimmed)) return Number.parseFloat(trimmed);
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return [];
+    return inner.split(",").map((part) => parseSimpleTomlValue(part));
+  }
+  return trimmed;
+}
+
+function parseSimpleTomlFrontmatter(raw: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim();
+    out[key] = parseSimpleTomlValue(val);
+  }
+  return out;
+}
+
+function createRemarkDrakiCollector(collector: {
+  frontmatter?: Record<string, unknown>;
+  languages: Set<string>;
+}) {
+  return function remarkDrakiCollector() {
+    return (tree: MdastNode) => {
+      function visit(node: MdastNode): void {
+        if (node.type === "yaml" && typeof node.value === "string") {
+          const parsed = parseYaml(node.value);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            collector.frontmatter = parsed as Record<string, unknown>;
+          } else {
+            collector.frontmatter = {};
+          }
+        } else if (node.type === "toml" && typeof node.value === "string") {
+          collector.frontmatter = parseSimpleTomlFrontmatter(node.value);
+        } else if (node.type === "code") {
+          const lang = node.lang?.trim().toLowerCase();
+          if (lang) collector.languages.add(lang);
+          const meta = node.meta?.trim();
+          if (meta || lang) {
+            const data = (node.data ??= {});
+            const hProps = ((data.hProperties as Record<string, unknown> | undefined) ??= {});
+            if (meta) hProps["data-code-meta"] = meta;
+            if (lang) hProps["data-code-lang"] = lang;
+          }
+        }
+
+        if (Array.isArray(node.children)) {
+          for (const child of node.children) visit(child);
+        }
+      }
+
+      visit(tree);
+    };
+  };
+}
+
+/**
+ * Compiles an `.mdx` source string ahead-of-time using `@mdx-js/mdx` + `remark-gfm` + `remark-frontmatter`,
+ * wired to `@draki/core`'s automatic JSX runtime and `@draki/mdx`'s `useMDXComponents` provider.
+ */
+export async function compileMdxSource(
+  source: string,
+  opts: CompileMdxOptions = {},
+): Promise<CompiledMdx> {
+  const gfm = opts.gfm ?? true;
+  const frontmatterEnabled = opts.frontmatter ?? true;
+  const collector: { frontmatter?: Record<string, unknown>; languages: Set<string> } = {
+    languages: new Set(),
+  };
+
+  const remarkPlugins: PluggableList = [];
+  if (gfm) remarkPlugins.push(remarkGfm);
+  if (frontmatterEnabled) remarkPlugins.push([remarkFrontmatter, ["yaml", "toml"]]);
+  remarkPlugins.push(createRemarkDrakiCollector(collector));
+  if (opts.remarkPlugins) remarkPlugins.push(...opts.remarkPlugins);
+
+  const vfile = await compile(
+    {
+      value: source,
+      ...(opts.filepath ? { path: opts.filepath } : {}),
+    },
+    {
+      jsx: false,
+      development: opts.development ?? false,
+      jsxImportSource: opts.jsxImportSource ?? "@draki/core",
+      providerImportSource: opts.providerImportSource ?? "@draki/mdx",
+      remarkPlugins,
+      ...(opts.rehypePlugins ? { rehypePlugins: opts.rehypePlugins } : {}),
+    },
+  );
+
+  let code = String(vfile);
+  if (collector.frontmatter !== undefined) {
+    code = `export const frontmatter = ${JSON.stringify(collector.frontmatter)};\n${code}`;
+  }
+
+  return {
+    code,
+    ...(collector.frontmatter !== undefined ? { frontmatter: collector.frontmatter } : {}),
+    languages: Array.from(collector.languages).sort(),
+  };
+}
+
+/** Reads and compiles a single `.mdx` file from disk. */
+export async function compileMdxFile(
+  filePath: string,
+  opts: CompileMdxOptions = {},
+): Promise<CompiledMdx> {
+  const absPath = resolve(filePath);
+  const source = await readFile(absPath, "utf8");
+  return compileMdxSource(source, { ...opts, filepath: absPath });
+}
+
+const SKIP_DIRS = new Set([".git", ".draki", "node_modules", "target", "dist", ".next"]);
+
+/** Recursively discovers all `.mdx` files inside `projectDir` (excluding vendor & build dirs). */
+export async function discoverMdxFiles(projectDir: string): Promise<string[]> {
+  const absRoot = resolve(projectDir);
+  const found: string[] = [];
+
+  async function walk(dir: string): Promise<void> {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(fullPath);
+      } else if (entry.isFile() && extname(entry.name).toLowerCase() === ".mdx") {
+        found.push(fullPath);
+      }
+    }
+  }
+
+  await walk(absRoot);
+  found.sort();
+  return found;
+}

@@ -3,10 +3,13 @@
 mod backend;
 mod image_ops;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use draki_runtime::{DESKTOP_TARGETS, DrakiPlugin, PluginBundleMetadata, TargetPlatform};
+use draki_runtime::{
+    BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginBundleMetadata, SystemEvent, TargetPlatform,
+};
 use thiserror::Error;
 
 pub use backend::CaptureBackend;
@@ -192,6 +195,15 @@ impl Default for ScreenshotPlugin {
     }
 }
 
+fn next_temp_screenshot_path() -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "draki-screenshot-{}-{seq}.png",
+        std::process::id()
+    ))
+}
+
 impl DrakiPlugin for ScreenshotPlugin {
     fn name(&self) -> &'static str {
         PLUGIN_NAME
@@ -210,14 +222,53 @@ impl DrakiPlugin for ScreenshotPlugin {
             ..Default::default()
         }
     }
+
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let SystemEvent::Plugin(plugin_event) = event else {
+            return;
+        };
+        if plugin_event.plugin != PLUGIN_NAME || plugin_event.kind != "capture_primary" {
+            return;
+        }
+
+        let trimmed = plugin_event.payload.trim();
+        let target_path = if trimmed.is_empty() {
+            next_temp_screenshot_path()
+        } else {
+            PathBuf::from(trimmed)
+        };
+
+        match self.capture_primary_to_file(&target_path) {
+            Ok(_) => match serde_json::to_string(&target_path) {
+                Ok(serialized) => {
+                    let _ = ctx
+                        .handle()
+                        .emit_plugin_event(PLUGIN_NAME, "captured", serialized);
+                }
+                Err(err) => {
+                    let _ = ctx.handle().emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        format!("failed to serialize screenshot path: {err}"),
+                    );
+                }
+            },
+            Err(err) => {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use draki_runtime::{AppLifecycle, EngineKind};
+    use draki_runtime::{
+        AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, PluginEvent,
+    };
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct MockCaptureBackend {
         permission_granted: bool,
@@ -607,5 +658,206 @@ mod tests {
                 target: TargetPlatform::Wasm,
             })
         ));
+    }
+
+    #[test]
+    fn on_event_captures_primary_to_explicit_and_generated_temp_paths_and_emits_captured() {
+        let primary_img = sample_image_4x3();
+        let backend = Arc::new(MockCaptureBackend {
+            permission_granted: true,
+            monitors: vec![MonitorInfo {
+                id: 1,
+                name: "Primary".to_string(),
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 3,
+                scale_factor: 2.0,
+                is_primary: true,
+            }],
+            monitor_images: HashMap::from([(1, primary_img.clone())]),
+            windows: Vec::new(),
+            window_images: HashMap::new(),
+        });
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "SnapEvents",
+            "dev.draki.snap.events",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(ScreenshotPlugin::with_backend(backend))
+            .expect("register screenshot plugin");
+        host.boot().expect("boot lifecycle");
+
+        // 1. Explicit target path in a dedicated temp directory.
+        let temp_dir = std::env::temp_dir().join(format!(
+            "draki-screenshot-on-event-dir-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp capture dir");
+        scopeguard::defer! {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        }
+        let explicit_path = temp_dir.join("explicit.png");
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "capture_primary",
+            format!("  {}  ", explicit_path.display()),
+        )));
+
+        match cmd_rx.try_recv().expect("expected captured event") {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, "captured");
+                let emitted_path: PathBuf =
+                    serde_json::from_str(&payload).expect("captured payload must be JSON path");
+                assert_eq!(emitted_path, explicit_path);
+                let disk_bytes =
+                    std::fs::read(&emitted_path).expect("explicit PNG file must exist on disk");
+                let decoded =
+                    image::load_from_memory_with_format(&disk_bytes, image::ImageFormat::Png)
+                        .expect("explicit output must be a valid PNG")
+                        .to_rgba8();
+                assert_eq!(decoded.into_raw(), primary_img.rgba);
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+
+        // 2. Empty/whitespace payload generates unique temp PNG paths inside temp_dir().
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "capture_primary",
+            "   ",
+        )));
+        let first_auto_path: PathBuf = match cmd_rx.try_recv().expect("expected auto captured") {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, "captured");
+                serde_json::from_str(&payload).expect("valid JSON PathBuf")
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        };
+        scopeguard::defer! {
+            let _ = std::fs::remove_file(&first_auto_path);
+        }
+        assert!(first_auto_path.starts_with(std::env::temp_dir()));
+        let first_bytes = std::fs::read(&first_auto_path).expect("auto PNG must exist on disk");
+        let first_decoded =
+            image::load_from_memory_with_format(&first_bytes, image::ImageFormat::Png)
+                .expect("auto output must be a valid PNG")
+                .to_rgba8();
+        assert_eq!(first_decoded.into_raw(), primary_img.rgba);
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "capture_primary",
+            "",
+        )));
+        let second_auto_path: PathBuf = match cmd_rx.try_recv().expect("expected 2nd auto captured")
+        {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, "captured");
+                serde_json::from_str(&payload).expect("valid JSON PathBuf")
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        };
+        scopeguard::defer! {
+            let _ = std::fs::remove_file(&second_auto_path);
+        }
+        assert_ne!(
+            first_auto_path, second_auto_path,
+            "successive empty-payload captures must generate unique temp paths"
+        );
+        assert!(second_auto_path.exists());
+
+        // 3. Unrelated or non-capture_primary events must be ignored.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "captured",
+            "",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "other-plugin",
+            "capture_primary",
+            "",
+        )));
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
+    }
+
+    #[test]
+    fn on_event_emits_error_when_screen_permission_is_denied() {
+        let denied_backend = Arc::new(MockCaptureBackend {
+            permission_granted: false,
+            monitors: vec![MonitorInfo {
+                id: 1,
+                name: "Primary".to_string(),
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 3,
+                scale_factor: 1.0,
+                is_primary: true,
+            }],
+            monitor_images: HashMap::from([(1, sample_image_4x3())]),
+            windows: Vec::new(),
+            window_images: HashMap::new(),
+        });
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "SnapDenied",
+            "dev.draki.snap.denied",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            8,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(ScreenshotPlugin::with_backend(denied_backend))
+            .expect("register screenshot plugin");
+        host.boot().expect("boot lifecycle");
+
+        let unused_path = unique_temp_png_path("denied");
+        scopeguard::defer! {
+            let _ = std::fs::remove_file(&unused_path);
+        }
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "capture_primary",
+            unused_path.to_string_lossy(),
+        )));
+
+        match cmd_rx.try_recv().expect("expected error event") {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, "error");
+                assert_eq!(payload, ScreenshotError::PermissionDenied.to_string());
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+        assert!(
+            !unused_path.exists(),
+            "denied capture must not create an output file"
+        );
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
     }
 }

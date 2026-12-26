@@ -1,9 +1,9 @@
-use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
+use derive_more::Display;
 use draki_bundler::BundleConfig;
 use draki_runtime::{
     BundleFormat, EngineCapabilities, EngineKind, PluginBundleMetadata, TargetPlatform,
@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Supported native rendering engines for Draki applications.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
+#[derive(
+    Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ValueEnum,
+)]
+#[display("{}", self.as_str())]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
     Iced,
@@ -89,12 +92,6 @@ impl From<EngineKind> for Engine {
     }
 }
 
-impl fmt::Display for Engine {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Default initial theme mode emitted into generated Rust code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -115,8 +112,70 @@ impl ThemeMode {
     }
 }
 
+/// Optional Shiki syntax-highlighting theme configuration for `@draki/mdx`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MdxShikiConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<String>,
+}
+
+/// Optional Tailwind-Typography-style Prose defaults for `@draki/mdx`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MdxProseConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyable_code: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_line_numbers: Option<bool>,
+}
+
+/// Optional compile-time MDX plugin settings in `draki.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MdxConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prose: Option<MdxProseConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shiki: Option<MdxShikiConfig>,
+}
+
+/// Optional declarative initial window configuration in `draki.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decorations: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resizable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_on_top: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_titlebar: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blurred_background: Option<bool>,
+}
+
 /// Declarative `draki.json` project configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DrakiConfig {
     pub engine: Engine,
@@ -132,8 +191,16 @@ pub struct DrakiConfig {
     pub format: bool,
     #[serde(default)]
     pub devtools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdx: Option<MdxConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_plugin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<BundleConfig>,
 }
@@ -165,7 +232,11 @@ impl DrakiConfig {
             file_name: default_file_name(),
             format: default_format(),
             devtools: false,
+            window: None,
             plugins: Vec::new(),
+            mdx: None,
+            css: None,
+            style_plugin: None,
             bundle: None,
         }
     }
@@ -329,23 +400,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_helpers_and_capabilities_match_runtime_contract() {
+    fn engine_helpers_and_capabilities_match_explicit_contract() {
+        assert_eq!(Engine::all(), &[Engine::Iced, Engine::Gpui]);
+
+        assert_eq!(Engine::Iced.as_str(), "iced");
+        assert_eq!(Engine::Iced.to_string(), "iced");
+        assert_eq!(Engine::Iced.package_name(), "@draki/iced-core");
+        assert_eq!(Engine::Iced.companion_crate(), "draki-iced-core");
+
+        assert_eq!(Engine::Gpui.as_str(), "gpui");
+        assert_eq!(Engine::Gpui.to_string(), "gpui");
+        assert_eq!(Engine::Gpui.package_name(), "@draki/gpui-core");
+        assert_eq!(Engine::Gpui.companion_crate(), "draki-gpui-core");
+
         for engine in Engine::all() {
-            assert_eq!(engine.kind().as_str(), engine.as_str());
-            assert_eq!(engine.kind().package_name(), engine.package_name());
-            assert_eq!(engine.kind().companion_crate(), engine.companion_crate());
+            assert_eq!(
+                engine.supported_targets(),
+                &[
+                    TargetPlatform::Macos,
+                    TargetPlatform::Linux,
+                    TargetPlatform::Windows,
+                    TargetPlatform::Wasm,
+                ]
+            );
             assert!(engine.supports_target(TargetPlatform::Macos));
             assert!(engine.supports_target(TargetPlatform::Linux));
             assert!(engine.supports_target(TargetPlatform::Windows));
             assert!(engine.supports_target(TargetPlatform::Wasm));
+
+            assert_eq!(
+                engine.supported_bundles(TargetPlatform::Macos),
+                &[BundleFormat::App, BundleFormat::Dmg]
+            );
+            assert_eq!(
+                engine.default_bundles(TargetPlatform::Macos),
+                &[BundleFormat::App, BundleFormat::Dmg]
+            );
+            assert_eq!(
+                engine.supported_bundles(TargetPlatform::Linux),
+                &[BundleFormat::Deb, BundleFormat::Rpm, BundleFormat::AppImage]
+            );
+            assert_eq!(
+                engine.default_bundles(TargetPlatform::Linux),
+                &[BundleFormat::Deb, BundleFormat::AppImage]
+            );
+            assert_eq!(
+                engine.supported_bundles(TargetPlatform::Windows),
+                &[
+                    BundleFormat::PortableZip,
+                    BundleFormat::Nsis,
+                    BundleFormat::Msi,
+                ]
+            );
+            assert_eq!(
+                engine.default_bundles(TargetPlatform::Windows),
+                &[BundleFormat::PortableZip, BundleFormat::Nsis]
+            );
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Wasm),
                 &[BundleFormat::Wasm]
             );
-            assert!(
-                engine
-                    .default_bundles(TargetPlatform::Macos)
-                    .contains(&BundleFormat::Dmg)
+            assert_eq!(
+                engine.default_bundles(TargetPlatform::Wasm),
+                &[BundleFormat::Wasm]
             );
         }
     }
@@ -363,6 +480,7 @@ mod tests {
         assert!(cfg.format);
         assert!(!cfg.devtools);
         assert!(cfg.plugins.is_empty());
+        assert!(cfg.mdx.is_none());
         assert!(cfg.bundle.is_none());
     }
 
@@ -456,6 +574,150 @@ mod tests {
         assert_eq!(meta.macos_url_schemes, vec!["my-app"]);
         assert_eq!(meta.windows_url_schemes, vec!["my-app"]);
         assert_eq!(meta.linux_mime_types, vec!["x-scheme-handler/my-app"]);
+    }
+
+    #[test]
+    fn parses_and_roundtrips_partial_and_full_mdx_config() {
+        let raw = r#"{
+            "engine": "gpui",
+            "plugins": ["mdx"],
+            "mdx": {
+                "prose": {
+                    "size": "lg",
+                    "color": "slate",
+                    "maxWidth": "max-w-4xl",
+                    "copyableCode": false,
+                    "showLineNumbers": true
+                },
+                "shiki": {
+                    "light": "vitesse-light",
+                    "dark": "vitesse-dark"
+                }
+            }
+        }"#;
+        let cfg = DrakiConfig::parse_str(raw, Path::new("draki.json"))
+            .expect("draki.json with mdx config should parse");
+        assert_eq!(cfg.plugins, vec!["mdx"]);
+        let mdx = cfg.mdx.as_ref().expect("mdx config present");
+        let prose = mdx.prose.as_ref().expect("prose config present");
+        assert_eq!(prose.size.as_deref(), Some("lg"));
+        assert_eq!(prose.color.as_deref(), Some("slate"));
+        assert_eq!(prose.max_width.as_deref(), Some("max-w-4xl"));
+        assert_eq!(prose.copyable_code, Some(false));
+        assert_eq!(prose.show_line_numbers, Some(true));
+        let shiki = mdx.shiki.as_ref().expect("shiki config present");
+        assert_eq!(shiki.light.as_deref(), Some("vitesse-light"));
+        assert_eq!(shiki.dark.as_deref(), Some("vitesse-dark"));
+        assert_eq!(
+            cfg.resolve_plugin_bundle_metadata("docs-app"),
+            PluginBundleMetadata::default()
+        );
+
+        let serialized = serde_json::to_value(&cfg).expect("serialize DrakiConfig");
+        assert_eq!(serialized["mdx"]["prose"]["maxWidth"], "max-w-4xl");
+        assert_eq!(serialized["mdx"]["prose"]["copyableCode"], false);
+        assert_eq!(serialized["mdx"]["prose"]["showLineNumbers"], true);
+
+        let default_json = serde_json::to_value(DrakiConfig::for_engine(Engine::Iced)).unwrap();
+        assert!(default_json.get("mdx").is_none());
+
+        let partial = DrakiConfig::parse_str(
+            r#"{"engine": "iced", "mdx": {"shiki": {"dark": "nord"}}}"#,
+            Path::new("draki.json"),
+        )
+        .expect("partial mdx config should parse");
+        let partial_mdx = partial.mdx.expect("mdx present");
+        assert!(partial_mdx.prose.is_none());
+        assert_eq!(
+            partial_mdx.shiki.as_ref().and_then(|s| s.light.as_deref()),
+            None
+        );
+        assert_eq!(
+            partial_mdx.shiki.as_ref().and_then(|s| s.dark.as_deref()),
+            Some("nord")
+        );
+
+        let partial_json = serde_json::to_value(&partial_mdx).unwrap();
+        assert!(partial_json.get("prose").is_none());
+        assert!(partial_json["shiki"].get("light").is_none());
+
+        let empty =
+            DrakiConfig::parse_str(r#"{"engine": "iced", "mdx": {}}"#, Path::new("draki.json"))
+                .expect("empty mdx object should parse");
+        assert_eq!(empty.mdx, Some(MdxConfig::default()));
+    }
+
+    #[test]
+    fn rejects_invalid_mdx_config_field_types() {
+        for raw in [
+            r#"{"engine": "iced", "mdx": "enabled"}"#,
+            r#"{"engine": "iced", "mdx": [1]}"#,
+            r#"{"engine": "iced", "mdx": {"prose": {"copyableCode": "true"}}}"#,
+            r#"{"engine": "iced", "mdx": {"prose": {"showLineNumbers": 1}}}"#,
+            r#"{"engine": "iced", "mdx": {"shiki": "github-dark"}}"#,
+        ] {
+            let err = DrakiConfig::parse_str(raw, Path::new("draki.json"))
+                .expect_err("malformed mdx config must be rejected");
+            assert!(matches!(err, ConfigError::ParseFailed { .. }));
+        }
+    }
+
+    #[test]
+    fn resolves_inline_deep_link_notification_global_hotkey_scoped_prefix_and_leading_digit_scheme()
+    {
+        let cfg = DrakiConfig::parse_str(
+            r#"{
+                "engine": "iced",
+                "plugins": [
+                    "deep-link:customscheme",
+                    "@draki/plugin-notification",
+                    "global-hotkey",
+                    "@draki/plugin-screenshot"
+                ],
+                "bundle": {
+                    "productName": "Pulse Desk"
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .unwrap();
+
+        let meta = cfg.resolve_plugin_bundle_metadata("pulse-desk");
+        assert_eq!(meta.macos_url_schemes, vec!["customscheme"]);
+        assert_eq!(meta.windows_url_schemes, vec!["customscheme"]);
+        assert_eq!(
+            meta.linux_mime_types,
+            vec!["x-scheme-handler/customscheme"]
+        );
+        assert!(
+            meta.macos_info_plist
+                .iter()
+                .any(|(k, v)| k == "NSUserNotificationAlertStyle" && v == "alert")
+        );
+        assert!(
+            meta.macos_info_plist
+                .iter()
+                .any(|(k, v)| k == "NSAppleEventsUsageDescription" && v.contains("Pulse Desk"))
+        );
+        assert!(
+            meta.macos_info_plist
+                .iter()
+                .any(|(k, v)| k == "NSScreenCaptureUsageDescription" && v.contains("Pulse Desk"))
+        );
+
+        let digit_cfg = DrakiConfig::parse_str(
+            r#"{"engine": "iced", "plugins": ["@draki/plugin-deep-link"]}"#,
+            Path::new("draki.json"),
+        )
+        .unwrap();
+        let digit_meta = digit_cfg.resolve_plugin_bundle_metadata("123app");
+        assert_eq!(digit_meta.macos_url_schemes, vec!["draki-123app"]);
+        assert_eq!(digit_meta.windows_url_schemes, vec!["draki-123app"]);
+        assert_eq!(
+            digit_meta.linux_mime_types,
+            vec!["x-scheme-handler/draki-123app"]
+        );
+        assert_eq!(sanitize_url_scheme("99_demo!"), "draki-99demo");
     }
 
     #[test]

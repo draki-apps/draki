@@ -7,28 +7,42 @@ import {
   evaluateAnticipate,
   evaluateCubicBezier,
   resolveKeyframeTimes,
+  springParamsFromBounce,
 } from "./motion/curves.ts";
-import { normalizePose, parseAnimateChannels } from "./motion/pose.ts";
+import { buildResolvedPose, normalizePose, parseAnimateChannels } from "./motion/pose.ts";
 import {
   StaticEvalError,
   type IrMotionSpec,
   type IrNode,
+  type MotionSpringSpec,
   type MotionTransition,
+  type MotionVariants,
   type PrimitiveSpec,
   type ResolvedMotionPose,
 } from "./types.ts";
 
-export { MOTION_CURVE_SAMPLES, bakeSpringCurve, evaluateCubicBezier };
+export {
+  MOTION_CURVE_SAMPLES,
+  bakeSpringCurve,
+  evaluateCubicBezier,
+  springParamsFromBounce,
+};
 
 export const MOTION_PRIMITIVE_SPEC: PrimitiveSpec = {
   tag: "Motion",
   allowedProps: new Set([
     "initial",
     "animate",
+    "exit",
     "while_hover",
     "while_tap",
+    "variants",
     "transition",
     "when",
+    "clip",
+    "unmount_on_exit",
+    "layout",
+    "layout_id",
   ]),
   allowStateChild: false,
   allowWidgetChild: true,
@@ -79,15 +93,75 @@ export function applyStaggerToMotionChildren(
   }
 }
 
+function resolveVariantProp(
+  raw: unknown,
+  variants: MotionVariants | undefined,
+  propName: string,
+): unknown {
+  if (typeof raw !== "string") return raw;
+  if (!variants) {
+    throw new StaticEvalError(
+      `<Motion ${propName}="${raw}"> requires a matching "variants" object prop.`,
+      { tag: "Motion", prop: propName },
+    );
+  }
+  if (!(raw in variants)) {
+    throw new StaticEvalError(
+      `Unknown variant "${raw}" in <Motion ${propName}="${raw}">. Available variants: ${Object.keys(variants).join(", ")}.`,
+      { tag: "Motion", prop: propName },
+    );
+  }
+  return variants[raw];
+}
+
 function resolveTransitionCurve(tr: MotionTransition): {
   duration: number;
   curve: number[];
+  spring?: MotionSpringSpec;
 } {
-  const type = tr.type ?? "tween";
+  const inferredSpring =
+    tr.type === "spring" ||
+    (tr.type === undefined &&
+      (tr.stiffness !== undefined ||
+        tr.damping !== undefined ||
+        tr.bounce !== undefined ||
+        tr.visualDuration !== undefined));
+  const type = inferredSpring ? "spring" : (tr.type ?? "tween");
+
   if (type === "spring") {
-    const stiffness = tr.stiffness ?? 260;
-    const damping = tr.damping ?? 22;
-    const mass = tr.mass ?? 1;
+    let stiffness: number;
+    let damping: number;
+    let mass: number;
+
+    if (tr.bounce !== undefined || tr.visualDuration !== undefined) {
+      const bounce = tr.bounce ?? 0;
+      const visualDuration = tr.visualDuration ?? tr.duration ?? 0.35;
+      if (typeof bounce !== "number" || !Number.isFinite(bounce) || bounce < -0.95 || bounce > 0.95) {
+        throw new StaticEvalError(
+          `<Motion transition.bounce> must be a finite number in [-0.95, 0.95].`,
+          { tag: "Motion", prop: "transition" },
+        );
+      }
+      if (
+        typeof visualDuration !== "number" ||
+        !Number.isFinite(visualDuration) ||
+        visualDuration <= 0
+      ) {
+        throw new StaticEvalError(
+          `<Motion transition.visualDuration> must be a positive number (seconds).`,
+          { tag: "Motion", prop: "transition" },
+        );
+      }
+      const derived = springParamsFromBounce(bounce, visualDuration);
+      stiffness = tr.stiffness ?? derived.stiffness;
+      damping = tr.damping ?? derived.damping;
+      mass = tr.mass ?? derived.mass;
+    } else {
+      stiffness = tr.stiffness ?? 260;
+      damping = tr.damping ?? 22;
+      mass = tr.mass ?? 1;
+    }
+
     if (
       typeof stiffness !== "number" ||
       !Number.isFinite(stiffness) ||
@@ -113,7 +187,11 @@ function resolveTransitionCurve(tr: MotionTransition): {
         prop: "transition",
       });
     }
-    return bakeSpringCurve(stiffness, damping, mass, tr.duration);
+    const baked = bakeSpringCurve(stiffness, damping, mass, tr.duration);
+    return {
+      ...baked,
+      spring: { stiffness, damping, mass },
+    };
   }
   if (type !== "tween") {
     throw new StaticEvalError(`<Motion transition.type> must be "tween" or "spring".`, {
@@ -179,21 +257,46 @@ export function lowerMotionProps(
 ): LoweredMotionResult {
   const IDENTITY: ResolvedMotionPose = { x: 0, y: 0, scale: 1 };
 
+  let variants: MotionVariants | undefined;
+  if (rawProps.variants !== undefined) {
+    if (
+      typeof rawProps.variants !== "object" ||
+      rawProps.variants === null ||
+      Array.isArray(rawProps.variants)
+    ) {
+      throw new StaticEvalError(`<Motion variants={...}> must be a plain record of named poses.`, {
+        tag: "Motion",
+        prop: "variants",
+      });
+    }
+    variants = rawProps.variants as MotionVariants;
+  }
+
+  const resolvedInitialInput = resolveVariantProp(rawProps.initial, variants, "initial");
+  const resolvedAnimateInput = resolveVariantProp(rawProps.animate, variants, "animate");
+  const resolvedExitInput = resolveVariantProp(rawProps.exit, variants, "exit");
+  const resolvedHoverInput = resolveVariantProp(rawProps.whileHover, variants, "whileHover");
+  const resolvedTapInput = resolveVariantProp(rawProps.whileTap, variants, "whileTap");
+
   const rawInitial =
-    rawProps.initial !== undefined
-      ? normalizePose(rawProps.initial, "initial", IDENTITY)
+    resolvedInitialInput !== undefined
+      ? normalizePose(resolvedInitialInput, "initial", IDENTITY)
       : undefined;
 
-  const animateChannels = parseAnimateChannels(rawProps.animate, rawInitial ?? IDENTITY);
+  const animateChannels = parseAnimateChannels(resolvedAnimateInput, rawInitial ?? IDENTITY);
   const animate = animateChannels.endPose;
   const initial = rawInitial ?? animateChannels.startPose;
+  const exit =
+    resolvedExitInput !== undefined
+      ? normalizePose(resolvedExitInput, "exit", initial)
+      : undefined;
   const whileHover =
-    rawProps.whileHover !== undefined
-      ? normalizePose(rawProps.whileHover, "whileHover", animate)
+    resolvedHoverInput !== undefined
+      ? normalizePose(resolvedHoverInput, "whileHover", animate)
       : undefined;
   const whileTap =
-    rawProps.whileTap !== undefined
-      ? normalizePose(rawProps.whileTap, "whileTap", whileHover ?? animate)
+    resolvedTapInput !== undefined
+      ? normalizePose(resolvedTapInput, "whileTap", whileHover ?? animate)
       : undefined;
 
   const rawTransition = rawProps.transition;
@@ -249,40 +352,128 @@ export function lowerMotionProps(
   }
   const repeatType: "loop" | "reverse" = repeatTypeRaw === "loop" ? "loop" : "reverse";
 
-  const { duration, curve } = resolveTransitionCurve(tr);
+  if (rawProps.clip !== undefined && typeof rawProps.clip !== "boolean") {
+    throw new StaticEvalError(`<Motion clip={...}> must be a boolean.`, {
+      tag: "Motion",
+      prop: "clip",
+    });
+  }
+  if (rawProps.unmountOnExit !== undefined && typeof rawProps.unmountOnExit !== "boolean") {
+    throw new StaticEvalError(`<Motion unmountOnExit={...}> must be a boolean.`, {
+      tag: "Motion",
+      prop: "unmountOnExit",
+    });
+  }
+  if (rawProps.layout !== undefined && typeof rawProps.layout !== "boolean") {
+    throw new StaticEvalError(`<Motion layout={...}> must be a boolean.`, {
+      tag: "Motion",
+      prop: "layout",
+    });
+  }
+  if (
+    rawProps.layoutId !== undefined &&
+    (typeof rawProps.layoutId !== "string" || rawProps.layoutId.trim().length === 0)
+  ) {
+    throw new StaticEvalError(`<Motion layoutId={...}> must be a non-empty string.`, {
+      tag: "Motion",
+      prop: "layoutId",
+    });
+  }
+
+  const { duration, curve, spring } = resolveTransitionCurve(tr);
 
   let keyframes: ResolvedMotionPose[] | undefined;
   if (animateChannels.hasArray) {
     const xFrames = animateChannels.x ?? [initial.x, animate.x];
     const yFrames = animateChannels.y ?? [initial.y, animate.y];
-    const sFrames = animateChannels.scale ?? [initial.scale, animate.scale];
+    const sxFrames = animateChannels.scaleX ?? [
+      initial.scale_x ?? initial.scale,
+      animate.scale_x ?? animate.scale,
+    ];
+    const syFrames = animateChannels.scaleY ?? [
+      initial.scale_y ?? initial.scale,
+      animate.scale_y ?? animate.scale,
+    ];
+    const rFrames = animateChannels.rotate ?? [initial.rotate ?? 0, animate.rotate ?? 0];
+    const oFrames = animateChannels.opacity ?? [initial.opacity ?? 1, animate.opacity ?? 1];
+    const wFrames =
+      animateChannels.width ??
+      (initial.width !== undefined || animate.width !== undefined
+        ? [initial.width ?? animate.width ?? 0, animate.width ?? initial.width ?? 0]
+        : undefined);
+    const hFrames =
+      animateChannels.height ??
+      (initial.height !== undefined || animate.height !== undefined
+        ? [initial.height ?? animate.height ?? 0, animate.height ?? initial.height ?? 0]
+        : undefined);
+
     const xTimes = resolveKeyframeTimes(xFrames.length, animateChannels.x ? tr.times : undefined);
     const yTimes = resolveKeyframeTimes(yFrames.length, animateChannels.y ? tr.times : undefined);
-    const sTimes = resolveKeyframeTimes(sFrames.length, animateChannels.scale ? tr.times : undefined);
+    const sxTimes = resolveKeyframeTimes(sxFrames.length, animateChannels.scaleX ? tr.times : undefined);
+    const syTimes = resolveKeyframeTimes(syFrames.length, animateChannels.scaleY ? tr.times : undefined);
+    const rTimes = resolveKeyframeTimes(rFrames.length, animateChannels.rotate ? tr.times : undefined);
+    const oTimes = resolveKeyframeTimes(oFrames.length, animateChannels.opacity ? tr.times : undefined);
+    const wTimes = wFrames
+      ? resolveKeyframeTimes(wFrames.length, animateChannels.width ? tr.times : undefined)
+      : undefined;
+    const hTimes = hFrames
+      ? resolveKeyframeTimes(hFrames.length, animateChannels.height ? tr.times : undefined)
+      : undefined;
+
     keyframes = [];
     for (let i = 0; i < MOTION_CURVE_SAMPLES; i++) {
       const t = i / (MOTION_CURVE_SAMPLES - 1);
-      keyframes.push({
-        x: Number(evalChannelAt(xFrames, xTimes, curve, t).toFixed(4)),
-        y: Number(evalChannelAt(yFrames, yTimes, curve, t).toFixed(4)),
-        scale: Number(evalChannelAt(sFrames, sTimes, curve, t).toFixed(5)),
-      });
+      keyframes.push(
+        buildResolvedPose({
+          x: Number(evalChannelAt(xFrames, xTimes, curve, t).toFixed(4)),
+          y: Number(evalChannelAt(yFrames, yTimes, curve, t).toFixed(4)),
+          scaleX: Number(evalChannelAt(sxFrames, sxTimes, curve, t).toFixed(5)),
+          scaleY: Number(evalChannelAt(syFrames, syTimes, curve, t).toFixed(5)),
+          rotate: Number(evalChannelAt(rFrames, rTimes, curve, t).toFixed(4)),
+          opacity: Number(
+            Math.min(1, Math.max(0, evalChannelAt(oFrames, oTimes, curve, t))).toFixed(5),
+          ),
+          ...(wFrames && wTimes
+            ? { width: Number(Math.max(0, evalChannelAt(wFrames, wTimes, curve, t)).toFixed(3)) }
+            : {}),
+          ...(hFrames && hTimes
+            ? { height: Number(Math.max(0, evalChannelAt(hFrames, hTimes, curve, t)).toFixed(3)) }
+            : {}),
+        }),
+      );
     }
   }
+
+  const animatesSize =
+    initial.width !== undefined ||
+    initial.height !== undefined ||
+    animate.width !== undefined ||
+    animate.height !== undefined ||
+    exit?.width !== undefined ||
+    exit?.height !== undefined;
+  const clip = rawProps.clip !== undefined ? (rawProps.clip as boolean) : animatesSize;
+  const unmountOnExit = rawProps.unmountOnExit === true;
+  const layout = rawProps.layout === true;
+  const layoutId =
+    typeof rawProps.layoutId === "string" ? rawProps.layoutId.trim() : undefined;
 
   const orchestratorOnly =
     Boolean(stagger) &&
     rawProps.initial === undefined &&
     rawProps.animate === undefined &&
+    rawProps.exit === undefined &&
     rawProps.whileHover === undefined &&
     rawProps.whileTap === undefined &&
-    rawProps.when === undefined;
+    rawProps.when === undefined &&
+    !layout &&
+    !layoutId;
 
   return {
     spec: {
       kind: "motion",
       initial,
       animate,
+      ...(exit ? { exit } : {}),
       ...(whileHover ? { while_hover: whileHover } : {}),
       ...(whileTap ? { while_tap: whileTap } : {}),
       duration,
@@ -290,6 +481,11 @@ export function lowerMotionProps(
       repeat,
       repeat_type: repeatType,
       curve,
+      ...(spring ? { spring } : {}),
+      ...(clip ? { clip: true } : {}),
+      ...(unmountOnExit ? { unmount_on_exit: true } : {}),
+      ...(layout ? { layout: true } : {}),
+      ...(layoutId ? { layout_id: layoutId } : {}),
       ...(keyframes ? { keyframes } : {}),
       ...(orchestratorOnly ? { orchestrator_only: true } : {}),
     },

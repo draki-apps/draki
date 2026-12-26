@@ -13,7 +13,26 @@ export const NAMED_BEZIER_CURVES: Record<string, readonly [number, number, numbe
   backIn: [0.36, 0, 0.66, -0.56],
   backOut: [0.34, 1.56, 0.64, 1],
   backInOut: [0.68, -0.6, 0.32, 1.6],
+  apple: [0.22, 1, 0.36, 1],
 };
+
+/**
+ * Converts perceptual Apple/SwiftUI spring parameters (`bounce` in `[-0.95, 0.95]`,
+ * `visualDuration` in seconds) into exact physical `{ stiffness, damping, mass }`.
+ */
+export function springParamsFromBounce(
+  bounce: number,
+  visualDuration: number,
+): { stiffness: number; damping: number; mass: number } {
+  const duration = Math.min(Math.max(visualDuration, 0.05), 5.0);
+  const clampedBounce = Math.min(Math.max(bounce, -0.95), 0.95);
+  const mass = 1;
+  const omega = (2 * Math.PI) / duration;
+  const stiffness = Number((omega * omega * mass).toFixed(3));
+  const dampingRatio = clampedBounce >= 0 ? 1 - clampedBounce : 1 / (1 + clampedBounce);
+  const damping = Number((2 * dampingRatio * Math.sqrt(stiffness * mass)).toFixed(3));
+  return { stiffness, damping, mass };
+}
 
 function cubicAt(p1: number, p2: number, u: number): number {
   const inv = 1 - u;

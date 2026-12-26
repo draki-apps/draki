@@ -42,28 +42,34 @@ fn apply_desktop_vibrancy(
         });
     }
 
-    struct BorrowedWindow<'a>(&'a WindowHandleRef<'a>);
+    struct BorrowedWindow<'a> {
+        raw_window: raw_window_handle::RawWindowHandle,
+        raw_display: Option<raw_window_handle::RawDisplayHandle>,
+        _marker: std::marker::PhantomData<&'a ()>,
+    }
 
     impl HasWindowHandle for BorrowedWindow<'_> {
         fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-            let raw = self.0.raw_window_handle().ok_or(HandleError::Unavailable)?;
             // SAFETY: WindowHandleRef borrows a live native window for the duration of on_window_ready.
-            Ok(unsafe { WindowHandle::borrow_raw(raw) })
+            Ok(unsafe { WindowHandle::borrow_raw(self.raw_window) })
         }
     }
 
     impl HasDisplayHandle for BorrowedWindow<'_> {
         fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-            let raw = self
-                .0
-                .raw_display_handle()
-                .ok_or(HandleError::Unavailable)?;
+            let raw = self.raw_display.ok_or(HandleError::Unavailable)?;
             // SAFETY: WindowHandleRef borrows a live native display for the duration of on_window_ready.
             Ok(unsafe { DisplayHandle::borrow_raw(raw) })
         }
     }
 
-    let borrowed = BorrowedWindow(window);
+    let raw_window = window.raw_window_handle().expect("checked non-none above");
+    let target_raw_window = resolve_vibrancy_target_handle(window.window_id(), effect, raw_window)?;
+    let borrowed = BorrowedWindow {
+        raw_window: target_raw_window,
+        raw_display: window.raw_display_handle(),
+        _marker: std::marker::PhantomData,
+    };
     let outcome = match effect {
         VibrancyEffect::None => return Ok(()),
         VibrancyEffect::HudWindow => {
@@ -78,6 +84,82 @@ fn apply_desktop_vibrancy(
     };
 
     outcome.map_err(|err| map_vibrancy_error(window.window_id(), effect, err))
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_vibrancy_target_handle(
+    _window_id: &str,
+    effect: VibrancyEffect,
+    raw_window: raw_window_handle::RawWindowHandle,
+) -> Result<raw_window_handle::RawWindowHandle, WindowError> {
+    use objc2_app_kit::NSView;
+    use objc2_foundation::MainThreadMarker;
+    use raw_window_handle::{AppKitWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+
+    let RawWindowHandle::AppKit(handle) = raw_window else {
+        return Ok(raw_window);
+    };
+
+    if MainThreadMarker::new().is_none() {
+        return Err(WindowError::VibrancyFailed {
+            effect,
+            reason: "macOS vibrancy must be applied on the main thread".to_string(),
+        });
+    }
+
+    // SAFETY: AppKitWindowHandle borrows a live NSView on the main thread during on_window_ready.
+    let (superview, content_view, wants_layer, view_ptr) = unsafe {
+        let view: &NSView = handle.ns_view.cast().as_ref();
+        (
+            view.superview(),
+            view.window().and_then(|win| win.contentView()),
+            view.wantsLayer(),
+            view as *const NSView,
+        )
+    };
+
+    // When the Metal rendering view is a child of NSWindow.contentView (e.g. GPUIView),
+    // attach NSVisualEffectView to contentView so `NSWindowOrderingMode::Below` places it
+    // behind the Metal view instead of occluding its CAMetalLayer as a front subview.
+    if let (Some(superview), Some(content)) = (superview, content_view.as_ref()) {
+        let super_ptr: *const NSView = &*superview;
+        let content_ptr: *const NSView = &**content;
+        if std::ptr::eq(super_ptr, content_ptr) {
+            let ptr = NonNull::new(content_ptr as *mut c_void).ok_or_else(|| {
+                WindowError::VibrancyFailed {
+                    effect,
+                    reason: "NSWindow.contentView pointer was null".to_string(),
+                }
+            })?;
+            return Ok(RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr)));
+        }
+    }
+
+    // When ns_view IS NSWindow.contentView itself and hosts a CAMetalLayer directly (e.g. winit/wgpu),
+    // adding an NSVisualEffectView subview onto ns_view composites opaque glass on top of the Metal layer.
+    if content_view
+        .as_ref()
+        .is_some_and(|content| std::ptr::eq(&**content as *const NSView, view_ptr))
+        && wants_layer
+    {
+        return Err(WindowError::VibrancyUnsupported {
+            effect,
+            reason: "NSVisualEffectView subview would occlude a layer-backed macOS contentView; configure window.blurredBackground in draki.json instead".to_string(),
+        });
+    }
+
+    Ok(raw_window)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+fn resolve_vibrancy_target_handle(
+    _window_id: &str,
+    _effect: VibrancyEffect,
+    raw_window: raw_window_handle::RawWindowHandle,
+) -> Result<raw_window_handle::RawWindowHandle, WindowError> {
+    Ok(raw_window)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

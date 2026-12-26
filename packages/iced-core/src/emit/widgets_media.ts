@@ -138,8 +138,16 @@ function internMotionCurve(samples: number[], ctx: EmitViewContext): string {
   return `&${name}`;
 }
 
+function emitOptFloat(v: number | undefined): string {
+  return v !== undefined ? `Some(${formatFloat(v)})` : "None";
+}
+
 function emitMotionPose(pose: ResolvedMotionPose): string {
-  return `draki_iced_core::motion::DrakiMotionPose { x: ${formatFloat(pose.x)}, y: ${formatFloat(pose.y)}, scale: ${formatFloat(pose.scale)} }`;
+  const sx = pose.scale_x ?? pose.scale;
+  const sy = pose.scale_y ?? pose.scale;
+  const rot = pose.rotate ?? 0;
+  const op = pose.opacity ?? 1;
+  return `draki_iced_core::motion::DrakiMotionPose { x: ${formatFloat(pose.x)}, y: ${formatFloat(pose.y)}, scale_x: ${formatFloat(sx)}, scale_y: ${formatFloat(sy)}, rotate: ${formatFloat(rot)}, opacity: ${formatFloat(op)}, width: ${emitOptFloat(pose.width)}, height: ${emitOptFloat(pose.height)} }`;
 }
 
 function internMotionTrack(poses: ResolvedMotionPose[], ctx: EmitViewContext): string {
@@ -164,13 +172,18 @@ export function emitMotion(
   const child = emitSingleOrColumnChildren(node.children, "Motion", ctx, emitNode);
   if (spec.orchestrator_only) return child;
 
-  const curveRef = internMotionCurve(spec.curve, ctx);
   const keyframesExpr = spec.keyframes ? `Some(${internMotionTrack(spec.keyframes, ctx)})` : "None";
+  const exitExpr = spec.exit ? `Some(${emitMotionPose(spec.exit)})` : "None";
   const whileHoverExpr = spec.while_hover ? `Some(${emitMotionPose(spec.while_hover)})` : "None";
   const whileTapExpr = spec.while_tap ? `Some(${emitMotionPose(spec.while_tap)})` : "None";
   const activeWhenExpr = node.props.when ? emitBoolExpr(node.props.when, ctx, "when") : "true";
+  const driverExpr =
+    spec.spring && !spec.keyframes
+      ? `draki_iced_core::motion::TransitionDriver::Spring(draki_iced_core::motion::SpringParams::new(${formatFloat(spec.spring.stiffness)}, ${formatFloat(spec.spring.damping)}, ${formatFloat(spec.spring.mass)}))`
+      : `draki_iced_core::motion::TransitionDriver::Tween { duration: ${formatFloat(spec.duration)}, curve: ${internMotionCurve(spec.curve, ctx)} }`;
+  const layoutIdExpr = spec.layout_id ? `Some(${JSON.stringify(spec.layout_id)})` : "None";
 
-  const configExpr = `draki_iced_core::motion::DrakiMotionConfig { initial: ${emitMotionPose(spec.initial)}, animate: ${emitMotionPose(spec.animate)}, while_hover: ${whileHoverExpr}, while_tap: ${whileTapExpr}, duration: ${formatFloat(spec.duration)}, delay: ${formatFloat(spec.delay)}, repeat: ${spec.repeat}, reverse: ${spec.repeat_type === "reverse"}, curve: ${curveRef}, keyframes: ${keyframesExpr} }`;
+  const configExpr = `draki_iced_core::motion::DrakiMotionConfig { initial: ${emitMotionPose(spec.initial)}, animate: ${emitMotionPose(spec.animate)}, exit: ${exitExpr}, while_hover: ${whileHoverExpr}, while_tap: ${whileTapExpr}, driver: ${driverExpr}, delay: ${formatFloat(spec.delay)}, repeat: ${spec.repeat}, reverse: ${spec.repeat_type === "reverse"}, clip: ${Boolean(spec.clip)}, unmount_on_exit: ${Boolean(spec.unmount_on_exit)}, keyframes: ${keyframesExpr}, layout: ${Boolean(spec.layout)}, layout_id: ${layoutIdExpr} }`;
   return `draki_iced_core::motion::DrakiMotion::new(${child}, ${configExpr}, ${activeWhenExpr})`;
 }
 

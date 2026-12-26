@@ -7,6 +7,7 @@ members = [
     "crates/draki-devtools",
     "crates/draki-ops",
     "crates/draki-runtime",
+    "crates/draki-motion",
     "crates/draki-iced-core",
     "crates/draki-gpui-core",
     "plugins/draki-plugin-window",

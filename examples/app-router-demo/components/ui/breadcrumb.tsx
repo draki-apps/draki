@@ -106,14 +106,14 @@ export function Breadcrumb() {
         <Spacer />
 
         <Container class="px-2 py-1 rounded bg-blue-50 border border-blue-200 dark:bg-blue-950 dark:border-blue-800 transition-colors duration-200">
-          <Text font={mono} class="text-xs text-blue-700 dark:text-blue-300">
+          <Text style={{ fontFamily: mono }} class="text-xs text-blue-700 dark:text-blue-300">
             {pathname}
           </Text>
         </Container>
 
         <Show when={searchParams.has("tab")}>
           <Container class="px-2 py-1 rounded bg-amber-50 border border-amber-200 dark:bg-amber-950 dark:border-amber-800 transition-colors duration-200">
-            <Text font={mono} class="text-xs text-amber-700 dark:text-amber-300">
+            <Text style={{ fontFamily: mono }} class="text-xs text-amber-700 dark:text-amber-300">
               ?tab={searchParams.get("tab")}
             </Text>
           </Container>

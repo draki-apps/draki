@@ -1,0 +1,946 @@
+import { isFontRef } from "../fonts.ts";
+import { DARK_VISUAL_PROPS } from "../guard/prop_helpers.ts";
+import { describeInvalidValue } from "../guard/source_guard.ts";
+import {
+  StaticEvalError,
+  type InteractionState,
+  type IrValue,
+  type PrimitiveSpec,
+  type PrimitiveTag,
+} from "../types.ts";
+import { parseCssColor } from "./color.ts";
+import type {
+  CompiledStyleRule,
+  CssDeclaration,
+  ResolvedClassStyles,
+} from "./plugin.ts";
+import {
+  collectReferencedCssVars,
+  evaluateCssNumeric,
+  parseCssAlignment,
+  parseCssAnimationKind,
+  parseCssDurationMs,
+  parseCssFontWeight,
+  parseCssLength,
+  parseCssLinearGradient,
+  parseCssOpacity,
+  parseCssPx,
+  parseCssShadow,
+  parseCssTransitionTiming,
+  resolveCssVars,
+} from "./values.ts";
+
+/**
+ * Canonical IR attributes owned exclusively by the built-in CSS Attribute Transform.
+ * Passing any of these as flat JSX props (e.g. `<Text color="..." />`, `<Container bg="..." />`)
+ * is rejected unless explicitly whitelisted in `spec.semanticProps`.
+ */
+export const CSS_STYLE_IR_PROPS: ReadonlySet<string> = new Set([
+  "bg",
+  "gradient",
+  "color",
+  "border_color",
+  "border_width",
+  "border_left",
+  "border_right",
+  "border_top",
+  "border_bottom",
+  "radius",
+  "shadow",
+  "opacity",
+  "padding",
+  "width",
+  "height",
+  "max_width",
+  "max_height",
+  "spacing",
+  "align_x",
+  "align_y",
+  "clip",
+  "wrap",
+  "cursor",
+  "size",
+  "line_height",
+  "wrapping",
+  "weight",
+  "font_family",
+  "font_style",
+  "underline",
+  "strikethrough",
+  "animate",
+  "transition",
+  "duration",
+  "ease",
+]);
+
+const VALID_CURSORS = new Set([
+  "idle",
+  "pointer",
+  "grab",
+  "grabbing",
+  "text",
+  "crosshair",
+  "not-allowed",
+  "zoom-in",
+  "zoom-out",
+]);
+
+const UNITLESS_STYLE_PROPS = new Set([
+  "opacity",
+  "line-height",
+  "font-weight",
+  "flex",
+  "flex-grow",
+]);
+
+export interface LoweredDataRule {
+  attr: string;
+  value?: string;
+  props: Record<string, IrValue>;
+  states: Partial<Record<InteractionState, Record<string, IrValue>>>;
+  darkProps: Record<string, IrValue>;
+  darkStates: Partial<Record<InteractionState, Record<string, IrValue>>>;
+}
+
+export interface TransformedNodeStyles {
+  props: Record<string, IrValue>;
+  states: Partial<Record<InteractionState, Record<string, IrValue>>>;
+  darkProps: Record<string, IrValue>;
+  darkStates: Partial<Record<InteractionState, Record<string, IrValue>>>;
+  dataRules: LoweredDataRule[];
+}
+
+interface TrackedDecl {
+  property: string;
+  value: string;
+  source: string;
+  propName: "class" | "style";
+  optional?: boolean;
+}
+
+interface BucketState {
+  vars: Map<string, string>;
+  decls: TrackedDecl[];
+}
+
+function createBucketState(): BucketState {
+  return { vars: new Map(), decls: [] };
+}
+
+interface RuleGroupBuckets {
+  base: BucketState;
+  dark: BucketState;
+  states: Partial<Record<InteractionState, BucketState>>;
+  darkStates: Partial<Record<InteractionState, BucketState>>;
+}
+
+function createRuleGroupBuckets(): RuleGroupBuckets {
+  return {
+    base: createBucketState(),
+    dark: createBucketState(),
+    states: {},
+    darkStates: {},
+  };
+}
+
+function camelToKebab(key: string): string {
+  if (key.startsWith("--")) return key;
+  return key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+}
+
+/**
+ * Validates a React-like inline `style={{ ... }}` object and converts it into
+ * standard kebab-case `CssDeclaration[]` for the unified Attribute Transform.
+ */
+export function normalizeInlineStyleToDeclarations(
+  value: unknown,
+  tag: PrimitiveTag,
+): CssDeclaration[] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new StaticEvalError(
+      `Expected plain CSS style object for <${tag} style={{ ... }}>, got ${describeInvalidValue(value)}.`,
+      { tag, prop: "style" },
+    );
+  }
+  const ctor = (value as { constructor?: { name?: string } }).constructor?.name;
+  if (ctor && ctor !== "Object") {
+    throw new StaticEvalError(
+      `Expected plain CSS style object for <${tag} style={{ ... }}>, got ${describeInvalidValue(value)}.`,
+      { tag, prop: "style" },
+    );
+  }
+
+  const out: CssDeclaration[] = [];
+  for (const [rawKey, rawVal] of Object.entries(value as Record<string, unknown>)) {
+    if (rawVal === undefined) continue;
+    const property = camelToKebab(rawKey);
+
+    if (property === "font-family" && isFontRef(rawVal)) {
+      out.push({ property, value: `"${rawVal.family}"` });
+      continue;
+    }
+    if (typeof rawVal === "string") {
+      out.push({ property, value: rawVal.trim() });
+      continue;
+    }
+    if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
+      const formatted =
+        property.startsWith("--") || UNITLESS_STYLE_PROPS.has(property)
+          ? String(rawVal)
+          : property === "transition-duration"
+            ? `${rawVal}ms`
+            : `${rawVal}px`;
+      out.push({ property, value: formatted });
+      continue;
+    }
+    throw new StaticEvalError(
+      `Invalid value for <${tag} style={{ ${rawKey}: ... }}>: got ${describeInvalidValue(rawVal)}.`,
+      { tag, prop: "style" },
+    );
+  }
+  return out;
+}
+
+function splitCssBoxShorthand(raw: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === "(") {
+      if (start === -1) start = i;
+      depth++;
+    } else if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && /\s/.test(ch)) {
+      if (start !== -1) {
+        parts.push(raw.slice(start, i));
+        start = -1;
+      }
+    } else if (start === -1) {
+      start = i;
+    }
+  }
+  if (start !== -1) parts.push(raw.slice(start));
+  return parts;
+}
+
+function extractPrimaryFontFamily(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === "monospace" ||
+    lower.startsWith("ui-monospace") ||
+    lower.includes("sfmono-regular")
+  ) {
+    return "__monospace__";
+  }
+  const first = trimmed.split(",")[0]?.trim() ?? "";
+  const unquoted = first.replace(/^['"]|['"]$/g, "").trim();
+  return unquoted.length > 0 ? unquoted : null;
+}
+
+interface LoweringAccumulator {
+  pad: { top: number; right: number; bottom: number; left: number } | null;
+  corners: { top_left: number; top_right: number; bottom_right: number; bottom_left: number } | null;
+}
+
+function failStyle(decl: TrackedDecl, tag: PrimitiveTag, detail: string): never {
+  const origin =
+    decl.propName === "class"
+      ? `class "${decl.source}" (${decl.property}: ${decl.value})`
+      : `style.${decl.source}`;
+  throw new StaticEvalError(`${detail} from ${origin} on <${tag}>.`, {
+    tag,
+    prop: decl.propName,
+  });
+}
+
+function applySingleDeclaration(
+  decl: TrackedDecl,
+  resolvedValue: string,
+  tag: PrimitiveTag,
+  spec: PrimitiveSpec,
+  out: Record<string, IrValue>,
+  acc: LoweringAccumulator,
+): void {
+  const prop = decl.property.toLowerCase();
+  const val = resolvedValue.trim();
+  const crossAxisProp = spec.crossAxisProp ?? "align_x";
+
+  const ensurePad = () => (acc.pad ??= { top: 0, right: 0, bottom: 0, left: 0 });
+  const ensureCorners = () => {
+    if (!acc.corners) {
+      const base = out.radius?.kind === "number" ? out.radius.value : 0;
+      acc.corners = { top_left: base, top_right: base, bottom_right: base, bottom_left: base };
+    }
+    return acc.corners;
+  };
+  const setIr = (key: string, irVal: IrValue): void => {
+    if (!spec.allowedProps.has(key)) {
+      if (decl.optional) return;
+      failStyle(decl, tag, `Unsupported style attribute "${key}"`);
+    }
+    out[key] = irVal;
+  };
+
+  // Padding
+  if (prop === "padding") {
+    const parts = splitCssBoxShorthand(val).map(parseCssPx);
+    if (parts.length === 0 || parts.length > 4 || parts.some((p) => p === null)) {
+      failStyle(decl, tag, `Invalid CSS padding "${val}"`);
+    }
+    const nums = parts as number[];
+    const [t, r, b, l] =
+      nums.length === 1
+        ? [nums[0]!, nums[0]!, nums[0]!, nums[0]!]
+        : nums.length === 2
+          ? [nums[0]!, nums[1]!, nums[0]!, nums[1]!]
+          : nums.length === 3
+            ? [nums[0]!, nums[1]!, nums[2]!, nums[1]!]
+            : [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+    acc.pad = { top: t, right: r, bottom: b, left: l };
+    setIr("padding", { kind: "padding", ...acc.pad });
+    return;
+  }
+  if (prop === "padding-inline") {
+    const parts = splitCssBoxShorthand(val).map(parseCssPx);
+    if (parts.length === 0 || parts.length > 2 || parts.some((p) => p === null)) {
+      failStyle(decl, tag, `Invalid CSS padding-inline "${val}"`);
+    }
+    const p = ensurePad();
+    p.left = parts[0]!;
+    p.right = parts[1] ?? parts[0]!;
+    setIr("padding", { kind: "padding", ...p });
+    return;
+  }
+  if (prop === "padding-block") {
+    const parts = splitCssBoxShorthand(val).map(parseCssPx);
+    if (parts.length === 0 || parts.length > 2 || parts.some((p) => p === null)) {
+      failStyle(decl, tag, `Invalid CSS padding-block "${val}"`);
+    }
+    const p = ensurePad();
+    p.top = parts[0]!;
+    p.bottom = parts[1] ?? parts[0]!;
+    setIr("padding", { kind: "padding", ...p });
+    return;
+  }
+  if (prop === "padding-top" || prop === "padding-right" || prop === "padding-bottom" || prop === "padding-left") {
+    const px = parseCssPx(val);
+    if (px === null) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    const p = ensurePad();
+    if (prop === "padding-top") p.top = px;
+    else if (prop === "padding-right") p.right = px;
+    else if (prop === "padding-bottom") p.bottom = px;
+    else p.left = px;
+    setIr("padding", { kind: "padding", ...p });
+    return;
+  }
+
+  // Sizing & Flex
+  if (prop === "width" || prop === "height") {
+    const len = parseCssLength(val);
+    if (!len) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    setIr(prop, len);
+    return;
+  }
+  if (prop === "max-width" || prop === "max-height") {
+    const px = parseCssPx(val);
+    if (px === null) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    setIr(prop === "max-width" ? "max_width" : "max_height", { kind: "number", value: px });
+    return;
+  }
+  if (prop === "gap" || prop === "row-gap" || prop === "column-gap") {
+    const px = parseCssPx(val);
+    if (px === null) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    setIr("spacing", { kind: "number", value: px });
+    return;
+  }
+  if (prop === "flex") {
+    const first = val.split(/\s+/)[0];
+    const grow = Number(first);
+    if (Number.isFinite(grow) && grow > 0) {
+      setIr("width", { kind: "length", mode: "fill" });
+      return;
+    }
+    failStyle(decl, tag, `Unsupported CSS flex value "${val}"`);
+  }
+  if (prop === "flex-grow") {
+    const grow = Number(val);
+    if (Number.isFinite(grow) && grow > 0) {
+      setIr("width", { kind: "length", mode: "fill" });
+      return;
+    }
+    failStyle(decl, tag, `Unsupported CSS flex-grow value "${val}"`);
+  }
+  if (prop === "flex-wrap") {
+    if (val === "wrap") { setIr("wrap", { kind: "boolean", value: true }); return; }
+    if (val === "nowrap") { setIr("wrap", { kind: "boolean", value: false }); return; }
+    failStyle(decl, tag, `Unsupported CSS flex-wrap value "${val}"`);
+  }
+
+  // Border Radius
+  if (prop === "border-radius") {
+    const parts = splitCssBoxShorthand(val).map(parseCssPx);
+    if (parts.length === 1 && parts[0] !== null) {
+      acc.corners = null;
+      setIr("radius", { kind: "number", value: parts[0] });
+      return;
+    }
+    if (parts.length >= 2 && parts.length <= 4 && parts.every((p) => p !== null)) {
+      const nums = parts as number[];
+      const [tl, tr, br, bl] =
+        nums.length === 2
+          ? [nums[0]!, nums[1]!, nums[0]!, nums[1]!]
+          : nums.length === 3
+            ? [nums[0]!, nums[1]!, nums[2]!, nums[1]!]
+            : [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+      acc.corners = { top_left: tl, top_right: tr, bottom_right: br, bottom_left: bl };
+      setIr("radius", { kind: "radius", ...acc.corners });
+      return;
+    }
+    failStyle(decl, tag, `Invalid CSS border-radius "${val}"`);
+  }
+  if (
+    prop === "border-top-left-radius" || prop === "border-start-start-radius" ||
+    prop === "border-top-right-radius" || prop === "border-start-end-radius" ||
+    prop === "border-bottom-right-radius" || prop === "border-end-end-radius" ||
+    prop === "border-bottom-left-radius" || prop === "border-end-start-radius"
+  ) {
+    const px = parseCssPx(val);
+    if (px === null) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    const c = ensureCorners();
+    if (prop === "border-top-left-radius" || prop === "border-start-start-radius") c.top_left = px;
+    else if (prop === "border-top-right-radius" || prop === "border-start-end-radius") c.top_right = px;
+    else if (prop === "border-bottom-right-radius" || prop === "border-end-end-radius") c.bottom_right = px;
+    else c.bottom_left = px;
+    setIr("radius", { kind: "radius", ...c });
+    return;
+  }
+
+  // Borders
+  if (prop === "border") {
+    if (val === "none" || val === "0") {
+      setIr("border_width", { kind: "number", value: 0 });
+      return;
+    }
+    const tokens = splitCssBoxShorthand(val);
+    let sawValid = false;
+    for (const tok of tokens) {
+      if (tok === "solid") { sawValid = true; continue; }
+      const px = parseCssPx(tok);
+      if (px !== null) { setIr("border_width", { kind: "number", value: px }); sawValid = true; continue; }
+      const col = parseCssColor(tok);
+      if (col) { setIr("border_color", { kind: "color", ...col }); sawValid = true; continue; }
+    }
+    if (!sawValid) failStyle(decl, tag, `Invalid CSS border shorthand "${val}"`);
+    return;
+  }
+  if (prop === "border-width") {
+    const px = parseCssPx(val);
+    if (px === null) failStyle(decl, tag, `Invalid CSS border-width "${val}"`);
+    setIr("border_width", { kind: "number", value: px });
+    return;
+  }
+  if (
+    prop === "border-top-width" ||
+    prop === "border-right-width" ||
+    prop === "border-bottom-width" ||
+    prop === "border-left-width"
+  ) {
+    const px = parseCssPx(val);
+    if (px === null) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    const map: Record<string, string> = {
+      "border-top-width": "border_top",
+      "border-right-width": "border_right",
+      "border-bottom-width": "border_bottom",
+      "border-left-width": "border_left",
+    };
+    setIr(map[prop]!, { kind: "number", value: px });
+    return;
+  }
+  if (prop === "border-inline-width" || prop === "border-block-width") {
+    const px = parseCssPx(val);
+    if (px === null) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    if (prop === "border-inline-width") {
+      setIr("border_left", { kind: "number", value: px });
+      setIr("border_right", { kind: "number", value: px });
+    } else {
+      setIr("border_top", { kind: "number", value: px });
+      setIr("border_bottom", { kind: "number", value: px });
+    }
+    return;
+  }
+  if (prop === "border-color") {
+    const col = parseCssColor(val);
+    if (!col) failStyle(decl, tag, `Invalid CSS border-color "${val}"`);
+    setIr("border_color", { kind: "color", ...col });
+    return;
+  }
+  if (
+    prop === "border-style" ||
+    prop === "border-top-style" ||
+    prop === "border-right-style" ||
+    prop === "border-bottom-style" ||
+    prop === "border-left-style"
+  ) {
+    if (val === "solid" || val === "") return;
+    if (val === "none") {
+      if (prop === "border-style") setIr("border_width", { kind: "number", value: 0 });
+      return;
+    }
+    failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`);
+  }
+
+  // Backgrounds & Gradients
+  if (prop === "background-color") {
+    const col = parseCssColor(val);
+    if (!col) failStyle(decl, tag, `Invalid CSS background-color "${val}"`);
+    setIr("bg", { kind: "color", ...col });
+    return;
+  }
+  if (prop === "background-image") {
+    if (val === "none") return;
+    const grad = parseCssLinearGradient(val);
+    if (!grad) failStyle(decl, tag, `Invalid or incomplete CSS linear-gradient "${val}"`);
+    setIr("gradient", grad);
+    return;
+  }
+
+  // Typography
+  if (prop === "color") {
+    const col = parseCssColor(val);
+    if (!col) failStyle(decl, tag, `Invalid CSS color "${val}"`);
+    setIr("color", { kind: "color", ...col });
+    return;
+  }
+  if (prop === "font-size") {
+    const px = parseCssPx(val);
+    if (px === null) failStyle(decl, tag, `Invalid CSS font-size "${val}"`);
+    setIr("size", { kind: "number", value: px });
+    return;
+  }
+  if (prop === "line-height") {
+    const evald = evaluateCssNumeric(val);
+    if (!evald || evald.unit === "%") {
+      if (decl.optional) return;
+      failStyle(decl, tag, `Invalid CSS line-height "${val}"`);
+    }
+    setIr("line_height", { kind: "number", value: Number(evald.value.toFixed(4)) });
+    return;
+  }
+  if (prop === "font-weight") {
+    const weight = parseCssFontWeight(val);
+    if (!weight) failStyle(decl, tag, `Invalid CSS font-weight "${val}"`);
+    setIr("weight", { kind: "string", value: weight });
+    return;
+  }
+  if (prop === "font-family") {
+    const family = extractPrimaryFontFamily(val);
+    if (!family) failStyle(decl, tag, `Invalid CSS font-family "${val}"`);
+    setIr("font_family", { kind: "string", value: family });
+    return;
+  }
+  if (prop === "font-style") {
+    if (val === "italic" || val === "normal") {
+      setIr("font_style", { kind: "string", value: val });
+      return;
+    }
+    failStyle(decl, tag, `Unsupported CSS font-style "${val}"`);
+  }
+  if (prop === "text-align") {
+    const align = parseCssAlignment(val);
+    if (!align) failStyle(decl, tag, `Unsupported CSS text-align "${val}"`);
+    setIr("align_x", { kind: "string", value: align });
+    return;
+  }
+  if (prop === "text-decoration-line" || prop === "text-decoration") {
+    const lower = val.toLowerCase();
+    if (lower === "underline") { setIr("underline", { kind: "boolean", value: true }); return; }
+    if (lower === "line-through") { setIr("strikethrough", { kind: "boolean", value: true }); return; }
+    if (lower === "none") { setIr("underline", { kind: "boolean", value: false }); return; }
+    failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`);
+  }
+  if (prop === "white-space") {
+    if (val === "nowrap") { setIr("wrapping", { kind: "string", value: "none" }); return; }
+    if (val === "normal") { setIr("wrapping", { kind: "string", value: "word" }); return; }
+    failStyle(decl, tag, `Unsupported CSS white-space "${val}"`);
+  }
+  if (prop === "word-break") {
+    if (val === "break-all") { setIr("wrapping", { kind: "string", value: "glyph" }); return; }
+    if (val === "break-word") { setIr("wrapping", { kind: "string", value: "word-or-glyph" }); return; }
+    if (val === "normal") { setIr("wrapping", { kind: "string", value: "word" }); return; }
+    failStyle(decl, tag, `Unsupported CSS word-break "${val}"`);
+  }
+  if (prop === "overflow-wrap") {
+    if (val === "break-word" || val === "anywhere") {
+      setIr("wrapping", { kind: "string", value: "word-or-glyph" });
+      return;
+    }
+    if (val === "normal") { setIr("wrapping", { kind: "string", value: "word" }); return; }
+    failStyle(decl, tag, `Unsupported CSS overflow-wrap "${val}"`);
+  }
+
+  // Alignment, Clipping, Cursor
+  if (prop === "align-items") {
+    const align = parseCssAlignment(val);
+    if (!align) failStyle(decl, tag, `Unsupported CSS align-items "${val}"`);
+    setIr(crossAxisProp, { kind: "string", value: align });
+    return;
+  }
+  if (prop === "justify-content") {
+    const align = parseCssAlignment(val);
+    if (!align) failStyle(decl, tag, `Unsupported CSS justify-content "${val}"`);
+    setIr("align_x", { kind: "string", value: align });
+    return;
+  }
+  if (prop === "align-content") {
+    const align = parseCssAlignment(val);
+    if (!align) failStyle(decl, tag, `Unsupported CSS align-content "${val}"`);
+    setIr("align_y", { kind: "string", value: align });
+    return;
+  }
+  if (prop === "overflow" || prop === "overflow-x" || prop === "overflow-y") {
+    if (val === "hidden" || val === "clip") { setIr("clip", { kind: "boolean", value: true }); return; }
+    if (val === "visible") { setIr("clip", { kind: "boolean", value: false }); return; }
+    failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`);
+  }
+  if (prop === "cursor") {
+    const mapped = val === "default" ? "idle" : val;
+    if (VALID_CURSORS.has(mapped)) { setIr("cursor", { kind: "string", value: mapped }); return; }
+    failStyle(decl, tag, `Unsupported CSS cursor "${val}"`);
+  }
+
+  // Shadow, Opacity, Animation, Transitions
+  if (prop === "box-shadow") {
+    const shadow = parseCssShadow(val);
+    if (!shadow) failStyle(decl, tag, `Invalid CSS box-shadow "${val}"`);
+    setIr("shadow", shadow);
+    return;
+  }
+  if (prop === "opacity") {
+    const op = parseCssOpacity(val);
+    if (op === null) failStyle(decl, tag, `Invalid CSS opacity "${val}"`);
+    setIr("opacity", { kind: "number", value: op });
+    return;
+  }
+  if (prop === "animation") {
+    const kind = parseCssAnimationKind(val);
+    if (!kind) failStyle(decl, tag, `Unsupported CSS animation "${val}"`);
+    setIr("animate", { kind: "string", value: kind });
+    return;
+  }
+  if (prop === "transition-property") {
+    const lower = val.toLowerCase();
+    if (lower === "none") { setIr("transition", { kind: "string", value: "none" }); return; }
+    if (lower === "all") { setIr("transition", { kind: "string", value: "all" }); return; }
+    if (lower.includes("color") || lower.includes("background")) {
+      setIr("transition", { kind: "string", value: "colors" });
+      return;
+    }
+    failStyle(decl, tag, `Unsupported CSS transition-property "${val}"`);
+  }
+  if (prop === "transition-duration") {
+    const ms = parseCssDurationMs(val);
+    if (ms === null) {
+      if (decl.optional) return;
+      failStyle(decl, tag, `Invalid CSS transition-duration "${val}"`);
+    }
+    setIr("duration", { kind: "number", value: ms });
+    return;
+  }
+  if (prop === "transition-timing-function") {
+    const ease = parseCssTransitionTiming(val);
+    if (!ease) {
+      if (decl.optional) return;
+      failStyle(decl, tag, `Unsupported CSS transition-timing-function "${val}"`);
+    }
+    setIr("ease", { kind: "string", value: ease });
+    return;
+  }
+  if (prop === "transition") {
+    if (val === "none") { setIr("transition", { kind: "string", value: "none" }); return; }
+    const tokens = splitCssBoxShorthand(val);
+    let sawAny = false;
+    for (const tok of tokens) {
+      if (tok === "all" || tok === "colors") {
+        setIr("transition", { kind: "string", value: tok });
+        sawAny = true;
+        continue;
+      }
+      const ms = parseCssDurationMs(tok);
+      if (ms !== null) { setIr("duration", { kind: "number", value: ms }); sawAny = true; continue; }
+      const ease = parseCssTransitionTiming(tok);
+      if (ease) { setIr("ease", { kind: "string", value: ease }); sawAny = true; continue; }
+    }
+    if (!sawAny) failStyle(decl, tag, `Unsupported CSS transition "${val}"`);
+    return;
+  }
+
+  failStyle(decl, tag, `Unsupported CSS property "${decl.property}"`);
+}
+
+function collectTransitiveReferencedVars(
+  raw: string,
+  vars: ReadonlyMap<string, string>,
+  themeVars: ReadonlyMap<string, string>,
+  visited = new Set<string>(),
+): Set<string> {
+  const direct = collectReferencedCssVars(raw);
+  for (const name of direct) {
+    if (visited.has(name)) continue;
+    visited.add(name);
+    const val = vars.get(name) ?? themeVars.get(name);
+    if (val && val !== "initial" && val.includes("var(")) {
+      collectTransitiveReferencedVars(val, vars, themeVars, visited);
+    }
+  }
+  return visited;
+}
+
+function resolveBucket(
+  bucket: BucketState,
+  parentBuckets: readonly BucketState[],
+  themeVars: ReadonlyMap<string, string>,
+  tag: PrimitiveTag,
+  spec: PrimitiveSpec,
+): Record<string, IrValue> {
+  if (bucket.decls.length === 0 && bucket.vars.size === 0) return {};
+
+  const mergedVars = new Map<string, string>();
+  for (const parent of parentBuckets) {
+    for (const [k, v] of parent.vars) mergedVars.set(k, v);
+  }
+  for (const [k, v] of bucket.vars) mergedVars.set(k, v);
+
+  // If this child bucket overrode CSS custom properties (e.g. `dark:from-indigo-900` or
+  // `hover:shadow-blue-500/30`), re-evaluate any inherited parent declaration that depends on them.
+  const effectiveDecls: TrackedDecl[] = [...bucket.decls];
+  if (bucket.vars.size > 0 && parentBuckets.length > 0) {
+    const explicitProps = new Set(bucket.decls.map((d) => d.property));
+    const latestParentByProp = new Map<string, TrackedDecl>();
+    for (const parent of parentBuckets) {
+      for (const d of parent.decls) {
+        latestParentByProp.set(d.property, d);
+      }
+    }
+    for (const [propName, parentDecl] of latestParentByProp) {
+      if (explicitProps.has(propName)) continue;
+      if (!parentDecl.value.includes("var(")) continue;
+      const deps = collectTransitiveReferencedVars(parentDecl.value, mergedVars, themeVars);
+      const affected = Array.from(bucket.vars.keys()).some((v) => deps.has(v));
+      if (affected) {
+        effectiveDecls.push(parentDecl);
+      }
+    }
+  }
+
+  if (effectiveDecls.length === 0) return {};
+
+  const out: Record<string, IrValue> = {};
+  const acc: LoweringAccumulator = { pad: null, corners: null };
+  for (const decl of effectiveDecls) {
+    const resolved = resolveCssVars(decl.value, mergedVars, themeVars);
+    applySingleDeclaration(decl, resolved, tag, spec, out, acc);
+  }
+  return out;
+}
+
+function validateVisualOnly(
+  spec: PrimitiveSpec,
+  propsObj: Record<string, IrValue>,
+  variantLabel: string,
+): void {
+  for (const k of Object.keys(propsObj)) {
+    if (!spec.allowedProps.has(k) || !DARK_VISUAL_PROPS.has(k)) {
+      throw new StaticEvalError(
+        `"${variantLabel}" variant on <${spec.tag}> cannot override prop "${k}". "${variantLabel}" supports visual style props only.`,
+        { tag: spec.tag, prop: "class" },
+      );
+    }
+  }
+}
+
+function validateInteractiveStates(
+  spec: PrimitiveSpec,
+  statesObj: Partial<Record<InteractionState, Record<string, IrValue>>>,
+  prefix: string,
+): void {
+  for (const [stateKey, stateProps] of Object.entries(statesObj)) {
+    if (!stateProps || Object.keys(stateProps).length === 0) continue;
+    if (!spec.interactiveStyleProps || spec.interactiveStyleProps.size === 0) {
+      throw new StaticEvalError(
+        `Interactive pseudo-class "${prefix}${stateKey}" is not supported on <${spec.tag}>.`,
+        { tag: spec.tag, prop: "class" },
+      );
+    }
+    for (const k of Object.keys(stateProps)) {
+      if (!spec.interactiveStyleProps.has(k)) {
+        throw new StaticEvalError(
+          `Interactive pseudo-class "${prefix}${stateKey}" on <${spec.tag}> cannot override layout prop "${k}".`,
+          { tag: spec.tag, prop: "class" },
+        );
+      }
+    }
+  }
+}
+
+function pushDeclsToBucket(
+  bucket: BucketState,
+  decls: readonly CssDeclaration[],
+  source: string,
+  propName: "class" | "style",
+): void {
+  for (const d of decls) {
+    if (d.property.startsWith("--")) {
+      bucket.vars.set(d.property, d.value);
+    } else {
+      bucket.decls.push({
+        property: d.property,
+        value: d.value,
+        source,
+        propName,
+        ...(d.optional ? { optional: true } : {}),
+      });
+    }
+  }
+}
+
+function appendRuleToGroup(group: RuleGroupBuckets, rule: CompiledStyleRule): void {
+  const { dark, state } = rule.selector;
+  let target: BucketState;
+  if (dark && state) {
+    target = (group.darkStates[state] ??= createBucketState());
+  } else if (dark) {
+    target = group.dark;
+  } else if (state) {
+    target = (group.states[state] ??= createBucketState());
+  } else {
+    target = group.base;
+  }
+  pushDeclsToBucket(target, rule.declarations, rule.token, "class");
+}
+
+function resolveGroupBuckets(
+  group: RuleGroupBuckets,
+  parentRoot: RuleGroupBuckets | null,
+  themeVars: ReadonlyMap<string, string>,
+  tag: PrimitiveTag,
+  spec: PrimitiveSpec,
+  labelPrefix: string,
+): {
+  props: Record<string, IrValue>;
+  darkProps: Record<string, IrValue>;
+  states: Partial<Record<InteractionState, Record<string, IrValue>>>;
+  darkStates: Partial<Record<InteractionState, Record<string, IrValue>>>;
+} {
+  const baseParents = parentRoot ? [parentRoot.base] : [];
+  const props = resolveBucket(group.base, baseParents, themeVars, tag, spec);
+  if (parentRoot) validateVisualOnly(spec, props, labelPrefix);
+
+  const darkParents = parentRoot ? [parentRoot.base, parentRoot.dark, group.base] : [group.base];
+  const darkProps = resolveBucket(group.dark, darkParents, themeVars, tag, spec);
+  validateVisualOnly(spec, darkProps, parentRoot ? `dark:${labelPrefix}` : "dark:");
+
+  const states: Partial<Record<InteractionState, Record<string, IrValue>>> = {};
+  for (const [sk, sb] of Object.entries(group.states)) {
+    if (!sb) continue;
+    const sKey = sk as InteractionState;
+    const parents = parentRoot ? [parentRoot.base, group.base] : [group.base];
+    const resolved = resolveBucket(sb, parents, themeVars, tag, spec);
+    if (Object.keys(resolved).length > 0) states[sKey] = resolved;
+  }
+  validateInteractiveStates(spec, states, labelPrefix);
+
+  const darkStates: Partial<Record<InteractionState, Record<string, IrValue>>> = {};
+  for (const [sk, sb] of Object.entries(group.darkStates)) {
+    if (!sb) continue;
+    const sKey = sk as InteractionState;
+    const parents = parentRoot
+      ? [parentRoot.base, parentRoot.dark, group.base, group.dark]
+      : [group.base, group.dark];
+    const resolved = resolveBucket(sb, parents, themeVars, tag, spec);
+    if (Object.keys(resolved).length > 0) darkStates[sKey] = resolved;
+  }
+  validateInteractiveStates(spec, darkStates, parentRoot ? `dark:${labelPrefix}` : "dark:");
+
+  return { props, darkProps, states, darkStates };
+}
+
+/**
+ * Built-in CSS-to-IR Attribute Transform.
+ * Lowers both plugin-compiled `class`/`className` rules and inline `style={{ ... }}`
+ * declarations through a single canonical CSS evaluation & validation pipeline.
+ */
+export function transformStylesToIr(options: {
+  tag: PrimitiveTag;
+  spec: PrimitiveSpec;
+  classStyles?: ResolvedClassStyles;
+  inlineDeclarations?: readonly CssDeclaration[];
+}): TransformedNodeStyles {
+  const { tag, spec, classStyles, inlineDeclarations } = options;
+
+  if (classStyles && classStyles.unknownTokens.length > 0) {
+    throw new StaticEvalError(
+      `Unsupported or unknown class "${classStyles.unknownTokens[0]!}" on <${tag}>.`,
+      { tag, prop: "class" },
+    );
+  }
+
+  const themeVars: ReadonlyMap<string, string> = classStyles?.themeVars ?? new Map();
+  const rootGroup = createRuleGroupBuckets();
+  const dataGroups = new Map<string, { attr: string; value?: string; group: RuleGroupBuckets }>();
+
+  if (classStyles) {
+    for (const rule of classStyles.rules) {
+      if (rule.selector.dataAttr !== undefined) {
+        const key =
+          rule.selector.dataValue === undefined
+            ? rule.selector.dataAttr
+            : `${rule.selector.dataAttr}=${rule.selector.dataValue}`;
+        let entry = dataGroups.get(key);
+        if (!entry) {
+          entry = {
+            attr: rule.selector.dataAttr,
+            ...(rule.selector.dataValue !== undefined ? { value: rule.selector.dataValue } : {}),
+            group: createRuleGroupBuckets(),
+          };
+          dataGroups.set(key, entry);
+        }
+        appendRuleToGroup(entry.group, rule);
+      } else {
+        appendRuleToGroup(rootGroup, rule);
+      }
+    }
+  }
+
+  // Inline `style={{ ... }}` always takes precedence over base `class` rules (Web standard cascade).
+  if (inlineDeclarations && inlineDeclarations.length > 0) {
+    for (const decl of inlineDeclarations) {
+      pushDeclsToBucket(rootGroup.base, [decl], decl.property, "style");
+    }
+  }
+
+  const rootResolved = resolveGroupBuckets(rootGroup, null, themeVars, tag, spec, "");
+  const dataRules: LoweredDataRule[] = [];
+
+  for (const entry of dataGroups.values()) {
+    const label =
+      entry.value !== undefined ? `data-[${entry.attr}=${entry.value}]:` : `data-[${entry.attr}]:`;
+    const resolved = resolveGroupBuckets(entry.group, rootGroup, themeVars, tag, spec, label);
+    dataRules.push({
+      attr: entry.attr,
+      ...(entry.value !== undefined ? { value: entry.value } : {}),
+      ...resolved,
+    });
+  }
+
+  return {
+    props: rootResolved.props,
+    states: rootResolved.states,
+    darkProps: rootResolved.darkProps,
+    darkStates: rootResolved.darkStates,
+    dataRules,
+  };
+}

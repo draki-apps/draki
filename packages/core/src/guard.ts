@@ -1,22 +1,37 @@
-import { desugarTailwindClasses, type DesugaredDataRule } from "./desugar.ts";
 import { lowerChartSpec } from "./guard/chart_lower.ts";
 import { lowerPaneGridSpec, lowerTableSpec } from "./guard/complex_widgets.ts";
+import { flattenRichTextChildren } from "./guard/rich_text.ts";
 import {
-  DARK_VISUAL_PROPS, EXPLICIT_STATE_PROP_MAP, PROP_ALIASES,
-  lowerExplicitProp, lowerExplicitStateStyle, type ValidationContext,
+  PROP_ALIASES,
+  lowerExplicitProp,
+  type ValidationContext,
 } from "./guard/prop_lower.ts";
 import {
   assertNoDynamicStateBranching,
-  describeInvalidValue, isRawFragment, isRawHNode,
+  describeInvalidValue,
+  isRawFragment,
+  isRawHNode,
 } from "./guard/source_guard.ts";
 import { applyAutoWidgetStateAndInvariants } from "./guard/widget_state.ts";
 import { withComponentStack } from "./jsx-runtime.ts";
 import { applyStaggerToMotionChildren, lowerMotionProps, type StaggerConfig } from "./motion.ts";
 import { createLoopIndexProxy, createLoopItemProxy, extractBinding } from "./proxy.ts";
+import { getActiveStylePlugin } from "./style/plugin.ts";
+import {
+  normalizeInlineStyleToDeclarations,
+  transformStylesToIr,
+  type LoweredDataRule,
+} from "./style/transform.ts";
 import { isReactElementLike, tryLowerReactIconElement } from "./svg.ts";
 import {
-  StaticEvalError, type InteractionState, type IrChild,
-  type IrDataStyleRule, type IrDebugMeta, type IrNode, type IrValue, type PrimitiveSpec, type DrakiBinding,
+  StaticEvalError,
+  type DrakiBinding,
+  type InteractionState,
+  type IrChild,
+  type IrDataStyleRule,
+  type IrDebugMeta,
+  type IrNode,
+  type IrValue,
 } from "./types.ts";
 
 export { assertNoDynamicStateBranching };
@@ -33,7 +48,18 @@ const DATA_PASSTHROUGH_BINDINGS = new Set([
 ]);
 
 const MOTION_ALLOWED_KEYS = new Set([
-  "initial", "animate", "whileHover", "whileTap", "transition", "when",
+  "initial",
+  "animate",
+  "exit",
+  "whileHover",
+  "whileTap",
+  "variants",
+  "transition",
+  "when",
+  "clip",
+  "unmountOnExit",
+  "layout",
+  "layoutId",
 ]);
 
 function lowerDataAttrValue(tag: string, rawKey: string, value: unknown): IrValue {
@@ -63,38 +89,6 @@ function lowerDataAttrValue(tag: string, rawKey: string, value: unknown): IrValu
   );
 }
 
-function assertVisualProps(spec: PrimitiveSpec, propsObj: Record<string, IrValue>, variantLabel: string): void {
-  for (const k of Object.keys(propsObj)) {
-    if (!spec.allowedProps.has(k) || !DARK_VISUAL_PROPS.has(k)) {
-      throw new StaticEvalError(
-        `Tailwind "${variantLabel}" variant on <${spec.tag}> cannot override prop "${k}". "${variantLabel}" supports visual style props only.`,
-        { tag: spec.tag, prop: "class" },
-      );
-    }
-  }
-}
-
-function validateAndCopyStates(
-  spec: PrimitiveSpec,
-  source: Partial<Record<InteractionState, Record<string, IrValue>>>,
-  target: Partial<Record<InteractionState, Record<string, IrValue>>> | null,
-  prefix: string,
-): void {
-  for (const [stateKey, stateProps] of Object.entries(source)) {
-    if (!stateProps) continue;
-    if (!spec.interactiveStyleProps || spec.interactiveStyleProps.size === 0) {
-      throw new StaticEvalError(`Interactive pseudo-class "${prefix}${stateKey}" is not supported on <${spec.tag}>.`, { tag: spec.tag, prop: "class" });
-    }
-    const bucket = target ? (target[stateKey as InteractionState] ??= {}) : null;
-    for (const [k, v] of Object.entries(stateProps)) {
-      if (!spec.interactiveStyleProps.has(k)) {
-        throw new StaticEvalError(`Interactive pseudo-class "${prefix}${stateKey}" on <${spec.tag}> cannot override layout prop "${k}".`, { tag: spec.tag, prop: "class" });
-      }
-      if (bucket) bucket[k] = v;
-    }
-  }
-}
-
 function matchesStaticDataAttr(
   attrVal: Extract<IrValue, { kind: "boolean" | "string" | "number" }>,
   ruleValue: string | undefined,
@@ -106,7 +100,7 @@ function matchesStaticDataAttr(
 }
 
 function foldStaticDataRule(
-  rule: DesugaredDataRule,
+  rule: LoweredDataRule,
   props: Record<string, IrValue>,
   darkProps: Record<string, IrValue>,
   states: Partial<Record<InteractionState, Record<string, IrValue>>>,
@@ -273,33 +267,53 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     dataAttrs[attr] = lowerDataAttrValue(tag, rawKey, value);
   }
 
-  // 2. Desugar Tailwind classes into canonical props, interactive states, dark-mode, and data-* overrides.
+  // 2. Transform `class` / `className` (via installed StylePlugin) and inline `style={{ ... }}`
+  //    through the single built-in CSS-to-IR Attribute Transform.
   const props: Record<string, IrValue> = {};
   const states: Partial<Record<InteractionState, Record<string, IrValue>>> = {};
   const darkProps: Record<string, IrValue> = {};
   const darkStates: Partial<Record<InteractionState, Record<string, IrValue>>> = {};
   const dataStyles: IrDataStyleRule[] = [];
 
+  let resolvedClassStyles;
   if (classParts.length > 0) {
-    const desugared = desugarTailwindClasses(classParts.join(" "), tag, spec.crossAxisProp ?? "align_x");
-    for (const [k, v] of Object.entries(desugared.props)) {
-      if (!spec.allowedProps.has(k)) {
-        throw new StaticEvalError(`Tailwind class on <${tag}> resolved to unsupported prop "${k}".`, { tag, prop: "class" });
+    const tokens = classParts.join(" ").split(/\s+/).filter(Boolean);
+    if (tokens.length > 0) {
+      const stylePlugin = getActiveStylePlugin();
+      if (!stylePlugin) {
+        throw new StaticEvalError(
+          `Class styling ("${tokens.join(" ")}") on <${tag}> requires a Draki style plugin. ` +
+            `Install "@draki/tailwind" (e.g. \`draki add @draki/tailwind\`) or use standard style={{ ... }}.`,
+          { tag, prop: "class" },
+        );
       }
-      props[k] = v;
+      resolvedClassStyles = stylePlugin.resolveTokens(tokens);
     }
-    assertVisualProps(spec, desugared.darkProps, "dark:");
-    Object.assign(darkProps, desugared.darkProps);
-    validateAndCopyStates(spec, desugared.states, states, "");
-    validateAndCopyStates(spec, desugared.darkStates, darkStates, "dark:");
+  }
 
-    for (const rule of desugared.dataRules) {
-      const label = rule.value !== undefined ? `data-[${rule.attr}=${rule.value}]:` : `data-[${rule.attr}]:`;
-      assertVisualProps(spec, rule.props, label);
-      assertVisualProps(spec, rule.darkProps, `dark:${label}`);
-      validateAndCopyStates(spec, rule.states, null, label);
-      validateAndCopyStates(spec, rule.darkStates, null, `dark:${label}`);
+  const inlineDeclarations =
+    rawProps.style !== undefined
+      ? normalizeInlineStyleToDeclarations(rawProps.style, tag)
+      : undefined;
 
+  if (resolvedClassStyles || inlineDeclarations) {
+    const transformed = transformStylesToIr({
+      tag,
+      spec,
+      ...(resolvedClassStyles ? { classStyles: resolvedClassStyles } : {}),
+      ...(inlineDeclarations ? { inlineDeclarations } : {}),
+    });
+
+    Object.assign(props, transformed.props);
+    Object.assign(darkProps, transformed.darkProps);
+    for (const [sk, sp] of Object.entries(transformed.states)) {
+      if (sp) states[sk as InteractionState] = { ...sp };
+    }
+    for (const [sk, sp] of Object.entries(transformed.darkStates)) {
+      if (sp) darkStates[sk as InteractionState] = { ...sp };
+    }
+
+    for (const rule of transformed.dataRules) {
       const attrVal = dataAttrs[rule.attr];
       if (attrVal === undefined) continue;
       if (attrVal.kind === "boolean" || attrVal.kind === "string" || attrVal.kind === "number") {
@@ -320,13 +334,13 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     }
   }
 
-  // 3. Apply explicit props on top (explicit props always take precedence over `class` sugar).
+  // 3. Apply explicit semantic props (CSS styles are strictly owned by `style` & `className`).
   let pendingStagger: StaggerConfig | undefined;
   if (tag === "Motion") {
     for (const rawKey of Object.keys(rawProps)) {
       if (rawProps[rawKey] !== undefined && !MOTION_ALLOWED_KEYS.has(rawKey)) {
         throw new StaticEvalError(
-          `Unsupported prop "${rawKey}" on <Motion>. Supported props: initial, animate, whileHover, whileTap, transition, when.`,
+          `Unsupported prop "${rawKey}" on <Motion>. Supported props: initial, animate, exit, whileHover, whileTap, variants, transition, when, clip, unmountOnExit, layout, layoutId.`,
           { tag: "Motion", prop: rawKey },
         );
       }
@@ -339,16 +353,18 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     }
   } else {
     for (const [rawKey, value] of Object.entries(rawProps)) {
-      if (value === undefined || rawKey === "class" || rawKey === "className" || rawKey.startsWith("data-")) continue;
+      if (
+        value === undefined ||
+        rawKey === "class" ||
+        rawKey === "className" ||
+        rawKey === "style" ||
+        rawKey.startsWith("data-")
+      ) {
+        continue;
+      }
       if (tag === "Table" && (rawKey === "rows" || rawKey === "columns")) continue;
       if (tag === "PaneGrid" && rawKey === "panes") continue;
       if (tag === "Chart" && CHART_SKIP_PROPS.has(rawKey)) continue;
-      const explicitState = EXPLICIT_STATE_PROP_MAP[rawKey];
-      if (explicitState) {
-        const loweredState = lowerExplicitStateStyle(spec, rawKey, value, ctx, validateNodeInner);
-        states[explicitState] = { ...(states[explicitState] ?? {}), ...loweredState };
-        continue;
-      }
       const canonicalKey = PROP_ALIASES[rawKey] ?? rawKey;
       props[canonicalKey] = lowerExplicitProp(spec, rawKey, canonicalKey, value, ctx, validateNodeInner);
     }
@@ -425,7 +441,8 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
 
   if (pendingStagger) applyStaggerToMotionChildren(children, pendingStagger);
 
-  const node: IrNode = { tag, props, children };
+  const finalChildren = tag === "RichText" ? flattenRichTextChildren(children) : children;
+  const node: IrNode = { tag, props, children: finalChildren };
   if (Object.keys(states).length > 0) node.states = states;
   const hasDarkProps = Object.keys(darkProps).length > 0;
   const hasDarkStates = Object.keys(darkStates).length > 0;

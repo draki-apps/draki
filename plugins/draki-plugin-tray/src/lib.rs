@@ -143,7 +143,7 @@ struct ActiveTray {
 /// Draki plugin managing a system tray icon, declarative menu, and background event pump.
 pub struct TrayPlugin {
     config: TrayConfig,
-    backend: Arc<dyn TrayBackend>,
+    backend: Box<dyn TrayBackend>,
     listener: Arc<dyn TrayEventListener>,
     active: Option<ActiveTray>,
 }
@@ -152,13 +152,13 @@ impl TrayPlugin {
     /// Creates a tray plugin backed by the native desktop [`NativeTrayBackend`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(config: TrayConfig) -> Result<Self, TrayError> {
-        Self::with_backend(config, Arc::new(NativeTrayBackend::new()))
+        Self::with_backend(config, Box::new(NativeTrayBackend::new()))
     }
 
     /// Creates a tray plugin backed by a custom [`TrayBackend`].
     pub fn with_backend(
         config: TrayConfig,
-        backend: Arc<dyn TrayBackend>,
+        backend: Box<dyn TrayBackend>,
     ) -> Result<Self, TrayError> {
         config.validate()?;
         Ok(Self {
@@ -493,7 +493,7 @@ mod tests {
         ));
 
         let (_, rx) = flume::bounded(1);
-        let err = TrayPlugin::with_backend(empty_id_cfg, Arc::new(MockTrayBackend::new(rx)))
+        let err = TrayPlugin::with_backend(empty_id_cfg, Box::new(MockTrayBackend::new(rx)))
             .err()
             .expect("with_backend must validate config");
         assert!(matches!(err, TrayError::EmptyMenuItemId));
@@ -503,7 +503,7 @@ mod tests {
     fn forwards_all_tray_events_to_listener_and_app_handle_and_stops_pump_before_instance_drop() {
         let (event_tx, event_rx) = flume::bounded(8);
         let (seen_tx, seen_rx) = flume::bounded(8);
-        let backend = Arc::new(MockTrayBackend::new(event_rx));
+        let backend = MockTrayBackend::new(event_rx);
         let dropped = Arc::clone(&backend.dropped_flag);
         let drop_log = Arc::clone(&backend.drop_log);
         let create_calls = Arc::clone(&backend.create_calls);
@@ -518,7 +518,7 @@ mod tests {
                 enabled: true,
             }]);
 
-        let plugin = TrayPlugin::with_backend(config, backend)
+        let plugin = TrayPlugin::with_backend(config, Box::new(backend))
             .expect("valid tray config must construct plugin")
             .with_listener(Arc::new(RecordingListener {
                 events: Arc::clone(&recorded),
@@ -597,7 +597,7 @@ mod tests {
         let (_, rx) = flume::bounded(1);
         let mut failing_backend = MockTrayBackend::new(rx);
         failing_backend.fail_create = Some("status bar unavailable".to_string());
-        let plugin = TrayPlugin::with_backend(TrayConfig::new("t1"), Arc::new(failing_backend))
+        let plugin = TrayPlugin::with_backend(TrayConfig::new("t1"), Box::new(failing_backend))
             .unwrap();
 
         let mut host = AppLifecycle::with_target_and_capacity(
@@ -619,7 +619,7 @@ mod tests {
 
         let (_, rx2) = flume::bounded(1);
         let wasm_plugin =
-            TrayPlugin::with_backend(TrayConfig::new("t2"), Arc::new(MockTrayBackend::new(rx2)))
+            TrayPlugin::with_backend(TrayConfig::new("t2"), Box::new(MockTrayBackend::new(rx2)))
                 .unwrap();
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebTray",
@@ -638,10 +638,10 @@ mod tests {
 
         // Direct Drop of TrayPlugin (without explicit on_shutdown) stops pump and drops instance.
         let (_event_tx, event_rx) = flume::bounded(1);
-        let drop_backend = Arc::new(MockTrayBackend::new(event_rx));
+        let drop_backend = MockTrayBackend::new(event_rx);
         let drop_log = Arc::clone(&drop_backend.drop_log);
         let mut direct_plugin =
-            TrayPlugin::with_backend(TrayConfig::new("t3"), drop_backend).unwrap();
+            TrayPlugin::with_backend(TrayConfig::new("t3"), Box::new(drop_backend)).unwrap();
         let mut lifecycle = AppLifecycle::with_target_and_capacity(
             "DirectDrop",
             "dev.draki.direct",

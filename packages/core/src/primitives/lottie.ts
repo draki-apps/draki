@@ -1,13 +1,10 @@
 import type { LottieRef } from "../lottie/bake.ts";
 import type { BoolInput } from "../ops.ts";
 import { definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
-import type { LengthInput } from "../types.ts";
 
 export interface LottieProps extends BaseStyleSugarProps {
   /** Compile-time `localLottie(...)` reference, `.json` path, or inline Bodymovin JSON object. */
   src: string | LottieRef | Record<string, unknown>;
-  width?: LengthInput;
-  height?: LengthInput;
   /** Loop animation continuously (default: `true`). */
   loop?: boolean;
   /** Playback speed multiplier (default: `1.0`). */

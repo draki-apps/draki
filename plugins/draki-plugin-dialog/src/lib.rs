@@ -215,7 +215,7 @@ impl<B: DialogBackend + 'static> DrakiPlugin for DialogPlugin<B> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
+    use draki_runtime::{AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, PluginEvent};
 
     use super::*;
 
@@ -351,13 +351,34 @@ mod tests {
             FileFilter::new("   ", ["rs"]),
             Err(DialogError::EmptyFilterName)
         ));
+        for bad_name in ["\0", "Docs\0evil", "\0Docs"] {
+            assert!(
+                matches!(
+                    FileFilter::new(bad_name, ["rs"]),
+                    Err(DialogError::InvalidFilterName { ref name }) if name == bad_name.trim()
+                ),
+                "expected InvalidFilterName for `{bad_name:?}`"
+            );
+        }
         assert!(matches!(
             FileFilter::new("Images", Vec::<&str>::new()),
             Err(DialogError::EmptyFilterExtensions { ref filter }) if filter == "Images"
         ));
 
-        for bad_ext in ["", "   ", "...", "rs.", "tar..gz", "*.rs", "foo/bar", "foo\\bar", "tar gz"]
-        {
+        for bad_ext in [
+            "",
+            "   ",
+            "...",
+            "rs.",
+            "tar..gz",
+            "*.rs",
+            "foo/bar",
+            "foo\\bar",
+            "tar gz",
+            "\0",
+            "rs\0",
+            ".\0md",
+        ] {
             assert!(
                 matches!(
                     FileFilter::new("Strict", [bad_ext]),
@@ -400,7 +421,6 @@ mod tests {
                     name: "Docs".to_string(),
                     extensions: vec!["md".to_string(), "txt".to_string()],
                 }],
-                multiple: false,
             }
         );
 
@@ -414,8 +434,7 @@ mod tests {
         let multi_opts = FileDialogOptions::new()
             .title("Pick Sources")
             .filter("Rust", &[".rs", "toml"])
-            .expect("valid filter")
-            .multiple(true);
+            .expect("valid filter");
         assert_eq!(
             plugin.pick_files(&multi_opts).expect("pick files"),
             Some(multi_paths)
@@ -488,7 +507,7 @@ mod tests {
             plugin.pick_file_and_emit(&small_host.handle(), &FileDialogOptions::new()),
             Err(DialogError::Backend(ref msg)) if msg == "portal dbus unavailable"
         ));
-        assert!(small_rx.is_empty());
+        assert_eq!(small_rx.try_recv(), Err(CommandTryRecvError::Empty));
 
         mock.set_next_error(None);
         mock.set_next_file(Some(PathBuf::from("/tmp/ok.txt")));
@@ -678,5 +697,50 @@ mod tests {
             "unexpected payload: {}",
             events[7].payload
         );
+    }
+
+    #[test]
+    fn on_shutdown_detaches_app_handle_so_direct_calls_stop_emitting() {
+        let mock = Arc::new(MockDialogBackend::default());
+        mock.set_next_file(Some(PathBuf::from("/workspace/attached.txt")));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "DetachDialog",
+            "dev.draki.detachdialog",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            8,
+        );
+        let cmd_rx = host.command_receiver();
+        let booted_ctx = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&booted_ctx);
+        host.on_boot(move |ctx| {
+            *slot.lock().expect("ctx mutex poisoned") = Some(ctx.clone());
+            Ok(())
+        });
+        host.boot().expect("boot host");
+        let ctx = booted_ctx.lock().expect("ctx mutex poisoned").take().unwrap();
+
+        let mut plugin = DialogPlugin::new(Arc::clone(&mock));
+        plugin.on_boot(&ctx).expect("boot dialog plugin");
+
+        assert_eq!(
+            plugin.pick_file(&FileDialogOptions::new()).unwrap(),
+            Some(PathBuf::from("/workspace/attached.txt"))
+        );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(AppCommand::Plugin(ev))
+                if ev.plugin == "dialog" && ev.kind == "pick_file_result"
+        ));
+
+        plugin.on_shutdown(&ctx);
+
+        mock.set_next_file(Some(PathBuf::from("/workspace/detached.txt")));
+        assert_eq!(
+            plugin.pick_file(&FileDialogOptions::new()).unwrap(),
+            Some(PathBuf::from("/workspace/detached.txt"))
+        );
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
     }
 }

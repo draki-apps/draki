@@ -57,11 +57,14 @@ export function ChartCard({
   );
 }
 
-export type ShadcnChartProps = Omit<ChartProps, "chartType">;
+export type ShadcnChartProps = Omit<ChartProps, "chartType"> & {
+  height?: number;
+};
 
 /** Native GPU Canvas smooth Line Chart with dark/light theme & interactive hover crosshair. */
 export function LineChart({
   height = 220,
+  style,
   smooth = true,
   grid = true,
   axes = true,
@@ -72,7 +75,7 @@ export function LineChart({
   return (
     <Chart
       chartType="line"
-      height={height}
+      style={{ height, ...style }}
       smooth={smooth}
       grid={grid}
       axes={axes}
@@ -86,6 +89,7 @@ export function LineChart({
 /** Native GPU Canvas Area Chart with translucent fill beneath smooth curves. */
 export function AreaChart({
   height = 220,
+  style,
   smooth = true,
   grid = true,
   axes = true,
@@ -96,7 +100,7 @@ export function AreaChart({
   return (
     <Chart
       chartType="area"
-      height={height}
+      style={{ height, ...style }}
       smooth={smooth}
       grid={grid}
       axes={axes}
@@ -110,6 +114,7 @@ export function AreaChart({
 /** Native GPU Canvas grouped Bar Chart with rounded shadcn bars & hover tooltip. */
 export function BarChart({
   height = 220,
+  style,
   grid = true,
   axes = true,
   tooltip = true,
@@ -120,7 +125,7 @@ export function BarChart({
   return (
     <Chart
       chartType="bar"
-      height={height}
+      style={{ height, ...style }}
       grid={grid}
       axes={axes}
       tooltip={tooltip}
@@ -134,6 +139,7 @@ export function BarChart({
 /** Native GPU Canvas Donut / Pie Chart with center total, legend, and slice hover highlight. */
 export function DonutChart({
   height = 220,
+  style,
   legend = true,
   tooltip = true,
   animate = true,
@@ -143,7 +149,7 @@ export function DonutChart({
   return (
     <Chart
       chartType="donut"
-      height={height}
+      style={{ height, ...style }}
       legend={legend}
       tooltip={tooltip}
       animate={animate}
@@ -166,8 +172,8 @@ export interface SparklineProps {
 /** Compact edge-to-edge inline Sparkline for KPI cards (zero axes or chrome). */
 export function Sparkline({
   values,
-  color = "indigo-500",
-  darkColor = "indigo-400",
+  color = "#6366f1",
+  darkColor = "#818cf8",
   height = 38,
   area = true,
   smooth = true,
@@ -176,7 +182,7 @@ export function Sparkline({
   return (
     <Chart
       chartType="sparkline"
-      height={height}
+      style={{ height }}
       smooth={smooth}
       grid={false}
       axes={false}

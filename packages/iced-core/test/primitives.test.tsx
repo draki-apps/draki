@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import {
   Column,
   Container,
@@ -10,19 +10,29 @@ import {
   createContractAction,
   createStateProxy,
   runWithEvalContext,
+  setActiveStylePlugin,
   useUiState,
   validateAndLowerNode,
 } from "@draki/core";
+import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { Float, Pin, VerticalSlider } from "../src/index.ts";
 
 describe("@draki/iced-core Iced-specific primitives", () => {
+  before(async () => {
+    await registerTailwindStylePlugin();
+  });
+
+  after(() => {
+    setActiveStylePlugin(null);
+  });
+
   test("validates and lowers Pin, Float, and VerticalSlider props and children into canonical IR", () => {
     const state = createStateProxy<{ level: number }>();
     const onLevel = createContractAction<[number]>("SetLevel", { payload: true });
 
     const raw = (
       <Column class="gap-3">
-        <Stack width={200} height={100}>
+        <Stack style={{ width: 200, height: 100 }}>
           <Container class="w-full h-full bg-slate-800" />
           <Pin x={12} y={8}>
             <Text>Badge</Text>
@@ -33,7 +43,7 @@ describe("@draki/iced-core Iced-specific primitives", () => {
             <Text>Floating</Text>
           </Opaque>
         </Float>
-        <VerticalSlider min={0} max={100} value={state.level} onChange={onLevel} height={120} />
+        <VerticalSlider min={0} max={100} value={state.level} onChange={onLevel} style={{ height: 120 }} />
       </Column>
     );
 

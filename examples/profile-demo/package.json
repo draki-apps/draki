@@ -5,6 +5,7 @@
   "dependencies": {
     "@draki/core": "workspace:*",
     "@draki/iced-core": "workspace:*",
+    "@draki/tailwind": "workspace:*",
     "@draki/ui": "workspace:*"
   }
 }

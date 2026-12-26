@@ -13,7 +13,7 @@ use url::Url;
 
 pub use manifest::{
     AvailableUpdate, PlatformRelease, UpdateCheckResult, UpdateManifest, UpdateProgress,
-    compute_sha256_hex, verify_sha256_hex,
+    compute_sha256_hex, verify_ed25519_signature, verify_sha256_hex,
 };
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
@@ -39,6 +39,9 @@ pub enum UpdaterError {
 
     #[error("artifact SHA-256 mismatch: expected {expected}, actual {actual}")]
     IntegrityMismatch { expected: String, actual: String },
+
+    #[error("artifact signature verification failed: {0}")]
+    InvalidSignature(String),
 
     #[error("refusing downgrade from {current} to {target}")]
     DowngradeRejected { current: Version, target: Version },
@@ -99,22 +102,31 @@ pub struct UpdaterConfig {
     endpoint: Url,
     platform_key: String,
     allow_downgrade: bool,
+    allow_insecure_http: bool,
+    verifying_key: Option<[u8; 32]>,
 }
 
 impl UpdaterConfig {
-    /// Parses `current_version` as semver and validates `endpoint` as an HTTP(S) URL.
+    /// Parses `current_version` as semver and validates `endpoint` URL syntax.
+    ///
+    /// Plaintext `http://` endpoints and release URLs are rejected by default during update
+    /// operations unless [`Self::allow_insecure_http`] is explicitly set to `true`.
     pub fn new(current_version: &str, endpoint: &str) -> Result<Self, UpdaterError> {
         let parsed_version =
             Version::parse(current_version).map_err(|err| UpdaterError::InvalidVersion {
                 version: current_version.to_string(),
                 message: err.to_string(),
             })?;
-        let parsed_url = manifest::parse_http_url(endpoint)?;
+        // Permit `http://` syntactically here so callers can chain `.allow_insecure_http(true)`;
+        // scheme enforcement runs in `validate()`, `check_for_update()`, and `download_and_install()`.
+        let parsed_url = manifest::parse_url(endpoint, true)?;
         Ok(Self {
             current_version: parsed_version,
             endpoint: parsed_url,
             platform_key: TargetPlatform::current().default_triple().to_string(),
             allow_downgrade: false,
+            allow_insecure_http: false,
+            verifying_key: None,
         })
     }
 
@@ -128,6 +140,24 @@ impl UpdaterConfig {
     pub fn with_allow_downgrade(mut self, allow: bool) -> Self {
         self.allow_downgrade = allow;
         self
+    }
+
+    /// Explicitly opts into permitting plaintext `http://` manifest endpoints and release URLs
+    /// (default `false`, requiring `https://`).
+    pub fn allow_insecure_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
+        self
+    }
+
+    /// Configures a 32-byte Ed25519 verifying key used to verify downloaded artifacts before install.
+    pub fn with_verifying_key(mut self, verifying_key: [u8; 32]) -> Self {
+        self.verifying_key = Some(verifying_key);
+        self
+    }
+
+    /// Validates that the configured manifest endpoint satisfies the HTTPS policy.
+    pub fn validate(&self) -> Result<(), UpdaterError> {
+        manifest::validate_url(&self.endpoint, self.allow_insecure_http)
     }
 
     pub fn current_version(&self) -> &Version {
@@ -144,6 +174,14 @@ impl UpdaterConfig {
 
     pub fn allow_downgrade(&self) -> bool {
         self.allow_downgrade
+    }
+
+    pub fn is_insecure_http_allowed(&self) -> bool {
+        self.allow_insecure_http
+    }
+
+    pub fn verifying_key(&self) -> Option<&[u8; 32]> {
+        self.verifying_key.as_ref()
     }
 }
 
@@ -194,6 +232,10 @@ impl UpdaterEngine {
 
     /// Checks the remote manifest against the current semver version and target platform.
     pub fn check_for_update(&self) -> Result<UpdateCheckResult, UpdaterError> {
+        if let Err(err) = self.config.validate() {
+            return Err(self.report_error(err));
+        }
+
         self.listener.on_checking(&self.config.endpoint);
         self.emit(
             "checking",
@@ -233,7 +275,7 @@ impl UpdaterEngine {
             }));
         };
 
-        if let Err(err) = manifest::parse_http_url(&release.url) {
+        if let Err(err) = manifest::parse_url(&release.url, self.config.allow_insecure_http) {
             return Err(self.report_error(err));
         }
 
@@ -261,11 +303,38 @@ impl UpdaterEngine {
         Ok(UpdateCheckResult::Available(Box::new(available)))
     }
 
-    /// Downloads, verifies byte size and `aws-lc-rs` SHA-256 digest, and installs `update`.
+    /// Downloads, verifies byte size, `aws-lc-rs` SHA-256 digest, and optional Ed25519 signature,
+    /// then installs `update`.
     pub fn download_and_install(&self, update: &AvailableUpdate) -> Result<(), UpdaterError> {
-        let download_url = match manifest::parse_http_url(&update.release.url) {
-            Ok(url) => url,
-            Err(err) => return Err(self.report_error(err)),
+        if !self.config.allow_downgrade && update.target_version < self.config.current_version {
+            return Err(self.report_error(UpdaterError::DowngradeRejected {
+                current: self.config.current_version.clone(),
+                target: update.target_version.clone(),
+            }));
+        }
+
+        if let Err(err) = manifest::validate_sha256_hex_format(&update.release.sha256) {
+            return Err(self.report_error(err));
+        }
+
+        let download_url =
+            match manifest::parse_url(&update.release.url, self.config.allow_insecure_http) {
+                Ok(url) => url,
+                Err(err) => return Err(self.report_error(err)),
+            };
+
+        let expected_sig = if self.config.verifying_key.is_some() {
+            let Some(sig_raw) = update.release.signature.as_deref() else {
+                return Err(self.report_error(UpdaterError::InvalidSignature(
+                    "release is missing required Ed25519 signature".to_string(),
+                )));
+            };
+            match manifest::decode_ed25519_signature(sig_raw) {
+                Ok(sig) => Some(sig),
+                Err(err) => return Err(self.report_error(err)),
+            }
+        } else {
+            None
         };
 
         let bytes = match self.transport.download_artifact(&download_url, &|progress| {
@@ -294,6 +363,15 @@ impl UpdaterEngine {
             Ok(hex) => hex,
             Err(err) => return Err(self.report_error(err)),
         };
+
+        if let (Some(verifying_key), Some(sig_bytes)) =
+            (self.config.verifying_key.as_ref(), expected_sig.as_ref())
+            && let Err(err) =
+                manifest::verify_ed25519_signature_bytes(&bytes, sig_bytes, verifying_key)
+        {
+            return Err(self.report_error(err));
+        }
+
         self.listener.on_verified(update, &verified_sha);
         self.emit(
             "verified",
@@ -398,6 +476,7 @@ mod tests {
         manifest_result: Result<String, String>,
         artifact_result: Result<Vec<u8>, String>,
         progress_chunks: Vec<UpdateProgress>,
+        fetch_calls: AtomicUsize,
         download_calls: AtomicUsize,
     }
 
@@ -411,8 +490,13 @@ mod tests {
                 manifest_result: Ok(manifest_json),
                 artifact_result: Ok(artifact_bytes),
                 progress_chunks,
+                fetch_calls: AtomicUsize::new(0),
                 download_calls: AtomicUsize::new(0),
             }
+        }
+
+        fn fetch_count(&self) -> usize {
+            self.fetch_calls.load(Ordering::SeqCst)
         }
 
         fn download_count(&self) -> usize {
@@ -422,6 +506,7 @@ mod tests {
 
     impl UpdateTransport for MockTransport {
         fn fetch_manifest(&self, _endpoint: &Url) -> Result<String, UpdaterError> {
+            self.fetch_calls.fetch_add(1, Ordering::SeqCst);
             self.manifest_result
                 .clone()
                 .map_err(UpdaterError::Transport)
@@ -1000,6 +1085,7 @@ mod tests {
                 manifest_result: Err("dns timeout".to_string()),
                 artifact_result: Ok(Vec::new()),
                 progress_chunks: Vec::new(),
+                fetch_calls: AtomicUsize::new(0),
                 download_calls: AtomicUsize::new(0),
             }),
             Arc::new(RecordingInstaller::new()),
@@ -1025,6 +1111,7 @@ mod tests {
                 )),
                 artifact_result: Err("connection reset".to_string()),
                 progress_chunks: Vec::new(),
+                fetch_calls: AtomicUsize::new(0),
                 download_calls: AtomicUsize::new(0),
             }),
             Arc::clone(&download_fail_installer) as Arc<dyn UpdateInstaller>,
@@ -1142,7 +1229,10 @@ mod tests {
             "available",
             "{}",
         )));
-        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
@@ -1171,6 +1261,494 @@ mod tests {
         // After shutdown, engine detaches AppHandle so subsequent checks emit nothing to cmd_rx.
         host.shutdown();
         engine.check_for_update().unwrap();
-        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
+    }
+
+    fn encode_base64_std(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        let (chunks, rem) = bytes.as_chunks::<3>();
+        for chunk in chunks {
+            let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+        match rem {
+            [] => {}
+            [a] => {
+                let n = (*a as u32) << 16;
+                out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+                out.push_str("==");
+            }
+            [a, b] => {
+                let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+                out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+                out.push('=');
+            }
+            _ => unreachable!(),
+        }
+        out
+    }
+
+    #[test]
+    fn plaintext_http_is_rejected_by_default_and_accepted_with_explicit_opt_in() {
+        let manifest_with_http_release = build_manifest_json_with_sha(
+            "2.0.0",
+            "aarch64-apple-darwin",
+            "http://releases.draki.dev/app-v2.tar.gz",
+            NIST_SHA256_ABC,
+            3,
+        );
+
+        // 1. Plaintext http:// manifest endpoint is rejected by default without network fetch.
+        let endpoint_transport = Arc::new(MockTransport::ok(
+            manifest_with_http_release.clone(),
+            b"abc".to_vec(),
+            Vec::new(),
+        ));
+        let default_http_endpoint_cfg =
+            UpdaterConfig::new("1.0.0", "http://releases.draki.dev/latest.json")
+                .unwrap()
+                .with_platform_key("aarch64-apple-darwin");
+        assert!(!default_http_endpoint_cfg.is_insecure_http_allowed());
+        assert!(matches!(
+            default_http_endpoint_cfg.validate(),
+            Err(UpdaterError::InvalidEndpoint(_))
+        ));
+
+        let blocked_endpoint_engine = UpdaterEngine::new(
+            default_http_endpoint_cfg,
+            Arc::clone(&endpoint_transport) as Arc<dyn UpdateTransport>,
+            Arc::new(RecordingInstaller::new()),
+            Arc::new(DummyUpdateListener),
+        );
+        assert!(matches!(
+            blocked_endpoint_engine.check_for_update(),
+            Err(UpdaterError::InvalidEndpoint(ref msg)) if msg.contains("plaintext http://")
+        ));
+        assert_eq!(endpoint_transport.fetch_count(), 0);
+
+        // 2. HTTPS manifest returning a plaintext http:// release URL is also rejected by default.
+        let release_transport = Arc::new(MockTransport::ok(
+            manifest_with_http_release.clone(),
+            b"abc".to_vec(),
+            Vec::new(),
+        ));
+        let blocked_release_engine = UpdaterEngine::new(
+            UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+                .unwrap()
+                .with_platform_key("aarch64-apple-darwin"),
+            Arc::clone(&release_transport) as Arc<dyn UpdateTransport>,
+            Arc::new(RecordingInstaller::new()),
+            Arc::new(DummyUpdateListener),
+        );
+        assert!(matches!(
+            blocked_release_engine.check_for_update(),
+            Err(UpdaterError::InvalidEndpoint(ref msg)) if msg.contains("plaintext http://")
+        ));
+
+        // 3. Opting in via allow_insecure_http(true) permits both http:// manifest and release URL.
+        let allowed_installer = Arc::new(RecordingInstaller::new());
+        let allowed_transport = Arc::new(MockTransport::ok(
+            manifest_with_http_release,
+            b"abc".to_vec(),
+            Vec::new(),
+        ));
+        let allowed_cfg = UpdaterConfig::new("1.0.0", "http://releases.draki.dev/latest.json")
+            .unwrap()
+            .with_platform_key("aarch64-apple-darwin")
+            .allow_insecure_http(true);
+        assert!(allowed_cfg.is_insecure_http_allowed());
+        let allowed_engine = UpdaterEngine::new(
+            allowed_cfg,
+            Arc::clone(&allowed_transport) as Arc<dyn UpdateTransport>,
+            Arc::clone(&allowed_installer) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+        assert!(matches!(
+            allowed_engine.check_and_install(),
+            Ok(UpdateCheckResult::Available(_))
+        ));
+        assert_eq!(allowed_transport.fetch_count(), 1);
+        assert_eq!(allowed_transport.download_count(), 1);
+        assert_eq!(allowed_installer.call_count(), 1);
+    }
+
+    #[test]
+    fn ed25519_signature_verification_accepts_valid_and_fails_closed_on_missing_or_forged() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+        let key_pair = Ed25519KeyPair::generate().expect("generate Ed25519 key pair");
+        let pub_key: [u8; 32] = key_pair
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("Ed25519 public key is 32 bytes");
+
+        let payload = b"signed draki release binary payload".to_vec();
+        let sha256 = compute_sha256_hex(&payload);
+        let signature = key_pair.sign(&payload);
+        let sig_b64 = encode_base64_std(signature.as_ref());
+        let sig_hex = manifest::encode_hex_lower(signature.as_ref());
+
+        let make_update = |sig: Option<String>| AvailableUpdate {
+            current_version: Version::new(1, 0, 0),
+            target_version: Version::new(2, 0, 0),
+            notes: "Signed release".to_string(),
+            pub_date: None,
+            platform_key: "aarch64-apple-darwin".to_string(),
+            release: PlatformRelease {
+                url: "https://releases.draki.dev/app-v2.tar.gz".to_string(),
+                sha256: sha256.clone(),
+                size: payload.len() as u64,
+                blockmap_url: None,
+                signature: sig,
+            },
+        };
+
+        // 1. Valid base64 (padded & unpadded) and hex signatures verify and invoke installer.
+        for encoded_sig in [
+            sig_b64.clone(),
+            sig_b64.trim_end_matches('=').to_string(),
+            sig_hex,
+        ] {
+            let installer = Arc::new(RecordingInstaller::new());
+            let engine = UpdaterEngine::new(
+                UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+                    .unwrap()
+                    .with_platform_key("aarch64-apple-darwin")
+                    .with_verifying_key(pub_key),
+                Arc::new(MockTransport::ok(String::new(), payload.clone(), Vec::new())),
+                Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+                Arc::new(DummyUpdateListener),
+            );
+            engine
+                .download_and_install(&make_update(Some(encoded_sig)))
+                .expect("valid Ed25519 signature must succeed");
+            assert_eq!(installer.call_count(), 1);
+            assert_eq!(installer.payloads(), vec![(Version::new(2, 0, 0), payload.clone())]);
+        }
+
+        // 2. Missing signature fails closed with InvalidSignature without invoking installer.
+        let missing_installer = Arc::new(RecordingInstaller::new());
+        let missing_transport = Arc::new(MockTransport::ok(
+            String::new(),
+            payload.clone(),
+            Vec::new(),
+        ));
+        let engine = UpdaterEngine::new(
+            UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+                .unwrap()
+                .with_platform_key("aarch64-apple-darwin")
+                .with_verifying_key(pub_key),
+            Arc::clone(&missing_transport) as Arc<dyn UpdateTransport>,
+            Arc::clone(&missing_installer) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+        assert!(matches!(
+            engine.download_and_install(&make_update(None)),
+            Err(UpdaterError::InvalidSignature(ref msg)) if msg.contains("missing")
+        ));
+        assert_eq!(missing_transport.download_count(), 0);
+        assert_eq!(missing_installer.call_count(), 0);
+
+        // 3. Forged signature (signed with a different keypair or tampered bytes) fails before install.
+        let other_key_pair = Ed25519KeyPair::generate().expect("generate second key pair");
+        let forged_other_key = encode_base64_std(other_key_pair.sign(&payload).as_ref());
+
+        let mut flipped_sig = signature.as_ref().to_vec();
+        flipped_sig[0] ^= 0x01;
+        let forged_flipped = manifest::encode_hex_lower(&flipped_sig);
+
+        for forged in [forged_other_key, forged_flipped, "not-valid-sig".to_string()] {
+            let forged_installer = Arc::new(RecordingInstaller::new());
+            let forged_listener = Arc::new(RecordingUpdateListener::new());
+            let forged_engine = UpdaterEngine::new(
+                UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+                    .unwrap()
+                    .with_platform_key("aarch64-apple-darwin")
+                    .with_verifying_key(pub_key),
+                Arc::new(MockTransport::ok(String::new(), payload.clone(), Vec::new())),
+                Arc::clone(&forged_installer) as Arc<dyn UpdateInstaller>,
+                Arc::clone(&forged_listener) as Arc<dyn UpdateListener>,
+            );
+            assert!(
+                matches!(
+                    forged_engine.download_and_install(&make_update(Some(forged))),
+                    Err(UpdaterError::InvalidSignature(_))
+                ),
+                "forged or malformed signature must fail with InvalidSignature"
+            );
+            assert_eq!(forged_installer.call_count(), 0);
+            assert!(
+                !forged_listener
+                    .stages()
+                    .iter()
+                    .any(|stage| stage.starts_with("verified:")),
+                "failed signature must never emit verified stage"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_download_and_install_rejects_downgrade_and_bad_sha256_before_downloading() {
+        let transport = Arc::new(MockTransport::ok(String::new(), b"abc".to_vec(), Vec::new()));
+        let installer = Arc::new(RecordingInstaller::new());
+        let engine = UpdaterEngine::new(
+            UpdaterConfig::new("2.0.0", "https://releases.draki.dev/latest.json")
+                .unwrap()
+                .with_platform_key("aarch64-apple-darwin"),
+            Arc::clone(&transport) as Arc<dyn UpdateTransport>,
+            Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+
+        let downgrade_update = AvailableUpdate {
+            current_version: Version::new(2, 0, 0),
+            target_version: Version::new(1, 9, 9),
+            notes: "Old release".to_string(),
+            pub_date: None,
+            platform_key: "aarch64-apple-darwin".to_string(),
+            release: PlatformRelease {
+                url: "https://releases.draki.dev/app-v1.tar.gz".to_string(),
+                sha256: NIST_SHA256_ABC.to_string(),
+                size: 3,
+                blockmap_url: None,
+                signature: None,
+            },
+        };
+        assert!(matches!(
+            engine.download_and_install(&downgrade_update),
+            Err(UpdaterError::DowngradeRejected { current, target })
+                if current == Version::new(2, 0, 0) && target == Version::new(1, 9, 9)
+        ));
+        assert_eq!(
+            transport.download_count(),
+            0,
+            "direct download_and_install must reject downgrades before downloading"
+        );
+        assert_eq!(installer.call_count(), 0);
+
+        let bad_sha_update = AvailableUpdate {
+            current_version: Version::new(2, 0, 0),
+            target_version: Version::new(2, 1, 0),
+            notes: "Bad hash".to_string(),
+            pub_date: None,
+            platform_key: "aarch64-apple-darwin".to_string(),
+            release: PlatformRelease {
+                url: "https://releases.draki.dev/app-v2.1.tar.gz".to_string(),
+                sha256: "not-a-sha256".to_string(),
+                size: 3,
+                blockmap_url: None,
+                signature: None,
+            },
+        };
+        assert!(matches!(
+            engine.download_and_install(&bad_sha_update),
+            Err(UpdaterError::InvalidManifest(_))
+        ));
+        assert_eq!(
+            transport.download_count(),
+            0,
+            "direct download_and_install must validate SHA-256 format before downloading"
+        );
+        assert_eq!(installer.call_count(), 0);
+    }
+
+    fn encode_base64_url(bytes: &[u8]) -> String {
+        encode_base64_std(bytes)
+            .replace('+', "-")
+            .replace('/', "_")
+    }
+
+    #[test]
+    fn decode_base64_handles_url_safe_alphabet_and_rejects_malformed_edge_cases() {
+        // Standard and URL-safe alphabets decode identically (padded and unpadded).
+        let sample = [0xfb_u8, 0xff, 0xfe, 0x00, 0x10, 0x83, 0x3e, 0x7f];
+        let std_padded = encode_base64_std(&sample);
+        let url_padded = encode_base64_url(&sample);
+        assert!(std_padded.contains('+') && std_padded.contains('/'));
+        assert!(url_padded.contains('-') && url_padded.contains('_'));
+
+        assert_eq!(manifest::decode_base64(&std_padded).unwrap(), sample);
+        assert_eq!(
+            manifest::decode_base64(std_padded.trim_end_matches('=')).unwrap(),
+            sample
+        );
+        assert_eq!(manifest::decode_base64(&url_padded).unwrap(), sample);
+        assert_eq!(
+            manifest::decode_base64(url_padded.trim_end_matches('=')).unwrap(),
+            sample
+        );
+
+        // RFC 4648 remainder lengths: 0, 2 (==), and 3 (=), padded and unpadded.
+        assert_eq!(manifest::decode_base64("Zg==").unwrap(), b"f");
+        assert_eq!(manifest::decode_base64("Zg").unwrap(), b"f");
+        assert_eq!(manifest::decode_base64("Zm8=").unwrap(), b"fo");
+        assert_eq!(manifest::decode_base64("Zm8").unwrap(), b"fo");
+        assert_eq!(manifest::decode_base64("Zm9v").unwrap(), b"foo");
+
+        // Mixed standard (+, /) and URL-safe (-, _) alphabets must be rejected.
+        for mixed in ["+-_/", "+___", "-+++", "/---", "_///"] {
+            assert!(
+                matches!(
+                    manifest::decode_base64(mixed),
+                    Err(UpdaterError::InvalidSignature(ref msg))
+                        if msg.contains("mixed standard and URL-safe")
+                ),
+                "expected mixed-alphabet rejection for `{mixed}`"
+            );
+        }
+
+        // Invalid padding lengths and misplaced padding must be rejected.
+        for bad_pad in ["", "=", "==", "Zg=", "Zm8==", "AAAA==", "AAA==", "A===", "A=AA", "===="] {
+            assert!(
+                matches!(
+                    manifest::decode_base64(bad_pad),
+                    Err(UpdaterError::InvalidSignature(_))
+                ),
+                "expected InvalidSignature for invalid padding `{bad_pad}`"
+            );
+        }
+
+        // Invalid length mod 4 == 1 must be rejected.
+        for bad_len in ["A", "AAAAA"] {
+            assert!(
+                matches!(
+                    manifest::decode_base64(bad_len),
+                    Err(UpdaterError::InvalidSignature(ref msg))
+                        if msg.contains("invalid base64 length")
+                ),
+                "expected invalid length rejection for `{bad_len}`"
+            );
+        }
+
+        // Non-canonical trailing bits in 2-char and 3-char remainders must be rejected.
+        for non_canonical in ["Zh==", "Zh", "Zm9=", "Zm9"] {
+            assert!(
+                matches!(
+                    manifest::decode_base64(non_canonical),
+                    Err(UpdaterError::InvalidSignature(ref msg))
+                        if msg.contains("non-canonical trailing bits")
+                ),
+                "expected non-canonical trailing bits rejection for `{non_canonical}`"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_ed25519_signature_directly_validates_url_safe_b64_hex_and_rejects_edge_cases() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(&[0x42u8; 32])
+            .expect("construct deterministic Ed25519 key pair");
+        let pub_key: [u8; 32] = key_pair
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("Ed25519 public key is 32 bytes");
+
+        // Find a message whose Ed25519 signature exercises both `-` and `_` in URL-safe base64.
+        let (payload, sig_bytes, sig_url_b64) = (0u32..1024)
+            .find_map(|i| {
+                let msg = format!("draki-ed25519-direct-payload-{i}").into_bytes();
+                let sig = key_pair.sign(&msg);
+                let url_b64 = encode_base64_url(sig.as_ref());
+                (url_b64.contains('-') && url_b64.contains('_'))
+                    .then(|| (msg, sig.as_ref().to_vec(), url_b64))
+            })
+            .expect("must find signature containing both `-` and `_` in URL-safe base64");
+
+        let sig_std_b64 = encode_base64_std(&sig_bytes);
+        let sig_hex_lower = manifest::encode_hex_lower(&sig_bytes);
+        let sig_hex_upper = sig_hex_lower.to_ascii_uppercase();
+
+        // Direct verification succeeds across URL-safe (padded & unpadded), standard, and hex.
+        for valid in [
+            sig_url_b64.clone(),
+            sig_url_b64.trim_end_matches('=').to_string(),
+            format!("  {sig_std_b64}\n"),
+            sig_std_b64.trim_end_matches('=').to_string(),
+            sig_hex_lower,
+            sig_hex_upper,
+        ] {
+            verify_ed25519_signature(&payload, &valid, &pub_key)
+                .expect("valid Ed25519 signature encoding must verify");
+        }
+
+        // Mixed alphabet in a real 64-byte signature must fail before verification.
+        let mixed_sig = sig_url_b64.replacen('-', "+", 1);
+        assert!(mixed_sig.contains('+') && mixed_sig.contains('_'));
+        assert!(matches!(
+            verify_ed25519_signature(&payload, &mixed_sig, &pub_key),
+            Err(UpdaterError::InvalidSignature(ref msg))
+                if msg.contains("mixed standard and URL-safe")
+        ));
+
+        // Non-canonical trailing bits on the 86th base64 char of a 64-byte signature must fail.
+        let mut non_canonical_sig: Vec<u8> = sig_std_b64.as_bytes().to_vec();
+        assert_eq!(non_canonical_sig.len(), 88);
+        assert_eq!(&non_canonical_sig[86..], b"==");
+        // Any valid 86th char has low 4 bits == 0 (`A`, `Q`, `g`, `w`); shifting +1 sets bit 0.
+        non_canonical_sig[85] = match non_canonical_sig[85] {
+            b'A' => b'B',
+            b'Q' => b'R',
+            b'g' => b'h',
+            b'w' => b'x',
+            other => panic!("unexpected canonical 86th base64 byte: {other}"),
+        };
+        let non_canonical_str = String::from_utf8(non_canonical_sig).unwrap();
+        assert!(matches!(
+            verify_ed25519_signature(&payload, &non_canonical_str, &pub_key),
+            Err(UpdaterError::InvalidSignature(ref msg))
+                if msg.contains("non-canonical trailing bits")
+        ));
+
+        // Invalid padding on an otherwise 64-byte signature (single `=` instead of `==`).
+        let truncated_pad = format!("{}=", sig_std_b64.trim_end_matches('='));
+        assert!(matches!(
+            verify_ed25519_signature(&payload, &truncated_pad, &pub_key),
+            Err(UpdaterError::InvalidSignature(ref msg))
+                if msg.contains("invalid base64 padding length")
+        ));
+
+        // Wrong decoded lengths (32, 63, and 65 bytes) must be rejected with exact byte count.
+        for wrong_len in [32usize, 63, 65] {
+            let encoded = encode_base64_std(&vec![0xab; wrong_len]);
+            let expected_msg = format!("expected 64-byte Ed25519 signature, got {wrong_len} bytes");
+            assert!(
+                matches!(
+                    verify_ed25519_signature(&payload, &encoded, &pub_key),
+                    Err(UpdaterError::InvalidSignature(ref msg)) if msg == &expected_msg
+                ),
+                "expected wrong-length error `{expected_msg}`"
+            );
+        }
+
+        // Empty / whitespace-only signature and wrong message / wrong verifying key fail cleanly.
+        assert!(matches!(
+            verify_ed25519_signature(&payload, "   ", &pub_key),
+            Err(UpdaterError::InvalidSignature(ref msg)) if msg.contains("must not be empty")
+        ));
+        assert!(matches!(
+            verify_ed25519_signature(b"wrong message", &sig_url_b64, &pub_key),
+            Err(UpdaterError::InvalidSignature(ref msg))
+                if msg.contains("Ed25519 signature verification failed")
+        ));
+        let wrong_key = [0x99u8; 32];
+        assert!(matches!(
+            verify_ed25519_signature(&payload, &sig_url_b64, &wrong_key),
+            Err(UpdaterError::InvalidSignature(ref msg))
+                if msg.contains("Ed25519 signature verification failed")
+        ));
     }
 }

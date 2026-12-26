@@ -1,7 +1,6 @@
 import {
   twMerge } from "tailwind-merge";
 import {
-  Motion,
   batch,
   clipboard,
   focus,
@@ -9,7 +8,8 @@ import {
   useTheme,
   useUiState,
   useWindowTitle,
-  } from "@draki/core";
+} from "@draki/core";
+import { Motion } from "@draki/motion";
 import {
   Button,
   Checkbox,
@@ -171,7 +171,7 @@ export default function WidgetsShowcasePage() {
             onChange={setDraftItem}
             onSubmit={addDraftItem}
             secure={secretMode}
-            font={mono}
+            style={{ fontFamily: mono }}
             class="w-full p-2 text-sm rounded-md border border-blue-400/50 dark:border-blue-500/40 bg-white dark:bg-neutral-900"
           />
           <Button
@@ -215,7 +215,7 @@ export default function WidgetsShowcasePage() {
               <Container class="w-full px-3 py-2 rounded-md bg-neutral-100 border border-neutral-200 dark:bg-neutral-800 dark:border-neutral-700 transition-colors duration-200">
                 <Row class="gap-2 items-center w-full">
                   <FiCheckCircle className="size-4 text-emerald-600 dark:text-emerald-400" />
-                  <Text font={mono} class="text-xs text-neutral-400 dark:text-neutral-500">
+                  <Text style={{ fontFamily: mono }} class="text-xs text-neutral-400 dark:text-neutral-500">
                     #{idx}
                   </Text>
                   <Text class="text-xs text-neutral-800 dark:text-neutral-200">
@@ -318,7 +318,7 @@ export default function WidgetsShowcasePage() {
               spacing={6}
             />
           </Row>
-          <Text font={mono} class="text-xs text-blue-600 dark:text-blue-300">
+          <Text style={{ fontFamily: mono }} class="text-xs text-blue-600 dark:text-blue-300">
             lang={language} · density={density} · target={selectedFramework}
           </Text>
         </Panel>
@@ -340,7 +340,7 @@ export default function WidgetsShowcasePage() {
                   </Text>
                 </Container>,
               )}
-              <Text font={mono} class="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+              <Text style={{ fontFamily: mono }} class="text-xs font-bold text-emerald-600 dark:text-emerald-400">
                 H:{volume}% · V:{verticalLevel}%
               </Text>
             </Row>
@@ -362,7 +362,7 @@ export default function WidgetsShowcasePage() {
               step={1}
               value={verticalLevel}
               onChange={setVerticalLevel}
-              height={96}
+              style={{ height: 96 }}
             />
           </Tooltip>
         </Row>
@@ -377,11 +377,11 @@ export default function WidgetsShowcasePage() {
               5. Embedded &lt;Image&gt;, &lt;Stack&gt; &amp; &lt;Pin&gt;
             </Text>
           </Row>
-          <Stack width={240} height={96} clip>
-            <Image src={bannerImg} width={240} height={96} contentFit="cover" />
+          <Stack style={{ width: 240, height: 96, overflow: "hidden" }}>
+            <Image src={bannerImg} style={{ width: 240, height: 96 }} contentFit="cover" />
             <Pin x={10} y={10}>
               <Container class="px-2 py-1 rounded-full bg-neutral-950 shadow-md">
-                <Text font={mono} class="text-xs font-semibold text-emerald-400">
+                <Text style={{ fontFamily: mono }} class="text-xs font-semibold text-emerald-400">
                   include_bytes! PNG
                 </Text>
               </Container>
@@ -393,7 +393,7 @@ export default function WidgetsShowcasePage() {
             onDoubleClick={batch(setMouseClicks.inc(), setMouseStatus("Double click"))}
             onEnter={setMouseStatus("Pointer entered MouseArea")}
             onExit={setMouseStatus("Pointer left MouseArea")}
-            cursor="pointer"
+            class="cursor-pointer"
           >
             <Container class="w-full p-3 rounded-lg bg-gradient-to-r from-emerald-500 to-cyan-600 dark:from-emerald-900 dark:to-cyan-900 shadow-sm">
               <Row class="gap-2 items-center">
@@ -417,7 +417,7 @@ export default function WidgetsShowcasePage() {
             <Container class="p-2 rounded-lg bg-white shadow-sm">
               <QrCode value="https://github.com/draki-apps/draki" cellSize={3} />
             </Container>
-            <Grid columns={2} spacing={8} height={96}>
+            <Grid columns={2} style={{ gap: 8, height: 96 }}>
               <Container class="p-2 rounded-md bg-blue-100 dark:bg-blue-950">
                 <Text class="text-xs font-semibold text-blue-800 dark:text-blue-200">
                   Grid 1
@@ -452,9 +452,9 @@ export default function WidgetsShowcasePage() {
           <Markdown
             content={MARKDOWN_DEMO}
             onLinkClick={setLastLink.format("Clicked: {}")}
-            size={13}
+            style={{ fontSize: 13 }}
           />
-          <Text font={mono} class="text-xs text-blue-600 dark:text-blue-300">
+          <Text style={{ fontFamily: mono }} class="text-xs text-blue-600 dark:text-blue-300">
             {lastLink}
           </Text>
         </Panel>
@@ -469,10 +469,7 @@ export default function WidgetsShowcasePage() {
           <TextEditor
             initialValue={INITIAL_NOTES}
             placeholder="Write Rust notes..."
-            font={mono}
-            size={13}
-            height={140}
-            padding={10}
+            style={{ fontFamily: mono, fontSize: 13, height: 140, padding: 10 }}
           />
         </Panel>
       </Row>
@@ -493,10 +490,10 @@ export default function WidgetsShowcasePage() {
         </Row>
 
         {model.runtime_loading.branch(
-          <Text font={mono} class="text-xs text-amber-600 dark:text-amber-400">
+          <Text style={{ fontFamily: mono }} class="text-xs text-amber-600 dark:text-amber-400">
             Loading native runtime info...
           </Text>,
-          <Text font={mono} class="text-xs text-emerald-600 dark:text-emerald-400">
+          <Text style={{ fontFamily: mono }} class="text-xs text-emerald-600 dark:text-emerald-400">
             on_mount(load_runtime_info): {model.runtime_data}
           </Text>,
         )}
@@ -507,7 +504,7 @@ export default function WidgetsShowcasePage() {
             value={noteTitle}
             onChange={setNoteTitle}
             onSubmit={actions.saveNote(noteTitle, language)}
-            font={mono}
+            style={{ fontFamily: mono }}
             class="w-full p-2 text-sm"
           />
           <Button
@@ -532,10 +529,10 @@ export default function WidgetsShowcasePage() {
         </Row>
 
         {model.save_has_error.branch(
-          <Text font={mono} class="text-xs text-red-600 dark:text-red-400">
+          <Text style={{ fontFamily: mono }} class="text-xs text-red-600 dark:text-red-400">
             Action error: {model.save_error}
           </Text>,
-          <Text font={mono} class="text-xs text-blue-600 dark:text-blue-300">
+          <Text style={{ fontFamily: mono }} class="text-xs text-blue-600 dark:text-blue-300">
             Action result: {model.save_data} · Clipboard: {clipPreview}
           </Text>,
         )}
@@ -557,7 +554,7 @@ export default function WidgetsShowcasePage() {
         </Row>
 
         <Table
-          width="fill"
+          class="w-full"
           paddingX={10}
           paddingY={6}
           separator={1}
@@ -570,7 +567,7 @@ export default function WidgetsShowcasePage() {
             },
             {
               header: <Text class="text-xs font-bold text-slate-700 dark:text-slate-200">Iced 0.14 Native API</Text>,
-              render: (row) => <Text font={mono} class="text-xs text-slate-700 dark:text-slate-300">{row.backend}</Text>,
+              render: (row) => <Text style={{ fontFamily: mono }} class="text-xs text-slate-700 dark:text-slate-300">{row.backend}</Text>,
               width: "fill",
             },
             {
@@ -607,7 +604,7 @@ export default function WidgetsShowcasePage() {
               content: (
                 <Container class="w-full h-full p-3 rounded-b-lg bg-emerald-500/10 border border-emerald-500/20">
                   <Column class="gap-2 w-full">
-                    <Text font={mono} class="text-xs text-emerald-700 dark:text-emerald-300">
+                    <Text style={{ fontFamily: mono }} class="text-xs text-emerald-700 dark:text-emerald-300">
                       Volume: {volume}%
                     </Text>
                     <Progress

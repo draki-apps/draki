@@ -1,8 +1,10 @@
 import {
   twMerge } from "tailwind-merge";
-import { Motion,
+import {
   Show,
-  useUiState } from "@draki/core";
+  useUiState,
+} from "@draki/core";
+import { Motion } from "@draki/motion";
 import { Button,
   Column,
   Row,
@@ -33,7 +35,7 @@ export default function FontsShowcasePage() {
           <Row class="gap-2 items-center">
             <FiType className="size-5 text-blue-600 dark:text-blue-400" />
             <Text
-              font={serif}
+              style={{ fontFamily: serif }}
               class="text-2xl font-bold text-neutral-900 dark:text-white transition-colors duration-200"
             >
               Fontsource Typography Showcase
@@ -86,32 +88,32 @@ export default function FontsShowcasePage() {
             <Panel tone="elevated" className="p-4 w-full">
               <Row class="gap-2 items-center">
                 <Text
-                  font={inter}
+                  style={{ fontFamily: inter }}
                   class="text-sm font-bold text-slate-900 dark:text-white"
                 >
                   Inter
                 </Text>
                 <Text
-                  font={mono}
+                  style={{ fontFamily: mono }}
                   class="text-xs text-blue-600 dark:text-blue-300"
                 >
                   @fontsource/inter · weights: [400, 600, 700]
                 </Text>
               </Row>
               <Text
-                font={inter}
+                style={{ fontFamily: inter }}
                 class="text-base font-normal text-slate-800 dark:text-slate-200"
               >
                 Regular (400): {sampleText}
               </Text>
               <Text
-                font={inter}
+                style={{ fontFamily: inter }}
                 class="text-base font-semibold text-slate-800 dark:text-slate-200"
               >
                 Semibold (600): {sampleText}
               </Text>
               <Text
-                font={inter}
+                style={{ fontFamily: inter }}
                 class="text-base font-bold text-slate-900 dark:text-white"
               >
                 Bold (700): {sampleText}
@@ -128,13 +130,13 @@ export default function FontsShowcasePage() {
             <Panel tone="elevated" className="p-4 w-full">
               <Row class="gap-2 items-center">
                 <Text
-                  font={serif}
+                  style={{ fontFamily: serif }}
                   class="text-base font-bold text-slate-900 dark:text-white"
                 >
                   Playfair Display
                 </Text>
                 <Text
-                  font={mono}
+                  style={{ fontFamily: mono }}
                   class="text-xs text-amber-600 dark:text-amber-300"
                 >
                   @fontsource/playfair-display · normal + italic
@@ -145,7 +147,7 @@ export default function FontsShowcasePage() {
                 fallback={
                   <Column class="gap-1">
                     <Text
-                      font={serif}
+                      style={{ fontFamily: serif }}
                       class="text-xl font-normal text-slate-800 dark:text-slate-200"
                     >
                       {sampleText}
@@ -162,7 +164,7 @@ export default function FontsShowcasePage() {
                 }
               >
                 <Text
-                  font={serif}
+                  style={{ fontFamily: serif }}
                   class="text-2xl font-bold italic text-amber-700 dark:text-amber-300"
                 >
                   {sampleText}
@@ -180,13 +182,13 @@ export default function FontsShowcasePage() {
             <Panel tone="neutral" className="p-4 w-full">
               <Row class="gap-2 items-center">
                 <Text
-                  font={mono}
+                  style={{ fontFamily: mono }}
                   class="text-sm font-bold text-emerald-600 dark:text-emerald-400"
                 >
                   JetBrains Mono
                 </Text>
                 <Text
-                  font={mono}
+                  style={{ fontFamily: mono }}
                   class="text-xs text-neutral-500 dark:text-neutral-400"
                 >
                   @fontsource/jetbrains-mono · font=&#123;mono&#125; &amp; mono.className
@@ -196,7 +198,7 @@ export default function FontsShowcasePage() {
                 when={italicPreview}
                 fallback={
                   <Text
-                    font={mono}
+                    style={{ fontFamily: mono }}
                     class="text-sm font-normal text-neutral-800 dark:text-neutral-200"
                   >
                     {sampleText}
@@ -204,7 +206,7 @@ export default function FontsShowcasePage() {
                 }
               >
                 <Text
-                  font={mono}
+                  style={{ fontFamily: mono }}
                   class="text-sm font-normal italic text-neutral-800 dark:text-neutral-200"
                 >
                   {sampleText}

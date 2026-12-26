@@ -9,9 +9,9 @@ use draki_runtime::{
     WindowCommand, WindowHandleRef,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Render, TaskExt as _,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    point, px, size,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Pixels, Render,
+    TaskExt as _, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -151,9 +151,11 @@ impl WindowConfig {
     }
 }
 
-/// Builds GPUI [`WindowOptions`] from a [`WindowConfig`].
-pub fn build_window_options(config: &WindowConfig, cx: &App) -> WindowOptions {
-    let bounds = Bounds::centered(None, size(px(config.width), px(config.height)), cx);
+/// Builds GPUI [`WindowOptions`] from a [`WindowConfig`] using precomputed window bounds.
+fn build_window_options_with_bounds(
+    config: &WindowConfig,
+    bounds: Bounds<Pixels>,
+) -> WindowOptions {
     let traffic_light_position = if config.transparent_titlebar {
         config
             .traffic_light_position
@@ -166,7 +168,11 @@ pub fn build_window_options(config: &WindowConfig, cx: &App) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: if config.decorations {
             Some(TitlebarOptions {
-                title: Some(config.title.clone().into()),
+                title: if config.transparent_titlebar {
+                    None
+                } else {
+                    Some(config.title.clone().into())
+                },
                 appears_transparent: config.transparent_titlebar,
                 traffic_light_position,
             })
@@ -188,6 +194,12 @@ pub fn build_window_options(config: &WindowConfig, cx: &App) -> WindowOptions {
         },
         ..Default::default()
     }
+}
+
+/// Builds GPUI [`WindowOptions`] from a [`WindowConfig`].
+pub fn build_window_options(config: &WindowConfig, cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(config.width), px(config.height)), cx);
+    build_window_options_with_bounds(config, bounds)
 }
 
 /// Applies an engine-agnostic [`WindowCommand`] to a live GPUI [`Window`].
@@ -263,18 +275,23 @@ fn apply_standalone_theme_command(
     guard.dispatch_event(&SystemEvent::ThemeChanged(resolved));
 }
 
-fn dispatch_command<V, H>(
-    command: AppCommand,
+struct CommandDispatchContext<'a, V: Render + 'static> {
     any_window: AnyWindowHandle,
-    view_entity: Option<&Entity<V>>,
+    view_entity: Option<&'a Entity<V>>,
+    lifecycle: &'a Arc<Mutex<AppLifecycle>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct CommandDispatchPlan {
+    window_cmd: Option<WindowCommand>,
+    view_cmd: Option<AppCommand>,
+    should_quit: bool,
+}
+
+fn plan_command_dispatch(
+    command: AppCommand,
     lifecycle: &Arc<Mutex<AppLifecycle>>,
-    on_command: &mut H,
-    cx: &mut AsyncApp,
-) -> bool
-where
-    V: Render + 'static,
-    H: FnMut(&mut V, AppCommand, &mut Window, &mut Context<V>) + 'static,
-{
+) -> CommandDispatchPlan {
     match command {
         AppCommand::Exit => {
             {
@@ -283,14 +300,20 @@ where
                     .expect("gpui app lifecycle mutex poisoned");
                 guard.shutdown();
             }
-            cx.update(|cx| cx.quit());
-            true
+            CommandDispatchPlan {
+                window_cmd: None,
+                view_cmd: None,
+                should_quit: true,
+            }
         }
         AppCommand::Window(win_cmd) => {
-            let _ = cx.update_window(any_window, |_root, window, cx| {
-                apply_window_command(win_cmd, window, cx);
-            });
-            false
+            let view_cmd = matches!(win_cmd, WindowCommand::SetTitle(_))
+                .then(|| AppCommand::Window(win_cmd.clone()));
+            CommandDispatchPlan {
+                window_cmd: Some(win_cmd),
+                view_cmd,
+                should_quit: false,
+            }
         }
         AppCommand::Plugin(event) => {
             {
@@ -299,24 +322,47 @@ where
                     .expect("gpui app lifecycle mutex poisoned");
                 guard.dispatch_event(&SystemEvent::Plugin(event.clone()));
             }
-            if let Some(view) = view_entity {
-                let _ = cx.update_window(any_window, |_root, window, cx| {
-                    view.update(cx, |v, cx| {
-                        on_command(v, AppCommand::Plugin(event), window, cx)
-                    });
-                });
+            CommandDispatchPlan {
+                window_cmd: None,
+                view_cmd: Some(AppCommand::Plugin(event)),
+                should_quit: false,
             }
-            false
         }
-        other => {
-            if let Some(view) = view_entity {
-                let _ = cx.update_window(any_window, |_root, window, cx| {
-                    view.update(cx, |v, cx| on_command(v, other, window, cx));
-                });
-            }
-            false
-        }
+        other => CommandDispatchPlan {
+            window_cmd: None,
+            view_cmd: Some(other),
+            should_quit: false,
+        },
     }
+}
+
+fn dispatch_command<V, H>(
+    command: AppCommand,
+    dispatch_ctx: &CommandDispatchContext<'_, V>,
+    on_command: &mut H,
+    cx: &mut AsyncApp,
+) -> bool
+where
+    V: Render + 'static,
+    H: FnMut(&mut V, AppCommand, &mut Window, &mut Context<V>) + 'static,
+{
+    let plan = plan_command_dispatch(command, dispatch_ctx.lifecycle);
+    if plan.should_quit {
+        cx.update(|cx| cx.quit());
+        return true;
+    }
+    if plan.window_cmd.is_some() || (plan.view_cmd.is_some() && dispatch_ctx.view_entity.is_some())
+    {
+        let _ = cx.update_window(dispatch_ctx.any_window, |_root, window, cx| {
+            if let Some(win_cmd) = plan.window_cmd {
+                apply_window_command(win_cmd, window, cx);
+            }
+            if let (Some(view_cmd), Some(view)) = (plan.view_cmd, dispatch_ctx.view_entity) {
+                view.update(cx, |v, cx| on_command(v, view_cmd, window, cx));
+            }
+        });
+    }
+    false
 }
 
 /// Launches a GPUI 0.3 application, initializes `gpui-component 1.1`, opens the main window
@@ -463,6 +509,13 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
                 Ok(handle) => handle,
                 Err(err) => {
                     eprintln!("draki gpui failed to open main window: {err}");
+                    {
+                        let mut guard = cmd_lifecycle
+                            .lock()
+                            .expect("gpui app lifecycle mutex poisoned");
+                        guard.shutdown();
+                    }
+                    cx.update(|cx| cx.quit());
                     return;
                 }
             };
@@ -471,16 +524,14 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
                 .lock()
                 .expect("gpui view slot mutex poisoned")
                 .take();
+            let dispatch_ctx = CommandDispatchContext {
+                any_window,
+                view_entity: view_entity.as_ref(),
+                lifecycle: &cmd_lifecycle,
+            };
 
             while let Ok(cmd) = rx.recv_async().await {
-                if dispatch_command(
-                    cmd,
-                    any_window,
-                    view_entity.as_ref(),
-                    &cmd_lifecycle,
-                    &mut on_command,
-                    cx,
-                ) {
+                if dispatch_command(cmd, &dispatch_ctx, &mut on_command, cx) {
                     break;
                 }
             }
@@ -510,7 +561,7 @@ mod tests {
     #[test]
     fn converts_host_window_config_preserving_chrome_and_constraints() {
         let host = HostWindowConfig {
-            title: Some("Typora GPUI".to_string()),
+            title: Some("Draki Notes".to_string()),
             width: 1440.0,
             height: 900.0,
             min_size: Some((720.0, 480.0)),
@@ -522,11 +573,11 @@ mod tests {
         };
 
         let cfg = WindowConfig::from_host_config(&host, "Fallback")
-            .app_id("dev.draki.typora")
+            .app_id("dev.draki.notes")
             .default_theme(ThemeMode::Light);
 
-        assert_eq!(cfg.title, "Typora GPUI");
-        assert_eq!(cfg.app_id.as_deref(), Some("dev.draki.typora"));
+        assert_eq!(cfg.title, "Draki Notes");
+        assert_eq!(cfg.app_id.as_deref(), Some("dev.draki.notes"));
         assert_eq!(cfg.width, 1440.0);
         assert_eq!(cfg.height, 900.0);
         assert_eq!(cfg.min_size, Some((720.0, 480.0)));
@@ -537,6 +588,23 @@ mod tests {
         assert!(cfg.blurred_background);
         assert_eq!(cfg.traffic_light_position, Some((14.0, 14.0)));
         assert_eq!(cfg.default_theme, ThemeMode::Light);
+
+        // Decorated opaque windows omit transparent traffic lights and use opaque appearance.
+        let opaque = HostWindowConfig {
+            title: Some("Opaque Studio".to_string()),
+            decorations: true,
+            transparent_titlebar: false,
+            blurred_background: false,
+            always_on_top: false,
+            ..Default::default()
+        };
+        let opaque_cfg = WindowConfig::from_host_config(&opaque, "Unused Fallback");
+        assert_eq!(opaque_cfg.title, "Opaque Studio");
+        assert!(opaque_cfg.decorations);
+        assert!(!opaque_cfg.transparent_titlebar);
+        assert!(!opaque_cfg.blurred_background);
+        assert!(!opaque_cfg.always_on_top);
+        assert_eq!(opaque_cfg.traffic_light_position, None);
 
         // Frameless windows omit macOS traffic lights and fall back to fallback_title when title is None.
         let frameless = HostWindowConfig {
@@ -552,51 +620,143 @@ mod tests {
     }
 
     #[test]
-    fn gpui_lifecycle_bridges_commands_and_shuts_down_cleanly() {
+    fn builds_window_options_for_decorated_opaque_transparent_and_frameless_configs() {
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(1200.0), px(800.0)));
+
+        // Transparent, blurred, floating popup window
+        let popup_cfg = WindowConfig::new("Draki Notes")
+            .app_id("dev.draki.notes")
+            .min_size(640.0, 400.0)
+            .resizable(false)
+            .always_on_top(true)
+            .decorations(true)
+            .transparent_titlebar(true)
+            .blurred_background(true);
+        let popup_opts = build_window_options_with_bounds(&popup_cfg, bounds);
+        assert_eq!(popup_opts.window_bounds, Some(WindowBounds::Windowed(bounds)));
+        assert_eq!(popup_opts.kind, WindowKind::PopUp);
+        assert!(!popup_opts.is_resizable);
+        assert_eq!(popup_opts.app_id.as_deref(), Some("dev.draki.notes"));
+        assert_eq!(popup_opts.window_min_size, Some(size(px(640.0), px(400.0))));
+        assert_eq!(
+            popup_opts.window_background,
+            WindowBackgroundAppearance::Blurred
+        );
+        let titlebar = popup_opts
+            .titlebar
+            .expect("decorated transparent window must include TitlebarOptions");
+        assert!(titlebar.title.is_none());
+        assert!(titlebar.appears_transparent);
+        assert_eq!(titlebar.traffic_light_position, Some(point(px(14.0), px(14.0))));
+
+        // Standard opaque decorated window
+        let opaque_cfg = WindowConfig::new("Draki Notes")
+            .decorations(true)
+            .transparent_titlebar(false)
+            .blurred_background(false)
+            .always_on_top(false);
+        let opaque_opts = build_window_options_with_bounds(&opaque_cfg, bounds);
+        assert_eq!(opaque_opts.kind, WindowKind::Normal);
+        assert!(opaque_opts.is_resizable);
+        assert_eq!(
+            opaque_opts.window_background,
+            WindowBackgroundAppearance::Opaque
+        );
+        let opaque_bar = opaque_opts
+            .titlebar
+            .expect("decorated opaque window must include TitlebarOptions");
+        assert_eq!(opaque_bar.title.as_deref(), Some("Draki Notes"));
+        assert!(!opaque_bar.appears_transparent);
+        assert_eq!(opaque_bar.traffic_light_position, None);
+
+        // Frameless window omits titlebar completely
+        let frameless_cfg = WindowConfig::new("Frameless")
+            .decorations(false)
+            .transparent_titlebar(true);
+        let frameless_opts = build_window_options_with_bounds(&frameless_cfg, bounds);
+        assert!(frameless_opts.titlebar.is_none());
+    }
+
+    #[test]
+    fn plans_command_dispatch_forwarding_set_title_plugin_events_and_shutdown() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let mut lc = AppLifecycle::with_target_and_capacity(
-            "GPUI App",
-            "dev.draki.gpui",
+            "Draki Notes",
+            "dev.draki.notes",
             EngineKind::Gpui,
             TargetPlatform::current(),
             8,
         );
         lc.add_listener(Arc::new(EventCollector(Arc::clone(&events))));
         lc.boot().unwrap();
-        lc.notify_window_ready(&WindowHandleRef::headless("main"))
-            .unwrap();
+        let shared = Arc::new(Mutex::new(lc));
 
-        let handle = lc.handle();
-        let rx = lc.command_receiver();
-        handle.navigate("/projects").unwrap();
-        handle
-            .window(WindowCommand::SetTitle("Projects".to_string()))
-            .unwrap();
-        handle
-            .emit_plugin_event("notification", "send", "Saved")
-            .unwrap();
-        handle.exit().unwrap();
-
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AppCommand::Navigate(Location::parse("/projects"))
+        // SetTitle must BOTH apply to the native window AND forward to the view command handler
+        // so App.title_override & last_title stay synchronized across renders.
+        let title_plan = plan_command_dispatch(
+            AppCommand::Window(WindowCommand::SetTitle("Projects".to_string())),
+            &shared,
         );
         assert_eq!(
-            rx.try_recv().unwrap(),
-            AppCommand::Window(WindowCommand::SetTitle("Projects".to_string()))
+            title_plan,
+            CommandDispatchPlan {
+                window_cmd: Some(WindowCommand::SetTitle("Projects".to_string())),
+                view_cmd: Some(AppCommand::Window(WindowCommand::SetTitle(
+                    "Projects".to_string()
+                ))),
+                should_quit: false,
+            }
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AppCommand::Plugin(PluginEvent::new("notification", "send", "Saved"))
-        );
-        assert_eq!(rx.try_recv().unwrap(), AppCommand::Exit);
 
-        drop(lc);
+        // Other window commands apply to the native window without redundant view dispatch.
+        let focus_plan = plan_command_dispatch(AppCommand::Window(WindowCommand::Focus), &shared);
+        assert_eq!(
+            focus_plan,
+            CommandDispatchPlan {
+                window_cmd: Some(WindowCommand::Focus),
+                view_cmd: None,
+                should_quit: false,
+            }
+        );
+
+        // Route commands forward directly to the view handler.
+        let nav_plan =
+            plan_command_dispatch(AppCommand::Navigate(Location::parse("/projects")), &shared);
+        assert_eq!(
+            nav_plan,
+            CommandDispatchPlan {
+                window_cmd: None,
+                view_cmd: Some(AppCommand::Navigate(Location::parse("/projects"))),
+                should_quit: false,
+            }
+        );
+
+        // Plugin commands broadcast SystemEvent::Plugin to lifecycle AND forward to the view.
+        let plugin_ev = PluginEvent::new("dialog", "pick_file_result", "\"/tmp/a.md\"");
+        let plugin_plan = plan_command_dispatch(AppCommand::Plugin(plugin_ev.clone()), &shared);
+        assert_eq!(
+            plugin_plan,
+            CommandDispatchPlan {
+                window_cmd: None,
+                view_cmd: Some(AppCommand::Plugin(plugin_ev.clone())),
+                should_quit: false,
+            }
+        );
+
+        // Exit shuts down the lifecycle and requests app quit.
+        let exit_plan = plan_command_dispatch(AppCommand::Exit, &shared);
+        assert_eq!(
+            exit_plan,
+            CommandDispatchPlan {
+                window_cmd: None,
+                view_cmd: None,
+                should_quit: true,
+            }
+        );
+
         let recorded = events.lock().expect("events mutex poisoned");
         assert!(recorded.contains(&SystemEvent::Booted));
-        assert!(recorded.contains(&SystemEvent::WindowReady {
-            window_id: "main".to_string()
-        }));
+        assert!(recorded.contains(&SystemEvent::Plugin(plugin_ev)));
         assert!(recorded.contains(&SystemEvent::ShuttingDown));
     }
 }

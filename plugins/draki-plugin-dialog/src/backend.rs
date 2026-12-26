@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{
-    DialogError, FileDialogOptions, MessageButtons, MessageDialogOptions, MessageDialogResult,
-    MessageLevel,
-};
+use crate::{DialogError, FileDialogOptions, MessageDialogOptions, MessageDialogResult};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{MessageButtons, MessageLevel};
 
 /// Abstraction over native file pickers, folder pickers, save dialogs, and message dialogs.
 pub trait DialogBackend: Send + Sync {

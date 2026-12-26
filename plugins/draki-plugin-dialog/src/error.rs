@@ -7,6 +7,9 @@ pub enum DialogError {
     #[error("file dialog filter name must not be empty")]
     EmptyFilterName,
 
+    #[error("invalid file dialog filter name `{name}`: must not contain NUL bytes")]
+    InvalidFilterName { name: String },
+
     #[error("file dialog filter `{filter}` must specify at least one extension")]
     EmptyFilterExtensions { filter: String },
 

@@ -10,6 +10,7 @@ import {
 } from "./emit/context.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
 import { emitOwnedTextChildren } from "./emit/messages.ts";
+import { emitRichText } from "./emit/rich_text.ts";
 import {
   emitButton,
   emitContainer,
@@ -85,6 +86,7 @@ export function emitGpuiNode(node: IrNode, ctx: EmitViewContext): string {
     case "Divider": return emitDivider(node);
     case "Spacer": return emitSpacer(node);
     case "Text": return emitText(node, ctx);
+    case "RichText": return emitRichText(node, ctx);
     case "Button": return emitButton(node, ctx, emitGpuiNode);
     case "Link": return emitLink(node, ctx, emitGpuiNode);
     case "Show": return emitShowStandalone(node, ctx, emitGpuiNode);

@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::ValueEnum;
 use draki_bundler::{
     BuildRunner, BundleConfig, BundleOptions, BundlePlan, BundlePlanRequest, bundle_project,
@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::config::{DrakiConfig, Engine};
 use crate::manifest::{is_draki_package_name, read_package_json};
-use crate::runner::invoke_ts_runner;
+use crate::runner::{invoke_ts_runner, resolve_abs_path};
 
 /// CLI-facing wrapper around [`draki_bundler::BuildRunner`] implementing [`clap::ValueEnum`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -43,7 +43,7 @@ impl From<CliBuildRunner> for BuildRunner {
 pub struct BundleCliArgs {
     pub config: PathBuf,
     pub target: Option<String>,
-    pub bundles: Option<Vec<String>>,
+    pub bundles: Option<Vec<BundleFormat>>,
     pub runner: CliBuildRunner,
     pub out_dir: Option<PathBuf>,
     pub binary: Option<PathBuf>,
@@ -208,25 +208,10 @@ pub fn resolve_bundle_execution(args: &BundleCliArgs) -> Result<ResolvedBundleEx
     }
 
     let requested_formats = match &args.bundles {
-        Some(raw_list) => {
-            let mut parsed = Vec::with_capacity(raw_list.len());
-            for item in raw_list {
-                let trimmed = item.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let fmt = BundleFormat::parse(trimmed).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "unknown bundle format `{trimmed}` (expected one of: app, dmg, deb, rpm, appimage, zip, nsis, msi, wasm)"
-                    )
-                })?;
-                parsed.push(fmt);
-            }
-            if parsed.is_empty() {
-                bail!("`--bundles` must specify at least one bundle format");
-            }
-            Some(parsed)
+        Some(list) if list.is_empty() => {
+            bail!("`--bundles` must specify at least one bundle format");
         }
+        Some(list) => Some(list.clone()),
         None => None,
     };
 
@@ -275,6 +260,7 @@ pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
         return Ok(());
     }
 
+    let mut binary_path = resolved.plan.binary_path;
     if let Some(build_spec) = &resolved.plan.build_command {
         if !args.skip_codegen {
             let runner_args = vec![
@@ -286,11 +272,13 @@ pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
         }
         println!("Running: {}", build_spec.display_command());
         execute_build_step(&resolved.project_dir, build_spec)?;
+        binary_path =
+            draki_bundler::runner::resolve_built_binary_path(build_spec, &resolved.binary_name);
     }
 
     let options = BundleOptions {
         project_dir: resolved.project_dir,
-        binary_path: resolved.plan.binary_path,
+        binary_path,
         binary_name: resolved.binary_name,
         out_dir: resolved.plan.out_dir,
         target_triple: resolved.plan.target_triple,
@@ -300,6 +288,7 @@ pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
         plugin_metadata: resolved.plugin_metadata,
         no_sign: args.no_sign,
         emit_updater_manifest: resolved.plan.emit_updater_manifest,
+        tool_search_paths: None,
     };
 
     let output = bundle_project(&options)?;
@@ -375,25 +364,77 @@ fn read_cargo_package_meta(cargo_toml_path: &Path) -> CargoPackageMeta {
         .and_then(toml::Value::as_str)
         .map(ToString::to_string);
 
+    let mut workspace_pkg_cache = None;
+
     CargoPackageMeta {
         package_name: pkg
             .and_then(|t| t.get("name"))
             .and_then(toml::Value::as_str)
             .map(ToString::to_string),
         bin_name: first_bin,
-        version: pkg
-            .and_then(|t| t.get("version"))
-            .and_then(toml::Value::as_str)
-            .map(ToString::to_string),
-        description: pkg
-            .and_then(|t| t.get("description"))
-            .and_then(toml::Value::as_str)
-            .map(ToString::to_string),
-        homepage: pkg
-            .and_then(|t| t.get("homepage"))
-            .and_then(toml::Value::as_str)
-            .map(ToString::to_string),
+        version: resolve_pkg_string_field(pkg, "version", &mut workspace_pkg_cache, cargo_toml_path),
+        description: resolve_pkg_string_field(
+            pkg,
+            "description",
+            &mut workspace_pkg_cache,
+            cargo_toml_path,
+        ),
+        homepage: resolve_pkg_string_field(
+            pkg,
+            "homepage",
+            &mut workspace_pkg_cache,
+            cargo_toml_path,
+        ),
     }
+}
+
+fn resolve_pkg_string_field(
+    pkg: Option<&toml::map::Map<String, toml::Value>>,
+    field: &str,
+    workspace_pkg: &mut Option<Option<toml::map::Map<String, toml::Value>>>,
+    cargo_toml_path: &Path,
+) -> Option<String> {
+    let val = pkg?.get(field)?;
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    let inherits_workspace = val
+        .as_table()
+        .and_then(|t| t.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if !inherits_workspace {
+        return None;
+    }
+    let ws_pkg = workspace_pkg
+        .get_or_insert_with(|| find_workspace_package_table(cargo_toml_path))
+        .as_ref()?;
+    ws_pkg
+        .get(field)
+        .and_then(toml::Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn find_workspace_package_table(
+    cargo_toml_path: &Path,
+) -> Option<toml::map::Map<String, toml::Value>> {
+    let start = cargo_toml_path.parent()?;
+    for ancestor in start.ancestors() {
+        let candidate = ancestor.join("Cargo.toml");
+        let Ok(raw) = fs::read_to_string(&candidate) else {
+            continue;
+        };
+        let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+            continue;
+        };
+        if let Some(ws) = doc.get("workspace").and_then(toml::Value::as_table) {
+            return ws
+                .get("package")
+                .and_then(toml::Value::as_table)
+                .cloned();
+        }
+    }
+    None
 }
 
 fn resolve_cargo_target_dir(project_dir: &Path) -> PathBuf {
@@ -454,20 +495,10 @@ fn merge_installed_package_metadata(
     Ok(())
 }
 
-fn resolve_abs_path(path: &Path) -> Result<PathBuf> {
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    if let Ok(canon) = fs::canonicalize(path) {
-        return Ok(canon);
-    }
-    let cwd = std::env::current_dir().context("failed to read current working directory")?;
-    Ok(cwd.join(path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use draki_bundler::{BundlerError, UpdateManifest};
     use tempfile::TempDir;
 
     #[test]
@@ -544,10 +575,10 @@ description = "Cross-platform notes"
         assert!(wasm_plan.plan.emit_updater_manifest);
 
         // Incompatible bundle format fails BEFORE compile.
-        let bad = resolve_bundle_execution(&BundleCliArgs {
+        let bad_err = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
             target: Some("x86_64-unknown-linux-gnu".to_string()),
-            bundles: Some(vec!["dmg".to_string()]),
+            bundles: Some(vec![BundleFormat::Dmg]),
             runner: CliBuildRunner::Auto,
             out_dir: None,
             binary: None,
@@ -556,14 +587,21 @@ description = "Cross-platform notes"
             no_sign: true,
             updater: false,
             dry_run: true,
-        });
-        assert!(bad.is_err(), "dmg on linux target must be rejected upfront");
+        })
+        .expect_err("dmg on linux target must be rejected upfront");
+        assert!(matches!(
+            bad_err.downcast_ref::<BundlerError>(),
+            Some(BundlerError::IncompatibleBundleFormat {
+                format: BundleFormat::Dmg,
+                target: TargetPlatform::Linux,
+            })
+        ));
 
         // End-to-end execution with `--binary` for macOS `.app` verifies merged plugin Info.plist.
         cmd_bundle(&BundleCliArgs {
             config: project.join("draki.json"),
             target: Some("aarch64-apple-darwin".to_string()),
-            bundles: Some(vec!["app".to_string()]),
+            bundles: Some(vec![BundleFormat::App]),
             runner: CliBuildRunner::Auto,
             out_dir: Some(out_dir.clone()),
             binary: Some(fake_bin),
@@ -578,13 +616,118 @@ description = "Cross-platform notes"
         let plist_path = out_dir.join("macos/My Notes.app/Contents/Info.plist");
         let plist_val = plist::Value::from_file(&plist_path).expect("parse generated Info.plist");
         let dict = plist_val.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("CFBundleIdentifier")
+                .and_then(plist::Value::as_string),
+            Some("dev.draki.mynotes")
+        );
+        assert_eq!(
+            dict.get("CFBundleShortVersionString")
+                .and_then(plist::Value::as_string),
+            Some("2.1.0")
+        );
         assert!(
             dict.get("NSScreenCaptureUsageDescription")
                 .and_then(plist::Value::as_string)
                 .is_some_and(|s| s.contains("My Notes")),
             "screenshot plugin must inject NSScreenCaptureUsageDescription into Info.plist"
         );
-        assert!(out_dir.join("update-manifest.json").is_file());
+        let url_types = dict
+            .get("CFBundleURLTypes")
+            .and_then(plist::Value::as_array)
+            .expect("CFBundleURLTypes must be present");
+        let url_dict = url_types[0]
+            .as_dictionary()
+            .expect("CFBundleURLTypes entry must be a dictionary");
+        assert_eq!(
+            url_dict
+                .get("CFBundleURLName")
+                .and_then(plist::Value::as_string),
+            Some("dev.draki.mynotes")
+        );
+        let schemes: Vec<&str> = url_dict
+            .get("CFBundleURLSchemes")
+            .and_then(plist::Value::as_array)
+            .expect("CFBundleURLSchemes array")
+            .iter()
+            .filter_map(plist::Value::as_string)
+            .collect();
+        assert_eq!(schemes, vec!["mynotes"]);
+
+        let manifest_raw = fs::read_to_string(out_dir.join("update-manifest.json"))
+            .expect("read update-manifest.json");
+        let manifest: UpdateManifest =
+            serde_json::from_str(&manifest_raw).expect("parse update-manifest.json");
+        assert_eq!(manifest.version, "2.1.0");
+        assert_eq!(manifest.product_name, "My Notes");
+        assert_eq!(manifest.identifier, "dev.draki.mynotes");
+        assert_eq!(manifest.target, "aarch64-apple-darwin");
+        assert_eq!(manifest.platform, TargetPlatform::Macos);
+        assert_eq!(manifest.artifacts.len(), 1);
+        assert_eq!(manifest.artifacts[0].format, BundleFormat::App);
+        assert_eq!(manifest.artifacts[0].kind, "directory");
+        assert_eq!(manifest.artifacts[0].sha256.len(), 64);
+    }
+
+    #[test]
+    fn inherits_workspace_package_version_description_and_homepage() {
+        let tmp = TempDir::new().expect("temp dir");
+        let ws_root = tmp.path().join("workspace");
+        let app_dir = ws_root.join("apps/demo");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        fs::write(
+            ws_root.join("Cargo.toml"),
+            r#"[workspace]
+members = ["apps/demo"]
+
+[workspace.package]
+version = "3.7.1"
+description = "Inherited workspace description"
+homepage = "https://workspace.draki.dev"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            app_dir.join("Cargo.toml"),
+            r#"[package]
+name = "demo-ws-app"
+version.workspace = true
+description.workspace = true
+homepage.workspace = true
+edition = "2024"
+"#,
+        )
+        .unwrap();
+
+        fs::write(app_dir.join("draki.json"), r#"{"engine": "iced"}"#).unwrap();
+
+        let resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: app_dir.join("draki.json"),
+            target: Some("wasm".to_string()),
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("workspace-inherited Cargo.toml should resolve cleanly");
+
+        assert_eq!(resolved.binary_name, "demo-ws-app");
+        assert_eq!(resolved.bundle_config.version.as_deref(), Some("3.7.1"));
+        assert_eq!(
+            resolved.bundle_config.description.as_deref(),
+            Some("Inherited workspace description")
+        );
+        assert_eq!(
+            resolved.bundle_config.homepage.as_deref(),
+            Some("https://workspace.draki.dev")
+        );
     }
 
     #[test]
@@ -615,7 +758,7 @@ description = "Cross-platform notes"
         let err = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
             target: Some("wasm".to_string()),
-            bundles: Some(vec!["wasm".to_string()]),
+            bundles: Some(vec![BundleFormat::Wasm]),
             runner: CliBuildRunner::Auto,
             out_dir: None,
             binary: None,
@@ -627,6 +770,13 @@ description = "Cross-platform notes"
         })
         .expect_err("desktop-only package must block wasm bundle");
 
-        assert!(err.to_string().contains("does not include `wasm`"));
+        assert!(matches!(
+            err.downcast_ref::<crate::manifest::ManifestError>(),
+            Some(crate::manifest::ManifestError::IncompatibleTarget {
+                package,
+                target: TargetPlatform::Wasm,
+                ..
+            }) if package == "@draki/plugin-screenshot"
+        ));
     }
 }

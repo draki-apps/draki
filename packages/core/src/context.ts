@@ -40,7 +40,9 @@ export interface EvalAmbientContext {
   localStates: LocalStateCollector;
 }
 
-const contextStack: EvalAmbientContext[] = [];
+const EVAL_CONTEXT_STACK_KEY = Symbol.for("draki.evalContextStack");
+const evalGlobalStore = globalThis as Record<symbol, EvalAmbientContext[] | undefined>;
+const contextStack: EvalAmbientContext[] = (evalGlobalStore[EVAL_CONTEXT_STACK_KEY] ??= []);
 
 export function runWithEvalContext<T>(
   options: { allowedParams?: readonly string[] },

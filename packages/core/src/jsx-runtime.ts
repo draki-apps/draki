@@ -25,7 +25,8 @@ export interface JsxDevSource {
   columnNumber?: number;
 }
 
-type ComponentFn = ((props: Record<string, unknown>) => unknown) & {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type ComponentFn = ((props: any) => unknown) & {
   [DRAKI_PRIMITIVE_SYMBOL]?: PrimitiveSpec;
   displayName?: string;
 };
@@ -137,7 +138,7 @@ function parseV8StackLine(line: string): IrSourceLocation | undefined {
 
   const file = normalizeFilePath(match[1]!);
   if (isInternalRuntimeFrame(file)) return undefined;
-  if (!/\.tsx?$/i.test(file)) return undefined;
+  if (!/\.(?:tsx?|mdx)$/i.test(file)) return undefined;
 
   const lineNum = Number(match[2]);
   const colNum = Number(match[3]);

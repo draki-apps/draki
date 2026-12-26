@@ -1,10 +1,10 @@
 import {
-  Motion,
   localLottie,
   useTheme,
   useUiState,
   useWindowTitle,
-  } from "@draki/core";
+} from "@draki/core";
+import { Motion, springs } from "@draki/motion";
 import {
   Column,
   Container,
@@ -91,11 +91,11 @@ export default function SettingsPage() {
   return (
     <ScrollArea class="w-full h-full">
       <Motion
-        initial={{ y: 10, scale: 0.99 }}
-        animate={{ y: 0, scale: 1 }}
-        transition={{ duration: 0.25, ease: "easeOut" }}
+        initial={{ y: 10, scale: 0.99, opacity: 0 }}
+        animate={{ y: 0, scale: 1, opacity: 1 }}
+        transition={springs.smooth}
       >
-        <Column class="w-full max-w-4xl p-6 gap-5">
+        <Column class="w-full max-w-4xl px-6 pt-9 pb-6 gap-5">
           {/* Top Breadcrumb & Reset Header */}
           <Row class="w-full gap-4 items-center flex-wrap">
             <Column class="gap-1">
@@ -105,7 +105,7 @@ export default function SettingsPage() {
                 <BreadcrumbItem current>Settings</BreadcrumbItem>
               </Breadcrumb>
               <Text
-                font={geist}
+                style={{ fontFamily: geist }}
                 class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
               >
                 Studio Configuration
@@ -124,7 +124,7 @@ export default function SettingsPage() {
               >
                 <Row class="gap-1.5 items-center">
                   <PiArrowCounterClockwise className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />
-                  <Text font={geist} class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]">
+                  <Text style={{ fontFamily: geist }} class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]">
                     Reset Defaults
                   </Text>
                 </Row>
@@ -163,7 +163,7 @@ export default function SettingsPage() {
                       className={THEME_OPTION_ICON_CLS}
                     />
                     <Text
-                      font={geist}
+                      style={{ fontFamily: geist }}
                       data-active={theme.isLight}
                       class={THEME_OPTION_TEXT_CLS}
                     >
@@ -185,7 +185,7 @@ export default function SettingsPage() {
                       className={THEME_OPTION_ICON_CLS}
                     />
                     <Text
-                      font={geist}
+                      style={{ fontFamily: geist }}
                       data-active={theme.isDark}
                       class={THEME_OPTION_TEXT_CLS}
                     >
@@ -207,7 +207,7 @@ export default function SettingsPage() {
                       className={THEME_OPTION_ICON_CLS}
                     />
                     <Text
-                      font={geist}
+                      style={{ fontFamily: geist }}
                       data-active={theme.isSystem}
                       class={THEME_OPTION_TEXT_CLS}
                     >
@@ -219,7 +219,7 @@ export default function SettingsPage() {
                 <Spacer />
 
                 <Text
-                  font={geistMono}
+                  style={{ fontFamily: geistMono }}
                   class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                 >
                   theme.current = {theme.current}
@@ -295,13 +295,13 @@ export default function SettingsPage() {
                   <Container class="w-full p-3 rounded-lg bg-zinc-50 border border-zinc-200 dark:bg-zinc-950 dark:border-zinc-800">
                     <Column class="w-full gap-1">
                       <Text
-                        font={geist}
+                        style={{ fontFamily: geist }}
                         class="text-xs font-semibold text-[#005cd4] dark:text-[#66b1ff]"
                       >
                         Geist · UI Sans
                       </Text>
                       <Text
-                        font={geist}
+                        style={{ fontFamily: geist }}
                         class="text-sm text-[#0d0e10] dark:text-[#f2f3f5]"
                       >
                         Zero-copy Markdown editing with crisp native UI
@@ -313,13 +313,13 @@ export default function SettingsPage() {
                   <Container class="w-full p-3 rounded-lg bg-zinc-50 border border-zinc-200 dark:bg-zinc-950 dark:border-zinc-800">
                     <Column class="w-full gap-1">
                       <Text
-                        font={serif}
+                        style={{ fontFamily: serif }}
                         class="text-xs font-bold text-amber-700 dark:text-amber-300"
                       >
                         Playfair Display · Editorial Serif
                       </Text>
                       <Text
-                        font={serif}
+                        style={{ fontFamily: serif }}
                         class="text-sm italic text-zinc-800 dark:text-zinc-200"
                       >
                         Long-form literary cadence for distraction-free reading.
@@ -330,13 +330,13 @@ export default function SettingsPage() {
                   <Container class="w-full p-3 rounded-lg bg-zinc-50 border border-zinc-200 dark:bg-zinc-950 dark:border-zinc-800">
                     <Column class="w-full gap-1">
                       <Text
-                        font={geistMono}
+                        style={{ fontFamily: geistMono }}
                         class="text-xs font-bold text-[#27a453] dark:text-[#45b164]"
                       >
                         Geist Mono · Code Buffer
                       </Text>
                       <Text
-                        font={geistMono}
+                        style={{ fontFamily: geistMono }}
                         class="text-xs text-[#0d0e10] dark:text-[#f2f3f5]"
                       >
                         fn parse(md: &amp;str) -&gt; Vec&lt;Item&gt;
@@ -398,7 +398,7 @@ export default function SettingsPage() {
                   <Label>Live Interactive Rust Preview (document_buffer.rs)</Label>
                   <Spacer />
                   <Text
-                    font={geistMono}
+                    style={{ fontFamily: geistMono }}
                     class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                   >
                     syntect · {model.hl_theme}
@@ -409,10 +409,7 @@ export default function SettingsPage() {
                     initialValue={SAMPLE_CODE}
                     highlight="rs"
                     highlightTheme={model.hl_theme}
-                    font={geistMono}
-                    size={13}
-                    height={150}
-                    padding={12}
+                    style={{ fontFamily: geistMono, fontSize: 13, height: 150, padding: 12 }}
                   />
                 </Container>
               </Column>
@@ -540,8 +537,7 @@ export default function SettingsPage() {
                   <Row class="gap-4 items-center">
                     <Lottie
                       src={checkSuccessLottie}
-                      width={72}
-                      height={72}
+                      style={{ width: 72, height: 72 }}
                       loop
                       speed={1}
                       playing={lottiePlaying}
@@ -551,7 +547,7 @@ export default function SettingsPage() {
                         check-success.json
                       </Text>
                       <Text
-                        font={geistMono}
+                        style={{ fontFamily: geistMono }}
                         class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                       >
                         Scale easing + Trim Paths stroke draw + halo pulse
@@ -564,8 +560,7 @@ export default function SettingsPage() {
                   <Row class="gap-4 items-center">
                     <Lottie
                       src={pulseLoaderLottie}
-                      width={72}
-                      height={72}
+                      style={{ width: 72, height: 72 }}
                       loop
                       speed={1}
                       playing={lottiePlaying}
@@ -575,7 +570,7 @@ export default function SettingsPage() {
                         pulse-loader.json
                       </Text>
                       <Text
-                        font={geistMono}
+                        style={{ fontFamily: geistMono }}
                         class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                       >
                         Rotating orbit arc + animated Trim Paths + pulse dot

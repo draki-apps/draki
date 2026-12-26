@@ -114,7 +114,7 @@ export function notify(title: StrInput, body?: StrInput): LocalActionBinding {
  */
 export const dialog = {
   openFile(targetSetter: StringSetter): LocalActionBinding {
-    return pluginEffect("dialog", "open_file", [], targetSetter);
+    return pluginEffect("dialog", "pick_file", [], targetSetter);
   },
   saveFile(targetSetter: StringSetter): LocalActionBinding {
     return pluginEffect("dialog", "save_file", [], targetSetter);

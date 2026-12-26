@@ -1,19 +1,10 @@
 import {
   INTERACTIVE_STYLE_PROPS,
   definePrimitive,
-  type Alignment,
   type BaseStyleSugarProps,
   type BoolInput,
   type EventHandler,
-  type FontStyle,
-  type FontWeight,
-  type GradientInput,
-  type InteractiveStyleProps,
-  type LengthInput,
   type NumInput,
-  type PaddingInput,
-  type RadiusInput,
-  type ShadowInput,
   type StrInput,
 } from "@draki/core";
 
@@ -43,24 +34,6 @@ const COMMON_SURFACE_PROPS = [
 export interface GpuiGlassProps extends BaseStyleSugarProps {
   /** Glass surface preset ("chrome" | "sidebar" | "capsule" | "sheet" | "elevated"). */
   variant?: "chrome" | "sidebar" | "capsule" | "sheet" | "elevated";
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  maxWidth?: number;
-  maxHeight?: number;
-  spacing?: number;
-  alignX?: Alignment;
-  alignY?: Alignment;
-  bg?: string;
-  gradient?: GradientInput;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  shadow?: ShadowInput;
-  clip?: boolean;
-  opacity?: number;
 }
 
 /** GPUI frosted Liquid Glass surface container with translucent tint, highlight rim, and soft elevation. */
@@ -73,24 +46,6 @@ export const GpuiGlass = definePrimitive<GpuiGlassProps>({
 
 export interface GpuiSurfaceProps extends BaseStyleSugarProps {
   variant?: "canvas" | "elevated" | "subtle" | "bordered";
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  maxWidth?: number;
-  maxHeight?: number;
-  spacing?: number;
-  alignX?: Alignment;
-  alignY?: Alignment;
-  bg?: string;
-  gradient?: GradientInput;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  shadow?: ShadowInput;
-  clip?: boolean;
-  opacity?: number;
 }
 
 /** Semantic GPUI surface container for content layers (Typora canvas, inspector cards, panels). */
@@ -103,17 +58,6 @@ export const GpuiSurface = definePrimitive<GpuiSurfaceProps>({
 export interface GpuiSidebarProps extends BaseStyleSugarProps {
   side?: "left" | "right";
   collapsed?: BoolInput;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  spacing?: number;
-  bg?: string;
-  color?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  shadow?: ShadowInput;
-  clip?: boolean;
 }
 
 /** Native GPUI sidebar panel with glass vibrancy defaults and edge border. */
@@ -126,15 +70,6 @@ export const GpuiSidebar = definePrimitive<GpuiSidebarProps>({
 export interface GpuiTabBarProps extends BaseStyleSugarProps {
   id?: string;
   variant?: "pill" | "segmented" | "underline" | "outline";
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  spacing?: number;
-  bg?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  shadow?: ShadowInput;
 }
 
 /** Native GPUI segmented / pill tab bar container. */
@@ -148,20 +83,6 @@ export interface GpuiTabProps extends BaseStyleSugarProps {
   label?: StrInput;
   disabled?: BoolInput;
   onClick?: EventHandler;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  bg?: string;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  shadow?: ShadowInput;
-  size?: number;
-  weight?: FontWeight;
-  hover?: InteractiveStyleProps;
-  active?: InteractiveStyleProps;
 }
 
 /** Interactive tab item for `<GpuiTabBar>` with `data-[active]:` and hover styling. */
@@ -186,14 +107,13 @@ export interface GpuiResizableProps extends BaseStyleSugarProps {
   axis?: "horizontal" | "vertical";
   ratio?: number;
   spacing?: number;
-  width?: LengthInput;
-  height?: LengthInput;
 }
 
 /** Native `gpui_component::h_resizable` / `v_resizable` split panel group. */
 export const GpuiResizable = definePrimitive<GpuiResizableProps>({
   tag: "GpuiResizable",
   allowedProps: new Set(["id", "axis", "ratio", "spacing", "width", "height"]),
+  semanticProps: new Set(["spacing"]),
 });
 
 export interface GpuiInputProps extends BaseStyleSugarProps {
@@ -208,19 +128,6 @@ export interface GpuiInputProps extends BaseStyleSugarProps {
   appearance?: boolean;
   bordered?: boolean;
   cleanable?: boolean;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  size?: number;
-  bg?: string;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  fontFamily?: string;
-  fontStyle?: FontStyle;
-  weight?: FontWeight;
 }
 
 /** Native `gpui_component::input::Input` single-line text field. */
@@ -262,24 +169,6 @@ export interface GpuiButtonProps extends BaseStyleSugarProps {
   disabled?: BoolInput;
   compact?: boolean;
   outline?: boolean;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  bg?: string;
-  gradient?: GradientInput;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  shadow?: ShadowInput;
-  size?: number;
-  weight?: FontWeight;
-  fontFamily?: string;
-  fontStyle?: FontStyle;
-  hover?: InteractiveStyleProps;
-  active?: InteractiveStyleProps;
-  disabledStyle?: InteractiveStyleProps;
 }
 
 /** GPUI-native interactive button backed by `gpui_component::button::Button` or custom glass div. */
@@ -307,15 +196,6 @@ export interface GpuiBadgeProps extends BaseStyleSugarProps {
   variant?: "default" | "glass" | "accent" | "success" | "warning" | "destructive" | "outline";
   count?: NumInput;
   dot?: boolean;
-  padding?: PaddingInput;
-  bg?: string;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  size?: number;
-  weight?: FontWeight;
 }
 
 /** Compact pill badge for status indicators, tags, and counters in GPUI. */
@@ -340,9 +220,6 @@ export interface GpuiSwitchProps extends BaseStyleSugarProps {
   checked: BoolInput;
   onToggle?: EventHandler;
   disabled?: BoolInput;
-  bg?: string;
-  color?: string;
-  width?: LengthInput;
 }
 
 /** Native `gpui_component::switch::Switch` toggle control. */
@@ -368,15 +245,6 @@ export interface GpuiMarkdownProps extends BaseStyleSugarProps {
   /** Optional `useMarkdown()` state binding. */
   items?: unknown;
   selectable?: boolean;
-  size?: number;
-  textSize?: number;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  maxWidth?: number;
-  bg?: string;
-  color?: string;
-  textColor?: string;
 }
 
 /** Native `gpui_component::text::TextView::markdown` rich Markdown viewer. */

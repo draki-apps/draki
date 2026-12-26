@@ -74,18 +74,8 @@ export function clearRegisteredFonts(): void {
 }
 
 export function encodeFontClassName(family: string): string {
-  const encoded = encodeURIComponent(family).replace(/%20/g, "_");
-  return `draki-font-[${encoded}]`;
-}
-
-export function decodeFontClassName(token: string): string | null {
-  const match = /^draki-font-\[([^\]]+)\]$/.exec(token);
-  if (!match) return null;
-  try {
-    return decodeURIComponent(match[1]!.replace(/_/g, "%20"));
-  } catch {
-    return null;
-  }
+  const escaped = family.trim().replace(/'/g, "\\'").replace(/\s+/g, "_");
+  return `font-['${escaped}']`;
 }
 
 /**

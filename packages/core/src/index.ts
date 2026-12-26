@@ -56,6 +56,7 @@ export {
   type TransitionKind,
   type DrakiChild,
   type DrakiConfig,
+  type DrakiMdxConfig,
   type DrakiTarget,
 } from "./types.ts";
 
@@ -195,6 +196,8 @@ export {
   MouseArea,
   PaneGrid,
   QrCode,
+  RichText,
+  Span,
   Table,
   TextEditor,
   Tooltip,
@@ -208,6 +211,8 @@ export {
   type PaneDef,
   type PaneGridProps,
   type QrCodeProps,
+  type RichTextProps,
+  type SpanProps,
   type TableColumnDef,
   type TableProps,
   type TextEditorProps,

@@ -7,7 +7,8 @@ repository.workspace = true
 
 [dependencies]
 ar = "0.9"
-aws-lc-rs = "1"
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
+derive_more = { version = "2", features = ["display"] }
 draki-runtime = { path = "../draki-runtime" }
 flate2 = "1"
 fstool = { version = "0.6", default-features = false, features = ["hfs-plus"] }

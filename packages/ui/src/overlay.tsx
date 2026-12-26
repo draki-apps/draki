@@ -1,10 +1,11 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
 import {
-  Motion,
   type BoolInput,
   type StrInput,
-  type DrakiChild } from "@draki/core";
+  type DrakiChild,
+} from "@draki/core";
+import { Motion, springs } from "@draki/motion";
 import {
   Column,
   Container,
@@ -48,9 +49,9 @@ export function Dialog({
       )}
     >
       <Motion
-        initial={{ y: 8, scale: 0.97 }}
-        animate={{ y: 0, scale: 1 }}
-        transition={{ duration: 0.2, ease: "easeOut" }}
+        initial={{ y: 8, scale: 0.97, opacity: 0 }}
+        animate={{ y: 0, scale: 1, opacity: 1 }}
+        transition={springs.modal}
       >
         <Column class="w-full gap-4">
           <Column class="w-full gap-1">

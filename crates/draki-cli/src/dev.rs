@@ -37,7 +37,7 @@ pub fn is_watched_source_path(path: &Path) -> bool {
     };
     if !matches!(
         ext.to_ascii_lowercase().as_str(),
-        "tsx" | "ts" | "rs" | "css" | "json"
+        "tsx" | "ts" | "mdx" | "rs" | "css" | "json"
     ) {
         return false;
     }
@@ -417,6 +417,7 @@ mod tests {
     fn is_watched_source_path_accepts_source_and_config_files() {
         for accepted in [
             "app/page.tsx",
+            "app/docs/page.mdx",
             "app/page.rs",
             "app/layout.tsx",
             "app/components/Button.ts",

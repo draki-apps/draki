@@ -1,0 +1,480 @@
+import type { Alignment, FontWeight, IrGradientStop, IrValue } from "../types.ts";
+import { parseCssColor, splitTopLevelCommas } from "./color.ts";
+
+const ROOT_FONT_SIZE_PX = 16;
+
+const CSS_FONT_WEIGHT_MAP: Record<string, FontWeight> = {
+  "100": "thin",
+  thin: "thin",
+  "200": "extralight",
+  extralight: "extralight",
+  "300": "light",
+  light: "light",
+  "400": "normal",
+  normal: "normal",
+  "500": "medium",
+  medium: "medium",
+  "600": "semibold",
+  semibold: "semibold",
+  "700": "bold",
+  bold: "bold",
+  "800": "extrabold",
+  extrabold: "extrabold",
+  "900": "black",
+  black: "black",
+};
+
+const GRADIENT_DIR_ANGLES: Record<string, number> = {
+  "to top": 0,
+  "to top right": 45,
+  "to right top": 45,
+  "to right": 90,
+  "to bottom right": 135,
+  "to right bottom": 135,
+  "to bottom": 180,
+  "to bottom left": 225,
+  "to left bottom": 225,
+  "to left": 270,
+  "to top left": 315,
+  "to left top": 315,
+};
+
+function findMatchingParen(s: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < s.length; i++) {
+    if (s[i] === "(") depth++;
+    else if (s[i] === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Recursively resolves `var(--name)` and `var(--name, fallback)` against local and theme vars.
+ * Treats the CSS guaranteed-invalid value `"initial"` as unset so fallbacks trigger correctly.
+ */
+export function resolveCssVars(
+  raw: string,
+  localVars: ReadonlyMap<string, string>,
+  themeVars: ReadonlyMap<string, string>,
+  depth = 0,
+): string {
+  if (depth > 16 || !raw.includes("var(")) return raw;
+
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const idx = raw.indexOf("var(", i);
+    if (idx === -1) {
+      out += raw.slice(i);
+      break;
+    }
+    out += raw.slice(i, idx);
+    const closeIdx = findMatchingParen(raw, idx + 3);
+    if (closeIdx === -1) {
+      out += raw.slice(idx);
+      break;
+    }
+
+    const inner = raw.slice(idx + 4, closeIdx);
+    const commaParts = splitTopLevelCommas(inner);
+    const varName = commaParts[0]?.trim() ?? "";
+    const fallback = commaParts.length > 1 ? commaParts.slice(1).join(", ").trim() : undefined;
+
+    const lookedUp = localVars.get(varName) ?? themeVars.get(varName);
+    const resolvedVal =
+      lookedUp !== undefined && lookedUp.trim() !== "" && lookedUp.trim() !== "initial"
+        ? resolveCssVars(lookedUp, localVars, themeVars, depth + 1)
+        : fallback !== undefined
+          ? resolveCssVars(fallback, localVars, themeVars, depth + 1)
+          : "";
+
+    out += resolvedVal;
+    i = closeIdx + 1;
+  }
+
+  return out;
+}
+
+/** Collects all `--custom-prop` names directly referenced via `var(--...)` in `raw`. */
+export function collectReferencedCssVars(raw: string): Set<string> {
+  const vars = new Set<string>();
+  const re = /var\(\s*(--[a-zA-Z0-9_-]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    vars.add(m[1]!);
+  }
+  return vars;
+}
+
+interface CalcValue {
+  value: number;
+  unit: "none" | "px" | "%";
+}
+
+function evalCalcExpr(expr: string): CalcValue | null {
+  let pos = 0;
+  const s = expr.trim();
+
+  const skipWs = () => {
+    while (pos < s.length && /\s/.test(s[pos]!)) pos++;
+  };
+
+  const parseAtom = (): CalcValue | null => {
+    skipWs();
+    if (pos >= s.length) return null;
+    if (s[pos] === "(") {
+      pos++;
+      const inner = parseAddSub();
+      skipWs();
+      if (s[pos] !== ")") return null;
+      pos++;
+      return inner;
+    }
+    if (s.startsWith("infinity", pos)) {
+      pos += 8;
+      return { value: 9999, unit: "none" };
+    }
+    const numMatch = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/i.exec(s.slice(pos));
+    if (!numMatch) return null;
+    const num = Number(numMatch[0]);
+    if (!Number.isFinite(num)) return null;
+    pos += numMatch[0].length;
+
+    const unitMatch = /^(px|rem|em|%)/i.exec(s.slice(pos));
+    if (!unitMatch) return { value: num, unit: "none" };
+    const u = unitMatch[1]!.toLowerCase();
+    pos += u.length;
+    if (u === "px") return { value: num, unit: "px" };
+    if (u === "rem" || u === "em") return { value: num * ROOT_FONT_SIZE_PX, unit: "px" };
+    if (u === "%") return { value: num, unit: "%" };
+    return null;
+  };
+
+  const parseMulDiv = (): CalcValue | null => {
+    let left = parseAtom();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const op = s[pos];
+      if (op !== "*" && op !== "/") break;
+      pos++;
+      const right = parseAtom();
+      if (!right) return null;
+      if (op === "*") {
+        const unit = left.unit !== "none" ? left.unit : right.unit;
+        left = { value: left.value * right.value, unit };
+      } else {
+        if (right.value === 0) return null;
+        const unit = left.unit === right.unit ? "none" : left.unit;
+        left = { value: left.value / right.value, unit };
+      }
+    }
+    return left;
+  };
+
+  const parseAddSub = (): CalcValue | null => {
+    let left = parseMulDiv();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const op = s[pos];
+      if (op !== "+" && op !== "-") break;
+      pos++;
+      const right = parseMulDiv();
+      if (!right) return null;
+      const unit = left.unit !== "none" ? left.unit : right.unit;
+      left = { value: op === "+" ? left.value + right.value : left.value - right.value, unit };
+    }
+    return left;
+  };
+
+  const res = parseAddSub();
+  skipWs();
+  if (!res || pos !== s.length) return null;
+  return res;
+}
+
+/** Evaluates a CSS numeric expression (including `calc(...)`, `rem`, `px`, `%`, `infinity`). */
+export function evaluateCssNumeric(raw: string): CalcValue | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.startsWith("calc(") && findMatchingParen(trimmed, 4) === trimmed.length - 1) {
+    return evalCalcExpr(trimmed.slice(5, -1));
+  }
+  return evalCalcExpr(trimmed);
+}
+
+/** Parses a CSS pixel/rem/calc dimension into a finite logical pixel number. */
+export function parseCssPx(raw: string): number | null {
+  const res = evaluateCssNumeric(raw);
+  if (!res) return null;
+  if (res.unit === "%") return null;
+  if (res.value >= 9999) return 9999;
+  return Number(res.value.toFixed(4));
+}
+
+/** Parses a CSS length value into Draki canonical `length` IR. */
+export function parseCssLength(raw: string): Extract<IrValue, { kind: "length" }> | null {
+  const s = raw.trim().toLowerCase();
+  if (s === "100%" || s === "100vw" || s === "100vh" || s === "100dvw" || s === "100dvh") {
+    return { kind: "length", mode: "fill" };
+  }
+  if (s === "auto" || s === "fit-content" || s === "max-content" || s === "min-content") {
+    return { kind: "length", mode: "shrink" };
+  }
+
+  // Exact fraction expression from Tailwind v4 `w-1/3` -> `calc(1 / 3 * 100%)`
+  const fracCalc = /^calc\(\s*(\d+)\s*\/\s*(\d+)\s*\*\s*100%\s*\)$/.exec(s);
+  if (fracCalc) {
+    const num = Number(fracCalc[1]);
+    if (num >= 1 && num <= 65535) {
+      return { kind: "length", mode: "portion", value: num };
+    }
+  }
+
+  const evald = evaluateCssNumeric(s);
+  if (!evald) return null;
+  if (evald.unit === "%") {
+    if (Math.abs(evald.value - 100) < 0.01) return { kind: "length", mode: "fill" };
+    const portion = Math.max(1, Math.min(65535, Math.round(evald.value)));
+    return { kind: "length", mode: "portion", value: portion };
+  }
+  return { kind: "length", mode: "fixed", value: Number(evald.value.toFixed(4)) };
+}
+
+export function parseCssDurationMs(raw: string): number | null {
+  const s = raw.trim().toLowerCase();
+  if (s.endsWith("ms")) {
+    const n = Number(s.slice(0, -2));
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  if (s.endsWith("s")) {
+    const n = Number(s.slice(0, -1));
+    return Number.isFinite(n) && n >= 0 ? Math.round(n * 1000) : null;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+export function parseCssOpacity(raw: string): number | null {
+  const s = raw.trim();
+  if (s.endsWith("%")) {
+    const n = Number(s.slice(0, -1));
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? Number((n / 100).toFixed(4)) : null;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 0 && n <= 1 ? Number(n.toFixed(4)) : null;
+}
+
+export function parseCssFontWeight(raw: string): FontWeight | null {
+  const key = raw.trim().toLowerCase();
+  return CSS_FONT_WEIGHT_MAP[key] ?? null;
+}
+
+export function parseCssAlignment(raw: string): Alignment | null {
+  const s = raw.trim().toLowerCase();
+  if (s === "start" || s === "flex-start" || s === "left" || s === "top") return "start";
+  if (s === "center") return "center";
+  if (s === "end" || s === "flex-end" || s === "right" || s === "bottom") return "end";
+  return null;
+}
+
+export function parseCssTransitionTiming(raw: string): "linear" | "in" | "out" | "in-out" | null {
+  const s = raw.trim().toLowerCase().replace(/\s+/g, "");
+  if (s === "linear") return "linear";
+  if (s === "ease-in" || s === "cubic-bezier(0.4,0,1,1)" || s === "cubic-bezier(.4,0,1,1)") return "in";
+  if (s === "ease-out" || s === "cubic-bezier(0,0,0.2,1)" || s === "cubic-bezier(0,0,.2,1)") return "out";
+  if (
+    s === "ease" ||
+    s === "ease-in-out" ||
+    s === "cubic-bezier(0.4,0,0.2,1)" ||
+    s === "cubic-bezier(.4,0,.2,1)"
+  ) {
+    return "in-out";
+  }
+  return null;
+}
+
+export function parseCssAnimationKind(raw: string): "none" | "spin" | "pulse" | "bounce" | null {
+  const s = raw.trim().toLowerCase();
+  if (s === "none") return "none";
+  const first = s.split(/\s+/)[0];
+  if (first === "spin" || first === "pulse" || first === "bounce") return first;
+  return null;
+}
+
+function splitTopLevelTokens(input: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === "(") {
+      if (start === -1) start = i;
+      depth++;
+    } else if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && /\s/.test(ch)) {
+      if (start !== -1) {
+        out.push(input.slice(start, i));
+        start = -1;
+      }
+    } else if (start === -1) {
+      start = i;
+    }
+  }
+  if (start !== -1) out.push(input.slice(start));
+  return out;
+}
+
+/**
+ * Parses a CSS `box-shadow` value (including multi-layer Tailwind v4 shadows)
+ * into a single canonical Draki `shadow` IR value (choosing the primary outer shadow).
+ */
+export function parseCssShadow(raw: string): Extract<IrValue, { kind: "shadow" }> | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.toLowerCase() === "none") {
+    return { kind: "shadow", r: 0, g: 0, b: 0, a: 0, offset_x: 0, offset_y: 0, blur_radius: 0 };
+  }
+
+  const layers = splitTopLevelCommas(trimmed);
+  let best: Extract<IrValue, { kind: "shadow" }> | null = null;
+  let sawExplicitZeroLayer = false;
+
+  for (const layer of layers) {
+    const tokens = splitTopLevelTokens(layer);
+    if (tokens.length === 0) continue;
+    if (tokens.some((t) => t.toLowerCase() === "inset")) continue;
+
+    const lengths: number[] = [];
+    let color: { r: number; g: number; b: number; a?: number } | null = null;
+
+    for (const tok of tokens) {
+      const parsedColor = parseCssColor(tok);
+      if (parsedColor) {
+        color = parsedColor;
+        continue;
+      }
+      const px = parseCssPx(tok);
+      if (px !== null) {
+        lengths.push(px);
+      }
+    }
+
+    if (lengths.length < 2) continue;
+    const offsetX = lengths[0]!;
+    const offsetY = lengths[1]!;
+    const blur = Math.max(0, lengths[2] ?? 0);
+    const col = color ?? { r: 0, g: 0, b: 0, a: 0.15 };
+    const a = col.a ?? 1;
+
+    // Skip Tailwind's placeholder zero layers (`0 0 #0000`).
+    if (offsetX === 0 && offsetY === 0 && blur === 0 && a === 0) {
+      sawExplicitZeroLayer = true;
+      continue;
+    }
+
+    const candidate: Extract<IrValue, { kind: "shadow" }> = {
+      kind: "shadow",
+      r: col.r,
+      g: col.g,
+      b: col.b,
+      a,
+      offset_x: offsetX,
+      offset_y: offsetY,
+      blur_radius: blur,
+    };
+
+    // Pick the primary (largest blur/offset) outer shadow layer.
+    if (
+      !best ||
+      candidate.blur_radius > best.blur_radius ||
+      (candidate.blur_radius === best.blur_radius && Math.abs(candidate.offset_y) > Math.abs(best.offset_y))
+    ) {
+      best = candidate;
+    }
+  }
+
+  if (best) return best;
+  if (sawExplicitZeroLayer) {
+    return { kind: "shadow", r: 0, g: 0, b: 0, a: 0, offset_x: 0, offset_y: 0, blur_radius: 0 };
+  }
+  return null;
+}
+
+/**
+ * Parses a CSS `linear-gradient(...)` value (including Tailwind v4's `in oklab`
+ * color-space modifier) into canonical Draki `gradient` IR.
+ */
+export function parseCssLinearGradient(raw: string): Extract<IrValue, { kind: "gradient" }> | null {
+  const s = raw.trim();
+  const match = /^linear-gradient\((.*)\)$/i.exec(s);
+  if (!match) return null;
+
+  const parts = splitTopLevelCommas(match[1]!).filter((p) => p.length > 0);
+  if (parts.length < 2) return null;
+
+  let angleDeg = 180; // CSS default for linear-gradient without direction is `to bottom` (180deg).
+  let stopStartIdx = 0;
+
+  const firstRaw = parts[0]!.trim();
+  // Strip optional CSS Color 4 interpolation clause (`in oklab`, `in srgb`, etc.)
+  const firstNoSpace = firstRaw.replace(/\bin\s+[a-z0-9-]+(?:\s+(?:shorter|longer|increasing|decreasing)\s+hue)?/gi, "").trim();
+
+  const lowerDir = firstNoSpace.toLowerCase();
+  if (lowerDir === "") {
+    stopStartIdx = 1;
+  } else if (lowerDir in GRADIENT_DIR_ANGLES) {
+    angleDeg = GRADIENT_DIR_ANGLES[lowerDir]!;
+    stopStartIdx = 1;
+  } else if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:deg|rad|turn|grad)$/i.test(lowerDir)) {
+    const val = Number.parseFloat(lowerDir);
+    if (lowerDir.endsWith("deg")) angleDeg = val;
+    else if (lowerDir.endsWith("rad")) angleDeg = (val * 180) / Math.PI;
+    else if (lowerDir.endsWith("turn")) angleDeg = val * 360;
+    else if (lowerDir.endsWith("grad")) angleDeg = val * 0.9;
+    stopStartIdx = 1;
+  }
+
+  const rawStops = parts.slice(stopStartIdx);
+  const parsedStops: Array<{ r: number; g: number; b: number; a?: number; offset?: number }> = [];
+
+  for (const stopSpec of rawStops) {
+    const tokens = splitTopLevelTokens(stopSpec);
+    if (tokens.length === 0) continue;
+    const color = parseCssColor(tokens[0]!);
+    if (!color) continue;
+    let offset: number | undefined;
+    if (tokens.length >= 2 && tokens[1]!.endsWith("%")) {
+      const pct = Number(tokens[1]!.slice(0, -1));
+      if (Number.isFinite(pct)) offset = Math.max(0, Math.min(1, pct / 100));
+    }
+    parsedStops.push({ ...color, ...(offset !== undefined ? { offset } : {}) });
+  }
+
+  // Filter out Tailwind's default transparent placeholder stops if real stops exist.
+  const validStops = parsedStops.filter((st, idx) => {
+    const isUnsetPlaceholder =
+      st.r === 0 && st.g === 0 && st.b === 0 && st.a === 0 && parsedStops.length >= 2;
+    if (!isUnsetPlaceholder) return true;
+    // Keep transparent only if all stops are transparent or it was explicitly paired with a single stop.
+    return parsedStops.every((other) => other.r === 0 && other.g === 0 && other.b === 0 && other.a === 0) || idx === parsedStops.length - 1;
+  });
+
+  const finalRaw = validStops.length >= 2 ? validStops : parsedStops;
+  if (finalRaw.length < 2) return null;
+
+  const stops: IrGradientStop[] = finalRaw.map((st, idx) => ({
+    offset: st.offset ?? (finalRaw.length === 1 ? 0 : idx / (finalRaw.length - 1)),
+    r: st.r,
+    g: st.g,
+    b: st.b,
+    ...(st.a !== undefined ? { a: st.a } : {}),
+  }));
+
+  return { kind: "gradient", angle_deg: Number(angleDeg.toFixed(2)), stops };
+}

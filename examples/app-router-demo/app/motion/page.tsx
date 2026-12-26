@@ -1,8 +1,10 @@
 import {
   twMerge } from "tailwind-merge";
-import { Motion,
+import {
   Show,
-  useUiState } from "@draki/core";
+  useUiState,
+} from "@draki/core";
+import { Motion, MotionGroup } from "@draki/motion";
 import { Button,
   Column,
   Container,
@@ -71,7 +73,7 @@ export default function MotionPlaygroundPage() {
           >
             <Container class="px-3 py-2 rounded-md bg-blue-100 border border-blue-300 dark:bg-blue-950 dark:border-blue-700">
               <Text
-                font={mono}
+                style={{ fontFamily: mono }}
                 class="text-xs font-semibold text-blue-700 dark:text-blue-300"
               >
                 ease: [0.22, 1, 0.36, 1]
@@ -95,7 +97,7 @@ export default function MotionPlaygroundPage() {
           >
             <Container class="px-3 py-2 rounded-md bg-emerald-100 border border-emerald-300 dark:bg-emerald-950 dark:border-emerald-700">
               <Text
-                font={mono}
+                style={{ fontFamily: mono }}
                 class="text-xs font-semibold text-emerald-700 dark:text-emerald-300"
               >
                 spring(k=260, d=14)
@@ -151,7 +153,7 @@ export default function MotionPlaygroundPage() {
             </Motion>
           </Row>
           <Text
-            font={mono}
+            style={{ fontFamily: mono }}
             class="text-xs text-slate-600 dark:text-slate-400"
           >
             y/scale keyframes · x wiggle · custom JS ease(t)
@@ -182,7 +184,7 @@ export default function MotionPlaygroundPage() {
             </Text>
           </Row>
           <Text
-            font={mono}
+            style={{ fontFamily: mono }}
             class="text-xs text-slate-600 dark:text-slate-400"
           >
             whileHover/whileTap spring · animate-spin · animate-pulse
@@ -220,7 +222,7 @@ export default function MotionPlaygroundPage() {
             </Text>
           }
         >
-          <Motion transition={{ staggerChildren: 0.08, delayChildren: 0.04 }}>
+          <MotionGroup stagger={0.08} delayChildren={0.04}>
             <Row class="gap-3 w-full">
               <Motion
                 initial={{ y: 16, scale: 0.92 }}
@@ -229,7 +231,7 @@ export default function MotionPlaygroundPage() {
                 transition={{ type: "spring", stiffness: 300, damping: 20 }}
               >
                 <Container class="px-4 py-3 rounded-md bg-blue-100 border border-blue-300 dark:bg-blue-950 dark:border-blue-700">
-                  <Text font={mono} class="text-xs font-bold text-blue-700 dark:text-blue-300">
+                  <Text style={{ fontFamily: mono }} class="text-xs font-bold text-blue-700 dark:text-blue-300">
                     #1 · 0.04s
                   </Text>
                 </Container>
@@ -241,7 +243,7 @@ export default function MotionPlaygroundPage() {
                 transition={{ type: "spring", stiffness: 300, damping: 20 }}
               >
                 <Container class="px-4 py-3 rounded-md bg-emerald-100 border border-emerald-300 dark:bg-emerald-950 dark:border-emerald-700">
-                  <Text font={mono} class="text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                  <Text style={{ fontFamily: mono }} class="text-xs font-bold text-emerald-700 dark:text-emerald-300">
                     #2 · 0.12s
                   </Text>
                 </Container>
@@ -253,7 +255,7 @@ export default function MotionPlaygroundPage() {
                 transition={{ type: "spring", stiffness: 300, damping: 20 }}
               >
                 <Container class="px-4 py-3 rounded-md bg-amber-100 border border-amber-300 dark:bg-amber-950 dark:border-amber-700">
-                  <Text font={mono} class="text-xs font-bold text-amber-700 dark:text-amber-300">
+                  <Text style={{ fontFamily: mono }} class="text-xs font-bold text-amber-700 dark:text-amber-300">
                     #3 · 0.20s
                   </Text>
                 </Container>
@@ -265,7 +267,7 @@ export default function MotionPlaygroundPage() {
                 transition={{ type: "spring", stiffness: 300, damping: 20 }}
               >
                 <Container class="px-4 py-3 rounded-md bg-indigo-100 border border-indigo-300 dark:bg-indigo-950 dark:border-indigo-700">
-                  <Text font={mono} class="text-xs font-bold text-indigo-700 dark:text-indigo-300">
+                  <Text style={{ fontFamily: mono }} class="text-xs font-bold text-indigo-700 dark:text-indigo-300">
                     #4 · 0.28s
                   </Text>
                 </Container>
@@ -277,13 +279,13 @@ export default function MotionPlaygroundPage() {
                 transition={{ type: "spring", stiffness: 300, damping: 20 }}
               >
                 <Container class="px-4 py-3 rounded-md bg-red-100 border border-red-300 dark:bg-red-950 dark:border-red-700">
-                  <Text font={mono} class="text-xs font-bold text-red-700 dark:text-red-300">
+                  <Text style={{ fontFamily: mono }} class="text-xs font-bold text-red-700 dark:text-red-300">
                     #5 · 0.36s
                   </Text>
                 </Container>
               </Motion>
             </Row>
-          </Motion>
+          </MotionGroup>
         </Show>
       </Panel>
     </Column>

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{NotificationError, NotificationRequest};
 #[cfg(any(
     all(unix, not(target_os = "macos"), not(target_arch = "wasm32")),
@@ -8,6 +10,12 @@ use crate::NotificationUrgency;
 /// Platform delivery backend for desktop or web notifications.
 pub trait NotificationBackend: Send + Sync {
     fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError>;
+}
+
+impl<B: NotificationBackend + ?Sized> NotificationBackend for Arc<B> {
+    fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
+        (**self).send(request)
+    }
 }
 
 /// Native platform notification backend (`notify-rust` on desktop, web stub on WASM).

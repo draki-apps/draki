@@ -9,15 +9,17 @@ export type PrimitiveTag = string;
 
 export interface PrimitiveSpec {
   tag: string;
-  /** Canonical props allowed on this primitive. */
+  /** Canonical IR props allowed on this primitive (from semantic props or CSS Attribute Transform). */
   allowedProps: ReadonlySet<string>;
+  /** Optional subset of style-named IR props accepted as explicit semantic widget props on this tag. */
+  semanticProps?: ReadonlySet<string>;
   /** Subset of canonical props allowed inside hover:/active:/disabled: states. */
   interactiveStyleProps?: ReadonlySet<string>;
   /** Whether direct `{state.xxx}` / `{params.x}` / `{route.pathname}` children are allowed. */
   allowStateChild?: boolean;
   /** Whether nested widget nodes are allowed as children (default: true). */
   allowWidgetChild?: boolean;
-  /** Which canonical alignment prop `items-*` maps to on this primitive (default: "align_x"). */
+  /** Which canonical alignment prop `items-*` / `align-items` maps to on this primitive (default: "align_x"). */
   crossAxisProp?: "align_x" | "align_y";
 }
 
@@ -43,13 +45,27 @@ export interface MotionPose {
   x?: number;
   y?: number;
   scale?: number;
+  scaleX?: number;
+  scaleY?: number;
+  rotate?: number;
+  opacity?: number;
+  width?: number;
+  height?: number;
 }
 
 export interface MotionKeyframePose {
   x?: number | readonly number[];
   y?: number | readonly number[];
   scale?: number | readonly number[];
+  scaleX?: number | readonly number[];
+  scaleY?: number | readonly number[];
+  rotate?: number | readonly number[];
+  opacity?: number | readonly number[];
+  width?: number | readonly number[];
+  height?: number | readonly number[];
 }
+
+export type MotionVariants = Record<string, MotionPose | MotionKeyframePose>;
 
 export type CubicBezierTuple = readonly [number, number, number, number];
 
@@ -65,12 +81,23 @@ export type MotionEase =
   | "backOut"
   | "backInOut"
   | "anticipate"
+  | "apple"
   | CubicBezierTuple
   | ((t: number) => number);
+
+export interface MotionSpringSpec {
+  stiffness: number;
+  damping: number;
+  mass: number;
+}
 
 export interface MotionTransition {
   type?: "tween" | "spring";
   duration?: number;
+  /** Perceptual Apple/SwiftUI spring duration in seconds (used with `bounce`). */
+  visualDuration?: number;
+  /** Perceptual Apple/SwiftUI spring bounce in `[-0.95, 0.95]` (`0` = critically damped). */
+  bounce?: number;
   delay?: number;
   ease?: MotionEase;
   times?: readonly number[];
@@ -88,12 +115,19 @@ export interface ResolvedMotionPose {
   x: number;
   y: number;
   scale: number;
+  scale_x?: number;
+  scale_y?: number;
+  rotate?: number;
+  opacity?: number;
+  width?: number;
+  height?: number;
 }
 
 export interface IrMotionSpec {
   kind: "motion";
   initial: ResolvedMotionPose;
   animate: ResolvedMotionPose;
+  exit?: ResolvedMotionPose;
   while_hover?: ResolvedMotionPose;
   while_tap?: ResolvedMotionPose;
   duration: number;
@@ -101,6 +135,12 @@ export interface IrMotionSpec {
   repeat: number;
   repeat_type: "loop" | "reverse";
   curve: number[];
+  /** Present when driven by a real-time velocity-preserving physics spring solver. */
+  spring?: MotionSpringSpec;
+  clip?: boolean;
+  unmount_on_exit?: boolean;
+  layout?: boolean;
+  layout_id?: string;
   keyframes?: ResolvedMotionPose[];
   orchestrator_only?: boolean;
 }

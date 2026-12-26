@@ -1,0 +1,281 @@
+import {
+  StaticEvalError,
+  matchHrefToRoute,
+  type IrChild,
+  type IrNode,
+  type IrValue,
+} from "@draki/core";
+import type { EmitViewContext } from "./context.ts";
+import {
+  emitPayloadMessageClosure,
+  emitTextChildren,
+  emitUnitMessageExpr,
+} from "./messages.ts";
+import {
+  colorsEqual,
+  emitBorder,
+  emitColor,
+  emitFontStruct,
+  emitHorizontalAlign,
+  emitLength,
+  emitPadding,
+  emitTextAlign,
+  emitTextWrapping,
+  emitVerticalAlign,
+  escapeRustString,
+  formatFloat,
+  formatIntOrFloat,
+  readBool,
+  readColor,
+  readLength,
+  readNumber,
+  readPadding,
+  readRadius,
+  readString,
+} from "./primitives.ts";
+
+function emitSpanColorExpr(
+  lightColor: ReturnType<typeof readColor>,
+  darkColor: ReturnType<typeof readColor>,
+): string | null {
+  if (lightColor && darkColor && !colorsEqual(lightColor, darkColor)) {
+    return `if theme_mode.is_dark() { ${emitColor(darkColor)} } else { ${emitColor(lightColor)} }`;
+  }
+  if (darkColor && !lightColor) {
+    return `if theme_mode.is_dark() { ${emitColor(darkColor)} } else { iced::Color::BLACK }`;
+  }
+  if (lightColor) return emitColor(lightColor);
+  return null;
+}
+
+function resolveSpanLinkMessage(
+  spanNode: IrNode,
+  richTextOnLinkClick: IrValue | undefined,
+  ctx: EmitViewContext,
+): string | null {
+  if (spanNode.props.on_press) {
+    return emitUnitMessageExpr(spanNode.props.on_press, "Span", "onClick", ctx);
+  }
+  const href = readString(spanNode.props, "href", "Span");
+  if (!href) return null;
+
+  if (richTextOnLinkClick) {
+    const closure = emitPayloadMessageClosure(
+      richTextOnLinkClick,
+      "RichText",
+      "onLinkClick",
+      ctx,
+    );
+    return `(${closure})(${escapeRustString(href)}.to_string())`;
+  }
+
+  if (href.startsWith("/")) {
+    const matched = matchHrefToRoute(href, ctx.mode.pages);
+    if (!matched) {
+      throw new StaticEvalError(`<Span href="${href}"> does not match any route in app/.`, {
+        tag: "Span",
+        prop: "href",
+      });
+    }
+    const routerMsg = `RouterMessage::Push(Location::parse(${escapeRustString(href)}))`;
+    return ctx.mode.kind === "routed_page"
+      ? `RouteEvent::Router(${routerMsg})`
+      : `AppMessage::Router(${routerMsg})`;
+  }
+
+  return null;
+}
+
+function emitSingleSpan(
+  child: IrChild,
+  parentFontFamily: string | undefined,
+  richTextOnLinkClick: IrValue | undefined,
+  linkArms: Array<{ idx: number; msgExpr: string }>,
+  ctx: EmitViewContext,
+): string {
+  if (child.kind !== "node") {
+    const arg = emitTextChildren([child], "RichText", ctx);
+    return `iced::widget::span(${arg})`;
+  }
+
+  const spanNode = child.node;
+  if (spanNode.tag !== "Span") {
+    throw new StaticEvalError(`<RichText> expected <Span> child, got <${spanNode.tag}>.`, {
+      tag: "RichText",
+    });
+  }
+
+  const arg = emitTextChildren(spanNode.children, "Span", ctx);
+  let expr = `iced::widget::span(${arg})`;
+
+  const size = readNumber(spanNode.props, "size", "Span");
+  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+
+  const spanPropsForFont: Record<string, IrValue> =
+    parentFontFamily &&
+    !spanNode.props.font_family &&
+    (spanNode.props.weight || spanNode.props.font_style)
+      ? { ...spanNode.props, font_family: { kind: "string", value: parentFontFamily } }
+      : spanNode.props;
+  const fontExpr = emitFontStruct(spanPropsForFont, "Span");
+  if (fontExpr) expr += `.font(${fontExpr})`;
+
+  const lightColor = readColor(spanNode.props, "color", "Span");
+  const darkColor = spanNode.dark?.props
+    ? readColor(spanNode.dark.props, "color", "Span")
+    : undefined;
+  const colorExpr = emitSpanColorExpr(lightColor, darkColor);
+  if (colorExpr) expr += `.color(${colorExpr})`;
+
+  const lightBg = readColor(spanNode.props, "bg", "Span");
+  const darkBg = spanNode.dark?.props
+    ? readColor(spanNode.dark.props, "bg", "Span")
+    : undefined;
+  if (lightBg && darkBg && !colorsEqual(lightBg, darkBg)) {
+    expr += `.background(if theme_mode.is_dark() { ${emitColor(darkBg)} } else { ${emitColor(lightBg)} })`;
+  } else if (darkBg && !lightBg) {
+    expr += `.background_maybe(if theme_mode.is_dark() { Some(${emitColor(darkBg)}) } else { None })`;
+  } else if (lightBg) {
+    expr += `.background(${emitColor(lightBg)})`;
+  }
+
+  const borderColor = readColor(spanNode.props, "border_color", "Span");
+  const darkBorderColor = spanNode.dark?.props
+    ? readColor(spanNode.dark.props, "border_color", "Span")
+    : undefined;
+  const borderWidth = readNumber(spanNode.props, "border_width", "Span");
+  const radius = readRadius(spanNode.props, "radius", "Span");
+  if (borderColor || darkBorderColor || borderWidth !== undefined || radius !== undefined) {
+    if (darkBorderColor && (!borderColor || !colorsEqual(borderColor, darkBorderColor))) {
+      const lightBorder = emitBorder(borderColor, borderWidth, radius);
+      const darkBorder = emitBorder(darkBorderColor, borderWidth, radius);
+      expr += `.border(if theme_mode.is_dark() { ${darkBorder} } else { ${lightBorder} })`;
+    } else {
+      expr += `.border(${emitBorder(borderColor, borderWidth, radius)})`;
+    }
+  }
+
+  const padding = readPadding(spanNode.props, "padding", "Span");
+  if (padding) expr += `.padding(${emitPadding(padding)})`;
+
+  if (readBool(spanNode.props, "underline", "Span") === true) {
+    expr += ".underline(true)";
+  }
+  if (readBool(spanNode.props, "strikethrough", "Span") === true) {
+    expr += ".strikethrough(true)";
+  }
+
+  const linkMsg = resolveSpanLinkMessage(spanNode, richTextOnLinkClick, ctx);
+  if (linkMsg) {
+    const idx = linkArms.length;
+    linkArms.push({ idx, msgExpr: linkMsg });
+    expr += `.link(${idx}usize)`;
+  }
+
+  return expr;
+}
+
+/** Emits Iced 0.14 `iced::widget::rich_text` with nested `<Span>` styling, dark mode, and link dispatch. */
+export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
+  const parentFontFamily = readString(node.props, "font_family", "RichText");
+  const onLinkClick = node.props.on_link_click;
+  const linkArms: Array<{ idx: number; msgExpr: string }> = [];
+
+  const spans = node.children.map((child) =>
+    emitSingleSpan(child, parentFontFamily, onLinkClick, linkArms, ctx),
+  );
+
+  const hasLinks = linkArms.length > 0;
+  let expr = hasLinks
+    ? `iced::widget::rich_text(vec![${spans.join(", ")}])`
+    : `iced::widget::rich_text::<(), _, _, _>(vec![${spans.join(", ")}])`;
+
+  const size = readNumber(node.props, "size", "RichText");
+  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+
+  const lineHeight = readNumber(node.props, "line_height", "RichText");
+  if (lineHeight !== undefined) expr += `.line_height(${formatFloat(lineHeight)})`;
+
+  const wrapping = readString(node.props, "wrapping", "RichText");
+  if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "RichText")})`;
+
+  const fontExpr = emitFontStruct(node.props, "RichText");
+  if (fontExpr) expr += `.font(${fontExpr})`;
+
+  const color = readColor(node.props, "color", "RichText");
+  const rawDarkColor = node.dark?.props
+    ? readColor(node.dark.props, "color", "RichText")
+    : undefined;
+  const darkColor =
+    rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
+
+  if (darkColor) {
+    const lightOpt = color ? `Some(${emitColor(color)})` : "None";
+    expr += `.style(|theme: &iced::Theme| iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } })`;
+  } else if (color) {
+    expr += `.color(${emitColor(color)})`;
+  }
+
+  const width = readLength(node.props, "width", "RichText");
+  if (width) expr += `.width(${emitLength(width)})`;
+
+  const height = readLength(node.props, "height", "RichText");
+  if (height) expr += `.height(${emitLength(height)})`;
+
+  const alignX = readString(node.props, "align_x", "RichText");
+  if (alignX) expr += `.align_x(${emitTextAlign(alignX, "RichText")})`;
+
+  const alignY = readString(node.props, "align_y", "RichText");
+  if (alignY) expr += `.align_y(${emitVerticalAlign(alignY, "RichText")})`;
+
+  if (hasLinks) {
+    const noop = ctx.mode.kind === "routed_page" ? "RouteEvent::Noop" : "AppMessage::Noop";
+    const arms = linkArms.map((a) => `${a.idx}usize => ${a.msgExpr}`).join(", ");
+    expr += `.on_link_click(move |__draki_link_idx: usize| match __draki_link_idx { ${arms}, _ => ${noop} })`;
+  }
+
+  return expr;
+}
+
+/**
+ * Helper for `<Text underline>` / `<Text strikethrough>` on Iced 0.14 (which only exposes
+ * underline/strikethrough on `rich_text::Span`), seamlessly preserving all `<Text>` props.
+ */
+export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): string {
+  const arg = emitTextChildren(node.children, "Text", ctx);
+  let spanExpr = `iced::widget::span(${arg})`;
+  if (readBool(node.props, "underline", "Text") === true) spanExpr += ".underline(true)";
+  if (readBool(node.props, "strikethrough", "Text") === true) spanExpr += ".strikethrough(true)";
+
+  let expr = `iced::widget::rich_text::<(), _, _, _>(vec![${spanExpr}])`;
+  const size = readNumber(node.props, "size", "Text");
+  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+  const lineHeight = readNumber(node.props, "line_height", "Text");
+  if (lineHeight !== undefined) expr += `.line_height(${formatFloat(lineHeight)})`;
+  const wrapping = readString(node.props, "wrapping", "Text");
+  if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "Text")})`;
+  const fontExpr = emitFontStruct(node.props, "Text");
+  if (fontExpr) expr += `.font(${fontExpr})`;
+
+  const color = readColor(node.props, "color", "Text");
+  const rawDarkColor = node.dark?.props ? readColor(node.dark.props, "color", "Text") : undefined;
+  const darkColor =
+    rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
+  if (darkColor) {
+    const lightOpt = color ? `Some(${emitColor(color)})` : "None";
+    expr += `.style(|theme: &iced::Theme| iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } })`;
+  } else if (color) {
+    expr += `.color(${emitColor(color)})`;
+  }
+
+  const width = readLength(node.props, "width", "Text");
+  if (width) expr += `.width(${emitLength(width)})`;
+  const height = readLength(node.props, "height", "Text");
+  if (height) expr += `.height(${emitLength(height)})`;
+  const alignX = readString(node.props, "align_x", "Text");
+  if (alignX) expr += `.align_x(${emitHorizontalAlign(alignX, "Text")})`;
+  const alignY = readString(node.props, "align_y", "Text");
+  if (alignY) expr += `.align_y(${emitVerticalAlign(alignY, "Text")})`;
+
+  return expr;
+}

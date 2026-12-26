@@ -1,14 +1,15 @@
 //! Declarative bundle configuration types shared by `draki.json` and `draki-bundler`.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::path::PathBuf;
 
+use derive_more::Display;
 use draki_runtime::BundleFormat;
 use serde::{Deserialize, Serialize};
 
 /// Cargo compilation runner used when building target binaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[display("{}", self.as_str())]
 #[serde(rename_all = "kebab-case")]
 pub enum BuildRunner {
     /// Automatically selects `cargo`, `cross`, or `cargo-xwin` based on host & target.
@@ -42,12 +43,6 @@ impl BuildRunner {
             Self::Cross => "cross",
             Self::CargoXwin => "cargo-xwin",
         }
-    }
-}
-
-impl fmt::Display for BuildRunner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 

@@ -104,10 +104,26 @@ export interface DrakiTarget {
   ): Promise<GeneratedFile[]> | GeneratedFile[];
 }
 
+export interface DrakiMdxConfig {
+  prose?: {
+    size?: "sm" | "base" | "lg";
+    color?: "neutral" | "slate" | "zinc" | "gray" | "stone";
+    maxWidth?: string;
+    copyableCode?: boolean;
+    showLineNumbers?: boolean;
+  };
+  shiki?: {
+    light?: string;
+    dark?: string;
+  };
+}
+
 export interface DrakiConfig {
   appDir: string;
   target: DrakiTarget | DrakiTarget[];
   devtools?: boolean;
+  plugins?: string[];
+  mdx?: DrakiMdxConfig;
 }
 
 export interface BuildResult {

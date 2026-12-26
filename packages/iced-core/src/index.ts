@@ -1,19 +1,23 @@
 import { join, resolve } from "node:path";
 import type {
   AppIrTree,
+  DrakiTarget,
+  DrakiWindowConfig,
   EmitContext,
   GeneratedFile,
-  DrakiTarget,
 } from "@draki/core";
 import {
   collectReferencedFontAssets,
   collectReferencedImageAssets,
 } from "./emit.ts";
 import { formatRustCode } from "./format.ts";
-import { generateAppRouterRs, type GenerateAppRouterOptions } from "./router_emit.ts";
+import { generateAppRouterRs } from "./router_emit.ts";
 
 export { emitNode } from "./emit.ts";
-export { generateAppRouterRs, type GenerateAppRouterOptions } from "./router_emit.ts";
+export {
+  generateAppRouterRs,
+  type GenerateAppRouterOptions,
+} from "./router_emit.ts";
 export { formatRustCode } from "./format.ts";
 export {
   Float,
@@ -33,8 +37,10 @@ export interface IcedTargetOptions {
   defaultTheme?: "light" | "dark" | "system";
   /** Run `rustfmt --edition 2024` on generated output when available (default: true). */
   format?: boolean;
-  /** Emit Draki DevTools instrumentation and manifest JSON (default: false). */
+  /** Enable embedded DevTools instrumentation in generated Rust code (default: false). */
   devtools?: boolean;
+  /** Declarative initial window settings from `draki.json`. */
+  window?: DrakiWindowConfig;
 }
 
 export function iced(options: IcedTargetOptions): DrakiTarget {
@@ -47,10 +53,10 @@ export function iced(options: IcedTargetOptions): DrakiTarget {
       const absOutDir = resolve(ctx.projectDir, options.outDir);
       const fileName = options.fileName ?? "mod.rs";
       const devtools = options.devtools ?? ctx.devtools ?? false;
-      const raw = generateAppRouterRs(tree, absOutDir, {
-        defaultTheme: options.defaultTheme ?? "dark",
+      const raw = generateAppRouterRs(tree, absOutDir, options.defaultTheme ?? "dark", {
         devtools,
         projectDir: ctx.projectDir,
+        ...(options.window ? { window: options.window } : {}),
       });
       const content = shouldFormat ? formatRustCode(raw) : raw;
 

@@ -9,8 +9,48 @@ export function escapeRustString(str: string): string {
   return JSON.stringify(str);
 }
 
+export function sanitizeVariantSeed(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9]+/g, "_");
+}
+
 export function formatFloat(n: number): string {
   return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
+}
+
+function emitEffectArgAsStrRef(arg: EffectArgExpr, cb: OpEmitCallbacks): string {
+  const raw = cb.emitEffectArgAsString(arg);
+  if (raw.startsWith('"') && raw.endsWith(".to_string()")) {
+    return raw.slice(0, -".to_string()".length);
+  }
+  if (raw === "route_pathname.to_string()") {
+    return "route_pathname";
+  }
+  if (/^param_[A-Za-z0-9_]+\.to_string\(\)$/.test(raw)) {
+    return raw.slice(0, -".to_string()".length);
+  }
+  if (raw.endsWith(".clone()")) {
+    return `&${raw.slice(0, -".clone()".length)}`;
+  }
+  return `&${raw}`;
+}
+
+function emitPluginPayloadExpr(
+  op: Extract<LocalStateOp, { op: "plugin_effect" }>,
+  cb: OpEmitCallbacks,
+): string {
+  if (op.plugin === "notification" && op.command === "send") {
+    if (op.args.length === 0) return '"{}".to_string()';
+    if (op.args.length === 1) {
+      return `format!("{{\\"title\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}))`;
+    }
+    return `format!("{{\\"title\\":{},\\"body\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}))`;
+  }
+  if (op.plugin === "dialog" && op.args.length === 0) {
+    return '"{}".to_string()';
+  }
+  if (op.args.length === 0) return "String::new()";
+  if (op.args.length === 1) return cb.emitEffectArgAsString(op.args[0]!);
+  return `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => cb.emitEffectArgAsString(a)).join(", ")})`;
 }
 
 export interface OpEmitCallbacks {
@@ -145,18 +185,13 @@ export function emitSingleLocalOp(
     case "plugin_effect": {
       cb.markAsync();
       const dispatchVariant = cb.ensurePluginDispatchVariant();
-      if (op.target_field) {
-        cb.ensurePluginResultVariant(op.target_field);
-      }
-      const payloadExpr =
-        op.args.length === 0
-          ? "String::new()"
-          : op.args.length === 1
-            ? cb.emitEffectArgAsString(op.args[0]!)
-            : `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => cb.emitEffectArgAsString(a)).join(", ")})`;
+      const onResultExpr = op.target_field
+        ? `Some(${cb.messageType}::${cb.ensurePluginResultVariant(op.target_field)})`
+        : "None";
+      const payloadExpr = emitPluginPayloadExpr(op, cb);
       return {
         bodyLines: [],
-        taskExpr: `iced::Task::done(${cb.messageType}::${dispatchVariant}(draki_runtime::PluginEvent::new(${escapeRustString(op.plugin)}, ${escapeRustString(op.command)}, ${payloadExpr})))`,
+        taskExpr: `iced::Task::done(${cb.messageType}::${dispatchVariant}(draki_runtime::PluginEvent::new(${escapeRustString(op.plugin)}, ${escapeRustString(op.command)}, ${payloadExpr}), ${onResultExpr}))`,
       };
     }
   }
@@ -169,25 +204,25 @@ export function preferredActionVariantName(
   if (ops.length === 1) {
     const only = ops[0]!;
     switch (only.op) {
-      case "toggle": return `Toggle_${only.field}`;
-      case "inc": return `Inc_${only.field}`;
-      case "dec": return `Dec_${only.field}`;
+      case "toggle": return sanitizeVariantSeed(`Toggle_${only.field}`);
+      case "inc": return sanitizeVariantSeed(`Inc_${only.field}`);
+      case "dec": return sanitizeVariantSeed(`Dec_${only.field}`);
       case "clear_list":
-      case "clear_string": return `Clear_${only.field}`;
-      case "cycle_string": return `Cycle_${only.field}`;
+      case "clear_string": return sanitizeVariantSeed(`Clear_${only.field}`);
+      case "cycle_string": return sanitizeVariantSeed(`Cycle_${only.field}`);
       case "set_bool":
       case "set_number":
-      case "set_string": return `Set_${only.field}`;
+      case "set_string": return sanitizeVariantSeed(`Set_${only.field}`);
       case "push_literal":
-      case "push_from": return `Push_${only.field}`;
-      case "remove_at": return `Remove_${only.field}`;
+      case "push_from": return sanitizeVariantSeed(`Push_${only.field}`);
+      case "remove_at": return sanitizeVariantSeed(`Remove_${only.field}`);
       case "clipboard_write": return "Clipboard_write";
-      case "clipboard_read": return `Clipboard_read_${only.target_field}`;
-      case "widget_focus": return `Focus_${only.target_id}`;
+      case "clipboard_read": return sanitizeVariantSeed(`Clipboard_read_${only.target_field}`);
+      case "widget_focus": return sanitizeVariantSeed(`Focus_${only.target_id}`);
       case "widget_focus_next": return "Focus_next";
       case "widget_focus_previous": return "Focus_previous";
-      case "widget_snap_to_end": return `Snap_end_${only.target_id}`;
-      case "plugin_effect": return `Plugin_${only.plugin}_${only.command}`;
+      case "widget_snap_to_end": return sanitizeVariantSeed(`Snap_end_${only.target_id}`);
+      case "plugin_effect": return sanitizeVariantSeed(`Plugin_${only.plugin}_${only.command}`);
     }
   }
   if (ops.length > 1) {
@@ -202,7 +237,7 @@ export function preferredActionVariantName(
             : "plugin" in first
               ? `${first.plugin}_${first.command}`
               : "effect";
-    return `Batch_${label}`;
+    return sanitizeVariantSeed(`Batch_${label}`);
   }
   return `Action${fallbackIdx}`;
 }

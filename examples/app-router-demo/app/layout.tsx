@@ -1,5 +1,4 @@
 import {
-  Motion,
   Show,
   usePathname,
   useRoute,
@@ -8,7 +7,8 @@ import {
   useWindowTitle,
   type LayoutProps,
   type RawHNode,
-  } from "@draki/core";
+} from "@draki/core";
+import { Motion } from "@draki/motion";
 import {
   Button,
   Column,
@@ -72,7 +72,7 @@ export default function RootLayout({
                 Draki
               </Text>
               <Text
-                font={mono}
+                style={{ fontFamily: mono }}
                 class="text-xs text-blue-600 dark:text-blue-300 transition-colors duration-200"
               >
                 URL: {pathname}

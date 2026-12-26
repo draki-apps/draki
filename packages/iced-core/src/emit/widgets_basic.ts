@@ -26,6 +26,7 @@ import {
 import {
   emitInput, emitProgress, emitRadio, emitSelect, emitSlider, emitToggleControl,
 } from "./widgets_form.ts";
+import { emitDecoratedTextAsRich } from "./rich_text.ts";
 import { emitScrollAreaStyle } from "./widgets_style.ts";
 
 export { emitInput, emitProgress, emitRadio, emitSelect, emitSlider, emitToggleControl };
@@ -264,6 +265,12 @@ export function emitStack(
 }
 
 export function emitText(node: IrNode, ctx: EmitViewContext): string {
+  if (
+    readBool(node.props, "underline", "Text") === true ||
+    readBool(node.props, "strikethrough", "Text") === true
+  ) {
+    return emitDecoratedTextAsRich(node, ctx);
+  }
   const arg = emitTextChildren(node.children, "Text", ctx);
   let expr = `iced::widget::text(${arg})`;
 

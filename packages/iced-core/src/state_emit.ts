@@ -125,9 +125,11 @@ export function emitAutoStateModule(
       "    #[allow(dead_code, clippy::enum_variant_names)]",
       `    pub enum ${messageType} {`,
       ...collector.variants.map((v) =>
-        v.payloadType
-          ? `        ${v.variantName}(${v.payloadType}),`
-          : `        ${v.variantName},`,
+        v.payloadTypes
+          ? `        ${v.variantName}(${v.payloadTypes.join(", ")}),`
+          : v.payloadType
+            ? `        ${v.variantName}(${v.payloadType}),`
+            : `        ${v.variantName},`,
       ),
       "    }",
     );
@@ -156,9 +158,11 @@ export function emitAutoStateModule(
           ];
         }
       }
-      const pat = v.payloadType
-        ? `${messageType}::${v.variantName}(v)`
-        : `${messageType}::${v.variantName}`;
+      const pat = v.payloadTypes
+        ? `${messageType}::${v.variantName}(${v.payloadTypes.map((_, i) => `v${i}`).join(", ")})`
+        : v.payloadType
+          ? `${messageType}::${v.variantName}(v)`
+          : `${messageType}::${v.variantName}`;
       if (collector.hasAsyncOps) {
         const retExpr =
           v.taskExprs.length === 0

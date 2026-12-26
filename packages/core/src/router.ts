@@ -47,6 +47,23 @@ async function isDir(path: string): Promise<boolean> {
   }
 }
 
+async function resolveRouteEntryFile(
+  dir: string,
+  stem: "page" | "default",
+): Promise<string | undefined> {
+  const tsxPath = join(dir, `${stem}.tsx`);
+  const mdxPath = join(dir, `${stem}.mdx`);
+  const [hasTsx, hasMdx] = await Promise.all([isFile(tsxPath), isFile(mdxPath)]);
+  if (hasTsx && hasMdx) {
+    throw new StaticEvalError(
+      `Route directory "${dir}" contains both ${stem}.tsx and ${stem}.mdx. Keep only one entry file per route.`,
+    );
+  }
+  if (hasTsx) return tsxPath;
+  if (hasMdx) return mdxPath;
+  return undefined;
+}
+
 async function syncGeneratedContractTs(contract: RustContractSpec): Promise<void> {
   const content = generateContractTs(contract);
   await mkdir(dirname(contract.genTsPath), { recursive: true });
@@ -95,8 +112,8 @@ export async function discoverAndEvaluateAppTree(
     const slotPages: SlotRoutePageEntry[] = [];
     let fallback: SlotFallbackEntry | undefined;
 
-    const defaultTsx = join(slotDir, "default.tsx");
-    if (await isFile(defaultTsx)) {
+    const defaultEntry = await resolveRouteEntryFile(slotDir, "default");
+    if (defaultEntry) {
       const defaultRs = join(slotDir, "default.rs");
       const contract = await loadUnitContract(defaultRs, join(slotDir, ".draki", "default.gen.ts"));
       const baseParams = slotBaseSegments
@@ -104,13 +121,13 @@ export async function discoverAndEvaluateAppTree(
         .map((s) => s.name);
 
       const ir = await evaluatePageFile({
-        entry: defaultTsx,
+        entry: defaultEntry,
         kind: "page",
         params: baseParams,
       });
 
       fallback = {
-        tsxPath: defaultTsx,
+        tsxPath: defaultEntry,
         ...(contract ? { rsPath: defaultRs, contract } : {}),
         moduleName: `slot_${slotPrefixSnake}_default`,
         appMsgVariant: `Slot${slotPrefixPascal}Default`,
@@ -123,8 +140,8 @@ export async function discoverAndEvaluateAppTree(
       dir: string,
       segments: RouteSegment[],
     ): Promise<void> {
-      const pageTsx = join(dir, "page.tsx");
-      if (await isFile(pageTsx)) {
+      const pageEntry = await resolveRouteEntryFile(dir, "page");
+      if (pageEntry) {
         const pageRs = join(dir, "page.rs");
         const contract = await loadUnitContract(pageRs, join(dir, ".draki", "page.gen.ts"));
         const pageSlug = segmentsToSnake(segments, "home");
@@ -134,14 +151,14 @@ export async function discoverAndEvaluateAppTree(
           .map((s) => s.name);
 
         const ir = await evaluatePageFile({
-          entry: pageTsx,
+          entry: pageEntry,
           kind: "page",
           params,
         });
 
         slotPages.push({
           segments: [...segments],
-          tsxPath: pageTsx,
+          tsxPath: pageEntry,
           ...(contract ? { rsPath: pageRs, contract } : {}),
           variantName,
           moduleName: `slot_${slotPrefixSnake}_${pageSlug}`,
@@ -268,8 +285,8 @@ export async function discoverAndEvaluateAppTree(
       }
     }
 
-    const pageTsx = join(dir, "page.tsx");
-    if (await isFile(pageTsx)) {
+    const pageEntry = await resolveRouteEntryFile(dir, "page");
+    if (pageEntry) {
       const pageRs = join(dir, "page.rs");
       const contract = await loadUnitContract(pageRs, join(dir, ".draki", "page.gen.ts"));
       const slug = segmentsToSnake(segments, "home");
@@ -279,14 +296,14 @@ export async function discoverAndEvaluateAppTree(
         .map((s) => s.name);
 
       const ir = await evaluatePageFile({
-        entry: pageTsx,
+        entry: pageEntry,
         kind: "page",
         params,
       });
 
       pages.push({
         segments: [...segments],
-        tsxPath: pageTsx,
+        tsxPath: pageEntry,
         ...(contract ? { rsPath: pageRs, contract } : {}),
         variantName,
         moduleName: `page_${slug}`,
@@ -306,7 +323,7 @@ export async function discoverAndEvaluateAppTree(
   await walk(absAppDir, []);
 
   if (pages.length === 0) {
-    throw new StaticEvalError(`No page.tsx files found under ${absAppDir}.`);
+    throw new StaticEvalError(`No page.tsx or page.mdx files found under ${absAppDir}.`);
   }
 
   pages.sort((a, b) => {

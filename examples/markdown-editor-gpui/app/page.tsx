@@ -9,33 +9,27 @@ import {
   PiHash,
   PiListBullets,
   PiMagnifyingGlass,
-  PiMoon,
   PiPlus,
-  PiSidebarSimple,
-  PiSunFill,
+  PiSlidersHorizontal,
   PiTrash,
 } from "react-icons/pi";
 import {
   Column,
   Container,
+  Link,
   Row,
   ScrollArea,
-  Show,
   Spacer,
   Stack,
   Text,
   Tooltip,
   batch,
-  useTheme,
   useUiState,
   useWindowTitle,
 } from "@draki/core";
 import {
   GlassCapsule,
   GlassSidebar,
-  KitBreadcrumb,
-  KitBreadcrumbItem,
-  KitBreadcrumbSeparator,
   KitButton,
   KitDialog,
   KitDivider,
@@ -47,6 +41,7 @@ import {
   KitTabTrigger,
   KitTabs,
 } from "@draki/gpui-kit";
+import { Collapsible, Motion, springs } from "@draki/motion";
 import { geist, geistMono } from "./fonts.ts";
 import { actions, model } from "./.draki/page.gen";
 
@@ -77,8 +72,7 @@ const SIDEBAR_TAB_CLS =
 export default function GpuiMarkdownStudioPage() {
   useWindowTitle("DrakiMark GPUI · ", model.active_file);
 
-  const theme = useTheme();
-  const [sidebarOpen, setSidebarOpen] = useUiState(true, "sidebarOpen");
+  const [searchQuery, setSearchQuery] = useUiState("", "searchQuery");
   const [sidebarTab, setSidebarTab] = useUiState<"files" | "outline">(
     "files",
     "sidebarTab",
@@ -87,7 +81,8 @@ export default function GpuiMarkdownStudioPage() {
     "split",
     "viewMode",
   );
-  const [searchQuery, setSearchQuery] = useUiState("", "searchQuery");
+  const [focusMode, setFocusMode] = useUiState(false, "focusMode");
+  const [toolsOpen, setToolsOpen] = useUiState(false, "toolsOpen");
   const [newFileOpen, setNewFileOpen] = useUiState(false, "newFileOpen");
   const [draftFileName, setDraftFileName] = useUiState("", "draftFileName");
 
@@ -105,27 +100,19 @@ export default function GpuiMarkdownStudioPage() {
       {/* Layer 1: Pure Opaque Typora Editorial Paper Surface */}
       <Container class="w-full h-full bg-white dark:bg-[#121315] transition-colors duration-200">
         <Row class="w-full h-full">
-          {/* Layer 2A: Collapsible Floating iOS 26 Liquid Glass Left Sidebar */}
-          {sidebarOpen.branch(
-            <Container class="h-full p-3 bg-white dark:bg-[#121315]">
+          {/* Layer 2A: Collapsible Floating iOS 26 Liquid Glass Sidebar (Files / Outline) */}
+          <Collapsible
+            open={focusMode.not()}
+            axis="x"
+            openSize={280}
+            closedSize={0}
+            slideOffset={-14}
+            transition={springs.drawer}
+          >
+            <Container style={{ width: 280 }} class="h-full pt-9 pb-3 px-3 bg-white dark:bg-[#121315]">
               <GlassSidebar className={SIDEBAR_PANEL_CLS}>
                 <Column class="w-full h-full gap-3">
-                  {/* Top Row: macOS Traffic-Light Clearance + Sidebar Collapse Button */}
-                  <Row class="w-full h-7 items-center px-1">
-                    <Spacer />
-                    <Tooltip content="Collapse Sidebar">
-                      <KitButton
-                        variant="ghost"
-                        size="icon"
-                        className="p-1.5 rounded-full hover:bg-[#101213]/6 dark:hover:bg-white/10"
-                        onClick={setSidebarOpen(false)}
-                      >
-                        <PiSidebarSimple className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
-                      </KitButton>
-                    </Tooltip>
-                  </Row>
-
-                  {/* 2-Tab Recessed Glass Switcher: Files | Outline */}
+                  {/* Two-Tab Recessed Glass Switcher: Files | Outline */}
                   <KitTabs className="w-full">
                     <KitTabTrigger
                       active={sidebarTab.eq("files")}
@@ -139,7 +126,7 @@ export default function GpuiMarkdownStudioPage() {
                           <PiFolder className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />,
                         )}
                         <Text
-                          font={geist}
+                          style={{ fontFamily: geist }}
                           data-active={sidebarTab.eq("files")}
                           class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                         >
@@ -160,7 +147,7 @@ export default function GpuiMarkdownStudioPage() {
                           className="size-3.5 text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                         />
                         <Text
-                          font={geist}
+                          style={{ fontFamily: geist }}
                           data-active={sidebarTab.eq("outline")}
                           class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                         >
@@ -185,28 +172,27 @@ export default function GpuiMarkdownStudioPage() {
                     </Row>
                   </Container>
 
-                  {/* Scrollable Files & Outline Content */}
                   {sidebarTab.eq("files").branch(
                     <Column class="w-full h-full gap-2.5">
-                      {/* Workspace Folder Header & Project Switcher */}
+                      {/* Workspace Header + Quick Project Pills */}
                       <Column class="w-full gap-2 px-1">
                         <Row class="w-full items-center">
                           <Column class="gap-0">
                             <Text
-                              font={geist}
+                              style={{ fontFamily: geist }}
                               class="text-sm font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
                             >
                               {model.project}
                             </Text>
                             <Text
-                              font={geist}
+                              style={{ fontFamily: geist }}
                               class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
                             >
                               Workspace · {model.files.len()} docs
                             </Text>
                           </Column>
                           <Spacer />
-                          <Tooltip content="New Document">
+                          <Tooltip content="New document">
                             <KitButton
                               variant="ghost"
                               size="icon"
@@ -228,7 +214,7 @@ export default function GpuiMarkdownStudioPage() {
                               onClick={actions.switchProject(proj)}
                             >
                               <Text
-                                font={geist}
+                                style={{ fontFamily: geist }}
                                 data-active={model.project.eq(proj)}
                                 class="text-[11px] font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#005cd4] dark:data-[active]:text-[#66b1ff]"
                               >
@@ -245,7 +231,7 @@ export default function GpuiMarkdownStudioPage() {
                           {visibleFiles.isEmpty().branch(
                             <Container class="w-full p-4 rounded-2xl bg-white/60 dark:bg-white/5 border border-[#151618]/7 dark:border-white/8">
                               <Text
-                                font={geist}
+                                style={{ fontFamily: geist }}
                                 class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                               >
                                 No matching files
@@ -279,12 +265,12 @@ export default function GpuiMarkdownStudioPage() {
 
                       <KitDivider />
 
-                      {/* Compact Outline Quick-Jump */}
-                      <Column class="w-full gap-1.5 px-2">
+                      {/* Compact Live Outline Quick-Jump */}
+                      <Column class="w-full gap-1.5 px-2 pb-1">
                         <Row class="w-full gap-1.5 items-center">
                           <PiHash className="size-3 text-[#5a5c60] dark:text-[#97989b]" />
                           <Text
-                            font={geist}
+                            style={{ fontFamily: geist }}
                             class="text-[11px] font-semibold text-[#5a5c60] dark:text-[#97989b]"
                           >
                             Outline
@@ -293,7 +279,7 @@ export default function GpuiMarkdownStudioPage() {
                         <Column class="w-full gap-1">
                           {model.outline().each((heading) => (
                             <Text
-                              font={geist}
+                              style={{ fontFamily: geist }}
                               class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                             >
                               {heading}
@@ -307,7 +293,7 @@ export default function GpuiMarkdownStudioPage() {
                         <Row class="w-full gap-1.5 items-center px-1">
                           <PiHash className="size-3.5 text-[#005cd4] dark:text-[#66b1ff]" />
                           <Text
-                            font={geist}
+                            style={{ fontFamily: geist }}
                             class="text-xs font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
                           >
                             Document Outline
@@ -317,7 +303,7 @@ export default function GpuiMarkdownStudioPage() {
                           {model.outline().each((heading) => (
                             <Container class="w-full px-3 py-1.5 rounded-xl bg-white/75 dark:bg-white/6 border border-[#151618]/6 dark:border-white/8">
                               <Text
-                                font={geist}
+                                style={{ fontFamily: geist }}
                                 class="text-[13px] text-[#101213] dark:text-[#f2f3f5]"
                               >
                                 {heading}
@@ -328,85 +314,44 @@ export default function GpuiMarkdownStudioPage() {
                       </Column>
                     </ScrollArea>,
                   )}
-
-                  <KitDivider />
-
-                  {/* Bottom Sidebar Bar: Quick Insert & Light/Dark Toggle */}
-                  <Row class="w-full items-center pt-0.5">
-                    <Row class="gap-1 items-center">
-                      <Tooltip content="Insert Section Heading">
-                        <KitButton
-                          variant="ghost"
-                          size="icon"
-                          className="p-1.5 rounded-full hover:bg-[#101213]/6 dark:hover:bg-white/10"
-                          onClick={actions.appendHeading()}
-                        >
-                          <PiHash className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
-                        </KitButton>
-                      </Tooltip>
-                      <Tooltip content="Insert Rust Code Block">
-                        <KitButton
-                          variant="ghost"
-                          size="icon"
-                          className="p-1.5 rounded-full hover:bg-[#101213]/6 dark:hover:bg-white/10"
-                          onClick={actions.appendCodeBlock()}
-                        >
-                          <PiCode className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
-                        </KitButton>
-                      </Tooltip>
-                    </Row>
-                    <Spacer />
-                    <Tooltip content="Toggle Light / Dark">
-                      <KitButton
-                        variant="ghost"
-                        size="icon"
-                        className="p-1.5 rounded-full hover:bg-[#101213]/6 dark:hover:bg-white/10"
-                        onClick={theme.toggle}
-                      >
-                        <Show
-                          when={theme.isDark}
-                          fallback={
-                            <PiMoon className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
-                          }
-                        >
-                          <PiSunFill className="size-4 text-[#f08a2a]" />
-                        </Show>
-                      </KitButton>
-                    </Tooltip>
-                  </Row>
                 </Column>
               </GlassSidebar>
-            </Container>,
-          )}
+            </Container>
+          </Collapsible>
 
-          {/* Main Editorial Area: Floating Top Capsule + Opaque Typora Canvas + Floating Status Pill */}
+          {/* Main Editorial Column: Floating Top Capsule + Opaque Typora Canvas + Floating Status Pill */}
           <Column class="w-full h-full">
             {/* Layer 2B: Floating Top iOS 26 Liquid Glass Capsule Toolbar */}
             <Container class="w-full px-6 pt-3 pb-2 justify-center">
               <GlassCapsule className={`w-full max-w-4xl px-4 py-1.5 ${CAPSULE_CLS}`}>
                 <Row class="w-full gap-3 items-center">
-                  {/* Left: Sidebar Restore (when collapsed) + Breadcrumb + Save Dot Pill */}
+                  {/* Left: Breadcrumb & Calibrated Save Status Pill */}
                   <Row class="gap-2.5 items-center">
-                    {sidebarOpen.not().branch(
-                      <Tooltip content="Show Sidebar">
-                        <KitButton
-                          variant="ghost"
-                          size="icon"
-                          className={ICON_BTN_CLS}
-                          onClick={setSidebarOpen(true)}
+                    <Row class="gap-1.5 items-center">
+                      <Link
+                        href="/projects"
+                        class="text-[13px] font-medium text-[#5a5c60] hover:text-[#0d0e10] dark:text-[#97989b] dark:hover:text-[#f2f3f5]"
+                      >
+                        <Text
+                          style={{ fontFamily: geist }}
+                          class="text-[13px] font-medium text-[#5a5c60] dark:text-[#97989b]"
                         >
-                          <PiSidebarSimple className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
-                        </KitButton>
-                      </Tooltip>,
-                    )}
-
-                    <KitBreadcrumb>
-                      <KitBreadcrumbItem>{model.project}</KitBreadcrumbItem>
-                      <KitBreadcrumbSeparator />
-                      <KitBreadcrumbItem current>
+                          {model.project}
+                        </Text>
+                      </Link>
+                      <Text
+                        style={{ fontFamily: geist }}
+                        class="text-[13px] text-[#5a5c60]/45 dark:text-[#97989b]/45"
+                      >
+                        /
+                      </Text>
+                      <Text
+                        style={{ fontFamily: geist }}
+                        class="text-[13px] font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
+                      >
                         {model.active_file}
-                      </KitBreadcrumbItem>
-                    </KitBreadcrumb>
+                      </Text>
+                    </Row>
 
                     <Container class="px-2.5 py-0.5 rounded-full bg-[#f0f1f2]/80 dark:bg-white/8 border border-[#151618]/6 dark:border-white/9">
                       <Row class="gap-1.5 items-center">
@@ -415,7 +360,7 @@ export default function GpuiMarkdownStudioPage() {
                           class="size-1.5 rounded-full bg-[#27a453] dark:bg-[#45b164] data-[dirty]:bg-[#ed8100] dark:data-[dirty]:bg-[#f08a2a]"
                         />
                         <Text
-                          font={geist}
+                          style={{ fontFamily: geist }}
                           class="text-[11px] font-medium text-[#5a5c60] dark:text-[#97989b]"
                         >
                           {dirtyLabel}
@@ -434,7 +379,7 @@ export default function GpuiMarkdownStudioPage() {
                       onClick={setViewMode("write")}
                     >
                       <Text
-                        font={geist}
+                        style={{ fontFamily: geist }}
                         data-active={viewMode.eq("write")}
                         class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                       >
@@ -447,7 +392,7 @@ export default function GpuiMarkdownStudioPage() {
                       onClick={setViewMode("split")}
                     >
                       <Text
-                        font={geist}
+                        style={{ fontFamily: geist }}
                         data-active={viewMode.eq("split")}
                         class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                       >
@@ -460,7 +405,7 @@ export default function GpuiMarkdownStudioPage() {
                       onClick={setViewMode("preview")}
                     >
                       <Text
-                        font={geist}
+                        style={{ fontFamily: geist }}
                         data-active={viewMode.eq("preview")}
                         class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                       >
@@ -471,38 +416,46 @@ export default function GpuiMarkdownStudioPage() {
 
                   <Spacer />
 
-                  {/* Right: Monochrome Phosphor Controls + Single iOS 26 Blue Save Pill CTA */}
+                  {/* Right: Monochrome Phosphor Controls + Single iOS 26 Blue Save Pill */}
                   <Row class="gap-1.5 items-center">
                     <Tooltip content="Focus Mode">
                       <KitButton
                         variant="ghost"
                         size="icon"
-                        data-active={sidebarOpen.not()}
+                        data-active={focusMode}
                         className={ICON_BTN_CLS}
-                        onClick={setSidebarOpen.toggle}
+                        onClick={setFocusMode.toggle}
                       >
-                        {sidebarOpen.branch(
-                          <PiArrowsOutSimple className="size-4 text-[#5a5c60] dark:text-[#97989b]" />,
+                        {focusMode.branch(
                           <PiArrowsInSimple className="size-4 text-[#005cd4] dark:text-[#66b1ff]" />,
+                          <PiArrowsOutSimple className="size-4 text-[#5a5c60] dark:text-[#97989b]" />,
                         )}
                       </KitButton>
                     </Tooltip>
 
-                    <Tooltip content="Toggle Light / Dark">
+                    <Tooltip content="Insert Section Heading">
                       <KitButton
                         variant="ghost"
                         size="icon"
                         className={ICON_BTN_CLS}
-                        onClick={theme.toggle}
+                        onClick={actions.appendHeading()}
                       >
-                        <Show
-                          when={theme.isDark}
-                          fallback={
-                            <PiMoon className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
-                          }
-                        >
-                          <PiSunFill className="size-4 text-[#f08a2a]" />
-                        </Show>
+                        <PiHash className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
+                      </KitButton>
+                    </Tooltip>
+
+                    <Tooltip content="Editor Tools">
+                      <KitButton
+                        variant="ghost"
+                        size="icon"
+                        data-active={toolsOpen}
+                        className={ICON_BTN_CLS}
+                        onClick={setToolsOpen.toggle}
+                      >
+                        <PiSlidersHorizontal
+                          data-active={toolsOpen}
+                          className="size-4 text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#005cd4] dark:data-[active]:text-[#66b1ff]"
+                        />
                       </KitButton>
                     </Tooltip>
 
@@ -513,7 +466,7 @@ export default function GpuiMarkdownStudioPage() {
                       onClick={actions.save()}
                     >
                       <Text
-                        font={geist}
+                        style={{ fontFamily: geist }}
                         class="text-xs font-semibold text-[#fbfcfd]"
                       >
                         Save
@@ -524,15 +477,80 @@ export default function GpuiMarkdownStudioPage() {
               </GlassCapsule>
             </Container>
 
+            {/* Optional Compact Floating Quick-Insert Drawer */}
+            <Collapsible
+              open={toolsOpen}
+              axis="y"
+              openSize={46}
+              closedSize={0}
+              slideOffset={-6}
+              transition={springs.snappy}
+            >
+              <Container class="w-full px-6 pb-2 justify-center">
+                <Container class="w-full max-w-4xl px-4 py-2 rounded-2xl bg-[#f6f7f8]/84 dark:bg-[#18191b]/86 border border-[#151618]/8 dark:border-white/9 shadow-sm">
+                  <Row class="w-full gap-2.5 items-center">
+                    <Text
+                      style={{ fontFamily: geist }}
+                      class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b]"
+                    >
+                      Quick Insert
+                    </Text>
+                    <KitButton
+                      variant="glass"
+                      size="sm"
+                      onClick={actions.appendHeading()}
+                    >
+                      <Row class="gap-1.5 items-center">
+                        <PiHash className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />
+                        <Text
+                          style={{ fontFamily: geist }}
+                          class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]"
+                        >
+                          Heading
+                        </Text>
+                      </Row>
+                    </KitButton>
+                    <KitButton
+                      variant="glass"
+                      size="sm"
+                      onClick={actions.appendCodeBlock()}
+                    >
+                      <Row class="gap-1.5 items-center">
+                        <PiCode className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />
+                        <Text
+                          style={{ fontFamily: geist }}
+                          class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]"
+                        >
+                          Code Block
+                        </Text>
+                      </Row>
+                    </KitButton>
+                    <Spacer />
+                    <Text
+                      style={{ fontFamily: geistMono }}
+                      class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
+                    >
+                      {model.status_msg}
+                    </Text>
+                  </Row>
+                </Container>
+              </Container>
+            </Collapsible>
+
             {/* Layer 1: Expansive Opaque Typora Editorial Canvas */}
             <Container class="w-full h-full px-6 py-2 bg-white dark:bg-[#121315]">
+              <Motion
+                initial={{ y: 4, opacity: 0 }}
+                animate={{ y: 0, opacity: 1 }}
+                transition={springs.smooth}
+              >
+                <Container class="w-full h-full">
               {viewMode.eq("write").branch(
                 <Container class="w-full h-full justify-center bg-white dark:bg-[#121315]">
                   <KitMarkdownEditor
                     content={model.content}
                     onAction={actions.setContent}
-                    font={geistMono}
-                    size={15}
+                    style={{ fontFamily: geistMono, fontSize: 15 }}
                     placeholder="Start writing in distraction-free Markdown..."
                     className="w-full max-w-3xl h-full pt-4 pb-8 px-6 bg-white dark:bg-[#121315]"
                   />
@@ -549,8 +567,7 @@ export default function GpuiMarkdownStudioPage() {
                     <KitMarkdownEditor
                       content={model.content}
                       onAction={actions.setContent}
-                      font={geistMono}
-                      size={14}
+                      style={{ fontFamily: geistMono, fontSize: 14 }}
                       placeholder="Write Markdown..."
                       className="w-full h-full p-6 bg-white dark:bg-[#121315]"
                     />
@@ -562,6 +579,8 @@ export default function GpuiMarkdownStudioPage() {
                   </KitResizableSplit>,
                 ),
               )}
+                </Container>
+              </Motion>
             </Container>
 
             {/* Layer 2C: Floating Bottom-Right Liquid Glass Status Pill */}
@@ -570,7 +589,7 @@ export default function GpuiMarkdownStudioPage() {
                 {model.save_has_error.branch(
                   <Container class="px-3 py-1 rounded-full bg-[#e12330]/10 border border-[#e12330]/25">
                     <Text
-                      font={geist}
+                      style={{ fontFamily: geist }}
                       class="text-[11px] font-medium text-[#e12330] dark:text-[#f14348]"
                     >
                       {model.save_error}
@@ -580,7 +599,7 @@ export default function GpuiMarkdownStudioPage() {
                 {hasSaveMsg.branch(
                   <Container class="px-3 py-1 rounded-full bg-[#27a453]/10 border border-[#27a453]/22">
                     <Text
-                      font={geist}
+                      style={{ fontFamily: geist }}
                       class="text-[11px] font-medium text-[#27a453] dark:text-[#45b164]"
                     >
                       {model.save_data}
@@ -593,7 +612,7 @@ export default function GpuiMarkdownStudioPage() {
                 <GlassCapsule className={`px-3.5 py-1.5 ${CAPSULE_CLS}`}>
                   <Row class="gap-2.5 items-center">
                     <Text
-                      font={geistMono}
+                      style={{ fontFamily: geistMono }}
                       class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
                     >
                       {model.stats_text()}
@@ -602,7 +621,7 @@ export default function GpuiMarkdownStudioPage() {
                       |
                     </Text>
                     <Text
-                      font={geistMono}
+                      style={{ fontFamily: geistMono }}
                       class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
                     >
                       UTF-8
@@ -614,13 +633,13 @@ export default function GpuiMarkdownStudioPage() {
                       <KitButton
                         variant="ghost"
                         size="icon"
-                        data-active={sidebarOpen.not()}
+                        data-active={focusMode}
                         className="p-1 rounded-full hover:bg-[#101213]/6 dark:hover:bg-white/10"
-                        onClick={setSidebarOpen.toggle}
+                        onClick={setFocusMode.toggle}
                       >
-                        {sidebarOpen.branch(
-                          <PiArrowsOutSimple className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />,
+                        {focusMode.branch(
                           <PiArrowsInSimple className="size-3.5 text-[#005cd4] dark:text-[#66b1ff]" />,
+                          <PiArrowsOutSimple className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />,
                         )}
                       </KitButton>
                     </Tooltip>
@@ -636,9 +655,9 @@ export default function GpuiMarkdownStudioPage() {
       <KitDialog
         open={newFileOpen}
         onClose={setNewFileOpen(false)}
-        title="New Markdown Document"
-        description="Add a new .md note to the active workspace."
-        className="rounded-2xl bg-white/90 border-[#151618]/8 dark:bg-[#18191b]/90 dark:border-white/10"
+        title="Create Markdown File"
+        description="Add a new .md document to the active workspace."
+        className="rounded-2xl bg-white/92 border-[#151618]/8 dark:bg-[#18191b]/92 dark:border-white/10"
         footer={
           <>
             <Spacer />
@@ -667,7 +686,7 @@ export default function GpuiMarkdownStudioPage() {
       >
         <Column class="w-full gap-1.5">
           <Text
-            font={geist}
+            style={{ fontFamily: geist }}
             class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b]"
           >
             Filename
@@ -677,7 +696,7 @@ export default function GpuiMarkdownStudioPage() {
             value={draftFileName}
             onChange={setDraftFileName}
             placeholder="notes.md"
-            font={geistMono}
+            style={{ fontFamily: geistMono }}
           />
         </Column>
       </KitDialog>

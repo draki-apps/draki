@@ -5,6 +5,8 @@ pub mod color;
 pub mod devtools;
 pub mod inspector;
 pub mod markdown;
+#[cfg(feature = "motion")]
+pub mod motion;
 pub mod theme;
 pub mod widgets;
 

@@ -19,7 +19,10 @@ pub use chart_debug::{
     clear_live_charts, get_chart_override, live_charts, report_live_chart, set_chart_override,
 };
 pub use clock::AnimClock;
-pub use lifecycle::{AppHandle, AppLifecycle, DEFAULT_COMMAND_CAPACITY, HostWindowConfig};
+pub use lifecycle::{
+    AppHandle, AppLifecycle, CommandReceiver, CommandRecvError, CommandRecvTimeoutError,
+    CommandTryRecvError, DEFAULT_COMMAND_CAPACITY, HostWindowConfig,
+};
 pub use plugin::{
     AppCommand, BootContext, DrakiPlugin, DummySystemEventListener, PluginBundleMetadata,
     PluginError, PluginEvent, SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef,

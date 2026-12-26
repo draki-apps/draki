@@ -70,7 +70,11 @@ pub struct DrakiPackageManifest {
     #[serde(default)]
     pub crates: BTreeMap<String, CrateRequirement>,
     #[serde(default)]
+    pub engine_crates: BTreeMap<Engine, BTreeMap<String, CrateRequirement>>,
+    #[serde(default)]
     pub bundle_metadata: Option<PluginBundleMetadata>,
+    #[serde(default)]
+    pub style_plugin: Option<serde_json::Value>,
 }
 
 impl DrakiPackageManifest {
@@ -498,6 +502,14 @@ pub fn plan_crate_sync(
                 .or_default()
                 .merge(requirement.clone().into_spec());
         }
+        if let Some(per_engine) = entry.manifest.engine_crates.get(&project_engine) {
+            for (crate_name, requirement) in per_engine {
+                aggregated
+                    .entry(crate_name.clone())
+                    .or_default()
+                    .merge(requirement.clone().into_spec());
+            }
+        }
     }
 
     let abs_project_dir = resolve_abs_dir(project_dir);
@@ -710,29 +722,7 @@ fn find_installed_package_json(abs_project_dir: &Path, package_name: &str) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "draki-cli-manifest-{label}-{}-{n}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use tempfile::TempDir;
 
     #[test]
     fn prefix_filter_matches_official_and_third_party_draki_packages() {
@@ -768,7 +758,7 @@ mod tests {
 
     #[test]
     fn rejects_gpui_package_in_iced_project() {
-        let dir = TempDir::new("engine-mismatch");
+        let dir = TempDir::new().expect("create temp dir");
         let manifest: DrakiPackageManifest = serde_json::from_str(
             r#"{
                 "engine": "gpui",
@@ -781,7 +771,7 @@ mod tests {
             package_name: "@draki/gpui-core".to_string(),
             manifest,
         }];
-        let err = plan_crate_sync(Engine::Iced, &entries, &BTreeMap::new(), &dir.0)
+        let err = plan_crate_sync(Engine::Iced, &entries, &BTreeMap::new(), dir.path())
             .expect_err("gpui package must fail in iced project");
 
         assert!(matches!(
@@ -796,13 +786,13 @@ mod tests {
 
     #[test]
     fn merges_features_deduplicates_and_plans_new_crates() {
-        let dir = TempDir::new("merge-features");
+        let dir = TempDir::new().expect("create temp dir");
         let pkg_a: DrakiPackageManifest = serde_json::from_str(
             r#"{
                 "engine": "iced",
                 "crates": {
                     "iced": { "version": "0.14", "features": ["svg", "image"] },
-                    "draki-iced-core": "0.1"
+                    "draki-ext-widgets": "0.1"
                 }
             }"#,
         )
@@ -829,13 +819,13 @@ mod tests {
             },
         ];
 
-        let actions = plan_crate_sync(Engine::Iced, &entries, &BTreeMap::new(), &dir.0)
+        let actions = plan_crate_sync(Engine::Iced, &entries, &BTreeMap::new(), dir.path())
             .expect("sync plan should succeed");
 
         assert_eq!(actions.len(), 3);
         assert_eq!(
             actions[0].to_cargo_args(),
-            vec!["add", "draki-iced-core@0.1"]
+            vec!["add", "draki-ext-widgets@0.1"]
         );
         assert_eq!(
             actions[1].to_cargo_args(),
@@ -849,7 +839,7 @@ mod tests {
 
     #[test]
     fn preserves_existing_path_and_workspace_dependencies() {
-        let dir = TempDir::new("preserve-deps");
+        let dir = TempDir::new().expect("create temp dir");
         let cargo_toml = r#"
 [package]
 name = "demo"
@@ -882,7 +872,7 @@ iced = { workspace = true, features = ["svg"] }
             manifest,
         }];
 
-        let actions = plan_crate_sync(Engine::Iced, &entries, &existing, &dir.0).unwrap();
+        let actions = plan_crate_sync(Engine::Iced, &entries, &existing, dir.path()).unwrap();
 
         // draki-contract and draki-runtime have no missing features -> skipped completely.
         assert_eq!(actions.len(), 2);
@@ -909,7 +899,7 @@ iced = { workspace = true, features = ["svg"] }
 
     #[test]
     fn preserves_existing_git_branch_when_adding_missing_features() {
-        let dir = TempDir::new("preserve-git");
+        let dir = TempDir::new().expect("create temp dir");
         let cargo_toml = r#"
 [package]
 name = "demo"
@@ -933,7 +923,7 @@ custom-ui = { git = "https://example.com/custom-ui.git", branch = "main", featur
             package_name: "draki-custom".to_string(),
             manifest,
         }];
-        let actions = plan_crate_sync(Engine::Iced, &entries, &existing, &dir.0).unwrap();
+        let actions = plan_crate_sync(Engine::Iced, &entries, &existing, dir.path()).unwrap();
 
         assert_eq!(actions.len(), 1);
         assert_eq!(
@@ -953,9 +943,9 @@ custom-ui = { git = "https://example.com/custom-ui.git", branch = "main", featur
 
     #[test]
     fn uses_sibling_workspace_crate_when_present_in_monorepo() {
-        let root = TempDir::new("monorepo");
-        let sibling_crate = root.0.join("crates/draki-iced-core");
-        let app_dir = root.0.join("examples/my-app");
+        let root = TempDir::new().expect("create temp dir");
+        let sibling_crate = root.path().join("crates/draki-iced-core");
+        let app_dir = root.path().join("examples/my-app");
         fs::create_dir_all(&sibling_crate).unwrap();
         fs::create_dir_all(&app_dir).unwrap();
         fs::write(
@@ -984,9 +974,9 @@ custom-ui = { git = "https://example.com/custom-ui.git", branch = "main", featur
 
     #[test]
     fn project_sync_ignores_unrelated_node_modules_packages() {
-        let root = TempDir::new("ignore-unrelated");
+        let root = TempDir::new().expect("create temp dir");
         fs::write(
-            root.0.join("package.json"),
+            root.path().join("package.json"),
             r#"{
                 "name": "demo-ui",
                 "dependencies": {
@@ -1001,23 +991,23 @@ custom-ui = { git = "https://example.com/custom-ui.git", branch = "main", featur
         )
         .unwrap();
         fs::write(
-            root.0.join("Cargo.toml"),
+            root.path().join("Cargo.toml"),
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n",
         )
         .unwrap();
 
         // Write valid Draki packages AND an unrelated `react` package with a fake `draki` field
         // to prove unrelated packages are never scanned.
-        let draki_core = root.0.join("node_modules/@draki/core");
-        let draki_audio = root.0.join("node_modules/@acme/draki-audio");
-        let react_dir = root.0.join("node_modules/react");
+        let draki_core = root.path().join("node_modules/@draki/core");
+        let draki_audio = root.path().join("node_modules/@acme/draki-audio");
+        let react_dir = root.path().join("node_modules/react");
         fs::create_dir_all(&draki_core).unwrap();
         fs::create_dir_all(&draki_audio).unwrap();
         fs::create_dir_all(&react_dir).unwrap();
 
         fs::write(
             draki_core.join("package.json"),
-            r#"{"name": "@draki/core", "draki": {"crates": {"draki-runtime": "0.1"}}}"#,
+            r#"{"name": "@draki/core", "draki": {"crates": {"draki-ext-runtime": "0.1"}}}"#,
         )
         .unwrap();
         fs::write(
@@ -1031,20 +1021,25 @@ custom-ui = { git = "https://example.com/custom-ui.git", branch = "main", featur
         )
         .unwrap();
 
-        let plan = plan_project_sync(&root.0, Engine::Iced).expect("sync should succeed");
+        let plan = plan_project_sync(root.path(), Engine::Iced).expect("sync should succeed");
         assert_eq!(
             plan.inspected_packages,
             vec!["@acme/draki-audio", "@draki/core"]
         );
         assert!(plan.missing_packages.is_empty());
         assert_eq!(plan.actions.len(), 2);
-        assert_eq!(plan.actions[0].crate_name, "draki-runtime");
+        assert_eq!(plan.actions[0].crate_name, "draki-ext-runtime");
+        assert_eq!(
+            plan.actions[0].to_cargo_args(),
+            vec!["add", "draki-ext-runtime@0.1"]
+        );
         assert_eq!(plan.actions[1].crate_name, "rodio");
+        assert_eq!(plan.actions[1].to_cargo_args(), vec!["add", "rodio@0.20"]);
     }
 
     #[test]
     fn resolves_default_features_optional_renamed_deps_and_manifest_errors() {
-        let dir = TempDir::new("merge-flags");
+        let dir = TempDir::new().expect("create temp dir");
         let existing = parse_cargo_dependencies(
             r#"
 [dependencies]
@@ -1089,7 +1084,7 @@ rt = { package = "draki-runtime", version = "0.1" }
                 },
             ],
             &existing,
-            &dir.0,
+            dir.path(),
         )
         .unwrap();
 
@@ -1116,12 +1111,12 @@ rt = { package = "draki-runtime", version = "0.1" }
 
         // Error variants: Io, Json, Toml
         assert!(matches!(
-            read_package_json(&dir.0.join("missing.json")).unwrap_err(),
+            read_package_json(&dir.path().join("missing.json")).unwrap_err(),
             ManifestError::Io { .. }
         ));
-        fs::write(dir.0.join("bad.json"), "{").unwrap();
+        fs::write(dir.path().join("bad.json"), "{").unwrap();
         assert!(matches!(
-            read_package_json(&dir.0.join("bad.json")).unwrap_err(),
+            read_package_json(&dir.path().join("bad.json")).unwrap_err(),
             ManifestError::Json { .. }
         ));
         assert!(matches!(
@@ -1132,9 +1127,9 @@ rt = { package = "draki-runtime", version = "0.1" }
 
     #[test]
     fn uses_sibling_workspace_plugin_crate_under_plugins_directory() {
-        let root = TempDir::new("monorepo-plugins");
-        let plugin_crate = root.0.join("plugins/draki-plugin-screenshot");
-        let app_dir = root.0.join("examples/my-app");
+        let root = TempDir::new().expect("create temp dir");
+        let plugin_crate = root.path().join("plugins/draki-plugin-screenshot");
+        let app_dir = root.path().join("examples/my-app");
         fs::create_dir_all(&plugin_crate).unwrap();
         fs::create_dir_all(&app_dir).unwrap();
         fs::write(
@@ -1183,5 +1178,65 @@ rt = { package = "draki-runtime", version = "0.1" }
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn syncs_engine_scoped_crates_for_cross_engine_packages_like_motion() {
+        let dir = TempDir::new().expect("create temp dir");
+        let manifest: DrakiPackageManifest = serde_json::from_str(
+            r#"{
+                "crates": { "draki-motion": "0.1" },
+                "engineCrates": {
+                    "iced": { "draki-iced-core": { "version": "0.1", "features": ["motion"] } },
+                    "gpui": { "draki-gpui-core": { "version": "0.1", "features": ["motion"] } }
+                }
+            }"#,
+        )
+        .unwrap();
+        let entries = vec![PackageManifestEntry {
+            package_name: "@draki/motion".to_string(),
+            manifest,
+        }];
+
+        let iced_actions =
+            plan_crate_sync(Engine::Iced, &entries, &BTreeMap::new(), dir.path()).unwrap();
+        assert_eq!(iced_actions.len(), 2);
+        assert_eq!(
+            iced_actions[0].to_cargo_args(),
+            vec!["add", "draki-iced-core@0.1", "--features", "motion"]
+        );
+        assert_eq!(iced_actions[1].to_cargo_args(), vec!["add", "draki-motion@0.1"]);
+
+        let gpui_actions =
+            plan_crate_sync(Engine::Gpui, &entries, &BTreeMap::new(), dir.path()).unwrap();
+        assert_eq!(gpui_actions.len(), 2);
+        assert_eq!(
+            gpui_actions[0].to_cargo_args(),
+            vec!["add", "draki-gpui-core@0.1", "--features", "motion"]
+        );
+        assert_eq!(gpui_actions[1].to_cargo_args(), vec!["add", "draki-motion@0.1"]);
+
+        // Updating an existing path-based engine crate preserves its local path and adds only `motion`.
+        let existing = parse_cargo_dependencies(
+            "[dependencies]\ndraki-iced-core = { path = \"../../crates/draki-iced-core\" }\n",
+            Path::new("Cargo.toml"),
+        )
+        .unwrap();
+        let update_actions =
+            plan_crate_sync(Engine::Iced, &entries, &existing, dir.path()).unwrap();
+        assert_eq!(update_actions.len(), 2);
+        assert!(update_actions[0].is_update_existing);
+        assert_eq!(
+            update_actions[0].to_cargo_args(),
+            vec![
+                "add",
+                "--path",
+                "../../crates/draki-iced-core",
+                "draki-iced-core",
+                "--features",
+                "motion"
+            ]
+        );
+        assert_eq!(update_actions[1].to_cargo_args(), vec!["add", "draki-motion@0.1"]);
     }
 }

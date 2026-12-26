@@ -343,32 +343,42 @@ export function tryLowerReactIconElement(value: unknown): RawHNode | null {
     rawProps.class = combinedClass;
   }
 
-  // Only set explicit width/height from `<FiSun size={20} />` when Tailwind class didn't specify width/height/size.
+  // Only set explicit width/height in style from `<FiSun size={20} />` when class didn't specify width/height/size.
   const hasTwWidth = /(?:^|\s)(?:w-|size-)/.test(combinedClass);
   const hasTwHeight = /(?:^|\s)(?:h-|size-)/.test(combinedClass);
   const parsedW = parseSvgDimensionPx(props.width);
   const parsedH = parseSvgDimensionPx(props.height);
 
-  if (!hasTwWidth) {
-    rawProps.width = parsedW ?? 16;
+  const inlineStyle: Record<string, unknown> = {};
+  if (typeof props.style === "object" && props.style !== null && !Array.isArray(props.style)) {
+    Object.assign(inlineStyle, props.style as Record<string, unknown>);
   }
-  if (!hasTwHeight) {
-    rawProps.height = parsedH ?? 16;
+
+  if (!hasTwWidth && inlineStyle.width === undefined) {
+    inlineStyle.width = parsedW ?? 16;
+  }
+  if (!hasTwHeight && inlineStyle.height === undefined) {
+    inlineStyle.height = parsedH ?? 16;
   }
 
   // Forward explicit `color="#..."` or `style={{ color: "#..." }}` if provided and not "currentColor".
-  const styleColor =
-    typeof props.style === "object" && props.style !== null
-      ? (props.style as Record<string, unknown>).color
-      : undefined;
   const rawColor =
     typeof props.color === "string"
       ? props.color
-      : typeof styleColor === "string"
-        ? styleColor
+      : typeof inlineStyle.color === "string"
+        ? inlineStyle.color
         : undefined;
   if (rawColor && rawColor.trim().toLowerCase() !== "currentcolor") {
-    rawProps.color = rawColor.trim();
+    inlineStyle.color = rawColor.trim();
+  } else if (
+    typeof inlineStyle.color === "string" &&
+    inlineStyle.color.trim().toLowerCase() === "currentcolor"
+  ) {
+    delete inlineStyle.color;
+  }
+
+  if (Object.keys(inlineStyle).length > 0) {
+    rawProps.style = inlineStyle;
   }
 
   return {

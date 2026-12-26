@@ -9,7 +9,7 @@ use draki_runtime::BundleFormat;
 use crate::error::{BundlerError, Result};
 use crate::macos::app::copy_path_recursive;
 use crate::macos::icon::{encode_png_resized, load_or_generate_icon_rgba};
-use crate::runner::find_tool_on_path;
+use crate::runner::find_tool;
 use crate::{BundleArtifact, BundleOptions};
 
 /// Builds a self-contained static web bundle under `<out_dir>/wasm/`.
@@ -36,7 +36,8 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
     let mut uses_bindgen_js = false;
     let wasm_out_path: std::path::PathBuf;
 
-    if let Some(wasm_bindgen) = find_tool_on_path("wasm-bindgen") {
+    let search_paths = options.tool_search_paths.as_deref();
+    if let Some(wasm_bindgen) = find_tool("wasm-bindgen", search_paths) {
         let output = Command::new(&wasm_bindgen)
             .args(["--target", "web", "--out-dir"])
             .arg(&wasm_dir)
@@ -64,7 +65,7 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
 
     if options.config.wasm.optimize
         && wasm_out_path.is_file()
-        && let Some(wasm_opt) = find_tool_on_path("wasm-opt")
+        && let Some(wasm_opt) = find_tool("wasm-opt", search_paths)
     {
         let output = Command::new(&wasm_opt)
             .args(["-Oz", "-o"])
@@ -80,7 +81,6 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
         }
     }
 
-    // Generate PWA PNG icons (192x192 and 512x512).
     let rgba = load_or_generate_icon_rgba(&options.project_dir, options.config.icon.as_deref())?;
     let icon_192 = encode_png_resized(&rgba, 192)?;
     let icon_512 = encode_png_resized(&rgba, 512)?;
@@ -89,7 +89,6 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
     fs::write(wasm_dir.join("icon-512.png"), &icon_512)
         .map_err(|err| BundlerError::io(wasm_dir.join("icon-512.png"), err))?;
 
-    // Copy optional static public directory and extra bundle resources.
     if let Some(public_dir) = &options.config.wasm.public_dir {
         let src = resolve_path(&options.project_dir, public_dir);
         if src.is_dir() {
@@ -104,7 +103,6 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
         copy_path_recursive(&src, &wasm_dir.join(name))?;
     }
 
-    // Write PWA manifest.json and host index.html.
     let manifest_json = render_pwa_manifest(options)?;
     let manifest_path = wasm_dir.join("manifest.json");
     fs::write(&manifest_path, manifest_json)
@@ -163,35 +161,40 @@ fn render_pwa_manifest(options: &BundleOptions) -> Result<String> {
 }
 
 fn render_index_html(options: &BundleOptions, module_stem: &str, uses_bindgen_js: bool) -> String {
-    let title = options
+    let raw_title = options
         .config
         .wasm
         .title
         .clone()
         .unwrap_or_else(|| options.config.resolved_product_name(&options.binary_name));
-    let theme_color = options
-        .config
-        .wasm
-        .theme_color
-        .as_deref()
-        .unwrap_or("#0a0a0a");
-    let bg_color = options
-        .config
-        .wasm
-        .background_color
-        .as_deref()
-        .unwrap_or("#0a0a0a");
-    let canvas_id = options
+    let title = html_escape(&raw_title);
+    let theme_color = html_escape(
+        options
+            .config
+            .wasm
+            .theme_color
+            .as_deref()
+            .unwrap_or("#0a0a0a"),
+    );
+    let bg_color = html_escape(
+        options
+            .config
+            .wasm
+            .background_color
+            .as_deref()
+            .unwrap_or("#0a0a0a"),
+    );
+    let raw_canvas_id = options
         .config
         .wasm
         .canvas_id
         .as_deref()
+        .filter(|id| is_safe_canvas_id(id))
         .unwrap_or("draki-canvas");
+    let canvas_id = html_escape(raw_canvas_id);
 
     let boot_script = if uses_bindgen_js {
-        format!(
-            "import init from './{module_stem}.js';\n      init('./{module_stem}_bg.wasm');"
-        )
+        format!("import init from './{module_stem}.js';\n      await init();")
     } else {
         format!(
             "const resp = await fetch('./{module_stem}.wasm');\n      const bytes = await resp.arrayBuffer();\n      const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});\n      if (typeof instance.exports._start === 'function') {{ instance.exports._start(); }}"
@@ -221,6 +224,24 @@ fn render_index_html(options: &BundleOptions, module_stem: &str, uses_bindgen_js
            </body>\n\
          </html>\n"
     )
+}
+
+fn is_safe_canvas_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn resolve_path(project_dir: &Path, path: &Path) -> std::path::PathBuf {

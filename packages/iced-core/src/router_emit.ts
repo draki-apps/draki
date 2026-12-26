@@ -3,6 +3,7 @@ import {
   collectDevToolsManifest,
   type AppIrTree,
   type DevToolsRouteEntry,
+  type DrakiWindowConfig,
 } from "@draki/core";
 import { emitLottiePoolConstants } from "./lottie_emit.ts";
 import {
@@ -28,6 +29,7 @@ export interface GenerateAppRouterOptions {
   defaultTheme?: "light" | "dark" | "system";
   devtools?: boolean;
   projectDir?: string;
+  window?: DrakiWindowConfig;
 }
 
 export function generateAppRouterRs(
@@ -48,6 +50,10 @@ export function generateAppRouterRs(
     typeof defaultThemeOrOptions === "string"
       ? extraOptions?.projectDir
       : (defaultThemeOrOptions.projectDir ?? extraOptions?.projectDir);
+  const windowConfig =
+    typeof defaultThemeOrOptions === "string"
+      ? extraOptions?.window
+      : (defaultThemeOrOptions.window ?? extraOptions?.window);
 
   let devtoolsManifestJson: string | undefined;
   let devtoolsRoutes: Map<string, DevToolsRouteEntry> | undefined;
@@ -289,6 +295,7 @@ export function generateAppRouterRs(
       defaultTitleExpr: col.defaultTitleExpr ?? '"Draki App".to_string()',
       devtools,
       devtoolsRouteMetaArms: col.devtoolsRouteMetaArms,
+      windowConfig,
     }),
     "",
     ...slotRenderFnDefs,

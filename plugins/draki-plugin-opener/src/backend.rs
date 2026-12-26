@@ -68,8 +68,9 @@ impl OpenerBackend for SystemOpener {
         {
             use std::process::{Command, Stdio};
 
-            let status = Command::new("open")
+            let status = Command::new("/usr/bin/open")
                 .arg("-R")
+                .arg("--")
                 .arg(path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -82,7 +83,7 @@ impl OpenerBackend for SystemOpener {
             if !status.success() {
                 return Err(OpenerError::ExecutionFailed {
                     target: path.display().to_string(),
-                    message: format!("`open -R` exited with {status}"),
+                    message: format!("`/usr/bin/open -R` exited with {status}"),
                 });
             }
             Ok(())
@@ -90,11 +91,20 @@ impl OpenerBackend for SystemOpener {
 
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
             use std::process::{Command, Stdio};
 
-            Command::new("explorer")
-                .arg("/select,")
-                .arg(path)
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let abs = std::path::absolute(path).map_err(|err| OpenerError::ExecutionFailed {
+                target: path.display().to_string(),
+                message: err.to_string(),
+            })?;
+            let select_arg = format_windows_explorer_select_arg(&abs.to_string_lossy())?;
+
+            Command::new("explorer.exe")
+                .raw_arg(select_arg)
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -142,5 +152,79 @@ impl OpenerBackend for SystemOpener {
         Err(OpenerError::Unsupported(
             "revealing local filesystem paths is unavailable on wasm32".to_string(),
         ))
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_explorer_path(raw: &str) -> String {
+    let backslashed = raw.replace('/', "\\");
+    if let Some(unc) = backslashed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = backslashed.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        backslashed
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_explorer_select_arg(raw: &str) -> Result<String, OpenerError> {
+    let normalized = normalize_windows_explorer_path(raw);
+    if normalized.contains('"') {
+        return Err(OpenerError::ExecutionFailed {
+            target: raw.to_string(),
+            message: "Windows Explorer path must not contain double quotes".to_string(),
+        });
+    }
+    Ok(format!("/select,\"{normalized}\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_windows_explorer_select_arg, normalize_windows_explorer_path};
+    use crate::OpenerError;
+
+    #[test]
+    fn windows_explorer_path_normalizes_separators_and_strips_verbatim_prefixes() {
+        assert_eq!(
+            normalize_windows_explorer_path("C:/Users/alice/report.txt"),
+            r"C:\Users\alice\report.txt"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(r"\\?\C:\Users\alice/report.txt"),
+            r"C:\Users\alice\report.txt"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(r"\\?\UNC\fileserver\share/report.txt"),
+            r"\\fileserver\share\report.txt"
+        );
+    }
+
+    #[test]
+    fn windows_explorer_select_arg_quotes_spaces_and_commas_and_rejects_double_quotes() {
+        assert_eq!(
+            format_windows_explorer_select_arg(r"C:\Users\alice\My Reports\Q1, Q2 summary.txt")
+                .expect("spaces and commas must be formatted inside /select,\"...\""),
+            r#"/select,"C:\Users\alice\My Reports\Q1, Q2 summary.txt""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(r"\\?\C:/Users/alice/A, B/file name.md")
+                .expect("verbatim prefix with spaces and commas must normalize cleanly"),
+            r#"/select,"C:\Users\alice\A, B\file name.md""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(r"\\?\UNC\fileserver\shared docs/a, b.txt")
+                .expect("UNC path with spaces and commas must normalize cleanly"),
+            r#"/select,"\\fileserver\shared docs\a, b.txt""#
+        );
+
+        let quoted = r#"C:\Users\alice\bad"name.txt"#;
+        let err = format_windows_explorer_select_arg(quoted)
+            .expect_err("path containing double quotes must be rejected");
+        assert!(matches!(
+            err,
+            OpenerError::ExecutionFailed { ref target, ref message }
+                if target == quoted && message.contains("double quotes")
+        ));
     }
 }

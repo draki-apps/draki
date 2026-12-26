@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
 import {
   StaticEvalError,
@@ -9,6 +10,21 @@ import {
 } from "@draki/core";
 import { emitContractRustModule } from "../src/contract_emit.ts";
 import { formatRustCode, generateAppRouterRs, iced } from "../src/index.ts";
+
+function assertValidRustSyntax(code: string): void {
+  const res = spawnSync("rustfmt", ["--edition", "2024"], {
+    input: code,
+    encoding: "utf8",
+  });
+  if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT") {
+    return;
+  }
+  assert.equal(
+    res.status,
+    0,
+    `Generated Rust failed rustfmt syntax check:\n${res.stderr}`,
+  );
+}
 
 function emitSinglePageApp(
   doc: IrDocument,
@@ -394,8 +410,61 @@ describe("@draki/iced-core codegen", () => {
     assert.equal((code.match(/draki_iced_core::motion::DrakiMotion::new\(/g) ?? []).length, 2);
     assert.match(code, /draki_iced_core::motion::DrakiMotionConfig/);
     assert.match(code, /duration:\s*0\.45_f32/);
-    assert.match(code, /scale:\s*1\.03_f32/);
+    assert.match(code, /while_hover:\s*Some\(draki_iced_core::motion::DrakiMotionPose\s*\{[^}]*scale_x:\s*1\.03_f32,\s*scale_y:\s*1\.03_f32/);
+    assert.match(code, /while_tap:\s*Some\(draki_iced_core::motion::DrakiMotionPose\s*\{[^}]*scale_x:\s*0\.97_f32,\s*scale_y:\s*0\.97_f32/);
     assert.match(code, /curve:\s*&MOTION_CURVE_0/);
+  });
+
+  test("emits real-time TransitionDriver::Spring, animated layout width, clip, exit, and layout_id for Iced <Motion>", () => {
+    const linearCurve = Array.from({ length: 65 }, (_, i) => i / 64);
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Motion",
+        props: {
+          motion: {
+            kind: "motion",
+            initial: { x: -12, y: 0, scale: 1, opacity: 0, width: 48 },
+            animate: { x: 0, y: 0, scale: 1, opacity: 1, width: 224 },
+            exit: { x: -12, y: 0, scale: 1, opacity: 0, width: 0 },
+            duration: 0.35,
+            delay: 0,
+            repeat: 0,
+            repeat_type: "loop",
+            curve: linearCurve,
+            spring: { stiffness: 380, damping: 36, mass: 1 },
+            clip: true,
+            unmount_on_exit: true,
+            layout: true,
+            layout_id: "sidebar-dock",
+          },
+        },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {},
+              children: [{ kind: "text", value: "Spring Sidebar" }],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assert.doesNotMatch(code, /MOTION_CURVE_0/);
+    assert.match(code, /draki_iced_core::motion::TransitionDriver::Spring\(/);
+    assert.match(code, /SpringParams::new\(380\.0_f32,\s*36\.0_f32,\s*1\.0_f32\)/);
+    assert.match(code, /initial:\s*draki_iced_core::motion::DrakiMotionPose\s*\{[^}]*opacity:\s*0\.0_f32,\s*width:\s*Some\(48\.0_f32\)/);
+    assert.match(code, /width:\s*Some\(224\.0_f32\)/);
+    assert.match(code, /exit:\s*Some\(draki_iced_core::motion::DrakiMotionPose\s*\{[^}]*x:\s*-12\.0_f32[^}]*opacity:\s*0\.0_f32,\s*width:\s*Some\(0\.0_f32\)/);
+    assert.match(code, /clip:\s*true/);
+    assert.match(code, /unmount_on_exit:\s*true/);
+    assert.match(code, /layout:\s*true/);
+    assert.match(code, /layout_id:\s*Some\("sidebar-dock"\)/);
   });
 
   test("emits MOTION_TRACK_0 for keyframe arrays and elides pure stagger orchestrator <Motion>", () => {
@@ -2086,17 +2155,27 @@ describe("@draki/iced-core codegen", () => {
     };
 
     const code = emitSinglePageApp(doc);
+    assertValidRustSyntax(code);
 
     // AppBuilder fluent API
     assert.match(code, /pub struct AppBuilder/);
     assert.match(code, /pub fn builder\(\) -> AppBuilder/);
     assert.match(code, /pub fn app_name\(self, name: impl Into<String>\) -> Self/);
     assert.match(code, /pub fn app_id\(self, id: impl Into<String>\) -> Self/);
+    assert.match(code, /AppBuilder::app_name\(\) must be called before handle\(\)/);
+    assert.match(code, /AppBuilder::app_id\(\) must be called before handle\(\)/);
+    assert.doesNotMatch(code, /drop\(pending\);/);
+    assert.match(code, /eprintln!\("draki iced on_window_ready failed: \{err\}"\)/);
     assert.match(code, /pub fn window_size\(mut self, width: f32, height: f32\) -> Self/);
     assert.match(code, /pub fn title\(mut self, title: impl Into<String>\) -> Self/);
     assert.match(code, /pub fn decorations\(mut self, enabled: bool\) -> Self/);
     assert.match(code, /pub fn resizable\(mut self, enabled: bool\) -> Self/);
     assert.match(code, /pub fn always_on_top\(mut self, enabled: bool\) -> Self/);
+    assert.match(code, /pub fn transparent_titlebar\(mut self, enabled: bool\) -> Self/);
+    assert.match(code, /pub fn blurred_background\(mut self, enabled: bool\) -> Self/);
+    assert.match(code, /title_hidden: window_cfg\.transparent_titlebar/);
+    assert.match(code, /titlebar_transparent: window_cfg\.transparent_titlebar/);
+    assert.match(code, /fullsize_content_view: window_cfg\.transparent_titlebar/);
     assert.match(code, /pub fn plugin<P: DrakiPlugin>\(self, plugin: P\) -> Result<Self, PluginError>/);
     assert.match(code, /pub fn plugin_if_supported<P: DrakiPlugin>\(self, plugin: P\) -> Result<Self, PluginError>/);
     assert.match(code, /pub fn on_boot<F>\(self, hook: F\) -> Self/);
@@ -2116,15 +2195,70 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /iced::Subscription::run_with\(key, __draki_command_stream\)/);
     assert.match(code, /SystemEvent::RouteChanged/);
     assert.match(code, /SystemEvent::ThemeChanged/);
-    assert.match(code, /impl Drop for App/);
+    assert.match(code, /impl Drop for App \{\s*fn drop\(&mut self\) \{\s*self\.shutdown_lifecycle\(\);\s*\}\s*\}/);
 
     // Backwards-compatible surface preserved
     assert.match(code, /pub fn boot\(\) -> \(Self, iced::Task<AppMessage>\)/);
+    assert.match(code, /pub fn run\(\) -> iced::Result/);
     assert.match(code, /pub fn settings\(\) -> iced::Settings/);
     assert.match(code, /pub fn fonts\(\) -> Vec<std::borrow::Cow<'static, \[u8\]>>/);
   });
 
-  test("emits plugin_effect host PluginEvent dispatches for stateful, combined, and stateless pages", () => {
+  test("emits declarative draki.json window config into Iced AppBuilder::default and App::run", () => {
+    const code = generateAppRouterRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Hi" }] },
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+      {
+        defaultTheme: "light",
+        window: {
+          title: "Iced Studio",
+          width: 1360,
+          height: 860,
+          minWidth: 700,
+          minHeight: 500,
+          decorations: true,
+          resizable: true,
+          alwaysOnTop: false,
+          transparentTitlebar: true,
+          blurredBackground: false,
+        },
+      },
+    );
+
+    assert.match(code, /title: Some\("Iced Studio"\.to_string\(\)\)/);
+    assert.match(code, /width: 1360\.0_f32/);
+    assert.match(code, /height: 860\.0_f32/);
+    assert.match(code, /min_size: Some\(\(700\.0_f32, 500\.0_f32\)\)/);
+    assert.match(code, /decorations: true/);
+    assert.match(code, /transparent_titlebar: true/);
+    assert.match(code, /blurred_background: false/);
+    assert.match(code, /transparent: window_cfg\.blurred_background/);
+    assert.match(code, /pub fn run\(\) -> iced::Result/);
+  });
+
+  test("emits plugin_effect host PluginEvent dispatches, JSON notify, result routing, and sanitized identifiers across stateful, combined, and stateless pages", () => {
     const statefulDoc: IrDocument = {
       version: 1,
       kind: "page",
@@ -2192,7 +2326,7 @@ describe("@draki/iced-core codegen", () => {
                     {
                       op: "plugin_effect",
                       plugin: "dialog",
-                      command: "open_file",
+                      command: "pick_file",
                       args: [],
                       target_field: "picked",
                     },
@@ -2209,27 +2343,196 @@ describe("@draki/iced-core codegen", () => {
               children: [{ kind: "text", value: "Dialog & Capture" }],
             },
           },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "fs",
+                      command: "file.read",
+                      args: [{ kind: "string", value: "/tmp/a.txt" }],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Read" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "rpc",
+                      command: "ns:call",
+                      args: [],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Call" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [{ op: "widget_focus", target_id: "email.input" }],
+                },
+              },
+              children: [{ kind: "text", value: "Focus Email" }],
+            },
+          },
         ],
       },
     };
 
     const code = emitSinglePageApp(statefulDoc);
-    assert.match(code, /EmitPluginEvent\(draki_runtime::PluginEvent\)/);
+    assertValidRustSyntax(code);
+    assert.match(
+      code,
+      /EmitPluginEvent\(\s*draki_runtime::PluginEvent,\s*Option<fn\(Option<String>\) -> Message>,?\s*\)/,
+    );
     assert.match(code, /PluginResultPicked\(Option<String>\)/);
     assert.match(code, /PluginResultShot\(Option<String>\)/);
+    assert.match(code, /PluginFsFileRead/);
+    assert.match(code, /PluginRpcNsCall/);
+    assert.match(code, /FocusEmailInput/);
     assert.match(
       code,
       /draki_runtime::PluginEvent::new\(\s*"opener",\s*"open_url",\s*"https:\/\/draki\.dev"\.to_string\(\),?\s*\)/,
     );
     assert.match(
       code,
-      /draki_runtime::PluginEvent::new\(\s*"notification",\s*"send",\s*format!\("\{\}\\n\{\}", "Done"\.to_string\(\), self\.count\.to_string\(\)\),?\s*\)/,
+      /draki_runtime::PluginEvent::new\(\s*"notification",\s*"send",\s*format!\(\s*"\{\{\\"title\\":\{\},\\"body\\":\{\}\}\}",\s*super::__draki_json_string\("Done"\),\s*super::__draki_json_string\(&self\.count\.to_string\(\)\),?\s*\),?\s*\)/,
     );
     assert.match(
       code,
-      /AppMessage::PageHome\(page_home::Message::EmitPluginEvent\(event\)\)/,
+      /draki_runtime::PluginEvent::new\(\s*"dialog",\s*"pick_file",\s*"\{\}"\.to_string\(\),?\s*\),\s*Some\(Message::PluginResultPicked\)/,
     );
+    assert.match(
+      code,
+      /AppMessage::PageHome\(page_home::Message::EmitPluginEvent\(event, on_result\)\)/,
+    );
+    assert.match(code, /self\.pending_plugin_results\.push\(/);
+    assert.match(code, /__draki_is_plugin_result_kind\(&event\.kind\)/);
+    assert.match(code, /fn __draki_is_plugin_error_kind\(kind: &str\) -> bool/);
+    assert.match(code, /__draki_is_plugin_error_kind\(&event\.kind\)/);
+    assert.match(code, /__draki_parse_plugin_result_payload\(&event\.payload\)/);
     assert.match(code, /self\.notify_lifecycle_event\(&SystemEvent::Plugin\(event\)\)/);
+
+    // Combined page (#[draki_model] + useUiState + plugin_effect) exercises router/helpers.ts combined arm!
+    const combinedContract: RustContractSpec = {
+      rsPath: "/tmp/app/page.rs",
+      genTsPath: "/tmp/app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [{ name: "title", rustType: "String", tsType: "string", autoSet: true, autoToggle: false }],
+      methods: [{ name: "save", kind: "action", params: [] }],
+    };
+    const combinedDoc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      local_states: [{ id: "picked", kind: "string", initial: "" }],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "combined_action",
+                  actions: [
+                    { kind: "contract_action", variant: "Save" },
+                    {
+                      kind: "local_action",
+                      ops: [
+                        {
+                          op: "plugin_effect",
+                          plugin: "dialog",
+                          command: "pick_file",
+                          args: [],
+                          target_field: "picked",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Save & Pick" }],
+            },
+          },
+        ],
+      },
+    };
+    const combinedCode = emitSinglePageApp(combinedDoc, combinedContract);
+    assertValidRustSyntax(combinedCode);
+    assert.match(
+      combinedCode,
+      /AppMessage::PageHome\(\s*page_home_combined::Message::Ui\(\s*page_home_ui::UiMessage::EmitPluginEvent\(\s*event,\s*on_result,?\s*\),?\s*\),?\s*\)/,
+    );
+    assert.match(
+      combinedCode,
+      /AppMessage::PageHome\(\s*page_home_combined::Message::Ui\(cb\(val\)\),?\s*\)/,
+    );
+    assert.match(combinedCode, /Some\(UiMessage::PluginResultPicked\)/);
+
+    // Non-Display Iced widget state kinds passed as pluginEffect string args must fail fast!
+    for (const badState of [
+      { id: "md", kind: "markdown_items" as const, source: "# hi" },
+      { id: "qr", kind: "qr_data" as const, payload: "https://draki.dev" },
+      { id: "cb", kind: "combo_box" as const, options: ["a"] },
+      { id: "pg", kind: "pane_grid" as const, axis: "vertical" as const, ratio: 0.5, paneCount: 2 },
+    ]) {
+      const badDoc: IrDocument = {
+        version: 1,
+        kind: "page",
+        source: "app/bad/page.tsx",
+        local_states: [badState],
+        root: {
+          tag: "Button",
+          props: {
+            on_press: {
+              kind: "local_action",
+              ops: [
+                {
+                  op: "plugin_effect",
+                  plugin: "custom",
+                  command: "send",
+                  args: [{ kind: "state", field: badState.id }],
+                },
+              ],
+            },
+          },
+          children: [{ kind: "text", value: "Bad" }],
+        },
+      };
+      assert.throws(
+        () => emitSinglePageApp(badDoc),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          err.message.includes(badState.kind) &&
+          err.message.includes("cannot be converted to a string effect argument"),
+      );
+    }
 
     // Stateless page (no local_states) with a plugin_effect still synthesizes an auto-state module!
     const statelessTree: AppIrTree = {
@@ -2272,9 +2575,13 @@ describe("@draki/iced-core codegen", () => {
       ],
     };
     const statelessCode = formatRustCode(generateAppRouterRs(statelessTree, "/tmp/out"));
+    assertValidRustSyntax(statelessCode);
     assert.match(statelessCode, /pub struct State \{\}/);
     assert.match(statelessCode, /PluginOpenerOpenUrl/);
-    assert.match(statelessCode, /EmitPluginEvent\(draki_runtime::PluginEvent\)/);
+    assert.match(
+      statelessCode,
+      /EmitPluginEvent\(\s*draki_runtime::PluginEvent,\s*Option<fn\(Option<String>\) -> Message>,?\s*\)/,
+    );
   });
 
   test("default devtools: false emits zero DevTools overhead while supporting RouterMessage::Jump and AnimClock::effective", () => {
@@ -2575,4 +2882,191 @@ describe("@draki/iced-core codegen", () => {
     assert.doesNotMatch(String(viaOptOverride[0]!.content), /DRAKI_DEVTOOLS_MANIFEST_JSON/);
   });
 
+  test("emits Iced 0.14 RichText, nested Span styles, monospace font, decorated Text, and per-side Container borders", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      local_states: [{ id: "count", kind: "int", initial: 1 }],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Container",
+              props: {
+                border_left: { kind: "number", value: 4 },
+                border_color: { kind: "color", r: 212, g: 212, b: 216 },
+                width: { kind: "length", mode: "fill" },
+              },
+              dark: {
+                props: {
+                  border_color: { kind: "color", r: 63, g: 63, b: 70 },
+                },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "RichText",
+                    props: {
+                      size: { kind: "number", value: 15 },
+                      font_family: { kind: "string", value: "__monospace__" },
+                    },
+                    children: [
+                      { kind: "text", value: "Count: " },
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Span",
+                          props: {
+                            weight: { kind: "string", value: "bold" },
+                            color: { kind: "color", r: 215, g: 58, b: 73 },
+                            underline: { kind: "boolean", value: true },
+                            href: { kind: "string", value: "/" },
+                          },
+                          dark: {
+                            props: {
+                              color: { kind: "color", r: 249, g: 117, b: 131 },
+                            },
+                          },
+                          children: [{ kind: "state", path: ["count"], source: "ui" }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {
+                strikethrough: { kind: "boolean", value: true },
+              },
+              children: [{ kind: "text", value: "Deprecated" }],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    assertValidRustSyntax(code);
+
+    // Per-side left border bar (4px) with dark/light color switch, without full-box iced::Border
+    assert.ok(code.includes("iced::widget::Stack::new()"));
+    assert.match(code, /width\(iced::Length::Fixed\(4\.0_f32\)\)/);
+    assert.match(
+      code,
+      /if theme\.extended_palette\(\)\.is_dark\s*\{\s*iced::Color::from_rgb8\(63, 63, 70\)\s*\}\s*else\s*\{\s*iced::Color::from_rgb8\(212, 212, 216\)\s*\}/,
+    );
+    assert.doesNotMatch(code, /iced::Border\s*\{/);
+
+    // Bold Span inside monospace RichText preserves Family::Monospace alongside Weight::Bold
+    assert.match(
+      code,
+      /iced::Font\s*\{\s*family:\s*iced::font::Family::Monospace,\s*weight:\s*iced::font::Weight::Bold,\s*\.\.iced::Font::DEFAULT\s*\}/,
+    );
+    assert.match(
+      code,
+      /\.color\(\s*if theme_mode\.is_dark\(\)\s*\{\s*iced::Color::from_rgb8\(249, 117, 131\)\s*\}\s*else\s*\{\s*iced::Color::from_rgb8\(215, 58, 73\)\s*\}\s*\)/,
+    );
+    assert.ok(code.includes(".underline(true)"));
+    assert.ok(code.includes(".link(0usize)"));
+    assert.match(
+      code,
+      /\.on_link_click\(move \|__draki_link_idx: usize\| match __draki_link_idx \{\s*0usize => RouteEvent::Router\(RouterMessage::Push\(Location::parse\("\/"\)\)\),\s*_ => RouteEvent::Noop,?\s*\}\)/,
+    );
+
+    // Decorated <Text strikethrough> lowers via emitDecoratedTextAsRich
+    assert.match(
+      code,
+      /iced::widget::rich_text::<\(\), _, _, _>\(\s*vec!\[\s*iced::widget::span\("Deprecated"\)\s*\.strikethrough\(true\),?\s*\],?\s*\)/,
+    );
+  });
+
+  test("rejects broken Iced <Span href> and emits Span bg/border/padding, dark-only bg, and all per-side borders", () => {
+    assert.throws(
+      () =>
+        emitSinglePageApp({
+          version: 1,
+          kind: "page",
+          source: "app/page.tsx",
+          root: {
+            tag: "RichText",
+            props: {},
+            children: [
+              {
+                kind: "node",
+                node: {
+                  tag: "Span",
+                  props: { href: { kind: "string", value: "/broken" } },
+                  children: [{ kind: "text", value: "Broken" }],
+                },
+              },
+            ],
+          },
+        }),
+      (err) =>
+        err instanceof StaticEvalError &&
+        err.tag === "Span" &&
+        err.prop === "href" &&
+        /does not match any route/.test(err.message),
+    );
+
+    const code = emitSinglePageApp({
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Container",
+        props: {
+          border_top: { kind: "number", value: 2 },
+          border_right: { kind: "number", value: 3 },
+          border_bottom: { kind: "number", value: 1 },
+          border_color: { kind: "color", r: 200, g: 200, b: 200 },
+        },
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "RichText",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Span",
+                    props: {
+                      padding: { kind: "padding", top: 1, right: 5, bottom: 1, left: 5 },
+                      radius: { kind: "number", value: 4 },
+                      border_width: { kind: "number", value: 1 },
+                    },
+                    dark: {
+                      props: {
+                        bg: { kind: "color", r: 38, g: 38, b: 38 },
+                        border_color: { kind: "color", r: 82, g: 82, b: 82 },
+                      },
+                    },
+                    children: [{ kind: "text", value: "code" }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    assertValidRustSyntax(code);
+    assert.ok(code.includes(".background_maybe("));
+    assert.ok(code.includes(".padding([1.0_f32, 5.0_f32])"));
+    assert.ok(code.includes("iced::alignment::Horizontal::Right"));
+    assert.ok(code.includes("height(iced::Length::Fixed(2.0_f32))"));
+    assert.ok(code.includes("height(iced::Length::Fixed(1.0_f32))"));
+  });
 });

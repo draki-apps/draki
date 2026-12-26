@@ -49,19 +49,6 @@ export const PROP_ALIASES: Record<string, string> = {
   cellSize: "cell_size",
   totalSize: "total_size",
   initialValue: "initial_value",
-  maxWidth: "max_width",
-  maxHeight: "max_height",
-  lineHeight: "line_height",
-  borderColor: "border_color",
-  borderWidth: "border_width",
-  textColor: "color",
-  textSize: "size",
-  fontWeight: "weight",
-  font: "font_family",
-  fontFamily: "font_family",
-  fontStyle: "font_style",
-  alignX: "align_x",
-  alignY: "align_y",
   highlightTheme: "highlight_theme",
   syncPreview: "sync_preview",
   dirtyFlag: "dirty_flag",
@@ -73,16 +60,36 @@ export const DARK_VISUAL_PROPS = new Set([
   "color",
   "border_color",
   "border_width",
+  "border_left",
+  "border_right",
+  "border_top",
+  "border_bottom",
   "radius",
   "opacity",
   "shadow",
 ]);
 
-export const EXPLICIT_STATE_PROP_MAP: Record<string, InteractionState> = {
-  hover: "hovered",
-  active: "pressed",
-  disabledStyle: "disabled",
-};
+export const REMOVED_STATE_STYLE_PROPS = new Set(["hover", "active", "disabledStyle"]);
+
+export const REMOVED_FLAT_STYLE_ALIASES = new Set([
+  "textColor",
+  "textSize",
+  "borderColor",
+  "borderWidth",
+  "borderLeft",
+  "borderRight",
+  "borderTop",
+  "borderBottom",
+  "maxWidth",
+  "maxHeight",
+  "lineHeight",
+  "fontWeight",
+  "font",
+  "fontFamily",
+  "fontStyle",
+  "alignX",
+  "alignY",
+]);
 
 export function stateBindingToIr(binding: {
   path: string[];

@@ -33,6 +33,9 @@ pub enum AutostartError {
     #[error("invalid executable path `{path}`: {reason}")]
     InvalidExecutablePath { path: PathBuf, reason: String },
 
+    #[error("invalid launch argument: {reason}")]
+    InvalidArg { reason: String },
+
     #[error("autostart backend failed during `{operation}`: {message}")]
     BackendFailed {
         operation: &'static str,
@@ -67,13 +70,38 @@ impl AutostartConfig {
         })
     }
 
-    pub fn with_args<I, S>(mut self, args: I) -> Self
+    pub fn with_arg(mut self, arg: impl Into<String>) -> Result<Self, AutostartError> {
+        let arg = arg.into();
+        validate_arg(&arg)?;
+        self.args.push(arg);
+        Ok(self)
+    }
+
+    pub fn with_args<I, S>(mut self, args: I) -> Result<Self, AutostartError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.args = args.into_iter().map(Into::into).collect();
-        self
+        let validated = args
+            .into_iter()
+            .map(|arg| {
+                let arg = arg.into();
+                validate_arg(&arg)?;
+                Ok(arg)
+            })
+            .collect::<Result<Vec<String>, AutostartError>>()?;
+        self.args = validated;
+        Ok(self)
+    }
+
+    /// Validates all invariants on `app_name`, `app_path`, and `args`.
+    pub fn validate(&self) -> Result<(), AutostartError> {
+        validate_app_name(&self.app_name)?;
+        validate_executable_path(&self.app_path)?;
+        for arg in &self.args {
+            validate_arg(arg)?;
+        }
+        Ok(())
     }
 
     pub fn with_hidden(mut self, hidden: bool) -> Self {
@@ -129,6 +157,11 @@ fn validate_app_name(app_name: &str) -> Result<(), AutostartError> {
             reason: "application name must not have leading or trailing whitespace".to_string(),
         });
     }
+    if app_name == "." || app_name == ".." || app_name.contains("..") {
+        return Err(AutostartError::InvalidAppName {
+            reason: "application name must not be `.` or contain `..`".to_string(),
+        });
+    }
     if app_name
         .chars()
         .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
@@ -136,6 +169,15 @@ fn validate_app_name(app_name: &str) -> Result<(), AutostartError> {
         return Err(AutostartError::InvalidAppName {
             reason: "application name must not contain control characters or path separators"
                 .to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_arg(arg: &str) -> Result<(), AutostartError> {
+    if arg.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
+        return Err(AutostartError::InvalidArg {
+            reason: "launch argument must not contain NUL, CR, or LF characters".to_string(),
         });
     }
     Ok(())
@@ -200,6 +242,7 @@ impl SystemAutostartBackend {
         config: &AutostartConfig,
         operation: &'static str,
     ) -> Result<auto_launch::AutoLaunch, AutostartError> {
+        config.validate()?;
         let app_path = config
             .app_path()
             .to_str()
@@ -213,6 +256,7 @@ impl SystemAutostartBackend {
         builder
             .set_app_name(config.app_name())
             .set_app_path(app_path)
+            .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
             .set_args(&effective_args);
         builder.build().map_err(|err| AutostartError::BackendFailed {
             operation,
@@ -299,13 +343,11 @@ impl InMemoryAutostartBackend {
 
     /// Returns a snapshot of the stored configuration for `app_name`, if enabled.
     pub fn registered_config(&self, app_name: &str) -> Option<AutostartConfig> {
-        {
-            let guard = self
-                .entries
-                .lock()
-                .expect("in-memory autostart backend mutex poisoned");
-            guard.get(app_name).cloned()
-        }
+        let guard = self
+            .entries
+            .lock()
+            .expect("in-memory autostart backend mutex poisoned");
+        guard.get(app_name).cloned()
     }
 }
 
@@ -386,24 +428,27 @@ impl<B: AutostartBackend> AutostartPlugin<B> {
     }
 
     pub fn enable(&self) -> Result<(), AutostartError> {
+        self.config.validate()?;
         self.backend.enable(&self.config)
     }
 
     pub fn disable(&self) -> Result<(), AutostartError> {
+        self.config.validate()?;
         self.backend.disable(&self.config)
     }
 
     pub fn is_enabled(&self) -> Result<bool, AutostartError> {
+        self.config.validate()?;
         self.backend.is_enabled(&self.config)
     }
 
     pub fn toggle(&self) -> Result<bool, AutostartError> {
-        let currently_enabled = self.backend.is_enabled(&self.config)?;
+        let currently_enabled = self.is_enabled()?;
         if currently_enabled {
-            self.backend.disable(&self.config)?;
+            self.disable()?;
             Ok(false)
         } else {
-            self.backend.enable(&self.config)?;
+            self.enable()?;
             Ok(true)
         }
     }
@@ -478,6 +523,8 @@ impl<B: AutostartBackend + 'static> DrakiPlugin for AutostartPlugin<B> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
 
     use super::*;
@@ -492,8 +539,6 @@ mod tests {
             PathBuf::from("/Applications/Draki.app/Contents/MacOS/draki")
         }
     }
-
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct ConfigurableBackend {
         enabled: AtomicBool,
@@ -560,6 +605,10 @@ mod tests {
             ("   ", "must not be empty"),
             (" Draki", "leading or trailing whitespace"),
             ("Draki ", "leading or trailing whitespace"),
+            (".", "contain `..`"),
+            ("..", "contain `..`"),
+            ("Draki..App", "contain `..`"),
+            ("..Draki", "contain `..`"),
             ("Draki/App", "control characters or path separators"),
             ("Draki\\App", "control characters or path separators"),
             ("Bad\nName", "control characters or path separators"),
@@ -604,22 +653,47 @@ mod tests {
         // Default hidden == false never injects `--hidden`.
         let visible_cfg = AutostartConfig::new("Draki", sample_abs_path())
             .expect("valid config")
-            .with_args(["--minimized"]);
+            .with_args(["--minimized"])
+            .expect("valid args")
+            .with_arg("--quiet")
+            .expect("valid single arg");
         assert!(!visible_cfg.hidden());
-        assert_eq!(visible_cfg.effective_args(), vec!["--minimized"]);
+        assert_eq!(visible_cfg.effective_args(), vec!["--minimized", "--quiet"]);
 
         let cfg = visible_cfg.with_hidden(true);
-        assert_eq!(cfg.effective_args(), vec!["--minimized", "--hidden"]);
+        assert_eq!(
+            cfg.effective_args(),
+            vec!["--minimized", "--quiet", "--hidden"]
+        );
+
+        // Reject NUL, CR, and LF in launch arguments via both with_arg and with_args.
+        for bad_arg in ["--flag\0evil", "--flag\revil", "--flag\nevil"] {
+            let single_err = AutostartConfig::new("Draki", sample_abs_path())
+                .unwrap()
+                .with_arg(bad_arg)
+                .expect_err("invalid single arg must fail");
+            assert!(matches!(single_err, AutostartError::InvalidArg { .. }));
+
+            let multi_err = AutostartConfig::new("Draki", sample_abs_path())
+                .unwrap()
+                .with_args(["--ok", bad_arg])
+                .expect_err("invalid args slice must fail");
+            assert!(matches!(multi_err, AutostartError::InvalidArg { .. }));
+        }
 
         // Does not duplicate `--hidden` if already supplied.
         let dedup = AutostartConfig::new("Draki", sample_abs_path())
             .expect("valid config")
             .with_args(["--hidden", "--tray"])
+            .expect("valid args")
             .with_hidden(true);
         assert_eq!(dedup.effective_args(), vec!["--hidden", "--tray"]);
 
         // verify_executable_exists rejects nonexistent paths and accepts existing executables.
-        let missing_path = std::env::temp_dir().join("draki-nonexistent-executable-9f2a7c");
+        let missing_path = std::env::temp_dir().join(format!(
+            "draki-nonexistent-executable-{}-9f2a7c",
+            std::process::id()
+        ));
         let missing_cfg = AutostartConfig::new("Draki", missing_path.clone()).unwrap();
         assert!(matches!(
             missing_cfg.verify_executable_exists(),
@@ -639,6 +713,7 @@ mod tests {
         let cfg = AutostartConfig::new("DrakiMark", sample_abs_path())
             .unwrap()
             .with_args(["--background"])
+            .unwrap()
             .with_hidden(true);
         let other_cfg = AutostartConfig::new("DrakiNotes", sample_abs_path()).unwrap();
         let plugin = AutostartPlugin::with_backend(cfg.clone(), Arc::clone(&backend));
@@ -760,7 +835,10 @@ mod tests {
             CMD_ENABLE,
             "",
         )));
-        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
 
         // Reconciling desired_on_boot(false) disables a previously enabled backend entry.
         backend.enable(&cfg).unwrap();
@@ -825,7 +903,10 @@ mod tests {
             .unwrap();
         passive_host.boot().unwrap();
         assert!(backend.is_enabled(&cfg).unwrap());
-        assert!(passive_rx.try_recv().is_err());
+        assert_eq!(
+            passive_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
 
         // Boot reconciliation failures propagate exact error causes for is_enabled, enable, disable.
         let mut query_fail = ConfigurableBackend::new(false);
@@ -972,6 +1053,135 @@ mod tests {
                 }
                 other => panic!("expected error PluginEvent, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn rejects_deserialized_invalid_configs_in_plugin_and_system_backend() {
+        #[derive(Clone, Copy)]
+        enum ExpectedValidationError {
+            AppName(&'static str),
+            ExecutablePath(&'static str),
+            Arg(&'static str),
+        }
+
+        let assert_expected_err = |err: AutostartError, expected: ExpectedValidationError| {
+            match (expected, err) {
+                (
+                    ExpectedValidationError::AppName(substr),
+                    AutostartError::InvalidAppName { reason },
+                ) => assert!(
+                    reason.contains(substr),
+                    "expected `{substr}` in InvalidAppName reason `{reason}`"
+                ),
+                (
+                    ExpectedValidationError::ExecutablePath(substr),
+                    AutostartError::InvalidExecutablePath { reason, .. },
+                ) => assert!(
+                    reason.contains(substr),
+                    "expected `{substr}` in InvalidExecutablePath reason `{reason}`"
+                ),
+                (
+                    ExpectedValidationError::Arg(substr),
+                    AutostartError::InvalidArg { reason },
+                ) => assert!(
+                    reason.contains(substr),
+                    "expected `{substr}` in InvalidArg reason `{reason}`"
+                ),
+                (_, actual) => panic!("unexpected AutostartError variant: {actual:?}"),
+            }
+        };
+
+        let abs_path = sample_abs_path();
+        let invalid_cases = [
+            (
+                serde_json::json!({
+                    "app_name": "..",
+                    "app_path": abs_path,
+                    "args": [],
+                    "hidden": false,
+                }),
+                ExpectedValidationError::AppName("contain `..`"),
+            ),
+            (
+                serde_json::json!({
+                    "app_name": ".",
+                    "app_path": abs_path,
+                    "args": [],
+                    "hidden": false,
+                }),
+                ExpectedValidationError::AppName("contain `..`"),
+            ),
+            (
+                serde_json::json!({
+                    "app_name": "Draki",
+                    "app_path": "relative/draki",
+                    "args": [],
+                    "hidden": false,
+                }),
+                ExpectedValidationError::ExecutablePath("must be absolute"),
+            ),
+            (
+                serde_json::json!({
+                    "app_name": "Draki",
+                    "app_path": abs_path,
+                    "args": ["--ok", "--bad\0arg"],
+                    "hidden": false,
+                }),
+                ExpectedValidationError::Arg("NUL, CR, or LF"),
+            ),
+            (
+                serde_json::json!({
+                    "app_name": "Draki",
+                    "app_path": abs_path,
+                    "args": ["--bad\narg"],
+                    "hidden": false,
+                }),
+                ExpectedValidationError::Arg("NUL, CR, or LF"),
+            ),
+        ];
+
+        for (json_val, expected) in invalid_cases {
+            let untrusted: AutostartConfig =
+                serde_json::from_value(json_val).expect("deserialize raw AutostartConfig");
+            assert_expected_err(
+                untrusted
+                    .validate()
+                    .expect_err("deserialized invalid config must fail validate()"),
+                expected,
+            );
+
+            let backend = Arc::new(ConfigurableBackend::new(false));
+            let plugin = AutostartPlugin::with_backend(untrusted.clone(), Arc::clone(&backend));
+            assert_expected_err(
+                plugin.enable().expect_err("enable must reject invalid config"),
+                expected,
+            );
+            assert_expected_err(
+                plugin
+                    .disable()
+                    .expect_err("disable must reject invalid config"),
+                expected,
+            );
+            assert_expected_err(
+                plugin
+                    .is_enabled()
+                    .expect_err("is_enabled must reject invalid config"),
+                expected,
+            );
+            assert_expected_err(
+                plugin.toggle().expect_err("toggle must reject invalid config"),
+                expected,
+            );
+            assert_eq!(backend.enable_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(backend.disable_calls.load(Ordering::Relaxed), 0);
+
+            #[cfg(not(target_arch = "wasm32"))]
+            assert_expected_err(
+                SystemAutostartBackend::build_launcher(&untrusted, "enable")
+                    .expect_err("SystemAutostartBackend::build_launcher must reject invalid config"),
+                expected,
+            );
         }
     }
 

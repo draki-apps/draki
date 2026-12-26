@@ -289,7 +289,11 @@ export function emitFontStruct(
   const style = readString(props, "font_style", tag);
 
   const fields: string[] = [];
-  if (family) fields.push(`family: iced::font::Family::Name(${escapeRustString(family)})`);
+  if (family === "__monospace__") {
+    fields.push("family: iced::font::Family::Monospace");
+  } else if (family) {
+    fields.push(`family: iced::font::Family::Name(${escapeRustString(family)})`);
+  }
   if (weight) fields.push(`weight: ${emitFontWeight(weight, tag)}`);
   if (style) {
     fields.push(`style: iced::font::Style::${style === "italic" ? "Italic" : "Normal"}`);

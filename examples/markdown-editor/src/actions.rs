@@ -164,9 +164,10 @@ fn store() -> &'static RwLock<WorkspaceStore> {
     STORE.get_or_init(|| RwLock::new(default_store()))
 }
 
-// ---------------------------------------------------------------------------
-// Pure UI-agnostic workspace queries & mutations (zero `iced::*` imports)
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+pub fn reset_store() {
+    *store().write().expect("workspace lock") = default_store();
+}
 
 pub fn doc_stats(md: &str) -> String {
     let words = md.split_whitespace().count();
@@ -354,16 +355,19 @@ pub fn delete_file(project: &str, filename: &str) -> (String, String) {
 
 pub fn switch_project(next_project: &str) -> Option<ProjectSnapshot> {
     let mut guard = store().write().expect("workspace lock");
-    guard.active_project = next_project.to_string();
-    let proj = guard.projects.iter().find(|p| p.name == next_project)?;
-    let active_file = proj.files.first().cloned().unwrap_or_default();
-    let content = proj.contents.get(&active_file).cloned().unwrap_or_default();
-    Some(ProjectSnapshot {
-        name: proj.name.clone(),
-        files: proj.files.clone(),
-        active_file,
-        content,
-    })
+    let snapshot = {
+        let proj = guard.projects.iter().find(|p| p.name == next_project)?;
+        let active_file = proj.files.first().cloned().unwrap_or_default();
+        let content = proj.contents.get(&active_file).cloned().unwrap_or_default();
+        ProjectSnapshot {
+            name: proj.name.clone(),
+            files: proj.files.clone(),
+            active_file,
+            content,
+        }
+    };
+    guard.active_project = snapshot.name.clone();
+    Some(snapshot)
 }
 
 pub fn activate_project(name: &str) -> bool {

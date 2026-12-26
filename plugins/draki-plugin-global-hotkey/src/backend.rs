@@ -140,13 +140,19 @@ impl HotkeyBackend for NativeHotkeyBackend {
         let native_id = native.id();
         MAIN_THREAD_HOTKEYS.with(|cell| {
             let mut state = cell.borrow_mut();
-            let manager = state.ensure_manager()?;
-            manager
-                .register(native)
-                .map_err(|err| HotkeyError::RegistrationFailed {
+            let reg_result = {
+                let manager = state.ensure_manager()?;
+                manager.register(native)
+            };
+            if let Err(err) = reg_result {
+                if state.registered.is_empty() {
+                    state.manager = None;
+                }
+                return Err(HotkeyError::RegistrationFailed {
                     shortcut: shortcut.to_string(),
                     message: err.to_string(),
-                })?;
+                });
+            }
             state.registered.insert(native_id, native);
             Ok(native_id)
         })
@@ -155,7 +161,7 @@ impl HotkeyBackend for NativeHotkeyBackend {
     fn unregister(&self, native_id: u32) -> Result<(), HotkeyError> {
         MAIN_THREAD_HOTKEYS.with(|cell| {
             let mut state = cell.borrow_mut();
-            let Some(native) = state.registered.remove(&native_id) else {
+            let Some(&native) = state.registered.get(&native_id) else {
                 return Err(HotkeyError::NotRegistered {
                     id: native_id.to_string(),
                 });
@@ -167,6 +173,10 @@ impl HotkeyBackend for NativeHotkeyBackend {
                         shortcut: native.to_string(),
                         message: err.to_string(),
                     })?;
+            }
+            state.registered.remove(&native_id);
+            if state.registered.is_empty() {
+                state.manager = None;
             }
             Ok(())
         })

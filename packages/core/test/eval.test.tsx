@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import { generateContractTs, parseRustContract } from "../src/contract.ts";
-import { desugarTailwindClasses } from "../src/desugar.ts";
 import { createChildrenSlotNode, createSlotNode } from "../src/eval.ts";
 import { assertNoDynamicStateBranching } from "../src/guard.ts";
 import {
@@ -33,6 +32,7 @@ import {
   renderIrToXml,
   runWithEvalContext,
   screenshot,
+  setActiveStylePlugin,
   snapToEnd,
   useMarkdown,
   useParams,
@@ -45,10 +45,10 @@ import {
   useWindowTitle,
   validateAndLowerNode,
   type BaseStyleSugarProps,
-  type FontRef,
   type LayoutProps,
 } from "../src/index.ts";
 import { createParamsProxy } from "../src/proxy.ts";
+import { mockStylePlugin } from "./mock_style_plugin.ts";
 
 // Custom target-agnostic test primitives registered purely via definePrimitive().
 const Box = definePrimitive<BaseStyleSugarProps>({
@@ -56,9 +56,7 @@ const Box = definePrimitive<BaseStyleSugarProps>({
   allowedProps: new Set(["padding", "width", "height", "bg", "spacing"]),
 });
 
-const Label = definePrimitive<
-  BaseStyleSugarProps & { font?: FontRef | string }
->({
+const Label = definePrimitive<BaseStyleSugarProps>({
   tag: "Label",
   allowedProps: new Set(["size", "color", "font_family", "font_style"]),
   allowStateChild: true,
@@ -69,10 +67,17 @@ const Action = definePrimitive<BaseStyleSugarProps & { onClick?: unknown }>({
   tag: "Action",
   allowedProps: new Set(["on_press", "bg", "color"]),
   allowStateChild: true,
-  allowStates: true,
 });
 
 describe("@draki/core partial evaluation & guards", () => {
+  before(() => {
+    setActiveStylePlugin(mockStylePlugin);
+  });
+
+  after(() => {
+    setActiveStylePlugin(null);
+  });
+
   test("supports custom primitives registered via definePrimitive()", () => {
     const state = createStateProxy<{ title: string }>();
     const raw = (
@@ -434,7 +439,7 @@ describe("@draki/core partial evaluation & guards", () => {
     }
   });
 
-  test("resolves @fontsource/* packages, decodes .woff to SFNT .ttf, and supports both font={ref} and ref.className", () => {
+  test("resolves @fontsource/* packages, decodes .woff to SFNT .ttf, and supports both style={{ fontFamily: ref }} and ref.className", () => {
     const demoDir = resolve(import.meta.dirname, "../../../examples/app-router-demo");
     const mono = fontsource("@fontsource/jetbrains-mono", {
       weights: [400, 700],
@@ -443,7 +448,7 @@ describe("@draki/core partial evaluation & guards", () => {
     });
 
     assert.equal(mono.family, "JetBrains Mono");
-    assert.equal(mono.className, "draki-font-[JetBrains_Mono]");
+    assert.equal(mono.className, "font-['JetBrains_Mono']");
     assert.equal(mono.files.length, 2);
     for (const file of mono.files) {
       assert.match(file.fileName, /\.ttf$/);
@@ -456,7 +461,7 @@ describe("@draki/core partial evaluation & guards", () => {
 
     const raw = (
       <Box>
-        <Label font={mono} class="italic">
+        <Label style={{ fontFamily: mono, fontStyle: "italic" }}>
           Explicit
         </Label>
         <Label class={`${mono.className} text-sm`}>ClassName</Label>
@@ -948,26 +953,7 @@ describe("@draki/core partial evaluation & guards", () => {
     assert.ok(ref.asset.ops.length > 0 && ref.asset.pts.length > 0);
   });
 
-  test("desugars Tailwind data-[key]: and data-[key=val]: variants, folds static data-*, and preserves dynamic data_styles", () => {
-    const desugared = desugarTailwindClasses(
-      "bg-transparent data-[active]:bg-white dark:data-[active]:bg-zinc-800 data-[active]:hover:bg-indigo-600 data-[state=saved]:border-emerald-500",
-      "Button",
-    );
-    assert.equal(desugared.dataRules.length, 2);
-    assert.equal(desugared.dataRules[0]?.attr, "active");
-    assert.equal(desugared.dataRules[0]?.value, undefined);
-    assert.ok(desugared.dataRules[0]?.props.bg);
-    assert.ok(desugared.dataRules[0]?.darkProps.bg);
-    assert.ok(desugared.dataRules[0]?.states.hovered?.bg);
-    assert.equal(desugared.dataRules[1]?.attr, "state");
-    assert.equal(desugared.dataRules[1]?.value, "saved");
-    assert.ok(desugared.dataRules[1]?.props.border_color);
-
-    assert.throws(
-      () => desugarTailwindClasses("data-[active]:data-[open]:bg-white", "Button"),
-      StaticEvalError,
-    );
-
+  test("folds static data-* rules and preserves dynamic data_styles through built-in Attribute Transform", () => {
     const StyledBtn = definePrimitive<BaseStyleSugarProps>({
       tag: "StyledBtn",
       allowedProps: new Set(["bg", "color", "border_color"]),
@@ -1195,19 +1181,40 @@ impl State {
       const pathname = usePathname();
       void flag;
 
-      // Invalid pluginEffect arguments fail fast at compile time.
-      assert.throws(() => pluginEffect("", "cmd"), StaticEvalError);
-      assert.throws(() => pluginEffect("bad plugin!", "cmd"), StaticEvalError);
-      assert.throws(() => pluginEffect("valid", ""), StaticEvalError);
+      // Invalid pluginEffect arguments fail fast at compile time with specific diagnostics.
+      assert.throws(
+        () => pluginEffect("", "cmd"),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          /non-empty alphanumeric\/hyphen\/underscore plugin identifier/.test(err.message),
+      );
+      assert.throws(
+        () => pluginEffect("bad plugin!", "cmd"),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          /non-empty alphanumeric\/hyphen\/underscore plugin identifier/.test(err.message),
+      );
+      assert.throws(
+        () => pluginEffect("valid", ""),
+        (err: unknown) =>
+          err instanceof StaticEvalError && /requires a non-empty command name/.test(err.message),
+      );
+      assert.throws(
+        () => pluginEffect("valid", "bad cmd!"),
+        (err: unknown) =>
+          err instanceof StaticEvalError && /requires a non-empty command name/.test(err.message),
+      );
       assert.throws(
         () =>
           pluginEffect(
             "dialog",
-            "open_file",
+            "pick_file",
             [],
             setFlag as unknown as import("../src/index.ts").StringSetter,
           ),
-        StaticEvalError,
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          /targetSetter requires a string useUiState\(""\) setter/.test(err.message),
       );
 
       const node = validateAndLowerNode(
@@ -1266,7 +1273,7 @@ impl State {
       {
         op: "plugin_effect",
         plugin: "dialog",
-        command: "open_file",
+        command: "pick_file",
         args: [],
         target_field: "file_path",
       },
@@ -1304,7 +1311,7 @@ impl State {
     ]);
 
     assert.match(xml, /plugin:opener\.open_url/);
-    assert.match(xml, /plugin:dialog\.open_file-&gt;file_path/);
+    assert.match(xml, /plugin:dialog\.pick_file-&gt;file_path/);
     assert.match(xml, /plugin:screenshot\.capture_primary-&gt;shot_path/);
   });
 });

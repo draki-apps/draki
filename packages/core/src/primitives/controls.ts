@@ -1,14 +1,5 @@
-import type { FontRef } from "../fonts.ts";
 import type { BoolInput, ListInput, NumInput, StrInput } from "../ops.ts";
 import { definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
-import type {
-  FontStyle,
-  FontWeight,
-  GradientInput,
-  LengthInput,
-  PaddingInput,
-  RadiusInput,
-} from "../types.ts";
 import type { EventHandler } from "./layout.ts";
 
 export interface InputProps extends BaseStyleSugarProps {
@@ -20,19 +11,6 @@ export interface InputProps extends BaseStyleSugarProps {
   onSubmit?: EventHandler;
   secure?: BoolInput;
   disabled?: BoolInput;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  size?: number;
-  bg?: string;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  font?: FontRef | string;
-  fontFamily?: FontRef | string;
-  fontStyle?: FontStyle;
-  weight?: FontWeight;
 }
 
 export const Input = definePrimitive<InputProps>({
@@ -65,15 +43,10 @@ export interface CheckboxProps extends BaseStyleSugarProps {
   checked: BoolInput;
   onToggle?: EventHandler;
   disabled?: BoolInput;
+  /** Native checkbox indicator box size in logical pixels. */
   size?: number;
+  /** Spacing between the checkbox indicator and its label in logical pixels. */
   spacing?: number;
-  width?: LengthInput;
-  bg?: string;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
 }
 
 export const Checkbox = definePrimitive<CheckboxProps>({
@@ -92,6 +65,7 @@ export const Checkbox = definePrimitive<CheckboxProps>({
     "border_width",
     "radius",
   ]),
+  semanticProps: new Set(["size", "spacing"]),
   allowWidgetChild: false,
 });
 
@@ -100,15 +74,10 @@ export interface SwitchProps extends BaseStyleSugarProps {
   checked: BoolInput;
   onToggle?: EventHandler;
   disabled?: BoolInput;
+  /** Native toggle track height in logical pixels. */
   size?: number;
+  /** Spacing between the switch track and its label in logical pixels. */
   spacing?: number;
-  width?: LengthInput;
-  bg?: string;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
 }
 
 export const Switch = definePrimitive<SwitchProps>({
@@ -127,6 +96,7 @@ export const Switch = definePrimitive<SwitchProps>({
     "border_width",
     "radius",
   ]),
+  semanticProps: new Set(["size", "spacing"]),
   allowWidgetChild: false,
 });
 
@@ -136,12 +106,6 @@ export interface SliderProps extends BaseStyleSugarProps {
   step?: number;
   value: NumInput;
   onChange?: EventHandler;
-  width?: LengthInput;
-  height?: LengthInput;
-  bg?: string;
-  color?: string;
-  borderColor?: string;
-  borderWidth?: number;
 }
 
 export const Slider = definePrimitive<SliderProps>({
@@ -166,14 +130,7 @@ export interface ProgressProps extends BaseStyleSugarProps {
   min?: number;
   max?: number;
   value: NumInput;
-  width?: LengthInput;
   girth?: number;
-  bg?: string;
-  color?: string;
-  gradient?: GradientInput;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
 }
 
 export const Progress = definePrimitive<ProgressProps>({
@@ -200,8 +157,6 @@ export interface SelectProps extends BaseStyleSugarProps {
   placeholder?: StrInput;
   onChange?: EventHandler;
   onSelect?: EventHandler;
-  width?: LengthInput;
-  padding?: PaddingInput;
 }
 
 export const Select = definePrimitive<SelectProps>({
@@ -224,9 +179,10 @@ export interface RadioProps extends BaseStyleSugarProps {
   selected?: StrInput;
   onSelect?: EventHandler;
   onChange?: EventHandler;
+  /** Native radio circle diameter in logical pixels. */
   size?: number;
+  /** Spacing between the radio indicator and its label in logical pixels. */
   spacing?: number;
-  width?: LengthInput;
 }
 
 export const Radio = definePrimitive<RadioProps>({
@@ -241,5 +197,6 @@ export const Radio = definePrimitive<RadioProps>({
     "spacing",
     "width",
   ]),
+  semanticProps: new Set(["size", "spacing"]),
   allowWidgetChild: false,
 });

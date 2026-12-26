@@ -6,7 +6,13 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildProject, loadDrakiConfig } from "./config.ts";
 import { evaluatePageFile } from "./eval.ts";
-import { StaticEvalError, type DrakiConfig, type DrakiTarget } from "./types.ts";
+import { tryPrepareMdxFile, tryPrepareMdxProject } from "./mdx_hook.ts";
+import {
+  StaticEvalError,
+  type DrakiConfig,
+  type DrakiMdxConfig,
+  type DrakiTarget,
+} from "./types.ts";
 import { renderIrToXml } from "./xml.ts";
 
 type DrakiEngine = "iced" | "gpui";
@@ -20,6 +26,8 @@ export interface ResolvedDrakiJson {
   fileName: string;
   format: boolean;
   devtools: boolean;
+  plugins?: string[];
+  mdx?: DrakiMdxConfig;
 }
 
 export interface EngineTargetOptions {
@@ -28,6 +36,8 @@ export interface EngineTargetOptions {
   fileName: string;
   format: boolean;
   devtools: boolean;
+  plugins?: string[];
+  mdx?: DrakiMdxConfig;
 }
 
 type TargetFactory = (options: EngineTargetOptions) => DrakiTarget;
@@ -106,7 +116,25 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
     throw new StaticEvalError(`Config "${absConfig}" has invalid "devtools"; expected boolean.`);
   }
 
-  return { engine: obj.engine, appDir, outDir, defaultTheme, fileName, format, devtools };
+  const plugins = Array.isArray(obj.plugins)
+    ? obj.plugins.filter((p): p is string => typeof p === "string")
+    : undefined;
+  const mdx =
+    obj.mdx && typeof obj.mdx === "object" && !Array.isArray(obj.mdx)
+      ? (obj.mdx as DrakiMdxConfig)
+      : undefined;
+
+  return {
+    engine: obj.engine,
+    appDir,
+    outDir,
+    defaultTheme,
+    fileName,
+    format,
+    devtools,
+    ...(plugins ? { plugins } : {}),
+    ...(mdx ? { mdx } : {}),
+  };
 }
 
 async function readPackageEntry(pkgDir: string): Promise<string | undefined> {
@@ -221,6 +249,8 @@ async function loadJsonConfig(
     appDir: jsonCfg.appDir,
     target,
     ...(devtools ? { devtools: true } : {}),
+    ...(jsonCfg.plugins ? { plugins: jsonCfg.plugins } : {}),
+    ...(jsonCfg.mdx ? { mdx: jsonCfg.mdx } : {}),
   };
 }
 
@@ -275,7 +305,14 @@ async function runEval(rest: string[]): Promise<void> {
   }
 
   if (!entry) {
-    throw new StaticEvalError(`runner eval requires --entry <path.tsx>.`);
+    throw new StaticEvalError(`runner eval requires --entry <path.tsx|path.mdx>.`);
+  }
+
+  const absEntry = resolve(entry);
+  if (absEntry.toLowerCase().endsWith(".mdx")) {
+    await tryPrepareMdxFile(absEntry, dirname(absEntry));
+  } else {
+    await tryPrepareMdxProject(dirname(absEntry));
   }
 
   const doc = await evaluatePageFile({ entry, kind });

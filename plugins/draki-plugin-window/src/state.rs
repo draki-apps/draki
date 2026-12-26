@@ -150,12 +150,7 @@ impl FileWindowStateStore {
     /// Resolves a per-application window state file under the OS user state/data directory.
     pub fn for_app(app_id: &str) -> Result<Self, WindowError> {
         let trimmed = app_id.trim();
-        if trimmed.is_empty()
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains("..")
-            || trimmed.contains('\0')
-        {
+        if !is_valid_app_id(app_id, trimmed) {
             return Err(WindowError::InvalidAppId {
                 app_id: app_id.to_string(),
             });
@@ -167,6 +162,18 @@ impl FileWindowStateStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+fn is_valid_app_id(raw: &str, trimmed: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return false;
+    }
+    !trimmed
+        .chars()
+        .any(|ch| matches!(ch, ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|'))
 }
 
 fn resolve_user_state_dir() -> Result<PathBuf, WindowError> {

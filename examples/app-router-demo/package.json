@@ -5,6 +5,8 @@
   "dependencies": {
     "@draki/core": "workspace:*",
     "@draki/iced-core": "workspace:*",
+    "@draki/motion": "workspace:*",
+    "@draki/tailwind": "workspace:*",
     "class-variance-authority": "^0.7.1",
     "tailwind-merge": "^3.0.1"
   },

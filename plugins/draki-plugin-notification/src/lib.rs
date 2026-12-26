@@ -2,8 +2,6 @@
 
 mod backend;
 
-use std::sync::Arc;
-
 use draki_runtime::{ALL_TARGETS, BootContext, DrakiPlugin, SystemEvent, TargetPlatform};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -162,19 +160,25 @@ impl NotificationRequestBuilder {
 }
 
 /// Draki plugin delivering system notifications directly or via `"notification"` plugin events.
-pub struct NotificationPlugin {
-    backend: Arc<dyn NotificationBackend>,
+pub struct NotificationPlugin<B: NotificationBackend = NativeNotificationBackend> {
+    backend: B,
 }
 
-impl NotificationPlugin {
+impl NotificationPlugin<NativeNotificationBackend> {
     /// Creates a notification plugin using the native OS backend.
     pub fn new() -> Self {
-        Self::with_backend(Arc::new(NativeNotificationBackend::new()))
+        Self::with_backend(NativeNotificationBackend::new())
+    }
+}
+
+impl<B: NotificationBackend> NotificationPlugin<B> {
+    /// Creates a notification plugin using a custom [`NotificationBackend`].
+    pub fn with_backend(backend: B) -> Self {
+        Self { backend }
     }
 
-    /// Creates a notification plugin using a custom [`NotificationBackend`].
-    pub fn with_backend(backend: Arc<dyn NotificationBackend>) -> Self {
-        Self { backend }
+    pub fn backend(&self) -> &B {
+        &self.backend
     }
 
     /// Validates and sends a notification through the configured backend.
@@ -184,13 +188,13 @@ impl NotificationPlugin {
     }
 }
 
-impl Default for NotificationPlugin {
+impl Default for NotificationPlugin<NativeNotificationBackend> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl DrakiPlugin for NotificationPlugin {
+impl<B: NotificationBackend + 'static> DrakiPlugin for NotificationPlugin<B> {
     fn name(&self) -> &'static str {
         PLUGIN_NAME
     }
@@ -231,7 +235,7 @@ impl DrakiPlugin for NotificationPlugin {
 mod tests {
     use super::*;
     use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     struct MockNotificationBackend {
         delivered: Arc<Mutex<Vec<NotificationRequest>>>,
@@ -324,9 +328,7 @@ mod tests {
         let backend = Arc::new(MockNotificationBackend::ok());
         let delivered = Arc::clone(&backend.delivered);
 
-        let plugin = NotificationPlugin::with_backend(
-            Arc::clone(&backend) as Arc<dyn NotificationBackend>,
-        );
+        let plugin = NotificationPlugin::with_backend(Arc::clone(&backend));
         let direct_req = NotificationRequest::builder("Direct Alert")
             .body("Sent synchronously")
             .build()
@@ -454,8 +456,9 @@ mod tests {
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
 
-        assert!(
-            cmd_rx.try_recv().is_err(),
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty),
             "loopback and unrelated plugin events must not produce notification commands"
         );
     }

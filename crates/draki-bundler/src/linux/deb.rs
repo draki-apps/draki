@@ -126,21 +126,23 @@ fn build_data_tar_gz(
     )?;
     total_bytes += assets.icon_512.len() as u64;
 
-    // Copy optional extra resources into ./usr/share/<bin>/.
-    for res in &options.config.resources {
-        let src = if res.is_absolute() {
-            res.clone()
-        } else {
-            options.project_dir.join(res)
-        };
-        let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
-            message: format!("resource path has no file name: {}", src.display()),
-        })?;
-        total_bytes += append_host_path_to_tar(
-            &mut tar,
-            &src,
-            &format!("./usr/share/{bin}/{}", name.to_string_lossy()),
-        )?;
+    if !options.config.resources.is_empty() {
+        append_tar_dir(&mut tar, &format!("./usr/share/{bin}/"))?;
+        for res in &options.config.resources {
+            let src = if res.is_absolute() {
+                res.clone()
+            } else {
+                options.project_dir.join(res)
+            };
+            let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
+                message: format!("resource path has no file name: {}", src.display()),
+            })?;
+            total_bytes += append_host_path_to_tar(
+                &mut tar,
+                &src,
+                &format!("./usr/share/{bin}/{}", name.to_string_lossy()),
+            )?;
+        }
     }
 
     let encoder = tar

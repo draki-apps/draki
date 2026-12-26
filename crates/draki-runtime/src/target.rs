@@ -1,11 +1,11 @@
 //! Target platforms, bundle formats, and per-engine capability declarations.
 
-use std::fmt;
-
+use derive_more::Display;
 use serde::{Deserialize, Serialize};
 
 /// Target operating system / runtime platform supported by Draki applications.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[display("{}", self.as_str())]
 #[serde(rename_all = "lowercase")]
 pub enum TargetPlatform {
     Macos,
@@ -84,12 +84,6 @@ impl TargetPlatform {
     }
 }
 
-impl fmt::Display for TargetPlatform {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// All desktop platforms (`macos`, `linux`, `windows`).
 pub const DESKTOP_TARGETS: &[TargetPlatform] = &[
     TargetPlatform::Macos,
@@ -106,7 +100,8 @@ pub const ALL_TARGETS: &[TargetPlatform] = &[
 ];
 
 /// Distributable package/bundle output formats produced by `draki bundle`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[display("{}", self.as_str())]
 #[serde(rename_all = "lowercase")]
 pub enum BundleFormat {
     App,
@@ -164,14 +159,9 @@ impl BundleFormat {
     }
 }
 
-impl fmt::Display for BundleFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Supported native rendering engines for Draki applications.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[display("{}", self.as_str())]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
     Iced,
@@ -268,12 +258,6 @@ impl EngineKind {
             TargetPlatform::Windows => &[BundleFormat::PortableZip, BundleFormat::Nsis],
             TargetPlatform::Wasm => &[BundleFormat::Wasm],
         }
-    }
-}
-
-impl fmt::Display for EngineKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 

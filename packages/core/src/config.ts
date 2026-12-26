@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { tryPrepareMdxProject } from "./mdx_hook.ts";
 import { discoverAndEvaluateAppTree } from "./router.ts";
 import {
   StaticEvalError,
@@ -46,6 +47,16 @@ export async function buildProject(
   }
 
   const absAppDir = resolve(absProjectDir, config.appDir);
+  const explicitMdx =
+    Boolean(config.mdx) ||
+    Boolean(
+      config.plugins?.some((p) => {
+        const norm = p.trim().toLowerCase();
+        return norm === "mdx" || norm === "@draki/mdx" || norm === "draki-plugin-mdx";
+      }),
+    );
+  await tryPrepareMdxProject(absProjectDir, config.mdx, explicitMdx);
+
   const tree = await discoverAndEvaluateAppTree(absAppDir);
   const writtenFiles: GeneratedFile[] = [];
 

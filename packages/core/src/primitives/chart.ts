@@ -1,6 +1,6 @@
 import type { ListInput } from "../ops.ts";
 import { definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
-import type { IrChartKind, LengthInput } from "../types.ts";
+import type { IrChartKind } from "../types.ts";
 
 export type ChartType = IrChartKind;
 
@@ -11,9 +11,9 @@ export interface ChartSeriesDef {
   dataKey?: string;
   /** Static `number[]` or dynamic Rust contract getter / `draki_ops` numeric slice (`Vec<f32>`). */
   values?: ListInput<number>;
-  /** Light-mode Tailwind color token (e.g. `"indigo-500"`) or hex color. */
+  /** Light-mode standard CSS color (e.g. `"#4f46e5"` or `"rgb(...)"`). */
   color?: string;
-  /** Optional dark-mode Tailwind color token (e.g. `"indigo-400"`) or hex color. */
+  /** Optional dark-mode standard CSS color (e.g. `"#818cf8"`). */
   darkColor?: string;
   /** Fill translucent area beneath a line series. */
   area?: boolean;
@@ -31,8 +31,6 @@ export interface ChartProps extends BaseStyleSugarProps {
   labels?: ListInput<string>;
   /** One or more data series to render. */
   series: readonly ChartSeriesDef[];
-  width?: LengthInput;
-  height?: LengthInput;
   /** Smooth Catmull-Rom cubic Bezier curves on line/area/sparkline charts. */
   smooth?: boolean;
   /** Show subtle horizontal reference gridlines. */

@@ -1,8 +1,9 @@
 import {
-  Motion,
   batch,
   useUiState,
-  useWindowTitle } from "@draki/core";
+  useWindowTitle,
+} from "@draki/core";
+import { Motion } from "@draki/motion";
 import {
   Column,
   Container,
@@ -98,7 +99,7 @@ export default function ProjectsPage() {
   return (
     <Stack class="w-full h-full">
       <ScrollArea class="w-full h-full">
-        <Column class="w-full p-6 gap-5">
+        <Column class="w-full px-6 pt-9 pb-6 gap-5">
           {/* Top Breadcrumb & Action Bar */}
           <Row class="w-full gap-4 items-center flex-wrap">
             <Column class="gap-1">
@@ -109,7 +110,7 @@ export default function ProjectsPage() {
               </Breadcrumb>
               <Row class="gap-2 items-center">
                 <Text
-                  font={geist}
+                  style={{ fontFamily: geist }}
                   class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
                 >
                   Project Workspaces
@@ -158,7 +159,7 @@ export default function ProjectsPage() {
               >
                 <Row class="gap-1.5 items-center">
                   <PiPlus className="size-3.5 text-[#fbfcfd]" />
-                  <Text font={geist} class="text-xs font-semibold text-[#fbfcfd]">
+                  <Text style={{ fontFamily: geist }} class="text-xs font-semibold text-[#fbfcfd]">
                     New Project
                   </Text>
                 </Row>
@@ -185,21 +186,21 @@ export default function ProjectsPage() {
                 </CardHeader>
                 <CardContent className="gap-1">
                   <Text
-                    font={geist}
+                    style={{ fontFamily: geist }}
                     class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
                   >
                     {model.projects.len()}
                   </Text>
                   <Text
-                    font={geistMono}
+                    style={{ fontFamily: geistMono }}
                     class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                   >
                     Synced local vaults
                   </Text>
                   <Sparkline
                     values={[2, 2, 3, 3, 4, 4]}
-                    color="blue-500"
-                    darkColor="blue-400"
+                    color="#3b82f6"
+                    darkColor="#60a5fa"
                     height={34}
                   />
                 </CardContent>
@@ -217,21 +218,21 @@ export default function ProjectsPage() {
                 </CardHeader>
                 <CardContent className="gap-1">
                   <Text
-                    font={geist}
+                    style={{ fontFamily: geist }}
                     class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
                   >
                     {model.total_notes()}
                   </Text>
                   <Text
-                    font={geistMono}
+                    style={{ fontFamily: geistMono }}
                     class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                   >
                     CommonMark documents
                   </Text>
                   <Sparkline
                     values={[3, 4, 5, 6, 7, 8]}
-                    color="emerald-500"
-                    darkColor="emerald-400"
+                    color="#10b981"
+                    darkColor="#34d399"
                     height={34}
                   />
                 </CardContent>
@@ -249,21 +250,21 @@ export default function ProjectsPage() {
                 </CardHeader>
                 <CardContent className="gap-1">
                   <Text
-                    font={geist}
+                    style={{ fontFamily: geist }}
                     class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
                   >
                     {model.total_words()}
                   </Text>
                   <Text
-                    font={geistMono}
+                    style={{ fontFamily: geistMono }}
                     class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                   >
                     Indexed by native Rust
                   </Text>
                   <Sparkline
                     values={[420, 680, 540, 890, 1120, 1340]}
-                    color="amber-500"
-                    darkColor="amber-400"
+                    color="#f59e0b"
+                    darkColor="#fbbf24"
                     height={34}
                   />
                 </CardContent>
@@ -286,14 +287,14 @@ export default function ProjectsPage() {
                   {
                     dataKey: "words",
                     label: "Words",
-                    color: "blue-500",
-                    darkColor: "blue-400",
+                    color: "#3b82f6",
+                    darkColor: "#60a5fa",
                   },
                   {
                     dataKey: "edits",
                     label: "Edits",
-                    color: "emerald-500",
-                    darkColor: "emerald-400",
+                    color: "#10b981",
+                    darkColor: "#34d399",
                   },
                 ]}
               />
@@ -315,14 +316,14 @@ export default function ProjectsPage() {
                   {
                     label: "Words",
                     values: model.word_counts(),
-                    color: "blue-500",
-                    darkColor: "blue-400",
+                    color: "#3b82f6",
+                    darkColor: "#60a5fa",
                   },
                   {
                     label: "Notes",
                     values: model.note_counts(),
-                    color: "amber-500",
-                    darkColor: "amber-400",
+                    color: "#f59e0b",
+                    darkColor: "#fbbf24",
                   },
                 ]}
               />
@@ -379,7 +380,7 @@ export default function ProjectsPage() {
             </Text>
             <Badge variant="outline">{visibleProjects.len()} shown</Badge>
             <Spacer />
-            <Text font={geistMono} class="text-xs text-[#5a5c60] dark:text-[#97989b]">
+            <Text style={{ fontFamily: geistMono }} class="text-xs text-[#5a5c60] dark:text-[#97989b]">
               Filter: {filterTab}
             </Text>
           </Row>
@@ -419,7 +420,7 @@ export default function ProjectsPage() {
                         </Row>
                         <Container class="px-2 py-0.5 rounded-md bg-[#f0f1f2] border border-[#151618]/7 dark:bg-[#18191b] dark:border-white/9">
                           <Text
-                            font={geistMono}
+                            style={{ fontFamily: geistMono }}
                             class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                           >
                             {model.project_path(proj)}
@@ -450,7 +451,7 @@ export default function ProjectsPage() {
                     >
                       <Row class="gap-1.5 items-center">
                         <PiCheck className="size-3.5 text-[#fbfcfd]" />
-                        <Text font={geist} class="text-xs font-semibold text-[#fbfcfd]">
+                        <Text style={{ fontFamily: geist }} class="text-xs font-semibold text-[#fbfcfd]">
                           Set Active
                         </Text>
                       </Row>
@@ -464,7 +465,7 @@ export default function ProjectsPage() {
                     >
                       <Row class="gap-1.5 items-center">
                         <PiBookmarkSimple className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />
-                        <Text font={geist} class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]">
+                        <Text style={{ fontFamily: geist }} class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]">
                           Pin / Unpin
                         </Text>
                       </Row>
@@ -474,7 +475,7 @@ export default function ProjectsPage() {
 
                     <NavButton href="/" variant="outline" size="sm" className="rounded-full">
                       <Row class="gap-1.5 items-center">
-                        <Text font={geist} class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]">
+                        <Text style={{ fontFamily: geist }} class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]">
                           Open in Editor
                         </Text>
                         <PiArrowRight className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />

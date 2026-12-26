@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { runWithEvalContext } from "./context.ts";
 import { assertNoDynamicStateBranching, validateAndLowerNode } from "./guard.ts";
 import { withComponentFrame } from "./jsx-runtime.ts";
+import { readCompiledMdxSourceIfLoaded } from "./mdx_hook.ts";
 import {
   StaticEvalError,
   DRAKI_HNODE_SYMBOL,
@@ -45,8 +46,15 @@ export async function evaluatePageFile(
 ): Promise<IrDocument> {
   const kind = options.kind ?? "page";
   const absEntry = resolve(options.entry);
-  const sourceCode = await readFile(absEntry, "utf8");
-  assertNoDynamicStateBranching(sourceCode, absEntry);
+  if (absEntry.toLowerCase().endsWith(".mdx")) {
+    const compiledMdx = readCompiledMdxSourceIfLoaded(absEntry);
+    if (compiledMdx !== undefined) {
+      assertNoDynamicStateBranching(compiledMdx, absEntry);
+    }
+  } else {
+    const sourceCode = await readFile(absEntry, "utf8");
+    assertNoDynamicStateBranching(sourceCode, absEntry);
+  }
 
   // Append a cache-busting query parameter when re-evaluated in the same process.
   const moduleUrl = `${pathToFileURL(absEntry).href}?t=${Date.now()}`;

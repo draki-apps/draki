@@ -13,7 +13,7 @@ use flate2::write::GzEncoder;
 use crate::error::{BundlerError, Result};
 use crate::linux::LinuxPackageAssets;
 use crate::macos::app::copy_path_recursive;
-use crate::runner::{arch_from_triple, find_tool_on_path};
+use crate::runner::{arch_from_triple, find_tool};
 use crate::{BundleArtifact, BundleOptions};
 
 /// Builds a Linux `.AppImage` (or `.AppDir` + `.AppDir.tar.gz` when `appimagetool`/`uruntime` is absent).
@@ -47,13 +47,11 @@ pub fn build_appimage(
         fs::create_dir_all(dir).map_err(|err| BundlerError::io(dir, err))?;
     }
 
-    // Binary inside usr/bin/<bin>.
     let bin_dest = usr_bin.join(bin);
     fs::copy(&options.binary_path, &bin_dest)
         .map_err(|err| BundlerError::io(&options.binary_path, err))?;
     set_exec_mode(&bin_dest)?;
 
-    // AppRun launcher script at AppDir root.
     let app_run_path = app_dir.join("AppRun");
     let app_run_script = format!(
         "#!/bin/sh\n\
@@ -65,7 +63,6 @@ pub fn build_appimage(
         .map_err(|err| BundlerError::io(&app_run_path, err))?;
     set_exec_mode(&app_run_path)?;
 
-    // Desktop file at both AppDir root and usr/share/applications/.
     let root_desktop = app_dir.join(format!("{bin}.desktop"));
     fs::write(&root_desktop, assets.desktop_entry)
         .map_err(|err| BundlerError::io(&root_desktop, err))?;
@@ -73,7 +70,6 @@ pub fn build_appimage(
     fs::write(&usr_desktop, assets.desktop_entry)
         .map_err(|err| BundlerError::io(&usr_desktop, err))?;
 
-    // Icon PNGs + `.DirIcon`.
     for icon_path in [
         app_dir.join(format!("{bin}.png")),
         app_dir.join(".DirIcon"),
@@ -83,7 +79,6 @@ pub fn build_appimage(
             .map_err(|err| BundlerError::io(&icon_path, err))?;
     }
 
-    // Copy configured extra resources into usr/share/<bin>/.
     for res in &options.config.resources {
         let src = if res.is_absolute() {
             res.clone()
@@ -100,7 +95,8 @@ pub fn build_appimage(
     }
 
     let appimage_out = appimage_dir.join(format!("{product_name}_{version}_{arch}.AppImage"));
-    if let Some(tool) = find_tool_on_path("appimagetool") {
+    let search_paths = options.tool_search_paths.as_deref();
+    if let Some(tool) = find_tool("appimagetool", search_paths) {
         run_appimage_tool(&tool, &app_dir, &appimage_out, arch, false)?;
         return Ok(BundleArtifact {
             format: BundleFormat::AppImage,
@@ -108,7 +104,7 @@ pub fn build_appimage(
             notes: Vec::new(),
         });
     }
-    if let Some(tool) = find_tool_on_path("uruntime") {
+    if let Some(tool) = find_tool("uruntime", search_paths) {
         run_appimage_tool(&tool, &app_dir, &appimage_out, arch, true)?;
         return Ok(BundleArtifact {
             format: BundleFormat::AppImage,
@@ -117,7 +113,6 @@ pub fn build_appimage(
         });
     }
 
-    // Pack `<Product>.AppDir` into a self-contained tarball when no AppImage runtime tool is installed.
     let tarball_path = appimage_dir.join(format!("{product_name}_{version}_{arch}.AppDir.tar.gz"));
     pack_appdir_tarball(&app_dir, &format!("{product_name}.AppDir"), &tarball_path)?;
 

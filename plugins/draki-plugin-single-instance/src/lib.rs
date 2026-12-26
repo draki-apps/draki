@@ -189,8 +189,8 @@ pub fn validate_app_id(app_id: &str) -> Result<(), SingleInstanceError> {
 
 /// RAII owner of the single-instance IPC socket/lock and background listener thread.
 ///
-/// Dropping this guard immediately wakes the listener thread via self-connect, joins it,
-/// and removes the IPC socket/lock file from disk.
+/// Dropping this guard immediately signals the non-blocking listener thread via a bounded stop
+/// channel, joins it, and removes the IPC socket/lock files from disk.
 pub struct SingleInstanceGuard {
     transport: ipc::ActiveTransport,
 }
@@ -305,6 +305,9 @@ impl DrakiPlugin for SingleInstancePlugin {
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        if self.guard.is_some() {
+            return Ok(());
+        }
         let app_id = self
             .app_id_override
             .as_deref()
@@ -571,7 +574,11 @@ mod tests {
                 .expect("listener must receive valid payload"),
             valid_payload
         );
-        assert!(rx.try_recv().is_err(), "corrupt message must not notify listener");
+        assert_eq!(
+            rx.try_recv(),
+            Err(flume::TryRecvError::Empty),
+            "corrupt message must not notify listener"
+        );
 
         match cmd_rx
             .recv_timeout(Duration::from_secs(2))
@@ -595,8 +602,9 @@ mod tests {
                 .expect("valid secondary focus command"),
             AppCommand::Window(WindowCommand::Focus)
         );
-        assert!(
-            cmd_rx.try_recv().is_err(),
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty),
             "corrupt message must not emit any commands"
         );
     }
@@ -683,8 +691,9 @@ mod tests {
             }
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
-        assert!(
-            cmd_rx.try_recv().is_err(),
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty),
             "WindowCommand::Focus must not be emitted when disabled"
         );
 
@@ -835,7 +844,7 @@ mod tests {
                     let _ = primary_ready_tx.send(());
                     let _ = done_rx.recv();
                 }
-                status
+                (idx, status)
             }));
         }
 
@@ -852,30 +861,311 @@ mod tests {
         }
         let _ = done_tx.send(());
 
-        let statuses: Vec<SingleInstanceStatus> = handles
+        let results: Vec<(usize, SingleInstanceStatus)> = handles
             .into_iter()
             .map(|h| h.join().expect("worker panicked"))
             .collect();
-        assert_eq!(
-            statuses
-                .iter()
-                .filter(|&&s| s == SingleInstanceStatus::Primary)
-                .count(),
-            1
-        );
-        assert_eq!(
-            statuses
-                .iter()
-                .filter(|&&s| s == SingleInstanceStatus::SecondaryForwarded)
-                .count(),
-            workers - 1
-        );
+        let primary_indices: Vec<usize> = results
+            .iter()
+            .filter_map(|&(idx, status)| {
+                (status == SingleInstanceStatus::Primary).then_some(idx)
+            })
+            .collect();
+        let secondary_indices: std::collections::BTreeSet<usize> = results
+            .iter()
+            .filter_map(|&(idx, status)| {
+                (status == SingleInstanceStatus::SecondaryForwarded).then_some(idx)
+            })
+            .collect();
+        assert_eq!(primary_indices.len(), 1);
+        assert_eq!(secondary_indices.len(), workers - 1);
         assert_eq!(received.len(), workers - 1);
+
+        let expected_payloads: std::collections::BTreeSet<(Vec<String>, String)> =
+            secondary_indices
+                .into_iter()
+                .map(|idx| (vec![format!("worker-{idx}")], "/race".to_string()))
+                .collect();
+        let actual_payloads: std::collections::BTreeSet<(Vec<String>, String)> = received
+            .into_iter()
+            .map(|payload| (payload.args, payload.cwd))
+            .collect();
+        assert_eq!(actual_payloads, expected_payloads);
+        assert_eq!(rx.try_recv(), Err(flume::TryRecvError::Empty));
 
         // No leftover socket or lock files remain after primary exits.
         let leftover: Vec<_> = std::fs::read_dir(dir.path())
             .expect("read temp dir")
             .collect();
         assert!(leftover.is_empty(), "expected clean socket_dir, found {leftover:?}");
+    }
+
+    #[test]
+    fn plugin_on_boot_is_idempotent_without_failing_or_self_forwarding() {
+        struct DoubleBootPlugin {
+            inner: SingleInstancePlugin,
+        }
+
+        impl DrakiPlugin for DoubleBootPlugin {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+
+            fn supported_targets(&self) -> &'static [TargetPlatform] {
+                self.inner.supported_targets()
+            }
+
+            fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+                self.inner.on_boot(ctx)?;
+                // Second boot call must be a no-op and must not self-forward or fail.
+                self.inner.on_boot(ctx)
+            }
+
+            fn on_shutdown(&mut self, ctx: &BootContext) {
+                self.inner.on_shutdown(ctx);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let (tx, rx) = flume::bounded(4);
+        let mut host = test_lifecycle("dev.draki.idempotent");
+        let cmd_rx = host.command_receiver();
+
+        host.register_plugin(DoubleBootPlugin {
+            inner: SingleInstancePlugin::new()
+                .with_socket_dir(dir.path())
+                .with_payload(SecondInstancePayload::new(
+                    vec!["draki".to_string(), "--self".to_string()],
+                    "/self",
+                ))
+                .with_listener(Arc::new(ChannelListener { tx })),
+        })
+        .expect("register double-boot plugin");
+
+        host.boot()
+            .expect("calling SingleInstancePlugin::on_boot twice must succeed");
+        assert_eq!(
+            rx.try_recv(),
+            Err(flume::TryRecvError::Empty),
+            "idempotent on_boot must not self-forward to listener"
+        );
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty),
+            "idempotent on_boot must not emit self-forwarded commands"
+        );
+
+        // Verify the held guard is still active and accepts external secondaries.
+        let secondary_payload =
+            SecondInstancePayload::new(vec!["draki".to_string(), "doc.md".to_string()], "/work");
+        let secondary_host = test_lifecycle("dev.draki.idempotent");
+        let outcome = SingleInstanceGuard::acquire_or_forward(
+            &SingleInstanceConfig::new("dev.draki.idempotent")
+                .unwrap()
+                .with_socket_dir(dir.path())
+                .with_payload(secondary_payload.clone()),
+            secondary_host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .expect("secondary must still forward to primary after double on_boot");
+        assert_eq!(outcome.status(), SingleInstanceStatus::SecondaryForwarded);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("primary must receive secondary payload"),
+            secondary_payload
+        );
+
+        host.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_drop_completes_without_deadlock_after_external_socket_deletion_and_sets_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let cfg = SingleInstanceConfig::new("dev.draki.ext-del")
+            .unwrap()
+            .with_socket_dir(dir.path());
+        let host = test_lifecycle("dev.draki.ext-del");
+        let guard = SingleInstanceGuard::acquire(
+            &cfg,
+            host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .expect("acquire primary");
+
+        let endpoint = guard.endpoint_path().to_path_buf();
+        let mode = std::fs::metadata(&endpoint)
+            .expect("stat bound unix socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "unix socket permissions must be 0o600");
+
+        // Externally delete the socket file while the primary is still running.
+        std::fs::remove_file(&endpoint).expect("externally delete socket file");
+        assert!(!endpoint.exists());
+
+        // Start a replacement primary on the same path before the old primary drops.
+        let (tx, rx) = flume::bounded(2);
+        let replacement_host = test_lifecycle("dev.draki.ext-del");
+        let replacement = SingleInstanceGuard::acquire(
+            &cfg,
+            replacement_host.handle(),
+            Arc::new(ChannelListener { tx }),
+        )
+        .expect("replacement primary must bind cleanly after external socket deletion");
+        assert!(endpoint.exists());
+
+        // Dropping the old primary must finish immediately (no self-connect deadlock) and must NOT
+        // unlink the replacement primary's live socket.
+        let (dropped_tx, dropped_rx) = flume::bounded::<()>(1);
+        let dropper = std::thread::spawn(move || {
+            drop(guard);
+            let _ = dropped_tx.send(());
+        });
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("old primary Drop must not deadlock when socket was externally deleted");
+        dropper.join().expect("join dropper thread");
+
+        assert!(
+            endpoint.exists(),
+            "dropping old primary must not unlink newly elected primary's live socket"
+        );
+
+        let payload = SecondInstancePayload::new(vec!["draki".to_string()], "/alive");
+        let outcome = SingleInstanceGuard::acquire_or_forward(
+            &SingleInstanceConfig::new("dev.draki.ext-del")
+                .unwrap()
+                .with_socket_dir(dir.path())
+                .with_payload(payload.clone()),
+            replacement_host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .expect("replacement primary must remain reachable after old primary dropped");
+        assert_eq!(outcome.status(), SingleInstanceStatus::SecondaryForwarded);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("replacement primary must receive payload"),
+            payload
+        );
+
+        drop(replacement);
+        assert!(!endpoint.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovers_from_stale_windows_lock_and_rejects_unauthenticated_or_corrupt_peers() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpStream};
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let cfg = SingleInstanceConfig::new("dev.draki.win-stale-test")
+            .expect("valid config")
+            .with_socket_dir(dir.path());
+        let endpoint = cfg.endpoint_path();
+        let addr_path = endpoint.with_extension("addr");
+
+        // Simulate stale lock + stale addr metadata left behind by a crashed process.
+        std::fs::write(&endpoint, b"stale-lock").expect("write stale lock file");
+        std::fs::write(&addr_path, b"65535 deadbeefdeadbeefdeadbeefdeadbeef\n")
+            .expect("write stale addr file");
+
+        let host = test_lifecycle("dev.draki.win-stale-test");
+        let cmd_rx = host.command_receiver();
+        let (tx, rx) = flume::bounded(2);
+        let guard = SingleInstanceGuard::acquire(
+            &cfg,
+            host.handle(),
+            Arc::new(ChannelListener { tx }),
+        )
+        .expect("primary must recover from stale unlocked Windows lock file");
+
+        let raw_addr = std::fs::read_to_string(&addr_path).expect("read active addr file");
+        let (port_str, token) = raw_addr
+            .trim()
+            .split_once(' ')
+            .expect("addr file must contain `<port> <token>`");
+        let port: u16 = port_str.parse().expect("valid listening port");
+
+        // Send unauthenticated, wrong-token, and valid-token corrupt-JSON frames; none may ACK.
+        let rogue_frames = [
+            "{\"args\":[\"rogue\"],\"cwd\":\"/\"}\n".to_string(),
+            "00000000000000000000000000000000 {\"args\":[\"rogue\"],\"cwd\":\"/\"}\n".to_string(),
+            format!("{token} {{not-valid-json\n"),
+        ];
+        for frame in &rogue_frames {
+            let mut rogue = TcpStream::connect(("127.0.0.1", port)).expect("connect rogue");
+            rogue
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            rogue
+                .write_all(frame.as_bytes())
+                .expect("write rogue payload");
+            rogue.shutdown(Shutdown::Write).expect("shutdown write");
+            let mut ack = String::new();
+            let bytes = rogue.read_to_string(&mut ack).expect("read rogue response");
+            assert_eq!(bytes, 0, "rogue frame `{frame}` must not receive an ACK, got `{ack}`");
+        }
+
+        let valid_payload = SecondInstancePayload::new(
+            vec!["draki".to_string(), "draki://ok".to_string()],
+            "C:\\valid",
+        );
+        let outcome = SingleInstanceGuard::acquire_or_forward(
+            &SingleInstanceConfig::new("dev.draki.win-stale-test")
+                .expect("valid config")
+                .with_socket_dir(dir.path())
+                .with_payload(valid_payload.clone()),
+            host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .expect("valid secondary must still forward after rogue peers");
+        assert_eq!(outcome.status(), SingleInstanceStatus::SecondaryForwarded);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("listener must receive valid payload"),
+            valid_payload
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Err(flume::TryRecvError::Empty),
+            "rogue frames must not notify listener"
+        );
+
+        match cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("valid secondary plugin event")
+        {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, EVENT_SECOND_INSTANCE);
+                let decoded: SecondInstancePayload = serde_json::from_str(&payload).unwrap();
+                assert_eq!(decoded, valid_payload);
+            }
+            other => panic!("expected PluginEvent, got {other:?}"),
+        }
+        assert_eq!(
+            cmd_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("valid secondary focus command"),
+            AppCommand::Window(WindowCommand::Focus)
+        );
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty),
+            "rogue frames must not emit any commands"
+        );
+
+        drop(guard);
+        assert!(!endpoint.exists(), "lock file must be removed on drop");
+        assert!(!addr_path.exists(), "addr file must be removed on drop");
     }
 }

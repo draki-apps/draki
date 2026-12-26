@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { describe, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import {
   Button,
   Column,
@@ -39,6 +39,7 @@ import {
   pluginEffect,
   runWithEvalContext,
   screenshot,
+  setActiveStylePlugin,
   useMarkdown,
   useParams,
   useRoute,
@@ -51,6 +52,7 @@ import {
   type RustContractSpec,
 } from "@draki/core";
 import { jsx, jsxs } from "@draki/core/jsx-runtime";
+import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { generateGpuiAppRs, gpui, gpuiTarget } from "../src/index.ts";
 
 function assertValidRustSyntax(code: string): void {
@@ -69,6 +71,14 @@ function assertValidRustSyntax(code: string): void {
 }
 
 describe("@draki/gpui-core GPUI 0.3 codegen", () => {
+  before(async () => {
+    await registerTailwindStylePlugin();
+  });
+
+  after(() => {
+    setActiveStylePlugin(null);
+  });
+
   test("generates compiling GPUI 0.3 router, pure-TSX useUiState, batch(), theme, Link, Show, For, and data-* styles", () => {
     const homeEval = runWithEvalContext({}, (ctx) => {
       const [count, setCount] = useUiState(0, "count");
@@ -194,18 +204,17 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
           jsx(Tooltip, {
             content: "Editor canvas",
             children: jsx(MouseArea, {
-              cursor: "pointer",
+              class: "cursor-pointer",
               onClick: setEnabled.toggle,
               children: jsx(Svg, {
                 content: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>`,
-                width: 16,
-                height: 16,
+                style: { width: 16, height: 16 },
               }),
             }),
           }),
           jsx(Grid, {
             columns: 2,
-            spacing: 12,
+            style: { gap: 12 },
             children: [
               jsx(TextEditor, { content: editor, syncPreview: preview, dirtyFlag: dirty }),
               jsx(Markdown, { items: preview }),
@@ -413,6 +422,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
 
     assert.equal(files.length, 1);
     const code = String(files[0]!.content);
+    assertValidRustSyntax(code);
     assert.ok(code.includes("impl AsRef<str> for page_home::ViewMode"));
     assert.ok(code.includes("pub mod page_home_msg"));
     assert.ok(code.includes("pub mod page_home_ui"));
@@ -689,6 +699,9 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     // GPUI AppBuilder fluent API & lifecycle wiring
     assert.ok(code.includes("pub struct AppBuilder"));
     assert.ok(code.includes("pub fn builder() -> AppBuilder"));
+    assert.ok(code.includes('AppBuilder::app_name() must be called before handle()'));
+    assert.ok(code.includes('AppBuilder::app_id() must be called before handle()'));
+    assert.ok(!code.includes("drop(pending);"));
     assert.ok(code.includes("pub fn window_size(mut self, width: f32, height: f32) -> Self"));
     assert.ok(
       code.includes("pub fn plugin<P: DrakiPlugin>(self, plugin: P) -> Result<Self, PluginError>"),
@@ -703,17 +716,153 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("pub fn handle_host_command("));
     assert.ok(code.includes("SystemEvent::RouteChanged"));
     assert.ok(code.includes("SystemEvent::ThemeChanged"));
+    assert.ok(code.includes("draki_gpui_core::sync_system_theme(None, cx)"));
     // Backwards-compatible entry points preserved
     assert.ok(code.includes("draki_gpui_core::run_app(config, App::new)"));
     assert.ok(code.includes("pub fn new() -> (Self, GpuiEffect<AppMessage>)"));
 
-    // Declarative plugin_effect emission
+    // All 6 declarative plugin_effect emissions & real result correlation (no `let _ = on_result;`)
     assert.ok(code.includes("GpuiEffect::PluginEffect {"));
-    assert.match(code, /draki_gpui_core::PluginEvent::new\(\s*"opener",\s*"open_url"/);
+    assert.ok(!code.includes("let _ = on_result;"));
+    assert.ok(code.includes("self.pending_plugin_results.push((event.plugin.clone(), cb));"));
+    assert.ok(code.includes("__draki_is_plugin_result_kind(&reply.kind)"));
+    assert.ok(code.includes("fn __draki_is_plugin_error_kind(kind: &str) -> bool"));
+    assert.ok(code.includes("__draki_is_plugin_error_kind(&reply.kind)"));
+    assert.ok(code.includes("__draki_parse_plugin_result_payload(&reply.payload)"));
+    assert.match(
+      code,
+      /draki_gpui_core::PluginEvent::new\(\s*"opener",\s*"open_url",\s*"https:\/\/draki\.dev"\.to_string\(\),?\s*\)/,
+    );
+    assert.match(
+      code,
+      /draki_gpui_core::PluginEvent::new\(\s*"opener",\s*"open_path",\s*self\.file_path\.clone\(\),?\s*\)/,
+    );
+    assert.match(
+      code,
+      /draki_gpui_core::PluginEvent::new\(\s*"notification",\s*"send",\s*format!\(\s*"\{\{\\"title\\":\{\},\\"body\\":\{\}\}\}",\s*super::__draki_json_string\("Saved"\),\s*super::__draki_json_string\("Synced to disk"\),?\s*\),?\s*\)/,
+    );
+    assert.match(
+      code,
+      /draki_gpui_core::PluginEvent::new\(\s*"dialog",\s*"pick_file",\s*"\{\}"\.to_string\(\),?\s*\)/,
+    );
+    assert.match(
+      code,
+      /draki_gpui_core::PluginEvent::new\(\s*"screenshot",\s*"capture_primary",\s*String::new\(\),?\s*\)/,
+    );
+    assert.match(
+      code,
+      /draki_gpui_core::PluginEvent::new\(\s*"custom",\s*"ping",\s*format!\("\{\}\\n\{\}",\s*"123"\.to_string\(\),\s*"true"\.to_string\(\)\),?\s*\)/,
+    );
     assert.ok(code.includes("PluginResultFilePath(Option<String>)"));
     assert.ok(code.includes("PluginResultShotPath(Option<String>)"));
     assert.ok(code.includes("PluginResultCustomOut(Option<String>)"));
     assert.ok(code.includes("self.notify_lifecycle_event(&SystemEvent::Plugin(event))"));
+
+    // Punctuated plugin commands and exhaustive GPUI LocalStateDecl kinds in plugin_effect
+    const punctuatedAndExhaustiveRaw = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-punct/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-punct/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              local_states: [
+                { id: "md", kind: "markdown_items", source: "# hi" },
+                { id: "qr", kind: "qr_data", payload: "https://draki.dev" },
+                { id: "ed", kind: "text_editor", initial: "draft" },
+                { id: "tags", kind: "string_list", initial: ["a", "b"] },
+                { id: "opts", kind: "combo_box", options: ["x", "y"] },
+                { id: "ratio", kind: "pane_grid", axis: "vertical", ratio: 0.5, paneCount: 2 },
+                { id: "flag", kind: "bool", initial: true },
+                { id: "num", kind: "int", initial: 7 },
+                { id: "flt", kind: "float", initial: 1.5 },
+              ],
+              root: {
+                tag: "Column",
+                props: {},
+                children: [
+                  {
+                    kind: "node",
+                    node: {
+                      tag: "Button",
+                      props: {
+                        on_press: {
+                          kind: "local_action",
+                          ops: [
+                            {
+                              op: "plugin_effect",
+                              plugin: "fs",
+                              command: "file.read",
+                              args: [
+                                { kind: "state", field: "md" },
+                                { kind: "state", field: "qr" },
+                                { kind: "state", field: "ed" },
+                                { kind: "state", field: "tags" },
+                                { kind: "state", field: "opts" },
+                                { kind: "state", field: "ratio" },
+                                { kind: "state", field: "flag" },
+                                { kind: "state", field: "num" },
+                                { kind: "state", field: "flt" },
+                              ],
+                            },
+                          ],
+                        },
+                      },
+                      children: [{ kind: "text", value: "Send All" }],
+                    },
+                  },
+                  {
+                    kind: "node",
+                    node: {
+                      tag: "Button",
+                      props: {
+                        on_press: {
+                          kind: "local_action",
+                          ops: [
+                            {
+                              op: "plugin_effect",
+                              plugin: "rpc",
+                              command: "ns:call",
+                              args: [],
+                            },
+                          ],
+                        },
+                      },
+                      children: [{ kind: "text", value: "Call" }],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      },
+      "/tmp/draki-gpui-punct/src/generated",
+    );
+    assertValidRustSyntax(punctuatedAndExhaustiveRaw);
+    assert.ok(punctuatedAndExhaustiveRaw.includes("PluginFsFileRead"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("PluginRpcNsCall"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.md.clone()"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.qr.clone()"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.ed.text().to_string()"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes('self.tags.join(",")'));
+    assert.ok(punctuatedAndExhaustiveRaw.includes('self.opts.join(",")'));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.ratio.to_string()"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.flag.to_string()"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.num.to_string()"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.flt.to_string()"));
 
     // Stateless page with plugin_effect still emits valid Rust auto-state module
     const statelessRaw = generateGpuiAppRs(
@@ -979,4 +1128,463 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(!/\.id\([^)]*\)\.id\(/.test(code));
   });
 
+  test("emits GPUI 0.3 StyledText, InteractiveText, HighlightStyle, mono_font_family, and per-side borders", () => {
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              local_states: [{ id: "count", kind: "int", initial: 2 }],
+              root: {
+                tag: "Column",
+                props: {},
+                children: [
+                  {
+                    kind: "node",
+                    node: {
+                      tag: "Container",
+                      props: {
+                        border_left: { kind: "number", value: 4 },
+                        border_bottom: { kind: "number", value: 1 },
+                        border_color: { kind: "color", r: 212, g: 212, b: 216 },
+                      },
+                      children: [
+                        {
+                          kind: "node",
+                          node: {
+                            tag: "RichText",
+                            props: {
+                              font_family: { kind: "string", value: "__monospace__" },
+                            },
+                            children: [
+                              { kind: "text", value: "中文 " },
+                              {
+                                kind: "node",
+                                node: {
+                                  tag: "Span",
+                                  props: {
+                                    weight: { kind: "string", value: "bold" },
+                                    font_style: { kind: "string", value: "italic" },
+                                    color: { kind: "color", r: 37, g: 99, b: 235 },
+                                    underline: { kind: "boolean", value: true },
+                                    href: { kind: "string", value: "/" },
+                                  },
+                                  dark: {
+                                    props: {
+                                      color: { kind: "color", r: 96, g: 165, b: 250 },
+                                    },
+                                  },
+                                  children: [{ kind: "text", value: "Home" }],
+                                },
+                              },
+                            ],
+                          },
+                        },
+                        {
+                          kind: "node",
+                          node: {
+                            tag: "RichText",
+                            props: {},
+                            children: [
+                              { kind: "text", value: "Dynamic: " },
+                              {
+                                kind: "node",
+                                node: {
+                                  tag: "Span",
+                                  props: { strikethrough: { kind: "boolean", value: true } },
+                                  children: [{ kind: "state", path: ["count"], source: "ui" }],
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    assert.ok(code.includes(".border_l(gpui::px(4.0_f32))"));
+    assert.ok(code.includes(".border_b(gpui::px(1.0_f32))"));
+    assert.ok(code.includes(".border_color(draki_gpui_core::rgb_u8(212, 212, 216))"));
+    assert.ok(code.includes("gpui_component::ActiveTheme::theme(&**cx).mono_font_family.clone()"));
+    // "中文 " is 7 UTF-8 bytes (3 + 3 + 1), so "Home" occupies bytes 7..11.
+    assert.ok(
+      code.includes('gpui::StyledText::new("中文 Home").with_highlights(vec![(7usize..11usize,'),
+      "GPUI static byte offsets must use UTF-8 byte lengths",
+    );
+    assert.ok(
+      code.includes(
+        "if __draki_dark { draki_gpui_core::rgb_u8(96, 165, 250) } else { draki_gpui_core::rgb_u8(37, 99, 235) }",
+      ),
+    );
+    assert.ok(code.includes("font_weight: Some(gpui::FontWeight::BOLD)"));
+    assert.ok(code.includes("font_style: Some(gpui::FontStyle::Italic)"));
+    assert.ok(code.includes("underline: Some(gpui::UnderlineStyle"));
+    assert.ok(code.includes('AppMessage::Router(RouterMessage::Push(Location::parse("/")))'));
+    assert.ok(code.includes(".on_click(std::iter::once(7usize..11usize).collect(),"));
+    assert.ok(code.includes("let mut __draki_txt = String::new();"));
+    assert.ok(code.includes("state.count"));
+    assert.ok(
+      code.includes(
+        "__draki_hl.push((__s..__e, gpui::HighlightStyle { strikethrough: Some(gpui::StrikethroughStyle",
+      ),
+    );
+  });
+
+  test("rejects broken GPUI <Span href> and keeps dynamic clickable spans aligned with runtime ranges", () => {
+    const makeTree = (root: IrNode): AppIrTree => ({
+      appDir: "/tmp/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/tmp/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/page.tsx",
+            local_states: [{ id: "label", kind: "string", initial: "" }],
+            root,
+          },
+        },
+      ],
+    });
+
+    assert.throws(
+      () =>
+        generateGpuiAppRs(
+          makeTree({
+            tag: "RichText",
+            props: {},
+            children: [
+              {
+                kind: "node",
+                node: {
+                  tag: "Span",
+                  props: { href: { kind: "string", value: "/missing" } },
+                  children: [{ kind: "text", value: "Dead" }],
+                },
+              },
+            ],
+          }),
+          "/tmp/out",
+        ),
+      (err) =>
+        err instanceof StaticEvalError &&
+        err.tag === "Span" &&
+        err.prop === "href" &&
+        /does not match any route/.test(err.message),
+    );
+
+    const code = generateGpuiAppRs(
+      makeTree({
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "RichText",
+              props: {},
+              children: [
+                { kind: "text", value: "🚀 " },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Span",
+                    props: { underline: { kind: "boolean", value: true } },
+                    children: [{ kind: "text", value: "" }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Span",
+                    props: { bg: { kind: "color", r: 245, g: 245, b: 245 } },
+                    dark: {
+                      props: {
+                        color: { kind: "color", r: 255, g: 255, b: 255 },
+                        bg: { kind: "color", r: 38, g: 38, b: 38 },
+                      },
+                    },
+                    children: [{ kind: "text", value: "Go" }],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "RichText",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Span",
+                    props: { href: { kind: "string", value: "/" } },
+                    children: [{ kind: "state", path: ["label"], source: "ui" }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      "/tmp/out",
+    );
+
+    assertValidRustSyntax(code);
+    assert.ok(code.includes("(5usize..7usize, gpui::HighlightStyle"));
+    assert.ok(
+      code.includes(
+        "color: if __draki_dark { Some(draki_gpui_core::rgb_u8(255, 255, 255)) } else { None }",
+      ),
+    );
+    assert.ok(
+      code.includes(
+        "background_color: Some(if __draki_dark { draki_gpui_core::rgb_u8(38, 38, 38) } else { draki_gpui_core::rgb_u8(245, 245, 245) })",
+      ),
+    );
+    assert.match(
+      code,
+      /if __e > __s \{\s*__draki_links\.push\(__s\.\.__e\);\s*__draki_msgs\.push\(AppMessage::Router\(RouterMessage::Push\(Location::parse\("\/"\)\)\)\);\s*\}/,
+    );
+  });
+
+  test("emits declarative draki.json window config into GPUI AppBuilder::default and App::run", () => {
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Hi" }] },
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+      {
+        defaultTheme: "light",
+        window: {
+          title: "Custom Title",
+          width: 1400,
+          height: 900,
+          minWidth: 720,
+          minHeight: 480,
+          decorations: false,
+          resizable: false,
+          alwaysOnTop: true,
+          transparentTitlebar: true,
+          blurredBackground: false,
+        },
+      },
+    );
+
+    assertValidRustSyntax(code);
+    assert.match(code, /title: Some\("Custom Title"\.to_string\(\)\)/);
+    assert.match(code, /width: 1400\.0_f32/);
+    assert.match(code, /height: 900\.0_f32/);
+    assert.match(code, /min_size: Some\(\(720\.0_f32, 480\.0_f32\)\)/);
+    assert.match(code, /decorations: false/);
+    assert.match(code, /resizable: false/);
+    assert.match(code, /always_on_top: true/);
+    assert.match(code, /transparent_titlebar: true/);
+    assert.match(code, /blurred_background: false/);
+    assert.match(code, /Self::builder\(\)\.build_window_config\(\)/);
+  });
+
+  test("emits real GPUI DrakiMotion element with spring physics, layout width/height, fill_height, and deduplicated curves", () => {
+    const linearCurve = Array.from({ length: 65 }, (_, i) => i / 64);
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              root: {
+                tag: "Row",
+                props: {
+                  width: { kind: "length", mode: "fill" },
+                  height: { kind: "length", mode: "fill" },
+                },
+                children: [
+                  {
+                    kind: "node",
+                    node: {
+                      tag: "Motion",
+                      props: {
+                        motion: {
+                          kind: "motion",
+                          initial: { x: 0, y: 0, scale: 1, width: 48 },
+                          animate: { x: 0, y: 0, scale: 1, width: 224 },
+                          duration: 0.35,
+                          delay: 0,
+                          repeat: 0,
+                          repeat_type: "loop",
+                          curve: linearCurve,
+                          spring: { stiffness: 380, damping: 36, mass: 1 },
+                          clip: true,
+                        },
+                      },
+                      children: [
+                        {
+                          kind: "node",
+                          node: {
+                            tag: "Container",
+                            props: {
+                              width: { kind: "length", mode: "fill" },
+                              height: { kind: "length", mode: "fill" },
+                            },
+                            children: [{ kind: "text", value: "Sidebar" }],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    kind: "node",
+                    node: {
+                      tag: "Motion",
+                      props: {
+                        motion: {
+                          kind: "motion",
+                          initial: { x: 0, y: 12, scale: 1, opacity: 0 },
+                          animate: { x: 0, y: 0, scale: 1, opacity: 1 },
+                          duration: 0.3,
+                          delay: 0,
+                          repeat: 0,
+                          repeat_type: "loop",
+                          curve: linearCurve,
+                        },
+                      },
+                      children: [
+                        {
+                          kind: "node",
+                          node: {
+                            tag: "Text",
+                            props: {},
+                            children: [{ kind: "text", value: "Content" }],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    kind: "node",
+                    node: {
+                      tag: "Motion",
+                      props: {
+                        motion: {
+                          kind: "motion",
+                          initial: { x: 0, y: 0, scale: 1, opacity: 0, height: 0 },
+                          animate: { x: 0, y: 0, scale: 1, opacity: 1, height: 120 },
+                          exit: { x: 0, y: 0, scale: 1, opacity: 0, height: 0 },
+                          duration: 0.25,
+                          delay: 0,
+                          repeat: 0,
+                          repeat_type: "loop",
+                          curve: linearCurve,
+                          clip: true,
+                          unmount_on_exit: true,
+                          layout_id: "drawer-bar",
+                        },
+                      },
+                      children: [
+                        {
+                          kind: "node",
+                          node: {
+                            tag: "Container",
+                            props: {
+                              width: { kind: "length", mode: "fill" },
+                            },
+                            children: [{ kind: "text", value: "Drawer" }],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    assert.match(code, /const MOTION_CURVE_0: \[f32; 65\]/);
+    assert.doesNotMatch(code, /MOTION_CURVE_1/, "identical tween curves must be deduplicated");
+    assert.equal((code.match(/draki_gpui_core::motion::DrakiMotion::new\(/g) ?? []).length, 3);
+    assert.equal((code.match(/curve:\s*&MOTION_CURVE_0/g) ?? []).length, 2);
+    assert.match(code, /draki_gpui_core::motion::TransitionDriver::Spring\(/);
+    assert.match(code, /SpringParams::new\(380\.0_f32,\s*36\.0_f32,\s*1\.0_f32\)/);
+    assert.match(code, /width:\s*Some\(48\.0_f32\)/);
+    assert.match(code, /width:\s*Some\(224\.0_f32\)/);
+    assert.match(code, /height:\s*Some\(120\.0_f32\)/);
+    assert.match(code, /clip:\s*true/);
+    assert.match(code, /unmount_on_exit:\s*true/);
+    assert.match(code, /layout_id:\s*Some\("drawer-bar"\)/);
+    assert.match(code, /\.fill_height\(true\)/);
+    assert.match(code, /\.fill_width\(true\)/);
+    assert.match(code, /draki_gpui_core::motion::TransitionDriver::Tween/);
+  });
 });

@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 use udif::{CompressionMethod, DmgWriter};
 
 use crate::BundleOptions;
@@ -46,20 +46,8 @@ pub fn build_dmg_bundle(
     );
     let ds_store_bytes = generate_ds_store(&layout)?;
 
-    let background_png = match &options.config.macos.dmg_background {
-        Some(bg_path) => {
-            let resolved = if bg_path.is_absolute() {
-                bg_path.clone()
-            } else {
-                options.project_dir.join(bg_path)
-            };
-            Some(fs::read(&resolved).map_err(|err| BundlerError::io(&resolved, err))?)
-        }
-        None => None,
-    };
-
-    // Build HFS+ image inside a RAII temporary file so it is always cleaned up.
-    let hfs_tmp = NamedTempFile::new().map_err(|err| BundlerError::io("hfs-temp.img", err))?;
+    let hfs_dir = TempDir::new().map_err(|err| BundlerError::io("hfs-temp", err))?;
+    let hfs_path = hfs_dir.path().join("volume.hfs");
     let volume_seed = format!(
         "{}:{}:{}",
         options.config.resolved_identifier(&options.binary_name),
@@ -74,13 +62,12 @@ pub fn build_dmg_bundle(
             app_entry_name: &app_entry_name,
             ds_store_bytes: &ds_store_bytes,
             volume_icon_icns,
-            background_png: background_png.as_deref(),
             volume_seed: &volume_seed,
         },
-        hfs_tmp.path(),
+        &hfs_path,
     )?;
 
-    let raw_hfs = fs::read(hfs_tmp.path()).map_err(|err| BundlerError::io(hfs_tmp.path(), err))?;
+    let raw_hfs = fs::read(&hfs_path).map_err(|err| BundlerError::io(&hfs_path, err))?;
 
     let dmg_dir = options.out_dir.join("dmg");
     fs::create_dir_all(&dmg_dir).map_err(|err| BundlerError::io(&dmg_dir, err))?;

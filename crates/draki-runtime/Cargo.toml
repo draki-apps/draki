@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+derive_more = { version = "2", features = ["debug", "display"] }
 flume = { version = "0.12", default-features = false, features = ["async"] }
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }

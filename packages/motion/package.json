@@ -1,0 +1,30 @@
+{
+  "name": "@draki/motion",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "draki": {
+    "crates": {
+      "draki-motion": "0.1"
+    },
+    "engineCrates": {
+      "iced": {
+        "draki-iced-core": {
+          "version": "0.1",
+          "features": ["motion"]
+        }
+      },
+      "gpui": {
+        "draki-gpui-core": {
+          "version": "0.1",
+          "features": ["motion"]
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "@draki/core": "workspace:*"
+  }
+}

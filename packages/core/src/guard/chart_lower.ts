@@ -1,6 +1,6 @@
 import { extractBinding } from "../proxy.ts";
 import { toIrExpr } from "../ops.ts";
-import { parseColorSpec } from "../tailwind/palette.ts";
+import { parseCssColor } from "../style/color.ts";
 import {
   StaticEvalError,
   type IrChartColor,
@@ -19,35 +19,35 @@ const VALID_CHART_TYPES = new Set<IrChartKind>([
 ]);
 
 const DEFAULT_LIGHT_PALETTE = [
-  "indigo-500",
-  "emerald-500",
-  "amber-500",
-  "rose-500",
-  "sky-500",
-  "violet-500",
+  "#6366f1",
+  "#10b981",
+  "#f59e0b",
+  "#f43f5e",
+  "#0ea5e9",
+  "#8b5cf6",
 ];
 
 const DEFAULT_DARK_PALETTE = [
-  "indigo-400",
-  "emerald-400",
-  "amber-400",
-  "rose-400",
-  "sky-400",
-  "violet-400",
+  "#818cf8",
+  "#34d399",
+  "#fbbf24",
+  "#fb7185",
+  "#38bdf8",
+  "#a78bfa",
 ];
 
 function resolveChartColor(raw: unknown, fallbackSpec: string, propLabel: string): IrChartColor {
   const spec = raw === undefined ? fallbackSpec : raw;
   if (typeof spec !== "string" || spec.trim().length === 0) {
-    throw new StaticEvalError(`<Chart> ${propLabel} must be a Tailwind color name or hex color.`, {
+    throw new StaticEvalError(`<Chart> ${propLabel} must be a standard CSS color (e.g. "#4f46e5" or "rgb(...)").`, {
       tag: "Chart",
       prop: propLabel,
     });
   }
-  const parsed = parseColorSpec(spec.trim());
+  const parsed = parseCssColor(spec.trim());
   if (!parsed) {
     throw new StaticEvalError(
-      `Unsupported color "${spec}" in <Chart> ${propLabel}. Use Tailwind tokens (e.g. "indigo-500") or hex ("#4f46e5").`,
+      `Unsupported color "${spec}" in <Chart> ${propLabel}. Use standard CSS colors (e.g. "#4f46e5", "rgb(...)", or "oklch(...)").`,
       { tag: "Chart", prop: propLabel },
     );
   }

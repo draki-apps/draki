@@ -1,0 +1,616 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, before, beforeEach, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  Container,
+  RichText,
+  Span,
+  StaticEvalError,
+  Text,
+  buildProject,
+  setActiveStylePlugin,
+  validateAndLowerNode,
+  type IrNode,
+  type StylePlugin,
+} from "@draki/core";
+import { createStylePlugin } from "../../tailwind/src/index.ts";
+import { gpui } from "../../gpui-core/src/index.ts";
+import { iced } from "../../iced-core/src/index.ts";
+import {
+  CodeBlock,
+  Prose,
+  clearCompiledMdxSources,
+  compileMdxSource,
+  disposeShiki,
+  highlightCodeSync,
+  normalizeShikiLang,
+  parseCodeMeta,
+  prepareMdxFile,
+  prepareShiki,
+  prose,
+  resetMdxConfig,
+  withMDXComponents,
+} from "../src/index.ts";
+
+function collectNodes(node: IrNode, tag: string, out: IrNode[] = []): IrNode[] {
+  if (node.tag === tag) out.push(node);
+  for (const child of node.children) {
+    if (child.kind === "node") collectNodes(child.node, tag, out);
+  }
+  return out;
+}
+
+function assertValidRustSyntax(rustCode: string): void {
+  const res = spawnSync("rustfmt", ["--edition", "2024", "--emit", "stdout"], {
+    input: rustCode,
+    encoding: "utf8",
+  });
+  assert.equal(
+    res.status,
+    0,
+    `Generated Rust failed rustfmt syntax check:\n${res.stderr ?? ""}`,
+  );
+}
+
+describe("@draki/mdx compile-time MDX plugin (remark + Prose + Shiki)", () => {
+  let tailwindPlugin: StylePlugin;
+
+  before(async () => {
+    tailwindPlugin = await createStylePlugin();
+  });
+
+  beforeEach(() => {
+    setActiveStylePlugin(tailwindPlugin);
+    clearCompiledMdxSources();
+    resetMdxConfig();
+    disposeShiki();
+  });
+
+  afterEach(() => {
+    setActiveStylePlugin(tailwindPlugin);
+    clearCompiledMdxSources();
+    resetMdxConfig();
+    disposeShiki();
+  });
+
+  test("normalizes languages, highlights dual-theme Shiki tokens losslessly, and lowers <CodeBlock>", async () => {
+    assert.equal(normalizeShikiLang("rs"), "rust");
+    assert.equal(normalizeShikiLang("ts"), "typescript");
+    assert.equal(normalizeShikiLang("plaintext"), undefined);
+    assert.equal(normalizeShikiLang("not-a-real-lang"), undefined);
+    assert.equal(highlightCodeSync("fn main() {}", "rust"), null, "uninitialized Shiki returns null");
+
+    await prepareShiki(["rs", "not-a-real-lang"], {
+      light: "vitesse-light",
+      dark: "vitesse-dark",
+    });
+    // Incremental prepareShiki adds a new language onto the existing highlighter
+    await prepareShiki(["tsx"]);
+
+    const sample = 'fn main() {\n    println!("hello");\n}';
+    const rustResult = highlightCodeSync(sample, "rust");
+    assert.ok(rustResult, "rust highlighting should succeed");
+    assert.equal(rustResult.lang, "rust");
+    assert.equal(rustResult.lines.length, 3);
+    assert.equal(
+      rustResult.lines.map((line) => line.map((t) => t.text).join("")).join("\n"),
+      sample,
+      "Shiki tokens must reconstruct the original code losslessly",
+    );
+    assert.ok(rustResult.lightBg && rustResult.darkBg);
+    assert.notEqual(rustResult.lightBg.toLowerCase(), rustResult.darkBg.toLowerCase());
+
+    const fnToken = rustResult.lines[0]?.find((t) => t.text.includes("fn"));
+    assert.ok(fnToken?.lightColor && fnToken?.darkColor);
+    assert.notEqual(fnToken.lightColor.toLowerCase(), fnToken.darkColor.toLowerCase());
+
+    assert.equal(highlightCodeSync("plain text", "plaintext"), null);
+    assert.equal(highlightCodeSync("x = 1", "python"), null, "unloaded language returns null");
+
+    const ir = validateAndLowerNode(
+      <CodeBlock
+        code={'fn main() { println!("hi"); }'}
+        lang="rust"
+        title="src/main.rs"
+        showLineNumbers
+      />,
+    );
+    const richNodes = collectNodes(ir, "RichText");
+    assert.equal(richNodes.length, 1);
+    assert.deepEqual(richNodes[0]?.props.font_family, { kind: "string", value: "__monospace__" });
+
+    const spans = collectNodes(ir, "Span");
+    assert.ok(spans.length > 0, "CodeBlock should emit Shiki token <Span> nodes");
+    const fnSpan = spans.find((s) =>
+      s.children.some((c) => c.kind === "text" && c.value.includes("fn")),
+    );
+    assert.equal(fnSpan?.props.color?.kind, "color");
+    assert.equal(fnSpan?.dark?.props?.color?.kind, "color");
+    assert.notDeepEqual(fnSpan?.props.color, fnSpan?.dark?.props?.color);
+
+    const texts = collectNodes(ir, "Text");
+    assert.ok(texts.some((t) => t.children.some((c) => c.kind === "text" && c.value === "src/main.rs")));
+    assert.ok(texts.some((t) => t.children.some((c) => c.kind === "text" && c.value === "1")));
+
+    const copyBtn = collectNodes(ir, "Button")[0];
+    assert.deepEqual(copyBtn?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "clipboard_write",
+          value: { kind: "string", value: 'fn main() { println!("hi"); }' },
+        },
+      ],
+    });
+
+    // Non-copyable plain fallback
+    const plainIr = validateAndLowerNode(
+      <CodeBlock code="raw text" lang="plaintext" copyable={false} />,
+    );
+    assert.equal(collectNodes(plainIr, "Button").length, 0);
+    assert.equal(collectNodes(plainIr, "Span").length, 0);
+    assert.equal(collectNodes(plainIr, "RichText").length, 1);
+  });
+
+  test("compiles GFM MDX with YAML/TOML frontmatter, code meta parsing, and JSX into ESM", async () => {
+    assert.deepEqual(parseCodeMeta('title="src/main.rs" showLineNumbers'), {
+      title: "src/main.rs",
+      showLineNumbers: true,
+    });
+    assert.deepEqual(parseCodeMeta("filename='app.tsx'"), { title: "app.tsx" });
+    assert.deepEqual(parseCodeMeta("title=bare.ts"), { title: "bare.ts" });
+
+    const yamlMdx = `---
+title: Draki MDX Guide
+order: 1
+tags:
+  - rust
+  - shiki
+---
+
+import { Button } from "@draki/core";
+
+# {frontmatter.title}
+
+Hello **bold _italic_** with \`inline_code\`, ~~strike~~, and [Docs](/docs).
+
+- [x] Compile-time MDX
+- [ ] Zero runtime JS
+
+| Engine | Renderer |
+| :--- | ---: |
+| Iced | WGPU |
+| GPUI | Metal |
+
+\`\`\`rust title="src/main.rs" showLineNumbers
+fn main() {
+    println!("Hello MDX!");
+}
+\`\`\`
+
+<Button>Interactive</Button>
+`;
+
+    const compiled = await compileMdxSource(yamlMdx, { filepath: "guide.mdx" });
+    assert.ok(compiled.code.includes("@draki/core/jsx-runtime"));
+    assert.ok(compiled.code.includes("useMDXComponents"));
+    assert.ok(compiled.code.includes("@draki/mdx"));
+    assert.ok(compiled.code.includes("export const frontmatter ="));
+    assert.ok(compiled.code.includes('"data-code-meta": "title=\\"src/main.rs\\" showLineNumbers"'));
+    assert.ok(compiled.code.includes('"data-code-lang": "rust"'));
+    assert.ok(compiled.code.includes("_components.table"));
+    assert.ok(compiled.code.includes("_components.del"));
+    assert.ok(compiled.code.includes('type: "checkbox"'));
+    assert.deepEqual(compiled.languages, ["rust"]);
+    assert.deepEqual(compiled.frontmatter, {
+      title: "Draki MDX Guide",
+      order: 1,
+      tags: ["rust", "shiki"],
+    });
+
+    const tomlMdx = `+++
+# comment line
+title = "TOML Frontmatter"
+draft = false
+count = -42
+ratio = 1.5
+tags = ["a", "b"]
+empty = []
++++
+
+# Heading
+`;
+    const tomlCompiled = await compileMdxSource(tomlMdx);
+    assert.deepEqual(tomlCompiled.frontmatter, {
+      title: "TOML Frontmatter",
+      draft: false,
+      count: -42,
+      ratio: 1.5,
+      tags: ["a", "b"],
+      empty: [],
+    });
+  });
+
+  test("flattens nested <Span> styles inside <RichText>, validates decorated <Text>, and rejects invalid children", () => {
+    const ir = validateAndLowerNode(
+      <Container class="w-full border-l-4 border-b border-neutral-300 dark:border-neutral-700 pl-4">
+        <RichText class="text-base font-mono">
+          {"Prefix "}
+          <Span class="font-bold text-neutral-900 dark:text-neutral-100">
+            {"bold "}
+            <Span class="italic underline" href="/docs">
+              {"italic link"}
+            </Span>
+            {" tail"}
+          </Span>
+        </RichText>
+        <Text class="underline line-through">decorated</Text>
+      </Container>,
+    );
+
+    assert.equal(ir.props.border_width, undefined);
+    assert.deepEqual(ir.props.border_left, { kind: "number", value: 4 });
+    assert.deepEqual(ir.props.border_bottom, { kind: "number", value: 1 });
+
+    const richNode = ir.children[0]?.kind === "node" ? ir.children[0].node : undefined;
+    assert.equal(richNode?.tag, "RichText");
+    assert.deepEqual(richNode?.props.font_family, { kind: "string", value: "__monospace__" });
+    assert.equal(richNode?.children.length, 4);
+    assert.deepEqual(richNode?.children[0], { kind: "text", value: "Prefix " });
+
+    const boldSpan = richNode?.children[1]?.kind === "node" ? richNode.children[1].node : undefined;
+    assert.deepEqual(boldSpan?.children, [{ kind: "text", value: "bold " }]);
+    assert.deepEqual(boldSpan?.props.weight, { kind: "string", value: "bold" });
+    assert.equal(boldSpan?.props.color?.kind, "color");
+
+    const nestedSpan = richNode?.children[2]?.kind === "node" ? richNode.children[2].node : undefined;
+    assert.equal(nestedSpan?.tag, "Span");
+    assert.deepEqual(nestedSpan?.props.weight, { kind: "string", value: "bold" });
+    assert.deepEqual(nestedSpan?.props.font_style, { kind: "string", value: "italic" });
+    assert.deepEqual(nestedSpan?.props.underline, { kind: "boolean", value: true });
+    assert.deepEqual(nestedSpan?.props.href, { kind: "string", value: "/docs" });
+    assert.deepEqual(nestedSpan?.props.color, boldSpan?.props.color);
+    assert.deepEqual(nestedSpan?.dark?.props?.color, boldSpan?.dark?.props?.color);
+
+    const tailSpan = richNode?.children[3]?.kind === "node" ? richNode.children[3].node : undefined;
+    assert.deepEqual(tailSpan?.children, [{ kind: "text", value: " tail" }]);
+    assert.equal(tailSpan?.props.font_style, undefined, "inner italic must not leak to trailing sibling");
+
+    const textNode = ir.children[1]?.kind === "node" ? ir.children[1].node : undefined;
+    assert.equal(textNode?.tag, "Text");
+    assert.deepEqual(textNode?.props.underline, { kind: "boolean", value: true });
+    assert.deepEqual(textNode?.props.strikethrough, { kind: "boolean", value: true });
+    assert.deepEqual(textNode?.children, [{ kind: "text", value: "decorated" }]);
+
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          <RichText>
+            <Container />
+          </RichText>,
+        ),
+      (err) =>
+        err instanceof StaticEvalError &&
+        err.tag === "RichText" &&
+        /can only contain text, state bindings, or <Span> children/.test(err.message),
+    );
+
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          <RichText>
+            <Span>
+              <Container />
+            </Span>
+          </RichText>,
+        ),
+      (err) =>
+        err instanceof StaticEvalError &&
+        err.tag === "Span" &&
+        /nested <Span>/.test(err.message),
+    );
+
+    // Ensure withMDXComponents unwinds stack on exception
+    assert.throws(() => {
+      withMDXComponents(prose("sm"), () => {
+        throw new Error("boom");
+      });
+    }, /boom/);
+  });
+
+  test("compiles full MDX App Router project (non-default Shiki/Prose config + page.mdx + relative .tsx) into valid Iced & GPUI Rust", async () => {
+    const testRoot = dirname(fileURLToPath(import.meta.url));
+    const dir = await mkdtemp(join(testRoot, "tmp-mdx-e2e-"));
+    try {
+      await writeFile(
+        join(dir, "package.json"),
+        JSON.stringify({
+          name: "mdx-e2e",
+          private: true,
+          type: "module",
+          dependencies: { "@draki/tailwind": "workspace:*" },
+        }),
+        "utf8",
+      );
+      await mkdir(join(dir, "app", "docs"), { recursive: true });
+      await mkdir(join(dir, "components"), { recursive: true });
+      await mkdir(join(dir, "content"), { recursive: true });
+
+      await writeFile(
+        join(dir, "components", "Callout.tsx"),
+        `import { Container, Column, Text, type DrakiChild } from "@draki/core";
+
+export function Callout({ title, children }: { title: string; children?: DrakiChild }) {
+  return (
+    <Container class="w-full p-4 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950">
+      <Column class="w-full gap-1">
+        <Text class="text-sm font-semibold text-blue-900 dark:text-blue-100">{title}</Text>
+        {children}
+      </Column>
+    </Container>
+  );
+}
+`,
+        "utf8",
+      );
+
+      await writeFile(
+        join(dir, "content", "intro.mdx"),
+        `---
+title: Welcome to Draki MDX
+subtitle: Compile-time Prose + Shiki
+---
+
+import { Callout } from "../components/Callout.tsx";
+
+# {frontmatter.title}
+
+Read **[full docs](/docs)** or visit [Rust Lang](https://www.rust-lang.org).
+
+> Blockquotes render with native left accent bars in both **Iced** and **GPUI**.
+
+<Callout title="Zero Runtime JS">
+  Every heading, span, table, and Shiki token compiles straight to pure Rust!
+</Callout>
+
+\`\`\`rust title="src/main.rs"
+fn greet(name: &str) -> String {
+    format!("Hello, {name}!")
+}
+\`\`\`
+`,
+        "utf8",
+      );
+
+      await writeFile(
+        join(dir, "app", "page.tsx"),
+        `import { Column, ScrollArea, Text } from "@draki/core";
+import { Prose } from "@draki/mdx";
+import Intro, { frontmatter } from "../content/intro.mdx";
+
+export default function HomePage() {
+  return (
+    <ScrollArea class="w-full h-full">
+      <Column class="w-full p-8 gap-4">
+        <Text class="text-xs font-medium text-neutral-500">{String(frontmatter?.subtitle ?? "")}</Text>
+        <Prose size="lg" color="slate" content={Intro} />
+      </Column>
+    </ScrollArea>
+  );
+}
+`,
+        "utf8",
+      );
+
+      await writeFile(
+        join(dir, "app", "docs", "page.mdx"),
+        `---
+title: Interactive Docs
+---
+
+import { Button, Row, Text, useUiState } from "@draki/core";
+
+export function LiveCounter() {
+  const [count, setCount] = useUiState(0, "count");
+  return (
+    <Row class="gap-3 items-center">
+      <Button onClick={setCount.inc()} class="px-3 py-1.5 rounded-lg bg-blue-600 text-white">
+        Increment
+      </Button>
+      <Text class="text-sm font-medium">Count: {count}</Text>
+    </Row>
+  );
+}
+
+# {frontmatter.title}
+
+Return [Home](/).
+
+## Checklist & Table
+
+- [x] **Shiki** dual-theme syntax highlighting
+- [ ] ~~Legacy runtime parser~~
+
+1. First ordered step
+2. Second ordered step with \`inline_code\`
+
+| Target | Inline Rich Text |
+| :--- | :---: |
+| Iced 0.14 | \`rich_text\` |
+| GPUI 0.3 | \`StyledText\` |
+
+<LiveCounter />
+
+\`\`\`tsx title="Demo.tsx" showLineNumbers
+export const Hello = () => <Text>Hi</Text>;
+\`\`\`
+`,
+        "utf8",
+      );
+
+      // Use NON-DEFAULT Shiki themes (vitesse-light / vitesse-dark) and copyableCode: false
+      // to verify build-wide config flows into BOTH page.mdx AND <Prose content={Intro} />.
+      const icedOut = join(dir, "out-iced");
+      const gpuiOut = join(dir, "out-gpui");
+
+      const result = await buildProject(
+        {
+          appDir: "./app",
+          plugins: ["mdx"],
+          mdx: {
+            prose: { size: "sm", color: "zinc", copyableCode: false },
+            shiki: { light: "vitesse-light", dark: "vitesse-dark" },
+          },
+          target: [
+            iced({ outDir: icedOut, format: false }),
+            gpui({ outDir: gpuiOut, format: false }),
+          ],
+        },
+        dir,
+      );
+
+      assert.equal(result.targets.length, 2);
+
+      const icedRs = await readFile(join(icedOut, "mod.rs"), "utf8");
+      const gpuiRs = await readFile(join(gpuiOut, "mod.rs"), "utf8");
+      assertValidRustSyntax(icedRs);
+      assertValidRustSyntax(gpuiRs);
+
+      // vitesse-dark background is #121212 (18, 18, 18) — proves non-default Shiki config propagated into <Prose>!
+      assert.ok(
+        icedRs.includes("from_rgb8(18, 18, 18)"),
+        "Iced output should carry vitesse-dark background color",
+      );
+      assert.ok(
+        gpuiRs.includes("rgb_u8(18, 18, 18)"),
+        "GPUI output should carry vitesse-dark background color",
+      );
+      // copyableCode: false propagated from draki.json into both page.mdx and <Prose content={Intro} />
+      assert.ok(!icedRs.includes('"Copy"'), "copyableCode: false should suppress Iced Copy button");
+      assert.ok(!icedRs.includes("iced::clipboard::write"), "copyableCode: false should omit Iced clipboard writes");
+      assert.ok(!gpuiRs.includes('"Copy"'), "copyableCode: false should suppress GPUI Copy button");
+      assert.ok(!gpuiRs.includes("GpuiEffect::WriteClipboard("), "copyableCode: false should omit GPUI clipboard writes");
+
+      for (const [label, rs] of [
+        ["Iced", icedRs],
+        ["GPUI", gpuiRs],
+      ] as const) {
+        assert.ok(rs.includes("Welcome to Draki MDX"), `${label} emits frontmatter.title`);
+        assert.ok(rs.includes("Compile-time Prose + Shiki"), `${label} emits imported frontmatter.subtitle`);
+        assert.ok(rs.includes("Zero Runtime JS"), `${label} renders relative .tsx <Callout> imported inside .mdx`);
+        assert.ok(rs.includes("https://www.rust-lang.org"), `${label} wires external URL to opener plugin`);
+        assert.ok(rs.includes('"opener"'), `${label} emits opener plugin_effect`);
+        assert.ok(rs.includes('Location::parse("/docs")'), `${label} routes internal /docs link`);
+        assert.ok(rs.includes('Location::parse("/")'), `${label} routes internal / link`);
+        assert.ok(rs.includes("src/main.rs"), `${label} emits Rust code block title`);
+        assert.ok(rs.includes("Demo.tsx"), `${label} emits TSX code block title`);
+        assert.ok(rs.includes("Iced 0.14") && rs.includes("GPUI 0.3"), `${label} emits GFM table cells`);
+        assert.ok(rs.includes("pub count:"), `${label} compiles useUiState from page.mdx`);
+      }
+
+      assert.ok(icedRs.includes("iced::widget::rich_text"));
+      assert.ok(icedRs.includes("iced::font::Family::Monospace"));
+      assert.ok(icedRs.includes("iced::widget::Stack::new()"));
+      assert.ok(gpuiRs.includes("gpui::StyledText::new"));
+      assert.ok(gpuiRs.includes("gpui::InteractiveText::new"));
+      assert.ok(gpuiRs.includes(".border_l(gpui::px(4.0_f32))"));
+      assert.ok(gpuiRs.includes("mono_font_family"));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects broken internal MDX route links at compile time on both Iced and GPUI", async () => {
+    const testRoot = dirname(fileURLToPath(import.meta.url));
+    const dir = await mkdtemp(join(testRoot, "tmp-mdx-badlink-"));
+    try {
+      await writeFile(
+        join(dir, "package.json"),
+        JSON.stringify({
+          name: "mdx-badlink",
+          private: true,
+          type: "module",
+          dependencies: { "@draki/tailwind": "workspace:*" },
+        }),
+        "utf8",
+      );
+      await mkdir(join(dir, "app"), { recursive: true });
+      await writeFile(
+        join(dir, "app", "page.mdx"),
+        `# Broken\n\nGo to [Missing](/does-not-exist).\n`,
+        "utf8",
+      );
+
+      for (const target of [
+        iced({ outDir: join(dir, "out-iced"), format: false }),
+        gpui({ outDir: join(dir, "out-gpui"), format: false }),
+      ]) {
+        await assert.rejects(
+          () => buildProject({ appDir: "./app", target }, dir),
+          (err) =>
+            err instanceof StaticEvalError &&
+            err.tag === "Span" &&
+            err.prop === "href" &&
+            /does not match any route in app/.test(err.message),
+        );
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects route directory containing both page.tsx and page.mdx via buildProject auto-detection", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "draki-mdx-conflict-"));
+    try {
+      await writeFile(
+        join(dir, "package.json"),
+        JSON.stringify({ name: "mdx-conflict", private: true, type: "module" }),
+        "utf8",
+      );
+      await mkdir(join(dir, "app"), { recursive: true });
+      await writeFile(join(dir, "app", "page.tsx"), "export default () => null;", "utf8");
+      await writeFile(join(dir, "app", "page.mdx"), "# Duplicate", "utf8");
+
+      await assert.rejects(
+        () =>
+          buildProject(
+            {
+              appDir: "./app",
+              target: iced({ outDir: join(dir, "out"), format: false }),
+            },
+            dir,
+          ),
+        (err) =>
+          err instanceof StaticEvalError && /both page\.tsx and page\.mdx/.test(err.message),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("prepareMdxFile compiles single out-of-tree .mdx entry cleanly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "draki-mdx-single-"));
+    try {
+      await writeFile(
+        join(dir, "package.json"),
+        JSON.stringify({ name: "mdx-single", private: true, type: "module" }),
+        "utf8",
+      );
+      const mdxPath = join(dir, "note.mdx");
+      await writeFile(
+        mdxPath,
+        `---\ntitle: Single File\n---\n\n# {frontmatter.title}\n\n\`\`\`rust\nlet x = 1;\n\`\`\`\n`,
+        "utf8",
+      );
+      const prepared = await prepareMdxFile(mdxPath);
+      assert.deepEqual(prepared.languages, ["rust"]);
+      assert.equal(prepared.files.length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

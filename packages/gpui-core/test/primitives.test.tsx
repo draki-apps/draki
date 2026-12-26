@@ -1,7 +1,7 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import {
   Column,
   StaticEvalError,
@@ -9,9 +9,11 @@ import {
   createContractAction,
   createStateProxy,
   runWithEvalContext,
+  setActiveStylePlugin,
   useUiState,
   validateAndLowerNode,
 } from "@draki/core";
+import { registerTailwindStylePlugin } from "@draki/tailwind";
 import {
   GpuiBadge,
   GpuiButton,
@@ -30,6 +32,14 @@ import {
 import { ViewIdCounter } from "../src/emit.ts";
 
 describe("@draki/gpui-core GPUI-specific primitives", () => {
+  before(async () => {
+    await registerTailwindStylePlugin();
+  });
+
+  after(() => {
+    setActiveStylePlugin(null);
+  });
+
   test("validates, lowers, and emits all GPUI primitives into valid GPUI 0.3 / gpui-component 1.1 Rust", () => {
     const state = createStateProxy<{
       query: string;

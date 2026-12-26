@@ -11,6 +11,7 @@ import {
   escapeRustString,
   formatFloat,
   preferredActionVariantName,
+  sanitizeVariantSeed,
 } from "./ops_emit.ts";
 
 export { escapeRustString, formatFloat };
@@ -18,6 +19,7 @@ export { escapeRustString, formatFloat };
 export interface EmittedMsgVariant {
   variantName: string;
   payloadType?: string;
+  payloadTypes?: string[];
   bodyLines: string[];
   taskExprs: string[];
   textEditorEdit?: {
@@ -57,7 +59,11 @@ export class AutoMessageCollector {
   }
 
   private allocateVariantName(preferred: string): string {
-    const clean = toPascalCase(preferred) || "Action";
+    const sanitized = sanitizeVariantSeed(preferred);
+    let clean = toPascalCase(sanitized) || "Action";
+    if (/^[0-9]/.test(clean)) {
+      clean = `Action${clean}`;
+    }
     if (!this.usedNames.has(clean)) {
       this.usedNames.add(clean);
       return clean;
@@ -112,10 +118,29 @@ export class AutoMessageCollector {
         return `${escapeRustString(String(arg.value))}.to_string()`;
       case "state": {
         const decl = this.getDecl(arg.field);
-        if (decl.kind === "string") return `self.${arg.field}.clone()`;
-        if (decl.kind === "text_editor") return `self.${arg.field}.text()`;
-        if (decl.kind === "string_list") return `self.${arg.field}.join(",")`;
-        return `self.${arg.field}.to_string()`;
+        switch (decl.kind) {
+          case "string":
+            return `self.${arg.field}.clone()`;
+          case "text_editor":
+            return `self.${arg.field}.text()`;
+          case "string_list":
+            return `self.${arg.field}.join(",")`;
+          case "bool":
+          case "int":
+          case "float":
+            return `self.${arg.field}.to_string()`;
+          case "markdown_items":
+          case "qr_data":
+          case "combo_box":
+          case "pane_grid":
+            throw new StaticEvalError(
+              `State field "${arg.field}" (${decl.kind}) cannot be converted to a string effect argument in Iced.`,
+            );
+          default: {
+            const _exhaustive: never = decl;
+            throw new StaticEvalError(`Unsupported state kind: ${String(_exhaustive)}`);
+          }
+        }
       }
       case "param":
         this.updateParamSet.add(arg.name);
@@ -163,8 +188,11 @@ export class AutoMessageCollector {
     const variantName = this.allocateVariantName("Emit_plugin_event");
     this.variants.push({
       variantName,
-      payloadType: "draki_runtime::PluginEvent",
-      bodyLines: ["let _ = v;"],
+      payloadTypes: [
+        "draki_runtime::PluginEvent",
+        `Option<fn(Option<String>) -> ${this.messageType}>`,
+      ],
+      bodyLines: ["let _ = (v0, v1);"],
       taskExprs: [],
     });
     this.pluginDispatchVariant = variantName;

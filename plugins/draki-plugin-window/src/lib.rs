@@ -191,7 +191,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, WindowCommand};
+    use draki_runtime::{
+        AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, WindowCommand,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -350,11 +352,33 @@ mod tests {
             Err(WindowError::IncompletePosition)
         ));
 
-        for bad_id in ["", "   ", "../escape", "a/b", "a\\b", "bad\0id"] {
-            assert!(matches!(
-                FileWindowStateStore::for_app(bad_id),
-                Err(WindowError::InvalidAppId { ref app_id }) if app_id == bad_id
-            ));
+        for bad_id in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "bad\0id",
+            "D:escape",
+            "app:bad",
+            "a\nb",
+            "a\tb",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+        ] {
+            assert!(
+                matches!(
+                    FileWindowStateStore::for_app(bad_id),
+                    Err(WindowError::InvalidAppId { ref app_id }) if app_id == bad_id
+                ),
+                "expected InvalidAppId for `{bad_id:?}`"
+            );
         }
     }
 
@@ -482,7 +506,7 @@ mod tests {
             // VibrancyEffect::None succeeds silently even under strict vibrancy mode.
             host.notify_window_ready(&WindowHandleRef::headless("main"))
                 .expect("VibrancyEffect::None succeeds silently");
-            assert!(rx.is_empty());
+            assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
 
             host.shutdown();
             assert_eq!(counting_store.save_count(), 1);
@@ -624,5 +648,52 @@ mod tests {
                 AppCommand::Window(WindowCommand::Close),
             ]
         );
+    }
+
+    #[test]
+    fn on_shutdown_emits_persist_error_when_store_save_fails() {
+        struct FailingSaveStore;
+
+        impl WindowStateStore for FailingSaveStore {
+            fn load(&self) -> Result<Option<WindowState>, WindowError> {
+                Ok(None)
+            }
+
+            fn save(&self, _state: &WindowState) -> Result<(), WindowError> {
+                Err(WindowError::Io {
+                    path: PathBuf::from("/readonly/window-state.json"),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "read-only state store",
+                    ),
+                })
+            }
+        }
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "PersistFailApp",
+            "dev.draki.persistfail",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(WindowPlugin::new(FailingSaveStore))
+            .expect("register window plugin");
+        host.boot().expect("boot succeeds with empty store");
+        // Drain initial geometry restore commands.
+        let _boot_cmds: Vec<_> = rx.try_iter().collect();
+
+        host.shutdown();
+
+        let shutdown_cmds: Vec<AppCommand> = rx.try_iter().collect();
+        assert_eq!(shutdown_cmds.len(), 1);
+        assert!(matches!(
+            &shutdown_cmds[0],
+            AppCommand::Plugin(ev)
+                if ev.plugin == "window"
+                    && ev.kind == "persist_error"
+                    && ev.payload.contains("read-only state store")
+        ));
     }
 }

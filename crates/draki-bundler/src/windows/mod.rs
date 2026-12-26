@@ -1,4 +1,4 @@
-//! Windows packager: pure-Rust portable `.zip`, NSIS `.nsi`/`makensis`, and WiX `.wxs`/MSI.
+//! Windows packager: pure-Rust portable `.zip`, NSIS `.nsi`/`makensis`, and WiX v4 `.wxs`/`wix`.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -12,7 +12,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::error::{BundlerError, Result};
-use crate::runner::{arch_from_triple, find_tool_on_path};
+use crate::runner::{arch_from_triple, find_tool};
 use crate::{BundleArtifact, BundleOptions};
 
 /// Produces all requested Windows bundle formats (`PortableZip`, `Nsis`, `Msi`).
@@ -122,11 +122,12 @@ fn add_path_to_zip(
 /// Generates a complete NSIS `.nsi` script including custom URL scheme registry keys
 /// from `PluginBundleMetadata::windows_url_schemes` and configured file associations.
 pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> String {
-    let product_name = options.config.resolved_product_name(&options.binary_name);
-    let version = options.config.resolved_version();
-    let publisher = options.config.resolved_publisher();
-    let identifier = options.config.resolved_identifier(&options.binary_name);
-    let exe_name = ensure_exe_suffix(&options.binary_name);
+    let raw_product_name = options.config.resolved_product_name(&options.binary_name);
+    let product_name = nsis_escape(&raw_product_name);
+    let version = nsis_escape(&options.config.resolved_version());
+    let publisher = nsis_escape(&options.config.resolved_publisher());
+    let identifier = nsis_escape(&options.config.resolved_identifier(&options.binary_name));
+    let exe_name = nsis_escape(&ensure_exe_suffix(&options.binary_name));
     let per_machine = options
         .config
         .windows
@@ -148,29 +149,57 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
     let mut url_reg_install = String::new();
     let mut url_reg_uninstall = String::new();
     for scheme in &url_schemes {
+        let esc_scheme = nsis_escape(scheme);
         url_reg_install.push_str(&format!(
-            "  WriteRegStr {reg_root} \"Software\\Classes\\{scheme}\" \"\" \"URL:{product_name} Protocol\"\n\
-             \x20 WriteRegStr {reg_root} \"Software\\Classes\\{scheme}\" \"URL Protocol\" \"\"\n\
-             \x20 WriteRegStr {reg_root} \"Software\\Classes\\{scheme}\\DefaultIcon\" \"\" \"$INSTDIR\\{exe_name},0\"\n\
-             \x20 WriteRegStr {reg_root} \"Software\\Classes\\{scheme}\\shell\\open\\command\" \"\" '\"$INSTDIR\\{exe_name}\" \"%1\"'\n"
+            "  WriteRegStr {reg_root} \"Software\\Classes\\{esc_scheme}\" \"\" \"URL:{product_name} Protocol\"\n\
+             \x20 WriteRegStr {reg_root} \"Software\\Classes\\{esc_scheme}\" \"URL Protocol\" \"\"\n\
+             \x20 WriteRegStr {reg_root} \"Software\\Classes\\{esc_scheme}\\DefaultIcon\" \"\" \"$INSTDIR\\{exe_name},0\"\n\
+             \x20 WriteRegStr {reg_root} \"Software\\Classes\\{esc_scheme}\\shell\\open\\command\" \"\" '\"$INSTDIR\\{exe_name}\" \"%1\"'\n"
         ));
         url_reg_uninstall.push_str(&format!(
-            "  DeleteRegKey {reg_root} \"Software\\Classes\\{scheme}\"\n"
+            "  DeleteRegKey {reg_root} \"Software\\Classes\\{esc_scheme}\"\n"
         ));
     }
 
     let mut assoc_reg_install = String::new();
     let mut assoc_reg_uninstall = String::new();
-    for assoc in &options.config.file_associations {
-        let prog_id = format!("{identifier}.doc");
-        for ext in &assoc.ext {
-            let dot_ext = format!(".{}", ext.trim_start_matches('.'));
+    for (idx, assoc) in options.config.file_associations.iter().enumerate() {
+        let exts: Vec<String> = assoc
+            .ext
+            .iter()
+            .map(|e| e.trim().trim_start_matches('.'))
+            .filter(|e| !e.is_empty())
+            .map(|e| format!(".{e}"))
+            .collect();
+        if exts.is_empty() {
+            continue;
+        }
+
+        let prog_id = format!("{identifier}.assoc.{idx}");
+        let type_desc = nsis_escape(
+            assoc
+                .description
+                .as_deref()
+                .or(assoc.name.as_deref())
+                .unwrap_or(&raw_product_name),
+        );
+
+        assoc_reg_install.push_str(&format!(
+            "  WriteRegStr {reg_root} \"Software\\Classes\\{prog_id}\" \"\" \"{type_desc}\"\n\
+             \x20 WriteRegStr {reg_root} \"Software\\Classes\\{prog_id}\\DefaultIcon\" \"\" \"$INSTDIR\\{exe_name},0\"\n\
+             \x20 WriteRegStr {reg_root} \"Software\\Classes\\{prog_id}\\shell\\open\\command\" \"\" '\"$INSTDIR\\{exe_name}\" \"%1\"'\n"
+        ));
+        assoc_reg_uninstall.push_str(&format!(
+            "  DeleteRegKey {reg_root} \"Software\\Classes\\{prog_id}\"\n"
+        ));
+
+        for dot_ext in exts {
+            let esc_ext = nsis_escape(&dot_ext);
             assoc_reg_install.push_str(&format!(
-                "  WriteRegStr {reg_root} \"Software\\Classes\\{dot_ext}\" \"\" \"{prog_id}\"\n\
-                 \x20 WriteRegStr {reg_root} \"Software\\Classes\\{prog_id}\\shell\\open\\command\" \"\" '\"$INSTDIR\\{exe_name}\" \"%1\"'\n"
+                "  WriteRegStr {reg_root} \"Software\\Classes\\{esc_ext}\\OpenWithProgids\" \"{prog_id}\" \"\"\n"
             ));
             assoc_reg_uninstall.push_str(&format!(
-                "  DeleteRegKey {reg_root} \"Software\\Classes\\{dot_ext}\"\n"
+                "  DeleteRegValue {reg_root} \"Software\\Classes\\{esc_ext}\\OpenWithProgids\" \"{prog_id}\"\n"
             ));
         }
     }
@@ -182,15 +211,16 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
         } else {
             options.project_dir.join(res)
         };
+        let esc_src = nsis_escape(&src.to_string_lossy());
         if src.is_dir() {
-            resource_lines.push_str(&format!("  File /r \"{}\"\n", src.display()));
+            resource_lines.push_str(&format!("  File /r \"{esc_src}\"\n"));
         } else {
-            resource_lines.push_str(&format!("  File \"{}\"\n", src.display()));
+            resource_lines.push_str(&format!("  File \"{esc_src}\"\n"));
         }
     }
 
-    let bin_path_str = options.binary_path.display();
-    let out_path_str = installer_out.display();
+    let bin_path_str = nsis_escape(&options.binary_path.to_string_lossy());
+    let out_path_str = nsis_escape(&installer_out.to_string_lossy());
 
     format!(
         "!include \"MUI2.nsh\"\n\
@@ -252,7 +282,7 @@ pub fn build_nsis_installer(options: &BundleOptions) -> Result<PathBuf> {
     let script = generate_nsis_script(options, &installer_path);
     fs::write(&script_path, script).map_err(|err| BundlerError::io(&script_path, err))?;
 
-    let Some(makensis) = find_tool_on_path("makensis") else {
+    let Some(makensis) = find_tool("makensis", options.tool_search_paths.as_deref()) else {
         return Err(BundlerError::MissingExternalTool {
             tool: "makensis".to_string(),
             purpose: format!(
@@ -285,20 +315,48 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
     let version = xml_escape(&normalize_msi_version(&options.config.resolved_version()));
     let publisher = xml_escape(&options.config.resolved_publisher());
     let identifier = options.config.resolved_identifier(&options.binary_name);
-    let upgrade_code = options
-        .config
-        .windows
-        .upgrade_code
-        .clone()
-        .unwrap_or_else(|| deterministic_guid(&format!("draki-upgrade:{identifier}")));
+    let esc_id = xml_escape(&identifier);
+    let upgrade_code = xml_escape(
+        &options
+            .config
+            .windows
+            .upgrade_code
+            .clone()
+            .unwrap_or_else(|| deterministic_guid(&format!("draki-upgrade:{identifier}"))),
+    );
     let exe_name = xml_escape(&ensure_exe_suffix(&options.binary_name));
     let bin_src = xml_escape(&options.binary_path.to_string_lossy());
+
+    let per_machine = options
+        .config
+        .windows
+        .install_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("perMachine"));
+
+    let (scope_attr, standard_dir, reg_root) = if per_machine {
+        (" Scope=\"perMachine\"", "ProgramFiles64Folder", "HKLM")
+    } else {
+        (" Scope=\"perUser\"", "LocalAppDataFolder", "HKCU")
+    };
+
+    let (file_key_path, per_user_xml) = if per_machine {
+        (" KeyPath=\"yes\"", String::new())
+    } else {
+        (
+            "",
+            format!(
+                "          <RegistryValue Root=\"HKCU\" Key=\"Software\\{publisher}\\{esc_id}\" Name=\"Installed\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n\
+                 \x20         <RemoveFolder Id=\"RemoveInstallFolder\" On=\"uninstall\" />\n"
+            ),
+        )
+    };
 
     let mut registry_xml = String::new();
     for scheme in collect_windows_url_schemes(options) {
         let esc = xml_escape(&scheme);
         registry_xml.push_str(&format!(
-            "          <RegistryKey Root=\"HKCU\" Key=\"Software\\Classes\\{esc}\">\n\
+            "          <RegistryKey Root=\"{reg_root}\" Key=\"Software\\Classes\\{esc}\">\n\
              \x20           <RegistryValue Type=\"string\" Value=\"URL:{product_name} Protocol\" />\n\
              \x20           <RegistryValue Type=\"string\" Name=\"URL Protocol\" Value=\"\" />\n\
              \x20           <RegistryKey Key=\"shell\\open\\command\">\n\
@@ -311,13 +369,14 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Wix xmlns=\"http://wixtoolset.org/schemas/v4/wxs\">\n\
-           <Package Name=\"{product_name}\" Manufacturer=\"{publisher}\" Version=\"{version}\" UpgradeCode=\"{upgrade_code}\">\n\
+           <Package Name=\"{product_name}\" Manufacturer=\"{publisher}\" Version=\"{version}\" UpgradeCode=\"{upgrade_code}\"{scope_attr}>\n\
              <MajorUpgrade DowngradeErrorMessage=\"A newer version of [ProductName] is already installed.\" />\n\
              <MediaTemplate EmbedCab=\"yes\" />\n\
-             <StandardDirectory Id=\"ProgramFiles64Folder\">\n\
+             <StandardDirectory Id=\"{standard_dir}\">\n\
                <Directory Id=\"INSTALLFOLDER\" Name=\"{product_name}\">\n\
                  <Component Id=\"MainExecutableComponent\" Guid=\"*\">\n\
-                   <File Id=\"MainExecutable\" Name=\"{exe_name}\" Source=\"{bin_src}\" KeyPath=\"yes\" />\n\
+                   <File Id=\"MainExecutable\" Name=\"{exe_name}\" Source=\"{bin_src}\"{file_key_path} />\n\
+         {per_user_xml}\
          {registry_xml}\
                  </Component>\n\
                </Directory>\n\
@@ -330,7 +389,7 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
     )
 }
 
-/// Writes `<Product>.wxs` and builds `<Product>_<ver>_<arch>.msi` via `wix` or `candle`+`light`.
+/// Writes `<Product>.wxs` and builds `<Product>_<ver>_<arch>.msi` via WiX v4 (`wix`).
 pub fn build_msi_installer(options: &BundleOptions) -> Result<PathBuf> {
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let version = options.config.resolved_version();
@@ -344,61 +403,30 @@ pub fn build_msi_installer(options: &BundleOptions) -> Result<PathBuf> {
     fs::write(&wxs_path, generate_wix_manifest(options))
         .map_err(|err| BundlerError::io(&wxs_path, err))?;
 
-    if let Some(wix) = find_tool_on_path("wix") {
-        let output = Command::new(&wix)
-            .args(["build", "-o"])
-            .arg(&msi_path)
-            .arg(&wxs_path)
-            .output()
-            .map_err(|err| BundlerError::io(&wix, err))?;
-        if !output.status.success() {
-            return Err(BundlerError::CommandFailed {
-                program: format!("wix build {}", wxs_path.display()),
-                status: output.status.to_string(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
-        }
-        return Ok(msi_path);
-    }
+    let Some(wix) = find_tool("wix", options.tool_search_paths.as_deref()) else {
+        return Err(BundlerError::MissingExternalTool {
+            tool: "wix".to_string(),
+            purpose: format!(
+                "compiling WiX v4 MSI manifest generated at {}",
+                wxs_path.display()
+            ),
+        });
+    };
 
-    if let (Some(candle), Some(light)) = (find_tool_on_path("candle"), find_tool_on_path("light")) {
-        let wixobj = msi_dir.join(format!("{product_name}.wixobj"));
-        let c_out = Command::new(&candle)
-            .arg("-o")
-            .arg(&wixobj)
-            .arg(&wxs_path)
-            .output()
-            .map_err(|err| BundlerError::io(&candle, err))?;
-        if !c_out.status.success() {
-            return Err(BundlerError::CommandFailed {
-                program: format!("candle {}", wxs_path.display()),
-                status: c_out.status.to_string(),
-                stderr: String::from_utf8_lossy(&c_out.stderr).trim().to_string(),
-            });
-        }
-        let l_out = Command::new(&light)
-            .arg("-o")
-            .arg(&msi_path)
-            .arg(&wixobj)
-            .output()
-            .map_err(|err| BundlerError::io(&light, err))?;
-        if !l_out.status.success() {
-            return Err(BundlerError::CommandFailed {
-                program: format!("light {}", wixobj.display()),
-                status: l_out.status.to_string(),
-                stderr: String::from_utf8_lossy(&l_out.stderr).trim().to_string(),
-            });
-        }
-        return Ok(msi_path);
+    let output = Command::new(&wix)
+        .args(["build", "-o"])
+        .arg(&msi_path)
+        .arg(&wxs_path)
+        .output()
+        .map_err(|err| BundlerError::io(&wix, err))?;
+    if !output.status.success() {
+        return Err(BundlerError::CommandFailed {
+            program: format!("wix build {}", wxs_path.display()),
+            status: output.status.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
     }
-
-    Err(BundlerError::MissingExternalTool {
-        tool: "wix (or candle + light)".to_string(),
-        purpose: format!(
-            "compiling WiX MSI manifest generated at {}",
-            wxs_path.display()
-        ),
-    })
+    Ok(msi_path)
 }
 
 fn collect_windows_url_schemes(options: &BundleOptions) -> Vec<String> {
@@ -428,14 +456,14 @@ fn ensure_exe_suffix(bin_name: &str) -> String {
 
 fn normalize_msi_version(version: &str) -> String {
     let core = version.split(['-', '+']).next().unwrap_or("0.1.0");
-    let parts: Vec<u16> = core
+    let parts: Vec<u32> = core
         .split('.')
         .take(3)
-        .map(|part| part.parse::<u16>().unwrap_or(0))
+        .map(|part| part.parse::<u32>().unwrap_or(0))
         .collect();
-    let major = parts.first().copied().unwrap_or(0);
-    let minor = parts.get(1).copied().unwrap_or(1);
-    let patch = parts.get(2).copied().unwrap_or(0);
+    let major = parts.first().copied().unwrap_or(0).min(255);
+    let minor = parts.get(1).copied().unwrap_or(1).min(255);
+    let patch = parts.get(2).copied().unwrap_or(0).min(65_535);
     format!("{major}.{minor}.{patch}")
 }
 
@@ -450,6 +478,21 @@ fn deterministic_guid(seed: &str) -> String {
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
         b[14], b[15]
     )
+}
+
+fn nsis_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '$' => out.push_str("$$"),
+            '"' => out.push_str("$\\\""),
+            '\r' => out.push_str("$\\r"),
+            '\n' => out.push_str("$\\n"),
+            '\t' => out.push_str("$\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn xml_escape(input: &str) -> String {

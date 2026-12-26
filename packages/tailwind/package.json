@@ -1,0 +1,21 @@
+{
+  "name": "@draki/tailwind",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "draki": {
+    "stylePlugin": "./src/index.ts",
+    "crates": {}
+  },
+  "dependencies": {
+    "@draki/core": "workspace:*",
+    "lightningcss": "^1.30.1",
+    "tailwindcss": "^4.1.0"
+  },
+  "devDependencies": {
+    "class-variance-authority": "^0.7.1",
+    "tailwind-merge": "^3.0.1"
+  }
+}

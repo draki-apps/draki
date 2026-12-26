@@ -1,15 +1,16 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
 use draki_bundler::macos::ds_store::{DmgWindowLayout, generate_ds_store};
-use draki_bundler::windows::{generate_nsis_script, generate_wix_manifest};
+use draki_bundler::windows::{build_msi_installer, generate_nsis_script, generate_wix_manifest};
 use draki_bundler::{
-    BuildRunner, BundleConfig, BundleOptions, BundlePlanRequest, BundlerError, FileAssociation,
-    LinuxBundleConfig, MacosBundleConfig, UpdateManifest, UpdaterBundleConfig, WasmBundleConfig,
-    WindowsBundleConfig, bundle_project, plan_build_command, plan_bundle, resolve_runner,
-    resolve_target_triple, sha256_bytes,
+    BuildPlanInput, BuildRunner, BundleConfig, BundleOptions, BundlePlanRequest, BundlerError,
+    FileAssociation, LinuxBundleConfig, MacosBundleConfig, UpdateManifest, UpdaterBundleConfig,
+    WasmBundleConfig, WindowsBundleConfig, bundle_project, plan_build_command, plan_bundle,
+    resolve_built_binary_path, resolve_runner, resolve_target_triple, sha256_bytes,
 };
 use draki_runtime::{BundleFormat, EngineKind, PluginBundleMetadata, TargetPlatform};
 use flate2::read::GzDecoder;
@@ -176,15 +177,15 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
     );
 
     // Build command spec for cargo-xwin and wasm.
-    let xwin_spec = plan_build_command(
-        Path::new("/work/target"),
-        "my-app",
-        "aarch64-apple-darwin",
-        "x86_64-pc-windows-msvc",
-        TargetPlatform::Windows,
-        BuildRunner::Auto,
-        true,
-    );
+    let xwin_spec = plan_build_command(&BuildPlanInput {
+        target_dir: Path::new("/work/target"),
+        binary_name: "my-app",
+        host_triple: "aarch64-apple-darwin",
+        target_triple: "x86_64-pc-windows-msvc",
+        target_platform: TargetPlatform::Windows,
+        requested_runner: BuildRunner::Auto,
+        release: true,
+    });
     assert_eq!(xwin_spec.program, "cargo");
     assert_eq!(
         xwin_spec.args,
@@ -203,15 +204,15 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         Path::new("/work/target/x86_64-pc-windows-msvc/release/my-app.exe")
     );
 
-    let wasm_spec = plan_build_command(
-        Path::new("/work/target"),
-        "my-app",
-        "aarch64-apple-darwin",
-        "wasm32-unknown-unknown",
-        TargetPlatform::Wasm,
-        BuildRunner::Auto,
-        true,
-    );
+    let wasm_spec = plan_build_command(&BuildPlanInput {
+        target_dir: Path::new("/work/target"),
+        binary_name: "my-app",
+        host_triple: "aarch64-apple-darwin",
+        target_triple: "wasm32-unknown-unknown",
+        target_platform: TargetPlatform::Wasm,
+        requested_runner: BuildRunner::Auto,
+        release: true,
+    });
     assert_eq!(wasm_spec.program, "cargo");
     assert_eq!(
         wasm_spec.args,
@@ -220,6 +221,29 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
     assert_eq!(
         wasm_spec.expected_binary_path,
         Path::new("/work/target/wasm32-unknown-unknown/release/my_app.wasm")
+    );
+
+    // resolve_built_binary_path falls back to hyphenated `<binary_name>.wasm` for WASM bins.
+    let tmp = TempDir::new().expect("temp dir");
+    let wasm_rel_dir = tmp.path().join("wasm32-unknown-unknown/release");
+    fs::create_dir_all(&wasm_rel_dir).unwrap();
+    let hyphen_wasm = wasm_rel_dir.join("my-app.wasm");
+    fs::write(&hyphen_wasm, b"\0asm\x01\x00\x00\x00").unwrap();
+    let spec_in_tmp = plan_build_command(&BuildPlanInput {
+        target_dir: tmp.path(),
+        binary_name: "my-app",
+        host_triple: "aarch64-apple-darwin",
+        target_triple: "wasm32-unknown-unknown",
+        target_platform: TargetPlatform::Wasm,
+        requested_runner: BuildRunner::Auto,
+        release: true,
+    });
+    assert_eq!(resolve_built_binary_path(&spec_in_tmp, "my-app"), hyphen_wasm);
+    let underscore_wasm = wasm_rel_dir.join("my_app.wasm");
+    fs::write(&underscore_wasm, b"\0asm\x01\x00\x00\x00").unwrap();
+    assert_eq!(
+        resolve_built_binary_path(&spec_in_tmp, "my-app"),
+        underscore_wasm
     );
 }
 
@@ -248,6 +272,7 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
         plugin_metadata: sample_plugin_metadata(),
         no_sign: true,
         emit_updater_manifest: true,
+        tool_search_paths: Some(Vec::new()),
     };
 
     let output = bundle_project(&options).expect("macOS app + dmg bundling should succeed");
@@ -432,29 +457,296 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
 }
 
 #[test]
+fn macos_app_preserves_framework_symlinks_and_notes_unapplied_dmg_background() {
+    let tmp = TempDir::new().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let bin_path = create_dummy_binary(&project_dir, "draki-sample", b"#!/bin/sh\necho ok\n");
+
+    let fw_dir = project_dir.join("Demo.framework");
+    let ver_a = fw_dir.join("Versions/A");
+    fs::create_dir_all(&ver_a).unwrap();
+    fs::write(ver_a.join("Demo"), b"macho-dylib").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("A", fw_dir.join("Versions/Current")).unwrap();
+        std::os::unix::fs::symlink("Versions/Current/Demo", fw_dir.join("Demo")).unwrap();
+    }
+
+    let mut cfg = sample_bundle_config();
+    cfg.macos.frameworks.push(PathBuf::from("Demo.framework"));
+    cfg.macos.dmg_background = Some(PathBuf::from("assets/dmg-bg.png"));
+
+    let options = BundleOptions {
+        project_dir,
+        binary_path: bin_path,
+        binary_name: "draki-sample".to_string(),
+        out_dir,
+        target_triple: "aarch64-apple-darwin".to_string(),
+        target_platform: TargetPlatform::Macos,
+        formats: vec![BundleFormat::App, BundleFormat::Dmg],
+        config: cfg,
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    };
+
+    let output = bundle_project(&options).expect("macOS bundle with framework should succeed");
+    let app_path = &output.artifacts[0].path;
+    let copied_fw = app_path.join("Contents/Frameworks/Demo.framework");
+    assert!(copied_fw.join("Versions/A/Demo").is_file());
+
+    #[cfg(unix)]
+    {
+        let current_link = copied_fw.join("Versions/Current");
+        assert!(
+            fs::symlink_metadata(&current_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "framework Versions/Current must remain a symlink"
+        );
+        assert_eq!(fs::read_link(&current_link).unwrap(), Path::new("A"));
+
+        let top_link = copied_fw.join("Demo");
+        assert!(
+            fs::symlink_metadata(&top_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "framework top-level binary symlink must be preserved"
+        );
+        assert_eq!(
+            fs::read_link(&top_link).unwrap(),
+            Path::new("Versions/Current/Demo")
+        );
+    }
+
+    let dmg_artifact = &output.artifacts[1];
+    assert_eq!(dmg_artifact.format, BundleFormat::Dmg);
+    assert!(
+        dmg_artifact
+            .notes
+            .iter()
+            .any(|n| n.contains("dmgBackground") && n.contains(".DS_Store")),
+        "configuring dmgBackground must record a clear note instead of silently packing unused art: {:?}",
+        dmg_artifact.notes
+    );
+
+    let mut archive = udif::DmgArchive::open(&dmg_artifact.path).unwrap();
+    let hfs_bytes = archive.extract_main_partition().unwrap();
+    let mut mem_dev = MemoryBackend::from_bytes(hfs_bytes);
+    let hfs = HfsPlus::open(&mut mem_dev).unwrap();
+    assert!(
+        hfs.file_size(&mut mem_dev, "/.background/background.png")
+            .is_err(),
+        "unreferenced /.background/background.png must not be packed into HFS+"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        hfs.read_symlink_target_path(
+            &mut mem_dev,
+            "/Draki Sample.app/Contents/Frameworks/Demo.framework/Versions/Current"
+        )
+        .expect("framework symlink inside HFS+"),
+        "A"
+    );
+}
+
+#[test]
 fn ds_store_encodes_buddy_header_dsdb_toc_and_five_sorted_records() {
     let layout = DmgWindowLayout::standard("Example.app", 640, 420, 128);
     let bytes = generate_ds_store(&layout).expect("generate .DS_Store");
 
-    assert_eq!(bytes.len(), 4 + 0x2000);
-    assert_eq!(&bytes[0..4], &1u32.to_be_bytes());
-    assert_eq!(&bytes[4..8], b"Bud1");
+    let read_u32 = |slice: &[u8], off: usize| -> u32 {
+        u32::from_be_bytes(slice[off..off + 4].try_into().unwrap())
+    };
 
-    // DSDB superblock at allocator offset 0x0020 (file offset 0x0024).
-    let dsdb = &bytes[4 + 0x0020..4 + 0x0034];
-    let root_node_id = u32::from_be_bytes(dsdb[0..4].try_into().unwrap());
-    let record_count = u32::from_be_bytes(dsdb[8..12].try_into().unwrap());
-    let page_size = u32::from_be_bytes(dsdb[16..20].try_into().unwrap());
-    assert_eq!(root_node_id, 2);
+    // 1. Buddy alignment header + header magic & root block descriptor.
+    assert_eq!(read_u32(&bytes, 0), 1);
+    let alloc = &bytes[4..];
+    assert_eq!(&alloc[0..4], b"Bud1");
+    let root_offset = read_u32(alloc, 4) as usize;
+    let root_size = read_u32(alloc, 8) as usize;
+    let root_offset_copy = read_u32(alloc, 12) as usize;
+    assert_eq!(root_offset, root_offset_copy);
+    assert!(root_offset + root_size <= alloc.len());
+
+    // 2. Dynamically walk root block -> block address table -> directory TOC ("DSDB").
+    let root = &alloc[root_offset..root_offset + root_size];
+    let block_count = read_u32(root, 0) as usize;
+    assert!(block_count >= 3);
+    let table_entries = block_count.div_ceil(256) * 256;
+    let mut blocks = Vec::with_capacity(block_count);
+    for idx in 0..block_count {
+        let addr = read_u32(root, 8 + idx * 4);
+        let width = addr & 0x1f;
+        let offset = (addr & !0x1f) as usize;
+        let size = 1usize << width;
+        assert!(offset + size <= alloc.len());
+        blocks.push((offset, size));
+    }
+
+    let mut pos = 8 + table_entries * 4;
+    let toc_count = read_u32(root, pos) as usize;
+    pos += 4;
+    let mut dsdb_block_id = None;
+    for _ in 0..toc_count {
+        let name_len = root[pos] as usize;
+        pos += 1;
+        let name = std::str::from_utf8(&root[pos..pos + name_len]).unwrap();
+        pos += name_len;
+        let block_id = read_u32(root, pos) as usize;
+        pos += 4;
+        if name == "DSDB" {
+            dsdb_block_id = Some(block_id);
+        }
+    }
+    let dsdb_block_id = dsdb_block_id.expect("TOC must contain DSDB entry");
+
+    // 3. Read DSDB superblock from its dynamically resolved block address.
+    let (dsdb_off, dsdb_size) = blocks[dsdb_block_id];
+    let dsdb = &alloc[dsdb_off..dsdb_off + dsdb_size];
+    let root_node_id = read_u32(dsdb, 0) as usize;
+    let levels = read_u32(dsdb, 4);
+    let record_count = read_u32(dsdb, 8);
+    let node_count = read_u32(dsdb, 12);
+    let page_size = read_u32(dsdb, 16);
+    assert_eq!(levels, 0);
     assert_eq!(record_count, 5);
+    assert_eq!(node_count, 1);
     assert_eq!(page_size, 0x1000);
 
-    // B-tree leaf node at allocator offset 0x1000 (file offset 0x1004).
-    let leaf = &bytes[4 + 0x1000..];
-    let p_flag = u32::from_be_bytes(leaf[0..4].try_into().unwrap());
-    let leaf_records = u32::from_be_bytes(leaf[4..8].try_into().unwrap());
+    // 4. Read B-tree leaf node and decode all 5 records dynamically.
+    let (leaf_off, leaf_size) = blocks[root_node_id];
+    let leaf = &alloc[leaf_off..leaf_off + leaf_size];
+    let p_flag = read_u32(leaf, 0);
+    let leaf_records = read_u32(leaf, 4) as usize;
     assert_eq!(p_flag, 0);
     assert_eq!(leaf_records, 5);
+
+    #[derive(Debug)]
+    enum DecodedVal {
+        Type([u8; 4]),
+        Blob(Vec<u8>),
+    }
+
+    let mut cursor = 8usize;
+    let mut keys: Vec<(Vec<u16>, [u8; 4])> = Vec::with_capacity(leaf_records);
+    let mut decoded: BTreeMap<(String, [u8; 4]), DecodedVal> = BTreeMap::new();
+
+    for _ in 0..leaf_records {
+        let name_units = read_u32(leaf, cursor) as usize;
+        cursor += 4;
+        let mut utf16 = Vec::with_capacity(name_units);
+        for _ in 0..name_units {
+            utf16.push(u16::from_be_bytes(leaf[cursor..cursor + 2].try_into().unwrap()));
+            cursor += 2;
+        }
+        let filename = String::from_utf16(&utf16).expect("valid UTF-16 filename");
+        let structure_id: [u8; 4] = leaf[cursor..cursor + 4].try_into().unwrap();
+        cursor += 4;
+        let data_type: [u8; 4] = leaf[cursor..cursor + 4].try_into().unwrap();
+        cursor += 4;
+        let value = match &data_type {
+            b"type" => {
+                let fourcc: [u8; 4] = leaf[cursor..cursor + 4].try_into().unwrap();
+                cursor += 4;
+                DecodedVal::Type(fourcc)
+            }
+            b"blob" => {
+                let len = read_u32(leaf, cursor) as usize;
+                cursor += 4;
+                let blob = leaf[cursor..cursor + len].to_vec();
+                cursor += len;
+                DecodedVal::Blob(blob)
+            }
+            other => panic!("unexpected DS_Store data type: {other:?}"),
+        };
+        keys.push((filename.to_lowercase().encode_utf16().collect(), structure_id));
+        decoded.insert((filename, structure_id), value);
+    }
+
+    // Verify strict ascending B-tree sort order across all 5 records.
+    for pair in keys.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "DS_Store records must be strictly sorted: {:?} < {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // Verify `vstl` = `icnv`.
+    match decoded.get(&(".".to_string(), *b"vstl")) {
+        Some(DecodedVal::Type(fourcc)) => assert_eq!(fourcc, b"icnv"),
+        other => panic!("expected vstl=type(icnv), got {other:?}"),
+    }
+
+    // Verify `Iloc` blobs for `Example.app` and `Applications`.
+    for (entry, expected_pos) in [
+        ("Example.app", layout.app_icon_pos),
+        ("Applications", layout.applications_icon_pos),
+    ] {
+        match decoded.get(&(entry.to_string(), *b"Iloc")) {
+            Some(DecodedVal::Blob(blob)) => {
+                assert_eq!(blob.len(), 16);
+                let x = u32::from_be_bytes(blob[0..4].try_into().unwrap());
+                let y = u32::from_be_bytes(blob[4..8].try_into().unwrap());
+                assert_eq!((x, y), expected_pos, "Iloc coordinates for {entry}");
+            }
+            other => panic!("expected Iloc blob for {entry}, got {other:?}"),
+        }
+    }
+
+    // Verify `bwsp` binary plist.
+    let DecodedVal::Blob(bwsp_bytes) = decoded
+        .get(&(".".to_string(), *b"bwsp"))
+        .expect("bwsp record present")
+    else {
+        panic!("bwsp must be a blob");
+    };
+    let bwsp_val = plist::Value::from_reader(std::io::Cursor::new(bwsp_bytes))
+        .expect("parse bwsp binary plist");
+    let bwsp = bwsp_val.as_dictionary().unwrap();
+    assert_eq!(
+        bwsp.get("WindowBounds").and_then(plist::Value::as_string),
+        Some("{{200, 120}, {640, 420}}")
+    );
+    assert_eq!(
+        bwsp.get("ShowToolbar").and_then(plist::Value::as_boolean),
+        Some(false)
+    );
+    assert_eq!(
+        bwsp.get("ShowSidebar").and_then(plist::Value::as_boolean),
+        Some(false)
+    );
+
+    // Verify `icvp` binary plist.
+    let DecodedVal::Blob(icvp_bytes) = decoded
+        .get(&(".".to_string(), *b"icvp"))
+        .expect("icvp record present")
+    else {
+        panic!("icvp must be a blob");
+    };
+    let icvp_val = plist::Value::from_reader(std::io::Cursor::new(icvp_bytes))
+        .expect("parse icvp binary plist");
+    let icvp = icvp_val.as_dictionary().unwrap();
+    assert_eq!(
+        icvp.get("arrangeBy").and_then(plist::Value::as_string),
+        Some("none")
+    );
+    assert_eq!(
+        icvp.get("backgroundType").and_then(plist::Value::as_signed_integer),
+        Some(0)
+    );
+    assert_eq!(
+        icvp.get("iconSize").and_then(plist::Value::as_real),
+        Some(128.0)
+    );
 }
 
 #[test]
@@ -462,9 +754,13 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
     let tmp = TempDir::new().expect("temp dir");
     let project_dir = tmp.path().join("project");
     let out_dir = tmp.path().join("out");
-    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(project_dir.join("assets")).unwrap();
+    fs::write(project_dir.join("assets/hello.txt"), b"resource-payload").unwrap();
 
     let bin_path = create_dummy_binary(&project_dir, "draki-sample", b"\x7fELFdummy-linux-bin");
+
+    let mut cfg = sample_bundle_config();
+    cfg.resources.push(PathBuf::from("assets/hello.txt"));
 
     let options = BundleOptions {
         project_dir,
@@ -474,10 +770,11 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
         target_triple: "x86_64-unknown-linux-gnu".to_string(),
         target_platform: TargetPlatform::Linux,
         formats: vec![BundleFormat::Deb, BundleFormat::Rpm, BundleFormat::AppImage],
-        config: sample_bundle_config(),
+        config: cfg,
         plugin_metadata: sample_plugin_metadata(),
         no_sign: true,
         emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
     };
 
     let output = bundle_project(&options).expect("Linux bundling should succeed cross-platform");
@@ -528,8 +825,10 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
     let mut data_tar = tar::Archive::new(GzDecoder::new(std::io::Cursor::new(data_tar_bytes)));
     let mut found_bin = false;
     let mut found_icon = false;
+    let mut found_share_dir_idx = None;
+    let mut found_resource_idx = None;
     let mut desktop_text = String::new();
-    for entry in data_tar.entries().unwrap() {
+    for (idx, entry) in data_tar.entries().unwrap().enumerate() {
         let mut entry = entry.unwrap();
         let path = entry.path().unwrap().to_string_lossy().into_owned();
         if path.ends_with("usr/bin/draki-sample") {
@@ -542,10 +841,25 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
             entry.read_to_end(&mut png).unwrap();
             assert_eq!(&png[..4], b"\x89PNG");
             found_icon = true;
+        } else if path.trim_end_matches('/').ends_with("usr/share/draki-sample")
+            && entry.header().entry_type().is_dir()
+        {
+            found_share_dir_idx = Some(idx);
+        } else if path.ends_with("usr/share/draki-sample/hello.txt") {
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).unwrap();
+            assert_eq!(body, b"resource-payload");
+            found_resource_idx = Some(idx);
         }
     }
     assert!(found_bin, "binary must exist under usr/bin/");
     assert!(found_icon, "256x256 PNG icon must exist in data.tar.gz");
+    assert!(
+        found_share_dir_idx.is_some()
+            && found_resource_idx.is_some()
+            && found_share_dir_idx < found_resource_idx,
+        "./usr/share/draki-sample/ directory entry must precede packaged resources"
+    );
     assert!(desktop_text.contains("MimeType="));
     assert!(desktop_text.contains("x-scheme-handler/draki-plugin"));
     assert!(desktop_text.contains("x-scheme-handler/drakisample"));
@@ -562,14 +876,118 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
     assert_eq!(parsed_rpm.metadata.get_version().unwrap(), "1.4.2");
     assert_eq!(parsed_rpm.metadata.get_arch().unwrap(), "x86_64");
 
-    // 3. Verify `.AppDir` layout and AppImage artifact.
+    // 3. Verify `.AppDir` layout, AppRun contents/permissions, and `.AppDir.tar.gz` archive entries.
     let app_dir = out_dir.join("appimage/Draki Sample.AppDir");
-    assert!(app_dir.join("AppRun").is_file());
-    assert!(app_dir.join("usr/bin/draki-sample").is_file());
+    let app_run = app_dir.join("AppRun");
+    assert!(app_run.is_file());
+    let app_run_contents = fs::read_to_string(&app_run).expect("read AppRun");
+    assert!(app_run_contents.starts_with("#!/bin/sh\n"));
+    assert!(app_run_contents.contains(r#"exec "${HERE}/usr/bin/draki-sample" "$@""#));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&app_run).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "AppRun must be executable (0o755)"
+        );
+        assert_eq!(
+            fs::metadata(app_dir.join("usr/bin/draki-sample"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "usr/bin binary must be executable (0o755)"
+        );
+    }
     assert!(app_dir.join("draki-sample.desktop").is_file());
     assert!(app_dir.join("draki-sample.png").is_file());
     assert!(app_dir.join(".DirIcon").is_file());
-    assert!(output.artifacts[2].path.is_file());
+
+    let tarball_path = &output.artifacts[2].path;
+    assert!(
+        tarball_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".AppDir.tar.gz")),
+        "hermetic fallback must emit .AppDir.tar.gz, got {}",
+        tarball_path.display()
+    );
+    let tar_file = fs::File::open(tarball_path).expect("open AppDir.tar.gz");
+    let mut appdir_tar = tar::Archive::new(GzDecoder::new(tar_file));
+    let mut tar_entries = Vec::new();
+    let mut tar_apprun_mode = None;
+    for entry in appdir_tar.entries().unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path().unwrap().to_string_lossy().replace('\\', "/");
+        if path == "Draki Sample.AppDir/AppRun" {
+            tar_apprun_mode = Some(entry.header().mode().unwrap() & 0o777);
+        }
+        tar_entries.push(path);
+    }
+    assert!(tar_entries.contains(&"Draki Sample.AppDir/AppRun".to_string()));
+    assert!(tar_entries.contains(&"Draki Sample.AppDir/usr/bin/draki-sample".to_string()));
+    assert!(tar_entries.contains(&"Draki Sample.AppDir/draki-sample.desktop".to_string()));
+    assert!(tar_entries.contains(&"Draki Sample.AppDir/draki-sample.png".to_string()));
+    assert!(tar_entries.contains(&"Draki Sample.AppDir/.DirIcon".to_string()));
+    assert!(
+        tar_entries
+            .contains(&"Draki Sample.AppDir/usr/share/draki-sample/hello.txt".to_string())
+    );
+    #[cfg(unix)]
+    assert_eq!(tar_apprun_mode, Some(0o755));
+}
+
+#[test]
+fn linux_deb_sanitizes_punctuation_only_binary_name() {
+    let tmp = TempDir::new().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&project_dir).unwrap();
+    let bin_path = create_dummy_binary(&project_dir, "bin", b"\x7fELF");
+
+    let options = BundleOptions {
+        project_dir,
+        binary_path: bin_path,
+        binary_name: "---".to_string(),
+        out_dir,
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        target_platform: TargetPlatform::Linux,
+        formats: vec![BundleFormat::Deb],
+        config: BundleConfig::default(),
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    };
+
+    let output = bundle_project(&options).expect("deb with punctuation binary_name should succeed");
+    let deb_path = &output.artifacts[0].path;
+    let file_name = deb_path.file_name().unwrap().to_string_lossy();
+    assert!(
+        file_name.starts_with("draki-app_"),
+        "expected sanitized package name draki-app, got {file_name}"
+    );
+
+    let deb_bytes = fs::read(deb_path).unwrap();
+    let mut archive = ar::Archive::new(std::io::Cursor::new(&deb_bytes));
+    let mut control_text = String::new();
+    while let Some(entry_res) = archive.next_entry() {
+        let mut entry = entry_res.unwrap();
+        if entry.header().identifier() == b"control.tar.gz" {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).unwrap();
+            let mut control_tar = tar::Archive::new(GzDecoder::new(std::io::Cursor::new(buf)));
+            for tar_entry in control_tar.entries().unwrap() {
+                let mut tar_entry = tar_entry.unwrap();
+                if tar_entry.path().unwrap().ends_with("control") {
+                    tar_entry.read_to_string(&mut control_text).unwrap();
+                }
+            }
+        }
+    }
+    assert!(control_text.contains("Package: draki-app\n"));
 }
 
 #[test]
@@ -583,7 +1001,14 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
     let bin_path = create_dummy_binary(&project_dir, "draki-sample.exe", b"MZdummy-pe-binary");
 
     let mut cfg = sample_bundle_config();
-    cfg.resources.push(std::path::PathBuf::from("assets/readme.txt"));
+    cfg.resources.push(PathBuf::from("assets/readme.txt"));
+    cfg.file_associations.push(FileAssociation {
+        ext: vec!["txt".to_string()],
+        name: Some("Plain Text".to_string()),
+        description: None,
+        mime_type: Some("text/plain".to_string()),
+        role: Some("Viewer".to_string()),
+    });
 
     let options = BundleOptions {
         project_dir,
@@ -597,6 +1022,7 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
         plugin_metadata: sample_plugin_metadata(),
         no_sign: true,
         emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
     };
 
     let output = bundle_project(&options).expect("Windows portable zip should succeed");
@@ -622,19 +1048,136 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
         assert_eq!(buf, b"hello assets");
     }
 
-    // Verify NSIS `.nsi` script includes plugin + config URL scheme registry keys & uninstall cleanup.
+    // Verify NSIS `.nsi` script: URL schemes, per-association unique prog_id,
+    // single shell\open\command per association, and non-destructive OpenWithProgids uninstall.
     let nsi = generate_nsis_script(&options, &out_dir.join("nsis/setup.exe"));
     assert!(nsi.contains(r#"Software\Classes\draki-plugin"#));
     assert!(nsi.contains(r#"Software\Classes\drakisample"#));
     assert!(nsi.contains(r#""URL Protocol" """#));
     assert!(nsi.contains(r#"DeleteRegKey HKCU "Software\Classes\draki-plugin""#));
-    assert!(nsi.contains(r#"Software\Classes\.drk"#));
+    assert_eq!(
+        nsi.matches(r#"Software\Classes\dev.draki.sample.assoc.0\shell\open\command"#)
+            .count(),
+        1,
+        "prog_id shell open command must be written once per association"
+    );
+    assert_eq!(
+        nsi.matches(r#"Software\Classes\dev.draki.sample.assoc.1\shell\open\command"#)
+            .count(),
+        1
+    );
+    assert!(nsi.contains(
+        r#"WriteRegStr HKCU "Software\Classes\.drk\OpenWithProgids" "dev.draki.sample.assoc.0" """#
+    ));
+    assert!(nsi.contains(
+        r#"WriteRegStr HKCU "Software\Classes\.md\OpenWithProgids" "dev.draki.sample.assoc.0" """#
+    ));
+    assert!(nsi.contains(
+        r#"WriteRegStr HKCU "Software\Classes\.txt\OpenWithProgids" "dev.draki.sample.assoc.1" """#
+    ));
+    assert!(nsi.contains(r#"DeleteRegKey HKCU "Software\Classes\dev.draki.sample.assoc.0""#));
+    assert!(nsi.contains(r#"DeleteRegKey HKCU "Software\Classes\dev.draki.sample.assoc.1""#));
+    assert!(nsi.contains(
+        r#"DeleteRegValue HKCU "Software\Classes\.drk\OpenWithProgids" "dev.draki.sample.assoc.0""#
+    ));
+    assert!(
+        !nsi.contains(r#"DeleteRegKey HKCU "Software\Classes\.drk""#),
+        "uninstall must not wipe the entire extension key"
+    );
+    assert!(
+        !nsi.contains(r#"DeleteRegKey HKCU "Software\Classes\.md""#),
+        "uninstall must not wipe the entire extension key"
+    );
 
-    // Verify WiX `.wxs` manifest includes package attributes and URL protocol keys.
+    // Verify WiX v4 `.wxs` manifest: default per-user mode (`LocalAppDataFolder` + `HKCU` + `Scope="perUser"` + ICE38/ICE64).
     let wxs = generate_wix_manifest(&options);
     assert!(wxs.contains("<Package Name=\"Draki Sample\""));
     assert!(wxs.contains("Version=\"1.4.2\""));
-    assert!(wxs.contains(r#"Key="Software\Classes\draki-plugin""#));
+    assert!(wxs.contains("Scope=\"perUser\""));
+    assert!(wxs.contains("<StandardDirectory Id=\"LocalAppDataFolder\">"));
+    assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\draki-plugin">"#));
+    let per_user_file_line = wxs
+        .lines()
+        .find(|line| line.contains("<File Id=\"MainExecutable\""))
+        .expect("perUser MainExecutable File element");
+    assert!(
+        !per_user_file_line.contains("KeyPath=\"yes\""),
+        "perUser <File> must not be the KeyPath (ICE38): {per_user_file_line}"
+    );
+    assert!(wxs.contains(
+        r#"<RegistryValue Root="HKCU" Key="Software\Draki Labs\dev.draki.sample" Name="Installed" Type="integer" Value="1" KeyPath="yes" />"#
+    ));
+    assert!(wxs.contains(r#"<RemoveFolder Id="RemoveInstallFolder" On="uninstall" />"#));
+
+    // Verify WiX v4 `perMachine` mode (`File ... KeyPath="yes"`), `upgrade_code` XML escaping, and MSI version clamping.
+    let mut machine_opts = options.clone();
+    machine_opts.config.version = Some("2026.300.1".to_string());
+    machine_opts.config.windows.install_mode = Some("perMachine".to_string());
+    machine_opts.config.windows.upgrade_code = Some("A&B<\"GUID\">".to_string());
+    let machine_wxs = generate_wix_manifest(&machine_opts);
+    assert!(machine_wxs.contains("Version=\"255.255.1\""));
+    assert!(machine_wxs.contains("UpgradeCode=\"A&amp;B&lt;&quot;GUID&quot;&gt;\""));
+    assert!(machine_wxs.contains("Scope=\"perMachine\""));
+    assert!(machine_wxs.contains("<StandardDirectory Id=\"ProgramFiles64Folder\">"));
+    assert!(machine_wxs.contains(r#"<RegistryKey Root="HKLM" Key="Software\Classes\draki-plugin">"#));
+    let per_machine_file_line = machine_wxs
+        .lines()
+        .find(|line| line.contains("<File Id=\"MainExecutable\""))
+        .expect("perMachine MainExecutable File element");
+    assert!(
+        per_machine_file_line.contains("KeyPath=\"yes\" />"),
+        "perMachine <File> must keep KeyPath=\"yes\": {per_machine_file_line}"
+    );
+    assert!(!machine_wxs.contains("Name=\"Installed\""));
+    assert!(!machine_wxs.contains("RemoveInstallFolder"));
+
+    // Verify NSIS string escaping for `$`, `"`, `\r`, `\n`, `\t` while preserving intentional NSIS variables.
+    let mut esc_opts = options.clone();
+    esc_opts.config.product_name = Some("Cash$App \"Pro\"".to_string());
+    esc_opts.config.publisher = Some("Acme\tLabs\r\n$1".to_string());
+    esc_opts.config.file_associations = vec![
+        FileAssociation {
+            ext: vec!["drk".to_string()],
+            name: None,
+            description: Some("Doc \"$NAME\"".to_string()),
+            mime_type: None,
+            role: None,
+        },
+        FileAssociation {
+            ext: vec!["bak".to_string()],
+            name: None,
+            description: None,
+            mime_type: None,
+            role: None,
+        },
+    ];
+    let esc_nsi = generate_nsis_script(&esc_opts, &out_dir.join("nsis/cash$setup.exe"));
+    assert!(esc_nsi.contains("Name \"Cash$$App $\\\"Pro$\\\" 1.4.2\""));
+    assert!(esc_nsi.contains("OutFile \"") && esc_nsi.contains("cash$$setup.exe\""));
+    assert!(esc_nsi.contains("InstallDir \"$LOCALAPPDATA\\Programs\\Cash$$App $\\\"Pro$\\\"\""));
+    assert!(esc_nsi.contains(
+        "CreateShortcut \"$SMPROGRAMS\\Cash$$App $\\\"Pro$\\\"\\Cash$$App $\\\"Pro$\\\".lnk\" \"$INSTDIR\\draki-sample.exe\""
+    ));
+    assert!(esc_nsi.contains(
+        "CreateShortcut \"$DESKTOP\\Cash$$App $\\\"Pro$\\\".lnk\" \"$INSTDIR\\draki-sample.exe\""
+    ));
+    assert!(esc_nsi.contains("\"Publisher\" \"Acme$\\tLabs$\\r$\\n$$1\""));
+    assert!(esc_nsi.contains("\"Doc $\\\"$$NAME$\\\"\""));
+    assert!(
+        esc_nsi.contains("\"Cash$$App $\\\"Pro$\\\"\"") && !esc_nsi.contains("Cash$$$$App"),
+        "fallback association description must escape product_name once, not twice"
+    );
+
+    esc_opts.config.windows.install_mode = Some("perMachine".to_string());
+    let esc_machine_nsi = generate_nsis_script(&esc_opts, &out_dir.join("nsis/setup.exe"));
+    assert!(esc_machine_nsi.contains("InstallDir \"$PROGRAMFILES64\\Cash$$App $\\\"Pro$\\\"\""));
+
+    // Missing `wix` fails cleanly without attempting incompatible WiX v3 `candle`/`light`.
+    let msi_err = build_msi_installer(&machine_opts).expect_err("missing wix must error");
+    assert!(matches!(
+        msi_err,
+        BundlerError::MissingExternalTool { ref tool, .. } if tool == "wix"
+    ));
 }
 
 #[test]
@@ -651,7 +1194,7 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
     let wasm_bin = create_dummy_binary(&project_dir, "draki_sample.wasm", wasm_payload);
 
     let mut cfg = sample_bundle_config();
-    cfg.wasm.public_dir = Some(std::path::PathBuf::from("public"));
+    cfg.wasm.public_dir = Some(PathBuf::from("public"));
 
     let options = BundleOptions {
         project_dir,
@@ -665,6 +1208,7 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
         emit_updater_manifest: true,
+        tool_search_paths: Some(Vec::new()),
     };
 
     let output = bundle_project(&options).expect("WASM bundle should succeed");
@@ -698,6 +1242,122 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
     assert_eq!(manifest.platform, TargetPlatform::Wasm);
     assert_eq!(manifest.artifacts[0].kind, "directory");
     assert_eq!(manifest.artifacts[0].sha256.len(), 64);
+}
+
+#[test]
+fn wasm_bundle_escapes_html_and_sanitizes_unsafe_canvas_id() {
+    let tmp = TempDir::new().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&project_dir).unwrap();
+    let wasm_bin = create_dummy_binary(&project_dir, "demo.wasm", b"\0asm\x01\x00\x00\x00");
+
+    let cfg = BundleConfig {
+        wasm: WasmBundleConfig {
+            title: Some("<script>alert('xss')</script> & \"Demo\"".to_string()),
+            theme_color: Some("\"><img src=x>".to_string()),
+            background_color: Some("#000</style><script>bad()</script>".to_string()),
+            canvas_id: Some("bad} body{display:none".to_string()),
+            public_dir: None,
+            optimize: false,
+        },
+        ..BundleConfig::default()
+    };
+
+    let options = BundleOptions {
+        project_dir,
+        binary_path: wasm_bin,
+        binary_name: "demo".to_string(),
+        out_dir,
+        target_triple: "wasm32-unknown-unknown".to_string(),
+        target_platform: TargetPlatform::Wasm,
+        formats: vec![BundleFormat::Wasm],
+        config: cfg,
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    };
+
+    let output = bundle_project(&options).expect("WASM bundle should succeed");
+    let index_html = fs::read_to_string(output.artifacts[0].path.join("index.html")).unwrap();
+    assert!(index_html.contains(
+        "<title>&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt; &amp; &quot;Demo&quot;</title>"
+    ));
+    assert!(index_html.contains("content=\"&quot;&gt;&lt;img src=x&gt;\""));
+    assert!(index_html.contains("background: #000&lt;/style&gt;&lt;script&gt;bad()&lt;/script&gt;;"));
+    assert!(!index_html.contains("<script>alert"));
+    assert!(!index_html.contains("</style><script>bad()"));
+    assert!(index_html.contains("<canvas id=\"draki-canvas\"></canvas>"));
+    assert!(index_html.contains("#draki-canvas {"));
+}
+
+#[cfg(unix)]
+#[test]
+fn wasm_bundle_invokes_mock_wasm_bindgen_hermetically() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let out_dir = tmp.path().join("out");
+    let mock_tools = tmp.path().join("tools");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&mock_tools).unwrap();
+
+    let mock_bindgen = mock_tools.join("wasm-bindgen");
+    fs::write(
+        &mock_bindgen,
+        "#!/bin/sh\n\
+         out_dir=\"\"\n\
+         out_name=\"\"\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --out-dir) out_dir=\"$2\"; shift 2 ;;\n\
+             --out-name) out_name=\"$2\"; shift 2 ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         printf 'export default async function init() {}\\n' > \"$out_dir/$out_name.js\"\n\
+         printf '\\000asm\\001\\000\\000\\000' > \"$out_dir/${out_name}_bg.wasm\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_bindgen).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_bindgen, perms).unwrap();
+
+    let wasm_bin = create_dummy_binary(&project_dir, "draki-sample.wasm", b"\0asm\x01\x00\x00\x00");
+    let options = BundleOptions {
+        project_dir,
+        binary_path: wasm_bin,
+        binary_name: "draki-sample".to_string(),
+        out_dir,
+        target_triple: "wasm32-unknown-unknown".to_string(),
+        target_platform: TargetPlatform::Wasm,
+        formats: vec![BundleFormat::Wasm],
+        config: sample_bundle_config(),
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(vec![mock_tools]),
+    };
+
+    let output = bundle_project(&options).expect("mock wasm-bindgen bundle should succeed");
+    let artifact = &output.artifacts[0];
+    assert!(
+        artifact.notes.is_empty(),
+        "expected no fallback notes when wasm-bindgen succeeds: {:?}",
+        artifact.notes
+    );
+    assert!(artifact.path.join("draki_sample.js").is_file());
+    assert!(artifact.path.join("draki_sample_bg.wasm").is_file());
+
+    let index_html = fs::read_to_string(artifact.path.join("index.html")).unwrap();
+    assert!(index_html.contains("import init from './draki_sample.js';"));
+    assert!(index_html.contains("init();"));
+    assert!(
+        !index_html.contains("init('./draki_sample_bg.wasm')"),
+        "must not emit deprecated wasm-bindgen init(path) call"
+    );
 }
 
 #[test]
@@ -746,6 +1406,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
         emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
     })
     .expect_err("missing binary must fail");
     assert!(matches!(missing_err, BundlerError::MissingBinary { .. }));
@@ -764,6 +1425,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
         emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
     })
     .expect_err("deb on windows must fail");
     assert!(matches!(

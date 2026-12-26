@@ -1,11 +1,14 @@
 //! Application lifecycle host, bounded command handle, and engine-agnostic window config.
 
-use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use derive_more::Debug as DeriveDebug;
+use thiserror::Error;
 
 use crate::plugin::{
-    AppCommand, BootContext, DrakiPlugin, DummySystemEventListener, PluginBundleMetadata,
-    PluginError, PluginEvent, SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef,
+    AppCommand, BootContext, DrakiPlugin, PluginBundleMetadata, PluginError, PluginEvent,
+    SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef,
 };
 use crate::router::Location;
 use crate::target::{EngineKind, TargetPlatform};
@@ -14,24 +17,74 @@ use crate::theme::ThemeMessage;
 /// Bounded command queue capacity preventing unbounded memory growth from noisy producers.
 pub const DEFAULT_COMMAND_CAPACITY: usize = 256;
 
+/// Error returned by [`CommandReceiver::try_recv`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CommandTryRecvError {
+    #[error("app command queue is empty")]
+    Empty,
+    #[error("app command channel is disconnected")]
+    Disconnected,
+}
+
+/// Error returned by [`CommandReceiver::recv_timeout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CommandRecvTimeoutError {
+    #[error("timed out waiting for app command")]
+    Timeout,
+    #[error("app command channel is disconnected")]
+    Disconnected,
+}
+
+/// Error returned by [`CommandReceiver::recv_async`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CommandRecvError {
+    #[error("app command channel is disconnected")]
+    Disconnected,
+}
+
+/// Encapsulated receiver for host [`AppCommand`] messages emitted via [`AppHandle`].
+#[derive(Clone, Debug)]
+pub struct CommandReceiver {
+    inner: flume::Receiver<AppCommand>,
+}
+
+impl CommandReceiver {
+    pub fn try_recv(&self) -> Result<AppCommand, CommandTryRecvError> {
+        self.inner.try_recv().map_err(|err| match err {
+            flume::TryRecvError::Empty => CommandTryRecvError::Empty,
+            flume::TryRecvError::Disconnected => CommandTryRecvError::Disconnected,
+        })
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<AppCommand, CommandRecvTimeoutError> {
+        self.inner.recv_timeout(timeout).map_err(|err| match err {
+            flume::RecvTimeoutError::Timeout => CommandRecvTimeoutError::Timeout,
+            flume::RecvTimeoutError::Disconnected => CommandRecvTimeoutError::Disconnected,
+        })
+    }
+
+    pub fn try_iter(&self) -> impl Iterator<Item = AppCommand> + '_ {
+        self.inner.try_iter()
+    }
+
+    pub async fn recv_async(&self) -> Result<AppCommand, CommandRecvError> {
+        self.inner
+            .recv_async()
+            .await
+            .map_err(|_| CommandRecvError::Disconnected)
+    }
+}
+
+#[derive(DeriveDebug)]
 struct AppHandleInner {
     app_name: String,
     app_id: String,
     engine: EngineKind,
     target: TargetPlatform,
+    #[debug(skip)]
     tx: flume::Sender<AppCommand>,
+    #[debug(skip)]
     listeners: Mutex<Vec<Arc<dyn SystemEventListener>>>,
-}
-
-impl fmt::Debug for AppHandleInner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AppHandle")
-            .field("app_name", &self.app_name)
-            .field("app_id", &self.app_id)
-            .field("engine", &self.engine)
-            .field("target", &self.target)
-            .finish_non_exhaustive()
-    }
 }
 
 /// Thread-safe handle allowing user hooks, plugins, and background tasks to command the running app.
@@ -216,7 +269,6 @@ impl AppLifecycle {
         assert!(capacity > 0, "command queue capacity must be greater than 0");
         let (tx, rx) = flume::bounded(capacity);
         let handle = AppHandle::new(app_name.into(), app_id.into(), engine, target, tx);
-        handle.add_listener(Arc::new(DummySystemEventListener));
         Self {
             handle,
             rx,
@@ -234,8 +286,10 @@ impl AppLifecycle {
         self.handle.clone()
     }
 
-    pub fn command_receiver(&self) -> flume::Receiver<AppCommand> {
-        self.rx.clone()
+    pub fn command_receiver(&self) -> CommandReceiver {
+        CommandReceiver {
+            inner: self.rx.clone(),
+        }
     }
 
     /// Registers a plugin after validating uniqueness and platform compatibility.
@@ -321,6 +375,12 @@ impl AppLifecycle {
     /// Runs main-thread boot hooks for all plugins and user callbacks (idempotent).
     /// Rolls back already-booted plugins in reverse order if any plugin fails to boot.
     pub fn boot(&mut self) -> Result<(), PluginError> {
+        if self.shut_down {
+            return Err(PluginError::OperationFailed {
+                plugin: "lifecycle",
+                message: "cannot boot AppLifecycle after shutdown".to_string(),
+            });
+        }
         if self.booted {
             return Ok(());
         }
@@ -610,6 +670,8 @@ mod tests {
 
         let err = host.boot().expect_err("beta boot failure must propagate");
         assert!(matches!(err, PluginError::InitFailed { plugin: "beta", .. }));
+        host.shutdown();
+        drop(host);
         assert_eq!(
             *log.lock().expect("log mutex poisoned"),
             vec![
@@ -618,6 +680,58 @@ mod tests {
                 "shutdown:alpha",
             ]
         );
+    }
+
+    #[test]
+    fn lifecycle_rolls_back_plugins_when_user_boot_hook_fails_and_rejects_boot_after_shutdown() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "App",
+            "dev.draki.app",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            4,
+        );
+        host.register_plugin(RecordingPlugin {
+            name: "alpha",
+            targets: ALL_TARGETS,
+            fail_boot: false,
+            log: Arc::clone(&log),
+            meta: PluginBundleMetadata::default(),
+        })
+        .unwrap();
+        host.on_boot(|_ctx| {
+            Err(PluginError::InitFailed {
+                plugin: "user",
+                message: "config missing".to_string(),
+            })
+        });
+
+        let err = host.boot().expect_err("user boot failure must roll back plugins");
+        assert!(matches!(err, PluginError::InitFailed { plugin: "user", .. }));
+        assert_eq!(
+            *log.lock().expect("log mutex poisoned"),
+            vec!["boot:alpha:dev.draki.app", "shutdown:alpha"]
+        );
+
+        let mut stopped = AppLifecycle::with_target_and_capacity(
+            "Stopped",
+            "dev.draki.stopped",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            2,
+        );
+        stopped.shutdown();
+        let after = stopped
+            .boot()
+            .expect_err("boot after shutdown must be rejected");
+        assert!(matches!(
+            after,
+            PluginError::OperationFailed {
+                plugin: "lifecycle",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -693,7 +807,19 @@ mod tests {
             .expect_err("bounded queue must report full at capacity 2");
         assert!(matches!(full, PluginError::CommandQueueFull));
 
-        assert!(matches!(rx.try_recv().unwrap(), AppCommand::Navigate(_)));
-        assert!(matches!(rx.try_recv().unwrap(), AppCommand::Plugin(_)));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Navigate(Location::parse("/one"))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new("clipboard", "changed", "hi"))
+        );
+        drop(rx);
+        drop(host);
+        let closed = handle
+            .navigate("/after-close")
+            .expect_err("closed command channel must report CommandChannelClosed");
+        assert!(matches!(closed, PluginError::CommandChannelClosed));
     }
 }

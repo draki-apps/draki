@@ -219,6 +219,10 @@ export function emitGpuiFontWeight(weight: string, tag: PrimitiveTag): string {
   return `gpui::FontWeight::${variant}`;
 }
 
+export function colorsEqual(a: RgbaColor, b: RgbaColor): boolean {
+  return a.r === b.r && a.g === b.g && a.b === b.b && (a.a ?? 1) === (b.a ?? 1);
+}
+
 export function isSameIrValue(a: IrValue | undefined, b: IrValue | undefined): boolean {
   if (!a || !b || a.kind !== b.kind) return false;
   return JSON.stringify(a) === JSON.stringify(b);

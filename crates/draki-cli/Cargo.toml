@@ -15,6 +15,7 @@ path = "src/bin/cargo-draki.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+derive_more = { version = "2", features = ["display"] }
 draki-bundler = { path = "../draki-bundler" }
 draki-runtime = { path = "../draki-runtime" }
 notify = "9"

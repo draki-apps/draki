@@ -158,7 +158,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
+    use draki_runtime::{AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, PluginEvent};
 
     use super::*;
 
@@ -427,42 +427,63 @@ mod tests {
             AppCommand::Plugin(PluginEvent::new("clipboard", "changed", "copied-1"))
         );
 
-        // Wait for 2 unchanged polls and prove deduplication emits no duplicates.
-        let mut unchanged_polls = 0;
-        while unchanged_polls < 2 {
-            if poll_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("poll observed")
-                == PollSnapshot::Text("copied-1".to_string())
-            {
-                unchanged_polls += 1;
+        let drain_polls = || {
+            while poll_rx.try_recv().is_ok() {}
+        };
+        let wait_for_polls = |expected: PollSnapshot, required: usize| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut matched = 0;
+            let mut observed = 0;
+            while matched < required {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    panic!(
+                        "timed out waiting for {required} polls of {expected:?}: \
+                         matched {matched}/{required} across {observed} observed polls"
+                    );
+                };
+                match poll_rx.recv_timeout(remaining) {
+                    Ok(snapshot) => {
+                        observed += 1;
+                        if snapshot == expected {
+                            matched += 1;
+                        }
+                    }
+                    Err(err) => {
+                        panic!(
+                            "failed waiting for {required} polls of {expected:?} ({err}): \
+                             matched {matched}/{required} across {observed} observed polls"
+                        );
+                    }
+                }
             }
-        }
+        };
+
+        // Drain stale polls and wait for 2 post-transition polls matching "copied-1", proving the
+        // 1st poll completely finished its match arm without emitting duplicates.
+        drain_polls();
+        wait_for_polls(PollSnapshot::Text("copied-1".to_string()), 2);
         assert_eq!(seen_rx.try_recv(), Err(flume::TryRecvError::Empty));
-        assert_eq!(cmd_rx.try_recv(), Err(flume::TryRecvError::Empty));
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
 
         // Transient ClipboardError::Occupied must NOT reset `last_seen` or re-emit "copied-1".
+        drain_polls();
         backend.set_occupied(true);
-        while poll_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("occupied poll observed")
-            != PollSnapshot::Occupied
-        {}
-        backend.set_occupied(false);
-        while poll_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("recovered poll observed")
-            != PollSnapshot::Text("copied-1".to_string())
-        {}
-        assert_eq!(seen_rx.try_recv(), Err(flume::TryRecvError::Empty));
+        wait_for_polls(PollSnapshot::Occupied, 2);
 
-        // Clear clipboard, wait until watcher observes `Empty`, then re-copy the SAME text.
+        drain_polls();
+        backend.set_occupied(false);
+        wait_for_polls(PollSnapshot::Text("copied-1".to_string()), 2);
+        assert_eq!(seen_rx.try_recv(), Err(flume::TryRecvError::Empty));
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+        // Clear clipboard, wait for 2 post-clear `Empty` polls (proving `last_seen = None`
+        // completed), then re-copy the SAME text.
+        drain_polls();
         backend.clear().expect("clear clipboard");
-        while poll_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("empty poll observed")
-            != PollSnapshot::Empty
-        {}
+        wait_for_polls(PollSnapshot::Empty, 2);
+        assert_eq!(seen_rx.try_recv(), Err(flume::TryRecvError::Empty));
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
+
         backend
             .write_text("copied-1")
             .expect("re-write same text after clear");
@@ -564,7 +585,7 @@ mod tests {
 
         backend.write_text("after-shutdown").expect("write text");
         assert_eq!(seen_rx.try_recv(), Err(flume::TryRecvError::Empty));
-        assert_eq!(cmd_rx.try_recv(), Err(flume::TryRecvError::Empty));
+        assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
 
         drop(host);
         drop(listener);

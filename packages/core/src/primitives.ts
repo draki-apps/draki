@@ -1,32 +1,23 @@
-import { type FontRef } from "./fonts.ts";
 import { MOTION_PRIMITIVE_SPEC } from "./motion.ts";
 import type { BoolInput, ListInput, NumInput, StrInput } from "./ops.ts";
+import type { DrakiStyleObject } from "./style/plugin.ts";
 import { SVG_PRIMITIVE_SPEC } from "./svg.ts";
 import {
   DRAKI_PRIMITIVE_SYMBOL,
-  type AnimationKind,
-  type EasingKind,
-  type FontStyle,
-  type FontWeight,
-  type GradientInput,
-  type InteractiveStyleProps,
-  type LengthInput,
+  type DrakiChild,
   type MotionKeyframePose,
   type MotionPose,
   type MotionTransition,
-  type PaddingInput,
   type PrimitiveSpec,
-  type RadiusInput,
   type RawFragment,
   type RawHNode,
-  type ShadowInput,
-  type TransitionKind,
-  type DrakiChild,
 } from "./types.ts";
 
 export interface BaseStyleSugarProps {
   class?: string;
   className?: string;
+  /** Standard React-like inline CSS properties lowered by `@draki/core`'s built-in Attribute Transform. */
+  style?: DrakiStyleObject;
   children?: DrakiChild;
   [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
@@ -62,43 +53,10 @@ export interface LinkProps extends BaseStyleSugarProps {
   replace?: boolean;
   back?: boolean;
   forward?: boolean;
-  padding?: PaddingInput;
-  width?: LengthInput;
-  height?: LengthInput;
-  bg?: string;
-  gradient?: GradientInput;
-  color?: string;
-  textColor?: string;
-  borderColor?: string;
-  borderWidth?: number;
-  radius?: RadiusInput;
-  shadow?: ShadowInput;
-  size?: number;
-  weight?: FontWeight;
-  font?: FontRef | string;
-  fontFamily?: FontRef | string;
-  fontStyle?: FontStyle;
-  clip?: boolean;
-  animate?: AnimationKind;
-  transition?: TransitionKind;
-  duration?: number;
-  ease?: EasingKind;
-  hover?: InteractiveStyleProps;
-  active?: InteractiveStyleProps;
-  disabledStyle?: InteractiveStyleProps;
 }
 
 export interface SvgProps extends BaseStyleSugarProps {
   content: string;
-  width?: LengthInput;
-  height?: LengthInput;
-  color?: string;
-  textColor?: string;
-  opacity?: number;
-  animate?: AnimationKind;
-  transition?: TransitionKind;
-  duration?: number;
-  ease?: EasingKind;
 }
 
 /** Target-agnostic inline vector icon / SVG primitive. */

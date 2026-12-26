@@ -14,7 +14,14 @@
   "dependencies": {
     "@draki/core": "workspace:*",
     "@draki/gpui-core": "workspace:*",
+    "@draki/motion": "workspace:*",
     "class-variance-authority": "^0.7.1",
     "tailwind-merge": "^3.0.1"
+  },
+  "peerDependencies": {
+    "@draki/tailwind": "workspace:*"
+  },
+  "devDependencies": {
+    "@draki/tailwind": "workspace:*"
   }
 }

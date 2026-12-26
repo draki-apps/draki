@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import {
+  after,
+  before,
   describe,
-  test } from "node:test";
+  test,
+} from "node:test";
 import { FiFileText } from "react-icons/fi";
 import {
   createContractAction,
   createContractModelProxy,
   runWithEvalContext,
+  setActiveStylePlugin,
   useUiState,
   validateAndLowerNode,
-  } from "@draki/core";
+} from "@draki/core";
+import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { Column,
   Stack,
   Text,
@@ -54,6 +59,14 @@ import {
 } from "../src/index.tsx";
 
 describe("@draki/ui shadcn component library", () => {
+  before(async () => {
+    await registerTailwindStylePlugin();
+  });
+
+  after(() => {
+    setActiveStylePlugin(null);
+  });
+
   test("lowers Button, Card, Badge, Alert, Breadcrumb, Tabs, Sidebar, Form controls, and Dialog cleanly", () => {
     const ir = runWithEvalContext({}, () => {
       const [open, setOpen] = useUiState(false, "open");
@@ -163,11 +176,11 @@ describe("@draki/ui shadcn component library", () => {
       validateAndLowerNode(
         <Column class="w-full gap-4">
           <ChartCard title="Metrics" description="Shadcn native charts">
-            <LineChart data={sample} labelKey="day" series={[{ dataKey: "a", label: "A", color: "indigo-500" }]} />
-            <AreaChart data={sample} labelKey="day" series={[{ dataKey: "b", label: "B", color: "emerald-500" }]} />
-            <BarChart labels={["Mon", "Tue"]} series={[{ label: "Sales", values: [10, 25], color: "amber-500" }]} />
+            <LineChart data={sample} labelKey="day" series={[{ dataKey: "a", label: "A", color: "#6366f1" }]} />
+            <AreaChart data={sample} labelKey="day" series={[{ dataKey: "b", label: "B", color: "#10b981" }]} />
+            <BarChart labels={["Mon", "Tue"]} series={[{ label: "Sales", values: [10, 25], color: "#f59e0b" }]} />
             <DonutChart labels={["Docs", "Code"]} series={[{ label: "Share", values: [60, 40] }]} />
-            <Sparkline values={[4, 8, 6, 12]} color="rose-500" />
+            <Sparkline values={[4, 8, 6, 12]} color="#f43f5e" />
           </ChartCard>
         </Column>,
       ),

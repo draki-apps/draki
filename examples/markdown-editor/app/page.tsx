@@ -15,11 +15,11 @@ import {
 } from "react-icons/pi";
 import {
   Link,
-  Motion,
   batch,
   useUiState,
   useWindowTitle,
 } from "@draki/core";
+import { Collapsible, Motion, springs } from "@draki/motion";
 import {
   Column,
   Container,
@@ -119,8 +119,15 @@ export default function EditorWorkspacePage() {
       <Container class="w-full h-full bg-white dark:bg-[#121315] transition-colors duration-200">
         <Row class="w-full h-full">
           {/* Layer 2A: Collapsible Floating iOS 26 Liquid Glass Sidebar (Files / Outline) */}
-          {focusMode.not().branch(
-            <Container class="h-full p-3 bg-white dark:bg-[#121315]">
+          <Collapsible
+            open={focusMode.not()}
+            axis="x"
+            openSize={280}
+            closedSize={0}
+            slideOffset={-14}
+            transition={springs.drawer}
+          >
+            <Container style={{ width: 280 }} class="h-full pt-9 pb-3 px-3 bg-white dark:bg-[#121315]">
               <Container class={GLASS_SIDEBAR_CLS}>
                 <Column class="w-full h-full gap-3">
                   {/* Two-Tab Recessed Glass Switcher: Files | Outline */}
@@ -140,7 +147,7 @@ export default function EditorWorkspacePage() {
                             <PiFolder className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />,
                           )}
                           <Text
-                            font={geist}
+                            style={{ fontFamily: geist }}
                             data-active={sidebarTab.eq("files")}
                             class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                           >
@@ -163,7 +170,7 @@ export default function EditorWorkspacePage() {
                             className="size-3.5 text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                           />
                           <Text
-                            font={geist}
+                            style={{ fontFamily: geist }}
                             data-active={sidebarTab.eq("outline")}
                             class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                           >
@@ -195,13 +202,13 @@ export default function EditorWorkspacePage() {
                         <Row class="w-full items-center">
                           <Column class="gap-0">
                             <Text
-                              font={geist}
+                              style={{ fontFamily: geist }}
                               class="text-sm font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
                             >
                               {model.project}
                             </Text>
                             <Text
-                              font={geist}
+                              style={{ fontFamily: geist }}
                               class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
                             >
                               Workspace · {model.files.len()} docs
@@ -230,7 +237,7 @@ export default function EditorWorkspacePage() {
                               onClick={actions.switchProject(proj)}
                             >
                               <Text
-                                font={geist}
+                                style={{ fontFamily: geist }}
                                 data-active={model.project.eq(proj)}
                                 class="text-[11px] font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#005cd4] dark:data-[active]:text-[#66b1ff]"
                               >
@@ -264,7 +271,7 @@ export default function EditorWorkspacePage() {
                                       <PiFileText className="size-4 text-[#5a5c60] dark:text-[#97989b]" />,
                                     )}
                                     <Text
-                                      font={geist}
+                                      style={{ fontFamily: geist }}
                                       data-active={file.eq(model.active_file)}
                                       class="text-[13px] font-medium text-[#101213] dark:text-[#f2f3f5] data-[active]:text-[#005cd4] dark:data-[active]:text-[#66b1ff]"
                                     >
@@ -294,7 +301,7 @@ export default function EditorWorkspacePage() {
                         <Row class="w-full gap-1.5 items-center">
                           <PiHash className="size-3 text-[#5a5c60] dark:text-[#97989b]" />
                           <Text
-                            font={geist}
+                            style={{ fontFamily: geist }}
                             class="text-[11px] font-semibold text-[#5a5c60] dark:text-[#97989b]"
                           >
                             Outline
@@ -303,7 +310,7 @@ export default function EditorWorkspacePage() {
                         <Column class="w-full gap-1">
                           {model.outline().each((heading) => (
                             <Text
-                              font={geist}
+                              style={{ fontFamily: geist }}
                               class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                             >
                               {heading}
@@ -317,7 +324,7 @@ export default function EditorWorkspacePage() {
                         <Row class="w-full gap-1.5 items-center px-1">
                           <PiHash className="size-3.5 text-[#005cd4] dark:text-[#66b1ff]" />
                           <Text
-                            font={geist}
+                            style={{ fontFamily: geist }}
                             class="text-xs font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
                           >
                             Document Outline
@@ -327,7 +334,7 @@ export default function EditorWorkspacePage() {
                           {model.outline().each((heading) => (
                             <Container class="w-full px-3 py-1.5 rounded-xl bg-white/75 dark:bg-white/6 border border-[#151618]/6 dark:border-white/8">
                               <Text
-                                font={geist}
+                                style={{ fontFamily: geist }}
                                 class="text-[13px] text-[#101213] dark:text-[#f2f3f5]"
                               >
                                 {heading}
@@ -340,8 +347,8 @@ export default function EditorWorkspacePage() {
                   )}
                 </Column>
               </Container>
-            </Container>,
-          )}
+            </Container>
+          </Collapsible>
 
           {/* Main Editorial Column: Floating Top Capsule + Opaque Typora Canvas + Floating Status Pill */}
           <Column class="w-full h-full">
@@ -357,20 +364,20 @@ export default function EditorWorkspacePage() {
                         class="text-[13px] font-medium text-[#5a5c60] hover:text-[#0d0e10] dark:text-[#97989b] dark:hover:text-[#f2f3f5]"
                       >
                         <Text
-                          font={geist}
+                          style={{ fontFamily: geist }}
                           class="text-[13px] font-medium text-[#5a5c60] dark:text-[#97989b]"
                         >
                           {model.project}
                         </Text>
                       </Link>
                       <Text
-                        font={geist}
+                        style={{ fontFamily: geist }}
                         class="text-[13px] text-[#5a5c60]/45 dark:text-[#97989b]/45"
                       >
                         /
                       </Text>
                       <Text
-                        font={geist}
+                        style={{ fontFamily: geist }}
                         class="text-[13px] font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
                       >
                         {model.active_file}
@@ -384,7 +391,7 @@ export default function EditorWorkspacePage() {
                           class="size-1.5 rounded-full bg-[#27a453] dark:bg-[#45b164] data-[dirty]:bg-[#ed8100] dark:data-[dirty]:bg-[#f08a2a]"
                         />
                         <Text
-                          font={geist}
+                          style={{ fontFamily: geist }}
                           class="text-[11px] font-medium text-[#5a5c60] dark:text-[#97989b]"
                         >
                           {dirtyLabel}
@@ -406,7 +413,7 @@ export default function EditorWorkspacePage() {
                         onClick={setViewMode("editor")}
                       >
                         <Text
-                          font={geist}
+                          style={{ fontFamily: geist }}
                           data-active={viewMode.eq("editor")}
                           class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                         >
@@ -421,7 +428,7 @@ export default function EditorWorkspacePage() {
                         onClick={setViewMode("split")}
                       >
                         <Text
-                          font={geist}
+                          style={{ fontFamily: geist }}
                           data-active={viewMode.eq("split")}
                           class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                         >
@@ -436,7 +443,7 @@ export default function EditorWorkspacePage() {
                         onClick={setViewMode("preview")}
                       >
                         <Text
-                          font={geist}
+                          style={{ fontFamily: geist }}
                           data-active={viewMode.eq("preview")}
                           class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
                         >
@@ -499,7 +506,7 @@ export default function EditorWorkspacePage() {
                       onClick={actions.save()}
                     >
                       <Text
-                        font={geist}
+                        style={{ fontFamily: geist }}
                         class="text-xs font-semibold text-[#fbfcfd]"
                       >
                         Save
@@ -511,12 +518,19 @@ export default function EditorWorkspacePage() {
             </Container>
 
             {/* Optional Compact Floating Syntax Theme Drawer */}
-            {tuneOpen.branch(
+            <Collapsible
+              open={tuneOpen}
+              axis="y"
+              openSize={46}
+              closedSize={0}
+              slideOffset={-6}
+              transition={springs.snappy}
+            >
               <Container class="w-full px-6 pb-2 justify-center">
                 <Container class="w-full max-w-4xl px-4 py-2 rounded-2xl bg-[#f6f7f8]/84 dark:bg-[#18191b]/86 border border-[#151618]/8 dark:border-white/9 shadow-sm">
                   <Row class="w-full gap-3 items-center">
                     <Text
-                      font={geist}
+                      style={{ fontFamily: geist }}
                       class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b]"
                     >
                       Syntect Highlight Theme
@@ -529,22 +543,22 @@ export default function EditorWorkspacePage() {
                     />
                     <Spacer />
                     <Text
-                      font={geistMono}
+                      style={{ fontFamily: geistMono }}
                       class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
                     >
                       {model.status_msg}
                     </Text>
                   </Row>
                 </Container>
-              </Container>,
-            )}
+              </Container>
+            </Collapsible>
 
             {/* Layer 1: Expansive Opaque Typora Editorial Writing Canvas */}
             <Container class="w-full h-full px-6 py-2 bg-white dark:bg-[#121315]">
               <Motion
-                initial={{ y: 4, scale: 0.995 }}
-                animate={{ y: 0, scale: 1 }}
-                transition={{ duration: 0.2, ease: "easeOut" }}
+                initial={{ y: 4, scale: 0.995, opacity: 0 }}
+                animate={{ y: 0, scale: 1, opacity: 1 }}
+                transition={springs.smooth}
               >
                 <Container class="w-full h-full">
                   {viewMode.eq("editor").branch(
@@ -555,10 +569,7 @@ export default function EditorWorkspacePage() {
                           onAction={actions.onEditorAction}
                           highlight="md"
                           highlightTheme={hlTheme}
-                          font={geistMono}
-                          size={15}
-                          padding={20}
-                          height="fill"
+                          style={{ fontFamily: geistMono, fontSize: 15, padding: 20, height: "100%" }}
                           placeholder="Start writing in distraction-free Markdown..."
                         />
                       </Container>
@@ -567,7 +578,7 @@ export default function EditorWorkspacePage() {
                       <ScrollArea class="w-full h-full">
                         <Container class="w-full justify-center bg-white dark:bg-[#121315]">
                           <Container class="w-full max-w-3xl px-8 pt-6 pb-14 bg-white dark:bg-[#121315]">
-                            <Markdown items={model.preview} size={16} />
+                            <Markdown items={model.preview} style={{ fontSize: 16 }} />
                           </Container>
                         </Container>
                       </ScrollArea>,
@@ -575,11 +586,9 @@ export default function EditorWorkspacePage() {
                         axis="vertical"
                         ratio={0.5}
                         spacing={12}
-                        width="fill"
-                        height="fill"
+                        class="w-full h-full"
                         panes={[
                           {
-                            title: "Write · Markdown Source",
                             content: (
                               <Container class="w-full h-full p-3 bg-white dark:bg-[#121315]">
                                 <TextEditor
@@ -587,21 +596,17 @@ export default function EditorWorkspacePage() {
                                   onAction={actions.onEditorAction}
                                   highlight="md"
                                   highlightTheme={hlTheme}
-                                  font={geistMono}
-                                  size={14}
-                                  padding={14}
-                                  height="fill"
+                                  style={{ fontFamily: geistMono, fontSize: 14, padding: 14, height: "100%" }}
                                   placeholder="Write Markdown..."
                                 />
                               </Container>
                             ),
                           },
                           {
-                            title: "Typora Live Preview",
                             content: (
                               <Container class="w-full h-full px-6 py-4 bg-white dark:bg-[#121315]">
                                 <ScrollArea class="w-full h-full">
-                                  <Markdown items={model.preview} size={15} />
+                                  <Markdown items={model.preview} style={{ fontSize: 15 }} />
                                 </ScrollArea>
                               </Container>
                             ),
@@ -620,7 +625,7 @@ export default function EditorWorkspacePage() {
                 {model.save_has_error.branch(
                   <Container class="px-3 py-1 rounded-full bg-[#e12330]/10 border border-[#e12330]/25">
                     <Text
-                      font={geist}
+                      style={{ fontFamily: geist }}
                       class="text-[11px] font-medium text-[#e12330] dark:text-[#f14348]"
                     >
                       {model.save_error}
@@ -630,7 +635,7 @@ export default function EditorWorkspacePage() {
                 {hasSaveMsg.branch(
                   <Container class="px-3 py-1 rounded-full bg-[#27a453]/10 border border-[#27a453]/22">
                     <Text
-                      font={geist}
+                      style={{ fontFamily: geist }}
                       class="text-[11px] font-medium text-[#27a453] dark:text-[#45b164]"
                     >
                       {model.save_data}
@@ -643,7 +648,7 @@ export default function EditorWorkspacePage() {
                 <Container class={`px-3.5 py-1.5 ${GLASS_CAPSULE_CLS}`}>
                   <Row class="gap-2.5 items-center">
                     <Text
-                      font={geistMono}
+                      style={{ fontFamily: geistMono }}
                       class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
                     >
                       {model.stats_text()}
@@ -652,7 +657,7 @@ export default function EditorWorkspacePage() {
                       |
                     </Text>
                     <Text
-                      font={geistMono}
+                      style={{ fontFamily: geistMono }}
                       class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
                     >
                       UTF-8
@@ -721,7 +726,7 @@ export default function EditorWorkspacePage() {
             value={draftFileName}
             onChange={setDraftFileName}
             placeholder="notes.md"
-            font={geistMono}
+            style={{ fontFamily: geistMono }}
           />
         </Column>
       </Dialog>

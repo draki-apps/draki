@@ -1,5 +1,4 @@
 import { getActiveLocalStateCollector } from "../context.ts";
-import { normalizeExplicitAlignment, normalizeExplicitLength } from "../desugar.ts";
 import { createLoopItemProxy, extractBinding } from "../proxy.ts";
 import {
   StaticEvalError,
@@ -11,6 +10,42 @@ import {
 } from "../types.ts";
 import type { ChildNodeValidator, ValidationContext } from "./prop_helpers.ts";
 import { describeInvalidValue, isRawHNode } from "./source_guard.ts";
+
+function normalizeTableLength(
+  value: unknown,
+  prop: string,
+): Extract<IrValue, { kind: "length" }> {
+  if (value === "fill") return { kind: "length", mode: "fill" };
+  if (value === "shrink" || value === "auto") return { kind: "length", mode: "shrink" };
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return { kind: "length", mode: "fixed", value };
+  }
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "portion" in value &&
+    typeof (value as { portion: unknown }).portion === "number"
+  ) {
+    const p = (value as { portion: number }).portion;
+    if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+      return { kind: "length", mode: "portion", value: p };
+    }
+  }
+  throw new StaticEvalError(
+    `Invalid length value for <Table ${prop}={...}>; expected "fill" | "shrink" | number | { portion }.`,
+    { tag: "Table", prop },
+  );
+}
+
+function normalizeTableAlignment(value: unknown, prop: string): Alignment {
+  if (value === "start" || value === "left" || value === "top") return "start";
+  if (value === "center") return "center";
+  if (value === "end" || value === "right" || value === "bottom") return "end";
+  throw new StaticEvalError(
+    `Invalid alignment value for <Table ${prop}={...}>; expected "start" | "center" | "end".`,
+    { tag: "Table", prop },
+  );
+}
 
 /**
  * Compile `<Table rows={...} columns={[...]} />` into a pure-data `IrTableSpec`.
@@ -79,15 +114,13 @@ export function lowerTableSpec(
     }
 
     if (c.width !== undefined) {
-      irCol.width = normalizeExplicitLength(c.width, "Table", `columns[${idx}].width`);
+      irCol.width = normalizeTableLength(c.width, `columns[${idx}].width`);
     }
     if (c.alignX !== undefined) {
-      irCol.align_x = normalizeExplicitAlignment(c.alignX, "Table", `columns[${idx}].alignX`)
-        .value as Alignment;
+      irCol.align_x = normalizeTableAlignment(c.alignX, `columns[${idx}].alignX`);
     }
     if (c.alignY !== undefined) {
-      irCol.align_y = normalizeExplicitAlignment(c.alignY, "Table", `columns[${idx}].alignY`)
-        .value as Alignment;
+      irCol.align_y = normalizeTableAlignment(c.alignY, `columns[${idx}].alignY`);
     }
     return irCol;
   });

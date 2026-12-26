@@ -4,20 +4,20 @@
 use std::sync::{Arc, Mutex};
 
 pub use draki_runtime::{
-    AppCommand, AppHandle, AppLifecycle, BootContext, DrakiPlugin, DummySystemEventListener,
-    EngineKind, HostWindowConfig, PluginError, PluginEvent, SystemEvent, SystemEventListener,
-    TargetPlatform, WindowCommand, WindowHandleRef,
+    AppCommand, AppHandle, AppLifecycle, BootContext, CommandReceiver, DrakiPlugin,
+    DummySystemEventListener, EngineKind, HostWindowConfig, PluginError, PluginEvent, SystemEvent,
+    SystemEventListener, TargetPlatform, WindowCommand, WindowHandleRef,
 };
 
 /// Mutable host window state tracked alongside an Iced application to support idempotent
 /// window commands (`SetTitle`, `SetDecorations`) and one-shot `on_window_ready` delivery.
 #[derive(Debug, Clone)]
 pub struct IcedWindowState {
-    pub title_override: Option<String>,
-    pub decorations_enabled: bool,
+    title_override: Option<String>,
+    decorations_enabled: bool,
     #[cfg(feature = "host")]
-    pub primary_window: Option<iced::window::Id>,
-    pub window_ready_notified: bool,
+    primary_window: Option<iced::window::Id>,
+    window_ready_notified: bool,
 }
 
 impl IcedWindowState {
@@ -30,6 +30,42 @@ impl IcedWindowState {
             primary_window: None,
             window_ready_notified: false,
         }
+    }
+
+    /// Returns the explicit window title override, if set.
+    pub fn title_override(&self) -> Option<&str> {
+        self.title_override.as_deref()
+    }
+
+    /// Returns whether window decorations are currently enabled.
+    pub fn decorations_enabled(&self) -> bool {
+        self.decorations_enabled
+    }
+
+    /// Returns the tracked primary window identifier, if a window has opened.
+    #[cfg(feature = "host")]
+    pub fn primary_window(&self) -> Option<iced::window::Id> {
+        self.primary_window
+    }
+
+    /// Returns whether `on_window_ready` has already been dispatched.
+    pub fn window_ready_notified(&self) -> bool {
+        self.window_ready_notified
+    }
+
+    /// Records the primary Iced window identifier.
+    #[cfg(feature = "host")]
+    pub fn set_primary_window(&mut self, id: iced::window::Id) {
+        self.primary_window = Some(id);
+    }
+
+    /// Marks `on_window_ready` as notified and returns `true` only on the first call.
+    pub fn mark_window_ready(&mut self) -> bool {
+        if self.window_ready_notified {
+            return false;
+        }
+        self.window_ready_notified = true;
+        true
     }
 
     /// Applies an explicit title override and returns whether the title changed.
@@ -59,12 +95,18 @@ pub fn window_settings_from_host(config: &HostWindowConfig) -> iced::window::Set
         min_size: config.min_size.map(|(w, h)| iced::Size::new(w, h)),
         decorations: config.decorations,
         resizable: config.resizable,
-        transparent: config.transparent_titlebar || config.blurred_background,
+        transparent: config.blurred_background,
         blur: config.blurred_background,
         level: if config.always_on_top {
             iced::window::Level::AlwaysOnTop
         } else {
             iced::window::Level::Normal
+        },
+        #[cfg(target_os = "macos")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            title_hidden: config.transparent_titlebar,
+            titlebar_transparent: config.transparent_titlebar,
+            fullsize_content_view: config.transparent_titlebar,
         },
         ..Default::default()
     }
@@ -206,8 +248,13 @@ pub fn notify_window_ready_task<M: Send + Clone + 'static>(
         let raw_disp = win.display_handle().ok().map(|h| h.as_raw());
         let win_id = format!("{id:?}");
         let handle_ref = WindowHandleRef::new(&win_id, raw_win, raw_disp);
-        let mut guard = lifecycle.lock().expect("iced lifecycle mutex poisoned");
-        let _ = guard.notify_window_ready(&handle_ref);
+        let res = {
+            let mut guard = lifecycle.lock().expect("iced lifecycle mutex poisoned");
+            guard.notify_window_ready(&handle_ref)
+        };
+        if let Err(err) = res {
+            eprintln!("draki iced on_window_ready failed: {err}");
+        }
     })
     .map(move |()| done.clone())
 }
@@ -237,8 +284,11 @@ impl IcedLifecycleHost {
             .handle()
     }
 
-    pub fn shared_lifecycle(&self) -> Arc<Mutex<AppLifecycle>> {
-        Arc::clone(&self.lifecycle)
+    pub fn command_receiver(&self) -> CommandReceiver {
+        self.lifecycle
+            .lock()
+            .expect("iced lifecycle mutex poisoned")
+            .command_receiver()
     }
 
     pub fn window_config(&self) -> &HostWindowConfig {
@@ -300,6 +350,21 @@ impl IcedLifecycleHost {
     ) -> iced::Subscription<M> {
         command_subscription(&self.lifecycle, map)
     }
+
+    /// Records `id` as the primary window and, on the first call, dispatches
+    /// [`AppLifecycle::notify_window_ready`] with the native window handle.
+    #[cfg(feature = "host")]
+    pub fn notify_window_ready_task<M: Send + Clone + 'static>(
+        &mut self,
+        id: iced::window::Id,
+        done: M,
+    ) -> iced::Task<M> {
+        self.window_state.set_primary_window(id);
+        if !self.window_state.mark_window_ready() {
+            return iced::Task::none();
+        }
+        notify_window_ready_task(id, Arc::clone(&self.lifecycle), done)
+    }
 }
 
 impl Drop for IcedLifecycleHost {
@@ -310,6 +375,8 @@ impl Drop for IcedLifecycleHost {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use draki_runtime::{Location, ThemeMessage, ThemeMode};
 
@@ -327,33 +394,68 @@ mod tests {
     #[cfg(feature = "host")]
     #[test]
     fn maps_host_window_config_to_iced_window_settings() {
-        let cfg = HostWindowConfig {
+        let defaults = window_settings_from_host(&HostWindowConfig::default());
+        assert_eq!(defaults.size, iced::Size::new(1280.0, 820.0));
+        assert_eq!(defaults.min_size, None);
+        assert!(defaults.decorations);
+        assert!(defaults.resizable);
+        assert!(!defaults.transparent);
+        assert!(!defaults.blur);
+        assert_eq!(defaults.level, iced::window::Level::Normal);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!defaults.platform_specific.title_hidden);
+            assert!(!defaults.platform_specific.titlebar_transparent);
+            assert!(!defaults.platform_specific.fullsize_content_view);
+        }
+
+        // transparent_titlebar=true without blur enables macOS frameless titlebar while keeping opaque rendering.
+        let titlebar_only = window_settings_from_host(&HostWindowConfig {
+            transparent_titlebar: true,
+            blurred_background: false,
+            ..Default::default()
+        });
+        assert!(!titlebar_only.transparent);
+        assert!(!titlebar_only.blur);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(titlebar_only.platform_specific.title_hidden);
+            assert!(titlebar_only.platform_specific.titlebar_transparent);
+            assert!(titlebar_only.platform_specific.fullsize_content_view);
+        }
+
+        // blurred_background=true without transparent_titlebar enables transparent + blur only.
+        let blur_only = window_settings_from_host(&HostWindowConfig {
             title: Some("Draki Studio".to_string()),
             width: 1440.0,
             height: 900.0,
             min_size: Some((800.0, 600.0)),
             decorations: false,
-            transparent_titlebar: true,
+            transparent_titlebar: false,
             blurred_background: true,
             resizable: false,
             always_on_top: true,
-        };
-
-        let settings = window_settings_from_host(&cfg);
-        assert_eq!(settings.size, iced::Size::new(1440.0, 900.0));
-        assert_eq!(settings.min_size, Some(iced::Size::new(800.0, 600.0)));
-        assert!(!settings.decorations);
-        assert!(!settings.resizable);
-        assert!(settings.transparent);
-        assert!(settings.blur);
-        assert_eq!(settings.level, iced::window::Level::AlwaysOnTop);
+        });
+        assert_eq!(blur_only.size, iced::Size::new(1440.0, 900.0));
+        assert_eq!(blur_only.min_size, Some(iced::Size::new(800.0, 600.0)));
+        assert!(!blur_only.decorations);
+        assert!(!blur_only.resizable);
+        assert!(blur_only.transparent);
+        assert!(blur_only.blur);
+        assert_eq!(blur_only.level, iced::window::Level::AlwaysOnTop);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!blur_only.platform_specific.title_hidden);
+            assert!(!blur_only.platform_specific.titlebar_transparent);
+            assert!(!blur_only.platform_specific.fullsize_content_view);
+        }
     }
 
     #[test]
-    fn host_bridges_bounded_commands_tracks_window_state_and_shuts_down_on_drop() {
+    fn host_bridges_bounded_commands_tracks_window_state_and_shuts_down_once() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let shutdown_ran = Arc::new(Mutex::new(false));
-        let shutdown_flag = Arc::clone(&shutdown_ran);
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_counter = Arc::clone(&shutdown_count);
 
         {
             let mut lc = AppLifecycle::with_target_and_capacity(
@@ -361,41 +463,43 @@ mod tests {
                 "dev.draki.iced",
                 EngineKind::Iced,
                 TargetPlatform::current(),
-                4,
+                3,
             );
             lc.add_listener(Arc::new(EventRecorder(Arc::clone(&events))));
             lc.on_shutdown(move |_ctx| {
-                *shutdown_flag.lock().expect("flag mutex poisoned") = true;
+                shutdown_counter.fetch_add(1, Ordering::SeqCst);
             });
 
             let cfg = HostWindowConfig {
-                title: Some("Initial".to_string()),
+                title: None,
                 decorations: true,
                 ..Default::default()
             };
             let mut host = IcedLifecycleHost::new(lc, cfg);
             host.boot().unwrap();
 
-            // Window state updates are idempotent for title & decorations.
+            assert_eq!(host.window_state().title_override(), None);
+            assert!(host.window_state().decorations_enabled());
+            assert!(!host.window_state().window_ready_notified());
+            assert!(host.window_state_mut().mark_window_ready());
+            assert!(!host.window_state_mut().mark_window_ready());
+            assert!(host.window_state().window_ready_notified());
             assert!(host.window_state_mut().set_title("Updated".to_string()));
             assert!(!host.window_state_mut().set_title("Updated".to_string()));
             assert!(!host.window_state_mut().apply_decorations(true));
             assert!(host.window_state_mut().apply_decorations(false));
             assert!(!host.window_state_mut().apply_decorations(false));
 
-            // Commands enqueued through AppHandle flow FIFO through the lifecycle receiver.
+            // Bounded queue preserves FIFO order and rejects overflow at capacity 3.
             let handle = host.handle();
             handle.navigate("/settings?tab=general").unwrap();
             handle.set_theme(ThemeMessage::Toggle).unwrap();
             handle
                 .emit_plugin_event("opener", "open_url", "https://draki.dev")
                 .unwrap();
+            assert!(matches!(handle.exit(), Err(PluginError::CommandQueueFull)));
 
-            let rx = host
-                .shared_lifecycle()
-                .lock()
-                .expect("iced lifecycle mutex poisoned")
-                .command_receiver();
+            let rx = host.command_receiver();
             assert_eq!(
                 rx.try_recv().unwrap(),
                 AppCommand::Navigate(Location::parse("/settings?tab=general"))
@@ -408,15 +512,60 @@ mod tests {
                 rx.try_recv().unwrap(),
                 AppCommand::Plugin(PluginEvent::new("opener", "open_url", "https://draki.dev"))
             );
+            assert_eq!(
+                rx.try_recv(),
+                Err(draki_runtime::CommandTryRecvError::Empty)
+            );
 
             host.dispatch_event(&SystemEvent::ThemeChanged(ThemeMode::Light));
+            // Explicit shutdown + Drop must run shutdown hooks exactly once.
+            host.shutdown();
         }
 
-        assert!(*shutdown_ran.lock().expect("flag mutex poisoned"));
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 1);
         let recorded = events.lock().expect("event recorder mutex poisoned");
-        assert!(recorded.contains(&SystemEvent::Booted));
-        assert!(recorded.contains(&SystemEvent::ThemeChanged(ThemeMode::Light)));
-        assert!(recorded.contains(&SystemEvent::ShuttingDown));
+        assert_eq!(
+            *recorded,
+            vec![
+                SystemEvent::Booted,
+                SystemEvent::ThemeChanged(ThemeMode::Light),
+                SystemEvent::ShuttingDown,
+            ]
+        );
+    }
+
+    #[test]
+    fn host_propagates_boot_failure_and_skips_shutdown_when_unbooted() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_counter = Arc::clone(&shutdown_count);
+
+        {
+            let mut lc = AppLifecycle::new("FailApp", "dev.draki.fail", EngineKind::Iced);
+            lc.add_listener(Arc::new(EventRecorder(Arc::clone(&events))));
+            lc.on_boot(|_ctx| {
+                Err(PluginError::InitFailed {
+                    plugin: "test-hook",
+                    message: "boom".to_string(),
+                })
+            });
+            lc.on_shutdown(move |_ctx| {
+                shutdown_counter.fetch_add(1, Ordering::SeqCst);
+            });
+
+            let host = IcedLifecycleHost::new(lc, HostWindowConfig::default());
+            let err = host.boot().expect_err("boot failure must propagate");
+            assert!(matches!(
+                err,
+                PluginError::InitFailed {
+                    plugin: "test-hook",
+                    ref message,
+                } if message == "boom"
+            ));
+        }
+
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 0);
+        assert!(events.lock().expect("event recorder mutex poisoned").is_empty());
     }
 
     #[cfg(feature = "host")]
@@ -431,20 +580,39 @@ mod tests {
         let mut host = IcedLifecycleHost::new(lc, cfg);
         let _task: iced::Task<()> =
             host.handle_window_command(WindowCommand::SetTitle("Renamed".to_string()), None);
-        assert_eq!(
-            host.window_state().title_override.as_deref(),
-            Some("Renamed")
-        );
+        assert_eq!(host.window_state().title_override(), Some("Renamed"));
 
         let _task: iced::Task<()> =
             host.handle_window_command(WindowCommand::SetDecorations(false), None);
-        assert!(!host.window_state().decorations_enabled);
+        assert!(!host.window_state().decorations_enabled());
+
+        let _task: iced::Task<()> =
+            host.handle_window_command(WindowCommand::SetDecorations(false), None);
+        assert!(!host.window_state().decorations_enabled());
+
+        let _task: iced::Task<()> =
+            host.handle_window_command(WindowCommand::SetDecorations(true), None);
+        assert!(host.window_state().decorations_enabled());
     }
 
     #[cfg(feature = "host")]
     #[test]
-    fn command_stream_yields_enqueued_host_commands_in_order() {
+    fn command_stream_maps_commands_hashes_by_mapper_and_terminates_on_drop() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
         use iced::futures::StreamExt as _;
+
+        #[derive(Debug, PartialEq)]
+        enum Msg {
+            Primary(AppCommand),
+            Secondary(AppCommand),
+        }
+
+        fn hash_key<M: 'static>(key: &CommandSubKey<M>) -> u64 {
+            let mut h = DefaultHasher::new();
+            key.hash(&mut h);
+            h.finish()
+        }
 
         let lc = AppLifecycle::with_target_and_capacity(
             "StreamApp",
@@ -459,29 +627,41 @@ mod tests {
         handle.window(WindowCommand::Focus).unwrap();
         handle.exit().unwrap();
 
-        let shared = host.shared_lifecycle();
-        let key = CommandSubKey {
-            id: Arc::as_ptr(&shared) as usize,
-            lifecycle: shared,
-            map: |cmd| cmd,
+        let key_primary = CommandSubKey {
+            id: Arc::as_ptr(&host.lifecycle) as usize,
+            lifecycle: Arc::clone(&host.lifecycle),
+            map: Msg::Primary,
         };
-        let stream = command_stream(&key);
-        iced::futures::pin_mut!(stream);
+        let key_primary_same = CommandSubKey {
+            id: Arc::as_ptr(&host.lifecycle) as usize,
+            lifecycle: Arc::clone(&host.lifecycle),
+            map: Msg::Primary,
+        };
+        let key_secondary = CommandSubKey {
+            id: Arc::as_ptr(&host.lifecycle) as usize,
+            lifecycle: Arc::clone(&host.lifecycle),
+            map: Msg::Secondary,
+        };
+        assert_eq!(hash_key(&key_primary), hash_key(&key_primary_same));
+        assert_ne!(hash_key(&key_primary), hash_key(&key_secondary));
 
-        let received = iced::futures::executor::block_on(async {
-            let mut out = Vec::new();
-            for _ in 0..3 {
-                out.push(stream.next().await.expect("expected command from stream"));
-            }
-            out
-        });
+        let stream = command_stream(&key_primary);
+        // Drop all sender owners before draining so stream must yield None after buffered items.
+        drop(key_primary);
+        drop(key_primary_same);
+        drop(key_secondary);
+        drop(handle);
+        drop(host);
+
+        iced::futures::pin_mut!(stream);
+        let received: Vec<Msg> = iced::futures::executor::block_on(stream.collect());
 
         assert_eq!(
             received,
             vec![
-                AppCommand::Navigate(Location::parse("/projects")),
-                AppCommand::Window(WindowCommand::Focus),
-                AppCommand::Exit,
+                Msg::Primary(AppCommand::Navigate(Location::parse("/projects"))),
+                Msg::Primary(AppCommand::Window(WindowCommand::Focus)),
+                Msg::Primary(AppCommand::Exit),
             ]
         );
     }

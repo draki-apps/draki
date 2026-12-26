@@ -1,0 +1,475 @@
+//! Exact analytical damped harmonic spring and exponential inertia decay solvers.
+//!
+//! Solving the ODE `m * x'' + c * x' + k * (x - target) = 0` in closed form guarantees:
+//! - Unconditional numerical stability for any frame delta `dt` (no step explosion on frame hitch).
+//! - Exact continuous velocity preservation across mid-flight target interruptions.
+//! - O(1) cost per channel per frame.
+
+use std::f32::consts::TAU;
+
+use crate::pose::{MotionPose, MotionVelocity};
+
+/// Maximum single-step delta (seconds) to avoid extreme jumps after system sleep/suspend.
+const MAX_STEP_DT: f32 = 0.25;
+
+/// Settling tolerances for a single animated channel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelTolerance {
+    pub pos_eps: f32,
+    pub vel_eps: f32,
+}
+
+impl ChannelTolerance {
+    pub const fn new(pos_eps: f32, vel_eps: f32) -> Self {
+        Self { pos_eps, vel_eps }
+    }
+}
+
+/// Physical parameters for a damped harmonic spring (`m * x'' + c * x' + k * x = 0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpringParams {
+    pub stiffness: f32,
+    pub damping: f32,
+    pub mass: f32,
+    /// Settling threshold for pixel/degree channels (`x`, `y`, `rotate`, `width`, `height`).
+    pub rest_delta: f32,
+    /// Settling threshold for channel velocities (units/sec).
+    pub rest_speed: f32,
+}
+
+impl Default for SpringParams {
+    fn default() -> Self {
+        Self::SNAPPY
+    }
+}
+
+impl SpringParams {
+    /// Crisp, critically-damped spring tuned for macOS/iOS 26 sidebars & panels (no jitter).
+    pub const SIDEBAR: Self = Self::new(380.0, 36.0, 1.0);
+    /// Responsive spring for interactive controls (buttons, pills, hover/tap).
+    pub const SNAPPY: Self = Self::new(420.0, 32.0, 1.0);
+    /// Smooth modal/sheet entrance spring with minimal overshoot.
+    pub const SMOOTH: Self = Self::new(300.0, 30.0, 1.0);
+    /// Expressive bouncy spring for playful micro-interactions.
+    pub const BOUNCY: Self = Self::new(320.0, 18.0, 1.0);
+
+    pub const fn new(stiffness: f32, damping: f32, mass: f32) -> Self {
+        Self {
+            stiffness,
+            damping,
+            mass,
+            rest_delta: 0.08,
+            rest_speed: 0.4,
+        }
+    }
+
+    /// Advances a single scalar channel from `(pos, vel)` toward `target` over `dt` seconds,
+    /// returning `(next_pos, next_vel, settled)`.
+    pub fn step_scalar(
+        self,
+        pos: f32,
+        target: f32,
+        vel: f32,
+        dt: f32,
+        tol: ChannelTolerance,
+    ) -> (f32, f32, bool) {
+        let dt = dt.clamp(0.0, MAX_STEP_DT);
+        let x0 = pos - target;
+        if x0.abs() <= tol.pos_eps && vel.abs() <= tol.vel_eps {
+            return (target, 0.0, true);
+        }
+        if dt <= 0.0 {
+            return (pos, vel, false);
+        }
+
+        let k = self.stiffness.max(1e-3);
+        let c = self.damping.max(1e-3);
+        let m = self.mass.max(1e-3);
+
+        let w0 = (k / m).sqrt();
+        let zeta = c / (2.0 * (k * m).sqrt());
+
+        let (x, v) = if (zeta - 1.0).abs() < 1e-4 {
+            // Critically damped: x(t) = e^(-w0*t) * (A + B*t)
+            let a = x0;
+            let b = vel + w0 * x0;
+            let exp = (-w0 * dt).exp();
+            let x = exp * (a + b * dt);
+            let v = exp * (b - w0 * (a + b * dt));
+            (x, v)
+        } else if zeta < 1.0 {
+            // Underdamped: oscillatory decay
+            let wd = w0 * (1.0 - zeta * zeta).sqrt();
+            let a = x0;
+            let b = (vel + zeta * w0 * x0) / wd;
+            let exp = (-zeta * w0 * dt).exp();
+            let (sin, cos) = (wd * dt).sin_cos();
+            let x = exp * (a * cos + b * sin);
+            let v = exp * ((-zeta * w0 * a + wd * b) * cos + (-zeta * w0 * b - wd * a) * sin);
+            (x, v)
+        } else {
+            // Overdamped: two real exponential roots
+            let gamma = w0 * (zeta * zeta - 1.0).sqrt();
+            let r1 = -w0 * zeta + gamma;
+            let r2 = -w0 * zeta - gamma;
+            let denom = r1 - r2;
+            let c1 = (vel - r2 * x0) / denom;
+            let c2 = (r1 * x0 - vel) / denom;
+            let e1 = (r1 * dt).exp();
+            let e2 = (r2 * dt).exp();
+            let x = c1 * e1 + c2 * e2;
+            let v = c1 * r1 * e1 + c2 * r2 * e2;
+            (x, v)
+        };
+
+        if x.abs() <= tol.pos_eps && v.abs() <= tol.vel_eps {
+            (target, 0.0, true)
+        } else {
+            (target + x, v, false)
+        }
+    }
+
+    /// Evaluates the closed-form pose at absolute `elapsed` seconds starting from `from` with
+    /// initial velocity `0` (used for deterministic DevTools scrub previews).
+    pub fn evaluate_pose_at(self, from: MotionPose, to: MotionPose, elapsed: f32) -> (MotionPose, bool) {
+        let t = elapsed.max(0.0);
+        // Split long scrub durations into chunks <= MAX_STEP_DT so large scrub values stay exact.
+        let mut pose = from;
+        let mut vel = MotionVelocity::ZERO;
+        let mut remaining = t;
+        let mut settled = false;
+        while remaining > 0.0 {
+            let chunk = remaining.min(MAX_STEP_DT);
+            let (next_pose, next_vel, done) = self.step_pose(pose, to, vel, chunk);
+            pose = next_pose;
+            vel = next_vel;
+            settled = done;
+            if done {
+                break;
+            }
+            remaining -= chunk;
+        }
+        if t == 0.0 {
+            settled = from.approx_eq(to);
+        }
+        (pose, settled)
+    }
+
+    /// Advances all channels of `current` toward `target`, preserving per-channel velocities.
+    /// Returns `(next_pose, next_velocity, all_settled)`.
+    pub fn step_pose(
+        self,
+        current: MotionPose,
+        target: MotionPose,
+        vel: MotionVelocity,
+        dt: f32,
+    ) -> (MotionPose, MotionVelocity, bool) {
+        let px_tol = ChannelTolerance::new(self.rest_delta, self.rest_speed);
+        let unit_tol = ChannelTolerance::new(
+            (self.rest_delta * 0.005).min(0.001),
+            (self.rest_speed * 0.01).min(0.01),
+        );
+
+        let (x, vx, sx) = self.step_scalar(current.x, target.x, vel.x, dt, px_tol);
+        let (y, vy, sy) = self.step_scalar(current.y, target.y, vel.y, dt, px_tol);
+        let (scale_x, vsx, ssx) =
+            self.step_scalar(current.scale_x, target.scale_x, vel.scale_x, dt, unit_tol);
+        let (scale_y, vsy, ssy) =
+            self.step_scalar(current.scale_y, target.scale_y, vel.scale_y, dt, unit_tol);
+        let (rotate, vr, sr) =
+            self.step_scalar(current.rotate, target.rotate, vel.rotate, dt, px_tol);
+        let (opacity, vop, sop) =
+            self.step_scalar(current.opacity, target.opacity, vel.opacity, dt, unit_tol);
+
+        let (width, vw, sw) = match (current.width, target.width) {
+            (Some(cw), Some(tw)) => {
+                let (nw, nvw, done) = self.step_scalar(cw, tw, vel.width, dt, px_tol);
+                (Some(nw.max(0.0)), nvw, done)
+            }
+            (_, t_opt) => (t_opt.map(|v| v.max(0.0)), 0.0, true),
+        };
+
+        let (height, vh, sh) = match (current.height, target.height) {
+            (Some(ch), Some(th)) => {
+                let (nh, nvh, done) = self.step_scalar(ch, th, vel.height, dt, px_tol);
+                (Some(nh.max(0.0)), nvh, done)
+            }
+            (_, t_opt) => (t_opt.map(|v| v.max(0.0)), 0.0, true),
+        };
+
+        let next_pose = MotionPose {
+            x,
+            y,
+            scale_x: scale_x.max(0.001),
+            scale_y: scale_y.max(0.001),
+            rotate,
+            opacity: opacity.clamp(0.0, 1.0),
+            width,
+            height,
+        };
+        let next_vel = MotionVelocity {
+            x: vx,
+            y: vy,
+            scale_x: vsx,
+            scale_y: vsy,
+            rotate: vr,
+            opacity: vop,
+            width: vw,
+            height: vh,
+        };
+        let settled = sx && sy && ssx && ssy && sr && sop && sw && sh;
+        (next_pose, next_vel, settled)
+    }
+}
+
+/// Converts perceptual Apple/SwiftUI spring parameters (`bounce` in `-1.0..=1.0`,
+/// `visual_duration` in seconds) into exact physical [`SpringParams`].
+///
+/// - `bounce == 0.0`: critically damped (no overshoot, silky stop)
+/// - `bounce > 0.0`: underdamped (playful overshoot)
+/// - `bounce < 0.0`: overdamped (extra smooth/heavy)
+pub fn spring_from_bounce(bounce: f32, visual_duration: f32) -> SpringParams {
+    let duration = visual_duration.clamp(0.05, 5.0);
+    let bounce = bounce.clamp(-0.95, 0.95);
+    let mass = 1.0_f32;
+    let stiffness = (TAU / duration).powi(2) * mass;
+    let damping_ratio = if bounce >= 0.0 {
+        1.0 - bounce
+    } else {
+        1.0 / (1.0 + bounce)
+    };
+    let damping = 2.0 * damping_ratio * (stiffness * mass).sqrt();
+    SpringParams::new(stiffness, damping, mass)
+}
+
+/// Exponential inertial decay parameters for gesture momentum coasting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecayParams {
+    /// Time constant in seconds (higher = glides further). Typical value: `0.325`.
+    pub time_constant: f32,
+    /// Speed threshold below which motion snaps to rest.
+    pub rest_speed: f32,
+}
+
+impl Default for DecayParams {
+    fn default() -> Self {
+        Self {
+            time_constant: 0.325,
+            rest_speed: 1.0,
+        }
+    }
+}
+
+impl DecayParams {
+    /// Advances a scalar value under pure exponential friction (`v(t) = v0 * e^(-t / tau)`).
+    pub fn step_scalar(self, pos: f32, vel: f32, dt: f32) -> (f32, f32, bool) {
+        let dt = dt.clamp(0.0, MAX_STEP_DT);
+        let tau = self.time_constant.max(1e-3);
+        if vel.abs() <= self.rest_speed {
+            return (pos, 0.0, true);
+        }
+        let decay = (-dt / tau).exp();
+        let next_pos = pos + vel * tau * (1.0 - decay);
+        let next_vel = vel * decay;
+        if next_vel.abs() <= self.rest_speed {
+            (next_pos, 0.0, true)
+        } else {
+            (next_pos, next_vel, false)
+        }
+    }
+
+    /// Computes the exact resting target position for initial `(pos, vel)`.
+    pub fn projected_target(self, pos: f32, vel: f32) -> f32 {
+        pos + vel * self.time_constant.max(1e-3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn underdamped_spring_overshoots_and_settles() {
+        let spring = SpringParams::new(260.0, 12.0, 1.0);
+        let mut pos = 0.0;
+        let mut vel = 0.0;
+        let mut max_pos = 0.0_f32;
+        let mut settled = false;
+        let tol = ChannelTolerance::new(0.05, 0.2);
+        for _ in 0..300 {
+            let (np, nv, done) = spring.step_scalar(pos, 100.0, vel, 1.0 / 60.0, tol);
+            pos = np;
+            vel = nv;
+            max_pos = max_pos.max(pos);
+            if done {
+                settled = true;
+                break;
+            }
+        }
+        assert!(max_pos > 105.0, "expected underdamped overshoot, got max={max_pos}");
+        assert!(settled);
+        assert_eq!(pos, 100.0);
+    }
+
+    #[test]
+    fn critically_damped_spring_reaches_target_without_overshoot() {
+        let spring = spring_from_bounce(0.0, 0.35);
+        let mut pos = 48.0;
+        let mut vel = 0.0;
+        let mut settled = false;
+        let tol = ChannelTolerance::new(0.05, 0.2);
+        for _ in 0..240 {
+            let (np, nv, done) = spring.step_scalar(pos, 224.0, vel, 1.0 / 120.0, tol);
+            assert!(
+                np <= 224.05,
+                "critically damped sidebar spring must not overshoot: {np}"
+            );
+            pos = np;
+            vel = nv;
+            if done {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(pos, 224.0);
+    }
+
+    #[test]
+    fn mid_flight_retarget_preserves_momentum_smoothly() {
+        let spring = SpringParams::SIDEBAR;
+        let mut pose = MotionPose {
+            width: Some(48.0),
+            ..MotionPose::IDENTITY
+        };
+        let open = MotionPose {
+            width: Some(224.0),
+            ..MotionPose::IDENTITY
+        };
+        let closed = pose;
+        let mut vel = MotionVelocity::ZERO;
+
+        // Advance 6 frames toward open -> positive outward velocity.
+        for _ in 0..6 {
+            let (np, nv, _) = spring.step_pose(pose, open, vel, 1.0 / 60.0);
+            pose = np;
+            vel = nv;
+        }
+        let mid_w = pose.width.unwrap();
+        assert!(mid_w > 60.0 && mid_w < 200.0);
+        assert!(vel.width > 100.0, "expected positive opening velocity, got {}", vel.width);
+
+        // Retarget immediately back to closed: on the very first 1ms step, inertia carries
+        // slightly forward before smoothly turning around (proving velocity preservation!).
+        let (first_back, vel_after, _) = spring.step_pose(pose, closed, vel, 0.004);
+        assert!(
+            first_back.width.unwrap() > mid_w,
+            "momentum must carry through turn-around instead of snapping velocity to 0"
+        );
+        assert!(vel_after.width < vel.width, "spring force must decelerate immediately");
+
+        // Continues cleanly to closed target.
+        let mut p = first_back;
+        let mut v = vel_after;
+        let mut settled = false;
+        for _ in 0..240 {
+            let (np, nv, done) = spring.step_pose(p, closed, v, 1.0 / 60.0);
+            p = np;
+            v = nv;
+            if done {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(p.width, Some(48.0));
+    }
+
+    #[test]
+    fn overdamped_spring_and_decay_are_stable_even_on_huge_dt() {
+        let over = spring_from_bounce(-0.5, 0.4);
+        let tol = ChannelTolerance::new(0.05, 0.2);
+
+        // Non-positive dt makes zero progress and remains unsettled.
+        assert_eq!(over.step_scalar(0.0, 200.0, 0.0, 0.0, tol), (0.0, 0.0, false));
+        assert_eq!(over.step_scalar(0.0, 200.0, 0.0, -0.5, tol), (0.0, 0.0, false));
+
+        // Huge dt clamps to MAX_STEP_DT and advances monotonically toward target without overshoot.
+        let (p_clamped, v_clamped, _) = over.step_scalar(0.0, 200.0, 0.0, 10.0, tol);
+        let (p_max, v_max, _) = over.step_scalar(0.0, 200.0, 0.0, MAX_STEP_DT, tol);
+        assert!((p_clamped - p_max).abs() < 1e-5 && (v_clamped - v_max).abs() < 1e-5);
+        assert!(p_clamped > 10.0 && p_clamped <= 200.0 && v_clamped > 0.0);
+
+        // Stepping overdamped spring converges monotonically without overshoot.
+        let mut pos = 0.0;
+        let mut vel = 0.0;
+        let mut settled = false;
+        for _ in 0..400 {
+            let (np, nv, done) = over.step_scalar(pos, 200.0, vel, 1.0 / 60.0, tol);
+            assert!(
+                np >= pos - 1e-4 && np <= 200.0 + 1e-4,
+                "non-monotonic overdamped step: {pos} -> {np}"
+            );
+            pos = np;
+            vel = nv;
+            if done {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled && pos == 200.0);
+
+        // Decay matches exact closed-form exponential friction and clamps huge dt.
+        let decay = DecayParams::default();
+        let dt = 0.1_f32;
+        let expected_decay = (-dt / decay.time_constant).exp();
+        let (dp, dv, done) = decay.step_scalar(10.0, 400.0, dt);
+        assert!(!done);
+        assert!((dv - 400.0 * expected_decay).abs() < 1e-3);
+        assert!((dp - (10.0 + 400.0 * decay.time_constant * (1.0 - expected_decay))).abs() < 1e-3);
+
+        let (hp, hv, _) = decay.step_scalar(10.0, 400.0, 10.0);
+        let (mp, mv, _) = decay.step_scalar(10.0, 400.0, MAX_STEP_DT);
+        assert!((hp - mp).abs() < 1e-5 && (hv - mv).abs() < 1e-5);
+
+        let projected = decay.projected_target(10.0, 400.0);
+        let (mut dpos, mut dvel, mut dsettled) = (10.0, 400.0, false);
+        for _ in 0..300 {
+            let (np, nv, done) = decay.step_scalar(dpos, dvel, 1.0 / 60.0);
+            dpos = np;
+            dvel = nv;
+            if done {
+                dsettled = true;
+                break;
+            }
+        }
+        assert!(dsettled && dvel == 0.0);
+        assert!((dpos - projected).abs() <= decay.rest_speed * decay.time_constant + 0.5);
+    }
+
+    #[test]
+    fn evaluate_pose_at_handles_zero_elapsed_and_multi_chunk_scrub() {
+        let spring = SpringParams::SIDEBAR;
+        let from = MotionPose {
+            width: Some(48.0),
+            opacity: 0.0,
+            ..MotionPose::IDENTITY
+        };
+        let to = MotionPose {
+            width: Some(224.0),
+            opacity: 1.0,
+            ..MotionPose::IDENTITY
+        };
+
+        let (p0, done0) = spring.evaluate_pose_at(from, to, 0.0);
+        assert!(!done0 && p0.approx_eq(from));
+        let (_, same_done) = spring.evaluate_pose_at(to, to, 0.0);
+        assert!(same_done);
+
+        let (p_mid, done_mid) = spring.evaluate_pose_at(from, to, 0.08);
+        assert!(!done_mid && p_mid.width.unwrap() > 60.0 && p_mid.width.unwrap() < 220.0);
+
+        let (p_end, done_end) = spring.evaluate_pose_at(from, to, 2.0);
+        assert!(done_end && p_end.approx_eq(to));
+    }
+}

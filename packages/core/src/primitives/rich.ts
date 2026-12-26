@@ -1,15 +1,12 @@
-import type { FontRef } from "../fonts.ts";
 import type { ImageRef } from "../images.ts";
 import { jsx } from "../jsx-runtime.ts";
 import type { BoolInput, ListInput, StrInput } from "../ops.ts";
 import { Show, definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
+import type { DrakiStyleObject } from "../style/plugin.ts";
 import type {
   Alignment,
   DrakiChild,
-  FontStyle,
-  FontWeight,
   LengthInput,
-  PaddingInput,
   RawFragment,
   RawHNode,
 } from "../types.ts";
@@ -22,7 +19,6 @@ export interface TooltipProps extends BaseStyleSugarProps {
   content: StrInput | RawHNode | RawFragment;
   position?: TooltipPosition;
   gap?: number;
-  padding?: PaddingInput;
   /** Hover delay in milliseconds before showing the tooltip. */
   delay?: number;
   snap?: boolean;
@@ -40,10 +36,7 @@ export interface ImageProps extends BaseStyleSugarProps {
   src?: string | ImageRef;
   /** Runtime target image handle bound from Rust state. */
   handle?: unknown;
-  width?: LengthInput;
-  height?: LengthInput;
   contentFit?: ContentFit;
-  opacity?: number;
   scale?: number;
 }
 
@@ -68,15 +61,71 @@ export interface MarkdownProps extends BaseStyleSugarProps {
   items?: unknown;
   /** Optional handler receiving clicked link URI (`String`). */
   onLinkClick?: EventHandler;
-  /** Base paragraph text size in pixels (headings scale automatically). */
-  size?: number;
-  textSize?: number;
 }
 
 export const Markdown = definePrimitive<MarkdownProps>({
   tag: "Markdown",
   allowedProps: new Set(["content", "items", "on_link_click", "size"]),
   allowWidgetChild: false,
+});
+
+export interface SpanProps extends BaseStyleSugarProps {
+  /** Internal route path (e.g. `"/docs"`) or external URL (e.g. `"https://..."`). */
+  href?: string;
+  onClick?: EventHandler;
+  onPress?: EventHandler;
+}
+
+/** Styled inline text run nested inside `<RichText>`. */
+export const Span = definePrimitive<SpanProps>({
+  tag: "Span",
+  allowedProps: new Set([
+    "size",
+    "weight",
+    "font_family",
+    "font_style",
+    "color",
+    "bg",
+    "padding",
+    "radius",
+    "border_color",
+    "border_width",
+    "underline",
+    "strikethrough",
+    "href",
+    "on_press",
+  ]),
+  allowStateChild: true,
+  allowWidgetChild: true,
+});
+
+export interface RichTextProps extends BaseStyleSugarProps {
+  /** Optional handler receiving clicked `<Span href="...">` strings (`String`). */
+  onLinkClick?: EventHandler;
+}
+
+/**
+ * Cross-engine rich inline text primitive (`iced::widget::rich_text` / GPUI `StyledText` & `InteractiveText`).
+ * Supports arbitrary mixing of plain text, dynamic bindings, and nested `<Span>` runs with automatic wrapping.
+ */
+export const RichText = definePrimitive<RichTextProps>({
+  tag: "RichText",
+  allowedProps: new Set([
+    "size",
+    "line_height",
+    "wrapping",
+    "weight",
+    "font_family",
+    "font_style",
+    "color",
+    "width",
+    "height",
+    "align_x",
+    "align_y",
+    "on_link_click",
+  ]),
+  allowStateChild: true,
+  allowWidgetChild: true,
 });
 
 export type CursorInteraction =
@@ -101,7 +150,6 @@ export interface MouseAreaProps extends BaseStyleSugarProps {
   onMiddlePress?: EventHandler;
   onEnter?: EventHandler;
   onExit?: EventHandler;
-  cursor?: CursorInteraction;
 }
 
 export const MouseArea = definePrimitive<MouseAreaProps>({
@@ -149,13 +197,6 @@ export interface TextEditorProps extends BaseStyleSugarProps {
   /** Optional boolean `useUiState(false)` binding set to `true` on every edit. */
   dirtyFlag?: BoolInput;
   placeholder?: StrInput;
-  height?: LengthInput;
-  padding?: PaddingInput;
-  size?: number;
-  font?: FontRef | string;
-  fontFamily?: FontRef | string;
-  fontStyle?: FontStyle;
-  weight?: FontWeight;
 }
 
 export const TextEditor = definePrimitive<TextEditorProps>({
@@ -192,8 +233,6 @@ export interface ComboBoxProps extends BaseStyleSugarProps {
   onChange?: EventHandler;
   /** Optional handler receiving typed filter text `String`. */
   onQueryChange?: EventHandler;
-  width?: LengthInput;
-  padding?: PaddingInput;
 }
 
 export const ComboBox = definePrimitive<ComboBoxProps>({
@@ -223,8 +262,6 @@ export interface TableColumnDef<TRow = any> {
 export interface TableProps<TRow = any> extends BaseStyleSugarProps {
   rows: ListInput<TRow>;
   columns: readonly TableColumnDef<TRow>[];
-  width?: LengthInput;
-  padding?: PaddingInput;
   paddingX?: number;
   paddingY?: number;
   separator?: number;
@@ -257,8 +294,6 @@ export interface PaneGridProps extends BaseStyleSugarProps {
   axis?: "horizontal" | "vertical";
   ratio?: number;
   spacing?: number;
-  width?: LengthInput;
-  height?: LengthInput;
   /** Optional manual pane state binding (omit for zero-page.rs auto-managed panes). */
   state?: unknown;
   onResize?: EventHandler;
@@ -278,6 +313,7 @@ export const PaneGrid = definePrimitive<PaneGridProps>({
     "on_resize",
     "on_drag",
   ]),
+  semanticProps: new Set(["spacing"]),
   allowWidgetChild: false,
 });
 
@@ -286,6 +322,8 @@ export interface ModalProps {
   onClose?: EventHandler;
   backdropClass?: string;
   cardClass?: string;
+  backdropStyle?: DrakiStyleObject;
+  cardStyle?: DrakiStyleObject;
   children?: DrakiChild;
 }
 
@@ -298,12 +336,22 @@ export function Modal({
   onClose,
   backdropClass = "w-full h-full bg-black/60 justify-center content-center p-6",
   cardClass = "w-full max-w-md p-6 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-2xl",
+  backdropStyle,
+  cardStyle,
   children,
 }: ModalProps): RawHNode {
   const card = jsx(Opaque, {
-    children: jsx(Container, { class: cardClass, children }),
+    children: jsx(Container, {
+      ...(cardClass ? { class: cardClass } : {}),
+      ...(cardStyle ? { style: cardStyle } : {}),
+      children,
+    }),
   });
-  const backdrop = jsx(Container, { class: backdropClass, children: card });
+  const backdrop = jsx(Container, {
+    ...(backdropClass ? { class: backdropClass } : {}),
+    ...(backdropStyle ? { style: backdropStyle } : {}),
+    children: card,
+  });
   const interactiveBackdrop = onClose
     ? jsx(MouseArea, { onClick: onClose, children: backdrop })
     : backdrop;

@@ -33,6 +33,9 @@ impl FileFilter {
         if name.is_empty() {
             return Err(DialogError::EmptyFilterName);
         }
+        if name.contains('\0') {
+            return Err(DialogError::InvalidFilterName { name });
+        }
         if self.extensions.is_empty() {
             return Err(DialogError::EmptyFilterExtensions { filter: name });
         }
@@ -47,6 +50,7 @@ impl FileFilter {
                 || stripped.contains('/')
                 || stripped.contains('\\')
                 || stripped.contains('*')
+                || stripped.contains('\0')
                 || stripped.chars().any(char::is_whitespace)
             {
                 return Err(DialogError::InvalidExtension {
@@ -79,8 +83,6 @@ pub struct FileDialogOptions {
     pub file_name: Option<String>,
     #[serde(default)]
     pub filters: Vec<FileFilter>,
-    #[serde(default)]
-    pub multiple: bool,
 }
 
 impl FileDialogOptions {
@@ -118,11 +120,6 @@ impl FileDialogOptions {
         Ok(self)
     }
 
-    pub fn multiple(mut self, multiple: bool) -> Self {
-        self.multiple = multiple;
-        self
-    }
-
     /// Returns a validated clone with every filter normalized.
     pub fn validated(&self) -> Result<Self, DialogError> {
         let mut filters = Vec::with_capacity(self.filters.len());
@@ -134,7 +131,6 @@ impl FileDialogOptions {
             directory: self.directory.clone(),
             file_name: self.file_name.clone(),
             filters,
-            multiple: self.multiple,
         })
     }
 }

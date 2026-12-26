@@ -1,215 +1,105 @@
-//! Self-driven Iced 0.14 `advanced::Widget` wrapper for `<Motion>` transforms.
+//! Thin Iced 0.14 `advanced::Widget` adapter powered by the engine-agnostic
+//! [`draki_motion`] physics & animation kernel.
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DrakiMotionPose {
-    pub x: f32,
-    pub y: f32,
-    pub scale: f32,
-}
+pub use draki_motion::{
+    DecayParams, LINEAR_CURVE, LayoutDelta, LayoutRect, LayoutTracker, MotionConfig,
+    MotionController, MotionPhase, MotionPose, MotionVelocity, SharedLayoutRegistry, SpringParams,
+    TransitionDriver, evaluate_cubic_bezier, sample_curve, sample_track, spring_from_bounce,
+};
 
-impl DrakiMotionPose {
-    pub fn approx_eq(self, other: Self) -> bool {
-        (self.x - other.x).abs() < 1e-4
-            && (self.y - other.y).abs() < 1e-4
-            && (self.scale - other.scale).abs() < 1e-4
+/// Backwards-compatible alias for [`MotionPose`].
+pub type DrakiMotionPose = MotionPose;
+/// Backwards-compatible alias for [`MotionConfig`].
+pub type DrakiMotionConfig = MotionConfig;
+
+/// Converts a [`MotionPose`] + optional FLIP [`LayoutDelta`] into an Iced 2D affine transformation
+/// centered on `bounds`.
+pub fn pose_to_transform(
+    pose: MotionPose,
+    flip: LayoutDelta,
+    bounds: iced::Rectangle,
+) -> iced::Transformation {
+    let cx = bounds.x + bounds.width * 0.5;
+    let cy = bounds.y + bounds.height * 0.5;
+    let tx = pose.x + flip.dx;
+    let ty = pose.y + flip.dy;
+    // Iced 0.14 `Transformation` exposes translate + uniform scale; use geometric mean when x/y differ.
+    let raw_scale = ((pose.scale_x * flip.scale_x).max(0.001)
+        * (pose.scale_y * flip.scale_y).max(0.001))
+    .sqrt();
+
+    let mut t = iced::Transformation::translate(cx + tx, cy + ty);
+    if (raw_scale - 1.0).abs() > 1e-4 {
+        t = t * iced::Transformation::scale(raw_scale);
     }
-
-    pub fn is_identity(self) -> bool {
-        self.x.abs() < 1e-4 && self.y.abs() < 1e-4 && (self.scale - 1.0).abs() < 1e-4
-    }
-
-    pub fn lerp(self, other: Self, t: f32) -> Self {
-        Self {
-            x: self.x + (other.x - self.x) * t,
-            y: self.y + (other.y - self.y) * t,
-            scale: self.scale + (other.scale - self.scale) * t,
-        }
-    }
-
-    pub fn to_transform(self, bounds: iced::Rectangle) -> iced::Transformation {
-        let cx = bounds.x + bounds.width * 0.5;
-        let cy = bounds.y + bounds.height * 0.5;
-        let s = self.scale.max(0.001);
-        iced::Transformation::translate(cx + self.x, cy + self.y)
-            * iced::Transformation::scale(s)
-            * iced::Transformation::translate(-cx, -cy)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct DrakiMotionConfig {
-    pub initial: DrakiMotionPose,
-    pub animate: DrakiMotionPose,
-    pub while_hover: Option<DrakiMotionPose>,
-    pub while_tap: Option<DrakiMotionPose>,
-    pub duration: f32,
-    pub delay: f32,
-    pub repeat: i32,
-    pub reverse: bool,
-    pub curve: &'static [f32; 65],
-    pub keyframes: Option<&'static [DrakiMotionPose; 65]>,
-}
-
-pub fn sample_curve(curve: &[f32; 65], t: f32) -> f32 {
-    let clamped = t.clamp(0.0, 1.0);
-    let scaled = clamped * 64.0;
-    let idx = (scaled as usize).min(63);
-    let frac = scaled - idx as f32;
-    curve[idx] + (curve[idx + 1] - curve[idx]) * frac
-}
-
-pub fn sample_track(track: &[DrakiMotionPose; 65], t: f32) -> DrakiMotionPose {
-    let clamped = t.clamp(0.0, 1.0);
-    let scaled = clamped * 64.0;
-    let idx = (scaled as usize).min(63);
-    let frac = scaled - idx as f32;
-    track[idx].lerp(track[idx + 1], frac)
+    t * iced::Transformation::translate(-cx, -cy)
 }
 
 #[derive(Debug, Clone)]
 pub struct DrakiMotionState {
-    from: DrakiMotionPose,
-    to: DrakiMotionPose,
-    current: DrakiMotionPose,
-    started_at: Option<iced::time::Instant>,
-    delay: f32,
-    hovered: bool,
-    pressed: bool,
-    active_when: bool,
-    animating: bool,
-    interactive_override: bool,
-    use_keyframes: bool,
+    controller: MotionController,
+    last_tick: Option<iced::time::Instant>,
 }
 
 impl DrakiMotionState {
-    fn new(config: DrakiMotionConfig, active_when: bool) -> Self {
-        let target = if active_when {
-            config.animate
-        } else {
-            config.initial
-        };
-        let use_keyframes = config.keyframes.is_some() && active_when;
-        let animating = !config.initial.approx_eq(target) || config.repeat != 0 || use_keyframes;
+    fn new(config: MotionConfig, active_when: bool) -> Self {
         Self {
-            from: config.initial,
-            to: target,
-            current: config.initial,
-            started_at: None,
-            delay: config.delay,
-            hovered: false,
-            pressed: false,
-            active_when,
-            animating,
-            interactive_override: false,
-            use_keyframes,
+            controller: MotionController::new(config, active_when),
+            last_tick: None,
         }
     }
 
-    fn retarget(&mut self, config: DrakiMotionConfig, now: iced::time::Instant) -> bool {
-        let base_target = if self.active_when {
-            config.animate
-        } else {
-            config.initial
-        };
-        let interactive_target = self
-            .pressed
-            .then_some(config.while_tap)
-            .flatten()
-            .or_else(|| self.hovered.then_some(config.while_hover).flatten());
-        let (next_target, is_interactive) = match interactive_target {
-            Some(target) => (target, true),
-            None => (base_target, false),
-        };
+    fn tick(&mut self, config: MotionConfig, now: iced::time::Instant) -> (bool, bool) {
+        let prev_pose = self.controller.current_pose();
+        let prev_mounted = self.controller.is_mounted(config);
 
-        self.interactive_override = is_interactive;
-        if is_interactive {
-            self.use_keyframes = false;
-        }
-        if !self.to.approx_eq(next_target) {
-            self.from = self.current;
-            self.to = next_target;
-            self.started_at = Some(now);
-            self.delay = 0.0;
-            self.animating = true;
-            true
-        } else {
-            false
-        }
+        let dt = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.0);
+        let still_running = self.controller.tick(config, dt);
+        self.last_tick = if still_running { Some(now) } else { None };
+
+        let next_pose = self.controller.current_pose();
+        let next_mounted = self.controller.is_mounted(config);
+        let layout_changed =
+            prev_pose.layout_size_changed(next_pose) || prev_mounted != next_mounted;
+        (still_running, layout_changed)
     }
 
-    fn sample_pose(&self, config: DrakiMotionConfig, dir_t: f32) -> DrakiMotionPose {
-        if self.use_keyframes
-            && !self.interactive_override
-            && let Some(track) = config.keyframes
-        {
-            return sample_track(track, dir_t);
+    fn sync_retarget(
+        &mut self,
+        changed: bool,
+        config: MotionConfig,
+        now: iced::time::Instant,
+    ) -> (bool, bool) {
+        if !changed {
+            return (false, false);
         }
-        let eased = sample_curve(config.curve, dir_t);
-        self.from.lerp(self.to, eased)
-    }
-
-    fn tick(&mut self, config: DrakiMotionConfig, now: iced::time::Instant) -> bool {
-        if !self.animating {
-            return false;
+        if self.controller.is_animating() && self.last_tick.is_none() {
+            self.last_tick = Some(now);
         }
-        let started = *self.started_at.get_or_insert(now);
-        let elapsed = now.saturating_duration_since(started).as_secs_f32();
-        if elapsed < self.delay {
-            return true;
-        }
-        let active_t = (elapsed - self.delay) / config.duration.max(0.001);
-        let effective_repeat = if self.interactive_override {
-            0
-        } else {
-            config.repeat
-        };
-
-        if effective_repeat < 0 {
-            let cycle = active_t.floor() as u64;
-            let frac = active_t.fract();
-            let dir_t = if config.reverse && cycle % 2 == 1 {
-                1.0 - frac
-            } else {
-                frac
-            };
-            self.current = self.sample_pose(config, dir_t);
-            return true;
-        }
-
-        let total_cycles = (effective_repeat as f32) + 1.0;
-        if active_t >= total_cycles {
-            let final_t = if config.reverse && (effective_repeat % 2 == 1) {
-                0.0
-            } else {
-                1.0
-            };
-            self.current = self.sample_pose(config, final_t);
-            self.animating = false;
-            return false;
-        }
-
-        let cycle = active_t.floor() as i32;
-        let frac = active_t.fract();
-        let dir_t = if config.reverse && cycle % 2 == 1 {
-            1.0 - frac
-        } else {
-            frac
-        };
-        self.current = self.sample_pose(config, dir_t);
-        true
+        let needs_layout = config.initial.has_layout_size()
+            || config.animate.has_layout_size()
+            || config.exit.is_some_and(MotionPose::has_layout_size)
+            || config.unmount_on_exit;
+        (true, needs_layout)
     }
 }
 
+/// Self-driven Iced 0.14 motion wrapper supporting real-time velocity-preserving springs,
+/// animated layout width/height with clipping, rotation, opacity fade, FLIP layout tracking,
+/// hover/tap gestures, and exit unmounting.
 pub struct DrakiMotion<'a, Message> {
     child: iced::Element<'a, Message>,
-    config: DrakiMotionConfig,
+    config: MotionConfig,
     active_when: bool,
 }
 
 impl<'a, Message> DrakiMotion<'a, Message> {
     pub fn new(
         child: impl Into<iced::Element<'a, Message>>,
-        config: DrakiMotionConfig,
+        config: MotionConfig,
         active_when: bool,
     ) -> Self {
         Self {
@@ -218,17 +108,65 @@ impl<'a, Message> DrakiMotion<'a, Message> {
             active_when,
         }
     }
+
+    fn animates_width(&self) -> bool {
+        self.config.initial.width.is_some()
+            || self.config.animate.width.is_some()
+            || self.config.exit.is_some_and(|e| e.width.is_some())
+    }
+
+    fn animates_height(&self) -> bool {
+        self.config.initial.height.is_some()
+            || self.config.animate.height.is_some()
+            || self.config.exit.is_some_and(|e| e.height.is_some())
+    }
+}
+
+fn wrap_child_layout(
+    child_node: iced::advanced::layout::Node,
+    pose: MotionPose,
+    limits: &iced::advanced::layout::Limits,
+) -> iced::advanced::layout::Node {
+    let max = limits.max();
+    let cs = child_node.size();
+    let final_w = pose
+        .width
+        .map(|w| w.max(0.0))
+        .unwrap_or_else(|| cs.width.min(max.width));
+    let final_h = pose
+        .height
+        .map(|h| h.max(0.0))
+        .unwrap_or_else(|| cs.height.min(max.height));
+
+    // Always wrap `child_node` in a dedicated parent `Node` so `operate`, `update`, `draw`,
+    // `mouse_interaction`, and `overlay` consistently receive `self.child`'s layout from
+    // `layout.children().next()` instead of accidentally descending into a grandchild.
+    iced::advanced::layout::Node::with_children(iced::Size::new(final_w, final_h), vec![child_node])
 }
 
 impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
     for DrakiMotion<'_, Message>
 {
     fn size(&self) -> iced::Size<iced::Length> {
-        self.child.as_widget().size()
+        let mut child_size = self.child.as_widget().size();
+        if self.animates_width() {
+            child_size.width = iced::Length::Shrink;
+        }
+        if self.animates_height() {
+            child_size.height = iced::Length::Shrink;
+        }
+        child_size
     }
 
     fn size_hint(&self) -> iced::Size<iced::Length> {
-        self.child.as_widget().size_hint()
+        let mut hint = self.child.as_widget().size_hint();
+        if self.animates_width() {
+            hint.width = iced::Length::Shrink;
+        }
+        if self.animates_height() {
+            hint.height = iced::Length::Shrink;
+        }
+        hint
     }
 
     fn tag(&self) -> iced::advanced::widget::tree::Tag {
@@ -256,9 +194,56 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         renderer: &iced::Renderer,
         limits: &iced::advanced::layout::Limits,
     ) -> iced::advanced::layout::Node {
-        self.child
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        let state = tree.state.downcast_mut::<DrakiMotionState>();
+        state.controller.set_active_when(self.config, self.active_when);
+        if !state.controller.is_mounted(self.config) {
+            return iced::advanced::layout::Node::new(iced::Size::ZERO);
+        }
+
+        let pose = state.controller.current_pose();
+        let child_declared = self.child.as_widget().size();
+
+        let mut child_limits = *limits;
+        if let Some(w) = pose.width {
+            let clamped_w = w.max(0.0);
+            if matches!(child_declared.width, iced::Length::Fill | iced::Length::FillPortion(_)) {
+                child_limits = child_limits.width(iced::Length::Fixed(clamped_w));
+            }
+        }
+        if let iced::Length::Fixed(fixed_w) = child_declared.width
+            && fixed_w > child_limits.max().width
+        {
+            let max = child_limits.max();
+            child_limits = iced::advanced::layout::Limits::new(
+                child_limits.min(),
+                iced::Size::new(fixed_w, max.height),
+            );
+        }
+        if let Some(h) = pose.height {
+            let clamped_h = h.max(0.0);
+            if matches!(
+                child_declared.height,
+                iced::Length::Fill | iced::Length::FillPortion(_)
+            ) {
+                child_limits = child_limits.height(iced::Length::Fixed(clamped_h));
+            }
+        }
+        if let iced::Length::Fixed(fixed_h) = child_declared.height
+            && fixed_h > child_limits.max().height
+        {
+            let max = child_limits.max();
+            child_limits = iced::advanced::layout::Limits::new(
+                child_limits.min(),
+                iced::Size::new(max.width, fixed_h),
+            );
+        }
+
+        let child_node =
+            self.child
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &child_limits);
+
+        wrap_child_layout(child_node, pose, limits)
     }
 
     fn operate(
@@ -268,9 +253,14 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         renderer: &iced::Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
+        let state = tree.state.downcast_ref::<DrakiMotionState>();
+        if !state.controller.is_mounted(self.config) {
+            return;
+        }
+        let child_layout = layout.children().next().unwrap_or(layout);
         self.child
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+            .operate(&mut tree.children[0], child_layout, renderer, operation);
     }
 
     fn update(
@@ -286,75 +276,103 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
     ) {
         let state = tree.state.downcast_mut::<DrakiMotionState>();
         let bounds = layout.bounds();
+        let now = match event {
+            iced::Event::Window(iced::window::Event::RedrawRequested(t)) => *t,
+            _ => iced::time::Instant::now(),
+        };
 
-        if state.active_when != self.active_when {
-            state.active_when = self.active_when;
-            if state.retarget(self.config, iced::time::Instant::now()) {
+        if self.config.layout || self.config.layout_id.is_some() {
+            let rect = LayoutRect::new(bounds.x, bounds.y, bounds.width, bounds.height);
+            if state.controller.observe_layout(self.config, rect) {
+                if state.last_tick.is_none() {
+                    state.last_tick = Some(now);
+                }
                 shell.request_redraw();
             }
         }
 
+        let when_changed = state.controller.set_active_when(self.config, self.active_when);
+        let (redraw_when, relayout_when) = state.sync_retarget(when_changed, self.config, now);
+        if redraw_when {
+            shell.request_redraw();
+        }
+        if relayout_when {
+            shell.invalidate_layout();
+        }
+
         match event {
-            iced::Event::Window(iced::window::Event::RedrawRequested(now)) => {
-                if state.tick(self.config, *now) {
+            iced::Event::Window(iced::window::Event::RedrawRequested(redraw_now)) => {
+                let (still_running, layout_changed) = state.tick(self.config, *redraw_now);
+                if layout_changed {
+                    shell.invalidate_layout();
+                }
+                if still_running || layout_changed {
                     shell.request_redraw();
                 }
             }
-            iced::Event::Mouse(mouse_event) => {
+            iced::Event::Mouse(mouse_event) if state.controller.is_interactive() => {
                 let mut changed = false;
                 match mouse_event {
                     iced::mouse::Event::CursorMoved { .. } => {
-                        let is_over = cursor.is_over(bounds);
-                        if state.hovered != is_over {
-                            state.hovered = is_over;
-                            changed = true;
-                        }
+                        changed = state
+                            .controller
+                            .set_hovered(self.config, cursor.is_over(bounds));
                     }
-                    iced::mouse::Event::CursorLeft if state.hovered || state.pressed => {
-                        state.hovered = false;
-                        state.pressed = false;
-                        changed = true;
+                    iced::mouse::Event::CursorLeft => {
+                        changed = state.controller.clear_pointer(self.config);
                     }
                     iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)
-                        if cursor.is_over(bounds) && !state.pressed =>
+                        if cursor.is_over(bounds) =>
                     {
-                        state.pressed = true;
-                        changed = true;
+                        changed = state.controller.set_pressed(self.config, true);
                     }
-                    iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)
-                        if state.pressed =>
-                    {
-                        state.pressed = false;
-                        changed = true;
+                    iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left) => {
+                        changed = state.controller.set_pressed(self.config, false);
                     }
                     _ => {}
                 }
-                if changed && state.retarget(self.config, iced::time::Instant::now()) {
+                let (redraw, relayout) = state.sync_retarget(changed, self.config, now);
+                if redraw {
                     shell.request_redraw();
+                }
+                if relayout {
+                    shell.invalidate_layout();
                 }
             }
             _ => {}
         }
 
-        let pose = state.current;
-        if pose.is_identity() {
+        if !state.controller.is_mounted(self.config) || !state.controller.is_interactive() {
+            return;
+        }
+
+        let pose = state.controller.current_pose();
+        let flip = state.controller.layout_delta();
+        let child_layout = layout.children().next().unwrap_or(layout);
+        let clipped_vp = if self.config.should_clip() {
+            viewport.intersection(&bounds).unwrap_or(iced::Rectangle::with_size(iced::Size::ZERO))
+        } else {
+            *viewport
+        };
+
+        if pose.is_transform_identity() && flip.is_identity() {
             self.child.as_widget_mut().update(
                 &mut tree.children[0],
                 event,
-                layout,
+                child_layout,
                 cursor,
                 renderer,
                 clipboard,
                 shell,
-                viewport,
+                &clipped_vp,
             );
         } else {
-            let inv = pose.to_transform(bounds).inverse();
-            let child_viewport = *viewport * inv;
+            let inv = pose_to_transform(pose, flip, bounds).inverse();
+            let child_viewport = clipped_vp * inv;
             self.child.as_widget_mut().update(
                 &mut tree.children[0],
                 event,
-                layout,
+                child_layout,
                 cursor * inv,
                 renderer,
                 clipboard,
@@ -373,21 +391,30 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         renderer: &iced::Renderer,
     ) -> iced::mouse::Interaction {
         let state = tree.state.downcast_ref::<DrakiMotionState>();
-        let pose = state.current;
-        if pose.is_identity() {
+        if !state.controller.is_mounted(self.config) || !state.controller.is_interactive() {
+            return iced::mouse::Interaction::None;
+        }
+        let bounds = layout.bounds();
+        if self.config.should_clip() && !cursor.is_over(bounds) {
+            return iced::mouse::Interaction::None;
+        }
+        let pose = state.controller.current_pose();
+        let flip = state.controller.layout_delta();
+        let child_layout = layout.children().next().unwrap_or(layout);
+        if pose.is_transform_identity() && flip.is_identity() {
             self.child.as_widget().mouse_interaction(
                 &tree.children[0],
-                layout,
+                child_layout,
                 cursor,
                 viewport,
                 renderer,
             )
         } else {
-            let inv = pose.to_transform(layout.bounds()).inverse();
+            let inv = pose_to_transform(pose, flip, bounds).inverse();
             let child_viewport = *viewport * inv;
             self.child.as_widget().mouse_interaction(
                 &tree.children[0],
-                layout,
+                child_layout,
                 cursor * inv,
                 &child_viewport,
                 renderer,
@@ -406,33 +433,61 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         viewport: &iced::Rectangle,
     ) {
         let state = tree.state.downcast_ref::<DrakiMotionState>();
-        let pose = state.current;
-        if pose.is_identity() {
-            self.child.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                style,
-                layout,
-                cursor,
-                viewport,
-            );
+        if !state.controller.is_mounted(self.config) {
             return;
         }
-        let transform = pose.to_transform(layout.bounds());
-        let inv = transform.inverse();
-        let child_viewport = *viewport * inv;
-        iced::advanced::Renderer::with_transformation(renderer, transform, |renderer| {
-            self.child.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                style,
-                layout,
-                cursor * inv,
-                &child_viewport,
-            );
-        });
+
+        let pose = state.controller.current_pose();
+        if pose.is_collapsed_or_hidden() {
+            return;
+        }
+
+        let bounds = layout.bounds();
+        let child_layout = layout.children().next().unwrap_or(layout);
+        let flip = state.controller.layout_delta();
+        let mut effective_style = *style;
+        if pose.opacity < 0.999 {
+            effective_style.text_color.a *= pose.opacity;
+        }
+
+        let draw_inner = |renderer: &mut iced::Renderer, active_viewport: &iced::Rectangle| {
+            if pose.is_transform_identity() && flip.is_identity() {
+                self.child.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    &effective_style,
+                    child_layout,
+                    cursor,
+                    active_viewport,
+                );
+            } else {
+                let transform = pose_to_transform(pose, flip, bounds);
+                let inv = transform.inverse();
+                let child_viewport = *active_viewport * inv;
+                iced::advanced::Renderer::with_transformation(renderer, transform, |renderer| {
+                    self.child.as_widget().draw(
+                        &tree.children[0],
+                        renderer,
+                        theme,
+                        &effective_style,
+                        child_layout,
+                        cursor * inv,
+                        &child_viewport,
+                    );
+                });
+            }
+        };
+
+        if self.config.should_clip() {
+            if let Some(clipped) = viewport.intersection(&bounds) {
+                iced::advanced::Renderer::with_layer(renderer, clipped, |renderer| {
+                    draw_inner(renderer, &clipped);
+                });
+            }
+        } else {
+            draw_inner(renderer, viewport);
+        }
     }
 
     fn overlay<'a>(
@@ -444,12 +499,18 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'a, Message, iced::Theme, iced::Renderer>> {
         let state = tree.state.downcast_ref::<DrakiMotionState>();
+        if !state.controller.is_mounted(self.config) || !state.controller.is_interactive() {
+            return None;
+        }
+        let pose = state.controller.current_pose();
+        let flip = state.controller.layout_delta();
+        let child_layout = layout.children().next().unwrap_or(layout);
         self.child.as_widget_mut().overlay(
             &mut tree.children[0],
-            layout,
+            child_layout,
             renderer,
             viewport,
-            translation + iced::Vector::new(state.current.x, state.current.y),
+            translation + iced::Vector::new(pose.x + flip.dx, pose.y + flip.dy),
         )
     }
 }
@@ -465,127 +526,145 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    const LINEAR_CURVE: [f32; 65] = {
-        let mut arr = [0.0; 65];
-        let mut i = 0;
-        while i < 65 {
-            arr[i] = i as f32 / 64.0;
-            i += 1;
-        }
-        arr
-    };
+    #[test]
+    fn pose_to_transform_scales_around_bounds_center_combines_flip_and_stays_invertible() {
+        let bounds =
+            iced::Rectangle::new(iced::Point::new(100.0, 50.0), iced::Size::new(200.0, 100.0));
+        let center = iced::Point::new(200.0, 100.0);
+
+        let pose = MotionPose {
+            x: 10.0,
+            y: -5.0,
+            scale_x: 1.0,
+            scale_y: 4.0, // geometric mean = 2.0
+            ..MotionPose::IDENTITY
+        };
+        let flip = LayoutDelta {
+            dx: -4.0,
+            dy: 8.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        };
+        let t = pose_to_transform(pose, flip, bounds);
+
+        let mapped_center = center * t;
+        assert!((mapped_center.x - (center.x + 6.0)).abs() < 1e-3);
+        assert!((mapped_center.y - (center.y + 3.0)).abs() < 1e-3);
+
+        let corner = iced::Point::new(100.0, 50.0) * t;
+        assert!((corner.x - (center.x + 6.0 - 200.0)).abs() < 1e-3);
+        assert!((corner.y - (center.y + 3.0 - 100.0)).abs() < 1e-3);
+
+        let degenerate = MotionPose {
+            scale_x: 0.0,
+            scale_y: 0.0,
+            ..MotionPose::IDENTITY
+        };
+        let t_deg = pose_to_transform(degenerate, LayoutDelta::IDENTITY, bounds);
+        let roundtrip = (center * t_deg) * t_deg.inverse();
+        assert!(roundtrip.x.is_finite() && roundtrip.y.is_finite());
+    }
 
     #[test]
-    fn pose_lerp_and_curve_sampling() {
-        let a = DrakiMotionPose {
-            x: 0.0,
-            y: 10.0,
-            scale: 1.0,
+    fn motion_state_reports_layout_changed_when_unmount_on_exit_finishes() {
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        let cfg = MotionConfig {
+            initial: MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            exit: Some(MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            }),
+            driver: TransitionDriver::Tween {
+                duration: 0.1,
+                curve: &LINEAR_CURVE,
+            },
+            unmount_on_exit: true,
+            ..MotionConfig::default()
         };
-        let b = DrakiMotionPose {
-            x: 20.0,
-            y: 0.0,
-            scale: 1.5,
-        };
-        let mid = a.lerp(b, 0.5);
-        assert!(mid.approx_eq(DrakiMotionPose {
-            x: 10.0,
-            y: 5.0,
-            scale: 1.25,
-        }));
-        assert!(DrakiMotionPose {
-            x: 0.0,
-            y: 0.0,
-            scale: 1.0,
-        }
-        .is_identity());
-        assert!((sample_curve(&LINEAR_CURVE, -0.5) - 0.0).abs() < 1e-4);
-        assert!((sample_curve(&LINEAR_CURVE, 0.25) - 0.25).abs() < 1e-4);
-        assert!((sample_curve(&LINEAR_CURVE, 1.5) - 1.0).abs() < 1e-4);
+        let t0 = iced::time::Instant::now();
+        let mut state = DrakiMotionState::new(cfg, true);
+        assert_eq!(state.sync_retarget(false, cfg, t0), (false, false));
 
-        let track = [b; 65];
-        assert!(sample_track(&track, 0.5).approx_eq(b));
+        let _ = state.tick(cfg, t0);
+        let (running, _) = state.tick(cfg, t0 + Duration::from_millis(150));
+        assert!(!running && state.controller.is_mounted(cfg));
+
+        let changed = state.controller.set_active_when(cfg, false);
+        assert_eq!(state.sync_retarget(changed, cfg, t0), (true, true));
+        let (running_exit, layout_changed) = state.tick(cfg, t0 + Duration::from_millis(150));
+        assert!(!running_exit);
+        assert!(layout_changed);
+        assert!(!state.controller.is_mounted(cfg));
     }
 
     #[test]
     fn motion_state_ticks_delay_repeat_reverse_and_retarget() {
-        let hover_pose = DrakiMotionPose {
-            x: 0.0,
-            y: -4.0,
-            scale: 1.05,
-        };
-        let tap_pose = DrakiMotionPose {
-            x: 0.0,
-            y: 2.0,
-            scale: 0.95,
-        };
-        let cfg = DrakiMotionConfig {
-            initial: DrakiMotionPose {
-                x: 0.0,
-                y: 0.0,
-                scale: 1.0,
-            },
-            animate: DrakiMotionPose {
-                x: 100.0,
-                y: 0.0,
-                scale: 1.0,
-            },
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        let hover_pose = MotionPose::transform(0.0, -4.0, 1.05);
+        let tap_pose = MotionPose::transform(0.0, 2.0, 0.95);
+        let cfg = MotionConfig {
+            initial: MotionPose::transform(0.0, 0.0, 1.0),
+            animate: MotionPose::transform(100.0, 0.0, 1.0),
             while_hover: Some(hover_pose),
             while_tap: Some(tap_pose),
-            duration: 1.0,
+            driver: TransitionDriver::Tween {
+                duration: 1.0,
+                curve: &LINEAR_CURVE,
+            },
             delay: 0.2,
             repeat: 1,
             reverse: true,
-            curve: &LINEAR_CURVE,
-            keyframes: None,
+            ..MotionConfig::default()
         };
         let t0 = iced::time::Instant::now();
         let mut state = DrakiMotionState::new(cfg, true);
 
         // During delay window, pose holds at initial.
-        assert!(state.tick(cfg, t0));
-        assert!(state.tick(cfg, t0 + Duration::from_millis(100)));
-        assert!(state.current.approx_eq(cfg.initial));
+        assert!(state.tick(cfg, t0).0);
+        assert!(state.tick(cfg, t0 + Duration::from_millis(100)).0);
+        assert!(state.controller.current_pose().approx_eq(cfg.initial));
 
         // Halfway through first forward cycle (t = 0.2 + 0.5 = 0.7s).
-        assert!(state.tick(cfg, t0 + Duration::from_millis(700)));
-        assert!(state.current.approx_eq(DrakiMotionPose {
-            x: 50.0,
-            y: 0.0,
-            scale: 1.0,
-        }));
+        assert!(state.tick(cfg, t0 + Duration::from_millis(700)).0);
+        assert!(state
+            .controller
+            .current_pose()
+            .approx_eq(MotionPose::transform(50.0, 0.0, 1.0)));
 
         // After repeat = 1 with reverse = true (total_cycles = 2.0 => t >= 2.2s), finishes at initial.
-        assert!(!state.tick(cfg, t0 + Duration::from_millis(2300)));
-        assert!(state.current.approx_eq(cfg.initial));
+        assert!(!state.tick(cfg, t0 + Duration::from_millis(2300)).0);
+        assert!(state.controller.current_pose().approx_eq(cfg.initial));
 
         // Hover retargets to while_hover and clears delay; tap takes priority over hover.
-        state.hovered = true;
-        assert!(state.retarget(cfg, t0));
-        assert_eq!(state.delay, 0.0);
-        assert!(!state.tick(cfg, t0 + Duration::from_millis(1100)));
-        assert!(state.current.approx_eq(hover_pose));
+        assert!(state.controller.set_hovered(cfg, true));
+        state.sync_retarget(true, cfg, t0);
+        assert!(!state.tick(cfg, t0 + Duration::from_millis(1100)).0);
+        assert!(state.controller.current_pose().approx_eq(hover_pose));
 
-        state.pressed = true;
-        assert!(state.retarget(cfg, t0));
-        assert!(!state.tick(cfg, t0 + Duration::from_millis(1100)));
-        assert!(state.current.approx_eq(tap_pose));
+        assert!(state.controller.set_pressed(cfg, true));
+        state.sync_retarget(true, cfg, t0);
+        assert!(!state.tick(cfg, t0 + Duration::from_millis(1100)).0);
+        assert!(state.controller.current_pose().approx_eq(tap_pose));
 
         // Releasing both returns to base target (`animate` when active_when = true).
-        state.pressed = false;
-        state.hovered = false;
-        assert!(state.retarget(cfg, t0));
-        assert!(state.to.approx_eq(cfg.animate));
+        assert!(state.controller.clear_pointer(cfg));
+        state.sync_retarget(true, cfg, t0);
+        assert!(!state.tick(cfg, t0 + Duration::from_millis(1100)).0);
+        assert!(state.controller.current_pose().approx_eq(cfg.animate));
     }
 
     #[test]
     fn motion_state_infinite_repeat_and_keyframes() {
-        const TRACK: [DrakiMotionPose; 65] = {
-            let mut arr = [DrakiMotionPose {
-                x: 0.0,
-                y: 0.0,
-                scale: 1.0,
-            }; 65];
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        const TRACK: [MotionPose; 65] = {
+            let mut arr = [MotionPose::IDENTITY; 65];
             let mut i = 0;
             while i < 65 {
                 arr[i].y = i as f32;
@@ -593,34 +672,99 @@ mod tests {
             }
             arr
         };
-        let cfg = DrakiMotionConfig {
-            initial: DrakiMotionPose {
-                x: 0.0,
-                y: 0.0,
-                scale: 1.0,
+        let cfg = MotionConfig {
+            initial: MotionPose::IDENTITY,
+            animate: MotionPose::transform(0.0, 64.0, 1.0),
+            driver: TransitionDriver::Tween {
+                duration: 1.0,
+                curve: &LINEAR_CURVE,
             },
-            animate: DrakiMotionPose {
-                x: 0.0,
-                y: 64.0,
-                scale: 1.0,
-            },
-            while_hover: None,
-            while_tap: None,
-            duration: 1.0,
-            delay: 0.0,
             repeat: -1,
-            reverse: false,
-            curve: &LINEAR_CURVE,
             keyframes: Some(&TRACK),
+            ..MotionConfig::default()
         };
         let t0 = iced::time::Instant::now();
         let mut state = DrakiMotionState::new(cfg, true);
-        assert!(state.tick(cfg, t0));
-        assert!(state.tick(cfg, t0 + Duration::from_millis(2500)));
-        assert!(state.current.approx_eq(DrakiMotionPose {
-            x: 0.0,
-            y: 32.0,
-            scale: 1.0,
-        }));
+        assert!(state.tick(cfg, t0).0);
+        assert!(state.tick(cfg, t0 + Duration::from_millis(2500)).0);
+        assert!(state
+            .controller
+            .current_pose()
+            .approx_eq(MotionPose::transform(0.0, 32.0, 1.0)));
+    }
+
+    #[test]
+    fn motion_state_layout_width_animation_reports_layout_changed() {
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        let cfg = MotionConfig {
+            initial: MotionPose {
+                width: Some(48.0),
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                width: Some(224.0),
+                ..MotionPose::IDENTITY
+            },
+            driver: TransitionDriver::Spring(SpringParams::SIDEBAR),
+            clip: true,
+            ..MotionConfig::default()
+        };
+        let t0 = iced::time::Instant::now();
+        let mut state = DrakiMotionState::new(cfg, false);
+        assert_eq!(state.controller.current_pose().width, Some(48.0));
+
+        let changed = state.controller.set_active_when(cfg, true);
+        let (redraw, relayout) = state.sync_retarget(changed, cfg, t0);
+        assert!(redraw && relayout);
+
+        let (running, layout_changed) = state.tick(cfg, t0 + Duration::from_millis(16));
+        assert!(running);
+        assert!(layout_changed);
+        assert!(state.controller.current_pose().width.unwrap() > 48.0);
+    }
+
+    #[test]
+    fn wrap_child_layout_always_preserves_container_child_depth() {
+        let leaf = iced::advanced::layout::Node::new(iced::Size::new(300.0, 200.0));
+        let container_node =
+            iced::advanced::layout::Node::with_children(iced::Size::new(300.0, 200.0), vec![leaf]);
+        let limits = iced::advanced::layout::Limits::new(
+            iced::Size::ZERO,
+            iced::Size::new(800.0, 600.0),
+        );
+
+        // Even with transform-only pose (width/height = None) fitting within limits,
+        // the returned Node must wrap `container_node` so `layout.children().next()`
+        // yields `container_node` (which still has its own leaf child), not the leaf.
+        let wrapped = wrap_child_layout(container_node, MotionPose::IDENTITY, &limits);
+        assert_eq!(wrapped.size(), iced::Size::new(300.0, 200.0));
+        assert_eq!(wrapped.children().len(), 1);
+        assert_eq!(wrapped.children()[0].children().len(), 1);
+        assert_eq!(
+            wrapped.children()[0].children()[0].size(),
+            iced::Size::new(300.0, 200.0)
+        );
+
+        // Clamping when child exceeds limits preserves the same 1-level wrapper invariant.
+        let oversized = iced::advanced::layout::Node::new(iced::Size::new(1200.0, 900.0));
+        let clamped = wrap_child_layout(oversized, MotionPose::IDENTITY, &limits);
+        assert_eq!(clamped.size(), iced::Size::new(800.0, 600.0));
+        assert_eq!(clamped.children().len(), 1);
+        assert_eq!(clamped.children()[0].size(), iced::Size::new(1200.0, 900.0));
+
+        // Animated width/height overrides outer bounds while preserving child node.
+        let inner = iced::advanced::layout::Node::new(iced::Size::new(224.0, 400.0));
+        let animated = wrap_child_layout(
+            inner,
+            MotionPose {
+                width: Some(48.0),
+                height: Some(300.0),
+                ..MotionPose::IDENTITY
+            },
+            &limits,
+        );
+        assert_eq!(animated.size(), iced::Size::new(48.0, 300.0));
+        assert_eq!(animated.children().len(), 1);
+        assert_eq!(animated.children()[0].size(), iced::Size::new(224.0, 400.0));
     }
 }

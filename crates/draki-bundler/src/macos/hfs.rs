@@ -25,7 +25,6 @@ pub struct HfsImageRequest<'a> {
     pub app_entry_name: &'a str,
     pub ds_store_bytes: &'a [u8],
     pub volume_icon_icns: Option<&'a [u8]>,
-    pub background_png: Option<&'a [u8]>,
     pub volume_seed: &'a str,
 }
 
@@ -34,7 +33,6 @@ pub struct HfsImageRequest<'a> {
 /// - `/Applications` symlink pointing to `/Applications`
 /// - `/.DS_Store` (hidden from Finder)
 /// - `/.VolumeIcon.icns` (hidden from Finder, with root `kHasCustomIcon` flag set)
-/// - Optional `/.background/background.png` (hidden from Finder)
 /// - Volume header `finderInfo` open-on-mount word pointing to the root folder (CNID 2)
 pub fn build_hfs_image(req: &HfsImageRequest<'_>, output_path: &Path) -> Result<()> {
     let mut opts = FormatOpts::default();
@@ -46,10 +44,6 @@ pub fn build_hfs_image(req: &HfsImageRequest<'_>, output_path: &Path) -> Result<
     plan.add_file("/.DS_Store", req.ds_store_bytes.len() as u64);
     if let Some(icon) = req.volume_icon_icns {
         plan.add_file("/.VolumeIcon.icns", icon.len() as u64);
-    }
-    if let Some(bg) = req.background_png {
-        plan.add_dir("/.background");
-        plan.add_file("/.background/background.png", bg.len() as u64);
     }
     plan.apply_to(&mut opts);
 
@@ -64,32 +58,19 @@ pub fn build_hfs_image(req: &HfsImageRequest<'_>, output_path: &Path) -> Result<
     let mut hfs = HfsPlus::format(&mut dev, &opts)
         .map_err(|err| BundlerError::Hfs(err.to_string()))?;
 
-    // Populate `<Product>.app` recursively into the HFS+ catalog.
     copy_dir_into_hfs(&mut hfs, &mut dev, req.app_dir, &format!("/{}", req.app_entry_name))?;
 
-    // Add `/Applications` drag-install symlink.
     hfs.create_symlink(&mut dev, "/Applications", "/Applications", 0o777, 0, 0, 0)
         .map_err(|err| BundlerError::Hfs(err.to_string()))?;
 
-    // Write `.DS_Store` and mark invisible in Finder.
     write_bytes_to_hfs(&mut hfs, &mut dev, "/.DS_Store", req.ds_store_bytes, 0o644)?;
     set_invisible(&mut hfs, "/.DS_Store")?;
 
-    // Write `.VolumeIcon.icns` if available and mark invisible.
     if let Some(icon) = req.volume_icon_icns {
         write_bytes_to_hfs(&mut hfs, &mut dev, "/.VolumeIcon.icns", icon, 0o644)?;
         set_invisible(&mut hfs, "/.VolumeIcon.icns")?;
     }
 
-    // Write optional hidden `.background/background.png`.
-    if let Some(bg) = req.background_png {
-        hfs.create_dir(&mut dev, "/.background", 0o755, 0, 0, 0)
-            .map_err(|err| BundlerError::Hfs(err.to_string()))?;
-        set_invisible(&mut hfs, "/.background")?;
-        write_bytes_to_hfs(&mut hfs, &mut dev, "/.background/background.png", bg, 0o644)?;
-    }
-
-    // Patch root folder `kHasCustomIcon` and volume header `finderInfo` open-on-mount word.
     let volume_id = derive_volume_identifier(req.volume_seed);
     finalize_volume(&mut hfs, req.volume_icon_icns.is_some(), volume_id)?;
 
@@ -131,9 +112,9 @@ fn set_invisible(hfs: &mut HfsPlus, path: &str) -> Result<()> {
         .map_err(|err| BundlerError::Hfs(err.to_string()))
 }
 
-fn write_bytes_to_hfs(
+fn write_bytes_to_hfs<D: BlockDevice>(
     hfs: &mut HfsPlus,
-    dev: &mut dyn BlockDevice,
+    dev: &mut D,
     path: &str,
     data: &[u8],
     mode: u16,
@@ -169,9 +150,9 @@ fn plan_tree(plan: &mut HfsPlusSizePlan, host_path: &Path, hfs_path: &str) -> Re
     Ok(())
 }
 
-fn copy_dir_into_hfs(
+fn copy_dir_into_hfs<D: BlockDevice>(
     hfs: &mut HfsPlus,
-    dev: &mut dyn BlockDevice,
+    dev: &mut D,
     host_path: &Path,
     hfs_path: &str,
 ) -> Result<()> {

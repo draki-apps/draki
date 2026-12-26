@@ -18,5 +18,8 @@
   },
   "dependencies": {
     "@draki/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@draki/tailwind": "workspace:*"
   }
 }

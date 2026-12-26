@@ -8,6 +8,7 @@ use draki_runtime::{
     DESKTOP_TARGETS, DrakiPlugin, PluginBundleMetadata, TargetPlatform,
 };
 use thiserror::Error;
+use zeroize::Zeroize;
 
 /// Canonical plugin name registered in [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "secret-store";
@@ -33,10 +34,32 @@ pub enum SecretStoreError {
     },
 }
 
-/// Wrapper around a sensitive string value that always redacts itself in `Debug` and `Display`.
-#[derive(Clone, PartialEq, Eq)]
+/// Wrapper around a sensitive string value that always redacts itself in `Debug` and `Display`,
+/// zeroizes its heap buffer on drop, and compares in constant time for equal-length values.
+#[derive(Clone, Eq)]
 pub struct SecretValue {
     inner: String,
+}
+
+impl Drop for SecretValue {
+    fn drop(&mut self) {
+        self.inner.zeroize();
+    }
+}
+
+impl PartialEq for SecretValue {
+    fn eq(&self, other: &Self) -> bool {
+        let lhs = self.inner.as_bytes();
+        let rhs = other.inner.as_bytes();
+        if lhs.len() != rhs.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&a, &b) in lhs.iter().zip(rhs.iter()) {
+            diff |= a ^ b;
+        }
+        std::hint::black_box(diff) == 0
+    }
 }
 
 impl SecretValue {
@@ -192,7 +215,7 @@ impl SecretBackend for OsKeyringBackend {
 /// Hermetic in-memory [`SecretBackend`] for testing without accessing real OS credential stores.
 #[derive(Default)]
 pub struct InMemorySecretBackend {
-    entries: Mutex<BTreeMap<(String, String), String>>,
+    entries: Mutex<BTreeMap<(String, String), SecretValue>>,
 }
 
 impl InMemorySecretBackend {
@@ -225,24 +248,22 @@ impl SecretBackend for InMemorySecretBackend {
                 .expect("in-memory secret backend mutex poisoned");
             guard.get(&(service.to_string(), key.to_string())).cloned()
         };
-        found
-            .map(SecretValue::new)
-            .ok_or_else(|| SecretStoreError::NotFound {
-                service: service.to_string(),
-                key: key.to_string(),
-            })
+        found.ok_or_else(|| SecretStoreError::NotFound {
+            service: service.to_string(),
+            key: key.to_string(),
+        })
     }
 
     fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
         let entry_key = (service.to_string(), key.to_string());
-        let secret = value.expose().to_string();
-        {
+        let secret = value.clone();
+        let _replaced = {
             let mut guard = self
                 .entries
                 .lock()
                 .expect("in-memory secret backend mutex poisoned");
-            guard.insert(entry_key, secret);
-        }
+            guard.insert(entry_key, secret)
+        };
         Ok(())
     }
 
@@ -502,6 +523,33 @@ mod tests {
         let backend_debug = format!("{backend:?}");
         assert!(!backend_debug.contains(raw));
         assert!(backend_debug.contains("entry_count: 1"));
+    }
+
+    #[test]
+    fn secret_value_constant_time_partial_eq_handles_equal_different_and_mismatched_lengths() {
+        let base = SecretValue::new("token-alpha-12345");
+        let same = SecretValue::new("token-alpha-12345");
+        let diff_first = SecretValue::new("Xoken-alpha-12345");
+        let diff_middle = SecretValue::new("token-Xlpha-12345");
+        let diff_last = SecretValue::new("token-alpha-1234X");
+        let shorter = SecretValue::new("token-alpha-1234");
+        let longer = SecretValue::new("token-alpha-123456");
+        let empty_a = SecretValue::new("");
+        let empty_b = SecretValue::new("");
+
+        assert_eq!(base, base);
+        assert_eq!(base, same);
+        assert_eq!(same, base);
+        assert_eq!(empty_a, empty_b);
+
+        assert_ne!(base, diff_first);
+        assert_ne!(base, diff_middle);
+        assert_ne!(base, diff_last);
+        assert_ne!(base, shorter);
+        assert_ne!(shorter, base);
+        assert_ne!(base, longer);
+        assert_ne!(base, empty_a);
+        assert_ne!(empty_a, base);
     }
 
     #[test]

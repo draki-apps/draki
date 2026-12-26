@@ -20,6 +20,7 @@ import {
   GpuiSurface,
   type GpuiMarkdownProps,
 } from "@draki/gpui-core";
+import { Motion, springs } from "@draki/motion";
 import { cn } from "./utils.ts";
 
 export interface KitCardProps {
@@ -97,28 +98,34 @@ export function KitDialog({
       backdropClass="w-full h-full bg-[#0d0e10]/40 dark:bg-black/62 justify-center content-center p-6"
       cardClass="w-full max-w-md"
     >
-      <GpuiGlass
-        variant="sheet"
-        class={cn(
-          "w-full p-6 rounded-2xl bg-white/88 border border-[#151618]/8 shadow-2xl dark:bg-[#18191b]/90 dark:border-white/10",
-          className,
-        )}
+      <Motion
+        initial={{ y: 10, scale: 0.97, opacity: 0 }}
+        animate={{ y: 0, scale: 1, opacity: 1 }}
+        transition={springs.modal}
       >
-        <Column class="w-full gap-4">
-          <Column class="w-full gap-1">
-            <Text class="text-base font-semibold text-[#0d0e10] dark:text-[#f2f3f5]">
-              {title}
-            </Text>
-            {description ? (
-              <Text class="text-xs text-[#5a5c60] dark:text-[#97989b]">
-                {description}
+        <GpuiGlass
+          variant="sheet"
+          class={cn(
+            "w-full p-6 rounded-2xl bg-white/88 border border-[#151618]/8 shadow-2xl dark:bg-[#18191b]/90 dark:border-white/10",
+            className,
+          )}
+        >
+          <Column class="w-full gap-4">
+            <Column class="w-full gap-1">
+              <Text class="text-base font-semibold text-[#0d0e10] dark:text-[#f2f3f5]">
+                {title}
               </Text>
-            ) : null}
+              {description ? (
+                <Text class="text-xs text-[#5a5c60] dark:text-[#97989b]">
+                  {description}
+                </Text>
+              ) : null}
+            </Column>
+            <Column class="w-full gap-3">{children}</Column>
+            {footer ? <Row class="w-full gap-2 items-center">{footer}</Row> : null}
           </Column>
-          <Column class="w-full gap-3">{children}</Column>
-          {footer ? <Row class="w-full gap-2 items-center">{footer}</Row> : null}
-        </Column>
-      </GpuiGlass>
+        </GpuiGlass>
+      </Motion>
     </Modal>
   );
 }

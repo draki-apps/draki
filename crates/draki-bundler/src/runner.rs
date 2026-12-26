@@ -142,20 +142,28 @@ pub fn arch_from_triple(triple: &str) -> &str {
     triple.split('-').next().unwrap_or("unknown")
 }
 
+/// Inputs required to plan a compilation command via [`plan_build_command`].
+#[derive(Debug, Clone, Copy)]
+pub struct BuildPlanInput<'a> {
+    pub target_dir: &'a Path,
+    pub binary_name: &'a str,
+    pub host_triple: &'a str,
+    pub target_triple: &'a str,
+    pub target_platform: TargetPlatform,
+    pub requested_runner: BuildRunner,
+    pub release: bool,
+}
+
 /// Plans the exact compilation command and expected output binary path without executing anything.
-#[allow(clippy::too_many_arguments)]
-pub fn plan_build_command(
-    target_dir: &Path,
-    binary_name: &str,
-    host_triple: &str,
-    target_triple: &str,
-    target_platform: TargetPlatform,
-    requested_runner: BuildRunner,
-    release: bool,
-) -> BuildCommandSpec {
-    let runner = resolve_runner(requested_runner, host_triple, target_triple, target_platform);
-    let is_cross_or_wasm = !host_triple.eq_ignore_ascii_case(target_triple)
-        || target_platform == TargetPlatform::Wasm;
+pub fn plan_build_command(input: &BuildPlanInput<'_>) -> BuildCommandSpec {
+    let runner = resolve_runner(
+        input.requested_runner,
+        input.host_triple,
+        input.target_triple,
+        input.target_platform,
+    );
+    let is_cross_or_wasm = !input.host_triple.eq_ignore_ascii_case(input.target_triple)
+        || input.target_platform == TargetPlatform::Wasm;
 
     let (program, mut args) = match runner {
         BuildRunner::Auto | BuildRunner::Cargo => ("cargo".to_string(), vec!["build".to_string()]),
@@ -166,41 +174,60 @@ pub fn plan_build_command(
         ),
     };
 
-    if release {
+    if input.release {
         args.push("--release".to_string());
     }
 
     if is_cross_or_wasm {
         args.push("--target".to_string());
-        args.push(target_triple.to_string());
+        args.push(input.target_triple.to_string());
     }
 
-    if target_platform != TargetPlatform::Wasm && !binary_name.is_empty() {
+    if input.target_platform != TargetPlatform::Wasm && !input.binary_name.is_empty() {
         args.push("--bin".to_string());
-        args.push(binary_name.to_string());
+        args.push(input.binary_name.to_string());
     }
 
-    let profile = if release { "release" } else { "debug" };
+    let profile = if input.release { "release" } else { "debug" };
     let artifact_dir = if is_cross_or_wasm {
-        target_dir.join(target_triple).join(profile)
+        input.target_dir.join(input.target_triple).join(profile)
     } else {
-        target_dir.join(profile)
+        input.target_dir.join(profile)
     };
 
-    let artifact_file = match target_platform {
-        TargetPlatform::Windows => format!("{binary_name}.exe"),
-        TargetPlatform::Wasm => format!("{}.wasm", binary_name.replace('-', "_")),
-        TargetPlatform::Macos | TargetPlatform::Linux => binary_name.to_string(),
+    let artifact_file = match input.target_platform {
+        TargetPlatform::Windows => format!("{}.exe", input.binary_name),
+        TargetPlatform::Wasm => format!("{}.wasm", input.binary_name.replace('-', "_")),
+        TargetPlatform::Macos | TargetPlatform::Linux => input.binary_name.to_string(),
     };
 
     BuildCommandSpec {
         runner,
         program,
         args,
-        target_triple: target_triple.to_string(),
-        target_platform,
+        target_triple: input.target_triple.to_string(),
+        target_platform: input.target_platform,
         expected_binary_path: artifact_dir.join(artifact_file),
     }
+}
+
+/// Resolves the built binary path produced by [`execute_build_step`].
+///
+/// Checks `spec.expected_binary_path` first, and for [`TargetPlatform::Wasm`] falls back
+/// to `<parent>/{binary_name}.wasm` so hyphenated Cargo binary crates resolve cleanly.
+pub fn resolve_built_binary_path(spec: &BuildCommandSpec, binary_name: &str) -> PathBuf {
+    if spec.expected_binary_path.is_file() {
+        return spec.expected_binary_path.clone();
+    }
+    if spec.target_platform == TargetPlatform::Wasm
+        && let Some(parent) = spec.expected_binary_path.parent()
+    {
+        let hyphenated = parent.join(format!("{binary_name}.wasm"));
+        if hyphenated.is_file() {
+            return hyphenated;
+        }
+    }
+    spec.expected_binary_path.clone()
 }
 
 /// Executes a planned [`BuildCommandSpec`] in `project_dir`.
@@ -255,10 +282,24 @@ pub fn tool_exists(tool: &str) -> bool {
     find_tool_on_path(tool).is_some()
 }
 
+/// Resolves an executable named `tool` within `search_paths` when `Some`, or on ambient `PATH`
+/// when `None`. When `Some(dirs)` is passed, ambient `PATH` is never probed.
+pub fn find_tool(tool: &str, search_paths: Option<&[PathBuf]>) -> Option<PathBuf> {
+    match search_paths {
+        Some(dirs) => find_tool_in_dirs(tool, dirs.iter().map(PathBuf::as_path)),
+        None => find_tool_on_path(tool),
+    }
+}
+
 /// Resolves an executable named `tool` on `PATH` (handling `.exe` on Windows).
 pub fn find_tool_on_path(tool: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    find_tool_in_dirs(tool, dirs.iter().map(PathBuf::as_path))
+}
+
+fn find_tool_in_dirs<'a>(tool: &str, dirs: impl IntoIterator<Item = &'a Path>) -> Option<PathBuf> {
+    for dir in dirs {
         let candidate = dir.join(tool);
         if candidate.is_file() {
             return Some(candidate);

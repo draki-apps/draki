@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use draki_runtime::BundleFormat;
 
 use crate::bundle::{BundleCliArgs, CliBuildRunner, cmd_bundle, cmd_targets};
 use crate::config::{DrakiConfig, Engine};
@@ -153,8 +154,8 @@ pub enum Commands {
         #[arg(short, long)]
         target: Option<String>,
         /// Comma-separated bundle formats (e.g. `app,dmg`, `deb,rpm,appimage`, `zip,nsis`, `wasm`).
-        #[arg(short, long, value_delimiter = ',')]
-        bundles: Option<Vec<String>>,
+        #[arg(short, long, value_enum, value_delimiter = ',')]
+        bundles: Option<Vec<CliBundleFormat>>,
         /// Compilation runner (`auto`, `cargo`, `cross`, `cargo-xwin`).
         #[arg(long, value_enum, default_value_t = CliBuildRunner::Auto)]
         runner: CliBuildRunner,
@@ -195,6 +196,45 @@ pub enum Commands {
     },
 }
 
+/// CLI-facing wrapper around [`draki_runtime::BundleFormat`] implementing [`clap::ValueEnum`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliBundleFormat {
+    #[value(name = "app", alias = "macos")]
+    App,
+    #[value(name = "dmg")]
+    Dmg,
+    #[value(name = "deb")]
+    Deb,
+    #[value(name = "rpm")]
+    Rpm,
+    #[value(name = "appimage")]
+    AppImage,
+    #[value(name = "nsis")]
+    Nsis,
+    #[value(name = "msi")]
+    Msi,
+    #[value(name = "zip", alias = "portable-zip", alias = "portablezip")]
+    PortableZip,
+    #[value(name = "wasm", alias = "web")]
+    Wasm,
+}
+
+impl From<CliBundleFormat> for BundleFormat {
+    fn from(value: CliBundleFormat) -> Self {
+        match value {
+            CliBundleFormat::App => Self::App,
+            CliBundleFormat::Dmg => Self::Dmg,
+            CliBundleFormat::Deb => Self::Deb,
+            CliBundleFormat::Rpm => Self::Rpm,
+            CliBundleFormat::AppImage => Self::AppImage,
+            CliBundleFormat::Nsis => Self::Nsis,
+            CliBundleFormat::Msi => Self::Msi,
+            CliBundleFormat::PortableZip => Self::PortableZip,
+            CliBundleFormat::Wasm => Self::Wasm,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EvalKind {
     Page,
@@ -219,7 +259,13 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             dry_run,
             no_cargo,
             project_dir,
-        } => cmd_add(&project_dir, &packages, dev, dry_run, no_cargo),
+        } => cmd_add(&AddOptions {
+            project_dir: &project_dir,
+            packages: &packages,
+            dev,
+            dry_run,
+            no_cargo,
+        }),
         Commands::Sync {
             dry_run,
             project_dir,
@@ -276,7 +322,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         } => cmd_bundle(&BundleCliArgs {
             config,
             target,
-            bundles,
+            bundles: bundles.map(|items| items.into_iter().map(BundleFormat::from).collect()),
             runner,
             out_dir,
             binary,
@@ -299,30 +345,33 @@ fn cmd_init(dir: &Path, engine: Engine, name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_add(
-    project_dir: &Path,
-    packages: &[String],
+struct AddOptions<'a> {
+    project_dir: &'a Path,
+    packages: &'a [String],
     dev: bool,
     dry_run: bool,
     no_cargo: bool,
-) -> Result<()> {
-    let pm = detect_package_manager(project_dir);
-    let pm_args = pm.add_args(packages, dev);
+}
 
-    if dry_run {
+fn cmd_add(opts: &AddOptions<'_>) -> Result<()> {
+    let pm = detect_package_manager(opts.project_dir);
+    let pm_args = pm.add_args(opts.packages, opts.dev);
+
+    if opts.dry_run {
         println!("[dry-run] {} {}", pm.program(), pm_args.join(" "));
-        if !no_cargo {
-            preview_add_cargo_sync(project_dir, packages)?;
+        if !opts.no_cargo {
+            preview_add_cargo_sync(opts.project_dir, opts.packages)?;
         }
         return Ok(());
     }
 
-    pm.run_add(project_dir, packages, dev)?;
-    if no_cargo {
+    pm.run_add(opts.project_dir, opts.packages, opts.dev)?;
+    if opts.no_cargo {
         return Ok(());
     }
 
-    let draki_pkgs: Vec<String> = packages
+    let draki_pkgs: Vec<String> = opts
+        .packages
         .iter()
         .map(|spec| extract_package_name(spec).to_string())
         .filter(|name| is_draki_package_name(name))
@@ -331,14 +380,14 @@ fn cmd_add(
         return Ok(());
     }
 
-    let config = DrakiConfig::load(&project_dir.join("draki.json"))?;
-    let plan = plan_packages_sync(project_dir, config.engine, &draki_pkgs)?;
+    let config = DrakiConfig::load(&opts.project_dir.join("draki.json"))?;
+    let plan = plan_packages_sync(opts.project_dir, config.engine, &draki_pkgs)?;
     for missing in &plan.missing_packages {
         eprintln!(
             "warning: Draki package `{missing}` was not found in node_modules; skipping Cargo sync for it"
         );
     }
-    apply_cargo_actions(project_dir, &plan.actions, false)
+    apply_cargo_actions(opts.project_dir, &plan.actions, false)
 }
 
 fn preview_add_cargo_sync(project_dir: &Path, packages: &[String]) -> Result<()> {
