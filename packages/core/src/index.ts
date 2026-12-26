@@ -14,6 +14,7 @@ export {
   type EmitContext,
   type FontStyle,
   type FontWeight,
+  type FsRouteSegment,
   type GeneratedFile,
   type GradientInput,
   type InteractionState,
@@ -68,7 +69,10 @@ export {
   type MotionTransition,
   type MotionVariants,
   type ResolvedMotionPose,
+  type RouteBoundaryEntry,
+  type RouteBoundaryKind,
   type RouteSegment,
+  type RouterActionBinding,
   type RustContractSpec,
   type ShadowInput,
   type SlotFallbackEntry,
@@ -263,10 +267,21 @@ export {
 } from "./primitives/rich.ts";
 export { createStateProxy } from "./proxy.ts";
 export {
+  collectAllTreeRoots,
+  comparePrefixSpecificity,
+  compareRouteSpecificity,
+  formatRoutePattern,
+  isCatchAllSegment,
+  isFsSegmentPrefix,
+  isParamSegment,
+  isSegmentPrefix,
   matchHrefToRoute,
+  parseDirSegment,
   parseHrefUrl,
+  routePatternKey,
   toPascalCase,
   toSnakeCase,
+  validateRouteSegments,
 } from "./router.ts";
 export {
   batch,

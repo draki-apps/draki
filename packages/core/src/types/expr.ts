@@ -13,6 +13,9 @@ export type IrExpr =
   | { kind: "route_starts_with"; prefix: string }
   | { kind: "route_can_go_back" }
   | { kind: "route_can_go_forward" }
+  | { kind: "route_is_loading" }
+  | { kind: "route_has_error" }
+  | { kind: "route_error_message" }
   | { kind: "theme_is_dark" }
   | { kind: "theme_is_light" }
   | { kind: "theme_is_system" }

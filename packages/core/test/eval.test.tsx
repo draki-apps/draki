@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -16,6 +16,8 @@ import {
   StaticEvalError,
   batch,
   clipboard,
+  comparePrefixSpecificity,
+  compareRouteSpecificity,
   createContractAction,
   createContractModelProxy,
   createStateProxy,
@@ -26,8 +28,10 @@ import {
   focusPrevious,
   fontsource,
   localLottie,
+  matchHrefToRoute,
   notify,
   opener,
+  parseDirSegment,
   parseHrefUrl,
   pluginEffect,
   renderIrToXml,
@@ -46,10 +50,12 @@ import {
   useWindowTitle,
   windows,
   validateAndLowerNode,
+  validateRouteSegments,
   type BaseStyleSugarProps,
   type LayoutProps,
 } from "../src/index.ts";
 import { createParamsProxy } from "../src/proxy.ts";
+import { discoverAndEvaluateAppTree } from "../src/router.ts";
 import { mockStylePlugin } from "./mock_style_plugin.ts";
 
 // Custom target-agnostic test primitives registered purely via definePrimitive().
@@ -1636,5 +1642,438 @@ impl State {
         ],
       },
     ]);
+  });
+
+  test("parses catch-all, optional catch-all, dynamic, and route-group segments and enforces specificity precedence", () => {
+    assert.deepEqual(parseDirSegment("docs"), { kind: "static", name: "docs" });
+    assert.deepEqual(parseDirSegment("[id]"), { kind: "dynamic", name: "id" });
+    assert.deepEqual(parseDirSegment("[...slug]"), { kind: "catch_all", name: "slug" });
+    assert.deepEqual(parseDirSegment("[[...slug]]"), { kind: "optional_catch_all", name: "slug" });
+    assert.deepEqual(parseDirSegment("(marketing)"), { kind: "group", name: "marketing" });
+    assert.deepEqual(parseDirSegment("[...docPath]"), { kind: "catch_all", name: "doc_path" });
+
+    for (const [invalid, pattern] of [
+      ["[]", /Invalid dynamic route parameter/],
+      ["[...]", /Invalid catch-all route parameter/],
+      ["[[...]]", /Invalid optional catch-all route parameter/],
+      ["[[slug]]", /Expected "\[\[\.\.\.param\]\]"/],
+      ["[...123bad]", /Invalid catch-all route parameter/],
+      ["[[...a.b]]", /Invalid optional catch-all route parameter/],
+      ["[unbalanced", /Unbalanced brackets/],
+      ["()", /Invalid route group directory/],
+      ["(bad group)", /Invalid route group directory/],
+      ["(unbalanced", /Unbalanced parentheses/],
+    ] as const) {
+      assert.throws(
+        () => parseDirSegment(invalid),
+        (err) => err instanceof StaticEvalError && pattern.test(err.message),
+      );
+    }
+
+    assert.throws(
+      () =>
+        validateRouteSegments([
+          { kind: "static", name: "docs" },
+          { kind: "catch_all", name: "slug" },
+          { kind: "static", name: "extra" },
+        ]),
+      (err) => err instanceof StaticEvalError && /must be the terminal segment/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateRouteSegments([
+          { kind: "optional_catch_all", name: "slug" },
+          { kind: "dynamic", name: "id" },
+        ]),
+      (err) => err instanceof StaticEvalError && /must be the terminal segment/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateRouteSegments([
+          { kind: "dynamic", name: "slug" },
+          { kind: "catch_all", name: "slug" },
+        ]),
+      (err) => err instanceof StaticEvalError && /Duplicate route parameter "slug"/.test(err.message),
+    );
+    assert.throws(
+      () => validateRouteSegments([{ kind: "dynamic", name: "123bad" }]),
+      (err) => err instanceof StaticEvalError && /Invalid route parameter identifier/.test(err.message),
+    );
+
+    // Prefix specificity puts static `docs` before deeper dynamic `[org]/[repo]`, and `docs/guides` before `docs`.
+    assert.ok(
+      comparePrefixSpecificity(
+        [{ kind: "static", name: "docs" }],
+        [
+          { kind: "dynamic", name: "org" },
+          { kind: "dynamic", name: "repo" },
+        ],
+      ) < 0,
+    );
+    assert.ok(
+      comparePrefixSpecificity(
+        [
+          { kind: "static", name: "docs" },
+          { kind: "static", name: "guides" },
+        ],
+        [{ kind: "static", name: "docs" }],
+      ) < 0,
+    );
+
+    const routes = [
+      {
+        variantName: "DocsOptionalCatchAllSlug",
+        segments: [
+          { kind: "static" as const, name: "docs" },
+          { kind: "optional_catch_all" as const, name: "slug" },
+        ],
+      },
+      {
+        variantName: "DocsCatchAllSlug",
+        segments: [
+          { kind: "static" as const, name: "docs" },
+          { kind: "catch_all" as const, name: "slug" },
+        ],
+      },
+      {
+        variantName: "DocsSlug",
+        segments: [
+          { kind: "static" as const, name: "docs" },
+          { kind: "dynamic" as const, name: "slug" },
+        ],
+      },
+      {
+        variantName: "DocsIntro",
+        segments: [
+          { kind: "static" as const, name: "docs" },
+          { kind: "static" as const, name: "intro" },
+        ],
+      },
+    ];
+
+    // Specificity ordering: static > dynamic > catch_all > optional_catch_all
+    const sorted = [...routes].sort((a, b) => compareRouteSpecificity(a.segments, b.segments));
+    assert.deepEqual(
+      sorted.map((r) => r.variantName),
+      ["DocsIntro", "DocsSlug", "DocsCatchAllSlug", "DocsOptionalCatchAllSlug"],
+    );
+
+    assert.deepEqual(matchHrefToRoute("/docs/intro", routes), {
+      variantName: "DocsIntro",
+      params: [],
+    });
+    assert.deepEqual(matchHrefToRoute("/docs/guide", routes), {
+      variantName: "DocsSlug",
+      params: [["slug", "guide"]],
+    });
+    assert.deepEqual(matchHrefToRoute("/docs/a/b", routes), {
+      variantName: "DocsCatchAllSlug",
+      params: [["slug", "a/b"]],
+    });
+    assert.deepEqual(matchHrefToRoute("/docs", routes), {
+      variantName: "DocsOptionalCatchAllSlug",
+      params: [["slug", ""]],
+    });
+
+    // Exact static "/docs" outranks optional catch-all "/docs/[[...slug]]".
+    const exactAndOpt = [
+      routes[0]!,
+      { variantName: "Docs", segments: [{ kind: "static" as const, name: "docs" }] },
+    ];
+    assert.deepEqual(matchHrefToRoute("/docs", exactAndOpt), {
+      variantName: "Docs",
+      params: [],
+    });
+    assert.deepEqual(matchHrefToRoute("/docs/a/b", exactAndOpt), {
+      variantName: "DocsOptionalCatchAllSlug",
+      params: [["slug", "a/b"]],
+    });
+
+    // Root optional catch-all matches "/", pure catch-all rejects "/", empty inner segments rejected,
+    // and dynamic prefix + catch-all extracts both params.
+    assert.deepEqual(
+      matchHrefToRoute("/", [
+        { variantName: "OptionalCatchAllSlug", segments: [{ kind: "optional_catch_all", name: "slug" }] },
+      ]),
+      { variantName: "OptionalCatchAllSlug", params: [["slug", ""]] },
+    );
+    assert.equal(
+      matchHrefToRoute("/", [
+        { variantName: "CatchAllSlug", segments: [{ kind: "catch_all", name: "slug" }] },
+      ]),
+      null,
+    );
+    assert.equal(matchHrefToRoute("/docs/a//b", routes), null);
+    assert.deepEqual(
+      matchHrefToRoute("/acme/repo/issues", [
+        {
+          variantName: "OrgCatchAllPath",
+          segments: [
+            { kind: "dynamic", name: "org" },
+            { kind: "catch_all", name: "path" },
+          ],
+        },
+      ]),
+      {
+        variantName: "OrgCatchAllPath",
+        params: [
+          ["org", "acme"],
+          ["path", "repo/issues"],
+        ],
+      },
+    );
+
+    // Pure catch-all does NOT match 0 segments ("/docs").
+    const onlyCatchAll = [routes[1]!];
+    assert.equal(matchHrefToRoute("/docs", onlyCatchAll), null);
+    assert.deepEqual(matchHrefToRoute("/docs/x/y/z", onlyCatchAll), {
+      variantName: "DocsCatchAllSlug",
+      params: [["slug", "x/y/z"]],
+    });
+  });
+
+  test("discovers route groups with isolated layouts, catch-all routes, boundary files, and rejects group collisions & non-terminal catch-all", async () => {
+    const coreEntry = resolve(import.meta.dirname, "../src/index.ts");
+    const jsxEntry = resolve(import.meta.dirname, "../src/jsx-runtime.ts");
+    const rootTmp = await mkdtemp(join(tmpdir(), "draki-router-adv-"));
+    try {
+      const appDir = join(rootTmp, "app");
+      await mkdir(join(appDir, "(marketing)", "about"), { recursive: true });
+      await mkdir(join(appDir, "(app)", "dashboard"), { recursive: true });
+      await mkdir(join(appDir, "docs", "[...slug]"), { recursive: true });
+      await mkdir(join(appDir, "wiki", "[[...path]]"), { recursive: true });
+
+      const layoutSrc = (label: string) =>
+        `import { Column, Text } from ${JSON.stringify(coreEntry)};
+import { jsx, jsxs } from ${JSON.stringify(jsxEntry)};
+export default function Layout({ children }: { children: unknown }) {
+  return jsxs(Column, { children: [jsx(Text, { children: ${JSON.stringify(label)} }), children] });
+}`;
+      const pageSrc = (label: string) =>
+        `import { Text } from ${JSON.stringify(coreEntry)};
+import { jsx } from ${JSON.stringify(jsxEntry)};
+export default function Page() { return jsx(Text, { children: ${JSON.stringify(label)} }); }`;
+
+      await writeFile(join(appDir, "layout.tsx"), layoutSrc("RootLayout"));
+      await writeFile(join(appDir, "page.tsx"), pageSrc("HomePage"));
+      await writeFile(join(appDir, "not-found.tsx"), pageSrc("RootNotFound"));
+      await writeFile(join(appDir, "(marketing)", "layout.tsx"), layoutSrc("MarketingLayout"));
+      await writeFile(join(appDir, "(marketing)", "about", "page.tsx"), pageSrc("AboutPage"));
+      await writeFile(join(appDir, "(app)", "layout.tsx"), layoutSrc("AppLayout"));
+      await writeFile(join(appDir, "(app)", "dashboard", "page.tsx"), pageSrc("DashboardPage"));
+      await writeFile(join(appDir, "(app)", "loading.tsx"), pageSrc("AppLoading"));
+      await writeFile(
+        join(appDir, "(app)", "error.tsx"),
+        `import { Button, Column, Text, useRoute } from ${JSON.stringify(coreEntry)};
+import { jsx, jsxs } from ${JSON.stringify(jsxEntry)};
+export default function AppError() {
+  const route = useRoute();
+  return jsxs(Column, {
+    children: [
+      jsx(Text, { children: route.errorMessage }),
+      jsx(Button, { onClick: route.clearError, children: "Retry" }),
+    ],
+  });
+}`,
+      );
+      await writeFile(
+        join(appDir, "docs", "[...slug]", "page.tsx"),
+        `import { Text, useParams } from ${JSON.stringify(coreEntry)};
+import { jsx } from ${JSON.stringify(jsxEntry)};
+export default function DocsCatchAll() {
+  const params = useParams<{ slug: string }>();
+  return jsx(Text, { children: params.slug });
+}`,
+      );
+      await writeFile(join(appDir, "docs", "not-found.tsx"), pageSrc("DocsNotFound"));
+      await writeFile(
+        join(appDir, "wiki", "[[...path]]", "page.tsx"),
+        `import { Text, useParams } from ${JSON.stringify(coreEntry)};
+import { jsx } from ${JSON.stringify(jsxEntry)};
+export default function WikiOpt() {
+  const params = useParams<{ path: string }>();
+  return jsx(Text, { children: params.path });
+}`,
+      );
+
+      const tree = await discoverAndEvaluateAppTree(appDir);
+
+      // Verify layouts: root, (marketing), (app) with distinct module/field names
+      assert.deepEqual(
+        tree.layouts.map((l) => l.moduleName),
+        ["layout_root", "layout_group_app", "layout_group_marketing"],
+      );
+
+      const about = tree.pages.find((p) => p.variantName === "About");
+      const dashboard = tree.pages.find((p) => p.variantName === "Dashboard");
+      const docs = tree.pages.find((p) => p.variantName === "DocsCatchAllSlug");
+      const wiki = tree.pages.find((p) => p.variantName === "WikiOptionalCatchAllPath");
+      assert.ok(about && dashboard && docs && wiki);
+
+      // Group layouts stay isolated by tree lineage!
+      assert.deepEqual(
+        about.layoutIndices.map((i) => tree.layouts[i]!.moduleName),
+        ["layout_root", "layout_group_marketing"],
+      );
+      assert.deepEqual(
+        dashboard.layoutIndices.map((i) => tree.layouts[i]!.moduleName),
+        ["layout_root", "layout_group_app"],
+      );
+      assert.deepEqual(about.segments, [{ kind: "static", name: "about" }]);
+      assert.deepEqual(dashboard.segments, [{ kind: "static", name: "dashboard" }]);
+      assert.deepEqual(docs.segments, [
+        { kind: "static", name: "docs" },
+        { kind: "catch_all", name: "slug" },
+      ]);
+      assert.deepEqual(wiki.segments, [
+        { kind: "static", name: "wiki" },
+        { kind: "optional_catch_all", name: "path" },
+      ]);
+      assert.deepEqual(docs.params, ["slug"]);
+      assert.deepEqual(wiki.params, ["path"]);
+
+      // Verify discovered route boundary entries including segments, fsSegments, and layoutIndices
+      assert.deepEqual(
+        tree.notFoundEntries?.map((e) => ({
+          moduleName: e.moduleName,
+          segments: e.segments,
+          layouts: e.layoutIndices.map((i) => tree.layouts[i]!.moduleName),
+        })),
+        [
+          { moduleName: "not_found_root", segments: [], layouts: ["layout_root"] },
+          {
+            moduleName: "not_found_docs",
+            segments: [{ kind: "static", name: "docs" }],
+            layouts: ["layout_root"],
+          },
+        ],
+      );
+      for (const [entry, expectedMod] of [
+        [tree.loadingEntries?.[0], "loading_group_app"],
+        [tree.errorEntries?.[0], "error_group_app"],
+      ] as const) {
+        assert.ok(entry);
+        assert.equal(entry.moduleName, expectedMod);
+        assert.deepEqual(entry.segments, []);
+        assert.deepEqual(entry.fsSegments, [{ kind: "group", name: "app" }]);
+        assert.deepEqual(
+          entry.layoutIndices.map((i) => tree.layouts[i]!.moduleName),
+          ["layout_root", "layout_group_app"],
+        );
+      }
+
+      // Duplicate effective URL pattern across route groups throws StaticEvalError
+      const dupDir = join(rootTmp, "dup-app");
+      await mkdir(join(dupDir, "(a)", "about"), { recursive: true });
+      await mkdir(join(dupDir, "(b)", "about"), { recursive: true });
+      await writeFile(join(dupDir, "(a)", "about", "page.tsx"), pageSrc("A"));
+      await writeFile(join(dupDir, "(b)", "about", "page.tsx"), pageSrc("B"));
+      await assert.rejects(
+        () => discoverAndEvaluateAppTree(dupDir),
+        (err) => err instanceof StaticEvalError && /Duplicate route URL pattern "\/about"/.test(err.message),
+      );
+
+      // Duplicate dynamic URL pattern across groups ((a)/users/[id] vs (b)/users/[slug]) throws
+      const dupDynDir = join(rootTmp, "dup-dyn");
+      await mkdir(join(dupDynDir, "(a)", "users", "[id]"), { recursive: true });
+      await mkdir(join(dupDynDir, "(b)", "users", "[slug]"), { recursive: true });
+      await writeFile(join(dupDynDir, "(a)", "users", "[id]", "page.tsx"), pageSrc("A"));
+      await writeFile(join(dupDynDir, "(b)", "users", "[slug]", "page.tsx"), pageSrc("B"));
+      await assert.rejects(
+        () => discoverAndEvaluateAppTree(dupDynDir),
+        (err) => err instanceof StaticEvalError && /Duplicate route URL pattern/.test(err.message),
+      );
+
+      // Duplicate root pattern ((a)/page.tsx vs page.tsx) throws
+      const dupRootDir = join(rootTmp, "dup-root");
+      await mkdir(join(dupRootDir, "(a)"), { recursive: true });
+      await writeFile(join(dupRootDir, "page.tsx"), pageSrc("Root"));
+      await writeFile(join(dupRootDir, "(a)", "page.tsx"), pageSrc("GroupRoot"));
+      await assert.rejects(
+        () => discoverAndEvaluateAppTree(dupRootDir),
+        (err) => err instanceof StaticEvalError && /Duplicate route URL pattern "\/"/.test(err.message),
+      );
+
+      // Nested segment under [...slug] or [[...path]] throws StaticEvalError
+      const badCatchAll = join(rootTmp, "bad-catchall");
+      await mkdir(join(badCatchAll, "docs", "[...slug]", "nested"), { recursive: true });
+      await writeFile(join(badCatchAll, "docs", "[...slug]", "nested", "page.tsx"), pageSrc("Bad"));
+      await assert.rejects(
+        () => discoverAndEvaluateAppTree(badCatchAll),
+        (err) => err instanceof StaticEvalError && /must be the terminal segment/.test(err.message),
+      );
+
+      const badOptCatchAll = join(rootTmp, "bad-opt-catchall");
+      await mkdir(join(badOptCatchAll, "wiki", "[[...path]]", "nested"), { recursive: true });
+      await writeFile(join(badOptCatchAll, "wiki", "[[...path]]", "nested", "page.tsx"), pageSrc("BadOpt"));
+      await assert.rejects(
+        () => discoverAndEvaluateAppTree(badOptCatchAll),
+        (err) => err instanceof StaticEvalError && /must be the terminal segment/.test(err.message),
+      );
+      // Duplicate not-found prefix across route groups throws StaticEvalError
+      const dupNfDir = join(rootTmp, "dup-not-found");
+      await mkdir(join(dupNfDir, "(a)", "docs"), { recursive: true });
+      await mkdir(join(dupNfDir, "(b)", "docs"), { recursive: true });
+      await writeFile(join(dupNfDir, "page.tsx"), pageSrc("Home"));
+      await writeFile(join(dupNfDir, "(a)", "docs", "not-found.tsx"), pageSrc("NF-A"));
+      await writeFile(join(dupNfDir, "(b)", "docs", "not-found.tsx"), pageSrc("NF-B"));
+      await assert.rejects(
+        () => discoverAndEvaluateAppTree(dupNfDir),
+        (err) => err instanceof StaticEvalError && /Duplicate not-found boundary/.test(err.message),
+      );
+    } finally {
+      await rm(rootTmp, { recursive: true, force: true });
+    }
+  });
+
+  test("lowers extended useRoute() boundary state & actions (isLoading, hasError, errorMessage, clearError, setLoading, setError)", () => {
+    const { ir, xml, title } = runWithEvalContext({}, (ctx) => {
+      const route = useRoute();
+      useWindowTitle("Error: ", route.errorMessage);
+      const node = validateAndLowerNode(
+        <Box>
+          <Show when={route.isLoading}>
+            <Label>Loading...</Label>
+          </Show>
+          <Show when={route.hasError}>
+            <Label>{route.errorMessage}</Label>
+          </Show>
+          <Action onClick={route.clearError}>Clear</Action>
+          <Action onClick={route.setLoading(true)}>Start Loading</Action>
+          <Action onClick={route.setError("Network timeout")}>Fail</Action>
+          <Action onClick={route.setError(null)}>Reset Error</Action>
+        </Box>,
+      );
+      return { ir: node, xml: renderIrToXml(node), title: ctx.localStates.windowTitle };
+    });
+
+    assert.equal(ir.children.length, 6);
+    assert.deepEqual(title, [
+      { kind: "text", value: "Error: " },
+      { kind: "route_error_message" },
+    ]);
+    assert.match(xml, /when="route\.is_loading"/);
+    assert.match(xml, /when="route\.has_error"/);
+    assert.match(xml, /<RouteErrorMessage \/>/);
+
+    const actionProps = ir.children.slice(2).map((child) => {
+      assert.equal(child.kind, "node");
+      return child.node.props.on_press;
+    });
+    assert.deepEqual(actionProps, [
+      { kind: "router_action", action: "clear_error" },
+      { kind: "router_action", action: "set_loading", value: true },
+      { kind: "router_action", action: "set_error", message: "Network timeout" },
+      { kind: "router_action", action: "set_error", message: null },
+    ]);
+
+    assert.throws(
+      () => runWithEvalContext({}, () => useRoute().setLoading("yes" as unknown as boolean)),
+      (err) => err instanceof StaticEvalError && /static boolean literal/.test(err.message),
+    );
+    assert.throws(
+      () => runWithEvalContext({}, () => useRoute().setError(42 as unknown as string)),
+      (err) => err instanceof StaticEvalError && /static string or null/.test(err.message),
+    );
   });
 });

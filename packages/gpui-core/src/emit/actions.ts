@@ -133,6 +133,17 @@ export function emitAppMessageExpr(
   propName: string,
   ctx: EmitViewContext,
 ): string {
+  if (val.kind === "router_action") {
+    const routerVariant =
+      val.action === "clear_error"
+        ? "RouterMessage::ClearError"
+        : val.action === "set_loading"
+          ? `RouterMessage::SetLoading(${val.value})`
+          : val.message === null
+            ? "RouterMessage::SetError(None)"
+            : `RouterMessage::SetError(Some(${escapeRustString(val.message)}.to_string()))`;
+    return `AppMessage::Router(${routerVariant})`;
+  }
   if (val.kind === "theme_action") {
     const themeVariant =
       val.action === "toggle"
@@ -175,7 +186,7 @@ export function emitAppMessageExpr(
     );
   }
   throw new StaticEvalError(
-    `<${tag} ${propName}> expected contract action, useUiState() action, or theme action binding.`,
+    `<${tag} ${propName}> expected contract action, useUiState() action, router action (useRoute()), or theme action binding.`,
   );
 }
 
@@ -188,6 +199,7 @@ export function emitPayloadAppMessageExpr(
   payloadExpr: string,
 ): string {
   if (
+    val.kind === "router_action" ||
     val.kind === "theme_action" ||
     val.kind === "local_action" ||
     val.kind === "combined_action" ||

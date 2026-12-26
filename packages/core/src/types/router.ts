@@ -2,9 +2,13 @@ import type { RustContractSpec } from "./contract.ts";
 import type { IrDocument } from "./ir.ts";
 
 export interface RouteSegment {
-  kind: "static" | "dynamic";
+  kind: "static" | "dynamic" | "catch_all" | "optional_catch_all";
   name: string;
 }
+
+export type FsRouteSegment = RouteSegment | { kind: "group"; name: string };
+
+export type RouteBoundaryKind = "not_found" | "loading" | "error";
 
 export interface MatchedRoute {
   variantName: string;
@@ -52,6 +56,7 @@ export interface ParallelSlotEntry {
 
 export interface LayoutIrEntry {
   segments: RouteSegment[];
+  fsSegments?: FsRouteSegment[];
   tsxPath: string;
   rsPath?: string;
   moduleName: string;
@@ -67,10 +72,27 @@ export interface LayoutIrEntry {
 
 export interface PageIrEntry {
   segments: RouteSegment[];
+  fsSegments?: FsRouteSegment[];
   tsxPath: string;
   rsPath?: string;
   variantName: string;
   moduleName: string;
+  appMsgVariant: string;
+  viewFnName: string;
+  params: string[];
+  layoutIndices: number[];
+  contract?: RustContractSpec;
+  ir: IrDocument;
+}
+
+export interface RouteBoundaryEntry {
+  kind: RouteBoundaryKind;
+  segments: RouteSegment[];
+  fsSegments?: FsRouteSegment[];
+  tsxPath: string;
+  rsPath?: string;
+  moduleName: string;
+  fieldName: string;
   appMsgVariant: string;
   viewFnName: string;
   params: string[];
@@ -84,6 +106,9 @@ export interface AppIrTree {
   layouts: LayoutIrEntry[];
   pages: PageIrEntry[];
   parallelSlots: ParallelSlotEntry[];
+  notFoundEntries?: RouteBoundaryEntry[];
+  loadingEntries?: RouteBoundaryEntry[];
+  errorEntries?: RouteBoundaryEntry[];
 }
 
 export interface GeneratedFile {

@@ -248,6 +248,7 @@ function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): str
       cond.kind === "route_pathname" ||
       cond.kind === "route_hash" ||
       cond.kind === "route_query" ||
+      cond.kind === "route_error_message" ||
       cond.kind === "theme_name"
     ) {
       return `!${emitRouteTextExpr(cond)}.is_empty()`;
@@ -268,6 +269,7 @@ function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): str
     case "route_pathname":
     case "route_hash":
     case "route_query":
+    case "route_error_message":
     case "theme_name":
       return `${emitRouteTextExpr(cond)} == ${rhs}`;
     default:

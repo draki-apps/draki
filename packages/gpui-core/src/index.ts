@@ -1,9 +1,10 @@
 import { join, resolve } from "node:path";
-import type {
-  AppIrTree,
-  DrakiTarget,
-  EmitContext,
-  GeneratedFile,
+import {
+  collectAllTreeRoots,
+  type AppIrTree,
+  type DrakiTarget,
+  type EmitContext,
+  type GeneratedFile,
 } from "@draki/core";
 import {
   collectReferencedFontAssets,
@@ -72,14 +73,7 @@ export function gpui(options: GpuiTargetOptions): DrakiTarget {
       });
       const content = shouldFormat ? formatRustCode(raw) : raw;
 
-      const allRoots = [
-        ...tree.layouts.map((l) => l.ir.root),
-        ...tree.pages.map((p) => p.ir.root),
-        ...tree.parallelSlots.flatMap((s) => [
-          ...s.pages.map((p) => p.ir.root),
-          ...(s.fallback ? [s.fallback.ir.root] : []),
-        ]),
-      ];
+      const allRoots = collectAllTreeRoots(tree);
 
       const fontFiles: GeneratedFile[] = collectReferencedFontAssets(allRoots).map(
         (asset) => ({

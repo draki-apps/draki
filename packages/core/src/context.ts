@@ -165,6 +165,7 @@ export function useWindowTitle(
       binding?.kind === "route_pathname" ||
       binding?.kind === "route_hash" ||
       binding?.kind === "route_query" ||
+      binding?.kind === "route_error_message" ||
       binding?.kind === "theme_name"
     ) {
       lowered.push(binding);

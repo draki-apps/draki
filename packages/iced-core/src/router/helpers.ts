@@ -1,4 +1,15 @@
-import type { DevToolsRouteEntry, IrNode, IrValue, RouteSegment } from "@draki/core";
+import {
+  isCatchAllSegment,
+  isFsSegmentPrefix,
+  isParamSegment,
+  isSegmentPrefix,
+  type DevToolsRouteEntry,
+  type IrNode,
+  type IrValue,
+  type PageIrEntry,
+  type RouteBoundaryEntry,
+  type RouteSegment,
+} from "@draki/core";
 import type { TreeAnimAnalysis } from "../emit.ts";
 
 function irValueHasLocalAction(val: IrValue): boolean {
@@ -76,13 +87,53 @@ export function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
-export function emitSegmentMatchCondition(segments: RouteSegment[]): {
+export interface SegmentMatchEmission {
   cond: string;
   extracts: string[];
-} {
+  paramExprs: Map<string, string>;
+}
+
+export function emitSegmentMatchCondition(segments: RouteSegment[]): SegmentMatchEmission {
+  const paramExprs = new Map<string, string>();
   if (segments.length === 0) {
-    return { cond: "segments.is_empty()", extracts: [] };
+    return { cond: "segments.is_empty()", extracts: [], paramExprs };
   }
+
+  const last = segments[segments.length - 1]!;
+  if (isCatchAllSegment(last)) {
+    const prefixLen = segments.length - 1;
+    const checks: string[] = [];
+    const extracts: string[] = [];
+
+    if (last.kind === "catch_all") {
+      checks.push(prefixLen === 0 ? "!segments.is_empty()" : `segments.len() > ${prefixLen}`);
+    } else if (prefixLen === 1) {
+      checks.push("!segments.is_empty()");
+    } else if (prefixLen > 1) {
+      checks.push(`segments.len() >= ${prefixLen}`);
+    }
+
+    for (let i = 0; i < prefixLen; i++) {
+      const seg = segments[i]!;
+      if (seg.kind === "static") {
+        checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+      } else {
+        checks.push(`!segments[${i}].is_empty()`);
+        const expr = `segments[${i}].to_string()`;
+        extracts.push(`${seg.name}: ${expr}`);
+        paramExprs.set(seg.name, expr);
+      }
+    }
+
+    const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
+    checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
+    const tailExpr = `${tailSlice}.join("/")`;
+    extracts.push(`${last.name}: ${tailExpr}`);
+    paramExprs.set(last.name, tailExpr);
+
+    return { cond: checks.join(" && "), extracts, paramExprs };
+  }
+
   const checks = [`segments.len() == ${segments.length}`];
   const extracts: string[] = [];
 
@@ -92,20 +143,135 @@ export function emitSegmentMatchCondition(segments: RouteSegment[]): {
       checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
     } else {
       checks.push(`!segments[${i}].is_empty()`);
-      extracts.push(`${seg.name}: segments[${i}].to_string()`);
+      const expr = `segments[${i}].to_string()`;
+      extracts.push(`${seg.name}: ${expr}`);
+      paramExprs.set(seg.name, expr);
     }
   }
-  return { cond: checks.join(" && "), extracts };
+  return { cond: checks.join(" && "), extracts, paramExprs };
+}
+
+export interface PrefixMatchEmission {
+  cond: string | null;
+  paramBindings: string[];
+}
+
+export function emitPrefixMatchCondition(segments: RouteSegment[]): PrefixMatchEmission {
+  if (segments.length === 0) {
+    return { cond: null, paramBindings: [] };
+  }
+
+  const last = segments[segments.length - 1]!;
+  const checks: string[] = [];
+  const paramBindings: string[] = [];
+
+  if (isCatchAllSegment(last)) {
+    const prefixLen = segments.length - 1;
+    if (last.kind === "catch_all") {
+      checks.push(prefixLen === 0 ? "!segments.is_empty()" : `segments.len() > ${prefixLen}`);
+    } else if (prefixLen === 1) {
+      checks.push("!segments.is_empty()");
+    } else if (prefixLen > 1) {
+      checks.push(`segments.len() >= ${prefixLen}`);
+    }
+
+    for (let i = 0; i < prefixLen; i++) {
+      const seg = segments[i]!;
+      if (seg.kind === "static") {
+        checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+      } else {
+        checks.push(`!segments[${i}].is_empty()`);
+        paramBindings.push(`let ${seg.name} = segments[${i}];`);
+      }
+    }
+
+    const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
+    checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
+    paramBindings.push(
+      `let __draki_${last.name}_owned = ${tailSlice}.join("/");`,
+      `let ${last.name} = __draki_${last.name}_owned.as_str();`,
+    );
+
+    return { cond: checks.join(" && "), paramBindings };
+  }
+
+  checks.push(segments.length === 1 ? "!segments.is_empty()" : `segments.len() >= ${segments.length}`);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (seg.kind === "static") {
+      checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+    } else {
+      checks.push(`!segments[${i}].is_empty()`);
+      paramBindings.push(`let ${seg.name} = segments[${i}];`);
+    }
+  }
+  return { cond: checks.join(" && "), paramBindings };
+}
+
+export function emitRouteToPathnameArm(
+  page: Pick<PageIrEntry, "segments" | "variantName" | "params">,
+): string {
+  if (page.segments.length === 0) {
+    return `            Route::${page.variantName} => "/".to_string(),`;
+  }
+  if (page.params.length === 0) {
+    const literalPath = "/" + page.segments.map((s) => s.name).join("/");
+    return `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`;
+  }
+
+  const last = page.segments[page.segments.length - 1]!;
+  const bindings = page.params.join(", ");
+
+  if (isCatchAllSegment(last)) {
+    const prefix = page.segments.slice(0, -1);
+    const prefixParams = prefix.filter(isParamSegment).map((s) => s.name);
+    if (prefix.length === 0) {
+      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
+    }
+    if (prefixParams.length === 0) {
+      const prefixLiteral = "/" + prefix.map((s) => s.name).join("/");
+      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixLiteral}/{}`)}, __draki_rest) } }`;
+    }
+    const prefixFmt = "/" + prefix.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
+    const prefixArgs = prefixParams.join(", ");
+    return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
+  }
+
+  const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
+  return `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`;
 }
 
 export function emitInitialUrl(segments: RouteSegment[]): string {
-  if (segments.length === 0) return "/";
-  return (
-    "/" +
-    segments
-      .map((s) => (s.kind === "static" ? s.name : "default"))
-      .join("/")
-  );
+  const parts: string[] = [];
+  for (const s of segments) {
+    if (s.kind === "static") {
+      parts.push(s.name);
+    } else if (s.kind === "dynamic" || s.kind === "catch_all") {
+      parts.push("default");
+    }
+  }
+  return parts.length === 0 ? "/" : "/" + parts.join("/");
+}
+
+export function findNearestBoundary(
+  page: Pick<PageIrEntry, "segments" | "fsSegments">,
+  boundaries: readonly RouteBoundaryEntry[],
+): RouteBoundaryEntry | undefined {
+  let best: RouteBoundaryEntry | undefined;
+  let bestDepth = -1;
+  for (const b of boundaries) {
+    const matches =
+      page.fsSegments && b.fsSegments
+        ? isFsSegmentPrefix(b.fsSegments, page.fsSegments)
+        : isSegmentPrefix(b.segments, page.segments);
+    if (!matches) continue;
+    const depth = b.fsSegments ? b.fsSegments.length : b.segments.length;
+    if (depth > bestDepth) {
+      best = b;
+      bestDepth = depth;
+    }
+  }
+  return best;
 }
 
 export function formatDynamicStatePattern(
@@ -137,6 +303,23 @@ export interface EmittedSlotMeta {
   animatedVariantPatterns: string[];
 }
 
+export interface EmittedBoundaryMeta {
+  entry: RouteBoundaryEntry;
+  hasState: boolean;
+  hasMsg: boolean;
+  hasContinuousAnim: boolean;
+  paramsType?: string;
+}
+
+export interface EmittedBoundaries {
+  loadingByEntry: Map<RouteBoundaryEntry, EmittedBoundaryMeta>;
+  errorByEntry: Map<RouteBoundaryEntry, EmittedBoundaryMeta>;
+  notFoundRenderBody: string[];
+  hasAnimatedNotFound: boolean;
+  hasAnimatedLoading: boolean;
+  hasAnimatedError: boolean;
+}
+
 export interface RouterEmitCollector {
   outDir: string;
   devtools: boolean;
@@ -152,6 +335,8 @@ export interface RouterEmitCollector {
   layoutMountExprs: string[];
   layoutHasState: boolean[];
   layoutHasContinuousAnim: boolean[];
+  boundaryStateFields: string[];
+  boundaryMountExprs: string[];
   pageStateVariants: string[];
   fromRouteArms: string[];
   pageMountArms: string[];

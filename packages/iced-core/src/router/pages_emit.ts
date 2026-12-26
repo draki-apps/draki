@@ -1,10 +1,18 @@
-import type { AppIrTree } from "@draki/core";
+import {
+  compareRouteSpecificity,
+  formatRoutePattern,
+  type AppIrTree,
+} from "@draki/core";
 import { emitTextChildren } from "../emit.ts";
+import { emitBoundaryCallExpr } from "./boundaries_emit.ts";
 import {
   emitPluginDispatchUpdateArm,
+  emitRouteToPathnameArm,
   emitSegmentMatchCondition,
+  findNearestBoundary,
   formatDynamicStatePattern,
   formatUpdateCallArgs,
+  type EmittedBoundaries,
   type EmittedSlotMeta,
   type RouterEmitCollector,
 } from "./helpers.ts";
@@ -13,13 +21,12 @@ import { emitRoutedUnitViewAndState } from "./unit_state_emit.ts";
 export function emitPagesCode(
   tree: AppIrTree,
   slotMeta: readonly EmittedSlotMeta[],
+  boundaries: EmittedBoundaries,
   col: RouterEmitCollector,
 ): void {
-  const pagesForMatching = [...tree.pages].sort((a, b) => {
-    const aStatic = a.segments.filter((s) => s.kind === "static").length;
-    const bStatic = b.segments.filter((s) => s.kind === "static").length;
-    return bStatic - aStatic || b.segments.length - a.segments.length;
-  });
+  const pagesForMatching = [...tree.pages].sort((a, b) =>
+    compareRouteSpecificity(a.segments, b.segments),
+  );
 
   for (const page of pagesForMatching) {
     const { cond, extracts } = emitSegmentMatchCondition(page.segments);
@@ -56,20 +63,7 @@ export function emitPagesCode(
       );
     }
 
-    if (page.segments.length === 0) {
-      col.routeToPathArms.push(`            Route::${page.variantName} => "/".to_string(),`);
-    } else if (page.params.length === 0) {
-      const literalPath = "/" + page.segments.map((s) => s.name).join("/");
-      col.routeToPathArms.push(
-        `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`,
-      );
-    } else {
-      const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
-      const bindings = page.params.join(", ");
-      col.routeToPathArms.push(
-        `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`,
-      );
-    }
+    col.routeToPathArms.push(emitRouteToPathnameArm(page));
 
     if (page.params.length === 0) {
       col.routeVariants.push(`    ${page.variantName},`);
@@ -219,6 +213,23 @@ export function emitPagesCode(
 
     let wrapExpr = `${page.viewFnName}(${pageCallArgs.join(", ")}).map(${mapClosure})`;
 
+    const nearestError = findNearestBoundary(page, tree.errorEntries ?? []);
+    const nearestLoading = findNearestBoundary(page, tree.loadingEntries ?? []);
+    const errorMeta = nearestError ? boundaries.errorByEntry.get(nearestError) : undefined;
+    const loadingMeta = nearestLoading ? boundaries.loadingByEntry.get(nearestLoading) : undefined;
+
+    if (errorMeta && loadingMeta) {
+      const errCall = emitBoundaryCallExpr(errorMeta, col, "owned");
+      const loadCall = emitBoundaryCallExpr(loadingMeta, col, "owned");
+      wrapExpr = `if router.error().is_some() { ${errCall} } else if router.is_loading() { ${loadCall} } else { ${wrapExpr} }`;
+    } else if (errorMeta) {
+      const errCall = emitBoundaryCallExpr(errorMeta, col, "owned");
+      wrapExpr = `if router.error().is_some() { ${errCall} } else { ${wrapExpr} }`;
+    } else if (loadingMeta) {
+      const loadCall = emitBoundaryCallExpr(loadingMeta, col, "owned");
+      wrapExpr = `if router.is_loading() { ${loadCall} } else { ${wrapExpr} }`;
+    }
+
     let pageTreeHasContinuousAnim = unit.anim.hasContinuousAnim;
     for (let i = page.layoutIndices.length - 1; i >= 0; i--) {
       const layoutIdx = page.layoutIndices[i]!;
@@ -265,14 +276,7 @@ export function emitPagesCode(
 
     if (col.devtools) {
       const routeEntry = col.devtoolsRoutes?.get(page.variantName);
-      const pattern =
-        routeEntry?.pattern ??
-        (page.segments.length === 0
-          ? "/"
-          : "/" +
-            page.segments
-              .map((s) => (s.kind === "dynamic" ? `[${s.name}]` : s.name))
-              .join("/"));
+      const pattern = routeEntry?.pattern ?? formatRoutePattern(page.segments);
       const layoutIds = routeEntry?.layoutIds ?? [];
       const slots = routeEntry?.slots ?? [];
       const emitStrVec = (items: readonly string[]): string =>

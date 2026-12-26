@@ -3,21 +3,35 @@ import { dirname, join, resolve } from "node:path";
 import { generateContractTs, parseRustContract } from "./contract.ts";
 import { evaluatePageFile } from "./eval.ts";
 import {
+  comparePrefixSpecificity,
+  compareRouteSpecificity,
+  formatRoutePattern,
+  fsSegmentsToPascal,
+  fsSegmentsToSnake,
+  isCatchAllSegment,
+  isFsSegmentPrefix,
+  isParamSegment,
   isSegmentPrefix,
   matchHrefToRoute,
   parseDirSegment,
   parseHrefUrl,
+  routePatternKey,
   segmentsToPascal,
   segmentsToSnake,
   toPascalCase,
   toSnakeCase,
+  validateRouteSegments,
 } from "./router/url.ts";
 import {
   StaticEvalError,
   type AppIrTree,
+  type FsRouteSegment,
+  type IrNode,
   type LayoutIrEntry,
   type PageIrEntry,
   type ParallelSlotEntry,
+  type RouteBoundaryEntry,
+  type RouteBoundaryKind,
   type RouteSegment,
   type RustContractSpec,
   type SlotFallbackEntry,
@@ -25,11 +39,40 @@ import {
 } from "./types.ts";
 
 export {
+  comparePrefixSpecificity,
+  compareRouteSpecificity,
+  formatRoutePattern,
+  isCatchAllSegment,
+  isFsSegmentPrefix,
+  isParamSegment,
+  isSegmentPrefix,
   matchHrefToRoute,
+  parseDirSegment,
   parseHrefUrl,
+  routePatternKey,
   toPascalCase,
   toSnakeCase,
+  validateRouteSegments,
 };
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Collects every IR root node across layouts, pages, parallel slots, and route boundaries. */
+export function collectAllTreeRoots(tree: AppIrTree): IrNode[] {
+  return [
+    ...tree.layouts.map((l) => l.ir.root),
+    ...tree.pages.map((p) => p.ir.root),
+    ...tree.parallelSlots.flatMap((s) => [
+      ...s.pages.map((p) => p.ir.root),
+      ...(s.fallback ? [s.fallback.ir.root] : []),
+    ]),
+    ...(tree.notFoundEntries ?? []).map((b) => b.ir.root),
+    ...(tree.loadingEntries ?? []).map((b) => b.ir.root),
+    ...(tree.errorEntries ?? []).map((b) => b.ir.root),
+  ];
+}
 
 async function isFile(path: string): Promise<boolean> {
   try {
@@ -49,7 +92,7 @@ async function isDir(path: string): Promise<boolean> {
 
 async function resolveRouteEntryFile(
   dir: string,
-  stem: "page" | "default",
+  stem: "page" | "default" | "not-found" | "loading" | "error",
 ): Promise<string | undefined> {
   const tsxPath = join(dir, `${stem}.tsx`);
   const mdxPath = join(dir, `${stem}.mdx`);
@@ -91,6 +134,19 @@ async function loadUnitContract(
   return contract;
 }
 
+interface BoundarySpec {
+  stem: "not-found" | "loading" | "error";
+  kind: RouteBoundaryKind;
+  snakePrefix: string;
+  pascalPrefix: string;
+}
+
+const BOUNDARY_SPECS: readonly BoundarySpec[] = [
+  { stem: "not-found", kind: "not_found", snakePrefix: "not_found", pascalPrefix: "NotFound" },
+  { stem: "loading", kind: "loading", snakePrefix: "loading", pascalPrefix: "Loading" },
+  { stem: "error", kind: "error", snakePrefix: "error", pascalPrefix: "Error" },
+];
+
 export async function discoverAndEvaluateAppTree(
   appDir: string,
 ): Promise<AppIrTree> {
@@ -102,6 +158,9 @@ export async function discoverAndEvaluateAppTree(
   const layouts: LayoutIrEntry[] = [];
   const pages: PageIrEntry[] = [];
   const parallelSlots: ParallelSlotEntry[] = [];
+  const notFoundEntries: RouteBoundaryEntry[] = [];
+  const loadingEntries: RouteBoundaryEntry[] = [];
+  const errorEntries: RouteBoundaryEntry[] = [];
 
   async function walkSlotDir(
     slotDir: string,
@@ -117,7 +176,7 @@ export async function discoverAndEvaluateAppTree(
       const defaultRs = join(slotDir, "default.rs");
       const contract = await loadUnitContract(defaultRs, join(slotDir, ".draki", "default.gen.ts"));
       const baseParams = slotBaseSegments
-        .filter((s) => s.kind === "dynamic")
+        .filter(isParamSegment)
         .map((s) => s.name);
 
       const ir = await evaluatePageFile({
@@ -142,12 +201,13 @@ export async function discoverAndEvaluateAppTree(
     ): Promise<void> {
       const pageEntry = await resolveRouteEntryFile(dir, "page");
       if (pageEntry) {
+        validateRouteSegments(segments, dir);
         const pageRs = join(dir, "page.rs");
         const contract = await loadUnitContract(pageRs, join(dir, ".draki", "page.gen.ts"));
         const pageSlug = segmentsToSnake(segments, "home");
         const variantName = segmentsToPascal(segments, "Home");
         const params = segments
-          .filter((s) => s.kind === "dynamic")
+          .filter(isParamSegment)
           .map((s) => s.name);
 
         const ir = await evaluatePageFile({
@@ -172,7 +232,9 @@ export async function discoverAndEvaluateAppTree(
       const entries = await readdir(dir, { withFileTypes: true });
       const subdirs = entries
         .filter((e) => e.isDirectory() && !e.name.startsWith("."))
-        .sort((a, b) => a.name.localeCompare(b.name));
+        .sort((a, b) => compareAscii(a.name, b.name));
+
+      const hasCatchAll = segments.some(isCatchAllSegment);
 
       for (const sub of subdirs) {
         if (sub.name.startsWith("@")) {
@@ -180,33 +242,58 @@ export async function discoverAndEvaluateAppTree(
             `Nested parallel route slot "${sub.name}" inside ${dir} is not supported yet.`,
           );
         }
-        await walkSlotPages(join(dir, sub.name), [...segments, parseDirSegment(sub.name)]);
+        const parsed = parseDirSegment(sub.name);
+        if (parsed.kind === "group") {
+          await walkSlotPages(join(dir, sub.name), segments);
+          continue;
+        }
+        if (hasCatchAll) {
+          throw new StaticEvalError(
+            `Catch-all segment must be the terminal segment of a route; nested segment "${sub.name}" is not allowed under ${dir}.`,
+          );
+        }
+        const nextSegments = [...segments, parsed];
+        validateRouteSegments(nextSegments, join(dir, sub.name));
+        await walkSlotPages(join(dir, sub.name), nextSegments);
       }
     }
 
     await walkSlotPages(slotDir, slotBaseSegments);
 
-    slotPages.sort((a, b) => {
-      const aStatic = a.segments.filter((s) => s.kind === "static").length;
-      const bStatic = b.segments.filter((s) => s.kind === "static").length;
-      return (
-        bStatic - aStatic ||
-        b.segments.length - a.segments.length ||
-        a.variantName.localeCompare(b.variantName)
-      );
-    });
+    const seenSlotPatterns = new Map<string, SlotRoutePageEntry>();
+    for (const sp of slotPages) {
+      const key = routePatternKey(sp.segments);
+      const existing = seenSlotPatterns.get(key);
+      if (existing) {
+        throw new StaticEvalError(
+          `Duplicate parallel slot route pattern "${formatRoutePattern(sp.segments)}" in "${slotDir}": "${existing.tsxPath}" and "${sp.tsxPath}" resolve to the same URL.`,
+        );
+      }
+      seenSlotPatterns.set(key, sp);
+    }
+
+    slotPages.sort(
+      (a, b) =>
+        compareRouteSpecificity(a.segments, b.segments) ||
+        compareAscii(a.variantName, b.variantName),
+    );
 
     return { pages: slotPages, fallback };
   }
 
-  async function walk(dir: string, segments: RouteSegment[]): Promise<void> {
+  async function walk(
+    dir: string,
+    segments: RouteSegment[],
+    fsSegments: FsRouteSegment[],
+    activeLayoutIndices: readonly number[],
+  ): Promise<void> {
     const entries = await readdir(dir, { withFileTypes: true });
     const slotDirs = entries
       .filter((e) => e.isDirectory() && e.name.startsWith("@"))
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort((a, b) => compareAscii(a.name, b.name));
     const normalSubdirs = entries
       .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !e.name.startsWith("@"))
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort((a, b) => compareAscii(a.name, b.name));
 
     const layoutTsx = join(dir, "layout.tsx");
     const hasLayout = await isFile(layoutTsx);
@@ -217,13 +304,16 @@ export async function discoverAndEvaluateAppTree(
       );
     }
 
+    let nextLayoutIndices = [...activeLayoutIndices];
+
     if (hasLayout) {
+      validateRouteSegments(segments, dir);
       const layoutRs = join(dir, "layout.rs");
       const contract = await loadUnitContract(layoutRs, join(dir, ".draki", "layout.gen.ts"));
-      const slug = segmentsToSnake(segments, "root");
-      const pascal = segmentsToPascal(segments, "Root");
+      const slug = fsSegmentsToSnake(fsSegments, "root");
+      const pascal = fsSegmentsToPascal(fsSegments, "Root");
       const layoutParams = segments
-        .filter((s) => s.kind === "dynamic")
+        .filter(isParamSegment)
         .map((s) => s.name);
 
       const slotNames = slotDirs.map((d) => {
@@ -246,6 +336,7 @@ export async function discoverAndEvaluateAppTree(
 
       layouts.push({
         segments: [...segments],
+        fsSegments: [...fsSegments],
         tsxPath: layoutTsx,
         ...(contract ? { rsPath: layoutRs, contract } : {}),
         moduleName: `layout_${slug}`,
@@ -257,6 +348,8 @@ export async function discoverAndEvaluateAppTree(
         parallelSlotIndices: ownedSlotIndices,
         ir,
       });
+
+      nextLayoutIndices = [...activeLayoutIndices, layoutIndex];
 
       for (let i = 0; i < slotDirs.length; i++) {
         const slotDir = slotDirs[i]!;
@@ -285,14 +378,58 @@ export async function discoverAndEvaluateAppTree(
       }
     }
 
+    // Discover optional route boundary files (`not-found`, `loading`, `error`).
+    for (const spec of BOUNDARY_SPECS) {
+      const boundaryEntry = await resolveRouteEntryFile(dir, spec.stem);
+      if (!boundaryEntry) continue;
+      validateRouteSegments(segments, dir);
+      const boundaryRs = join(dir, `${spec.stem}.rs`);
+      const contract = await loadUnitContract(
+        boundaryRs,
+        join(dir, ".draki", `${spec.stem}.gen.ts`),
+      );
+      const slug = fsSegmentsToSnake(fsSegments, "root");
+      const pascal = fsSegmentsToPascal(fsSegments, "Root");
+      const params = segments.filter(isParamSegment).map((s) => s.name);
+
+      const ir = await evaluatePageFile({
+        entry: boundaryEntry,
+        kind: "page",
+        params,
+      });
+
+      const entry: RouteBoundaryEntry = {
+        kind: spec.kind,
+        segments: [...segments],
+        fsSegments: [...fsSegments],
+        tsxPath: boundaryEntry,
+        ...(contract ? { rsPath: boundaryRs, contract } : {}),
+        moduleName: `${spec.snakePrefix}_${slug}`,
+        fieldName: `${spec.snakePrefix}_${slug}`,
+        appMsgVariant: `${spec.pascalPrefix}${pascal}`,
+        viewFnName: `view_${spec.snakePrefix}_${slug}`,
+        params,
+        layoutIndices: [...nextLayoutIndices],
+        ir,
+      };
+
+      const boundaryBuckets: Record<RouteBoundaryKind, RouteBoundaryEntry[]> = {
+        not_found: notFoundEntries,
+        loading: loadingEntries,
+        error: errorEntries,
+      };
+      boundaryBuckets[spec.kind].push(entry);
+    }
+
     const pageEntry = await resolveRouteEntryFile(dir, "page");
     if (pageEntry) {
+      validateRouteSegments(segments, dir);
       const pageRs = join(dir, "page.rs");
       const contract = await loadUnitContract(pageRs, join(dir, ".draki", "page.gen.ts"));
       const slug = segmentsToSnake(segments, "home");
       const variantName = segmentsToPascal(segments, "Home");
       const params = segments
-        .filter((s) => s.kind === "dynamic")
+        .filter(isParamSegment)
         .map((s) => s.name);
 
       const ir = await evaluatePageFile({
@@ -303,6 +440,7 @@ export async function discoverAndEvaluateAppTree(
 
       pages.push({
         segments: [...segments],
+        fsSegments: [...fsSegments],
         tsxPath: pageEntry,
         ...(contract ? { rsPath: pageRs, contract } : {}),
         variantName,
@@ -310,26 +448,101 @@ export async function discoverAndEvaluateAppTree(
         appMsgVariant: `Page${variantName}`,
         viewFnName: `view_page_${slug}`,
         params,
-        layoutIndices: [],
+        layoutIndices: [...nextLayoutIndices],
         ir,
       });
     }
 
+    const hasCatchAll = segments.some(isCatchAllSegment);
+
     for (const sub of normalSubdirs) {
-      await walk(join(dir, sub.name), [...segments, parseDirSegment(sub.name)]);
+      const parsed = parseDirSegment(sub.name);
+      if (parsed.kind === "group") {
+        await walk(
+          join(dir, sub.name),
+          segments,
+          [...fsSegments, parsed],
+          nextLayoutIndices,
+        );
+        continue;
+      }
+      if (hasCatchAll) {
+        throw new StaticEvalError(
+          `Catch-all segment must be the terminal segment of a route; nested segment "${sub.name}" is not allowed under ${dir}.`,
+        );
+      }
+      const nextSegments = [...segments, parsed];
+      validateRouteSegments(nextSegments, join(dir, sub.name));
+      await walk(
+        join(dir, sub.name),
+        nextSegments,
+        [...fsSegments, parsed],
+        nextLayoutIndices,
+      );
     }
   }
 
-  await walk(absAppDir, []);
+  await walk(absAppDir, [], [], []);
 
   if (pages.length === 0) {
     throw new StaticEvalError(`No page.tsx or page.mdx files found under ${absAppDir}.`);
   }
 
+  // Detect duplicate effective URL patterns (including collisions across route groups).
+  const seenPatterns = new Map<string, PageIrEntry>();
+  for (const page of pages) {
+    const key = routePatternKey(page.segments);
+    const existing = seenPatterns.get(key);
+    if (existing) {
+      throw new StaticEvalError(
+        `Duplicate route URL pattern "${formatRoutePattern(page.segments)}": "${existing.tsxPath}" and "${page.tsxPath}" resolve to the same URL.`,
+      );
+    }
+    seenPatterns.set(key, page);
+  }
+
+  const seenLayoutFields = new Map<string, LayoutIrEntry>();
+  for (const layout of layouts) {
+    const existing = seenLayoutFields.get(layout.fieldName);
+    if (existing) {
+      throw new StaticEvalError(
+        `Duplicate normalized layout identifier "${layout.fieldName}": "${existing.tsxPath}" and "${layout.tsxPath}" collide.`,
+      );
+    }
+    seenLayoutFields.set(layout.fieldName, layout);
+  }
+
+  const seenBoundaryFields = new Map<string, RouteBoundaryEntry>();
+  for (const boundary of [...notFoundEntries, ...loadingEntries, ...errorEntries]) {
+    const existing = seenBoundaryFields.get(boundary.fieldName);
+    if (existing) {
+      throw new StaticEvalError(
+        `Duplicate normalized route boundary identifier "${boundary.fieldName}": "${existing.tsxPath}" and "${boundary.tsxPath}" collide.`,
+      );
+    }
+    seenBoundaryFields.set(boundary.fieldName, boundary);
+  }
+
+  const seenNotFoundPatterns = new Map<string, RouteBoundaryEntry>();
+  for (const nf of notFoundEntries) {
+    const key = routePatternKey(nf.segments);
+    const existing = seenNotFoundPatterns.get(key);
+    if (existing) {
+      throw new StaticEvalError(
+        `Duplicate not-found boundary for URL prefix "${formatRoutePattern(nf.segments)}": "${existing.tsxPath}" and "${nf.tsxPath}" resolve to the same prefix.`,
+      );
+    }
+    seenNotFoundPatterns.set(key, nf);
+  }
+
   pages.sort((a, b) => {
     const aRoot = a.segments.length === 0 ? 0 : 1;
     const bRoot = b.segments.length === 0 ? 0 : 1;
-    return aRoot - bRoot || a.variantName.localeCompare(b.variantName);
+    return (
+      aRoot - bRoot ||
+      compareRouteSpecificity(a.segments, b.segments) ||
+      compareAscii(a.variantName, b.variantName)
+    );
   });
 
   const seen = new Set<string>();
@@ -342,13 +555,13 @@ export async function discoverAndEvaluateAppTree(
     seen.add(page.variantName);
   }
 
-  for (const page of pages) {
-    page.layoutIndices = layouts
-      .map((layout, idx) => ({ idx, depth: layout.segments.length, layout }))
-      .filter(({ layout }) => isSegmentPrefix(layout.segments, page.segments))
-      .sort((a, b) => a.depth - b.depth)
-      .map(({ idx }) => idx);
-  }
-
-  return { appDir: absAppDir, layouts, pages, parallelSlots };
+  return {
+    appDir: absAppDir,
+    layouts,
+    pages,
+    parallelSlots,
+    notFoundEntries,
+    loadingEntries,
+    errorEntries,
+  };
 }

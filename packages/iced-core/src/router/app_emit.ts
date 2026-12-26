@@ -2,6 +2,7 @@ import type { DrakiWindowConfig } from "@draki/core";
 
 export interface AppEmitParams {
   hasAnySlot: boolean;
+  hasBoundaryState: boolean;
   initialUrl: string;
   initialFallbackState: string;
   defaultTheme: "light" | "dark" | "system";
@@ -11,6 +12,7 @@ export interface AppEmitParams {
   hasActiveAnimExpr: string;
   updateArms: string[];
   viewArms: string[];
+  notFoundRenderBody: string[];
   titleArms: string[];
   hasExhaustiveTitleArms: boolean;
   defaultTitleExpr: string;
@@ -589,11 +591,23 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "            AppMessage::Router(router_msg) => {",
     "                let prev_pathname = self.router.pathname().to_string();",
     "                let changed = match router_msg {",
-    "                    RouterMessage::Push(loc) => self.router.push(loc),",
-    "                    RouterMessage::Replace(loc) => self.router.replace(loc),",
-    "                    RouterMessage::Back => self.router.back(),",
-    "                    RouterMessage::Forward => self.router.forward(),",
-    "                    RouterMessage::Jump(index) => self.router.jump_to(index),",
+    "                    RouterMessage::Push(loc) => self.router.navigate_checked(loc).did_navigate(),",
+    "                    RouterMessage::Replace(loc) => self.router.replace_checked(loc).did_navigate(),",
+    "                    RouterMessage::Back => self.router.back_checked().did_navigate(),",
+    "                    RouterMessage::Forward => self.router.forward_checked().did_navigate(),",
+    "                    RouterMessage::Jump(index) => self.router.jump_to_checked(index).did_navigate(),",
+    "                    RouterMessage::SetLoading(loading) => {",
+    "                        self.router.set_loading(loading);",
+    "                        false",
+    "                    }",
+    "                    RouterMessage::SetError(err) => {",
+    "                        self.router.set_error(err);",
+    "                        false",
+    "                    }",
+    "                    RouterMessage::ClearError => {",
+    "                        self.router.clear_error();",
+    "                        false",
+    "                    }",
     "                };",
     "                if changed && self.router.pathname() != prev_pathname {",
     "                    let mut mount_tasks = Vec::new();",
@@ -747,6 +761,9 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "                };",
     "                std::mem::swap(&mut self.router, &mut sec.router);",
     "                std::mem::swap(&mut self.layouts, &mut sec.layouts);",
+    ...(p.hasBoundaryState
+      ? ["                std::mem::swap(&mut self.boundaries, &mut sec.boundaries);"]
+      : []),
     ...(p.hasAnySlot ? ["                std::mem::swap(&mut self.slots, &mut sec.slots);"] : []),
     "                std::mem::swap(&mut self.page, &mut sec.page);",
     "                let prev_active = self.active_update_window.replace(win_id);",
@@ -754,6 +771,9 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "                self.active_update_window = prev_active;",
     "                std::mem::swap(&mut self.router, &mut sec.router);",
     "                std::mem::swap(&mut self.layouts, &mut sec.layouts);",
+    ...(p.hasBoundaryState
+      ? ["                std::mem::swap(&mut self.boundaries, &mut sec.boundaries);"]
+      : []),
     ...(p.hasAnySlot ? ["                std::mem::swap(&mut self.slots, &mut sec.slots);"] : []),
     "                std::mem::swap(&mut self.page, &mut sec.page);",
     "                self.secondary_windows.insert(win_id, sec);",
@@ -824,6 +844,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    pub label: String,",
     "    pub router: Router,",
     "    pub layouts: LayoutStates,",
+    ...(p.hasBoundaryState ? ["    pub boundaries: BoundaryStates,"] : []),
     ...(p.hasAnySlot ? ["    pub slots: ParallelSlotStates,"] : []),
     "    pub page: PageState,",
     "    pub title_override: Option<String>,",
@@ -836,6 +857,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    pub theme_preference: ThemePreference,",
     "    pub system_theme: ThemeMode,",
     "    pub layouts: LayoutStates,",
+    ...(p.hasBoundaryState ? ["    pub boundaries: BoundaryStates,"] : []),
     ...(p.hasAnySlot ? ["    pub slots: ParallelSlotStates,"] : []),
     "    pub page: PageState,",
     "    now: iced::time::Instant,",
@@ -870,6 +892,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     '            .field("theme_preference", &self.theme_preference)',
     '            .field("system_theme", &self.system_theme)',
     '            .field("layouts", &self.layouts)',
+    ...(p.hasBoundaryState ? ['            .field("boundaries", &self.boundaries)'] : []),
     ...(p.hasAnySlot ? ['            .field("slots", &self.slots)'] : []),
     '            .field("page", &self.page)',
     "            .finish_non_exhaustive()",
@@ -918,6 +941,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "            theme_preference,",
     "            system_theme: theme,",
     "            layouts,",
+    ...(p.hasBoundaryState ? ["            boundaries: BoundaryStates::default(),"] : []),
     ...(p.hasAnySlot ? ["            slots,"] : []),
     "            page,",
     "            now,",
@@ -1102,12 +1126,14 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     `        let initial_route = Route::match_pathname(initial_location.pathname()).unwrap_or(${p.initialFallbackState});`,
     "        let initial_path = initial_location.pathname().to_string();",
     "        let mut layouts = LayoutStates::default();",
+    ...(p.hasBoundaryState ? ["        let mut boundaries = BoundaryStates::default();"] : []),
     ...(p.hasAnySlot
       ? ["        let mut slots = ParallelSlotStates::from_pathname(&initial_path);"]
       : []),
     "        let mut page = PageState::from_route(&initial_route);",
     "        let mount_task = iced::Task::batch([",
     "            layouts.on_mount(&initial_path),",
+    ...(p.hasBoundaryState ? ["            boundaries.on_mount(&initial_path),"] : []),
     "            page.on_mount(&initial_path),",
     ...(p.hasAnySlot ? ["            slots.on_mount(&initial_path),"] : []),
     "        ])",
@@ -1116,6 +1142,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "            label: opts.label.clone(),",
     "            router: Router::new(initial_location),",
     "            layouts,",
+    ...(p.hasBoundaryState ? ["            boundaries,"] : []),
     ...(p.hasAnySlot ? ["            slots,"] : []),
     "            page,",
     "            title_override: opts.title,",
@@ -1269,6 +1296,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "        let tasks = vec![",
     "            iced::system::theme().map(AppMessage::SystemThemeChanged),",
     "            app.layouts.on_mount(&initial_path),",
+    ...(p.hasBoundaryState ? ["            app.boundaries.on_mount(&initial_path),"] : []),
     "            app.page.on_mount(&initial_path),",
     ...(p.hasAnySlot ? ["            app.slots.on_mount(&initial_path),"] : []),
     "        ];",
@@ -1303,6 +1331,9 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    ) -> String {",
     ...(p.titleArms.length > 0
       ? [
+          "        if router.current_route::<Route>().is_none() {",
+          `            return ${computeTitleDefaultExpr};`,
+          "        }",
           "        match page {",
           ...p.titleArms,
           ...(p.hasExhaustiveTitleArms ? [] : [`            _ => ${computeTitleDefaultExpr},`]),
@@ -1483,10 +1514,26 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "    }",
         ]),
     "",
-    "    #[allow(unused_variables)]",
+    "    #[allow(unused_variables, clippy::too_many_arguments)]",
+    "    fn render_not_found<'a>(",
+    "        router: &'a Router,",
+    "        layouts: &'a LayoutStates,",
+    ...(p.hasBoundaryState ? ["        boundaries: &'a BoundaryStates,"] : []),
+    ...(p.hasAnySlot ? ["        slots: &'a ParallelSlotStates,"] : []),
+    "        theme_ctx: ThemeContext,",
+    "        anim: AnimClock,",
+    ...(p.devtools
+      ? ["        devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,"]
+      : []),
+    "    ) -> iced::Element<'a, AppMessage> {",
+    ...p.notFoundRenderBody,
+    "    }",
+    "",
+    "    #[allow(unused_variables, clippy::too_many_arguments)]",
     "    fn render_surface<'a>(",
     "        router: &'a Router,",
     "        layouts: &'a LayoutStates,",
+    ...(p.hasBoundaryState ? ["        boundaries: &'a BoundaryStates,"] : []),
     ...(p.hasAnySlot ? ["        slots: &'a ParallelSlotStates,"] : []),
     "        page: &'a PageState,",
     "        theme_ctx: ThemeContext,",
@@ -1495,6 +1542,17 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
       ? ["        devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,"]
       : []),
     "    ) -> iced::Element<'a, AppMessage> {",
+    "        if router.current_route::<Route>().is_none() {",
+    "            return Self::render_not_found(",
+    "                router,",
+    "                layouts,",
+    ...(p.hasBoundaryState ? ["                boundaries,"] : []),
+    ...(p.hasAnySlot ? ["                slots,"] : []),
+    "                theme_ctx,",
+    "                anim,",
+    ...(p.devtools ? ["                devtools_hub,"] : []),
+    "            );",
+    "        }",
     "        match page {",
     ...p.viewArms,
     "        }",
@@ -1509,6 +1567,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "        let root_el = Self::render_surface(",
           "            &self.router,",
           "            &self.layouts,",
+          ...(p.hasBoundaryState ? ["            &self.boundaries,"] : []),
           ...(p.hasAnySlot ? ["            &self.slots,"] : []),
           "            &self.page,",
           "            theme_ctx,",
@@ -1524,6 +1583,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "        Self::render_surface(",
           "            &self.router,",
           "            &self.layouts,",
+          ...(p.hasBoundaryState ? ["            &self.boundaries,"] : []),
           ...(p.hasAnySlot ? ["            &self.slots,"] : []),
           "            &self.page,",
           "            theme_ctx,",
@@ -1542,6 +1602,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "            return Self::render_surface(",
           "                &sec.router,",
           "                &sec.layouts,",
+          ...(p.hasBoundaryState ? ["                &sec.boundaries,"] : []),
           ...(p.hasAnySlot ? ["                &sec.slots,"] : []),
           "                &sec.page,",
           "                theme_ctx,",
@@ -1554,6 +1615,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "            return Self::render_surface(",
           "                &sec.router,",
           "                &sec.layouts,",
+          ...(p.hasBoundaryState ? ["                &sec.boundaries,"] : []),
           ...(p.hasAnySlot ? ["                &sec.slots,"] : []),
           "                &sec.page,",
           "                theme_ctx,",

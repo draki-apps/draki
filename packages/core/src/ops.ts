@@ -124,6 +124,9 @@ const DIRECT_BINDINGS = new Set([
   "route_starts_with",
   "route_can_go_back",
   "route_can_go_forward",
+  "route_is_loading",
+  "route_has_error",
+  "route_error_message",
   "theme_is_dark",
   "theme_is_light",
   "theme_is_system",
@@ -237,6 +240,9 @@ export function toIrExpr(value: unknown): IrExpr {
     case "route_starts_with":
     case "route_can_go_back":
     case "route_can_go_forward":
+    case "route_is_loading":
+    case "route_has_error":
+    case "route_error_message":
     case "theme_is_dark":
     case "theme_is_light":
     case "theme_is_system":

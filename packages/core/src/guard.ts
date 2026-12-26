@@ -53,6 +53,7 @@ const CHART_SKIP_PROPS = new Set([
 const DATA_PASSTHROUGH_BINDINGS = new Set([
   "route_pathname", "route_hash", "route_query", "route_query_has",
   "route_is", "route_starts_with", "route_can_go_back", "route_can_go_forward",
+  "route_is_loading", "route_has_error", "route_error_message",
   "theme_is_dark", "theme_is_light", "theme_is_system", "theme_name",
 ]);
 
@@ -143,7 +144,13 @@ function lowerBindingChild(binding: DrakiBinding, tag: string, allowStateChild: 
     if (!allowStateChild) throw new StaticEvalError(`${label} cannot be placed directly inside <${tag}>. Wrap it in a text primitive.`, { tag });
   };
   if (binding.kind === "param") { ensureText(`Symbolic route param "params.${binding.name}"`); return { kind: "param", name: binding.name }; }
-  if (binding.kind === "route_pathname" || binding.kind === "route_hash" || binding.kind === "route_query" || binding.kind === "theme_name") {
+  if (
+    binding.kind === "route_pathname" ||
+    binding.kind === "route_hash" ||
+    binding.kind === "route_query" ||
+    binding.kind === "route_error_message" ||
+    binding.kind === "theme_name"
+  ) {
     ensureText(`Symbolic route/theme value "${binding.kind}"`);
     return binding;
   }

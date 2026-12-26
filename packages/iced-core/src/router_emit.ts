@@ -18,6 +18,7 @@ import {
   emitMotionTrackConstants,
 } from "./motion_emit.ts";
 import { emitAppStructAndImpl } from "./router/app_emit.ts";
+import { emitBoundariesCode } from "./router/boundaries_emit.ts";
 import { emitInitialUrl, type RouterEmitCollector } from "./router/helpers.ts";
 import { emitLayoutsCode } from "./router/layouts_emit.ts";
 import { emitPagesCode } from "./router/pages_emit.ts";
@@ -86,6 +87,8 @@ export function generateAppRouterRs(
     layoutMountExprs: [],
     layoutHasState: [],
     layoutHasContinuousAnim: [],
+    boundaryStateFields: [],
+    boundaryMountExprs: [],
     pageStateVariants: [],
     fromRouteArms: [],
     pageMountArms: [],
@@ -127,9 +130,9 @@ export function generateAppRouterRs(
     return emitted;
   });
 
-  // 2. Layouts & 3. Pages
   emitLayoutsCode(tree, col);
-  emitPagesCode(tree, slotMeta, col);
+  const boundaries = emitBoundariesCode(tree, slotMeta, col);
+  emitPagesCode(tree, slotMeta, boundaries, col);
 
   const initialPage = tree.pages[0]!;
   const initialUrl = emitInitialUrl(initialPage.segments);
@@ -141,6 +144,7 @@ export function generateAppRouterRs(
           .join(", ")} }`;
 
   const hasAnySlot = slotMeta.length > 0;
+  const hasBoundaryState = col.boundaryStateFields.length > 0;
   const svgConsts = emitSvgPoolConstants(col.svgPool);
   const imageConsts = emitImagePoolConstants(col.imagePool);
   const motionConsts = emitMotionCurveConstants(col.motionCurves);
@@ -153,6 +157,9 @@ export function generateAppRouterRs(
       ...s.pages.map((p) => p.ir.root),
       ...(s.fallback ? [s.fallback.ir.root] : []),
     ]),
+    ...(tree.notFoundEntries ?? []).map((b) => b.ir.root),
+    ...(tree.loadingEntries ?? []).map((b) => b.ir.root),
+    ...(tree.errorEntries ?? []).map((b) => b.ir.root),
   ];
   const fontIncludeLines = collectReferencedFontAssets(allIrRoots).map(
     (asset) =>
@@ -170,7 +177,9 @@ export function generateAppRouterRs(
 
   const animCheckExprs: string[] = ["self.theme_anim.is_animating(self.now)"];
   if (col.animatedPagePatterns.length > 0) {
-    animCheckExprs.push(`matches!(&self.page, ${col.animatedPagePatterns.join(" | ")})`);
+    animCheckExprs.push(
+      `(self.router.current_route::<Route>().is_some() && matches!(&self.page, ${col.animatedPagePatterns.join(" | ")}))`,
+    );
   }
   for (const sm of slotMeta) {
     if (sm.animatedVariantPatterns.length > 0) {
@@ -178,6 +187,15 @@ export function generateAppRouterRs(
         `matches!(&self.slots.${sm.fieldName}, ${sm.animatedVariantPatterns.join(" | ")})`,
       );
     }
+  }
+  if (boundaries.hasAnimatedNotFound) {
+    animCheckExprs.push("self.router.current_route::<Route>().is_none()");
+  }
+  if (boundaries.hasAnimatedError) {
+    animCheckExprs.push("self.router.error().is_some()");
+  }
+  if (boundaries.hasAnimatedLoading) {
+    animCheckExprs.push("self.router.is_loading()");
   }
   const hasActiveAnimExpr = animCheckExprs.join(" || ");
 
@@ -230,6 +248,25 @@ export function generateAppRouterRs(
       : ["        iced::Task::none()"]),
     "    }",
     "}",
+    ...(hasBoundaryState
+      ? [
+          "",
+          "#[derive(Debug, Default)]",
+          "pub struct BoundaryStates {",
+          ...col.boundaryStateFields,
+          "}",
+          "",
+          "#[allow(dead_code)]",
+          "impl BoundaryStates {",
+          "    #[allow(unused_variables, clippy::unit_arg)]",
+          "    pub fn on_mount(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
+          ...(col.boundaryMountExprs.length > 0
+            ? [`        iced::Task::batch([${col.boundaryMountExprs.join(", ")}])`]
+            : ["        iced::Task::none()"]),
+          "    }",
+          "}",
+        ]
+      : []),
     "",
     ...slotEnumDefs,
     "",
@@ -281,6 +318,7 @@ export function generateAppRouterRs(
     "",
     ...emitAppStructAndImpl({
       hasAnySlot,
+      hasBoundaryState,
       initialUrl,
       initialFallbackState,
       defaultTheme,
@@ -290,6 +328,7 @@ export function generateAppRouterRs(
       hasActiveAnimExpr,
       updateArms: col.updateArms,
       viewArms: col.viewArms,
+      notFoundRenderBody: boundaries.notFoundRenderBody,
       titleArms: col.titleArms,
       hasExhaustiveTitleArms: col.titleArms.length === tree.pages.length,
       defaultTitleExpr: col.defaultTitleExpr ?? '"Draki App".to_string()',

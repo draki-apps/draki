@@ -27,7 +27,14 @@ export { emitPayloadMessageClosure, emitUnitMessageExpr };
 export function emitRouteTextExpr(
   child: Extract<
     IrChild,
-    { kind: "route_pathname" | "route_hash" | "route_query" | "theme_name" }
+    {
+      kind:
+        | "route_pathname"
+        | "route_hash"
+        | "route_query"
+        | "route_error_message"
+        | "theme_name";
+    }
   >,
 ): string {
   switch (child.kind) {
@@ -37,6 +44,8 @@ export function emitRouteTextExpr(
       return `router.hash().unwrap_or("")`;
     case "route_query":
       return `router.query(${escapeRustString(child.key)}).unwrap_or("")`;
+    case "route_error_message":
+      return `router.error().unwrap_or("")`;
     case "theme_name":
       return "theme_mode.as_str()";
   }
@@ -80,6 +89,7 @@ export function emitTextChildren(
       only.kind === "route_pathname" ||
       only.kind === "route_hash" ||
       only.kind === "route_query" ||
+      only.kind === "route_error_message" ||
       only.kind === "theme_name"
     ) {
       return emitRouteTextExpr(only);
@@ -111,6 +121,7 @@ export function emitTextChildren(
       child.kind === "route_pathname" ||
       child.kind === "route_hash" ||
       child.kind === "route_query" ||
+      child.kind === "route_error_message" ||
       child.kind === "theme_name"
     ) {
       fmtStr += "{}";
@@ -139,6 +150,10 @@ export function emitBoolExpr(
       return "router.can_go_back()";
     case "route_can_go_forward":
       return "router.can_go_forward()";
+    case "route_is_loading":
+      return "router.is_loading()";
+    case "route_has_error":
+      return "router.error().is_some()";
     case "route_query_has":
       return `router.query(${escapeRustString(val.key)}).is_some()`;
     case "route_starts_with":

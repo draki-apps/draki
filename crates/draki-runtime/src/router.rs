@@ -1,4 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Maximum redirect hops allowed during a single guarded navigation before declaring a redirect loop.
+pub const DEFAULT_MAX_REDIRECT_HOPS: usize = 8;
 
 /// Parsed URL location consisting of a normalized pathname, sorted query map, and optional hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +101,52 @@ pub trait DrakiRoute: Sized {
     fn to_pathname(&self) -> String;
 }
 
+/// Outcome returned by a [`RouteGuard`] hook when evaluating a navigation transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardDecision {
+    Allow,
+    Redirect(Location),
+    Block(String),
+}
+
+/// Result of a guard-checked navigation attempt on [`Router`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavigationResult {
+    Navigated(Location),
+    Unchanged,
+    Redirected {
+        from: Location,
+        to: Location,
+        hops: usize,
+    },
+    Blocked {
+        target: Location,
+        reason: String,
+    },
+    RedirectLoop {
+        target: Location,
+        max_hops: usize,
+    },
+}
+
+impl NavigationResult {
+    /// Returns `true` if navigation completed (either directly or after redirect resolution).
+    pub fn did_navigate(&self) -> bool {
+        matches!(self, Self::Navigated(_) | Self::Redirected { .. })
+    }
+}
+
+/// Intercepts route transitions for authentication, permissions, unsaved-changes checks, and redirects.
+pub trait RouteGuard: Send + Sync {
+    fn before_navigate(&self, _from: &Location, _to: &Location) -> GuardDecision {
+        GuardDecision::Allow
+    }
+
+    fn can_deactivate(&self, _from: &Location, _to: &Location) -> GuardDecision {
+        GuardDecision::Allow
+    }
+}
+
 /// Navigation commands handled by the host application shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterMessage {
@@ -105,13 +155,21 @@ pub enum RouterMessage {
     Back,
     Forward,
     Jump(usize),
+    SetLoading(bool),
+    SetError(Option<String>),
+    ClearError,
 }
 
-/// Browser-like linear history stack supporting push, replace, back, and forward navigation.
-#[derive(Debug, Clone)]
+/// Browser-like linear history stack supporting push, replace, back, forward, guards, and boundary state.
+#[derive(Clone, derive_more::Debug)]
 pub struct Router {
     history: Vec<Location>,
     cursor: usize,
+    #[debug("{}", guards.len())]
+    guards: Vec<Arc<dyn RouteGuard>>,
+    loading: bool,
+    error: Option<String>,
+    max_redirect_hops: usize,
 }
 
 impl Router {
@@ -119,7 +177,44 @@ impl Router {
         Self {
             history: vec![initial],
             cursor: 0,
+            guards: Vec::new(),
+            loading: false,
+            error: None,
+            max_redirect_hops: DEFAULT_MAX_REDIRECT_HOPS,
         }
+    }
+
+    pub fn with_max_redirect_hops(mut self, max_hops: usize) -> Self {
+        self.max_redirect_hops = max_hops;
+        self
+    }
+
+    pub fn add_guard(&mut self, guard: Arc<dyn RouteGuard>) {
+        self.guards.push(guard);
+    }
+
+    pub fn guard_count(&self) -> usize {
+        self.guards.len()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn set_loading(&mut self, loading: bool) {
+        self.loading = loading;
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn set_error(&mut self, error: Option<String>) {
+        self.error = error;
+    }
+
+    pub fn clear_error(&mut self) {
+        self.error = None;
     }
 
     pub fn current(&self) -> &Location {
@@ -173,6 +268,8 @@ impl Router {
         self.history.truncate(self.cursor + 1);
         self.history.push(location);
         self.cursor += 1;
+        self.loading = false;
+        self.error = None;
         true
     }
 
@@ -181,12 +278,143 @@ impl Router {
             return false;
         }
         self.history[self.cursor] = location;
+        self.loading = false;
+        self.error = None;
         true
+    }
+
+    fn evaluate_guards(&self, initial_target: Location) -> NavigationResult {
+        let from = self.current().clone();
+        if from == initial_target {
+            return NavigationResult::Unchanged;
+        }
+        let mut target = initial_target.clone();
+        let mut hops: usize = 0;
+
+        'resolve: loop {
+            for phase_is_deactivate in [true, false] {
+                for guard in &self.guards {
+                    let decision = if phase_is_deactivate {
+                        guard.can_deactivate(&from, &target)
+                    } else {
+                        guard.before_navigate(&from, &target)
+                    };
+                    match decision {
+                        GuardDecision::Allow => {}
+                        GuardDecision::Block(reason) => {
+                            return NavigationResult::Blocked { target, reason };
+                        }
+                        GuardDecision::Redirect(next) => {
+                            hops += 1;
+                            if hops > self.max_redirect_hops {
+                                return NavigationResult::RedirectLoop {
+                                    target: next,
+                                    max_hops: self.max_redirect_hops,
+                                };
+                            }
+                            target = next;
+                            continue 'resolve;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        if hops > 0 {
+            NavigationResult::Redirected {
+                from: initial_target,
+                to: target,
+                hops,
+            }
+        } else {
+            NavigationResult::Navigated(target)
+        }
+    }
+
+    pub fn navigate_checked(&mut self, location: Location) -> NavigationResult {
+        let result = self.evaluate_guards(location);
+        match &result {
+            NavigationResult::Navigated(dest) => {
+                let _ = self.push(dest.clone());
+            }
+            NavigationResult::Redirected { to, .. } => {
+                let _ = self.push(to.clone());
+                self.loading = false;
+                self.error = None;
+            }
+            NavigationResult::Unchanged
+            | NavigationResult::Blocked { .. }
+            | NavigationResult::RedirectLoop { .. } => {}
+        }
+        result
+    }
+
+    pub fn replace_checked(&mut self, location: Location) -> NavigationResult {
+        let result = self.evaluate_guards(location);
+        match &result {
+            NavigationResult::Navigated(dest) => {
+                let _ = self.replace(dest.clone());
+            }
+            NavigationResult::Redirected { to, .. } => {
+                let _ = self.replace(to.clone());
+                self.loading = false;
+                self.error = None;
+            }
+            NavigationResult::Unchanged
+            | NavigationResult::Blocked { .. }
+            | NavigationResult::RedirectLoop { .. } => {}
+        }
+        result
+    }
+
+    fn move_cursor_checked(&mut self, target_index: usize) -> NavigationResult {
+        let target = self.history[target_index].clone();
+        let result = self.evaluate_guards(target);
+        match &result {
+            NavigationResult::Navigated(_) => {
+                self.cursor = target_index;
+                self.loading = false;
+                self.error = None;
+            }
+            NavigationResult::Redirected { to, .. } => {
+                let _ = self.push(to.clone());
+                self.loading = false;
+                self.error = None;
+            }
+            NavigationResult::Unchanged
+            | NavigationResult::Blocked { .. }
+            | NavigationResult::RedirectLoop { .. } => {}
+        }
+        result
+    }
+
+    pub fn back_checked(&mut self) -> NavigationResult {
+        if self.cursor == 0 {
+            return NavigationResult::Unchanged;
+        }
+        self.move_cursor_checked(self.cursor - 1)
+    }
+
+    pub fn forward_checked(&mut self) -> NavigationResult {
+        if self.cursor + 1 >= self.history.len() {
+            return NavigationResult::Unchanged;
+        }
+        self.move_cursor_checked(self.cursor + 1)
+    }
+
+    pub fn jump_to_checked(&mut self, index: usize) -> NavigationResult {
+        if index >= self.history.len() || index == self.cursor {
+            return NavigationResult::Unchanged;
+        }
+        self.move_cursor_checked(index)
     }
 
     pub fn back(&mut self) -> bool {
         if self.cursor > 0 {
             self.cursor -= 1;
+            self.loading = false;
+            self.error = None;
             true
         } else {
             false
@@ -196,6 +424,8 @@ impl Router {
     pub fn forward(&mut self) -> bool {
         if self.cursor + 1 < self.history.len() {
             self.cursor += 1;
+            self.loading = false;
+            self.error = None;
             true
         } else {
             false
@@ -205,6 +435,8 @@ impl Router {
     pub fn jump_to(&mut self, index: usize) -> bool {
         if index < self.history.len() && index != self.cursor {
             self.cursor = index;
+            self.loading = false;
+            self.error = None;
             true
         } else {
             false
@@ -281,7 +513,10 @@ mod tests {
         assert!(!router.can_go_back());
         assert!(!router.can_go_forward());
         assert!(!router.back());
-        assert_eq!(router.current_route::<SampleRoute>(), Some(SampleRoute::Home));
+        assert_eq!(
+            router.current_route::<SampleRoute>(),
+            Some(SampleRoute::Home)
+        );
 
         // Pushing or replacing with the same location is a no-op.
         assert!(!router.push(Location::parse("/")));
@@ -349,7 +584,370 @@ mod tests {
         assert!(router.can_go_back());
         assert!(!router.can_go_forward());
 
-        // Jump variant roundtrip check.
-        assert_eq!(RouterMessage::Jump(1), RouterMessage::Jump(1));
+        // Valid jump_to clears route error; out-of-bounds/no-op jump preserves it.
+        router.set_error(Some("stale error".to_string()));
+        assert!(!router.jump_to(99));
+        assert_eq!(router.error(), Some("stale error"));
+        assert!(!router.jump_to(2));
+        assert_eq!(router.error(), Some("stale error"));
+        assert!(router.jump_to(1));
+        assert_eq!(router.error(), None);
+    }
+
+    struct AuthGuard {
+        authenticated: bool,
+    }
+
+    impl RouteGuard for AuthGuard {
+        fn before_navigate(&self, _from: &Location, to: &Location) -> GuardDecision {
+            if !self.authenticated && to.starts_with("/admin") {
+                GuardDecision::Redirect(Location::parse("/login?next=admin"))
+            } else if to.pathname() == "/forbidden" {
+                GuardDecision::Block("insufficient permissions".to_string())
+            } else {
+                GuardDecision::Allow
+            }
+        }
+    }
+
+    struct UnsavedFormGuard {
+        dirty: bool,
+    }
+
+    impl RouteGuard for UnsavedFormGuard {
+        fn can_deactivate(&self, from: &Location, _to: &Location) -> GuardDecision {
+            if self.dirty && from.pathname() == "/editor" {
+                GuardDecision::Block("unsaved changes".to_string())
+            } else {
+                GuardDecision::Allow
+            }
+        }
+    }
+
+    struct DeactivateRedirectGuard;
+
+    impl RouteGuard for DeactivateRedirectGuard {
+        fn can_deactivate(&self, from: &Location, to: &Location) -> GuardDecision {
+            if from.pathname() == "/draft" && to.pathname() != "/confirm-exit" {
+                GuardDecision::Redirect(Location::parse("/confirm-exit"))
+            } else {
+                GuardDecision::Allow
+            }
+        }
+    }
+
+    struct CountingBlockGuard(std::sync::atomic::AtomicUsize);
+
+    impl RouteGuard for CountingBlockGuard {
+        fn before_navigate(&self, _from: &Location, _to: &Location) -> GuardDecision {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            GuardDecision::Block("must not run".to_string())
+        }
+    }
+
+    struct ChainRedirectGuard;
+
+    impl RouteGuard for ChainRedirectGuard {
+        fn before_navigate(&self, _from: &Location, to: &Location) -> GuardDecision {
+            match to.pathname() {
+                "/legacy" => GuardDecision::Redirect(Location::parse("/v1")),
+                "/v1" => GuardDecision::Redirect(Location::parse("/v2")),
+                "/loop-a" => GuardDecision::Redirect(Location::parse("/loop-b")),
+                "/loop-b" => GuardDecision::Redirect(Location::parse("/loop-a")),
+                _ => GuardDecision::Allow,
+            }
+        }
+    }
+
+    #[test]
+    fn route_guards_handle_redirect_block_can_deactivate_and_loop_protection() {
+        // Proves unchanged navigation truly skips guards.
+        let calls = Arc::new(CountingBlockGuard(std::sync::atomic::AtomicUsize::new(0)));
+        let mut noop_router = Router::new(Location::parse("/"));
+        noop_router.add_guard(calls.clone());
+        assert_eq!(
+            noop_router.navigate_checked(Location::parse("/")),
+            NavigationResult::Unchanged
+        );
+        assert_eq!(calls.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let mut router = Router::new(Location::parse("/"));
+        router.add_guard(Arc::new(AuthGuard {
+            authenticated: false,
+        }));
+        router.add_guard(Arc::new(ChainRedirectGuard));
+        assert_eq!(router.guard_count(), 2);
+
+        // Allowed navigation succeeds and updates history.
+        let ok = router.navigate_checked(Location::parse("/docs"));
+        assert_eq!(ok, NavigationResult::Navigated(Location::parse("/docs")));
+        assert!(ok.did_navigate());
+        assert_eq!(router.pathname(), "/docs");
+        assert_eq!(router.depth(), 2);
+
+        // Single-hop redirect from /admin/users -> /login?next=admin.
+        let redirected = router.navigate_checked(Location::parse("/admin/users"));
+        assert_eq!(
+            redirected,
+            NavigationResult::Redirected {
+                from: Location::parse("/admin/users"),
+                to: Location::parse("/login?next=admin"),
+                hops: 1,
+            }
+        );
+        assert!(redirected.did_navigate());
+        assert_eq!(router.pathname(), "/login");
+        assert_eq!(router.query("next"), Some("admin"));
+        assert_eq!(router.depth(), 3);
+
+        // Redirect landing on current location deduplicates history while still reporting Redirected.
+        router.set_error(Some("stale".to_string()));
+        let same_dest = router.navigate_checked(Location::parse("/admin/again"));
+        assert_eq!(
+            same_dest,
+            NavigationResult::Redirected {
+                from: Location::parse("/admin/again"),
+                to: Location::parse("/login?next=admin"),
+                hops: 1,
+            }
+        );
+        assert_eq!(router.depth(), 3);
+        assert_eq!(router.error(), None);
+
+        // Multi-hop redirect via replace_checked keeps depth unchanged and clears error.
+        router.set_error(Some("old".to_string()));
+        let multi = router.replace_checked(Location::parse("/legacy"));
+        assert_eq!(
+            multi,
+            NavigationResult::Redirected {
+                from: Location::parse("/legacy"),
+                to: Location::parse("/v2"),
+                hops: 2,
+            }
+        );
+        assert_eq!(router.pathname(), "/v2");
+        assert_eq!(router.depth(), 3);
+        assert_eq!(router.error(), None);
+
+        // Blocked navigation leaves history untouched.
+        let blocked = router.navigate_checked(Location::parse("/forbidden"));
+        assert_eq!(
+            blocked,
+            NavigationResult::Blocked {
+                target: Location::parse("/forbidden"),
+                reason: "insufficient permissions".to_string(),
+            }
+        );
+        assert!(!blocked.did_navigate());
+        assert_eq!(router.pathname(), "/v2");
+        assert_eq!(router.depth(), 3);
+
+        // Infinite redirect loop is bounded by max_redirect_hops.
+        let looped = router.navigate_checked(Location::parse("/loop-a"));
+        assert_eq!(
+            looped,
+            NavigationResult::RedirectLoop {
+                target: Location::parse("/loop-b"),
+                max_hops: DEFAULT_MAX_REDIRECT_HOPS,
+            }
+        );
+        assert!(!looped.did_navigate());
+        assert_eq!(router.pathname(), "/v2");
+        assert_eq!(router.depth(), 3);
+
+        // Exact max_redirect_hops boundary: 2 hops succeeds at limit 2, loops at limit 1 and 0.
+        let mut exact_limit = Router::new(Location::parse("/")).with_max_redirect_hops(2);
+        exact_limit.add_guard(Arc::new(ChainRedirectGuard));
+        assert_eq!(
+            exact_limit.navigate_checked(Location::parse("/legacy")),
+            NavigationResult::Redirected {
+                from: Location::parse("/legacy"),
+                to: Location::parse("/v2"),
+                hops: 2,
+            }
+        );
+
+        let mut tight_limit = Router::new(Location::parse("/")).with_max_redirect_hops(1);
+        tight_limit.add_guard(Arc::new(ChainRedirectGuard));
+        assert_eq!(
+            tight_limit.navigate_checked(Location::parse("/legacy")),
+            NavigationResult::RedirectLoop {
+                target: Location::parse("/v2"),
+                max_hops: 1,
+            }
+        );
+
+        let mut zero_limit = Router::new(Location::parse("/")).with_max_redirect_hops(0);
+        zero_limit.add_guard(Arc::new(ChainRedirectGuard));
+        assert_eq!(
+            zero_limit.navigate_checked(Location::parse("/legacy")),
+            NavigationResult::RedirectLoop {
+                target: Location::parse("/v1"),
+                max_hops: 0,
+            }
+        );
+
+        // can_deactivate prevents leaving /editor when form is dirty.
+        let mut editor_router = Router::new(Location::parse("/editor"));
+        editor_router.add_guard(Arc::new(UnsavedFormGuard { dirty: true }));
+        let cant_leave = editor_router.navigate_checked(Location::parse("/home"));
+        assert_eq!(
+            cant_leave,
+            NavigationResult::Blocked {
+                target: Location::parse("/home"),
+                reason: "unsaved changes".to_string(),
+            }
+        );
+        assert_eq!(editor_router.pathname(), "/editor");
+
+        // can_deactivate can redirect to a confirmation route.
+        let mut draft_router = Router::new(Location::parse("/draft"));
+        draft_router.add_guard(Arc::new(DeactivateRedirectGuard));
+        assert_eq!(
+            draft_router.navigate_checked(Location::parse("/home")),
+            NavigationResult::Redirected {
+                from: Location::parse("/home"),
+                to: Location::parse("/confirm-exit"),
+                hops: 1,
+            }
+        );
+        assert_eq!(draft_router.pathname(), "/confirm-exit");
+
+        // before_navigate redirect must re-evaluate can_deactivate against the redirected target.
+        struct OnlyLeaveEditorToSaveDraft;
+        impl RouteGuard for OnlyLeaveEditorToSaveDraft {
+            fn can_deactivate(&self, from: &Location, to: &Location) -> GuardDecision {
+                if from.pathname() == "/editor" && to.pathname() != "/save-draft" {
+                    GuardDecision::Block("must save draft first".to_string())
+                } else {
+                    GuardDecision::Allow
+                }
+            }
+        }
+        struct RedirectSaveDraftToLogin;
+        impl RouteGuard for RedirectSaveDraftToLogin {
+            fn before_navigate(&self, _from: &Location, to: &Location) -> GuardDecision {
+                if to.pathname() == "/save-draft" {
+                    GuardDecision::Redirect(Location::parse("/login"))
+                } else {
+                    GuardDecision::Allow
+                }
+            }
+        }
+        let mut cross_phase = Router::new(Location::parse("/editor"));
+        cross_phase.add_guard(Arc::new(OnlyLeaveEditorToSaveDraft));
+        cross_phase.add_guard(Arc::new(RedirectSaveDraftToLogin));
+        assert_eq!(
+            cross_phase.navigate_checked(Location::parse("/save-draft")),
+            NavigationResult::Blocked {
+                target: Location::parse("/login"),
+                reason: "must save draft first".to_string(),
+            }
+        );
+        assert_eq!(cross_phase.pathname(), "/editor");
+
+        // back_checked, forward_checked, and jump_to_checked enforce both can_deactivate and before_navigate.
+        let mut hist_router = Router::new(Location::parse("/admin/panel"));
+        assert!(hist_router.push(Location::parse("/home")));
+        assert!(hist_router.push(Location::parse("/editor")));
+        hist_router.add_guard(Arc::new(UnsavedFormGuard { dirty: true }));
+        assert_eq!(
+            hist_router.back_checked(),
+            NavigationResult::Blocked {
+                target: Location::parse("/home"),
+                reason: "unsaved changes".to_string(),
+            }
+        );
+        assert_eq!(hist_router.pathname(), "/editor");
+        assert_eq!(
+            hist_router.jump_to_checked(0),
+            NavigationResult::Blocked {
+                target: Location::parse("/admin/panel"),
+                reason: "unsaved changes".to_string(),
+            }
+        );
+        assert_eq!(hist_router.cursor(), 2);
+
+        let mut auth_hist = Router::new(Location::parse("/admin/panel"));
+        assert!(auth_hist.push(Location::parse("/home")));
+        auth_hist.add_guard(Arc::new(AuthGuard {
+            authenticated: false,
+        }));
+        assert_eq!(
+            auth_hist.back_checked(),
+            NavigationResult::Redirected {
+                from: Location::parse("/admin/panel"),
+                to: Location::parse("/login?next=admin"),
+                hops: 1,
+            }
+        );
+        assert_eq!(auth_hist.pathname(), "/login");
+        assert_eq!(auth_hist.forward_checked(), NavigationResult::Unchanged);
+        assert_eq!(auth_hist.jump_to_checked(99), NavigationResult::Unchanged);
+    }
+
+    #[test]
+    fn router_boundary_loading_and_error_state_clear_on_navigation() {
+        let mut router = Router::new(Location::parse("/"));
+        router.set_loading(true);
+        router.set_error(Some("network timeout".to_string()));
+
+        // Blocked, unchanged, and redirect-loop navigations preserve existing loading & error state.
+        router.add_guard(Arc::new(AuthGuard {
+            authenticated: false,
+        }));
+        router.add_guard(Arc::new(ChainRedirectGuard));
+        assert!(
+            !router
+                .navigate_checked(Location::parse("/forbidden"))
+                .did_navigate()
+        );
+        assert!(router.is_loading());
+        assert_eq!(router.error(), Some("network timeout"));
+        assert!(
+            !router
+                .navigate_checked(Location::parse("/loop-a"))
+                .did_navigate()
+        );
+        assert_eq!(router.error(), Some("network timeout"));
+        assert!(!router.push(Location::parse("/")));
+        assert_eq!(router.error(), Some("network timeout"));
+
+        // Successful navigation clears both loading and error cleanly.
+        assert!(
+            router
+                .navigate_checked(Location::parse("/docs"))
+                .did_navigate()
+        );
+        assert!(!router.is_loading());
+        assert_eq!(router.error(), None);
+
+        // replace, back_checked, and forward_checked clear loading and error on success.
+        router.set_loading(true);
+        router.set_error(Some("replace err".to_string()));
+        assert!(router.replace(Location::parse("/docs?tab=api")));
+        assert!(!router.is_loading());
+        assert_eq!(router.error(), None);
+
+        router.set_loading(true);
+        router.set_error(Some("back err".to_string()));
+        assert!(router.back_checked().did_navigate());
+        assert!(!router.is_loading());
+        assert_eq!(router.error(), None);
+
+        router.set_loading(true);
+        router.set_error(Some("forward err".to_string()));
+        assert!(router.forward_checked().did_navigate());
+        assert!(!router.is_loading());
+        assert_eq!(router.error(), None);
+
+        // Explicit clear_error works without navigation.
+        router.set_error(Some("render failed".to_string()));
+        router.clear_error();
+        assert_eq!(router.error(), None);
+
+        let debug_str = format!("{router:?}");
+        assert!(debug_str.contains("Router"));
+        assert!(debug_str.contains("guards: 2"));
     }
 }

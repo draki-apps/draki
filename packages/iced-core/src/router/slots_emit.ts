@@ -1,4 +1,8 @@
-import type { AppIrTree, ParallelSlotEntry } from "@draki/core";
+import {
+  compareRouteSpecificity,
+  type AppIrTree,
+  type ParallelSlotEntry,
+} from "@draki/core";
 import {
   emitPluginDispatchUpdateArm,
   emitSegmentMatchCondition,
@@ -25,7 +29,10 @@ export function emitParallelSlotCode(
   const mountArms: string[] = [];
   const animatedVariantPatterns: string[] = [];
 
-  for (const page of slot.pages) {
+  const sortedSlotPages = [...slot.pages].sort((a, b) =>
+    compareRouteSpecificity(a.segments, b.segments),
+  );
+  for (const page of sortedSlotPages) {
     const unit = emitRoutedUnitViewAndState({
       moduleName: page.moduleName,
       rsPath: page.rsPath,
@@ -130,7 +137,7 @@ export function emitParallelSlotCode(
       }
     }
 
-    const { cond, extracts } = emitSegmentMatchCondition(page.segments);
+    const { cond, extracts, paramExprs } = emitSegmentMatchCondition(page.segments);
     let constructExpr: string;
     if (!unit.hasState && page.params.length === 0) {
       constructExpr = `Self::${page.variantName}`;
@@ -144,10 +151,7 @@ export function emitParallelSlotCode(
         ? `${unit.stateModName}::${unit.stateType}::new(${initArgs})`
         : `${unit.stateModName}::${unit.stateType}::default()`;
       const bindings = page.params
-        .map((p) => {
-          const segIdx = page.segments.findIndex((s) => s.kind === "dynamic" && s.name === p);
-          return `let ${p} = segments[${segIdx}].to_string();`;
-        })
+        .map((p) => `let ${p} = ${paramExprs.get(p) ?? "String::new()"};`)
         .join(" ");
       constructExpr = `{ ${bindings} Self::${page.variantName} { state: ${stateInit}, ${page.params.join(", ")} } }`;
     }

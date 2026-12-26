@@ -945,7 +945,9 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
 
     assertValidRustSyntax(code);
-    assert.ok(code.includes("RouterMessage::Jump(index) => self.router.jump_to(index)"));
+    assert.ok(
+      code.includes("RouterMessage::Jump(index) => self.router.jump_to_checked(index).did_navigate()"),
+    );
     assert.ok(!code.includes("DRAKI_DEVTOOLS_MANIFEST_JSON"));
     assert.ok(!code.includes("GpuiDevTools"));
     assert.ok(!code.includes("apply_devtools_style"));
@@ -1123,7 +1125,9 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("devtools.hub().update_router("));
     assert.ok(code.includes("devtools.hub().update_theme("));
     assert.ok(code.includes("devtools.hub().update_state("));
-    assert.ok(code.includes("RouterMessage::Jump(index) => self.router.jump_to(index)"));
+    assert.ok(
+      code.includes("RouterMessage::Jump(index) => self.router.jump_to_checked(index).did_navigate()"),
+    );
 
     // View instrumentation: devtools_hub param, apply_devtools_style, and loop-safe IDs
     assert.ok(
@@ -1951,5 +1955,622 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       code,
       /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"count",\s*String::new\(\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
     );
+  });
+
+  test("emits GPUI catch-all, optional catch-all, route groups, boundary files, useRoute boundary controls, and guarded navigation", () => {
+    const tree: AppIrTree = {
+      appDir: "/tmp/gpui-adv",
+      layouts: [
+        {
+          segments: [],
+          fsSegments: [],
+          tsxPath: "/tmp/gpui-adv/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: {
+            version: 1,
+            kind: "layout",
+            source: "/tmp/gpui-adv/layout.tsx",
+            root: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Slot",
+                    props: { name: { kind: "string", value: "children" } },
+                    children: [],
+                  },
+                },
+              ],
+            },
+          },
+        },
+        {
+          segments: [],
+          fsSegments: [{ kind: "group", name: "app" }],
+          tsxPath: "/tmp/gpui-adv/(app)/layout.tsx",
+          moduleName: "layout_group_app",
+          fieldName: "group_app",
+          appMsgVariant: "LayoutGroupApp",
+          viewFnName: "view_layout_group_app",
+          params: [],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: {
+            version: 1,
+            kind: "layout",
+            source: "/tmp/gpui-adv/(app)/layout.tsx",
+            root: {
+              tag: "Container",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Slot",
+                    props: { name: { kind: "string", value: "children" } },
+                    children: [],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+      parallelSlots: [],
+      notFoundEntries: [
+        {
+          kind: "not_found",
+          segments: [{ kind: "static", name: "docs" }],
+          fsSegments: [{ kind: "static", name: "docs" }],
+          tsxPath: "/tmp/gpui-adv/docs/not-found.tsx",
+          moduleName: "not_found_docs",
+          fieldName: "not_found_docs",
+          appMsgVariant: "NotFoundDocs",
+          viewFnName: "view_not_found_docs",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-adv/docs/not-found.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Docs Not Found" }] },
+          },
+        },
+      ],
+      loadingEntries: [
+        {
+          kind: "loading",
+          segments: [],
+          fsSegments: [{ kind: "group", name: "app" }],
+          tsxPath: "/tmp/gpui-adv/(app)/loading.tsx",
+          moduleName: "loading_group_app",
+          fieldName: "loading_group_app",
+          appMsgVariant: "LoadingGroupApp",
+          viewFnName: "view_loading_group_app",
+          params: [],
+          layoutIndices: [0, 1],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-adv/(app)/loading.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Loading App..." }] },
+          },
+        },
+      ],
+      errorEntries: [
+        {
+          kind: "error",
+          segments: [],
+          fsSegments: [{ kind: "group", name: "app" }],
+          tsxPath: "/tmp/gpui-adv/(app)/error.tsx",
+          moduleName: "error_group_app",
+          fieldName: "error_group_app",
+          appMsgVariant: "ErrorGroupApp",
+          viewFnName: "view_error_group_app",
+          params: [],
+          layoutIndices: [0, 1],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-adv/(app)/error.tsx",
+            local_states: [{ id: "ack", kind: "bool", initial: false }],
+            root: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {},
+                    children: [{ kind: "route_error_message" }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: { on_press: { kind: "router_action", action: "clear_error" } },
+                    children: [{ kind: "text", value: "Dismiss" }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: { on_press: { kind: "local_action", ops: [{ op: "toggle", field: "ack" }] } },
+                    children: [{ kind: "text", value: "Ack" }],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [{ kind: "static", name: "dashboard" }],
+          fsSegments: [
+            { kind: "group", name: "app" },
+            { kind: "static", name: "dashboard" },
+          ],
+          tsxPath: "/tmp/gpui-adv/(app)/dashboard/page.tsx",
+          variantName: "Dashboard",
+          moduleName: "page_dashboard",
+          appMsgVariant: "PageDashboard",
+          viewFnName: "view_page_dashboard",
+          params: [],
+          layoutIndices: [0, 1],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-adv/(app)/dashboard/page.tsx",
+            root: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Show",
+                    props: { when: { kind: "route_has_error" } },
+                    children: [{ kind: "node", node: { tag: "Text", props: {}, children: [{ kind: "text", value: "Err" }] } }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: { on_press: { kind: "router_action", action: "set_loading", value: false } },
+                    children: [{ kind: "text", value: "Stop" }],
+                  },
+                },
+              ],
+            },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "optional_catch_all", name: "slug" },
+          ],
+          fsSegments: [
+            { kind: "static", name: "docs" },
+            { kind: "optional_catch_all", name: "slug" },
+          ],
+          tsxPath: "/tmp/gpui-adv/docs/[[...slug]]/page.tsx",
+          variantName: "DocsOptionalCatchAllSlug",
+          moduleName: "page_docs_optional_catch_all_slug",
+          appMsgVariant: "PageDocsOptionalCatchAllSlug",
+          viewFnName: "view_page_docs_optional_catch_all_slug",
+          params: ["slug"],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-adv/docs/[[...slug]]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "slug" }] },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "catch_all", name: "slug" },
+          ],
+          fsSegments: [
+            { kind: "static", name: "docs" },
+            { kind: "catch_all", name: "slug" },
+          ],
+          tsxPath: "/tmp/gpui-adv/docs/[...slug]/page.tsx",
+          variantName: "DocsCatchAllSlug",
+          moduleName: "page_docs_catch_all_slug",
+          appMsgVariant: "PageDocsCatchAllSlug",
+          viewFnName: "view_page_docs_catch_all_slug",
+          params: ["slug"],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-adv/docs/[...slug]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "slug" }] },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "static", name: "intro" },
+          ],
+          fsSegments: [
+            { kind: "static", name: "docs" },
+            { kind: "static", name: "intro" },
+          ],
+          tsxPath: "/tmp/gpui-adv/docs/intro/page.tsx",
+          variantName: "DocsIntro",
+          moduleName: "page_docs_intro",
+          appMsgVariant: "PageDocsIntro",
+          viewFnName: "view_page_docs_intro",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-adv/docs/intro/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Intro" }] },
+          },
+        },
+      ],
+    };
+
+    const code = generateGpuiAppRs(tree, "/tmp/gpui-out", { devtools: true });
+    assertValidRustSyntax(code);
+
+    // Precedence order: static > catch_all > optional_catch_all
+    const idxIntro = code.indexOf("return Some(Route::DocsIntro)");
+    const idxCatchAll = code.indexOf("return Some(Route::DocsCatchAllSlug");
+    const idxOptCatchAll = code.indexOf("return Some(Route::DocsOptionalCatchAllSlug");
+    assert.ok(idxIntro > 0 && idxCatchAll > idxIntro && idxOptCatchAll > idxCatchAll);
+
+    // Exact catch-all vs optional catch-all match predicates
+    assert.match(
+      code,
+      /if segments\.len\(\) > 1\s*&&\s*segments\[0\] == "docs"[\s\S]*?return Some\(Route::DocsCatchAllSlug\s*\{\s*slug:\s*segments\[1\.\.\]\.join\("\/"\),?\s*\}\)/,
+    );
+    assert.match(
+      code,
+      /if !segments\.is_empty\(\)\s*&&\s*segments\[0\] == "docs"[\s\S]*?return Some\(Route::DocsOptionalCatchAllSlug\s*\{\s*slug:\s*segments\[1\.\.\]\.join\("\/"\),?\s*\}\)/,
+    );
+
+    // Optional catch-all omits trailing slash when empty (whitespace-tolerant)
+    assert.match(code, /if __draki_rest\.is_empty\(\)\s*\{\s*"\/docs"\.to_string\(\)\s*\}/);
+
+    // render_not_found checks scoped docs boundary before built-in 404 fallback
+    const nfStart = code.indexOf("fn render_not_found(");
+    const renderNotFoundBlock = code.slice(nfStart, code.indexOf("\n}\n", nfStart) + 3);
+    const docsNotFoundIdx = renderNotFoundBlock.indexOf("view_not_found_docs(");
+    const fallback404Idx = renderNotFoundBlock.indexOf("404 — Page Not Found");
+    assert.ok(docsNotFoundIdx > 0 && fallback404Idx > docsNotFoundIdx);
+    assert.match(renderNotFoundBlock, /!segments\.is_empty\(\)\s*&&\s*segments\[0\] == "docs"/);
+
+    // Dashboard (inside (app) group) gets group layout + group error > loading precedence
+    const renderBlock = code.slice(code.indexOf("impl gpui::Render for App"), nfStart);
+    const dashboardArm = renderBlock.match(/PageState::Dashboard\s*=>[\s\S]*?view_layout_root\([\s\S]*?\)\s*\},/);
+    assert.ok(dashboardArm, "expected PageState::Dashboard view arm");
+    assert.match(
+      dashboardArm[0],
+      /if router\.error\(\)\.is_some\(\)\s*\{\s*view_error_group_app\([\s\S]*?\}\s*else if router\.is_loading\(\)\s*\{\s*view_loading_group_app\(/,
+    );
+    assert.ok(dashboardArm[0].includes("view_layout_group_app("));
+
+    // DocsIntro (outside (app) group) must NOT use group layout or group boundaries
+    const docsIntroArm = renderBlock.match(/PageState::DocsIntro\s*=>[\s\S]*?view_layout_root\([\s\S]*?\)\s*\},/);
+    assert.ok(docsIntroArm, "expected PageState::DocsIntro view arm");
+    assert.ok(!docsIntroArm[0].includes("view_layout_group_app("));
+    assert.ok(!docsIntroArm[0].includes("view_error_group_app("));
+    assert.ok(!docsIntroArm[0].includes("view_loading_group_app("));
+
+    // Boundary local state update, guard-checked navigation (including history ops), RouterMessage bodies, & guard re-exports
+    assert.ok(code.includes("pub boundaries: BoundaryStates"));
+    assert.ok(code.includes("self.boundaries.error_group_app.update("));
+    assert.ok(code.includes("self.router.navigate_checked(loc).did_navigate()"));
+    assert.ok(code.includes("self.router.replace_checked(loc).did_navigate()"));
+    assert.ok(code.includes("self.router.back_checked().did_navigate()"));
+    assert.ok(code.includes("self.router.forward_checked().did_navigate()"));
+    assert.ok(code.includes("self.router.jump_to_checked(index).did_navigate()"));
+    assert.match(
+      code,
+      /RouterMessage::SetLoading\(loading\)\s*=>\s*\{\s*self\.router\.set_loading\(loading\);\s*false\s*\}/,
+    );
+    assert.match(
+      code,
+      /RouterMessage::SetError\(err\)\s*=>\s*\{\s*self\.router\.set_error\(err\);\s*false\s*\}/,
+    );
+    assert.match(
+      code,
+      /RouterMessage::ClearError\s*=>\s*\{\s*self\.router\.clear_error\(\);\s*false\s*\}/,
+    );
+    assert.match(
+      code,
+      /pub use draki_gpui_core::\{[\s\S]*\bGuardDecision\b[\s\S]*\bNavigationResult\b[\s\S]*\bRouteGuard\b[\s\S]*\};/,
+    );
+    assert.ok(!code.includes("pub use draki_runtime::"));
+    assert.ok(code.includes("AppMessage::Router(RouterMessage::ClearError)"));
+    assert.ok(code.includes("AppMessage::Router(RouterMessage::SetLoading(false))"));
+    assert.ok(code.includes('router.error().unwrap_or("")'));
+    assert.ok(code.includes("router.error().is_some()"));
+  });
+
+  test("emits GPUI root optional catch-all, dynamic-prefix catch-all, parameterized & root not-found, SetError, and omits BoundaryStates when stateless", () => {
+    const tree: AppIrTree = {
+      appDir: "/tmp/gpui-edge",
+      layouts: [],
+      parallelSlots: [],
+      notFoundEntries: [
+        {
+          kind: "not_found",
+          segments: [],
+          tsxPath: "/tmp/gpui-edge/not-found.tsx",
+          moduleName: "not_found_root",
+          fieldName: "not_found_root",
+          appMsgVariant: "NotFoundRoot",
+          viewFnName: "view_not_found_root",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-edge/not-found.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Custom GPUI 404" }] },
+          },
+        },
+        {
+          kind: "not_found",
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          tsxPath: "/tmp/gpui-edge/orgs/[org]/not-found.tsx",
+          moduleName: "not_found_orgs_org",
+          fieldName: "not_found_orgs_org",
+          appMsgVariant: "NotFoundOrgsOrg",
+          viewFnName: "view_not_found_orgs_org",
+          params: ["org"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-edge/orgs/[org]/not-found.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "org" }] },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [{ kind: "optional_catch_all", name: "slug" }],
+          tsxPath: "/tmp/gpui-edge/[[...slug]]/page.tsx",
+          variantName: "OptionalCatchAllSlug",
+          moduleName: "page_optional_catch_all_slug",
+          appMsgVariant: "PageOptionalCatchAllSlug",
+          viewFnName: "view_page_optional_catch_all_slug",
+          params: ["slug"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-edge/[[...slug]]/page.tsx",
+            root: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: { on_press: { kind: "router_action", action: "set_error", message: "Oops" } },
+                    children: [{ kind: "text", value: "Fail" }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: { on_press: { kind: "router_action", action: "set_error", message: null } },
+                    children: [{ kind: "text", value: "Clear" }],
+                  },
+                },
+              ],
+            },
+          },
+        },
+        {
+          segments: [
+            { kind: "dynamic", name: "org" },
+            { kind: "catch_all", name: "path" },
+          ],
+          tsxPath: "/tmp/gpui-edge/[org]/[...path]/page.tsx",
+          variantName: "OrgCatchAllPath",
+          moduleName: "page_org_catch_all_path",
+          appMsgVariant: "PageOrgCatchAllPath",
+          viewFnName: "view_page_org_catch_all_path",
+          params: ["org", "path"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-edge/[org]/[...path]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "path" }] },
+          },
+        },
+      ],
+    };
+
+    const code = generateGpuiAppRs(tree, "/tmp/gpui-out-edge", { devtools: false });
+    assertValidRustSyntax(code);
+    assert.ok(!code.includes("struct BoundaryStates"));
+    assert.match(code, /if __draki_rest\.is_empty\(\)\s*\{\s*"\/"\.to_string\(\)\s*\}/);
+    assert.match(code, /format!\("\/\{\}\/\{\}", org, __draki_rest\)/);
+    assert.ok(code.includes('AppMessage::Router(RouterMessage::SetError(Some("Oops".to_string())))'));
+    assert.ok(code.includes("AppMessage::Router(RouterMessage::SetError(None))"));
+
+    const nfStart = code.indexOf("fn render_not_found(");
+    const nfBlock = code.slice(nfStart, code.indexOf("\n}\n", nfStart) + 3);
+    assert.match(nfBlock, /let org = segments\[1\];/);
+    assert.ok(nfBlock.includes("NotFoundOrgsOrgParams { org }"));
+    const orgIdx = nfBlock.indexOf("view_not_found_orgs_org(");
+    const rootIdx = nfBlock.indexOf("view_not_found_root(");
+    assert.ok(orgIdx > 0 && rootIdx > orgIdx);
+    assert.ok(!nfBlock.includes("404 — Page Not Found"));
+  });
+
+  test("enforces GPUI 4-way route precedence, static-over-dynamic not-found specificity, and zero-not-found fallback", () => {
+    const tree: AppIrTree = {
+      appDir: "/tmp/gpui-spec",
+      layouts: [],
+      parallelSlots: [],
+      notFoundEntries: [
+        {
+          kind: "not_found",
+          segments: [
+            { kind: "dynamic", name: "org" },
+            { kind: "dynamic", name: "repo" },
+          ],
+          tsxPath: "/tmp/gpui-spec/[org]/[repo]/not-found.tsx",
+          moduleName: "not_found_org_repo",
+          fieldName: "not_found_org_repo",
+          appMsgVariant: "NotFoundOrgRepo",
+          viewFnName: "view_not_found_org_repo",
+          params: ["org", "repo"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-spec/[org]/[repo]/not-found.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "org" }] },
+          },
+        },
+        {
+          kind: "not_found",
+          segments: [{ kind: "static", name: "docs" }],
+          tsxPath: "/tmp/gpui-spec/docs/not-found.tsx",
+          moduleName: "not_found_docs",
+          fieldName: "not_found_docs",
+          appMsgVariant: "NotFoundDocs",
+          viewFnName: "view_not_found_docs",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-spec/docs/not-found.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Docs 404" }] },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "optional_catch_all", name: "slug" },
+          ],
+          tsxPath: "/tmp/gpui-spec/docs/[[...slug]]/page.tsx",
+          variantName: "DocsOptionalCatchAllSlug",
+          moduleName: "page_docs_optional_catch_all_slug",
+          appMsgVariant: "PageDocsOptionalCatchAllSlug",
+          viewFnName: "view_page_docs_optional_catch_all_slug",
+          params: ["slug"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-spec/docs/[[...slug]]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "slug" }] },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "catch_all", name: "slug" },
+          ],
+          tsxPath: "/tmp/gpui-spec/docs/[...slug]/page.tsx",
+          variantName: "DocsCatchAllSlug",
+          moduleName: "page_docs_catch_all_slug",
+          appMsgVariant: "PageDocsCatchAllSlug",
+          viewFnName: "view_page_docs_catch_all_slug",
+          params: ["slug"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-spec/docs/[...slug]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "slug" }] },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "dynamic", name: "slug" },
+          ],
+          tsxPath: "/tmp/gpui-spec/docs/[slug]/page.tsx",
+          variantName: "DocsSlug",
+          moduleName: "page_docs_slug",
+          appMsgVariant: "PageDocsSlug",
+          viewFnName: "view_page_docs_slug",
+          params: ["slug"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-spec/docs/[slug]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "slug" }] },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "static", name: "intro" },
+          ],
+          tsxPath: "/tmp/gpui-spec/docs/intro/page.tsx",
+          variantName: "DocsIntro",
+          moduleName: "page_docs_intro",
+          appMsgVariant: "PageDocsIntro",
+          viewFnName: "view_page_docs_intro",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/gpui-spec/docs/intro/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Intro" }] },
+          },
+        },
+      ],
+    };
+
+    const code = generateGpuiAppRs(tree, "/tmp/gpui-out-spec", { devtools: false });
+    assertValidRustSyntax(code);
+    const idxIntro = code.indexOf("return Some(Route::DocsIntro)");
+    const idxDyn = code.indexOf("return Some(Route::DocsSlug");
+    const idxCatch = code.indexOf("return Some(Route::DocsCatchAllSlug");
+    const idxOpt = code.indexOf("return Some(Route::DocsOptionalCatchAllSlug");
+    assert.ok(idxIntro > 0 && idxDyn > idxIntro && idxCatch > idxDyn && idxOpt > idxCatch);
+
+    const nfStart = code.indexOf("fn render_not_found(");
+    const nfBlock = code.slice(nfStart, code.indexOf("\n}\n", nfStart) + 3);
+    const docsIdx = nfBlock.indexOf("view_not_found_docs(");
+    const orgRepoIdx = nfBlock.indexOf("view_not_found_org_repo(");
+    assert.ok(docsIdx > 0 && orgRepoIdx > docsIdx, "static docs not-found must precede [org]/[repo] not-found");
+
+    const emptyNfCode = generateGpuiAppRs({ ...tree, notFoundEntries: [] }, "/tmp/gpui-out-empty", {
+      devtools: false,
+    });
+    assertValidRustSyntax(emptyNfCode);
+    assert.ok(emptyNfCode.includes("404 — Page Not Found"));
   });
 });

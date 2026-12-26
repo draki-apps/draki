@@ -2627,7 +2627,7 @@ describe("@draki/iced-core codegen", () => {
 
     const code = emitSinglePageApp(doc);
     // Unconditional runtime upgrades
-    assert.match(code, /RouterMessage::Jump\(index\) => self\.router\.jump_to\(index\)/);
+    assert.match(code, /RouterMessage::Jump\(index\) => self\.router\.jump_to_checked\(index\)\.did_navigate\(\)/);
     assert.match(code, /AnimClock::effective\(elapsed,\s*dark_t\)/);
     assert.match(code, /draki_runtime::anim_debug::is_anim_paused\(\)/);
 
@@ -3420,5 +3420,572 @@ describe("@draki/iced-core codegen", () => {
       code,
       /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"count",\s*String::new\(\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
     );
+  });
+
+  test("emits catch-all, optional catch-all, specificity order, route groups, boundary files, useRoute boundary controls, and guarded router dispatch", () => {
+    const tree: AppIrTree = {
+      appDir: "/tmp/adv-app",
+      layouts: [
+        {
+          segments: [],
+          fsSegments: [],
+          tsxPath: "/tmp/adv-app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: {
+            version: 1,
+            kind: "layout",
+            source: "/tmp/adv-app/layout.tsx",
+            root: {
+              tag: "Column",
+              props: {},
+              children: [{ kind: "node", node: { tag: "Slot", props: { name: { kind: "string", value: "children" } }, children: [] } }],
+            },
+          },
+        },
+        {
+          segments: [],
+          fsSegments: [{ kind: "group", name: "marketing" }],
+          tsxPath: "/tmp/adv-app/(marketing)/layout.tsx",
+          moduleName: "layout_group_marketing",
+          fieldName: "group_marketing",
+          appMsgVariant: "LayoutGroupMarketing",
+          viewFnName: "view_layout_group_marketing",
+          params: [],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: {
+            version: 1,
+            kind: "layout",
+            source: "/tmp/adv-app/(marketing)/layout.tsx",
+            root: {
+              tag: "Container",
+              props: {},
+              children: [{ kind: "node", node: { tag: "Slot", props: { name: { kind: "string", value: "children" } }, children: [] } }],
+            },
+          },
+        },
+      ],
+      parallelSlots: [],
+      notFoundEntries: [
+        {
+          kind: "not_found",
+          segments: [],
+          fsSegments: [],
+          tsxPath: "/tmp/adv-app/not-found.tsx",
+          moduleName: "not_found_root",
+          fieldName: "not_found_root",
+          appMsgVariant: "NotFoundRoot",
+          viewFnName: "view_not_found_root",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-app/not-found.tsx",
+            root: {
+              tag: "Text",
+              props: {},
+              children: [{ kind: "text", value: "Custom Root 404" }],
+            },
+          },
+        },
+        {
+          kind: "not_found",
+          segments: [{ kind: "static", name: "docs" }],
+          fsSegments: [{ kind: "static", name: "docs" }],
+          tsxPath: "/tmp/adv-app/docs/not-found.tsx",
+          moduleName: "not_found_docs",
+          fieldName: "not_found_docs",
+          appMsgVariant: "NotFoundDocs",
+          viewFnName: "view_not_found_docs",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-app/docs/not-found.tsx",
+            root: {
+              tag: "Text",
+              props: {},
+              children: [{ kind: "text", value: "Docs 404" }],
+            },
+          },
+        },
+      ],
+      loadingEntries: [
+        {
+          kind: "loading",
+          segments: [{ kind: "static", name: "docs" }],
+          fsSegments: [{ kind: "static", name: "docs" }],
+          tsxPath: "/tmp/adv-app/docs/loading.tsx",
+          moduleName: "loading_docs",
+          fieldName: "loading_docs",
+          appMsgVariant: "LoadingDocs",
+          viewFnName: "view_loading_docs",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-app/docs/loading.tsx",
+            root: {
+              tag: "Text",
+              props: {},
+              children: [{ kind: "text", value: "Loading docs..." }],
+            },
+          },
+        },
+      ],
+      errorEntries: [
+        {
+          kind: "error",
+          segments: [{ kind: "static", name: "docs" }],
+          fsSegments: [{ kind: "static", name: "docs" }],
+          tsxPath: "/tmp/adv-app/docs/error.tsx",
+          moduleName: "error_docs",
+          fieldName: "error_docs",
+          appMsgVariant: "ErrorDocs",
+          viewFnName: "view_error_docs",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-app/docs/error.tsx",
+            local_states: [{ id: "retries", kind: "int", initial: 0 }],
+            root: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Text",
+                    props: {},
+                    children: [{ kind: "route_error_message" }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: { on_press: { kind: "router_action", action: "clear_error" } },
+                    children: [{ kind: "text", value: "Retry" }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: {
+                      on_press: { kind: "local_action", ops: [{ op: "inc", field: "retries", by: 1 }] },
+                    },
+                    children: [{ kind: "state", path: ["retries"], source: "ui" }],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [{ kind: "static", name: "about" }],
+          fsSegments: [
+            { kind: "group", name: "marketing" },
+            { kind: "static", name: "about" },
+          ],
+          tsxPath: "/tmp/adv-app/(marketing)/about/page.tsx",
+          variantName: "About",
+          moduleName: "page_about",
+          appMsgVariant: "PageAbout",
+          viewFnName: "view_page_about",
+          params: [],
+          layoutIndices: [0, 1],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-app/(marketing)/about/page.tsx",
+            root: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Show",
+                    props: { when: { kind: "route_is_loading" } },
+                    children: [{ kind: "node", node: { tag: "Text", props: {}, children: [{ kind: "text", value: "Busy" }] } }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: { on_press: { kind: "router_action", action: "set_loading", value: true } },
+                    children: [{ kind: "text", value: "Load" }],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Button",
+                    props: {
+                      on_press: { kind: "router_action", action: "set_error", message: "Boom" },
+                    },
+                    children: [{ kind: "text", value: "Trigger Error" }],
+                  },
+                },
+              ],
+            },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "optional_catch_all", name: "slug" },
+          ],
+          fsSegments: [
+            { kind: "static", name: "docs" },
+            { kind: "optional_catch_all", name: "slug" },
+          ],
+          tsxPath: "/tmp/adv-app/docs/[[...slug]]/page.tsx",
+          variantName: "DocsOptionalCatchAllSlug",
+          moduleName: "page_docs_optional_catch_all_slug",
+          appMsgVariant: "PageDocsOptionalCatchAllSlug",
+          viewFnName: "view_page_docs_optional_catch_all_slug",
+          params: ["slug"],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-app/docs/[[...slug]]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "slug" }] },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "catch_all", name: "slug" },
+          ],
+          fsSegments: [
+            { kind: "static", name: "docs" },
+            { kind: "catch_all", name: "slug" },
+          ],
+          tsxPath: "/tmp/adv-app/docs/[...slug]/page.tsx",
+          variantName: "DocsCatchAllSlug",
+          moduleName: "page_docs_catch_all_slug",
+          appMsgVariant: "PageDocsCatchAllSlug",
+          viewFnName: "view_page_docs_catch_all_slug",
+          params: ["slug"],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-app/docs/[...slug]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "slug" }] },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "dynamic", name: "slug" },
+          ],
+          fsSegments: [
+            { kind: "static", name: "docs" },
+            { kind: "dynamic", name: "slug" },
+          ],
+          tsxPath: "/tmp/adv-app/docs/[slug]/page.tsx",
+          variantName: "DocsSlug",
+          moduleName: "page_docs_slug",
+          appMsgVariant: "PageDocsSlug",
+          viewFnName: "view_page_docs_slug",
+          params: ["slug"],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-app/docs/[slug]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "slug" }] },
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "docs" },
+            { kind: "static", name: "intro" },
+          ],
+          fsSegments: [
+            { kind: "static", name: "docs" },
+            { kind: "static", name: "intro" },
+          ],
+          tsxPath: "/tmp/adv-app/docs/intro/page.tsx",
+          variantName: "DocsIntro",
+          moduleName: "page_docs_intro",
+          appMsgVariant: "PageDocsIntro",
+          viewFnName: "view_page_docs_intro",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-app/docs/intro/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Intro" }] },
+          },
+        },
+      ],
+    };
+
+    const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out"));
+    assertValidRustSyntax(code);
+
+    // Route matching specificity order: static > dynamic > catch_all > optional_catch_all
+    const idxIntro = code.indexOf("return Some(Route::DocsIntro)");
+    const idxDyn = code.indexOf("return Some(Route::DocsSlug");
+    const idxCatchAll = code.indexOf("return Some(Route::DocsCatchAllSlug");
+    const idxOptCatchAll = code.indexOf("return Some(Route::DocsOptionalCatchAllSlug");
+    assert.ok(idxIntro > 0 && idxDyn > idxIntro && idxCatchAll > idxDyn && idxOptCatchAll > idxCatchAll);
+
+    // Exact catch-all vs optional catch-all match predicates (1+ vs 0+ segments)
+    assert.match(
+      code,
+      /if segments\.len\(\) > 1\s*&&\s*segments\[0\] == "docs"[\s\S]*?return Some\(Route::DocsCatchAllSlug\s*\{\s*slug:\s*segments\[1\.\.\]\.join\("\/"\),?\s*\}\)/,
+    );
+    assert.match(
+      code,
+      /if !segments\.is_empty\(\)\s*&&\s*segments\[0\] == "docs"[\s\S]*?return Some\(Route::DocsOptionalCatchAllSlug\s*\{\s*slug:\s*segments\[1\.\.\]\.join\("\/"\),?\s*\}\)/,
+    );
+
+    // Optional catch-all to_pathname omits trailing slash when empty
+    assert.match(code, /if __draki_rest\.is_empty\(\)\s*\{\s*"\/docs"\.to_string\(\)/);
+
+    // Route group layout wraps About only; DocsIntro gets docs error > loading boundaries, not marketing layout
+    const surfaceFnStart = code.indexOf("fn render_surface");
+    const viewFnStart = code.indexOf("pub fn view(");
+    const surfaceFnBlock = code.slice(surfaceFnStart, viewFnStart);
+    const aboutArm = surfaceFnBlock.match(/PageState::About\s*=>[\s\S]*?PageState::DocsOptionalCatchAllSlug/);
+    assert.ok(aboutArm);
+    assert.ok(aboutArm[0].includes("view_layout_group_marketing("));
+    assert.ok(!aboutArm[0].includes("view_error_docs("));
+    assert.ok(!aboutArm[0].includes("view_loading_docs("));
+
+    const docsIntroArm = surfaceFnBlock.match(/PageState::DocsIntro\s*=>[\s\S]*$/);
+    assert.ok(docsIntroArm);
+    assert.ok(!docsIntroArm[0].includes("view_layout_group_marketing("));
+    assert.match(
+      docsIntroArm[0],
+      /if router\.error\(\)\.is_some\(\)\s*\{[\s\S]*?view_error_docs\([\s\S]*?\}\s*else if router\.is_loading\(\)\s*\{[\s\S]*?view_loading_docs\(/,
+    );
+
+    // render_not_found checks scoped docs boundary before root fallback
+    const renderNotFoundBlock = code.slice(code.indexOf("fn render_not_found"), surfaceFnStart);
+    const nfDocsIdx = renderNotFoundBlock.indexOf("view_not_found_docs(");
+    const nfRootIdx = renderNotFoundBlock.indexOf("view_not_found_root(");
+    assert.ok(nfDocsIdx > 0 && nfRootIdx > nfDocsIdx);
+    assert.match(renderNotFoundBlock, /!segments\.is_empty\(\)\s*&&\s*segments\[0\] == "docs"/);
+
+    // Boundary local state & useRoute() controls
+    assert.ok(code.includes("pub boundaries: BoundaryStates"));
+    assert.match(code, /self\s*\.boundaries\s*\.error_docs\s*\.update\(/);
+    assert.ok(code.includes("router.current_route::<Route>().is_none()"));
+    assert.ok(code.includes('router.error().unwrap_or("")'));
+    assert.ok(code.includes("router.is_loading()"));
+    assert.match(code, /RouteEvent::Router\(\s*RouterMessage::ClearError\s*\)/);
+    assert.match(code, /RouteEvent::Router\(\s*RouterMessage::SetLoading\(true\)\s*\)/);
+    assert.match(
+      code,
+      /RouteEvent::Router\(\s*RouterMessage::SetError\(\s*Some\("Boom"\.to_string\(\)\),?\s*\),?\s*\)/,
+    );
+
+    // Guard-checked navigation (including history ops) + boundary RouterMessage handler bodies & re-exports
+    assert.ok(code.includes("self.router.navigate_checked(loc).did_navigate()"));
+    assert.ok(code.includes("self.router.replace_checked(loc).did_navigate()"));
+    assert.ok(code.includes("self.router.back_checked().did_navigate()"));
+    assert.ok(code.includes("self.router.forward_checked().did_navigate()"));
+    assert.ok(code.includes("self.router.jump_to_checked(index).did_navigate()"));
+    assert.ok(code.includes("std::convert::Infallible"));
+    assert.ok(!renderNotFoundBlock.includes("unreachable!()"));
+    assert.match(
+      code,
+      /RouterMessage::SetLoading\(loading\)\s*=>\s*\{\s*self\.router\.set_loading\(loading\);\s*false\s*\}/,
+    );
+    assert.match(
+      code,
+      /RouterMessage::SetError\(err\)\s*=>\s*\{\s*self\.router\.set_error\(err\);\s*false\s*\}/,
+    );
+    assert.match(
+      code,
+      /RouterMessage::ClearError\s*=>\s*\{\s*self\.router\.clear_error\(\);\s*false\s*\}/,
+    );
+    assert.match(
+      code,
+      /pub use draki_runtime::\{[\s\S]*\bGuardDecision\b[\s\S]*\bNavigationResult\b[\s\S]*\bRouteGuard\b[\s\S]*\};/,
+    );
+  });
+
+  test("emits Iced root optional catch-all, dynamic-prefix catch-all, parameterized not-found, SetError(None), built-in 404, and omits BoundaryStates when stateless", () => {
+    const tree: AppIrTree = {
+      appDir: "/tmp/adv-edge",
+      layouts: [],
+      parallelSlots: [],
+      notFoundEntries: [
+        {
+          kind: "not_found",
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          tsxPath: "/tmp/adv-edge/orgs/[org]/not-found.tsx",
+          moduleName: "not_found_orgs_org",
+          fieldName: "not_found_orgs_org",
+          appMsgVariant: "NotFoundOrgsOrg",
+          viewFnName: "view_not_found_orgs_org",
+          params: ["org"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-edge/orgs/[org]/not-found.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "org" }] },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [{ kind: "optional_catch_all", name: "slug" }],
+          tsxPath: "/tmp/adv-edge/[[...slug]]/page.tsx",
+          variantName: "OptionalCatchAllSlug",
+          moduleName: "page_optional_catch_all_slug",
+          appMsgVariant: "PageOptionalCatchAllSlug",
+          viewFnName: "view_page_optional_catch_all_slug",
+          params: ["slug"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-edge/[[...slug]]/page.tsx",
+            root: {
+              tag: "Button",
+              props: { on_press: { kind: "router_action", action: "set_error", message: null } },
+              children: [{ kind: "param", name: "slug" }],
+            },
+          },
+        },
+        {
+          segments: [
+            { kind: "dynamic", name: "org" },
+            { kind: "catch_all", name: "path" },
+          ],
+          tsxPath: "/tmp/adv-edge/[org]/[...path]/page.tsx",
+          variantName: "OrgCatchAllPath",
+          moduleName: "page_org_catch_all_path",
+          appMsgVariant: "PageOrgCatchAllPath",
+          viewFnName: "view_page_org_catch_all_path",
+          params: ["org", "path"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/adv-edge/[org]/[...path]/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "path" }] },
+          },
+        },
+      ],
+    };
+
+    const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out-edge"));
+    assertValidRustSyntax(code);
+    assert.ok(!code.includes("struct BoundaryStates"));
+    assert.match(code, /RouteEvent::Router\(\s*RouterMessage::SetError\(None\)\s*\)/);
+    assert.match(code, /if __draki_rest\.is_empty\(\)\s*\{\s*"\/"\.to_string\(\)/);
+    assert.match(code, /format!\("\/\{\}\/\{\}", org, __draki_rest\)/);
+    const renderNotFound = code.slice(code.indexOf("fn render_not_found"), code.indexOf("pub fn view("));
+    assert.match(renderNotFound, /let org = segments\[1\];/);
+    assert.ok(renderNotFound.includes("NotFoundOrgsOrgParams { org }"));
+    assert.ok(renderNotFound.includes("404 — Page Not Found"));
+  });
+
+  test("prioritizes static not-found prefix over deeper dynamic not-found prefix and supports zero-not-found fallback", () => {
+    const tree: AppIrTree = {
+      appDir: "/tmp/nf-spec",
+      layouts: [],
+      parallelSlots: [],
+      notFoundEntries: [
+        {
+          kind: "not_found",
+          segments: [
+            { kind: "dynamic", name: "org" },
+            { kind: "dynamic", name: "repo" },
+          ],
+          tsxPath: "/tmp/nf-spec/[org]/[repo]/not-found.tsx",
+          moduleName: "not_found_org_repo",
+          fieldName: "not_found_org_repo",
+          appMsgVariant: "NotFoundOrgRepo",
+          viewFnName: "view_not_found_org_repo",
+          params: ["org", "repo"],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/nf-spec/[org]/[repo]/not-found.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "param", name: "org" }] },
+          },
+        },
+        {
+          kind: "not_found",
+          segments: [{ kind: "static", name: "docs" }],
+          tsxPath: "/tmp/nf-spec/docs/not-found.tsx",
+          moduleName: "not_found_docs",
+          fieldName: "not_found_docs",
+          appMsgVariant: "NotFoundDocs",
+          viewFnName: "view_not_found_docs",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/nf-spec/docs/not-found.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Docs 404" }] },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/tmp/nf-spec/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/nf-spec/page.tsx",
+            root: { tag: "Text", props: {}, children: [{ kind: "text", value: "Home" }] },
+          },
+        },
+      ],
+    };
+
+    const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out-nf-spec"));
+    assertValidRustSyntax(code);
+    const nfBlock = code.slice(code.indexOf("fn render_not_found"), code.indexOf("pub fn view("));
+    const docsIdx = nfBlock.indexOf("view_not_found_docs(");
+    const orgRepoIdx = nfBlock.indexOf("view_not_found_org_repo(");
+    assert.ok(docsIdx > 0 && orgRepoIdx > docsIdx, "static docs not-found must precede [org]/[repo] not-found");
+
+    // Zero notFoundEntries falls back cleanly to built-in 404 view.
+    const emptyNfCode = formatRustCode(
+      generateAppRouterRs({ ...tree, notFoundEntries: [] }, "/tmp/out-nf-empty"),
+    );
+    assertValidRustSyntax(emptyNfCode);
+    assert.ok(emptyNfCode.includes("404 — Page Not Found"));
   });
 });

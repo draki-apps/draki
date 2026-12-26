@@ -1,6 +1,10 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { resolveRegisteredLottie } from "./lottie/bake.ts";
-import { segmentsToPascal } from "./router/url.ts";
+import {
+  formatRoutePattern,
+  fsSegmentsToPascal,
+  segmentsToPascal,
+} from "./router/url.ts";
 import type {
   AnimationKind,
   AppIrTree,
@@ -157,17 +161,13 @@ export interface DevToolsManifest {
 }
 
 function layoutIdFor(layout: LayoutIrEntry): string {
-  return segmentsToPascal(layout.segments, "Root");
+  return layout.fsSegments
+    ? fsSegmentsToPascal(layout.fsSegments, "Root")
+    : segmentsToPascal(layout.segments, "Root");
 }
 
 function segmentsToPattern(segments: RouteSegment[]): string {
-  if (segments.length === 0) return "/";
-  return (
-    "/" +
-    segments
-      .map((seg) => (seg.kind === "dynamic" ? `[${seg.name}]` : seg.name))
-      .join("/")
-  );
+  return formatRoutePattern(segments);
 }
 
 function resolveSlotScopes(slots: ParallelSlotEntry[]): string[] {
@@ -246,6 +246,15 @@ export function assignDebugNodeIds(tree: AppIrTree): void {
     if (slot.fallback) {
       assignScopeNodeIds(slot.fallback.ir.root, scope, counter);
     }
+  }
+
+  for (const boundary of [
+    ...(tree.notFoundEntries ?? []),
+    ...(tree.loadingEntries ?? []),
+    ...(tree.errorEntries ?? []),
+  ]) {
+    const scope = `boundary:${boundary.fieldName}`;
+    assignScopeNodeIds(boundary.ir.root, scope, { next: 0 });
   }
 }
 
@@ -385,6 +394,14 @@ function summarizeIrValue(key: string, val: IrValue): string {
       return "route.canGoBack";
     case "route_can_go_forward":
       return "route.canGoForward";
+    case "route_is_loading":
+      return "route.isLoading";
+    case "route_has_error":
+      return "route.hasError";
+    case "route_error_message":
+      return "route.errorMessage";
+    case "router_action":
+      return `route.${val.action}`;
     case "theme_is_dark":
       return "theme.isDark";
     case "theme_is_light":
@@ -754,6 +771,15 @@ export function collectDevToolsManifest(
     if (slot.fallback) {
       elements.push(walkElementTree(slot.fallback.ir.root, scope, acc));
     }
+  }
+
+  for (const boundary of [
+    ...(tree.notFoundEntries ?? []),
+    ...(tree.loadingEntries ?? []),
+    ...(tree.errorEntries ?? []),
+  ]) {
+    const scope = `boundary:${boundary.fieldName}`;
+    elements.push(walkElementTree(boundary.ir.root, scope, acc));
   }
 
   return {

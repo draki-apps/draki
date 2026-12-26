@@ -9,6 +9,7 @@ import {
   DRAKI_BINDING_SYMBOL,
   type ParamBinding,
   type RouteExprBinding,
+  type RouterActionBinding,
   type SymbolicRoute,
   type SymbolicSearchParams,
   type SymbolicTheme,
@@ -158,6 +159,39 @@ export function createRouteProxy(): SymbolicRoute {
     },
     get canGoForward(): boolean {
       return createRouteValueProxy<boolean>({ kind: "route_can_go_forward" }, "route.canGoForward");
+    },
+    get isLoading(): boolean {
+      return createRouteValueProxy<boolean>({ kind: "route_is_loading" }, "route.isLoading");
+    },
+    get hasError(): boolean {
+      return createRouteValueProxy<boolean>({ kind: "route_has_error" }, "route.hasError");
+    },
+    get errorMessage(): string {
+      return createRouteValueProxy<string>({ kind: "route_error_message" }, "route.errorMessage");
+    },
+    get clearError(): RouterActionBinding {
+      return createRouteValueProxy<RouterActionBinding>(
+        { kind: "router_action", action: "clear_error" },
+        "route.clearError",
+      );
+    },
+    setLoading(loading: boolean): RouterActionBinding {
+      if (typeof loading !== "boolean") {
+        throw new StaticEvalError(`route.setLoading(loading) requires a static boolean literal.`);
+      }
+      return createRouteValueProxy<RouterActionBinding>(
+        { kind: "router_action", action: "set_loading", value: loading },
+        `route.setLoading(${loading})`,
+      );
+    },
+    setError(message: string | null): RouterActionBinding {
+      if (message !== null && typeof message !== "string") {
+        throw new StaticEvalError(`route.setError(message) requires a static string or null.`);
+      }
+      return createRouteValueProxy<RouterActionBinding>(
+        { kind: "router_action", action: "set_error", message },
+        `route.setError(${JSON.stringify(message)})`,
+      );
     },
     is(href: string): boolean {
       if (typeof href !== "string" || !href.startsWith("/")) {

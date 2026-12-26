@@ -21,11 +21,12 @@ pub use boot::{
 pub use color::{draki_lerp_color, image_from_bytes, rgb_u8, rgba_f32, rgba_u32};
 pub use draki_devtools;
 pub use draki_runtime::{
-    AnimClock, AppCommand, AppHandle, AppLifecycle, BootContext, DrakiPlugin, DrakiRoute,
-    DummySystemEventListener, EngineKind, HostWindowConfig, Location, PRIMARY_WINDOW_LABEL,
-    PluginError, PluginEvent, RouteEvent, Router, RouterMessage, SystemEvent, SystemEventListener,
-    TargetPlatform, ThemeContext, ThemeMessage, ThemeMode, ThemePreference, WindowCommand,
-    WindowHandleRef, WindowOpenOptions,
+    AnimClock, AppCommand, AppHandle, AppLifecycle, BootContext, DEFAULT_MAX_REDIRECT_HOPS,
+    DrakiPlugin, DrakiRoute, DummySystemEventListener, EngineKind, GuardDecision, HostWindowConfig,
+    Location, NavigationResult, PRIMARY_WINDOW_LABEL, PluginError, PluginEvent, RouteEvent,
+    RouteGuard, Router, RouterMessage, SystemEvent, SystemEventListener, TargetPlatform,
+    ThemeContext, ThemeMessage, ThemeMode, ThemePreference, WindowCommand, WindowHandleRef,
+    WindowOpenOptions,
 };
 pub use gpui;
 pub use gpui_component;

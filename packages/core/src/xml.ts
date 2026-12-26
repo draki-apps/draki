@@ -121,6 +121,14 @@ function formatAttrValue(val: IrValue): string | null {
       return "route.can_go_back";
     case "route_can_go_forward":
       return "route.can_go_forward";
+    case "route_is_loading":
+      return "route.is_loading";
+    case "route_has_error":
+      return "route.has_error";
+    case "route_error_message":
+      return "route.error_message";
+    case "router_action":
+      return `Router::${val.action}`;
     case "theme_is_dark":
       return "theme.is_dark";
     case "theme_is_light":
@@ -185,6 +193,8 @@ function renderChild(child: IrChild, indent: number): string {
       return `${pad}<RouteHash />`;
     case "route_query":
       return `${pad}<RouteQuery key="${escapeXml(child.key)}" />`;
+    case "route_error_message":
+      return `${pad}<RouteErrorMessage />`;
     case "theme_name":
       return `${pad}<ThemeName />`;
   }
@@ -283,6 +293,10 @@ function renderNode(node: IrNode, indent: number): string {
     }
     if (only.kind === "route_query") {
       attrs.push(`query="${escapeXml(only.key)}"`);
+      return `${pad}<Text${attrs.length ? " " + attrs.join(" ") : ""} />`;
+    }
+    if (only.kind === "route_error_message") {
+      attrs.push(`bind="route.error_message"`);
       return `${pad}<Text${attrs.length ? " " + attrs.join(" ") : ""} />`;
     }
     if (only.kind === "theme_name") {

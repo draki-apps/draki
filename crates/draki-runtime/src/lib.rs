@@ -28,7 +28,10 @@ pub use plugin::{
     PluginBundleMetadata, PluginError, PluginEvent, SystemEvent, SystemEventListener,
     WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
-pub use router::{DrakiRoute, Location, RouteEvent, Router, RouterMessage};
+pub use router::{
+    DEFAULT_MAX_REDIRECT_HOPS, DrakiRoute, GuardDecision, Location, NavigationResult, RouteEvent,
+    RouteGuard, Router, RouterMessage,
+};
 pub use target::{
     ALL_TARGETS, BundleFormat, CARGO_ENCODED_RUSTFLAGS_SEP, DESKTOP_TARGETS, EngineCapabilities,
     EngineKind, TargetPlatform,

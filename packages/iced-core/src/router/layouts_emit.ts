@@ -43,7 +43,10 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
       );
     }
 
-    if (layout.segments.length === 0 && layout.ir.window_title && layout.ir.window_title.length > 0) {
+    const isTrueRootLayout = layout.fsSegments
+      ? layout.fsSegments.length === 0
+      : layout.segments.length === 0;
+    if (isTrueRootLayout && layout.ir.window_title && layout.ir.window_title.length > 0) {
       const titleRaw = emitTextChildren(layout.ir.window_title, "Text", {
         ...(unit.isCombined ? { dataReceiver: "state.data", uiReceiver: "state.ui" } : {}),
         mode: { kind: "routed_layout", pages: tree.pages },

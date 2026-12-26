@@ -56,6 +56,23 @@ export interface RouteCanGoForwardBinding {
   kind: "route_can_go_forward";
 }
 
+export interface RouteIsLoadingBinding {
+  kind: "route_is_loading";
+}
+
+export interface RouteHasErrorBinding {
+  kind: "route_has_error";
+}
+
+export interface RouteErrorMessageBinding {
+  kind: "route_error_message";
+}
+
+export type RouterActionBinding =
+  | { kind: "router_action"; action: "clear_error" }
+  | { kind: "router_action"; action: "set_loading"; value: boolean }
+  | { kind: "router_action"; action: "set_error"; message: string | null };
+
 export interface ThemeIsDarkBinding {
   kind: "theme_is_dark";
 }
@@ -85,7 +102,11 @@ export type RouteExprBinding =
   | RouteIsBinding
   | RouteStartsWithBinding
   | RouteCanGoBackBinding
-  | RouteCanGoForwardBinding;
+  | RouteCanGoForwardBinding
+  | RouteIsLoadingBinding
+  | RouteHasErrorBinding
+  | RouteErrorMessageBinding
+  | RouterActionBinding;
 
 export type ThemeExprBinding =
   | ThemeIsDarkBinding
@@ -288,6 +309,10 @@ export type IrValue =
   | { kind: "route_starts_with"; prefix: string }
   | { kind: "route_can_go_back" }
   | { kind: "route_can_go_forward" }
+  | { kind: "route_is_loading" }
+  | { kind: "route_has_error" }
+  | { kind: "route_error_message" }
+  | RouterActionBinding
   | { kind: "theme_is_dark" }
   | { kind: "theme_is_light" }
   | { kind: "theme_is_system" }
@@ -317,6 +342,7 @@ export type IrChild =
   | { kind: "route_pathname" }
   | { kind: "route_hash" }
   | { kind: "route_query"; key: string }
+  | { kind: "route_error_message" }
   | { kind: "theme_name" };
 
 export type InteractionState = "hovered" | "pressed" | "disabled";
@@ -361,6 +387,12 @@ export interface SymbolicRoute {
   readonly hash: string;
   readonly canGoBack: boolean;
   readonly canGoForward: boolean;
+  readonly isLoading: boolean;
+  readonly hasError: boolean;
+  readonly errorMessage: string;
+  readonly clearError: RouterActionBinding;
+  setLoading(loading: boolean): RouterActionBinding;
+  setError(message: string | null): RouterActionBinding;
   is(href: string): boolean;
   startsWith(prefix: string): boolean;
 }

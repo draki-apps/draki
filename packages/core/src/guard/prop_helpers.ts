@@ -107,6 +107,7 @@ export function stateBindingToIr(binding: {
 export function lowerEventHandler(tag: string, rawKey: string, value: unknown): IrValue {
   const binding = extractBinding(value);
   if (
+    binding?.kind === "router_action" ||
     binding?.kind === "theme_action" ||
     binding?.kind === "local_action" ||
     binding?.kind === "local_setter" ||
@@ -118,7 +119,7 @@ export function lowerEventHandler(tag: string, rawKey: string, value: unknown): 
   }
   throw new StaticEvalError(
     `Non-statically-evaluable value in <${tag} ${rawKey}={...}>: found ${describeInvalidValue(value)}. ` +
-      `Event handlers must bind to a contract action (actions.*), useUiState() setter/action, or theme action.`,
+      `Event handlers must bind to a contract action (actions.*), useUiState() setter/action, router action (useRoute()), or theme action.`,
     { tag, prop: rawKey },
   );
 }
@@ -147,6 +148,8 @@ export function lowerBoolOrBinding(tag: string, rawKey: string, value: unknown):
     binding?.kind === "route_query_has" ||
     binding?.kind === "route_can_go_back" ||
     binding?.kind === "route_can_go_forward" ||
+    binding?.kind === "route_is_loading" ||
+    binding?.kind === "route_has_error" ||
     binding?.kind === "theme_is_dark" ||
     binding?.kind === "theme_is_light" ||
     binding?.kind === "theme_is_system"

@@ -3,13 +3,21 @@ import {
   StaticEvalError,
   assignDebugNodeIds,
   collectDevToolsManifest,
+  comparePrefixSpecificity,
+  compareRouteSpecificity,
+  isCatchAllSegment,
+  isFsSegmentPrefix,
+  isParamSegment,
+  isSegmentPrefix,
   type AppIrTree,
   type DevToolsManifest,
   type DrakiWindowConfig,
   type IrDocument,
   type IrNode,
   type IrValue,
+  type PageIrEntry,
   type ParallelSlotEntry,
+  type RouteBoundaryEntry,
   type RouteSegment,
   type RustContractSpec,
 } from "@draki/core";
@@ -80,8 +88,42 @@ function irHasLocalActions(node: IrNode): boolean {
 function emitSegmentMatchCondition(segments: RouteSegment[]): {
   cond: string;
   extracts: string[];
+  paramExprs: Map<string, string>;
 } {
-  if (segments.length === 0) return { cond: "segments.is_empty()", extracts: [] };
+  const paramExprs = new Map<string, string>();
+  if (segments.length === 0) return { cond: "segments.is_empty()", extracts: [], paramExprs };
+
+  const last = segments[segments.length - 1]!;
+  if (isCatchAllSegment(last)) {
+    const prefixLen = segments.length - 1;
+    const checks: string[] = [];
+    const extracts: string[] = [];
+    if (last.kind === "catch_all") {
+      checks.push(prefixLen === 0 ? "!segments.is_empty()" : `segments.len() > ${prefixLen}`);
+    } else if (prefixLen === 1) {
+      checks.push("!segments.is_empty()");
+    } else if (prefixLen > 1) {
+      checks.push(`segments.len() >= ${prefixLen}`);
+    }
+    for (let i = 0; i < prefixLen; i++) {
+      const seg = segments[i]!;
+      if (seg.kind === "static") {
+        checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+      } else {
+        checks.push(`!segments[${i}].is_empty()`);
+        const expr = `segments[${i}].to_string()`;
+        extracts.push(`${seg.name}: ${expr}`);
+        paramExprs.set(seg.name, expr);
+      }
+    }
+    const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
+    checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
+    const tailExpr = `${tailSlice}.join("/")`;
+    extracts.push(`${last.name}: ${tailExpr}`);
+    paramExprs.set(last.name, tailExpr);
+    return { cond: checks.join(" && "), extracts, paramExprs };
+  }
+
   const checks = [`segments.len() == ${segments.length}`];
   const extracts: string[] = [];
   for (let i = 0; i < segments.length; i++) {
@@ -90,15 +132,124 @@ function emitSegmentMatchCondition(segments: RouteSegment[]): {
       checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
     } else {
       checks.push(`!segments[${i}].is_empty()`);
-      extracts.push(`${seg.name}: segments[${i}].to_string()`);
+      const expr = `segments[${i}].to_string()`;
+      extracts.push(`${seg.name}: ${expr}`);
+      paramExprs.set(seg.name, expr);
     }
   }
-  return { cond: checks.join(" && "), extracts };
+  return { cond: checks.join(" && "), extracts, paramExprs };
+}
+
+function emitPrefixMatchCondition(segments: RouteSegment[]): {
+  cond: string | null;
+  paramBindings: string[];
+} {
+  if (segments.length === 0) return { cond: null, paramBindings: [] };
+  const last = segments[segments.length - 1]!;
+  const checks: string[] = [];
+  const paramBindings: string[] = [];
+
+  if (isCatchAllSegment(last)) {
+    const prefixLen = segments.length - 1;
+    if (last.kind === "catch_all") {
+      checks.push(prefixLen === 0 ? "!segments.is_empty()" : `segments.len() > ${prefixLen}`);
+    } else if (prefixLen === 1) {
+      checks.push("!segments.is_empty()");
+    } else if (prefixLen > 1) {
+      checks.push(`segments.len() >= ${prefixLen}`);
+    }
+    for (let i = 0; i < prefixLen; i++) {
+      const seg = segments[i]!;
+      if (seg.kind === "static") {
+        checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+      } else {
+        checks.push(`!segments[${i}].is_empty()`);
+        paramBindings.push(`let ${seg.name} = segments[${i}];`);
+      }
+    }
+    const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
+    checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
+    paramBindings.push(
+      `let __draki_${last.name}_owned = ${tailSlice}.join("/");`,
+      `let ${last.name} = __draki_${last.name}_owned.as_str();`,
+    );
+    return { cond: checks.join(" && "), paramBindings };
+  }
+
+  checks.push(segments.length === 1 ? "!segments.is_empty()" : `segments.len() >= ${segments.length}`);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (seg.kind === "static") {
+      checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+    } else {
+      checks.push(`!segments[${i}].is_empty()`);
+      paramBindings.push(`let ${seg.name} = segments[${i}];`);
+    }
+  }
+  return { cond: checks.join(" && "), paramBindings };
+}
+
+function emitRouteToPathnameArm(
+  page: Pick<PageIrEntry, "segments" | "variantName" | "params">,
+): string {
+  if (page.segments.length === 0) {
+    return `            Route::${page.variantName} => "/".to_string(),`;
+  }
+  if (page.params.length === 0) {
+    const literalPath = "/" + page.segments.map((s) => s.name).join("/");
+    return `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`;
+  }
+
+  const last = page.segments[page.segments.length - 1]!;
+  const bindings = page.params.join(", ");
+
+  if (isCatchAllSegment(last)) {
+    const prefix = page.segments.slice(0, -1);
+    const prefixParams = prefix.filter(isParamSegment).map((s) => s.name);
+    if (prefix.length === 0) {
+      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
+    }
+    if (prefixParams.length === 0) {
+      const prefixLiteral = "/" + prefix.map((s) => s.name).join("/");
+      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixLiteral}/{}`)}, __draki_rest) } }`;
+    }
+    const prefixFmt = "/" + prefix.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
+    const prefixArgs = prefixParams.join(", ");
+    return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
+  }
+
+  const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
+  return `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`;
 }
 
 function emitInitialUrl(segments: RouteSegment[]): string {
-  if (segments.length === 0) return "/";
-  return "/" + segments.map((s) => (s.kind === "static" ? s.name : "default")).join("/");
+  const parts: string[] = [];
+  for (const s of segments) {
+    if (s.kind === "static") parts.push(s.name);
+    else if (s.kind === "dynamic" || s.kind === "catch_all") parts.push("default");
+  }
+  return parts.length === 0 ? "/" : "/" + parts.join("/");
+}
+
+function findNearestBoundary(
+  page: Pick<PageIrEntry, "segments" | "fsSegments">,
+  boundaries: readonly RouteBoundaryEntry[],
+): RouteBoundaryEntry | undefined {
+  let best: RouteBoundaryEntry | undefined;
+  let bestDepth = -1;
+  for (const b of boundaries) {
+    const matches =
+      page.fsSegments && b.fsSegments
+        ? isFsSegmentPrefix(b.fsSegments, page.fsSegments)
+        : isSegmentPrefix(b.segments, page.segments);
+    if (!matches) continue;
+    const depth = b.fsSegments ? b.fsSegments.length : b.segments.length;
+    if (depth > bestDepth) {
+      best = b;
+      bestDepth = depth;
+    }
+  }
+  return best;
 }
 
 function formatDynamicStatePattern(
@@ -149,6 +300,8 @@ interface Collector {
   layoutStateFields: string[];
   layoutMountExprs: string[];
   layoutHasState: boolean[];
+  boundaryStateFields: string[];
+  boundaryMountExprs: string[];
   pageStateVariants: string[];
   fromRouteArms: string[];
   pageMountArms: string[];
@@ -320,7 +473,10 @@ function emitParallelSlot(
   const viewArms: string[] = [];
   const mountArms: string[] = [];
 
-  for (const page of slot.pages) {
+  const sortedSlotPages = [...slot.pages].sort((a, b) =>
+    compareRouteSpecificity(a.segments, b.segments),
+  );
+  for (const page of sortedSlotPages) {
     const unit = emitUnit(
       {
         moduleName: page.moduleName,
@@ -414,7 +570,7 @@ function emitParallelSlot(
       }
     }
 
-    const { cond, extracts } = emitSegmentMatchCondition(page.segments);
+    const { cond, extracts, paramExprs } = emitSegmentMatchCondition(page.segments);
     let constructExpr: string;
     if (!unit.hasState && page.params.length === 0) {
       constructExpr = `Self::${page.variantName}`;
@@ -428,10 +584,7 @@ function emitParallelSlot(
         ? `${unit.stateModName}::${unit.stateType}::new(${initArgs})`
         : `${unit.stateModName}::${unit.stateType}::default()`;
       const bindings = page.params
-        .map((p) => {
-          const segIdx = page.segments.findIndex((s) => s.kind === "dynamic" && s.name === p);
-          return `let ${p} = segments[${segIdx}].to_string();`;
-        })
+        .map((p) => `let ${p} = ${paramExprs.get(p) ?? "String::new()"};`)
         .join(" ");
       constructExpr = `{ ${bindings} Self::${page.variantName} { state: ${stateInit}, ${page.params.join(", ")} } }`;
     }
@@ -620,6 +773,183 @@ function emitParallelSlot(
   return { fieldName: slot.fieldName, enumName, enumDef, renderFnName, renderFnDef };
 }
 
+interface EmittedGpuiBoundaryMeta {
+  entry: RouteBoundaryEntry;
+  hasState: boolean;
+  paramsType?: string;
+}
+
+function emitGpuiBoundaryUnit(
+  entry: RouteBoundaryEntry,
+  tree: AppIrTree,
+  col: Collector,
+): EmittedGpuiBoundaryMeta {
+  if (entry.contract?.methods.some((m) => m.kind === "constructor" && m.params.length > 0)) {
+    throw new StaticEvalError(
+      `Route boundary contract "${entry.rsPath}" cannot define a parameterized constructor new(...); boundary states must implement Default.`,
+    );
+  }
+  const unit = emitUnit(
+    {
+      moduleName: entry.moduleName,
+      rsPath: entry.rsPath,
+      contract: entry.contract,
+      ir: entry.ir,
+      modeKind: "routed_page",
+      appMsgVariant: entry.appMsgVariant,
+      routeParams: entry.params,
+      pages: tree.pages,
+    },
+    col,
+  );
+  if (unit.updateParams.length > 0) {
+    throw new StaticEvalError(
+      `Route boundary "${entry.tsxPath}" cannot bind route params (${unit.updateParams.join(", ")}) inside stateful effects; move parameterized stateful effects into page.tsx or read params directly in JSX.`,
+    );
+  }
+
+  const paramsType = entry.params.length > 0 ? `${entry.appMsgVariant}Params` : undefined;
+  if (paramsType) {
+    col.paramsStructs.push(
+      [
+        "#[derive(Debug, Clone, Copy)]",
+        "#[allow(dead_code)]",
+        `pub struct ${paramsType}<'a> {`,
+        ...entry.params.map((p) => `    pub ${p}: &'a str,`),
+        "}",
+      ].join("\n"),
+    );
+  }
+
+  if (unit.hasState) {
+    col.boundaryStateFields.push(
+      `    pub ${entry.fieldName}: ${unit.stateModName}::${unit.stateType},`,
+    );
+  }
+
+  if (unit.hasMsg) {
+    col.appMsgVariants.push(
+      `    ${entry.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
+    );
+    if (unit.hasState) {
+      const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
+      col.updateArms.push(
+        `            AppMessage::${entry.appMsgVariant}(msg) => self.boundaries.${entry.fieldName}.update(${uArgs}).into_gpui_effect(AppMessage::${entry.appMsgVariant}),`,
+      );
+      if (unit.hasOnMount) {
+        col.boundaryMountExprs.push(
+          `self.${entry.fieldName}.on_mount().into_gpui_effect(AppMessage::${entry.appMsgVariant})`,
+        );
+      }
+    } else {
+      col.updateArms.push(`            AppMessage::${entry.appMsgVariant}(_) => GpuiEffect::None,`);
+    }
+  }
+
+  const fnParams: string[] = [];
+  if (unit.hasState) fnParams.push(`    state: &${unit.stateModName}::${unit.stateType},`);
+  if (paramsType) fnParams.push(`    params: ${paramsType}<'_>,`);
+  fnParams.push(
+    "    router: &Router,",
+    "    theme_mode: ThemeContext,",
+    "    inputs: &mut draki_gpui_core::InputHost,",
+    "    window: &mut gpui::Window,",
+    "    cx: &mut gpui::Context<App>,",
+    ...(col.devtools
+      ? ["    devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub,"]
+      : []),
+  );
+
+  col.viewFns.push(
+    [
+      "#[allow(dead_code, unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::too_many_arguments)]",
+      `fn ${entry.viewFnName}(`,
+      ...fnParams,
+      ") -> gpui::AnyElement {",
+      ...unit.hoistPool.emitLetStatements("    "),
+      `    ${unit.body}`,
+      "}",
+    ].join("\n"),
+  );
+
+  return { entry, hasState: unit.hasState, paramsType };
+}
+
+function emitGpuiBoundaryCallExpr(
+  meta: EmittedGpuiBoundaryMeta,
+  col: Collector,
+  paramRefMode: "owned" | "borrowed",
+): string {
+  const { entry, hasState, paramsType } = meta;
+  const args: string[] = [];
+  if (hasState) args.push(`&boundaries.${entry.fieldName}`);
+  if (paramsType) {
+    const fields = entry.params
+      .map((p) => (paramRefMode === "owned" ? `${p}: ${p}.as_str()` : p))
+      .join(", ");
+    args.push(`${paramsType} { ${fields} }`);
+  }
+  args.push(
+    "router",
+    "theme_ctx",
+    "inputs",
+    "window",
+    "cx",
+    ...(col.devtools ? ["devtools_hub"] : []),
+  );
+  return `${entry.viewFnName}(${args.join(", ")})`;
+}
+
+function wrapGpuiInLayouts(
+  innerExpr: string,
+  layoutIndices: readonly number[],
+  tree: AppIrTree,
+  slotMeta: readonly EmittedSlot[],
+  col: Collector,
+  paramRefMode: "owned" | "borrowed",
+): string {
+  if (layoutIndices.length === 0) return innerExpr;
+  const stmts: string[] = [`let __el = ${innerExpr};`];
+  for (let i = layoutIndices.length - 1; i >= 0; i--) {
+    const layoutIdx = layoutIndices[i]!;
+    const layout = tree.layouts[layoutIdx]!;
+    const slotVars: string[] = [];
+    for (const slotIdx of layout.parallelSlotIndices) {
+      const sm = slotMeta[slotIdx]!;
+      const sv = `__slot_${slotIdx}`;
+      stmts.push(
+        `let ${sv} = ${sm.renderFnName}(&slots.${sm.fieldName}, router, theme_ctx, inputs, window, cx${col.devtools ? ", devtools_hub" : ""});`,
+      );
+      slotVars.push(sv);
+    }
+    const callArgs: string[] = [];
+    if (col.layoutHasState[layoutIdx]) callArgs.push(`&layouts.${layout.fieldName}`);
+    if (layout.params.length > 0) {
+      const fields = layout.params
+        .map((p) => (paramRefMode === "owned" ? `${p}: ${p}.as_str()` : p))
+        .join(", ");
+      callArgs.push(`${layout.appMsgVariant}Params { ${fields} }`);
+    }
+    callArgs.push(
+      "router",
+      "theme_ctx",
+      "inputs",
+      "window",
+      "cx",
+      ...(col.devtools ? ["devtools_hub"] : []),
+      "__el",
+      ...slotVars,
+    );
+    const callExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
+    if (i === 0) {
+      stmts.push(callExpr);
+    } else {
+      stmts.push(`let __el = ${callExpr};`);
+    }
+  }
+  return `{ ${stmts.join(" ")} }`;
+}
+
 export interface GpuiEmitConfig {
   defaultTheme?: "light" | "dark" | "system";
   /** Declarative initial window settings from `draki.json`. */
@@ -681,6 +1011,8 @@ export function generateGpuiAppRs(
     layoutStateFields: [],
     layoutMountExprs: [],
     layoutHasState: [],
+    boundaryStateFields: [],
+    boundaryMountExprs: [],
     pageStateVariants: [],
     fromRouteArms: [],
     pageMountArms: [],
@@ -733,7 +1065,10 @@ export function generateGpuiAppRs(
       );
     }
 
-    if (layout.segments.length === 0 && layout.ir.window_title && layout.ir.window_title.length > 0) {
+    const isTrueRootLayout = layout.fsSegments
+      ? layout.fsSegments.length === 0
+      : layout.segments.length === 0;
+    if (isTrueRootLayout && layout.ir.window_title && layout.ir.window_title.length > 0) {
       const titleRaw = emitOwnedTextChildren(layout.ir.window_title, "Text", {
         ...(unit.isCombined ? { dataReceiver: "state.data", uiReceiver: "state.ui" } : {}),
         mode: { kind: "routed_layout", pages: tree.pages },
@@ -790,12 +1125,103 @@ export function generateGpuiAppRs(
     );
   }
 
-  // 3. Pages
-  const pagesForMatching = [...tree.pages].sort((a, b) => {
-    const aStatic = a.segments.filter((s) => s.kind === "static").length;
-    const bStatic = b.segments.filter((s) => s.kind === "static").length;
-    return bStatic - aStatic || b.segments.length - a.segments.length;
+  const notFoundEntries = tree.notFoundEntries ?? [];
+  const loadingEntries = tree.loadingEntries ?? [];
+  const errorEntries = tree.errorEntries ?? [];
+
+  const notFoundMetas = notFoundEntries.map((entry) => emitGpuiBoundaryUnit(entry, tree, col));
+  const loadingByEntry = new Map<RouteBoundaryEntry, EmittedGpuiBoundaryMeta>();
+  for (const entry of loadingEntries) {
+    loadingByEntry.set(entry, emitGpuiBoundaryUnit(entry, tree, col));
+  }
+  const errorByEntry = new Map<RouteBoundaryEntry, EmittedGpuiBoundaryMeta>();
+  for (const entry of errorEntries) {
+    errorByEntry.set(entry, emitGpuiBoundaryUnit(entry, tree, col));
+  }
+
+  const sortedNotFounds = [...notFoundMetas].sort((a, b) => {
+    const specDiff = comparePrefixSpecificity(a.entry.segments, b.entry.segments);
+    if (specDiff !== 0) return specDiff;
+    const aFsLen = a.entry.fsSegments ? a.entry.fsSegments.length : a.entry.segments.length;
+    const bFsLen = b.entry.fsSegments ? b.entry.fsSegments.length : b.entry.segments.length;
+    return aFsLen - bFsLen;
   });
+
+  const scopedNotFounds = sortedNotFounds.filter((m) => m.entry.segments.length > 0);
+  const rootNotFound = sortedNotFounds.find((m) => m.entry.segments.length === 0);
+
+  const notFoundRenderBody: string[] = [];
+  if (scopedNotFounds.length > 0) {
+    notFoundRenderBody.push(
+      "    let trimmed = router.pathname().trim_matches('/');",
+      "    let segments: Vec<&str> = if trimmed.is_empty() { Vec::new() } else { trimmed.split('/').collect() };",
+    );
+    for (const meta of scopedNotFounds) {
+      const { cond, paramBindings } = emitPrefixMatchCondition(meta.entry.segments);
+      const innerExpr = emitGpuiBoundaryCallExpr(meta, col, "borrowed");
+      const wrapped = wrapGpuiInLayouts(
+        innerExpr,
+        meta.entry.layoutIndices,
+        tree,
+        slotMeta,
+        col,
+        "borrowed",
+      );
+      if (cond) {
+        notFoundRenderBody.push(`    if ${cond} {`);
+        for (const b of paramBindings) {
+          notFoundRenderBody.push(`        ${b}`);
+        }
+        notFoundRenderBody.push(`        return ${wrapped};`);
+        notFoundRenderBody.push("    }");
+      } else {
+        for (const b of paramBindings) {
+          notFoundRenderBody.push(`    ${b}`);
+        }
+        notFoundRenderBody.push(`    return ${wrapped};`);
+      }
+    }
+  }
+
+  if (rootNotFound) {
+    const innerExpr = emitGpuiBoundaryCallExpr(rootNotFound, col, "borrowed");
+    const wrapped = wrapGpuiInLayouts(
+      innerExpr,
+      rootNotFound.entry.layoutIndices,
+      tree,
+      slotMeta,
+      col,
+      "borrowed",
+    );
+    notFoundRenderBody.push(`    ${wrapped}`);
+  } else {
+    const builtIn404 = [
+      "gpui::div()",
+      "        .flex()",
+      "        .flex_col()",
+      "        .size_full()",
+      "        .p(gpui::px(24.0_f32))",
+      "        .gap(gpui::px(8.0_f32))",
+      '        .child(gpui::div().text_size(gpui::px(24.0_f32)).child("404 — Page Not Found"))',
+      '        .child(gpui::div().text_size(gpui::px(14.0_f32)).child(format!("No route matches \\"{}\\"", router.pathname())))',
+      "        .into_any_element()",
+    ].join("\n");
+    const rootLayoutIdx = tree.layouts.findIndex((l) =>
+      l.fsSegments ? l.fsSegments.length === 0 : l.segments.length === 0,
+    );
+    if (rootLayoutIdx >= 0) {
+      notFoundRenderBody.push(`    let __not_found: gpui::AnyElement = ${builtIn404};`);
+      const wrapped = wrapGpuiInLayouts("__not_found", [rootLayoutIdx], tree, slotMeta, col, "borrowed");
+      notFoundRenderBody.push(`    ${wrapped}`);
+    } else {
+      notFoundRenderBody.push(`    ${builtIn404}`);
+    }
+  }
+
+  // 3. Pages
+  const pagesForMatching = [...tree.pages].sort((a, b) =>
+    compareRouteSpecificity(a.segments, b.segments),
+  );
   for (const page of pagesForMatching) {
     const { cond, extracts } = emitSegmentMatchCondition(page.segments);
     const ctor =
@@ -834,20 +1260,7 @@ export function generateGpuiAppRs(
       );
     }
 
-    if (page.segments.length === 0) {
-      col.routeToPathArms.push(`            Route::${page.variantName} => "/".to_string(),`);
-    } else if (page.params.length === 0) {
-      const literalPath = "/" + page.segments.map((s) => s.name).join("/");
-      col.routeToPathArms.push(
-        `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`,
-      );
-    } else {
-      const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
-      const bindings = page.params.join(", ");
-      col.routeToPathArms.push(
-        `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`,
-      );
-    }
+    col.routeToPathArms.push(emitRouteToPathnameArm(page));
 
     if (page.params.length === 0) {
       col.routeVariants.push(`    ${page.variantName},`);
@@ -988,48 +1401,33 @@ export function generateGpuiAppRs(
       "cx",
       ...(col.devtools ? ["devtools_hub"] : []),
     );
-    let wrapExpr = `${page.viewFnName}(${pageCallArgs.join(", ")})`;
+    let innerExpr = `${page.viewFnName}(${pageCallArgs.join(", ")})`;
 
-    if (page.layoutIndices.length > 0) {
-      const stmts: string[] = [`let __el = ${wrapExpr};`];
-      for (let i = page.layoutIndices.length - 1; i >= 0; i--) {
-        const layoutIdx = page.layoutIndices[i]!;
-        const layout = tree.layouts[layoutIdx]!;
-        const slotVars: string[] = [];
-        for (const slotIdx of layout.parallelSlotIndices) {
-          const sm = slotMeta[slotIdx]!;
-          const sv = `__slot_${slotIdx}`;
-          stmts.push(
-            `let ${sv} = ${sm.renderFnName}(&slots.${sm.fieldName}, router, theme_ctx, inputs, window, cx${col.devtools ? ", devtools_hub" : ""});`,
-          );
-          slotVars.push(sv);
-        }
-        const callArgs: string[] = [];
-        if (col.layoutHasState[layoutIdx]) callArgs.push(`&layouts.${layout.fieldName}`);
-        if (layout.params.length > 0) {
-          callArgs.push(
-            `${layout.appMsgVariant}Params { ${layout.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
-          );
-        }
-        callArgs.push(
-          "router",
-          "theme_ctx",
-          "inputs",
-          "window",
-          "cx",
-          ...(col.devtools ? ["devtools_hub"] : []),
-          "__el",
-          ...slotVars,
-        );
-        const callExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
-        if (i === 0) {
-          stmts.push(callExpr);
-        } else {
-          stmts.push(`let __el = ${callExpr};`);
-        }
-      }
-      wrapExpr = `{ ${stmts.join(" ")} }`;
+    const nearestError = findNearestBoundary(page, errorEntries);
+    const nearestLoading = findNearestBoundary(page, loadingEntries);
+    const errorMeta = nearestError ? errorByEntry.get(nearestError) : undefined;
+    const loadingMeta = nearestLoading ? loadingByEntry.get(nearestLoading) : undefined;
+
+    if (errorMeta && loadingMeta) {
+      const errCall = emitGpuiBoundaryCallExpr(errorMeta, col, "owned");
+      const loadCall = emitGpuiBoundaryCallExpr(loadingMeta, col, "owned");
+      innerExpr = `if router.error().is_some() { ${errCall} } else if router.is_loading() { ${loadCall} } else { ${innerExpr} }`;
+    } else if (errorMeta) {
+      const errCall = emitGpuiBoundaryCallExpr(errorMeta, col, "owned");
+      innerExpr = `if router.error().is_some() { ${errCall} } else { ${innerExpr} }`;
+    } else if (loadingMeta) {
+      const loadCall = emitGpuiBoundaryCallExpr(loadingMeta, col, "owned");
+      innerExpr = `if router.is_loading() { ${loadCall} } else { ${innerExpr} }`;
     }
+
+    const wrapExpr = wrapGpuiInLayouts(
+      innerExpr,
+      page.layoutIndices,
+      tree,
+      slotMeta,
+      col,
+      "owned",
+    );
 
     const pat =
       !unit.hasState && page.params.length === 0
@@ -1108,7 +1506,11 @@ export function generateGpuiAppRs(
       ...s.pages.map((p) => p.ir.root),
       ...(s.fallback ? [s.fallback.ir.root] : []),
     ]),
+    ...notFoundEntries.map((b) => b.ir.root),
+    ...loadingEntries.map((b) => b.ir.root),
+    ...errorEntries.map((b) => b.ir.root),
   ];
+  const hasBoundaryState = col.boundaryStateFields.length > 0;
   const fontIncludeLines = collectReferencedFontAssets(allIrRoots).map(
     (asset) =>
       `            std::borrow::Cow::Borrowed(include_bytes!(${JSON.stringify(`fonts/${asset.fileName}`)}).as_slice()),`,
@@ -1148,11 +1550,12 @@ export function generateGpuiAppRs(
     "",
     "#[allow(unused_imports)]",
     "pub use draki_gpui_core::{",
-    "    AnimClock, AppCommand, AppHandle, AppLifecycle, BootContext, DrakiPlugin, DrakiRoute,",
-    "    DummySystemEventListener, EngineKind, HostWindowConfig, Location, PRIMARY_WINDOW_LABEL,",
-    "    PluginError, PluginEvent, RouteEvent, Router, RouterMessage, SystemEvent,",
-    "    SystemEventListener, TargetPlatform, ThemeContext, ThemeMessage, ThemeMode, ThemePreference,",
-    "    WindowCommand, WindowHandleRef, WindowOpenOptions,",
+    "    AnimClock, AppCommand, AppHandle, AppLifecycle, BootContext, DEFAULT_MAX_REDIRECT_HOPS,",
+    "    DrakiPlugin, DrakiRoute, DummySystemEventListener, EngineKind, GuardDecision,",
+    "    HostWindowConfig, Location, NavigationResult, PRIMARY_WINDOW_LABEL, PluginError, PluginEvent,",
+    "    RouteEvent, RouteGuard, Router, RouterMessage, SystemEvent, SystemEventListener,",
+    "    TargetPlatform, ThemeContext, ThemeMessage, ThemeMode, ThemePreference, WindowCommand,",
+    "    WindowHandleRef, WindowOpenOptions,",
     "};",
     "",
     ...manifestConsts,
@@ -1224,6 +1627,25 @@ export function generateGpuiAppRs(
       : ["        GpuiEffect::None"]),
     "    }",
     "}",
+    ...(hasBoundaryState
+      ? [
+          "",
+          "#[derive(Debug, Default)]",
+          "pub struct BoundaryStates {",
+          ...col.boundaryStateFields,
+          "}",
+          "",
+          "#[allow(dead_code)]",
+          "impl BoundaryStates {",
+          "    #[allow(unused_variables, clippy::unit_arg)]",
+          "    pub fn on_mount(&mut self, pathname: &str) -> GpuiEffect<AppMessage> {",
+          ...(col.boundaryMountExprs.length > 0
+            ? [`        GpuiEffect::Batch(vec![${col.boundaryMountExprs.join(", ")}])`]
+            : ["        GpuiEffect::None"]),
+          "    }",
+          "}",
+        ]
+      : []),
     "",
     ...slotMeta.map((s) => s.enumDef),
     "",
@@ -1281,6 +1703,7 @@ export function generateGpuiAppRs(
     "    pub theme_pref: ThemePreference,",
     "    pub theme_mode: ThemeMode,",
     "    pub layouts: LayoutStates,",
+    ...(hasBoundaryState ? ["    pub boundaries: BoundaryStates,"] : []),
     "    pub slots: ParallelSlotStates,",
     "    pub page: PageState,",
     "}",
@@ -1302,10 +1725,12 @@ export function generateGpuiAppRs(
     `        let initial_route = router.current_route::<Route>().unwrap_or(${initialFallbackRoute});`,
     "        let pathname = router.pathname().to_string();",
     "        let mut layouts = LayoutStates::default();",
+    ...(hasBoundaryState ? ["        let mut boundaries = BoundaryStates::default();"] : []),
     "        let mut slots = ParallelSlotStates::from_pathname(&pathname);",
     "        let mut page = PageState::from_route(&initial_route);",
     "        let effect = GpuiEffect::Batch(vec![",
     "            layouts.on_mount(&pathname),",
+    ...(hasBoundaryState ? ["            boundaries.on_mount(&pathname),"] : []),
     "            slots.on_mount(&pathname),",
     "            page.on_mount(&pathname),",
     "        ]);",
@@ -1314,6 +1739,7 @@ export function generateGpuiAppRs(
     `            theme_pref: ${initThemePref},`,
     `            theme_mode: ${initThemeMode},`,
     "            layouts,",
+    ...(hasBoundaryState ? ["            boundaries,"] : []),
     "            slots,",
     "            page,",
     "        };",
@@ -1333,6 +1759,9 @@ export function generateGpuiAppRs(
       ? [
           "        let router = &self.router;",
           "        let theme_mode = self.theme_context();",
+          "        if router.current_route::<Route>().is_none() {",
+          `            return ${defaultTitleExpr};`,
+          "        }",
           "        match &self.page {",
           ...col.titleArms,
           ...(hasExhaustiveTitleArms ? [] : [`            _ => ${defaultTitleExpr},`]),
@@ -1358,14 +1787,27 @@ export function generateGpuiAppRs(
     "    pub fn apply(&mut self, msg: AppMessage) -> GpuiEffect<AppMessage> {",
     "        match msg {",
     "            AppMessage::Router(router_msg) => {",
+    "                let prev_pathname = self.router.pathname().to_string();",
     "                let changed = match router_msg {",
-    "                    RouterMessage::Push(loc) => self.router.push(loc),",
-    "                    RouterMessage::Replace(loc) => self.router.replace(loc),",
-    "                    RouterMessage::Back => self.router.back(),",
-    "                    RouterMessage::Forward => self.router.forward(),",
-    "                    RouterMessage::Jump(index) => self.router.jump_to(index),",
+    "                    RouterMessage::Push(loc) => self.router.navigate_checked(loc).did_navigate(),",
+    "                    RouterMessage::Replace(loc) => self.router.replace_checked(loc).did_navigate(),",
+    "                    RouterMessage::Back => self.router.back_checked().did_navigate(),",
+    "                    RouterMessage::Forward => self.router.forward_checked().did_navigate(),",
+    "                    RouterMessage::Jump(index) => self.router.jump_to_checked(index).did_navigate(),",
+    "                    RouterMessage::SetLoading(loading) => {",
+    "                        self.router.set_loading(loading);",
+    "                        false",
+    "                    }",
+    "                    RouterMessage::SetError(err) => {",
+    "                        self.router.set_error(err);",
+    "                        false",
+    "                    }",
+    "                    RouterMessage::ClearError => {",
+    "                        self.router.clear_error();",
+    "                        false",
+    "                    }",
     "                };",
-    "                if changed { self.sync_route() } else { GpuiEffect::None }",
+    "                if changed && self.router.pathname() != prev_pathname { self.sync_route() } else { GpuiEffect::None }",
     "            }",
     "            AppMessage::Theme(theme_msg) => {",
     "                match theme_msg {",
@@ -1924,11 +2366,17 @@ export function generateGpuiAppRs(
           "            return;",
           "        };",
           "        let matched = self.state.router.current_route::<Route>().map(|r| format!(\"{r:?}\"));",
-          "        let active_layouts: Vec<String> = match &self.state.page {",
+          "        let (active_layouts, active_slots): (Vec<String>, Vec<String>) = if matched.is_some() {",
+          "            (",
+          "                match &self.state.page {",
           ...col.pageActiveLayoutsArms,
-          "        };",
-          "        let active_slots: Vec<String> = match &self.state.page {",
+          "                },",
+          "                match &self.state.page {",
           ...col.pageActiveSlotsArms,
+          "                },",
+          "            )",
+          "        } else {",
+          "            (Vec::new(), Vec::new())",
           "        };",
           "        devtools.hub().update_router(&self.state.router, matched, active_layouts, active_slots);",
           "        devtools.hub().update_theme(self.state.theme_mode, self.state.theme_pref);",
@@ -2193,14 +2641,21 @@ export function generateGpuiAppRs(
     "        let theme_ctx = self.state.theme_context();",
     "        let router = &self.state.router;",
     "        let layouts = &self.state.layouts;",
+    ...(hasBoundaryState ? ["        let boundaries = &self.state.boundaries;"] : []),
     "        let slots = &self.state.slots;",
     "        let inputs = &mut self.inputs;",
     ...(devtools ? ["        let devtools_hub = self.devtools_hub.as_ref();"] : []),
-    "        let _ = (layouts, slots);",
+    ...(hasBoundaryState
+      ? ["        let _ = (layouts, boundaries, slots);"]
+      : ["        let _ = (layouts, slots);"]),
     ...(devtools
       ? [
-          "        let root_el = match &self.state.page {",
+          "        let root_el = if router.current_route::<Route>().is_none() {",
+          `            render_not_found(router, theme_ctx, layouts, ${hasBoundaryState ? "boundaries, " : ""}slots, inputs, window, cx, devtools_hub)`,
+          "        } else {",
+          "            match &self.state.page {",
           ...col.viewArms,
+          "            }",
           "        };",
           "        if let Some(devtools) = &self.devtools {",
           "            draki_gpui_core::recorder::wrap_root_with_recorder(root_el, std::sync::Arc::clone(devtools.hub())).into_any_element()",
@@ -2209,11 +2664,19 @@ export function generateGpuiAppRs(
           "        }",
         ]
       : [
+          "        if router.current_route::<Route>().is_none() {",
+          `            return render_not_found(router, theme_ctx, layouts, ${hasBoundaryState ? "boundaries, " : ""}slots, inputs, window, cx);`,
+          "        }",
           "        match &self.state.page {",
           ...col.viewArms,
           "        }",
         ]),
     "    }",
+    "}",
+    "",
+    "#[allow(unused_variables, clippy::too_many_arguments)]",
+    `fn render_not_found(router: &Router, theme_ctx: ThemeContext, layouts: &LayoutStates, ${hasBoundaryState ? "boundaries: &BoundaryStates, " : ""}slots: &ParallelSlotStates, inputs: &mut draki_gpui_core::InputHost, window: &mut gpui::Window, cx: &mut gpui::Context<App>${devtools ? ", devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub" : ""}) -> gpui::AnyElement {`,
+    ...notFoundRenderBody,
     "}",
     "",
     ...slotMeta.map((s) => s.renderFnDef),

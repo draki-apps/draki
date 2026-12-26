@@ -44,6 +44,9 @@ function emitRouteExpr(
     | { kind: "route_starts_with" }
     | { kind: "route_can_go_back" }
     | { kind: "route_can_go_forward" }
+    | { kind: "route_is_loading" }
+    | { kind: "route_has_error" }
+    | { kind: "route_error_message" }
     | { kind: "theme_is_dark" }
     | { kind: "theme_is_light" }
     | { kind: "theme_is_system" }
@@ -66,6 +69,12 @@ function emitRouteExpr(
       return "router.can_go_back()";
     case "route_can_go_forward":
       return "router.can_go_forward()";
+    case "route_is_loading":
+      return "router.is_loading()";
+    case "route_has_error":
+      return "router.error().is_some()";
+    case "route_error_message":
+      return `router.error().unwrap_or("")`;
     case "theme_is_dark":
       return "theme_mode.is_dark()";
     case "theme_is_light":
@@ -105,6 +114,9 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
     case "route_starts_with":
     case "route_can_go_back":
     case "route_can_go_forward":
+    case "route_is_loading":
+    case "route_has_error":
+    case "route_error_message":
     case "theme_is_dark":
     case "theme_is_light":
     case "theme_is_system":
