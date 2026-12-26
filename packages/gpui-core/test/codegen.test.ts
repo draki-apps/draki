@@ -31,6 +31,7 @@ import {
   TextEditor,
   Tooltip,
   batch,
+  clipboard,
   createContractAction,
   createContractModelProxy,
   dialog,
@@ -72,6 +73,23 @@ function assertValidRustSyntax(code: string): void {
     0,
     `Generated Rust failed rustfmt syntax check:\n${res.stderr}`,
   );
+}
+
+function sliceRustSection(code: string, startMarker: string, endMarker: string): string {
+  const start = code.indexOf(startMarker);
+  assert.ok(start >= 0, `Missing start marker: ${JSON.stringify(startMarker)}`);
+  const end = code.indexOf(endMarker, start + startMarker.length);
+  assert.ok(
+    end > start,
+    `Missing end marker ${JSON.stringify(endMarker)} after ${JSON.stringify(startMarker)}`,
+  );
+  return code.slice(start, end);
+}
+
+function sliceRustFrom(code: string, startMarker: string): string {
+  const start = code.indexOf(startMarker);
+  assert.ok(start >= 0, `Missing start marker: ${JSON.stringify(startMarker)}`);
+  return code.slice(start);
 }
 
 describe("@draki/gpui-core GPUI 0.3 codegen", () => {
@@ -291,7 +309,8 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     // Core GPUI 0.3 + gpui-component 1.1 structure checks
     assert.ok(rawCode.includes("impl gpui::Render for App"));
     assert.ok(rawCode.includes("pub struct AppState"));
-    assert.ok(rawCode.includes("draki_gpui_core::run_app(config, App::new)"));
+    assert.match(rawCode, /pub fn run\(\)\s*\{\s*Self::builder\(\)\.run\(\);\s*\}/);
+    assert.ok(!rawCode.includes("draki_gpui_core::run_app("));
     assert.ok(rawCode.includes("draki_gpui_core::apply_theme"));
     assert.ok(rawCode.includes("draki_gpui_core::TextBuffer"));
     assert.ok(rawCode.includes("draki_gpui_core::render_markdown"));
@@ -721,18 +740,73 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("SystemEvent::RouteChanged"));
     assert.ok(code.includes("SystemEvent::ThemeChanged"));
     assert.ok(code.includes("draki_gpui_core::sync_system_theme(None, cx)"));
-    // Backwards-compatible entry points preserved
-    assert.ok(code.includes("draki_gpui_core::run_app(config, App::new)"));
+    // Backwards-compatible entry points preserved; App::run delegates cleanly to AppBuilder::run
+    assert.match(code, /pub fn run\(\)\s*\{\s*Self::builder\(\)\.run\(\);\s*\}/);
+    assert.ok(!code.includes("draki_gpui_core::run_app("));
     assert.ok(code.includes("pub fn new() -> (Self, GpuiEffect<AppMessage>)"));
 
-    // All 6 declarative plugin_effect emissions & real result correlation (no `let _ = on_result;`)
+    // All 6 declarative plugin_effect emissions & correlation-ID result matching (no `let _ = on_result;`)
     assert.ok(code.includes("GpuiEffect::PluginEffect {"));
     assert.ok(!code.includes("let _ = on_result;"));
-    assert.ok(code.includes("self.pending_plugin_results.push((event.plugin.clone(), cb));"));
-    assert.ok(code.includes("__draki_is_plugin_result_kind(&reply.kind)"));
+    assert.ok(code.includes("next_plugin_request_id: u64,"));
+    assert.ok(code.includes("struct __DrakiPendingPluginResult"));
+
+    const extractCorrBody = sliceRustSection(
+      code,
+      "fn __draki_extract_plugin_correlation_id(payload: &str) -> Option<u64>",
+      "fn __draki_match_pending_plugin_result(",
+    );
+    assert.ok(
+      extractCorrBody.includes(
+        'Some("correlation_id" | "correlationId" | "request_id" | "requestId")',
+      ),
+    );
+    assert.ok(extractCorrBody.includes("b'\\\\'"));
+    assert.ok(extractCorrBody.includes("depth == 1"));
+    assert.ok(extractCorrBody.includes("b',' | b'}' | b']'"));
+    assert.ok(extractCorrBody.includes("is_ascii_whitespace()"));
+
+    const matchPendingBody = sliceRustSection(
+      code,
+      "fn __draki_match_pending_plugin_result(",
+      "fn __draki_json_string(",
+    );
+    assert.match(
+      matchPendingBody,
+      /if let Some\(req_id\) = __draki_extract_plugin_correlation_id\(&reply\.payload\)\s*\{\s*return pending\s*\.iter\(\)\s*\.position\(\|entry\| entry\.id == req_id && entry\.plugin == reply\.plugin\);\s*\}/,
+    );
+    assert.match(
+      matchPendingBody,
+      /if let Some\(cmd\) = reply\s*\.kind\s*\.strip_suffix\("_result"\)\s*\.or_else\(\|\| reply\.kind\.strip_suffix\("_error"\)\)\s*\.filter\(\|c\| !c\.is_empty\(\)\)\s*\{\s*return pending\s*\.iter\(\)\s*\.position\(\|entry\| entry\.plugin == reply\.plugin && entry\.command == cmd\);\s*\}/,
+    );
+    assert.ok(
+      matchPendingBody.includes("pending.iter().position(|entry| entry.plugin == reply.plugin)"),
+    );
+
+    const handleCmdBody = sliceRustSection(code, "pub fn handle_host_command(", "pub fn dispatch(");
+    assert.match(
+      handleCmdBody,
+      /if __draki_is_plugin_result_kind\(&reply\.kind\)\s*\{\s*__draki_match_pending_plugin_result\(&self\.pending_plugin_results, &reply\)\.map\(\|idx\|\s*\{\s*let entry = self\.pending_plugin_results\.remove\(idx\);\s*\(entry\.callback\)\(__draki_parse_plugin_result_payload\(&reply\.payload\)\)\s*\}\)\s*\}\s*else if __draki_is_plugin_error_kind\(&reply\.kind\)\s*\{\s*if let Some\(idx\) = __draki_match_pending_plugin_result\(&self\.pending_plugin_results, &reply\)\s*\{\s*let _ = self\.pending_plugin_results\.remove\(idx\);\s*\}\s*None\s*\}/,
+    );
+
+    const newInnerBody = sliceRustSection(code, "fn new_inner(", "pub fn window_label(");
+    assert.ok(newInnerBody.includes("next_plugin_request_id: 1,"));
+
+    const runEffectBody = sliceRustSection(code, "fn run_effect(", "pub fn run()");
+    assert.match(
+      runEffectBody,
+      /let req_id = __draki_extract_plugin_correlation_id\(&event\.payload\)\.unwrap_or_else\(\|\|\s*\{\s*let id = self\.next_plugin_request_id;\s*self\.next_plugin_request_id = self\.next_plugin_request_id\.wrapping_add\(1\)\.max\(1\);\s*id\s*\}\);/,
+    );
+    assert.match(
+      runEffectBody,
+      /if self\.pending_plugin_results\.len\(\) >= __DRAKI_MAX_PENDING_PLUGIN_RESULTS\s*\{\s*self\.pending_plugin_results\.remove\(0\);\s*\}/,
+    );
+    assert.match(
+      runEffectBody,
+      /self\.pending_plugin_results\.push\(__DrakiPendingPluginResult\s*\{\s*id:\s*req_id,\s*plugin:\s*event\.plugin\.clone\(\),\s*command:\s*event\.kind\.clone\(\),\s*callback:\s*cb,?\s*\}\);/,
+    );
+    assert.ok(runEffectBody.includes("self.notify_lifecycle_event(&SystemEvent::Plugin(event))"));
     assert.ok(code.includes("fn __draki_is_plugin_error_kind(kind: &str) -> bool"));
-    assert.ok(code.includes("__draki_is_plugin_error_kind(&reply.kind)"));
-    assert.ok(code.includes("__draki_parse_plugin_result_payload(&reply.payload)"));
     assert.match(
       code,
       /draki_gpui_core::PluginEvent::new\(\s*"opener",\s*"open_url",\s*"https:\/\/draki\.dev"\.to_string\(\),?\s*\)/,
@@ -1451,7 +1525,10 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(code, /always_on_top: true/);
     assert.match(code, /transparent_titlebar: true/);
     assert.match(code, /blurred_background: false/);
-    assert.match(code, /Self::builder\(\)\.build_window_config\(\)/);
+    assert.match(code, /pub fn run\(\)\s*\{\s*Self::builder\(\)\.run\(\);\s*\}/);
+    const bwcBody = sliceRustSection(code, "pub fn build_window_config(&self)", "pub fn run(self)");
+    assert.ok(!bwcBody.includes("AppState::"));
+    assert.ok(!bwcBody.includes("on_mount"));
   });
 
   test("emits real GPUI DrakiMotion element with spring physics, layout width/height, fill_height, and deduplicated curves", () => {
@@ -2255,15 +2332,14 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(code, /if __draki_rest\.is_empty\(\)\s*\{\s*"\/docs"\.to_string\(\)\s*\}/);
 
     // render_not_found checks scoped docs boundary before built-in 404 fallback
-    const nfStart = code.indexOf("fn render_not_found(");
-    const renderNotFoundBlock = code.slice(nfStart, code.indexOf("\n}\n", nfStart) + 3);
+    const renderNotFoundBlock = sliceRustSection(code, "fn render_not_found(", "\n}\n");
     const docsNotFoundIdx = renderNotFoundBlock.indexOf("view_not_found_docs(");
     const fallback404Idx = renderNotFoundBlock.indexOf("404 — Page Not Found");
     assert.ok(docsNotFoundIdx > 0 && fallback404Idx > docsNotFoundIdx);
-    assert.match(renderNotFoundBlock, /!segments\.is_empty\(\)\s*&&\s*segments\[0\] == "docs"/);
+    assert.match(renderNotFoundBlock, /!__draki_segments\.is_empty\(\)\s*&&\s*__draki_segments\[0\] == "docs"/);
 
     // Dashboard (inside (app) group) gets group layout + group error > loading precedence
-    const renderBlock = code.slice(code.indexOf("impl gpui::Render for App"), nfStart);
+    const renderBlock = sliceRustSection(code, "impl gpui::Render for App", "fn render_not_found(");
     const dashboardArm = renderBlock.match(/PageState::Dashboard\s*=>[\s\S]*?view_layout_root\([\s\S]*?\)\s*\},/);
     assert.ok(dashboardArm, "expected PageState::Dashboard view arm");
     assert.match(
@@ -2422,10 +2498,9 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes('AppMessage::Router(RouterMessage::SetError(Some("Oops".to_string())))'));
     assert.ok(code.includes("AppMessage::Router(RouterMessage::SetError(None))"));
 
-    const nfStart = code.indexOf("fn render_not_found(");
-    const nfBlock = code.slice(nfStart, code.indexOf("\n}\n", nfStart) + 3);
-    assert.match(nfBlock, /let org = segments\[1\];/);
-    assert.ok(nfBlock.includes("NotFoundOrgsOrgParams { org }"));
+    const nfBlock = sliceRustSection(code, "fn render_not_found(", "\n}\n");
+    assert.match(nfBlock, /let __draki_param_org = __draki_segments\[1\];/);
+    assert.ok(nfBlock.includes("NotFoundOrgsOrgParams { org: __draki_param_org }"));
     const orgIdx = nfBlock.indexOf("view_not_found_orgs_org(");
     const rootIdx = nfBlock.indexOf("view_not_found_root(");
     assert.ok(orgIdx > 0 && rootIdx > orgIdx);
@@ -2564,8 +2639,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     const idxOpt = code.indexOf("return Some(Route::DocsOptionalCatchAllSlug");
     assert.ok(idxIntro > 0 && idxDyn > idxIntro && idxCatch > idxDyn && idxOpt > idxCatch);
 
-    const nfStart = code.indexOf("fn render_not_found(");
-    const nfBlock = code.slice(nfStart, code.indexOf("\n}\n", nfStart) + 3);
+    const nfBlock = sliceRustSection(code, "fn render_not_found(", "\n}\n");
     const docsIdx = nfBlock.indexOf("view_not_found_docs(");
     const orgRepoIdx = nfBlock.indexOf("view_not_found_org_repo(");
     assert.ok(docsIdx > 0 && orgRepoIdx > docsIdx, "static docs not-found must precede [org]/[repo] not-found");
@@ -2769,7 +2843,8 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       /PageState::Settings => \{\s*if let Some\(msg\) = match_slot_inspector_shortcut\([\s\S]*?if let Some\(msg\) = self\.match_layout_root_shortcut/,
     );
 
-    // Negative control: app without shortcuts does not register intercept_keystrokes or match_shortcut.
+    // Negative control: app without shortcuts does not register intercept_keystrokes or match_shortcut,
+    // yet STILL runs InputHost frame begin/end pruning on every render frame.
     const plainCode = generateGpuiAppRs(
       {
         appDir: "/tmp/app",
@@ -2793,8 +2868,1753 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
     assertValidRustSyntax(plainCode);
     assert.ok(!plainCode.includes("_shortcut_sub"));
+    assert.ok(!plainCode.includes("_shortcut_activation_sub"));
+    assert.ok(!plainCode.includes("_shortcut_focus_sub"));
+    assert.ok(!plainCode.includes("_shortcut_focus_out_sub"));
+    assert.ok(!plainCode.includes("shortcut_focus"));
+    assert.ok(!plainCode.includes("held_shortcut_keys"));
+    assert.ok(!plainCode.includes("shortcut_consumed_keydown"));
     assert.ok(!plainCode.includes("intercept_keystrokes"));
+    assert.ok(!plainCode.includes("capture_key_down"));
+    assert.ok(!plainCode.includes("capture_key_up"));
+    assert.ok(!plainCode.includes("on_modifiers_changed"));
     assert.ok(!plainCode.includes("match_shortcut"));
+    assert.ok(plainCode.includes("self.inputs.begin_frame();"));
+    assert.ok(plainCode.includes("let _ = self.inputs.end_frame();"));
+  });
+
+  test("hardens GPUI shortcut repeat tracking, capture-phase consumption, window/focus resets, and outermost recorder ordering", () => {
+    const pageEval = runWithEvalContext({}, (ctx) => {
+      const [hits, setHits] = useUiState(0, "hits");
+      useShortcut("CmdOrCtrl+K", setHits.inc(1));
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: hits })),
+      };
+    });
+
+    const shortcutTree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          ir: pageEval,
+        },
+      ],
+    };
+
+    const code = generateGpuiAppRs(shortcutTree, "/tmp/src/generated", { devtools: true });
+    assertValidRustSyntax(code);
+
+    // Exact shortcut fields on struct App
+    const appStructBlock = sliceRustSection(code, "pub struct App {", "impl App {");
+    assert.ok(appStructBlock.includes("shortcut_focus: gpui::FocusHandle,"));
+    assert.ok(appStructBlock.includes("held_shortcut_keys: std::collections::HashMap<draki_gpui_core::KeyCode, bool>,"));
+    assert.ok(appStructBlock.includes("shortcut_consumed_keydown: bool,"));
+    assert.ok(appStructBlock.includes("_shortcut_sub: gpui::Subscription,"));
+    assert.ok(appStructBlock.includes("_shortcut_activation_sub: gpui::Subscription,"));
+    assert.ok(appStructBlock.includes("_shortcut_focus_sub: gpui::Subscription,"));
+    assert.ok(appStructBlock.includes("_shortcut_focus_out_sub: gpui::Subscription,"));
+
+    // Accurate is_repeat tracking, within_app_focus guard, unmapped-key reset, and safe focus restoration in App::new_inner
+    const newInnerBlock = sliceRustSection(code, "fn new_inner(", "pub fn window_label(");
+    assert.match(
+      newInnerBlock,
+      /let shortcut_focus = cx\.focus_handle\(\)\.tab_stop\(false\);\s*window\.focus\(&shortcut_focus, cx\);/,
+    );
+    const interceptBlock = sliceRustSection(
+      newInnerBlock,
+      "cx.intercept_keystrokes(",
+      "let _shortcut_activation_sub =",
+    );
+    assert.match(
+      interceptBlock,
+      /let Some\(mut key_event\) = draki_gpui_core::shortcut::keystroke_to_shortcut_event\(&ev\.keystroke, false\) else \{\s*entity\.update\(cx, \|app, _cx\| \{\s*app\.shortcut_consumed_keydown = false;\s*\}\);\s*return;\s*\};/,
+    );
+    assert.match(
+      interceptBlock,
+      /let within_app_focus = app\.shortcut_focus\.contains_focused\(window, cx\);\s*let is_repeat = if within_app_focus \{\s*app\.held_shortcut_keys\s*\.insert\(key_event\.shortcut\.key\(\), ev\.keystroke\.modifiers\.platform\)\s*\.is_some\(\)\s*\} else \{\s*false\s*\};\s*key_event\.repeat = is_repeat;\s*let input_focused = app\.inputs\.has_focused_input\(window, cx\);\s*let matched = app\.state\.match_shortcut\(key_event, input_focused\);\s*app\.shortcut_consumed_keydown = within_app_focus && matched\.is_some\(\);/,
+    );
+
+    // Window deactivation, safe focus_lost restoration, and focus_out clear held keys & consumed flag
+    assert.match(
+      newInnerBlock,
+      /cx\.observe_window_activation\(window,\s*\|this,\s*window,\s*_cx\|\s*\{\s*if !window\.is_window_active\(\)\s*\{\s*this\.held_shortcut_keys\.clear\(\);\s*this\.shortcut_consumed_keydown = false;\s*\}\s*\}\)/,
+    );
+    const focusLostBlock = sliceRustSection(
+      newInnerBlock,
+      "cx.on_focus_lost(",
+      "let _shortcut_focus_out_sub =",
+    );
+    assert.match(
+      focusLostBlock,
+      /this\.held_shortcut_keys\.clear\(\);\s*this\.shortcut_consumed_keydown = false;\s*if window\.focused\(cx\)\.is_none\(\)\s*&& let Some\(target\) = window\.focus_lost_restore_target\(cx\)\s*&& this\.shortcut_focus\.contains\(&target, window\)\s*\{\s*window\.focus\(&target, cx\);\s*window\.defer\(cx, \|window, _\| window\.refresh\(\)\);\s*\}/,
+    );
+    assert.ok(!focusLostBlock.includes("window.focus(&this.shortcut_focus, cx)"));
+    assert.match(
+      newInnerBlock,
+      /cx\.on_focus_out\(&shortcut_focus,\s*window,\s*\|this,\s*_ev,\s*_window,\s*_cx\|\s*\{\s*this\.held_shortcut_keys\.clear\(\);\s*this\.shortcut_consumed_keydown = false;\s*\}\)/,
+    );
+
+    // DevTools enabled: focus handle sits INSIDE wrap_root_with_recorder while capture handlers sit OUTSIDE it.
+    const renderBlock = sliceRustSection(code, "impl gpui::Render for App", "fn render_not_found(");
+    const endFrameIdx = renderBlock.indexOf("let _ = self.inputs.end_frame();");
+    const trackFocusIdx = renderBlock.indexOf(".track_focus(&self.shortcut_focus)");
+    const recorderIdx = renderBlock.indexOf("wrap_root_with_recorder(");
+    const captureDownIdx = renderBlock.indexOf(".capture_key_down(");
+    const captureUpIdx = renderBlock.indexOf(".capture_key_up(");
+    const modsChangedIdx = renderBlock.indexOf(".on_modifiers_changed(");
+    assert.ok(
+      endFrameIdx > 0 &&
+        trackFocusIdx > endFrameIdx &&
+        recorderIdx > trackFocusIdx &&
+        captureDownIdx > recorderIdx,
+    );
+    assert.ok(captureUpIdx > captureDownIdx && modsChangedIdx > captureUpIdx);
+
+    const captureDownBlock = sliceRustSection(renderBlock, ".capture_key_down(", ".capture_key_up(");
+    assert.match(
+      captureDownBlock,
+      /if this\.shortcut_consumed_keydown\s*\{\s*this\.shortcut_consumed_keydown = false;\s*cx\.stop_propagation\(\);\s*window\.prevent_default\(\);\s*\}/,
+    );
+    const captureUpBlock = sliceRustSection(renderBlock, ".capture_key_up(", ".on_modifiers_changed(");
+    assert.match(
+      captureUpBlock,
+      /KeyCode::parse_token\(raw\)[\s\S]*?KeyCode::from_shifted_symbol\(raw\)[\s\S]*?this\.held_shortcut_keys\.remove\(&code\);/,
+    );
+    const modsChangedBlock = sliceRustSection(renderBlock, ".on_modifiers_changed(", ".child(root_el)");
+    assert.match(
+      modsChangedBlock,
+      /if !ev\.modifiers\.platform\s*\{\s*this\.held_shortcut_keys\.retain\(\|_, with_platform\| !\*with_platform\);\s*\}/,
+    );
+
+    // DevTools disabled: single .track_focus on outer div right before .capture_key_down, no wrap_root_with_recorder
+    const noDtCode = generateGpuiAppRs(shortcutTree, "/tmp/src/generated", { devtools: false });
+    assertValidRustSyntax(noDtCode);
+    const noDtRender = sliceRustSection(noDtCode, "impl gpui::Render for App", "fn render_not_found(");
+    assert.ok(!noDtRender.includes("wrap_root_with_recorder"));
+    const trackFocusMatches = noDtRender.match(/\.track_focus\(&self\.shortcut_focus\)/g) ?? [];
+    assert.equal(trackFocusMatches.length, 1);
+    const noDtTrackIdx = noDtRender.indexOf(".track_focus(&self.shortcut_focus)");
+    const noDtCaptureDownIdx = noDtRender.indexOf(".capture_key_down(");
+    assert.ok(noDtTrackIdx > 0 && noDtCaptureDownIdx > noDtTrackIdx);
+  });
+
+  test("emits dynamic layout useParams() in useShortcut, route-aware LayoutStates (incl. Default-only, static route & sibling group isolation), and route param hygiene", () => {
+    const orgLayoutEval = runWithEvalContext({ allowedParams: ["org"] }, (ctx) => {
+      const params = useParams<{ org: string }>();
+      const [pinned, setPinned] = useUiState(false, "pinned");
+      const [expected] = useUiState("acme", "expected");
+      useShortcut("CmdOrCtrl+O", setPinned.toggle, { when: expected.eq(params.org) });
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          children: [
+            jsx(Button, { onClick: clipboard.write(params.org), children: "Copy" }),
+            jsx(Text, { children: pinned.select("yes", "no") }),
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "children" },
+              rawChildren: [],
+            },
+          ],
+        }),
+        { allowSlot: true, expectedSlots: ["children"] },
+      );
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/(admin)/orgs/[org]/layout.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    const publicOrgLayoutEval = runWithEvalContext({ allowedParams: ["org"] }, (ctx) => {
+      const params = useParams<{ org: string }>();
+      const [expanded, setExpanded] = useUiState(false, "expanded");
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          children: [
+            jsx(Button, { onClick: setExpanded.toggle, children: params.org }),
+            jsx(Text, { children: expanded.select("open", "closed") }),
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "children" },
+              rawChildren: [],
+            },
+          ],
+        }),
+        { allowSlot: true, expectedSlots: ["children"] },
+      );
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/(public)/orgs/[org]/layout.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const orgContract: RustContractSpec = {
+      rsPath: "/tmp/app/(admin)/orgs/[org]/layout.rs",
+      genTsPath: "/tmp/app/(admin)/orgs/[org]/layout.gen.ts",
+      structName: "OrgLayoutData",
+      messageName: "Message",
+      hasNewConstructor: true,
+      fields: [
+        { name: "title", rustType: "String", tsType: "string", autoToggle: false, autoSet: false },
+      ],
+      methods: [{ name: "load", kind: "action", params: [], onMount: true }],
+      enums: [],
+    };
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [
+          {
+            segments: [
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+            ],
+            fsSegments: [
+              { kind: "group", name: "admin" },
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+            ],
+            tsxPath: "/tmp/app/(admin)/orgs/[org]/layout.tsx",
+            rsPath: "/tmp/app/(admin)/orgs/[org]/layout.rs",
+            contract: orgContract,
+            moduleName: "layout_orgs_org",
+            fieldName: "orgs_org",
+            appMsgVariant: "LayoutOrgsOrg",
+            viewFnName: "view_layout_orgs_org",
+            params: ["org"],
+            slotNames: [],
+            parallelSlotIndices: [],
+            ir: orgLayoutEval,
+          },
+          {
+            segments: [
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+            ],
+            fsSegments: [
+              { kind: "group", name: "public" },
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+            ],
+            tsxPath: "/tmp/app/(public)/orgs/[org]/layout.tsx",
+            moduleName: "layout_public_orgs_org",
+            fieldName: "public_orgs_org",
+            appMsgVariant: "LayoutPublicOrgsOrg",
+            viewFnName: "view_layout_public_orgs_org",
+            params: ["org"],
+            slotNames: [],
+            parallelSlotIndices: [],
+            ir: publicOrgLayoutEval,
+          },
+        ],
+        parallelSlots: [],
+        notFoundEntries: [
+          {
+            kind: "not_found",
+            segments: [
+              { kind: "static", name: "orgs" },
+              { kind: "static", name: "special" },
+            ],
+            fsSegments: [
+              { kind: "static", name: "orgs" },
+              { kind: "static", name: "special" },
+            ],
+            tsxPath: "/tmp/app/orgs/special/not-found.tsx",
+            moduleName: "not_found_orgs_special",
+            fieldName: "not_found_orgs_special",
+            appMsgVariant: "NotFoundOrgsSpecial",
+            viewFnName: "view_not_found_orgs_special",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/orgs/special/not-found.tsx",
+              root: validateAndLowerNode(jsx(Text, { children: "Special Org 404" })),
+            },
+          },
+          {
+            kind: "not_found",
+            segments: [
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+            ],
+            fsSegments: [
+              { kind: "group", name: "admin" },
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+            ],
+            tsxPath: "/tmp/app/(admin)/orgs/[org]/not-found.tsx",
+            moduleName: "not_found_orgs_org",
+            fieldName: "not_found_orgs_org",
+            appMsgVariant: "NotFoundOrgsOrg",
+            viewFnName: "view_not_found_orgs_org",
+            params: ["org"],
+            layoutIndices: [0],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/(admin)/orgs/[org]/not-found.tsx",
+              root: validateAndLowerNode(jsx(Text, { children: "Org 404" })),
+            },
+          },
+        ],
+        pages: [
+          {
+            segments: [{ kind: "static", name: "about" }],
+            fsSegments: [{ kind: "static", name: "about" }],
+            tsxPath: "/tmp/app/about/page.tsx",
+            variantName: "About",
+            moduleName: "page_about",
+            appMsgVariant: "PageAbout",
+            viewFnName: "view_page_about",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/about/page.tsx",
+              root: validateAndLowerNode(jsx(Text, { children: "About" })),
+            },
+          },
+          {
+            segments: [
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+              { kind: "static", name: "settings" },
+            ],
+            fsSegments: [
+              { kind: "group", name: "admin" },
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+              { kind: "static", name: "settings" },
+            ],
+            tsxPath: "/tmp/app/(admin)/orgs/[org]/settings/page.tsx",
+            variantName: "OrgsOrgSettings",
+            moduleName: "page_orgs_org_settings",
+            appMsgVariant: "PageOrgsOrgSettings",
+            viewFnName: "view_page_orgs_org_settings",
+            params: ["org"],
+            layoutIndices: [0],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/(admin)/orgs/[org]/settings/page.tsx",
+              root: validateAndLowerNode(jsx(Text, { children: "Settings" })),
+            },
+          },
+          {
+            segments: [
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+              { kind: "static", name: "public" },
+            ],
+            fsSegments: [
+              { kind: "group", name: "public" },
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+              { kind: "static", name: "public" },
+            ],
+            tsxPath: "/tmp/app/(public)/orgs/[org]/public/page.tsx",
+            variantName: "OrgsOrgPublic",
+            moduleName: "page_orgs_org_public",
+            appMsgVariant: "PageOrgsOrgPublic",
+            viewFnName: "view_page_orgs_org_public",
+            params: ["org"],
+            layoutIndices: [1],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/(public)/orgs/[org]/public/page.tsx",
+              root: validateAndLowerNode(jsx(Text, { children: "Public" })),
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+    assertValidRustSyntax(code);
+
+    // 1. Dynamic layout shortcut helper takes params: LayoutOrgsOrgParams<'_>, unwraps Option state, and reads params.org
+    const helperBlock = sliceRustSection(
+      code,
+      "fn match_layout_orgs_org_shortcut(",
+      "fn match_not_found_shortcut(",
+    );
+    assert.match(
+      helperBlock,
+      /fn match_layout_orgs_org_shortcut\(\s*&self,\s*params: LayoutOrgsOrgParams<'_>,\s*event: draki_runtime::shortcut::ShortcutKeyEvent,\s*input_focused: bool,?\s*\) -> Option<AppMessage>/,
+    );
+    assert.match(
+      helperBlock,
+      /let Some\(__layout_entry\) = &self\.layouts\.orgs_org else \{\s*return None;\s*\};\s*let state = &__layout_entry\.state;/,
+    );
+    assert.ok(helperBlock.includes("params.org"));
+
+    // 2. match_shortcut binds __param_org for OrgsOrgSettings, and EXCLUDES unrelated /about & sibling group /orgs/[org]/public!
+    const matchBlock = sliceRustSection(code, "pub fn match_shortcut(", "pub fn title(&self)");
+    assert.match(
+      matchBlock,
+      /PageState::OrgsOrgSettings\s*\{\s*__param_org:\s*__draki_param_org\s*\}\s*=>\s*\{\s*if let Some\(msg\) = self\.match_layout_orgs_org_shortcut\(LayoutOrgsOrgParams\s*\{\s*org:\s*__draki_param_org\.as_str\(\)\s*\},\s*event,\s*input_focused\)/,
+    );
+    assert.ok(!matchBlock.includes("PageState::About"));
+    assert.ok(!matchBlock.includes("PageState::OrgsOrgPublic"));
+
+    // 3. Dynamic LayoutStates resolvers are strictly route-aware (no spurious mounting on /about or sibling route groups),
+    //    support both ::new(...) and Default-only (::default()) layouts, preserve on same param, recreate+remount on change, and clear to None on leave.
+    const layoutStatesImpl = sliceRustSection(code, "impl LayoutStates {", "pub struct ParallelSlotStates");
+    const resolveOrgBlock = sliceRustSection(
+      layoutStatesImpl,
+      "fn __resolve_orgs_org_params(",
+      "fn __resolve_public_orgs_org_params(",
+    );
+    assert.ok(resolveOrgBlock.includes("Route::OrgsOrgSettings { org: __draki_param_org } => Some(__draki_param_org.clone())"));
+    assert.ok(!resolveOrgBlock.includes("Route::About"));
+    assert.ok(!resolveOrgBlock.includes("Route::OrgsOrgPublic"));
+    // More-specific /orgs/special 404 does not belong to orgs_org layout -> returns None BEFORE falling through to /orgs/[org] 404!
+    assert.match(
+      resolveOrgBlock,
+      /if __draki_segments\.len\(\) >= 2 && __draki_segments\[0\] == "orgs" && __draki_segments\[1\] == "special"\s*\{\s*return None;\s*\}\s*if __draki_segments\.len\(\) >= 2 && __draki_segments\[0\] == "orgs" && !__draki_segments\[1\]\.is_empty\(\)\s*\{\s*let __draki_param_org = __draki_segments\[1\];\s*return Some\(__draki_param_org\.to_string\(\)\);\s*\}/,
+    );
+
+    const resolvePublicBlock = sliceRustSection(
+      layoutStatesImpl,
+      "fn __resolve_public_orgs_org_params(",
+      "pub fn from_pathname(",
+    );
+    assert.ok(resolvePublicBlock.includes("Route::OrgsOrgPublic { org: __draki_param_org } => Some(__draki_param_org.clone())"));
+    assert.ok(!resolvePublicBlock.includes("Route::OrgsOrgSettings"));
+    assert.ok(!resolvePublicBlock.includes("Route::About"));
+
+    const fromPathBlock = sliceRustSection(layoutStatesImpl, "pub fn from_pathname(", "pub fn on_mount(");
+    assert.ok(fromPathBlock.includes("let __draki_route = Route::match_pathname(pathname);"));
+    assert.ok(fromPathBlock.includes("Self::__resolve_orgs_org_params(__draki_route.as_ref(), pathname)"));
+    assert.ok(fromPathBlock.includes("layout_orgs_org_combined::State::new(__draki_param_org.clone())"));
+    assert.ok(fromPathBlock.includes("Self::__resolve_public_orgs_org_params(__draki_route.as_ref(), pathname)"));
+    assert.ok(fromPathBlock.includes("layout_public_orgs_org::State::default()"));
+
+    const layoutOnMountBlock = sliceRustSection(layoutStatesImpl, "pub fn on_mount(", "pub fn sync_for_pathname(");
+    assert.ok(
+      layoutOnMountBlock.includes(
+        "if let Some(__entry) = &mut self.orgs_org { __entry.state.on_mount().into_gpui_effect(AppMessage::LayoutOrgsOrg) } else { GpuiEffect::None }",
+      ),
+    );
+
+    const layoutSyncBlock = sliceRustFrom(layoutStatesImpl, "pub fn sync_for_pathname(");
+    assert.ok(layoutSyncBlock.includes("let __draki_route = Route::match_pathname(pathname);"));
+    assert.match(
+      layoutSyncBlock,
+      /if let Some\(__draki_param_org\) = Self::__resolve_orgs_org_params\(__draki_route\.as_ref\(\), pathname\)\s*\{\s*let __same_params = matches!\(&self\.orgs_org, Some\(__cur\) if __cur\.__param_org == __draki_param_org\);\s*if !__same_params\s*\{\s*self\.orgs_org = Some\(LayoutOrgsOrgState\s*\{\s*state:\s*layout_orgs_org_combined::State::new\(__draki_param_org\.clone\(\)\),\s*__param_org:\s*__draki_param_org\s*\}\);\s*if let Some\(__entry\) = &mut self\.orgs_org\s*\{\s*__fx\.push\(__entry\.state\.on_mount\(\)\.into_gpui_effect\(AppMessage::LayoutOrgsOrg\)\);\s*\}\s*\}\s*\}\s*else\s*\{\s*self\.orgs_org = None;\s*\}/,
+    );
+    assert.match(
+      layoutSyncBlock,
+      /if let Some\(__draki_param_org\) = Self::__resolve_public_orgs_org_params\(__draki_route\.as_ref\(\), pathname\)\s*\{\s*let __same_params = matches!\(&self\.public_orgs_org, Some\(__cur\) if __cur\.__param_org == __draki_param_org\);\s*if !__same_params\s*\{\s*self\.public_orgs_org = Some\(LayoutPublicOrgsOrgState\s*\{\s*state:\s*layout_public_orgs_org::State::default\(\),\s*__param_org:\s*__draki_param_org\s*\}\);\s*\}\s*\}\s*else\s*\{\s*self\.public_orgs_org = None;\s*\}/,
+    );
+
+    // 4. sync_route returns GpuiEffect::Batch combining layout_fx, slot_fx, and page_fx
+    const syncRouteBlock = sliceRustSection(
+      code,
+      "fn sync_route(&mut self, prev_route: Option<Route>)",
+      "pub fn apply(&mut self",
+    );
+    assert.ok(syncRouteBlock.includes("let layout_fx = self.layouts.sync_for_pathname(&pathname);"));
+    assert.ok(syncRouteBlock.includes("GpuiEffect::Batch(vec![layout_fx, slot_fx, page_fx])"));
+
+    // 5. AppState::apply forwards __entry.__param_org.as_str() directly without shadowing msg
+    const applyBlock = sliceRustSection(code, "pub fn apply(&mut self", "fn __draki_extract_plugin_correlation_id(");
+    assert.match(
+      applyBlock,
+      /AppMessage::LayoutOrgsOrg\(msg\)\s*=>\s*\{\s*if let Some\(__entry\) = &mut self\.layouts\.orgs_org\s*\{\s*__entry\.state\.update\(msg, __entry\.__param_org\.as_str\(\)\)/,
+    );
+
+    // 6. App::render unwraps &layouts.orgs_org and &layouts.public_orgs_org cleanly per route arm
+    const appRenderBlock = sliceRustSection(code, "impl gpui::Render for App", "fn render_not_found(");
+    assert.ok(
+      appRenderBlock.includes(
+        "if let Some(__layout_entry) = &layouts.orgs_org { view_layout_orgs_org(&__layout_entry.state, LayoutOrgsOrgParams { org: __draki_param_org.as_str() }",
+      ),
+    );
+    assert.ok(
+      appRenderBlock.includes(
+        "if let Some(__layout_entry) = &layouts.public_orgs_org { view_layout_public_orgs_org(&__layout_entry.state, LayoutPublicOrgsOrgParams { org: __draki_param_org.as_str() }",
+      ),
+    );
+
+    // 7. Route param hygiene: params named `state`, `event`, `msg`, `segments` compile cleanly without shadowing;
+    //    Rust keywords like `type` are rejected with StaticEvalError.
+    const hygieneLayoutEval = runWithEvalContext({ allowedParams: ["state", "event"] }, (ctx) => {
+      const params = useParams<{ state: string; event: string }>();
+      const [hits, setHits] = useUiState(0, "hits");
+      const [want] = useUiState("ok", "want");
+      useShortcut("CmdOrCtrl+H", setHits.inc(1), { when: want.eq(params.event) });
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/[state]/[event]/layout.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(
+          jsxs(Column, {
+            children: [
+              jsx(Button, { onClick: clipboard.write(params.state), children: params.event }),
+              jsx(Text, { children: hits }),
+              {
+                [Symbol.for("draki.hnode")]: true,
+                tag: "Slot",
+                spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+                rawProps: { name: "children" },
+                rawChildren: [],
+              },
+            ],
+          }),
+          { allowSlot: true, expectedSlots: ["children"] },
+        ),
+      };
+    });
+    const hygienePageEval = runWithEvalContext(
+      { allowedParams: ["state", "event", "msg", "segments"] },
+      (ctx) => {
+        const params = useParams<{ state: string; event: string; msg: string; segments: string }>();
+        const [saved, setSaved] = useUiState("", "saved");
+        return {
+          version: 1 as const,
+          kind: "page" as const,
+          source: "app/[state]/[event]/[msg]/[segments]/page.tsx",
+          local_states: ctx.localStates.decls,
+          root: validateAndLowerNode(
+            jsxs(Column, {
+              children: [
+                jsx(Button, { onClick: clipboard.write(params.msg), children: params.segments }),
+                jsx(Text, { children: saved }),
+                jsx(Input, { value: saved, onChange: setSaved }),
+              ],
+            }),
+          ),
+        };
+      },
+    );
+    const hygieneNotFoundEval = runWithEvalContext({ allowedParams: ["state", "event"] }, (ctx) => {
+      const params = useParams<{ state: string; event: string }>();
+      const [want] = useUiState("ok", "want");
+      const route = useRoute();
+      useShortcut("G", route.push("/"), { when: want.eq(params.state) });
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/[state]/[event]/not-found.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: params.event })),
+      };
+    });
+    const hygieneCode = generateGpuiAppRs(
+      {
+        appDir: "/tmp/hygiene",
+        layouts: [
+          {
+            segments: [
+              { kind: "dynamic", name: "state" },
+              { kind: "dynamic", name: "event" },
+            ],
+            fsSegments: [
+              { kind: "dynamic", name: "state" },
+              { kind: "dynamic", name: "event" },
+            ],
+            tsxPath: "/tmp/hygiene/[state]/[event]/layout.tsx",
+            moduleName: "layout_state_event",
+            fieldName: "state_event",
+            appMsgVariant: "LayoutStateEvent",
+            viewFnName: "view_layout_state_event",
+            params: ["state", "event"],
+            slotNames: [],
+            parallelSlotIndices: [],
+            ir: hygieneLayoutEval,
+          },
+        ],
+        parallelSlots: [],
+        notFoundEntries: [
+          {
+            kind: "not_found",
+            segments: [
+              { kind: "dynamic", name: "state" },
+              { kind: "dynamic", name: "event" },
+            ],
+            fsSegments: [
+              { kind: "dynamic", name: "state" },
+              { kind: "dynamic", name: "event" },
+            ],
+            tsxPath: "/tmp/hygiene/[state]/[event]/not-found.tsx",
+            moduleName: "not_found_state_event",
+            fieldName: "not_found_state_event",
+            appMsgVariant: "NotFoundStateEvent",
+            viewFnName: "view_not_found_state_event",
+            params: ["state", "event"],
+            layoutIndices: [0],
+            ir: hygieneNotFoundEval,
+          },
+        ],
+        pages: [
+          {
+            segments: [
+              { kind: "dynamic", name: "state" },
+              { kind: "dynamic", name: "event" },
+              { kind: "dynamic", name: "msg" },
+              { kind: "dynamic", name: "segments" },
+            ],
+            fsSegments: [
+              { kind: "dynamic", name: "state" },
+              { kind: "dynamic", name: "event" },
+              { kind: "dynamic", name: "msg" },
+              { kind: "dynamic", name: "segments" },
+            ],
+            tsxPath: "/tmp/hygiene/[state]/[event]/[msg]/[segments]/page.tsx",
+            variantName: "HygienePage",
+            moduleName: "page_hygiene",
+            appMsgVariant: "PageHygiene",
+            viewFnName: "view_page_hygiene",
+            params: ["state", "event", "msg", "segments"],
+            layoutIndices: [0],
+            ir: hygienePageEval,
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+    assertValidRustSyntax(hygieneCode);
+    const hygieneLayoutStruct = sliceRustSection(hygieneCode, "pub struct LayoutStateEventState", "pub struct LayoutStates");
+    assert.ok(hygieneLayoutStruct.includes("pub __param_state: String,"));
+    assert.ok(hygieneLayoutStruct.includes("pub __param_event: String,"));
+    const hygienePageEnum = sliceRustSection(hygieneCode, "pub enum PageState {", "impl PageState {");
+    assert.ok(
+      hygienePageEnum.includes(
+        "HygienePage { state: page_hygiene::State, __param_state: String, __param_event: String, __param_msg: String, __param_segments: String },",
+      ),
+    );
+    const hygieneApply = sliceRustSection(
+      hygieneCode,
+      "pub fn apply(&mut self",
+      "fn __draki_extract_plugin_correlation_id(",
+    );
+    assert.match(
+      hygieneApply,
+      /AppMessage::PageHygiene\(msg\)\s*=>\s*\{\s*let PageState::HygienePage\s*\{\s*state,\s*__param_msg:\s*__draki_param_msg,\s*\.\.\s*\}\s*=\s*&mut self\.page;\s*state\.update\(msg, __draki_param_msg\.as_str\(\)\)\.into_gpui_effect\(AppMessage::PageHygiene\)\s*\}/,
+    );
+    assert.match(
+      hygieneApply,
+      /AppMessage::LayoutStateEvent\(msg\)\s*=>\s*\{\s*if let Some\(__entry\) = &mut self\.layouts\.state_event\s*\{\s*__entry\.state\.update\(msg, __entry\.__param_state\.as_str\(\)\)\.into_gpui_effect\(AppMessage::LayoutStateEvent\)/,
+    );
+    const hygieneMatchShortcut = sliceRustSection(
+      hygieneCode,
+      "pub fn match_shortcut(",
+      "pub fn title(&self)",
+    );
+    assert.match(
+      hygieneMatchShortcut,
+      /PageState::HygienePage\s*\{\s*state,\s*__param_state:\s*__draki_param_state,\s*__param_event:\s*__draki_param_event,\s*__param_msg:\s*__draki_param_msg,\s*__param_segments:\s*__draki_param_segments\s*\}\s*=>\s*\{\s*if let Some\(msg\) = self\.match_layout_state_event_shortcut\(LayoutStateEventParams\s*\{\s*state:\s*__draki_param_state\.as_str\(\),\s*event:\s*__draki_param_event\.as_str\(\)\s*\},\s*event,\s*input_focused\)/,
+    );
+    const hygieneNfShortcut = sliceRustSection(hygieneCode, "fn match_not_found_shortcut(", "pub fn match_shortcut(");
+    assert.ok(hygieneNfShortcut.includes("let __draki_param_state = __draki_segments[0];"));
+    assert.ok(hygieneNfShortcut.includes("let __draki_param_event = __draki_segments[1];"));
+    assert.ok(!hygieneNfShortcut.includes("let state ="));
+    assert.ok(!hygieneNfShortcut.includes("let event ="));
+
+    assert.throws(
+      () =>
+        generateGpuiAppRs(
+          {
+            appDir: "/tmp/bad-param",
+            layouts: [],
+            parallelSlots: [],
+            pages: [
+              {
+                segments: [{ kind: "dynamic", name: "type" }],
+                tsxPath: "/tmp/bad-param/[type]/page.tsx",
+                variantName: "BadType",
+                moduleName: "page_bad_type",
+                appMsgVariant: "PageBadType",
+                viewFnName: "view_page_bad_type",
+                params: ["type"],
+                layoutIndices: [],
+                ir: {
+                  version: 1,
+                  kind: "page",
+                  source: "app/[type]/page.tsx",
+                  root: validateAndLowerNode(jsx(Text, { children: "Bad" })),
+                },
+              },
+            ],
+          },
+          "/tmp/src/generated",
+        ),
+      (err: unknown) =>
+        err instanceof StaticEvalError &&
+        /reserved Rust 2024 keyword/.test(err.message) &&
+        /"type"/.test(err.message),
+    );
+  });
+
+  test("scopes InputHost keys per unit (auto, explicit, TextEditor, and braced For IDs) and always pairs begin_frame with end_frame", () => {
+    const makeInputUnit = (
+      source: string,
+      kind: "page" | "layout",
+      opts: { includeEditor?: boolean; includeSlot?: boolean; includeForBraces?: boolean } = {},
+    ) =>
+      runWithEvalContext({}, (ctx) => {
+        const [a, setA] = useUiState("", "a");
+        const [b, setB] = useUiState("", "b");
+        const [c, setC] = useUiState("", "c");
+        const [rows] = useUiState(["r1", "r2"], "rows");
+        const children: unknown[] = [
+          jsx(Input, { value: a, onChange: setA, placeholder: "Auto" }),
+          jsx(Input, { id: "search", value: b, onChange: setB, placeholder: "Explicit" }),
+        ];
+        if (opts.includeEditor) {
+          children.push(jsx(TextEditor, { content: b, onAction: setB, placeholder: "Body" }));
+        }
+        if (opts.includeForBraces) {
+          children.push(
+            jsx(For, {
+              each: rows,
+              children: () => jsx(Input, { id: "row{x}", value: a, onChange: setA }),
+            }),
+          );
+        }
+        if (opts.includeSlot) {
+          children.push(
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "drawer" },
+              rawChildren: [],
+            },
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "children" },
+              rawChildren: [],
+            },
+          );
+        }
+        const root = validateAndLowerNode(
+          jsxs(Column, { children }),
+          opts.includeSlot ? { allowSlot: true, expectedSlots: ["children", "drawer"] } : undefined,
+        );
+        if (opts.includeEditor) {
+          root.children.push({
+            kind: "node",
+            node: {
+              tag: "TextEditor",
+              props: {
+                id: { kind: "string", value: "notes" },
+                content: { kind: "state", path: ["c"] },
+                placeholder: { kind: "string", value: "Notes" },
+              },
+              children: [],
+            },
+          });
+        }
+        return {
+          version: 1 as const,
+          kind,
+          source,
+          local_states: ctx.localStates.decls,
+          root,
+        };
+      });
+
+    const inputTree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: ["drawer"],
+          parallelSlotIndices: [0],
+          ir: makeInputUnit("app/layout.tsx", "layout", { includeSlot: true }),
+        },
+      ],
+      parallelSlots: [
+        {
+          name: "drawer",
+          layoutIndex: 0,
+          baseSegments: [],
+          pascalId: "Drawer",
+          fieldName: "drawer",
+          pages: [],
+          fallback: {
+            tsxPath: "app/@drawer/default.tsx",
+            moduleName: "slot_drawer_0",
+            appMsgVariant: "SlotDrawer0",
+            viewFnName: "view_slot_drawer_0",
+            ir: makeInputUnit("app/@drawer/default.tsx", "page"),
+          },
+        },
+      ],
+      errorEntries: [
+        {
+          kind: "error",
+          segments: [],
+          tsxPath: "app/error.tsx",
+          moduleName: "error_root",
+          fieldName: "error_root",
+          appMsgVariant: "ErrorRoot",
+          viewFnName: "view_error_root",
+          params: [],
+          layoutIndices: [0],
+          ir: makeInputUnit("app/error.tsx", "page"),
+        },
+      ],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [0],
+          ir: makeInputUnit("app/page.tsx", "page", { includeEditor: true, includeForBraces: true }),
+        },
+      ],
+    };
+
+    const code = generateGpuiAppRs(inputTree, "/tmp/src/generated", { devtools: false });
+    assertValidRustSyntax(code);
+
+    // Scope InputHost key checks to each individual view_* function
+    const viewLayoutRoot = sliceRustSection(code, "fn view_layout_root(", "\n}\n");
+    assert.ok(viewLayoutRoot.includes('inputs.ensure_input("layout_root_draki_input_0"'));
+    assert.ok(viewLayoutRoot.includes('inputs.ensure_input("layout_root_search"'));
+
+    const viewPageHome = sliceRustSection(code, "fn view_page_home(", "\n}\n");
+    assert.ok(viewPageHome.includes('inputs.ensure_input("page_home_draki_input_0"'));
+    assert.ok(viewPageHome.includes('inputs.ensure_input("page_home_search"'));
+    assert.ok(viewPageHome.includes('inputs.ensure_textarea("page_home_draki_textarea_1"'));
+    assert.ok(viewPageHome.includes('inputs.ensure_textarea("page_home_notes"'));
+    assert.ok(viewPageHome.includes('&format!("page_home_row{{x}}_{}", index)'));
+
+    const viewSlotDrawer = sliceRustSection(code, "fn view_slot_drawer_0(", "\n}\n");
+    assert.ok(viewSlotDrawer.includes('inputs.ensure_input("slot_drawer_0_draki_input_0"'));
+    assert.ok(viewSlotDrawer.includes('inputs.ensure_input("slot_drawer_0_search"'));
+
+    const viewErrorRoot = sliceRustSection(code, "fn view_error_root(", "\n}\n");
+    assert.ok(viewErrorRoot.includes('inputs.ensure_input("error_root_draki_input_0"'));
+    assert.ok(viewErrorRoot.includes('inputs.ensure_input("error_root_search"'));
+
+    // No unscoped keys anywhere
+    assert.ok(!code.includes('inputs.ensure_input("draki_input_0"'));
+    assert.ok(!code.includes('inputs.ensure_input("search"'));
+    assert.ok(!code.includes('inputs.ensure_textarea("draki_textarea_'));
+    assert.ok(!code.includes('inputs.ensure_textarea("notes"'));
+
+    // App::render always pairs begin_frame < render_not_found < match &self.state.page < end_frame with NO return in between
+    const assertPairedFrame = (generated: string) => {
+      const renderBlock = sliceRustSection(generated, "impl gpui::Render for App", "fn render_not_found(");
+      const beginIdx = renderBlock.indexOf("self.inputs.begin_frame();");
+      const nfIdx = renderBlock.indexOf("render_not_found(");
+      const pageMatchIdx = renderBlock.indexOf("match &self.state.page");
+      const endIdx = renderBlock.indexOf("let _ = self.inputs.end_frame();");
+      assert.ok(beginIdx > 0 && nfIdx > beginIdx && pageMatchIdx > nfIdx && endIdx > pageMatchIdx);
+      assert.ok(!/\breturn\b/.test(renderBlock.slice(beginIdx, endIdx)));
+    };
+    assertPairedFrame(code);
+
+    // Same begin_frame/end_frame pairing guarantee when devtools: true
+    const dtCode = generateGpuiAppRs(inputTree, "/tmp/src/generated", { devtools: true });
+    assertValidRustSyntax(dtCode);
+    assertPairedFrame(dtCode);
+  });
+
+  test("mirrors 404, error, and loading boundary precedence in match_shortcut without leaking hidden page shortcuts", () => {
+    const rootLayoutEval = runWithEvalContext({}, (ctx) => {
+      const [open, setOpen] = useUiState(false, "open");
+      useShortcut("CmdOrCtrl+B", setOpen.toggle);
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/layout.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(
+          jsxs(Column, {
+            children: [
+              jsx(Text, { children: open.select("on", "off") }),
+              {
+                [Symbol.for("draki.hnode")]: true,
+                tag: "Slot",
+                spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+                rawProps: { name: "sidebar" },
+                rawChildren: [],
+              },
+              {
+                [Symbol.for("draki.hnode")]: true,
+                tag: "Slot",
+                spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+                rawProps: { name: "children" },
+                rawChildren: [],
+              },
+            ],
+          }),
+          { allowSlot: true, expectedSlots: ["children", "sidebar"] },
+        ),
+      };
+    });
+
+    const sidebarEval = runWithEvalContext({}, (ctx) => {
+      const [pinned, setPinned] = useUiState(false, "pinned");
+      useShortcut("CmdOrCtrl+Shift+S", setPinned.toggle);
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/@sidebar/default.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: pinned.select("pin", "unpin") })),
+      };
+    });
+
+    const dashEval = runWithEvalContext({}, (ctx) => {
+      const [hits, setHits] = useUiState(0, "hits");
+      useShortcut("P", setHits.inc(1));
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/dash/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: hits })),
+      };
+    });
+
+    const jobsEval = runWithEvalContext({}, (ctx) => {
+      const [runs, setRuns] = useUiState(0, "runs");
+      useShortcut("J", setRuns.inc(1));
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/jobs/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: runs })),
+      };
+    });
+
+    const errorEval = runWithEvalContext({}, (ctx) => {
+      const [retries, setRetries] = useUiState(0, "retries");
+      useShortcut("R", setRetries.inc(1));
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/dash/error.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: retries })),
+      };
+    });
+
+    const loadingSilentEval = runWithEvalContext({}, () => ({
+      version: 1 as const,
+      kind: "page" as const,
+      source: "app/dash/loading.tsx",
+      root: validateAndLowerNode(jsx(Text, { children: "Loading" })),
+    }));
+
+    const loadingCancelEval = runWithEvalContext({}, (ctx) => {
+      const [cancelled, setCancelled] = useUiState(false, "cancelled");
+      useShortcut("Escape", setCancelled(true));
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/jobs/loading.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: cancelled.select("stop", "wait") })),
+      };
+    });
+
+    const scopedNotFoundEval = runWithEvalContext({ allowedParams: ["org"] }, (ctx) => {
+      const params = useParams<{ org: string }>();
+      const [target] = useUiState("acme", "target");
+      const route = useRoute();
+      useShortcut("G", route.push("/dash"), { when: target.eq(params.org) });
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/orgs/[org]/not-found.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: params.org })),
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [
+          {
+            segments: [],
+            fsSegments: [],
+            tsxPath: "app/layout.tsx",
+            moduleName: "layout_root",
+            fieldName: "root",
+            appMsgVariant: "LayoutRoot",
+            viewFnName: "view_layout_root",
+            params: [],
+            slotNames: ["sidebar"],
+            parallelSlotIndices: [0],
+            ir: rootLayoutEval,
+          },
+        ],
+        parallelSlots: [
+          {
+            name: "sidebar",
+            layoutIndex: 0,
+            baseSegments: [],
+            pascalId: "Sidebar",
+            fieldName: "sidebar",
+            pages: [],
+            fallback: {
+              tsxPath: "app/@sidebar/default.tsx",
+              moduleName: "slot_sidebar_default",
+              appMsgVariant: "SlotSidebarDefault",
+              viewFnName: "view_slot_sidebar_default",
+              ir: sidebarEval,
+            },
+          },
+        ],
+        notFoundEntries: [
+          {
+            kind: "not_found",
+            segments: [
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+            ],
+            fsSegments: [
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+            ],
+            tsxPath: "app/orgs/[org]/not-found.tsx",
+            moduleName: "not_found_orgs_org",
+            fieldName: "not_found_orgs_org",
+            appMsgVariant: "NotFoundOrgsOrg",
+            viewFnName: "view_not_found_orgs_org",
+            params: ["org"],
+            layoutIndices: [0],
+            ir: scopedNotFoundEval,
+          },
+        ],
+        errorEntries: [
+          {
+            kind: "error",
+            segments: [{ kind: "static", name: "dash" }],
+            fsSegments: [{ kind: "static", name: "dash" }],
+            tsxPath: "app/dash/error.tsx",
+            moduleName: "error_dash",
+            fieldName: "error_dash",
+            appMsgVariant: "ErrorDash",
+            viewFnName: "view_error_dash",
+            params: [],
+            layoutIndices: [0],
+            ir: errorEval,
+          },
+        ],
+        loadingEntries: [
+          {
+            kind: "loading",
+            segments: [{ kind: "static", name: "dash" }],
+            fsSegments: [{ kind: "static", name: "dash" }],
+            tsxPath: "app/dash/loading.tsx",
+            moduleName: "loading_dash",
+            fieldName: "loading_dash",
+            appMsgVariant: "LoadingDash",
+            viewFnName: "view_loading_dash",
+            params: [],
+            layoutIndices: [0],
+            ir: loadingSilentEval,
+          },
+          {
+            kind: "loading",
+            segments: [{ kind: "static", name: "jobs" }],
+            fsSegments: [{ kind: "static", name: "jobs" }],
+            tsxPath: "app/jobs/loading.tsx",
+            moduleName: "loading_jobs",
+            fieldName: "loading_jobs",
+            appMsgVariant: "LoadingJobs",
+            viewFnName: "view_loading_jobs",
+            params: [],
+            layoutIndices: [0],
+            ir: loadingCancelEval,
+          },
+        ],
+        pages: [
+          {
+            segments: [{ kind: "static", name: "dash" }],
+            fsSegments: [{ kind: "static", name: "dash" }],
+            tsxPath: "app/dash/page.tsx",
+            variantName: "Dash",
+            moduleName: "page_dash",
+            appMsgVariant: "PageDash",
+            viewFnName: "view_page_dash",
+            params: [],
+            layoutIndices: [0],
+            ir: dashEval,
+          },
+          {
+            segments: [{ kind: "static", name: "jobs" }],
+            fsSegments: [{ kind: "static", name: "jobs" }],
+            tsxPath: "app/jobs/page.tsx",
+            variantName: "Jobs",
+            moduleName: "page_jobs",
+            appMsgVariant: "PageJobs",
+            viewFnName: "view_page_jobs",
+            params: [],
+            layoutIndices: [0],
+            ir: jobsEval,
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+    assertValidRustSyntax(code);
+
+    // 1. Boundary shortcut helper bodies are emitted with exact keycodes, state bindings, and params
+    const nfHelperBlock = sliceRustSection(
+      code,
+      "fn match_boundary_not_found_orgs_org_shortcut(",
+      "fn match_boundary_loading_jobs_shortcut(",
+    );
+    assert.match(nfHelperBlock, /params: NotFoundOrgsOrgParams<'_>/);
+    assert.ok(nfHelperBlock.includes("KeyCode::KeyG"));
+    assert.ok(nfHelperBlock.includes("params.org"));
+    assert.ok(nfHelperBlock.includes("self.boundaries.not_found_orgs_org"));
+
+    const loadingHelperBlock = sliceRustSection(
+      code,
+      "fn match_boundary_loading_jobs_shortcut(",
+      "fn match_boundary_error_dash_shortcut(",
+    );
+    assert.ok(loadingHelperBlock.includes("KeyCode::Escape"));
+    assert.ok(loadingHelperBlock.includes("self.boundaries.loading_jobs"));
+
+    const errorHelperBlock = sliceRustSection(
+      code,
+      "fn match_boundary_error_dash_shortcut(",
+      "fn match_layout_root_shortcut(",
+    );
+    assert.ok(errorHelperBlock.includes("KeyCode::KeyR"));
+    assert.ok(errorHelperBlock.includes("self.boundaries.error_dash"));
+
+    // 2. On matched routes:
+    //    - /dash has both error + silent loading -> error > loading (empty block blocks hidden page P!) > page P -> slot -> layout
+    //    - /jobs has single loading boundary with Escape shortcut -> loading Escape blocks hidden page J -> slot -> layout
+    const matchBlock = sliceRustSection(code, "pub fn match_shortcut(", "pub fn title(&self)");
+    assert.match(
+      matchBlock,
+      /PageState::Dash\(state\)\s*=>\s*\{\s*if router\.error\(\)\.is_some\(\)\s*\{\s*if let Some\(msg\) = self\.match_boundary_error_dash_shortcut\(event, input_focused\)[\s\S]*?\}\s*else if router\.is_loading\(\)\s*\{\s*\}\s*else\s*\{[\s\S]*?KeyCode::KeyP[\s\S]*?\}\s*if let Some\(msg\) = match_slot_sidebar_shortcut\([\s\S]*?if let Some\(msg\) = self\.match_layout_root_shortcut\(/,
+    );
+    assert.match(
+      matchBlock,
+      /PageState::Jobs\(state\)\s*=>\s*\{\s*if router\.is_loading\(\)\s*\{\s*if let Some\(msg\) = self\.match_boundary_loading_jobs_shortcut\(event, input_focused\)[\s\S]*?\}\s*else\s*\{[\s\S]*?KeyCode::KeyJ[\s\S]*?\}\s*if let Some\(msg\) = match_slot_sidebar_shortcut\([\s\S]*?if let Some\(msg\) = self\.match_layout_root_shortcut\(/,
+    );
+    assert.match(
+      matchBlock,
+      /\}\s*else if let Some\(msg\) = self\.match_not_found_shortcut\(event, input_focused\)\s*\{\s*return Some\(msg\);\s*\}/,
+    );
+
+    // 3. 404 matcher evaluates BOTH scoped not-found (with hygienic __draki_param_org) -> slot -> layout -> return None
+    //    AND built-in 404 fallback after it still evaluating root slot & root layout shortcuts!
+    const nfBlock = sliceRustSection(code, "fn match_not_found_shortcut(", "pub fn match_shortcut(");
+    const scopedNfMatch = nfBlock.match(
+      /if __draki_segments\.len\(\) >= 2 && __draki_segments\[0\] == "orgs" && !__draki_segments\[1\]\.is_empty\(\)\s*\{\s*let __draki_param_org = __draki_segments\[1\];\s*if let Some\(msg\) = self\.match_boundary_not_found_orgs_org_shortcut\(NotFoundOrgsOrgParams\s*\{\s*org:\s*__draki_param_org\s*\},\s*event,\s*input_focused\)[\s\S]*?match_slot_sidebar_shortcut\([\s\S]*?self\.match_layout_root_shortcut\([\s\S]*?return None;\s*\}/,
+    );
+    if (!scopedNfMatch || scopedNfMatch.index === undefined) {
+      assert.fail("expected scoped orgs/[org] 404 shortcut branch");
+      return;
+    }
+    const builtIn404Tail = nfBlock.slice(scopedNfMatch.index + scopedNfMatch[0].length);
+    const fallbackSlotIdx = builtIn404Tail.indexOf("match_slot_sidebar_shortcut(");
+    const fallbackLayoutIdx = builtIn404Tail.indexOf("self.match_layout_root_shortcut(");
+    assert.ok(fallbackSlotIdx >= 0 && fallbackLayoutIdx > fallbackSlotIdx);
+
+    // 4. notFound-only shortcuts enable full shortcut pipeline and wire match_boundary_not_found_root_shortcut
+    const plainHomePage = {
+      segments: [] as AppIrTree["pages"][number]["segments"],
+      tsxPath: "app/page.tsx",
+      variantName: "Home",
+      moduleName: "page_home",
+      appMsgVariant: "PageHome",
+      viewFnName: "view_page_home",
+      params: [] as string[],
+      layoutIndices: [] as number[],
+      ir: {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        root: validateAndLowerNode(jsx(Text, { children: "Plain" })),
+      },
+    };
+    const boundaryOnlyCode = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [],
+        parallelSlots: [],
+        notFoundEntries: [
+          {
+            kind: "not_found",
+            segments: [],
+            tsxPath: "app/not-found.tsx",
+            moduleName: "not_found_root",
+            fieldName: "not_found_root",
+            appMsgVariant: "NotFoundRoot",
+            viewFnName: "view_not_found_root",
+            params: [],
+            layoutIndices: [],
+            ir: errorEval,
+          },
+        ],
+        pages: [plainHomePage],
+      },
+      "/tmp/src/generated",
+    );
+    assertValidRustSyntax(boundaryOnlyCode);
+    assert.ok(boundaryOnlyCode.includes("cx.intercept_keystrokes("));
+    assert.ok(boundaryOnlyCode.includes("fn match_boundary_not_found_root_shortcut("));
+    const boundaryOnlyNf = sliceRustSection(
+      boundaryOnlyCode,
+      "fn match_not_found_shortcut(",
+      "pub fn match_shortcut(",
+    );
+    assert.ok(boundaryOnlyNf.includes("self.match_boundary_not_found_root_shortcut(event, input_focused)"));
+
+    // 5. errorEntries-only shortcuts (single error boundary, zero other shortcuts) also activate full shortcut pipeline
+    const errorOnlyCode = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [],
+        parallelSlots: [],
+        errorEntries: [
+          {
+            kind: "error",
+            segments: [],
+            tsxPath: "app/error.tsx",
+            moduleName: "error_root",
+            fieldName: "error_root",
+            appMsgVariant: "ErrorRoot",
+            viewFnName: "view_error_root",
+            params: [],
+            layoutIndices: [],
+            ir: errorEval,
+          },
+        ],
+        pages: [plainHomePage],
+      },
+      "/tmp/src/generated",
+    );
+    assertValidRustSyntax(errorOnlyCode);
+    assert.ok(errorOnlyCode.includes("cx.intercept_keystrokes("));
+    assert.ok(errorOnlyCode.includes("fn match_boundary_error_root_shortcut("));
+    const errorOnlyMatch = sliceRustSection(errorOnlyCode, "pub fn match_shortcut(", "pub fn title(&self)");
+    assert.match(
+      errorOnlyMatch,
+      /PageState::Home\s*=>\s*\{\s*if router\.error\(\)\.is_some\(\)\s*\{\s*if let Some\(msg\) = self\.match_boundary_error_root_shortcut\(event, input_focused\)/,
+    );
+  });
+
+  test("preserves PageState on query/hash nav, wires exhaustive slot fallback on_mount, avoids AppState in build_window_config, and formats devtools metadata", () => {
+    const drawerContract: RustContractSpec = {
+      rsPath: "/tmp/app/@drawer/default.rs",
+      genTsPath: "/tmp/app/@drawer/default.gen.ts",
+      structName: "DrawerState",
+      messageName: "Message",
+      hasNewConstructor: false,
+      fields: [],
+      methods: [{ name: "load", kind: "action", params: [], onMount: true }],
+      enums: [],
+    };
+
+    const rootLayoutIr = {
+      version: 1 as const,
+      kind: "layout" as const,
+      source: "app/layout.tsx",
+      root: validateAndLowerNode(
+        jsxs(Column, {
+          children: [
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "drawer" },
+              rawChildren: [],
+            },
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "children" },
+              rawChildren: [],
+            },
+          ],
+        }),
+        { allowSlot: true, expectedSlots: ["children", "drawer"] },
+      ),
+    };
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [
+          {
+            segments: [],
+            fsSegments: [],
+            tsxPath: "/tmp/app/layout.tsx",
+            moduleName: "layout_root",
+            fieldName: "root",
+            appMsgVariant: "LayoutRoot",
+            viewFnName: "view_layout_root",
+            params: [],
+            slotNames: ["drawer"],
+            parallelSlotIndices: [0],
+            ir: rootLayoutIr,
+          },
+        ],
+        parallelSlots: [
+          {
+            name: "drawer",
+            layoutIndex: 0,
+            baseSegments: [],
+            pascalId: "Drawer",
+            fieldName: "drawer",
+            pages: [],
+            fallback: {
+              tsxPath: "/tmp/app/@drawer/default.tsx",
+              rsPath: "/tmp/app/@drawer/default.rs",
+              contract: drawerContract,
+              moduleName: "slot_drawer_default",
+              appMsgVariant: "SlotDrawerDefault",
+              viewFnName: "view_slot_drawer_default",
+              ir: {
+                version: 1,
+                kind: "page",
+                source: "app/@drawer/default.tsx",
+                root: validateAndLowerNode(jsx(Text, { children: "Drawer" })),
+              },
+            },
+          },
+        ],
+        pages: [
+          {
+            segments: [],
+            fsSegments: [],
+            tsxPath: "/tmp/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [0],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              window_title: [{ kind: "text", value: "Static Home Title" }],
+              root: validateAndLowerNode(jsx(Text, { children: "Home" })),
+            },
+          },
+          {
+            segments: [
+              { kind: "static", name: "docs" },
+              { kind: "dynamic", name: "slug" },
+            ],
+            fsSegments: [
+              { kind: "static", name: "docs" },
+              { kind: "dynamic", name: "slug" },
+            ],
+            tsxPath: "/tmp/app/docs/[slug]/page.tsx",
+            variantName: "DocsSlug",
+            moduleName: "page_docs_slug",
+            appMsgVariant: "PageDocsSlug",
+            viewFnName: "view_page_docs_slug",
+            params: ["slug"],
+            layoutIndices: [0],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/docs/[slug]/page.tsx",
+              root: validateAndLowerNode(jsx(Text, { children: "Docs" })),
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+      { devtools: true },
+    );
+    assertValidRustSyntax(code);
+
+    // 1. Exhaustive DrawerSlotState::on_mount wires Self::Default without unreachable wildcard, and sync_for_pathname re-mounts on route_key change
+    const slotImpl = sliceRustSection(code, "impl DrawerSlotState", "pub struct ParallelSlotStates");
+    const slotOnMount = sliceRustSection(slotImpl, "pub fn on_mount(", "pub fn sync_for_pathname(");
+    assert.ok(
+      slotOnMount.includes("Self::Default(state) => state.on_mount().into_gpui_effect(AppMessage::SlotDrawerDefault),"),
+    );
+    assert.ok(!slotOnMount.includes("_ => GpuiEffect::None"), "exhaustive slot on_mount must omit unreachable wildcard");
+    const slotSync = sliceRustFrom(slotImpl, "pub fn sync_for_pathname(");
+    assert.match(
+      slotSync,
+      /if self\.route_key\(\) != next\.route_key\(\)\s*\{\s*\*self = next;\s*self\.on_mount\(pathname\)\s*\}\s*else\s*\{\s*GpuiEffect::None\s*\}/,
+    );
+    const slotApplyArm = sliceRustSection(
+      code,
+      "AppMessage::SlotDrawerDefault(msg) =>",
+      "fn __draki_extract_plugin_correlation_id(",
+    );
+    assert.ok(slotApplyArm.includes("let DrawerSlotState::Default(state) = &mut self.slots.drawer;"));
+    assert.ok(!slotApplyArm.includes("if let DrawerSlotState::Default(state)"));
+
+    // 2. Static initial title skips AppState:: entirely; dynamic initial title computes unmounted title ONLY when
+    //    window.title is None (zero on_mount()) and reuses the prebuilt AppState in AppBuilder::run (zero double construction!)
+    const bwcBody = sliceRustSection(code, "pub fn build_window_config(&self)", "pub fn run(self)");
+    assert.ok(bwcBody.includes('WindowConfig::from_host_config(&self.window, "Static Home Title")'));
+    assert.ok(!bwcBody.includes("AppState::"));
+    assert.ok(!bwcBody.includes("on_mount"));
+
+    const dynamicTitleCode = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [{ kind: "dynamic", name: "slug" }],
+            tsxPath: "/tmp/app/[slug]/page.tsx",
+            variantName: "Slug",
+            moduleName: "page_slug",
+            appMsgVariant: "PageSlug",
+            viewFnName: "view_page_slug",
+            params: ["slug"],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/[slug]/page.tsx",
+              window_title: [
+                { kind: "text", value: "Doc: " },
+                { kind: "param", name: "slug" },
+              ],
+              root: validateAndLowerNode(jsx(Text, { children: "Doc" })),
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+    assertValidRustSyntax(dynamicTitleCode);
+    const dynBwcBody = sliceRustSection(
+      dynamicTitleCode,
+      "pub fn build_window_config(&self)",
+      "pub fn run(self)",
+    );
+    assert.match(
+      dynBwcBody,
+      /let fallback = if self\.window\.title\.is_some\(\)\s*\{\s*String::new\(\)\s*\}\s*else\s*\{\s*AppState::new_unmounted_with_url\("\/default"\)\.title\(\)\s*\};\s*self\.build_window_config_with_fallback\(&fallback\)/,
+    );
+    assert.ok(!dynBwcBody.includes("AppState::default()"));
+    assert.ok(!dynBwcBody.includes("on_mount"));
+
+    const dynRunBody = sliceRustSection(dynamicTitleCode, "pub fn run(self)", "pub struct App {");
+    assert.match(
+      dynRunBody,
+      /let primary_initial_state = if self\.window\.title\.is_none\(\)\s*\{\s*Some\(AppState::new_unmounted_with_url\("\/default"\)\)\s*\}\s*else\s*\{\s*None\s*\};/,
+    );
+    assert.ok(dynRunBody.includes("self.build_window_config_with_fallback(&fallback_title)"));
+    assert.ok(dynRunBody.includes("primary_initial_state.borrow_mut().take()"));
+    assert.ok(dynRunBody.includes("prebuilt_state,"));
+
+    const dynNewInnerBody = sliceRustSection(
+      dynamicTitleCode,
+      "fn new_inner(",
+      "pub fn window_label(",
+    );
+    assert.match(
+      dynNewInnerBody,
+      /if let Some\(mut prebuilt\) = prebuilt_state\s*\{\s*let effect = prebuilt\.mount\(\);\s*\(prebuilt, effect\)\s*\}/,
+    );
+
+    // 3. sync_route preserves PageState on query/hash/trailing-slash nav (with else branch) and AppState::apply captures pre-mutation prev_route
+    const syncBody = sliceRustSection(
+      code,
+      "fn sync_route(&mut self, prev_route: Option<Route>)",
+      "pub fn apply(&mut self",
+    );
+    assert.match(
+      syncBody,
+      /let next_route = self\.router\.current_route::<Route>\(\);\s*let page_fx = if next_route != prev_route\s*\{[\s\S]*?self\.page = PageState::from_route\(&route\);[\s\S]*?self\.page\.on_mount\(&pathname\)[\s\S]*?\}\s*else\s*\{\s*GpuiEffect::None\s*\};/,
+    );
+    const applyBody = sliceRustSection(
+      code,
+      "pub fn apply(&mut self",
+      "AppMessage::Theme(theme_msg) =>",
+    );
+    const prevRouteIdx = applyBody.indexOf("let prev_route = self.router.current_route::<Route>();");
+    const routerMatchIdx = applyBody.indexOf("let changed = match router_msg");
+    const syncCallIdx = applyBody.indexOf("self.sync_route(prev_route)");
+    assert.ok(prevRouteIdx > 0 && routerMatchIdx > prevRouteIdx && syncCallIdx > routerMatchIdx);
+    assert.match(
+      applyBody,
+      /if changed && \(self\.router\.pathname\(\) != prev_pathname \|\| self\.router\.current_route::<Route>\(\) != prev_route\)\s*\{\s*self\.sync_route\(prev_route\)\s*\}\s*else\s*\{\s*GpuiEffect::None\s*\}/,
+    );
+
+    // 4. DevTools sync_devtools reports clean route patterns, active_slots, 404 None branch, and calls update_router
+    const dtBody = sliceRustSection(code, "fn sync_devtools(&self)", "fn start_devtools_poller(");
+    assert.ok(!dtBody.includes('format!("{r:?}")'));
+    assert.ok(dtBody.includes('PageState::Home => (Some("/".to_string())'));
+    assert.ok(dtBody.includes('PageState::DocsSlug { .. } => (Some("/docs/[slug]".to_string())'));
+    assert.ok(dtBody.includes('format!("{}={}", "drawer", self.state.slots.drawer.route_key())'));
+    assert.match(dtBody, /\}\s*else\s*\{\s*\(None, Vec::new\(\), Vec::new\(\)\)\s*\};/);
+    assert.ok(
+      dtBody.includes(
+        "devtools.hub().update_router(&self.state.router, matched, active_layouts, active_slots);",
+      ),
+    );
+  });
+
+  test("handles static Table local actions across rows, rejects parameterized boundary constructors, and simplifies orphan dynamic layout resolvers", () => {
+    // (a) Stateless <Table> (local_states omitted so irHasLocalActions MUST run!) with >= 2 static rows
+    //     where row index 1 has a local_action must NOT pass array index as `shortcuts` to irHasLocalActions
+    const tableEval = runWithEvalContext({}, () => {
+      const row1Btn = validateAndLowerNode(
+        jsx(Button, { onClick: opener.openUrl("https://draki.dev"), children: "Act" }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/table/page.tsx",
+        root: {
+          tag: "Table" as const,
+          props: {
+            table_spec: {
+              kind: "table_spec" as const,
+              static_row_count: 2,
+              columns: [
+                {
+                  header_text: "Action",
+                  static_cells: [
+                    validateAndLowerNode(jsx(Text, { children: "Row 0" })),
+                    row1Btn,
+                  ],
+                },
+              ],
+            },
+          },
+          children: [],
+        },
+      };
+    });
+    const tableCode = generateGpuiAppRs(
+      {
+        appDir: "/tmp/table-app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/table-app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: tableEval,
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+    assertValidRustSyntax(tableCode);
+    assert.match(tableCode, /pub struct State \{\s*\}/);
+    const tableViewBody = sliceRustFrom(tableCode, "fn view_page_home(");
+    assert.match(tableViewBody, /AppMessage::PageHome\(page_home::Message::[A-Za-z0-9_]+\)/);
+
+    // (b) Parameterized boundary contract with hasNewConstructor: true + params.length > 0 must throw StaticEvalError
+    const badBoundaryContract: RustContractSpec = {
+      rsPath: "/tmp/app/orgs/[org]/not-found.rs",
+      genTsPath: "/tmp/app/orgs/[org]/not-found.gen.ts",
+      structName: "OrgNotFoundData",
+      messageName: "Message",
+      hasNewConstructor: true,
+      fields: [{ name: "org", rustType: "String", tsType: "string", autoToggle: false, autoSet: false }],
+      methods: [],
+      enums: [],
+    };
+    assert.throws(
+      () =>
+        generateGpuiAppRs(
+          {
+            appDir: "/tmp/app",
+            layouts: [],
+            parallelSlots: [],
+            notFoundEntries: [
+              {
+                kind: "not_found",
+                segments: [
+                  { kind: "static", name: "orgs" },
+                  { kind: "dynamic", name: "org" },
+                ],
+                tsxPath: "/tmp/app/orgs/[org]/not-found.tsx",
+                rsPath: "/tmp/app/orgs/[org]/not-found.rs",
+                contract: badBoundaryContract,
+                moduleName: "not_found_orgs_org",
+                fieldName: "not_found_orgs_org",
+                appMsgVariant: "NotFoundOrgsOrg",
+                viewFnName: "view_not_found_orgs_org",
+                params: ["org"],
+                layoutIndices: [],
+                ir: {
+                  version: 1,
+                  kind: "page",
+                  source: "app/orgs/[org]/not-found.tsx",
+                  root: validateAndLowerNode(jsx(Text, { children: "404" })),
+                },
+              },
+            ],
+            pages: [
+              {
+                segments: [],
+                tsxPath: "/tmp/app/page.tsx",
+                variantName: "Home",
+                moduleName: "page_home",
+                appMsgVariant: "PageHome",
+                viewFnName: "view_page_home",
+                params: [],
+                layoutIndices: [],
+                ir: {
+                  version: 1,
+                  kind: "page",
+                  source: "app/page.tsx",
+                  root: validateAndLowerNode(jsx(Text, { children: "Home" })),
+                },
+              },
+            ],
+          },
+          "/tmp/src/generated",
+        ),
+      (err: unknown) =>
+        err instanceof StaticEvalError &&
+        /cannot define a parameterized constructor new\(\.\.\.\)/.test(err.message),
+    );
+
+    // (c) Orphan dynamic layout (0 descendant pages & 0 scoped not-founds) emits plain `None` without `if let ... { None } else { None }`
+    const orphanLayoutEval = runWithEvalContext({ allowedParams: ["org"] }, (ctx) => {
+      const [open, setOpen] = useUiState(false, "open");
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/orgs/[org]/layout.tsx",
+        local_states: ctx.localStates.decls,
+        root: validateAndLowerNode(
+          jsxs(Column, {
+            children: [
+              jsx(Button, { onClick: setOpen.toggle, children: open.select("on", "off") }),
+              {
+                [Symbol.for("draki.hnode")]: true,
+                tag: "Slot",
+                spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+                rawProps: { name: "children" },
+                rawChildren: [],
+              },
+            ],
+          }),
+          { allowSlot: true, expectedSlots: ["children"] },
+        ),
+      };
+    });
+    const orphanCode = generateGpuiAppRs(
+      {
+        appDir: "/tmp/app",
+        layouts: [
+          {
+            segments: [
+              { kind: "static", name: "orgs" },
+              { kind: "dynamic", name: "org" },
+            ],
+            tsxPath: "/tmp/app/orgs/[org]/layout.tsx",
+            moduleName: "layout_orgs_org",
+            fieldName: "orgs_org",
+            appMsgVariant: "LayoutOrgsOrg",
+            viewFnName: "view_layout_orgs_org",
+            params: ["org"],
+            slotNames: [],
+            parallelSlotIndices: [],
+            ir: orphanLayoutEval,
+          },
+        ],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              root: validateAndLowerNode(jsx(Text, { children: "Home" })),
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+    assertValidRustSyntax(orphanCode);
+    const orphanResolver = sliceRustSection(
+      orphanCode,
+      "fn __resolve_orgs_org_params(",
+      "pub fn from_pathname(",
+    );
+    assert.match(
+      orphanResolver,
+      /fn __resolve_orgs_org_params\(route: Option<&Route>, pathname: &str\) -> Option<String>\s*\{\s*None\s*\}/,
+    );
+    assert.ok(!orphanResolver.includes("if let Some(__draki_route)"));
   });
 
   test("emits track_node_bounds with live text when data-testid is present under devtools", () => {

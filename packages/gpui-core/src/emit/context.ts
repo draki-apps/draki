@@ -27,14 +27,16 @@ export type ViewMode =
 
 export class ViewIdCounter {
   private count = 0;
-  private readonly scopePrefix: string;
+  private readonly scope?: string;
 
   constructor(scope?: string) {
-    this.scopePrefix = scope ? `${scope}_` : "";
+    this.scope = scope;
   }
 
   public next(prefix: string): string {
-    const id = `draki_${this.scopePrefix}${prefix}_${this.count}`;
+    const id = this.scope
+      ? `${this.scope}_draki_${prefix}_${this.count}`
+      : `draki_${prefix}_${this.count}`;
     this.count += 1;
     return id;
   }
@@ -56,6 +58,8 @@ export interface EmitViewContext {
   hoistPool?: ViewHoistPool;
   autoMessages?: AutoMessageCollector;
   idCounter?: ViewIdCounter;
+  /** Unique per-unit scope prefix (e.g. `page_home`, `layout_root`, `slot_drawer_0`) preventing InputHost key collisions. */
+  unitScope?: string;
   /** Active enclosing `<For>` loop index identifiers for disambiguating GPUI ElementIds. */
   loopIndexVars?: string[];
   loopItemOwned?: boolean;
@@ -121,9 +125,10 @@ export function allocElementIdExpr(
   if (indices.length === 1) {
     return `(${JSON.stringify(base)}, ${indices[0]!})`;
   }
+  const escapedBase = base.replace(/\{/g, "{{").replace(/\}/g, "}}");
   const fmt = useDebugId
-    ? `${base}[${indices.map(() => "{}").join(",")}]`
-    : `${base}_${indices.map(() => "{}").join("_")}`;
+    ? `${escapedBase}[${indices.map(() => "{}").join(",")}]`
+    : `${escapedBase}_${indices.map(() => "{}").join("_")}`;
   return `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${indices.join(", ")}))`;
 }
 
@@ -133,12 +138,20 @@ export function allocInputKeyExpr(
   explicitId: string | undefined,
   ctx: EmitViewContext,
 ): string {
-  const base = explicitId ?? (ctx.idCounter ? ctx.idCounter.next(prefix) : `draki_${prefix}`);
+  let base: string;
+  if (explicitId) {
+    base = ctx.unitScope ? `${ctx.unitScope}_${explicitId}` : explicitId;
+  } else if (ctx.idCounter) {
+    base = ctx.idCounter.next(prefix);
+  } else {
+    base = ctx.unitScope ? `${ctx.unitScope}_draki_${prefix}` : `draki_${prefix}`;
+  }
   const indices = ctx.loopIndexVars ?? [];
   if (indices.length === 0) {
     return JSON.stringify(base);
   }
-  const fmt = `${base}_${indices.map(() => "{}").join("_")}`;
+  const escapedBase = base.replace(/\{/g, "{{").replace(/\}/g, "}}");
+  const fmt = `${escapedBase}_${indices.map(() => "{}").join("_")}`;
   return `&format!(${JSON.stringify(fmt)}, ${indices.join(", ")})`;
 }
 

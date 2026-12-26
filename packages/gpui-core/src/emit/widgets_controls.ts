@@ -78,7 +78,8 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
 }
 
 export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
-  const keyExpr = allocInputKeyExpr("editor", undefined, ctx);
+  const explicitId = readString(node.props, "id", "TextEditor");
+  const keyExpr = allocInputKeyExpr("textarea", explicitId, ctx);
   const contentVal = node.props.content;
   const valueExpr = contentVal
     ? emitAsStrExpr(contentVal, ctx)
