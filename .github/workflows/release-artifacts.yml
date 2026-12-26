@@ -1,0 +1,211 @@
+name: Build CLI & Bundle Markdown Editor
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: Skip CLI smoke check before upload
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      release_tag:
+        description: GitHub Release tag to attach assets to (empty = artifacts only, never upload to Release)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-cli:
+    name: Build draki-cli (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+      - name: Build release draki and cargo-draki binaries
+        run: cargo build --release -p draki-cli --bins
+      - name: Smoke-test CLI
+        if: ${{ !inputs.skip_tests }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            ./target/release/draki.exe --version
+            ./target/release/draki.exe targets
+          else
+            ./target/release/draki --version
+            ./target/release/draki targets
+          fi
+      - name: Package CLI binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli stage
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            cp target/release/draki.exe target/release/cargo-draki.exe stage/
+            pwsh -NoProfile -Command "Compress-Archive -Path 'stage/*' -DestinationPath 'dist/cli/draki-cli-${{ matrix.target }}.zip' -Force"
+            (cd dist/cli && sha256sum "draki-cli-${{ matrix.target }}.zip" > "draki-cli-${{ matrix.target }}.zip.sha256")
+          else
+            cp target/release/draki target/release/cargo-draki stage/
+            tar -czf "dist/cli/draki-cli-${{ matrix.target }}.tar.gz" -C stage draki cargo-draki
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd dist/cli && sha256sum "draki-cli-${{ matrix.target }}.tar.gz" > "draki-cli-${{ matrix.target }}.tar.gz.sha256")
+            else
+              (cd dist/cli && shasum -a 256 "draki-cli-${{ matrix.target }}.tar.gz" > "draki-cli-${{ matrix.target }}.tar.gz.sha256")
+            fi
+          fi
+          ls -la dist/cli
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: draki-cli-${{ matrix.target }}
+          path: dist/cli/*
+          if-no-files-found: error
+      - name: Attach CLI assets to GitHub Release (release workflow_call only)
+        if: ${{ github.event_name == 'workflow_call' && inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "${{ inputs.release_tag }}" dist/cli/* --clobber
+
+  bundle-markdown-editor:
+    name: Bundle markdown-editor (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            bundles: deb,rpm,appimage
+          - os: macos-15
+            platform: macos-aarch64
+            bundles: app,dmg
+          - os: windows-latest
+            platform: windows-x86_64
+            bundles: zip,nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev libxcb1-dev libxcb-randr0-dev \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig1-dev libwayland-dev libvulkan-dev libasound2-dev
+      - name: Ensure NSIS is on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d "/c/Program Files (x86)/NSIS" ]; then
+            echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+          fi
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: markdown-bundle-${{ matrix.platform }}
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build draki CLI
+        run: cargo build --release -p draki-cli --bin draki
+      - name: Bundle examples/markdown-editor
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist/markdown-editor-${{ matrix.platform }}"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            BUNDLES="${{ matrix.bundles }}"
+            if ! command -v makensis >/dev/null 2>&1; then
+              echo "makensis not found on PATH; falling back to zip bundle"
+              BUNDLES="zip"
+            fi
+            ./target/release/draki.exe bundle \
+              --config examples/markdown-editor/draki.json \
+              --bundles "$BUNDLES" \
+              --no-sign \
+              --updater \
+              --out-dir "$OUT_DIR"
+          else
+            ./target/release/draki bundle \
+              --config examples/markdown-editor/draki.json \
+              --bundles "${{ matrix.bundles }}" \
+              --no-sign \
+              --updater \
+              --out-dir "$OUT_DIR"
+          fi
+          ls -laR "$OUT_DIR"
+          test -f "$OUT_DIR/update-manifest.json"
+          cat "$OUT_DIR/update-manifest.json"
+      - name: Collect distributable bundle files
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist/markdown-editor-${{ matrix.platform }}"
+          UPLOAD_DIR="dist/upload-${{ matrix.platform }}"
+          mkdir -p "$UPLOAD_DIR"
+          cp "$OUT_DIR/update-manifest.json" "$UPLOAD_DIR/update-manifest-${{ matrix.platform }}.json"
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            cp "$OUT_DIR"/dmg/*.dmg "$UPLOAD_DIR/"
+            cp "$OUT_DIR"/dmg/*.blockmap "$UPLOAD_DIR/" 2>/dev/null || true
+            tar -czf "$UPLOAD_DIR/DrakiMark-${{ matrix.platform }}.app.tar.gz" -C "$OUT_DIR/macos" DrakiMark.app
+          elif [ "${RUNNER_OS}" = "Linux" ]; then
+            cp "$OUT_DIR"/deb/*.deb "$UPLOAD_DIR/"
+            cp "$OUT_DIR"/deb/*.blockmap "$UPLOAD_DIR/" 2>/dev/null || true
+            cp "$OUT_DIR"/rpm/*.rpm "$UPLOAD_DIR/"
+            cp "$OUT_DIR"/rpm/*.blockmap "$UPLOAD_DIR/" 2>/dev/null || true
+            cp "$OUT_DIR"/appimage/*.AppImage "$UPLOAD_DIR/" 2>/dev/null || cp "$OUT_DIR"/appimage/*.AppDir.tar.gz "$UPLOAD_DIR/"
+            cp "$OUT_DIR"/appimage/*.blockmap "$UPLOAD_DIR/" 2>/dev/null || true
+          else
+            cp "$OUT_DIR"/zip/*.zip "$UPLOAD_DIR/"
+            cp "$OUT_DIR"/zip/*.blockmap "$UPLOAD_DIR/" 2>/dev/null || true
+            cp "$OUT_DIR"/nsis/*-setup.exe "$UPLOAD_DIR/" 2>/dev/null || true
+            cp "$OUT_DIR"/nsis/*.blockmap "$UPLOAD_DIR/" 2>/dev/null || true
+          fi
+          ls -la "$UPLOAD_DIR"
+      - name: Upload markdown-editor bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: markdown-editor-${{ matrix.platform }}
+          path: dist/upload-${{ matrix.platform }}/*
+          if-no-files-found: error
+      - name: Attach markdown-editor bundles to GitHub Release (release workflow_call only)
+        if: ${{ github.event_name == 'workflow_call' && inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "${{ inputs.release_tag }}" dist/upload-${{ matrix.platform }}/* --clobber
