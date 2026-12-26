@@ -138,19 +138,20 @@ export function allocInputKeyExpr(
 }
 
 function visitChildNodes(n: IrNode, visit: (child: IrNode) => void): void {
-  if (n.props.fallback?.kind === "node") visit(n.props.fallback.node);
-  if (n.props.content?.kind === "node") visit(n.props.content.node);
-  if (n.props.table_spec?.kind === "table_spec") {
-    for (const col of n.props.table_spec.columns) {
-      if (col.header_node) visit(col.header_node);
-      if (col.cell) visit(col.cell);
-      if (col.static_cells) {
-        for (const c of col.static_cells) visit(c);
+  for (const val of Object.values(n.props)) {
+    if (val.kind === "node") {
+      visit(val.node);
+    } else if (val.kind === "table_spec") {
+      for (const col of val.columns) {
+        if (col.header_node) visit(col.header_node);
+        if (col.cell) visit(col.cell);
+        if (col.static_cells) {
+          for (const c of col.static_cells) visit(c);
+        }
       }
+    } else if (val.kind === "pane_grid_spec") {
+      for (const pane of val.panes) visit(pane.body);
     }
-  }
-  if (n.props.pane_grid_spec?.kind === "pane_grid_spec") {
-    for (const pane of n.props.pane_grid_spec.panes) visit(pane.body);
   }
   for (const child of n.children) {
     if (child.kind === "node") visit(child.node);

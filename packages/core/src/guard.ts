@@ -7,6 +7,11 @@ import {
   type ValidationContext,
 } from "./guard/prop_lower.ts";
 import {
+  lowerBoolOrBinding,
+  lowerEventHandler,
+  stateBindingToIr,
+} from "./guard/prop_helpers.ts";
+import {
   assertNoDynamicStateBranching,
   describeInvalidValue,
   isRawFragment,
@@ -32,6 +37,7 @@ import {
   type IrDebugMeta,
   type IrNode,
   type IrValue,
+  type PrimitiveLowerContext,
 } from "./types.ts";
 
 export { assertNoDynamicStateBranching };
@@ -355,13 +361,61 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
       props.when = lowerExplicitProp(spec, "when", "when", rawProps.when, ctx, validateNodeInner);
     }
   } else {
+    let pluginConsumedKeys: ReadonlySet<string> | undefined;
+    if (spec.lowerProps) {
+      const lowerCtx: PrimitiveLowerContext = {
+        tag,
+        lowerValue(rawKey: string, value: unknown): IrValue {
+          if (typeof value === "string") return { kind: "string", value };
+          if (typeof value === "number" && Number.isFinite(value)) {
+            return { kind: "number", value };
+          }
+          if (typeof value === "boolean") return { kind: "boolean", value };
+          if (Array.isArray(value) && value.every((v) => typeof v === "string")) {
+            return { kind: "string_list", values: [...value] };
+          }
+          const binding = extractBinding(value);
+          if (binding?.kind === "state" && binding.path.length > 0) {
+            return stateBindingToIr(binding);
+          }
+          if (binding?.kind === "loop_item") {
+            return { kind: "loop_item", var_name: binding.varName, path: binding.path };
+          }
+          if (binding?.kind === "loop_index") {
+            return { kind: "loop_index", var_name: binding.varName };
+          }
+          if (binding?.kind === "expr") return { kind: "expr", expr: binding.expr };
+          if (binding?.kind === "param") return { kind: "param", name: binding.name };
+          if (binding && DATA_PASSTHROUGH_BINDINGS.has(binding.kind)) {
+            return binding as IrValue;
+          }
+          throw new StaticEvalError(
+            `Non-statically-evaluable value in <${tag} ${rawKey}={...}>: found ${describeInvalidValue(value)}.`,
+            { tag, prop: rawKey },
+          );
+        },
+        lowerEventHandler(rawKey: string, value: unknown): IrValue {
+          return lowerEventHandler(tag, rawKey, value);
+        },
+        lowerBool(rawKey: string, value: unknown): IrValue {
+          return lowerBoolOrBinding(tag, rawKey, value);
+        },
+        lowerChildNode(childRaw: unknown): IrNode {
+          return validateNodeInner(childRaw, ctx);
+        },
+      };
+      const consumed = spec.lowerProps(rawProps, props, lowerCtx);
+      if (consumed) pluginConsumedKeys = consumed;
+    }
+
     for (const [rawKey, value] of Object.entries(rawProps)) {
       if (
         value === undefined ||
         rawKey === "class" ||
         rawKey === "className" ||
         rawKey === "style" ||
-        rawKey.startsWith("data-")
+        rawKey.startsWith("data-") ||
+        pluginConsumedKeys?.has(rawKey)
       ) {
         continue;
       }

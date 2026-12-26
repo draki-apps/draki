@@ -2,6 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { tryPrepareMdxProject } from "./mdx_hook.ts";
+import { prepareCompilerPluginsForProject } from "./plugin_loader.ts";
 import { discoverAndEvaluateAppTree } from "./router.ts";
 import { prepareStylePluginForProject } from "./style/loader.ts";
 import {
@@ -60,6 +61,9 @@ export async function buildProject(
   await prepareStylePluginForProject(absProjectDir, {
     ...(config.css ? { cssPath: config.css } : {}),
     ...(config.stylePlugin ? { stylePlugin: config.stylePlugin } : {}),
+  });
+  await prepareCompilerPluginsForProject(absProjectDir, {
+    ...(config.plugins ? { plugins: config.plugins } : {}),
   });
 
   const tree = await discoverAndEvaluateAppTree(absAppDir);

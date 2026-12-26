@@ -76,6 +76,8 @@ pub struct DrakiPackageManifest {
     pub bundle_metadata: Option<PluginBundleMetadata>,
     #[serde(default)]
     pub style_plugin: Option<serde_json::Value>,
+    #[serde(default)]
+    pub compiler_plugin: Option<serde_json::Value>,
 }
 
 impl DrakiPackageManifest {
@@ -1227,5 +1229,107 @@ rt = { package = "draki-runtime", version = "0.1" }
             ]
         );
         assert_eq!(update_actions[1].to_cargo_args(), vec!["add", "draki-motion@0.1"]);
+    }
+
+    #[test]
+    fn merges_compiler_plugin_base_crate_with_engine_specific_features() {
+        let dir = TempDir::new().expect("create temp dir");
+        // Base `crates` carries version + `core-feat` + `defaultFeatures: false`, while
+        // `engineCrates` adds ONLY engine-specific features (no version), ensuring features
+        // and metadata are genuinely merged rather than overwritten.
+        let manifest: DrakiPackageManifest = serde_json::from_str(
+            r#"{
+                "compilerPlugin": "./src/index.ts",
+                "crates": {
+                    "draki-plugin-ext": {
+                        "version": "0.1",
+                        "features": ["core-feat"],
+                        "defaultFeatures": false
+                    }
+                },
+                "engineCrates": {
+                    "iced": { "draki-plugin-ext": { "features": ["iced"] } },
+                    "gpui": { "draki-plugin-ext": { "features": ["gpui"] } }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.compiler_plugin,
+            Some(serde_json::Value::String("./src/index.ts".to_string()))
+        );
+
+        let entries = vec![PackageManifestEntry {
+            package_name: "@acme/draki-ext".to_string(),
+            manifest,
+        }];
+        let iced_actions =
+            plan_crate_sync(Engine::Iced, &entries, &BTreeMap::new(), dir.path()).unwrap();
+        assert_eq!(iced_actions.len(), 1);
+        assert_eq!(
+            iced_actions[0].to_cargo_args(),
+            vec![
+                "add",
+                "draki-plugin-ext@0.1",
+                "--features",
+                "core-feat,iced",
+                "--no-default-features"
+            ]
+        );
+
+        let gpui_actions =
+            plan_crate_sync(Engine::Gpui, &entries, &BTreeMap::new(), dir.path()).unwrap();
+        assert_eq!(gpui_actions.len(), 1);
+        assert_eq!(
+            gpui_actions[0].to_cargo_args(),
+            vec![
+                "add",
+                "draki-plugin-ext@0.1",
+                "--features",
+                "core-feat,gpui",
+                "--no-default-features"
+            ]
+        );
+
+        // Existing path dep missing only the engine feature updates in place without dropping path.
+        let existing = parse_cargo_dependencies(
+            "[dependencies]\ndraki-plugin-ext = { path = \"../../plugins/draki-plugin-ext\", features = [\"core-feat\"] }\n",
+            Path::new("Cargo.toml"),
+        )
+        .unwrap();
+        let update_actions =
+            plan_crate_sync(Engine::Iced, &entries, &existing, dir.path()).unwrap();
+        assert_eq!(update_actions.len(), 1);
+        assert!(update_actions[0].is_update_existing);
+        assert_eq!(
+            update_actions[0].to_cargo_args(),
+            vec![
+                "add",
+                "--path",
+                "../../plugins/draki-plugin-ext",
+                "draki-plugin-ext",
+                "--features",
+                "iced"
+            ]
+        );
+
+        // Existing dep with all required features already enabled produces zero actions.
+        let satisfied = parse_cargo_dependencies(
+            "[dependencies]\ndraki-plugin-ext = { path = \"../../plugins/draki-plugin-ext\", features = [\"core-feat\", \"iced\"] }\n",
+            Path::new("Cargo.toml"),
+        )
+        .unwrap();
+        assert!(
+            plan_crate_sync(Engine::Iced, &entries, &satisfied, dir.path())
+                .unwrap()
+                .is_empty()
+        );
+
+        let bool_manifest: DrakiPackageManifest =
+            serde_json::from_str(r#"{ "compilerPlugin": true }"#).unwrap();
+        assert_eq!(
+            bool_manifest.compiler_plugin,
+            Some(serde_json::Value::Bool(true))
+        );
     }
 }

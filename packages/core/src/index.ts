@@ -54,6 +54,8 @@ export {
   type PaddingInput,
   type PageIrEntry,
   type ParallelSlotEntry,
+  type PrimitiveLowerContext,
+  type PrimitiveSpec,
   type PrimitiveTag,
   type RadiusInput,
   type RawFragment,
@@ -79,6 +81,7 @@ export {
   type DrakiConfig,
   type DrakiMdxConfig,
   type DrakiTarget,
+  type DrakiWindowConfig,
 } from "./types.ts";
 
 export { buildProject, defineConfig, loadDrakiConfig } from "./config.ts";
@@ -318,4 +321,22 @@ export {
   type StyleResolveContext,
   type TransformedNodeStyles,
 } from "./style/index.ts";
+export {
+  clearCompilerPlugins,
+  getCompilerPlugins,
+  registerCompilerPlugin,
+  resolvePluginNodeEmitter,
+  unregisterCompilerPlugin,
+  withCompilerPlugins,
+  type CompilerPlugin,
+  type CompilerPluginInitOptions,
+  type CompilerPluginModule,
+  type EngineEmitHelpers,
+  type EngineNodeEmitter,
+} from "./plugin.ts";
+export {
+  clearCompilerPluginCache,
+  prepareCompilerPluginsForProject,
+  type PrepareCompilerPluginsOptions,
+} from "./plugin_loader.ts";
 export { renderIrToXml } from "./xml.ts";

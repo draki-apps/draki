@@ -1,0 +1,147 @@
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  registerCompilerPlugin,
+  type CompilerPlugin,
+  type CompilerPluginModule,
+} from "./plugin.ts";
+import { isDrakiPackageName } from "./style/loader.ts";
+import { StaticEvalError } from "./types.ts";
+
+interface PackageJsonShape {
+  name?: string;
+  exports?: unknown;
+  main?: string;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  draki?: {
+    compilerPlugin?: string | boolean;
+  };
+}
+
+function extractPluginEntry(pkg: PackageJsonShape, field: string | boolean): string {
+  if (typeof field === "string" && field.trim().length > 0) {
+    return field.trim();
+  }
+  if (typeof pkg.exports === "string") return pkg.exports;
+  if (pkg.exports && typeof pkg.exports === "object") {
+    const root = (pkg.exports as Record<string, unknown>)["."];
+    if (typeof root === "string") return root;
+    if (root && typeof root === "object") {
+      const cond = root as Record<string, unknown>;
+      if (typeof cond.import === "string") return cond.import;
+      if (typeof cond.default === "string") return cond.default;
+    }
+  }
+  return pkg.main ?? "src/index.ts";
+}
+
+async function readJsonFile(path: string): Promise<PackageJsonShape | null> {
+  try {
+    const raw = await readFile(path, "utf8");
+    return JSON.parse(raw) as PackageJsonShape;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveInstalledPackageDir(
+  packageName: string,
+  projectDir: string,
+): Promise<{ dir: string; pkg: PackageJsonShape } | null> {
+  try {
+    const req = createRequire(join(projectDir, "package.json"));
+    const pkgJsonPath = req.resolve(`${packageName}/package.json`);
+    const pkg = await readJsonFile(pkgJsonPath);
+    if (pkg) return { dir: dirname(pkgJsonPath), pkg };
+  } catch {
+    // Fall through to ancestor walk (handles ESM-only exports that omit `./package.json`).
+  }
+
+  const searchRoots = [resolve(projectDir), dirname(fileURLToPath(import.meta.url))];
+  for (const startDir of searchRoots) {
+    let current = startDir;
+    while (true) {
+      const candidates = [join(current, "node_modules", ...packageName.split("/"))];
+      if (packageName.startsWith("@draki/")) {
+        candidates.push(join(current, "packages", packageName.slice("@draki/".length)));
+      }
+      for (const dir of candidates) {
+        const pkg = await readJsonFile(join(dir, "package.json"));
+        if (pkg) return { dir, pkg };
+      }
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return null;
+}
+
+const COMPILER_PLUGIN_CACHE = new Map<string, CompilerPlugin[]>();
+
+export function clearCompilerPluginCache(): void {
+  COMPILER_PLUGIN_CACHE.clear();
+}
+
+export interface PrepareCompilerPluginsOptions {
+  /** Optional explicit plugin names configured in `draki.json`. */
+  plugins?: readonly string[];
+}
+
+/**
+ * Discovers, loads, and registers any installed Draki compiler plugins
+ * (`draki.compilerPlugin`) from `<projectDir>/package.json` using Draki's
+ * prefix filter (`@draki/*`, `draki-*`, `@<scope>/draki-*`).
+ */
+export async function prepareCompilerPluginsForProject(
+  projectDir: string,
+  options: PrepareCompilerPluginsOptions = {},
+): Promise<CompilerPlugin[]> {
+  const absProjectDir = resolve(projectDir);
+  const explicitKey = options.plugins ? [...options.plugins].sort().join(",") : "";
+  const cacheKey = `${absProjectDir}::${explicitKey}`;
+
+  if (COMPILER_PLUGIN_CACHE.has(cacheKey)) {
+    const cached = COMPILER_PLUGIN_CACHE.get(cacheKey)!;
+    for (const plugin of cached) registerCompilerPlugin(plugin);
+    return cached;
+  }
+
+  const projectPkg = await readJsonFile(join(absProjectDir, "package.json"));
+  const depNames = new Set<string>([
+    ...Object.keys(projectPkg?.dependencies ?? {}),
+    ...Object.keys(projectPkg?.devDependencies ?? {}),
+  ]);
+
+  for (const name of options.plugins ?? []) {
+    const trimmed = name.trim();
+    if (trimmed.length > 0 && isDrakiPackageName(trimmed)) {
+      depNames.add(trimmed);
+    }
+  }
+
+  const loaded: CompilerPlugin[] = [];
+  for (const name of depNames) {
+    if (!isDrakiPackageName(name)) continue;
+    const found = await resolveInstalledPackageDir(name, absProjectDir);
+    if (!found?.pkg.draki?.compilerPlugin) continue;
+
+    const relEntry = extractPluginEntry(found.pkg, found.pkg.draki.compilerPlugin);
+    const entryPath = resolve(found.dir, relEntry);
+    const mod = (await import(pathToFileURL(entryPath).href)) as Partial<CompilerPluginModule>;
+    if (typeof mod.createCompilerPlugin !== "function") {
+      throw new StaticEvalError(
+        `Compiler plugin "${name}" (${entryPath}) must export createCompilerPlugin().`,
+      );
+    }
+    const plugin = await mod.createCompilerPlugin({ projectDir: absProjectDir });
+    registerCompilerPlugin(plugin);
+    loaded.push(plugin);
+  }
+
+  COMPILER_PLUGIN_CACHE.set(cacheKey, loaded);
+  return loaded;
+}

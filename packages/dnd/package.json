@@ -1,0 +1,35 @@
+{
+  "name": "@draki/dnd",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "draki": {
+    "compilerPlugin": "./src/index.ts",
+    "crates": {
+      "draki-plugin-dnd": "0.1"
+    },
+    "engineCrates": {
+      "iced": {
+        "draki-plugin-dnd": {
+          "version": "0.1",
+          "features": ["iced"]
+        }
+      },
+      "gpui": {
+        "draki-plugin-dnd": {
+          "version": "0.1",
+          "features": ["gpui"]
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "@draki/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@draki/gpui-core": "workspace:*",
+    "@draki/iced-core": "workspace:*"
+  }
+}

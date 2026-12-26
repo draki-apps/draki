@@ -22,6 +22,11 @@
         },
         {
           "type": "json",
+          "path": "packages/dnd/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
           "path": "packages/gpui-core/package.json",
           "jsonpath": "$.version"
         },

@@ -247,7 +247,8 @@ export type IrValue =
   | { kind: "color"; r: number; g: number; b: number; a?: number }
   | { kind: "gradient"; angle_deg: number; stops: import("./base.ts").IrGradientStop[] }
   | { kind: "image_asset"; file_name: string }
-  | { kind: "length"; mode: "fill" | "shrink" }
+  | { kind: "length"; mode: "fill" }
+  | { kind: "length"; mode: "shrink" }
   | { kind: "length"; mode: "fixed"; value: number }
   | { kind: "length"; mode: "portion"; value: number }
   | {
@@ -302,6 +303,7 @@ export type IrValue =
   | IrPaneGridSpec
   | IrChartSpec
   | IrLottieAssetValue
+  | { kind: "plugin_data"; plugin: string; type: string; data: unknown }
   | { kind: "node"; node: IrNode };
 
 export type IrChild =

@@ -1,4 +1,4 @@
-import { StaticEvalError, type IrNode } from "@draki/core";
+import { StaticEvalError, resolvePluginNodeEmitter, type IrNode } from "@draki/core";
 import { emitChart } from "./chart_emit.ts";
 import {
   ViewIdCounter,
@@ -11,6 +11,7 @@ import {
 } from "./emit/context.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
 import { emitOwnedTextChildren } from "./emit/messages.ts";
+import { createGpuiEmitHelpers } from "./emit/plugin_helpers.ts";
 import { emitRichText } from "./emit/rich_text.ts";
 import {
   emitButton,
@@ -130,11 +131,20 @@ export function emitGpuiNode(node: IrNode, ctx: EmitViewContext): string {
     case "GpuiSwitch": return emitGpuiSwitch(node, ctx);
     case "GpuiMarkdown": return emitGpuiMarkdown(node, ctx);
 
-    default:
+    default: {
+      const pluginExpr = resolvePluginNodeEmitter(
+        "gpui",
+        node,
+        createGpuiEmitHelpers(ctx, emitGpuiNode),
+      );
+      if (pluginExpr !== undefined) {
+        return pluginExpr;
+      }
       throw new StaticEvalError(
         `Primitive <${node.tag}> is not supported by @draki/gpui-core. ` +
-          `Use standard widgets from "@draki/core" or GPUI widgets from "@draki/gpui-core".`,
+          `Use standard widgets from "@draki/core", GPUI widgets from "@draki/gpui-core", or install a Draki compiler plugin.`,
         { tag: node.tag },
       );
+    }
   }
 }

@@ -1,0 +1,576 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  Column,
+  Container,
+  For,
+  Row,
+  StaticEvalError,
+  Text,
+  batch,
+  clearCompilerPluginCache,
+  clearCompilerPlugins,
+  createContractAction,
+  createContractModelProxy,
+  getCompilerPlugins,
+  prepareCompilerPluginsForProject,
+  registerCompilerPlugin,
+  renderIrToXml,
+  runWithEvalContext,
+  unregisterCompilerPlugin,
+  useUiState,
+  validateAndLowerNode,
+  type AppIrTree,
+  type CompilerPlugin,
+  type IrDocument,
+  type RustContractSpec,
+} from "@draki/core";
+import { generateGpuiAppRs } from "@draki/gpui-core";
+import { formatRustCode, generateAppRouterRs } from "@draki/iced-core";
+import {
+  DndContext,
+  DragHandle,
+  DragOverlay,
+  Draggable,
+  Droppable,
+  SortableContext,
+  SortableItem,
+  arrayMove,
+  closestCorners,
+  createSnapModifier,
+  keyboardSensor,
+  pointerSensor,
+  registerDndPlugin,
+  restrictToVerticalAxis,
+  verticalListSortingStrategy,
+} from "../src/index.ts";
+import { defineFeatureSuite, type BddStep } from "./bdd_harness.ts";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
+function assertValidRustSyntax(code: string): void {
+  const res = spawnSync("rustfmt", ["--edition", "2024"], {
+    input: code,
+    encoding: "utf8",
+  });
+  if (res.error) {
+    assert.fail(
+      `rustfmt is required to verify generated Rust syntax, but failed to execute: ${res.error.message}`,
+    );
+  }
+  assert.equal(
+    res.status,
+    0,
+    `Generated Rust failed rustfmt syntax check:\n${res.stderr}\n--- CODE ---\n${code}`,
+  );
+}
+
+function buildSinglePageTree(doc: IrDocument, contract?: RustContractSpec): AppIrTree {
+  return {
+    appDir: "/tmp/draki-dnd-bdd/app",
+    layouts: [],
+    parallelSlots: [],
+    pages: [
+      {
+        segments: [],
+        tsxPath: doc.source,
+        variantName: "Home",
+        moduleName: "page_home",
+        appMsgVariant: "PageHome",
+        viewFnName: "view_page_home",
+        params: [],
+        layoutIndices: [],
+        ...(contract ? { contract } : {}),
+        ir: doc,
+      },
+    ],
+  };
+}
+
+function createKanbanContract(): RustContractSpec {
+  return {
+    rsPath: "app/page.rs",
+    genTsPath: "app/.draki/page.gen.ts",
+    structName: "State",
+    messageName: "Message",
+    enums: [],
+    fields: [
+      { name: "todo_items", rustType: "Vec<String>", tsType: "readonly string[]" },
+      { name: "done_items", rustType: "Vec<String>", tsType: "readonly string[]" },
+    ],
+    methods: [
+      {
+        name: "on_drag_start",
+        kind: "action",
+        params: [{ name: "event", rustType: "draki_plugin_dnd::DragStartEvent", tsType: "unknown" }],
+      },
+      {
+        name: "on_drag_over",
+        kind: "action",
+        params: [{ name: "event", rustType: "draki_plugin_dnd::DragOverEvent", tsType: "unknown" }],
+      },
+      {
+        name: "on_drag_end",
+        kind: "action",
+        params: [{ name: "event", rustType: "draki_plugin_dnd::DragEndEvent", tsType: "unknown" }],
+      },
+      {
+        name: "on_drag_cancel",
+        kind: "action",
+        params: [{ name: "event", rustType: "draki_plugin_dnd::DragCancelEvent", tsType: "unknown" }],
+      },
+      {
+        name: "on_archive_drop",
+        kind: "action",
+        params: [{ name: "event", rustType: "draki_plugin_dnd::DragEndEvent", tsType: "unknown" }],
+      },
+    ],
+  };
+}
+
+interface BddWorld {
+  savedPlugins: readonly CompilerPlugin[];
+  doc?: IrDocument;
+  contract?: RustContractSpec;
+  generatedRust?: string;
+  caughtError?: unknown;
+  tempDir?: string;
+  originalList?: string[];
+  reorderedList?: string[];
+  manifest?: Record<string, unknown>;
+}
+
+function extractQuoted(text: string): string[] {
+  const matches: string[] = [];
+  const re = /"((?:[^"\\]|\\.)*)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    matches.push(m[1]!.replace(/\\"/g, '"').replace(/\\\\/g, "\\"));
+  }
+  return matches;
+}
+
+function evaluateBasicDndDoc(): IrDocument {
+  const { ir, localStates } = runWithEvalContext({}, (ctx) => {
+    const [active, setActive] = useUiState("", "active");
+    const [lastDrop, setLastDrop] = useUiState("", "lastDrop");
+    const root = validateAndLowerNode(
+      <DndContext id="board" onDragStart={setActive} onDragEnd={setLastDrop}>
+        <Column style={{ gap: 12 }}>
+          <Draggable id="card-1" handleOnly data={{ group: "card" }}>
+            <Row style={{ gap: 8 }}>
+              <DragHandle>
+                <Text>::</Text>
+              </DragHandle>
+              <Text>Card 1</Text>
+            </Row>
+          </Draggable>
+          <Droppable id="zone-done" accepts={["card"]}>
+            <Text>
+              Done ({active} / {lastDrop})
+            </Text>
+          </Droppable>
+          <DragOverlay>
+            <Container style={{ padding: 8 }}>
+              <Text>Dragging</Text>
+            </Container>
+          </DragOverlay>
+        </Column>
+      </DndContext>,
+    );
+    return { ir: root, localStates: ctx.localStates.decls };
+  });
+
+  return {
+    version: 1,
+    kind: "page",
+    source: "app/page.tsx",
+    local_states: localStates,
+    root: ir,
+  };
+}
+
+function evaluateKanbanDoc(): { doc: IrDocument; contract: RustContractSpec } {
+  const contract = createKanbanContract();
+  const { ir, localStates } = runWithEvalContext({}, (ctx) => {
+    const model = createContractModelProxy<{
+      readonly todo_items: any;
+      readonly done_items: any;
+    }>({
+      fields: { todo_items: "list_str", done_items: "list_str" },
+    });
+    const onDragStart = createContractAction<[unknown]>("OnDragStart");
+    const onDragOver = createContractAction<[unknown]>("OnDragOver");
+    const onDragEnd = createContractAction<[unknown]>("OnDragEnd");
+    const onDragCancel = createContractAction<[unknown]>("OnDragCancel");
+    const onArchiveDrop = createContractAction<[unknown]>("OnArchiveDrop");
+    const [locked] = useUiState(false, "locked");
+
+    const root = validateAndLowerNode(
+      <DndContext
+        id="kanban"
+        sensors={[pointerSensor({ distance: 6 }), keyboardSensor({ stepPx: 24 })]}
+        collisionDetection={closestCorners}
+        modifiers={[restrictToVerticalAxis, createSnapModifier(8)]}
+        autoScroll={{ enabled: true, thresholdPx: 48, maxSpeedPxPerSec: 360 }}
+        onDragStart={onDragStart}
+        onDragOver={onDragOver}
+        onDragEnd={onDragEnd}
+        onDragCancel={onDragCancel}
+      >
+        <Row style={{ gap: 16 }}>
+          <SortableContext
+            id="todo"
+            items={model.todo_items}
+            strategy={verticalListSortingStrategy}
+          >
+            <Column style={{ gap: 8 }}>
+              <For each={model.todo_items}>
+                {(item: any) => (
+                  <SortableItem
+                    id={item}
+                    disabled={locked}
+                    handleOnly
+                    draggingOpacity={0.4}
+                    data={{ group: "card", container: "todo" }}
+                  >
+                    <Row style={{ gap: 8 }}>
+                      <DragHandle>
+                        <Text>::</Text>
+                      </DragHandle>
+                      <Text>{item}</Text>
+                    </Row>
+                  </SortableItem>
+                )}
+              </For>
+            </Column>
+          </SortableContext>
+          <Droppable id="archive" accepts={["card"]} onDrop={onArchiveDrop}>
+            <Container style={{ padding: 12 }}>
+              <Text>Archive</Text>
+            </Container>
+          </Droppable>
+          <DragOverlay>
+            <Container style={{ padding: 8 }}>
+              <Text>Moving card...</Text>
+            </Container>
+          </DragOverlay>
+        </Row>
+      </DndContext>,
+    );
+    return { ir: root, localStates: ctx.localStates.decls };
+  });
+
+  return {
+    contract,
+    doc: {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      local_states: localStates,
+      root: ir,
+    },
+  };
+}
+
+function evaluatePureTsxDndDoc(): IrDocument {
+  const { ir, localStates } = runWithEvalContext({}, (ctx) => {
+    const [activeId, setActiveId] = useUiState("", "activeId");
+    const [summary, setSummary] = useUiState("", "summary");
+    const [isHoveringTarget, setIsHoveringTarget] = useUiState(false, "isHoveringTarget");
+    const [moveDeltaY, setMoveDeltaY] = useUiState(0, "moveDeltaY");
+    const [drops, setDrops] = useUiState(0, "drops");
+
+    const root = validateAndLowerNode(
+      <DndContext
+        id="pure"
+        sensors={[pointerSensor({ delay: 180, tolerance: 4 })]}
+        onDragStart={setActiveId}
+        onDragMove={setMoveDeltaY}
+        onDragOver={setIsHoveringTarget}
+        onDragEnd={setSummary}
+        onDragCancel={batch(setActiveId.clear, setDrops.inc(1))}
+      >
+        <Column style={{ gap: 8 }}>
+          <Draggable id="chip-a">
+            <Text>Chip A</Text>
+          </Draggable>
+          <Droppable id="bin" onDrop={setActiveId}>
+            <Text>
+              {activeId} / {summary} / {isHoveringTarget} / {moveDeltaY} / {drops}
+            </Text>
+          </Droppable>
+        </Column>
+      </DndContext>,
+    );
+    return { ir: root, localStates: ctx.localStates.decls };
+  });
+
+  return {
+    version: 1,
+    kind: "page",
+    source: "app/page.tsx",
+    local_states: localStates,
+    root: ir,
+  };
+}
+
+function triggerInvalidCase(caseName: string): void {
+  switch (caseName) {
+    case "missing_draggable_id":
+      validateAndLowerNode(
+        // @ts-expect-error intentional invalid test case
+        <Draggable>
+          <Text>No ID</Text>
+        </Draggable>,
+      );
+      return;
+    case "missing_droppable_id":
+      validateAndLowerNode(
+        // @ts-expect-error intentional invalid test case
+        <Droppable>
+          <Text>No ID</Text>
+        </Droppable>,
+      );
+      return;
+    case "empty_sortable_items":
+      validateAndLowerNode(
+        <SortableContext items={[]}>
+          <Text>Empty</Text>
+        </SortableContext>,
+      );
+      return;
+    case "empty_sensors_array":
+      validateAndLowerNode(
+        <DndContext sensors={[]}>
+          <Text>No sensors</Text>
+        </DndContext>,
+      );
+      return;
+    case "invalid_collision":
+      validateAndLowerNode(
+        // @ts-expect-error intentional invalid test case
+        <DndContext collisionDetection="unknown_algo">
+          <Text>Bad collision</Text>
+        </DndContext>,
+      );
+      return;
+    case "invalid_strategy":
+      validateAndLowerNode(
+        // @ts-expect-error intentional invalid test case
+        <SortableContext items={["a"]} strategy="spiral">
+          <Text>Bad strategy</Text>
+        </SortableContext>,
+      );
+      return;
+    case "invalid_opacity":
+      validateAndLowerNode(
+        <Draggable id="a" draggingOpacity={1.5}>
+          <Text>Bad opacity</Text>
+        </Draggable>,
+      );
+      return;
+    case "negative_opacity":
+      validateAndLowerNode(
+        <Draggable id="a" draggingOpacity={-0.1}>
+          <Text>Negative opacity</Text>
+        </Draggable>,
+      );
+      return;
+    case "sensor_distance_and_delay":
+      pointerSensor({ distance: 5, delay: 200 });
+      return;
+    case "negative_snap_grid":
+      createSnapModifier(-10);
+      return;
+    case "invalid_event_handler":
+      validateAndLowerNode(
+        // @ts-expect-error intentional invalid test case
+        <DndContext onDragEnd={() => {}}>
+          <Text>JS closure</Text>
+        </DndContext>,
+      );
+      return;
+    default:
+      throw new Error(`Unknown invalid case: ${caseName}`);
+  }
+}
+
+async function executeStep(world: BddWorld, step: BddStep): Promise<void> {
+  const { text } = step;
+  const quoted = extractQuoted(text);
+
+  if (text === 'the "@draki/dnd" compiler plugin is unregistered') {
+    unregisterCompilerPlugin("@draki/dnd");
+    clearCompilerPluginCache();
+  } else if (text === 'the "@draki/dnd" compiler plugin is registered') {
+    registerDndPlugin();
+  } else if (
+    text === "a TSX page containing <DndContext>, <Draggable>, and <Droppable> is evaluated into IR" ||
+    text === "a TSX page with <DndContext>, <Draggable>, <DragHandle>, <Droppable>, and <DragOverlay> is lowered"
+  ) {
+    world.doc = evaluateBasicDndDoc();
+  } else if (text === "Iced code generation is attempted without the plugin") {
+    try {
+      generateAppRouterRs(buildSinglePageTree(world.doc!), "/tmp/out");
+      world.caughtError = undefined;
+    } catch (err) {
+      world.caughtError = err;
+    }
+  } else if (text === "GPUI code generation is attempted without the plugin") {
+    try {
+      generateGpuiAppRs(buildSinglePageTree(world.doc!), "/tmp/out");
+      world.caughtError = undefined;
+    } catch (err) {
+      world.caughtError = err;
+    }
+  } else if (
+    text.startsWith("code generation fails with StaticEvalError mentioning ") ||
+    text.startsWith("evaluation fails with StaticEvalError mentioning ")
+  ) {
+    assert.ok(
+      world.caughtError instanceof StaticEvalError,
+      `Expected StaticEvalError, got: ${String(world.caughtError)}`,
+    );
+    const expectedSubstr = quoted[0]!;
+    assert.ok(
+      world.caughtError.message.includes(expectedSubstr),
+      `Expected StaticEvalError message to include "${expectedSubstr}", got: "${world.caughtError.message}"`,
+    );
+    if (quoted[1]) {
+      assert.equal(world.caughtError.tag, quoted[1]);
+    }
+    if (quoted[2]) {
+      assert.equal(world.caughtError.prop, quoted[2]);
+    }
+  } else if (text.startsWith("the IR root tag should be ")) {
+    assert.equal(world.doc?.root.tag, quoted[0]);
+  } else if (text.startsWith("the IR XML snapshot should contain ")) {
+    const xml = renderIrToXml(world.doc!.root);
+    for (const needle of quoted) {
+      assert.ok(xml.includes(needle), `Expected XML to include "${needle}", got:\n${xml}`);
+    }
+  } else if (
+    text === "Iced code generation runs on the IR" ||
+    text === "Iced code generation runs on the Kanban page" ||
+    text === "Iced code generation runs on the pure-TSX page"
+  ) {
+    world.generatedRust = formatRustCode(
+      generateAppRouterRs(buildSinglePageTree(world.doc!, world.contract), "/tmp/out"),
+    );
+  } else if (
+    text === "GPUI code generation runs on the IR" ||
+    text === "GPUI code generation runs on the Kanban page" ||
+    text === "GPUI code generation runs on the pure-TSX page"
+  ) {
+    world.generatedRust = formatRustCode(
+      generateGpuiAppRs(buildSinglePageTree(world.doc!, world.contract), "/tmp/out"),
+    );
+  } else if (text === "the generated Rust passes rustfmt syntax verification") {
+    assert.ok(world.generatedRust && world.generatedRust.length > 0);
+    assertValidRustSyntax(world.generatedRust);
+  } else if (text.startsWith("the generated Rust contains ")) {
+    assert.ok(
+      world.generatedRust?.includes(quoted[0]!),
+      `Expected generated Rust to contain "${quoted[0]!}"`,
+    );
+  } else if (text === 'a temporary Draki project with "@draki/dnd" linked in node_modules') {
+    world.tempDir = await mkdtemp(join(tmpdir(), "draki-dnd-bdd-"));
+    await mkdir(join(world.tempDir, "node_modules", "@draki"), { recursive: true });
+    await symlink(
+      join(__dirname, ".."),
+      join(world.tempDir, "node_modules", "@draki", "dnd"),
+      "dir",
+    );
+    await writeFile(
+      join(world.tempDir, "package.json"),
+      JSON.stringify({
+        name: "tmp-dnd-app",
+        dependencies: { "@draki/core": "0.1.0", "@draki/dnd": "0.1.0" },
+      }),
+      "utf8",
+    );
+  } else if (text === "prepareCompilerPluginsForProject runs for that project") {
+    await prepareCompilerPluginsForProject(world.tempDir!);
+  } else if (text.endsWith(" is registered in the active compiler plugins")) {
+    const names = getCompilerPlugins().map((p) => p.name);
+    assert.ok(names.includes(quoted[0]!), `Expected ${quoted[0]} in ${names.join(", ")}`);
+  } else if (text.startsWith("the invalid primitive case ")) {
+    try {
+      triggerInvalidCase(quoted[0]!);
+      world.caughtError = undefined;
+    } catch (err) {
+      world.caughtError = err;
+    }
+  } else if (text.startsWith("a static item list ")) {
+    world.originalList = quoted[0]!.split(",");
+  } else if (text.startsWith("arrayMove moves index ")) {
+    const m = text.match(/index (-?\d+) to index (-?\d+)/);
+    assert.ok(m);
+    world.reorderedList = arrayMove(world.originalList!, Number(m[1]), Number(m[2]));
+  } else if (text.startsWith("the reordered list should be ")) {
+    assert.equal(world.reorderedList!.join(","), quoted[0]);
+  } else if (text.startsWith("the original list should remain ")) {
+    assert.equal(world.originalList!.join(","), quoted[0]);
+  } else if (text === "a dual-engine sortable Kanban TSX page using #[draki_actions] and useUiState") {
+    const res = evaluateKanbanDoc();
+    world.doc = res.doc;
+    world.contract = res.contract;
+  } else if (
+    text ===
+    "a pure-TSX DnD page using string, bool, and numeric useUiState setters, delay sensor, and batch()"
+  ) {
+    world.doc = evaluatePureTsxDndDoc();
+    world.contract = undefined;
+  } else if (text === 'the "@draki/dnd" package.json manifest is inspected') {
+    const pkgPath = join(__dirname, "..", "package.json");
+    world.manifest = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
+  } else if (text.startsWith("draki.compilerPlugin should be ")) {
+    const draki = world.manifest!.draki as Record<string, unknown>;
+    assert.equal(draki.compilerPlugin, quoted[0]);
+  } else if (text.startsWith("draki.crates should include ")) {
+    const draki = world.manifest!.draki as { crates: Record<string, unknown> };
+    assert.ok(quoted[0]! in draki.crates);
+  } else if (text.startsWith("draki.engineCrates.")) {
+    const m = text.match(/^draki\.engineCrates\.(\w+) should enable feature "([^"]+)" on "([^"]+)"$/);
+    assert.ok(m);
+    const [, engine, feature, crate] = m;
+    const draki = world.manifest!.draki as {
+      engineCrates: Record<string, Record<string, { features?: string[] }>>;
+    };
+    const features = draki.engineCrates[engine!]?.[crate!]?.features ?? [];
+    assert.ok(features.includes(feature!));
+  } else {
+    throw new Error(`Unmatched TypeScript BDD step on line ${step.line}: ${text}`);
+  }
+}
+
+async function cleanupWorld(world: BddWorld): Promise<void> {
+  clearCompilerPlugins();
+  for (const plugin of world.savedPlugins) {
+    registerCompilerPlugin(plugin);
+  }
+  clearCompilerPluginCache();
+  if (world.tempDir) {
+    await rm(world.tempDir, { recursive: true, force: true });
+  }
+}
+
+defineFeatureSuite(
+  join(__dirname, "features", "compiler_extension_and_primitives.feature"),
+  () => ({ savedPlugins: getCompilerPlugins() }),
+  executeStep,
+  cleanupWorld,
+);
+
+defineFeatureSuite(
+  join(__dirname, "features", "dual_engine_codegen.feature"),
+  () => ({ savedPlugins: getCompilerPlugins() }),
+  executeStep,
+  cleanupWorld,
+);

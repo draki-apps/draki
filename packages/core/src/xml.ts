@@ -147,6 +147,12 @@ function formatAttrValue(val: IrValue): string | null {
       return `cols=${val.columns.length}`;
     case "pane_grid_spec":
       return `panes=${val.panes.length}`;
+    case "chart_spec":
+      return `${val.chart_type}(series=${val.series.length})`;
+    case "lottie_asset":
+      return `lottie/${val.asset_id}`;
+    case "plugin_data":
+      return `${val.plugin}:${val.type}`;
     case "node":
       return null;
   }

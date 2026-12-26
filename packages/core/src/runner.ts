@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildProject, loadDrakiConfig } from "./config.ts";
 import { evaluatePageFile } from "./eval.ts";
 import { tryPrepareMdxFile, tryPrepareMdxProject } from "./mdx_hook.ts";
+import { prepareCompilerPluginsForProject } from "./plugin_loader.ts";
 import { findNearestProjectDir, prepareStylePluginForProject } from "./style/loader.ts";
 import {
   StaticEvalError,
@@ -390,6 +391,7 @@ async function runEval(rest: string[]): Promise<void> {
     await tryPrepareMdxProject(projectDir);
   }
   await prepareStylePluginForProject(projectDir);
+  await prepareCompilerPluginsForProject(projectDir);
 
   const doc = await evaluatePageFile({ entry, kind });
   console.log(xml ? renderIrToXml(doc.root) : JSON.stringify(doc, null, 2));

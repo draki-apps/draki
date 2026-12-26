@@ -7,6 +7,14 @@ export const DRAKI_FRAGMENT_SYMBOL = Symbol.for("draki.fragment");
 
 export type PrimitiveTag = string;
 
+export interface PrimitiveLowerContext {
+  readonly tag: string;
+  lowerValue(rawKey: string, value: unknown): import("./ir.ts").IrValue;
+  lowerEventHandler(rawKey: string, value: unknown): import("./ir.ts").IrValue;
+  lowerBool(rawKey: string, value: unknown): import("./ir.ts").IrValue;
+  lowerChildNode(raw: unknown): import("./ir.ts").IrNode;
+}
+
 export interface PrimitiveSpec {
   tag: string;
   /** Canonical IR props allowed on this primitive (from semantic props or CSS Attribute Transform). */
@@ -21,6 +29,15 @@ export interface PrimitiveSpec {
   allowWidgetChild?: boolean;
   /** Which canonical alignment prop `items-*` / `align-items` maps to on this primitive (default: "align_x"). */
   crossAxisProp?: "align_x" | "align_y";
+  /**
+   * Optional compile-time prop lowerer for compiler-extension primitives (e.g. external plugins).
+   * Populates `props` directly and returns the set of raw prop keys consumed.
+   */
+  lowerProps?: (
+    rawProps: Record<string, unknown>,
+    props: Record<string, import("./ir.ts").IrValue>,
+    ctx: PrimitiveLowerContext,
+  ) => ReadonlySet<string> | void;
 }
 
 export type FontWeight =

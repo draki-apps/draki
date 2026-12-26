@@ -1,4 +1,4 @@
-import { StaticEvalError, type IrNode } from "@draki/core";
+import { StaticEvalError, resolvePluginNodeEmitter, type IrNode } from "@draki/core";
 import { emitChart } from "./chart_emit.ts";
 import { emitButton, emitLink } from "./emit/button.ts";
 import { emitContainer } from "./emit/container.ts";
@@ -15,6 +15,7 @@ import {
 } from "./emit/context.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
 import { emitTextChildren } from "./emit/messages.ts";
+import { createIcedEmitHelpers } from "./emit/plugin_helpers.ts";
 import { assertIdent, readString } from "./emit/primitives.ts";
 import { emitRichText } from "./emit/rich_text.ts";
 import {
@@ -120,12 +121,22 @@ export function emitNode(node: IrNode, ctx: EmitViewContext): string {
       expr = assertIdent(slotName, "slot name");
       break;
     }
-    default:
+    default: {
+      const pluginExpr = resolvePluginNodeEmitter(
+        "iced",
+        node,
+        createIcedEmitHelpers(ctx, emitNode),
+      );
+      if (pluginExpr !== undefined) {
+        expr = pluginExpr;
+        break;
+      }
       throw new StaticEvalError(
         `Primitive <${node.tag}> is not supported by @draki/iced-core. ` +
-          `Use standard widgets from "@draki/core" or Iced-specific widgets from "@draki/iced-core".`,
+          `Use standard widgets from "@draki/core", Iced widgets from "@draki/iced-core", or install a Draki compiler plugin.`,
         { tag: node.tag },
       );
+    }
   }
 
   if (node.props.animate?.kind === "string" && node.props.animate.value === "bounce") {

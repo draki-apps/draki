@@ -1,0 +1,161 @@
+import type { EngineEmitHelpers, IrNode } from "@draki/core";
+import type { DndSortingStrategyName, DragDataInput } from "./config.ts";
+import {
+  dndEventRustType,
+  emitAutoScrollRust,
+  emitCollisionRust,
+  emitDragDataRust,
+  emitModifiersRust,
+  emitSensorsRust,
+  emitSortingStrategyRust,
+  formatRustFloat,
+  readPluginData,
+  resolveDndEventPayloadExpr,
+  type CompiledContextConfig,
+  type DndEventKind,
+} from "./emit_shared.ts";
+
+const NS = "draki_plugin_dnd::gpui";
+
+function emitGpuiCallback(
+  node: IrNode,
+  propKey: string,
+  propName: string,
+  kind: DndEventKind,
+  helpers: EngineEmitHelpers,
+): string | undefined {
+  const val = node.props[propKey];
+  if (!val) return undefined;
+  const payloadExpr = resolveDndEventPayloadExpr(val, kind, helpers);
+  return helpers.emitEventCallback({
+    val,
+    tag: node.tag,
+    propName,
+    eventParam: "__dnd_ev",
+    eventType: dndEventRustType(kind),
+    payloadExpr,
+  });
+}
+
+export function emitGpuiDndNode(
+  node: IrNode,
+  helpers: EngineEmitHelpers,
+): string | undefined {
+  switch (node.tag) {
+    case "DndContext": {
+      const staticId = node.props.id?.kind === "string" ? node.props.id.value : undefined;
+      const elId = helpers.allocElementId("dnd_ctx", staticId, node.debug?.id);
+      const ctxIdExpr = helpers.emitOwnedStringExpr(node.props.id, `"default"`);
+      const child = helpers.emitSingleChild(node.children, "DndContext");
+      let expr = `${NS}::DndContext::new(${elId}, ${ctxIdExpr}, ${child})`;
+
+      const cfg = readPluginData<CompiledContextConfig>(
+        node,
+        "dnd_config",
+        "dnd_context_config",
+      );
+      if (cfg) {
+        if (cfg.sensors) expr += `.sensors(${emitSensorsRust(cfg.sensors)})`;
+        if (cfg.collision) expr += `.collision(${emitCollisionRust(cfg.collision)})`;
+        if (cfg.modifiers.length > 0) expr += `.modifiers(${emitModifiersRust(cfg.modifiers)})`;
+        if (cfg.autoScroll) expr += `.auto_scroll(${emitAutoScrollRust(cfg.autoScroll)})`;
+      }
+
+      const events: Array<[string, string, string, DndEventKind]> = [
+        ["on_drag_start", "onDragStart", "on_drag_start", "start"],
+        ["on_drag_move", "onDragMove", "on_drag_move", "move"],
+        ["on_drag_over", "onDragOver", "on_drag_over", "over"],
+        ["on_drag_end", "onDragEnd", "on_drag_end", "end"],
+        ["on_drag_cancel", "onDragCancel", "on_drag_cancel", "cancel"],
+      ];
+      for (const [propKey, propName, method, kind] of events) {
+        const cb = emitGpuiCallback(node, propKey, propName, kind, helpers);
+        if (cb) expr += `.${method}(${cb})`;
+      }
+      return `${expr}.into_any_element()`;
+    }
+
+    case "Draggable": {
+      const idExpr = helpers.emitOwnedStringExpr(node.props.id);
+      const child = helpers.emitSingleChild(node.children, "Draggable");
+      let expr = `${NS}::Draggable::new(${idExpr}, ${child})`;
+      if (node.props.disabled) {
+        expr += `.disabled(${helpers.emitBoolExpr(node.props.disabled)})`;
+      }
+      if (node.props.handle_only?.kind === "boolean") {
+        expr += `.handle_only(${node.props.handle_only.value})`;
+      }
+      if (node.props.dragging_opacity?.kind === "number") {
+        expr += `.dragging_opacity(${formatRustFloat(node.props.dragging_opacity.value)})`;
+      }
+      const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
+      if (data) expr += `.data(${emitDragDataRust(data)})`;
+      return `${expr}.into_any_element()`;
+    }
+
+    case "DragHandle": {
+      const child = helpers.emitSingleChild(node.children, "DragHandle");
+      let expr = `${NS}::DragHandle::new(${child})`;
+      if (node.props.disabled) {
+        expr += `.disabled(${helpers.emitBoolExpr(node.props.disabled)})`;
+      }
+      return `${expr}.into_any_element()`;
+    }
+
+    case "Droppable": {
+      const idExpr = helpers.emitOwnedStringExpr(node.props.id);
+      const child = helpers.emitSingleChild(node.children, "Droppable");
+      let expr = `${NS}::Droppable::new(${idExpr}, ${child})`;
+      if (node.props.disabled) {
+        expr += `.disabled(${helpers.emitBoolExpr(node.props.disabled)})`;
+      }
+      if (node.props.accepts) {
+        expr += `.accepts(${helpers.emitStringListExpr(node.props.accepts)})`;
+      }
+      const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
+      if (data) expr += `.data(${emitDragDataRust(data)})`;
+      const onDrop = emitGpuiCallback(node, "on_drop", "onDrop", "drop", helpers);
+      if (onDrop) expr += `.on_drop(${onDrop})`;
+      return `${expr}.into_any_element()`;
+    }
+
+    case "SortableContext": {
+      const idExpr = helpers.emitOwnedStringExpr(node.props.id, `"sortable"`);
+      const itemsExpr = helpers.emitStringListExpr(node.props.items);
+      const child = helpers.emitSingleChild(node.children, "SortableContext");
+      let expr = `${NS}::SortableContext::new(${idExpr}, ${itemsExpr}, ${child})`;
+      const strategy = readPluginData<DndSortingStrategyName>(
+        node,
+        "dnd_strategy",
+        "sorting_strategy",
+      );
+      if (strategy) expr += `.strategy(${emitSortingStrategyRust(strategy)})`;
+      return `${expr}.into_any_element()`;
+    }
+
+    case "SortableItem": {
+      const idExpr = helpers.emitOwnedStringExpr(node.props.id);
+      const child = helpers.emitSingleChild(node.children, "SortableItem");
+      const disabledExpr = node.props.disabled
+        ? helpers.emitBoolExpr(node.props.disabled)
+        : "false";
+      const handleOnly =
+        node.props.handle_only?.kind === "boolean" ? node.props.handle_only.value : false;
+      const opacity =
+        node.props.dragging_opacity?.kind === "number"
+          ? formatRustFloat(node.props.dragging_opacity.value)
+          : "0.35_f32";
+      const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
+      const dataExpr = data ? emitDragDataRust(data) : "draki_plugin_dnd::DragData::default()";
+      return `${NS}::SortableItem::with_options(${idExpr}, ${disabledExpr}, ${handleOnly}, ${opacity}, ${dataExpr}, ${child}).into_any_element()`;
+    }
+
+    case "DragOverlay": {
+      const child = helpers.emitSingleChild(node.children, "DragOverlay");
+      return `${NS}::DragOverlay::new(${child}).into_any_element()`;
+    }
+
+    default:
+      return undefined;
+  }
+}

@@ -338,6 +338,19 @@ importers:
         specifier: ^5.9.3
         version: 5.9.3
 
+  packages/dnd:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@draki/gpui-core':
+        specifier: workspace:*
+        version: link:../gpui-core
+      '@draki/iced-core':
+        specifier: workspace:*
+        version: link:../iced-core
+
   packages/gpui-core:
     dependencies:
       '@draki/core':
