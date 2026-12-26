@@ -39,6 +39,7 @@ pub fn pose_to_transform(
 pub struct DrakiMotionState {
     controller: MotionController,
     last_tick: Option<iced::time::Instant>,
+    pending_retarget: bool,
 }
 
 impl DrakiMotionState {
@@ -46,6 +47,7 @@ impl DrakiMotionState {
         Self {
             controller: MotionController::new(config, active_when),
             last_tick: None,
+            pending_retarget: false,
         }
     }
 
@@ -131,11 +133,11 @@ fn wrap_child_layout(
     let cs = child_node.size();
     let final_w = pose
         .width
-        .map(|w| w.max(0.0))
+        .map(|w| w.max(0.0).min(max.width))
         .unwrap_or_else(|| cs.width.min(max.width));
     let final_h = pose
         .height
-        .map(|h| h.max(0.0))
+        .map(|h| h.max(0.0).min(max.height))
         .unwrap_or_else(|| cs.height.min(max.height));
 
     // Always wrap `child_node` in a dedicated parent `Node` so `operate`, `update`, `draw`,
@@ -195,7 +197,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         limits: &iced::advanced::layout::Limits,
     ) -> iced::advanced::layout::Node {
         let state = tree.state.downcast_mut::<DrakiMotionState>();
-        state.controller.set_active_when(self.config, self.active_when);
+        if state.controller.set_active_when(self.config, self.active_when) {
+            state.pending_retarget = true;
+        }
         if !state.controller.is_mounted(self.config) {
             return iced::advanced::layout::Node::new(iced::Size::ZERO);
         }
@@ -291,7 +295,8 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             }
         }
 
-        let when_changed = state.controller.set_active_when(self.config, self.active_when);
+        let when_changed = state.controller.set_active_when(self.config, self.active_when)
+            || std::mem::take(&mut state.pending_retarget);
         let (redraw_when, relayout_when) = state.sync_retarget(when_changed, self.config, now);
         if redraw_when {
             shell.request_redraw();
@@ -310,7 +315,7 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
                     shell.request_redraw();
                 }
             }
-            iced::Event::Mouse(mouse_event) if state.controller.is_interactive() => {
+            iced::Event::Mouse(mouse_event) if state.controller.is_interactive(self.config) => {
                 let mut changed = false;
                 match mouse_event {
                     iced::mouse::Event::CursorMoved { .. } => {
@@ -342,9 +347,26 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             _ => {}
         }
 
-        if !state.controller.is_mounted(self.config) || !state.controller.is_interactive() {
+        if !state.controller.is_mounted(self.config) {
             return;
         }
+
+        let interactive = state.controller.is_interactive(self.config);
+        // Block user input while exiting/hidden, but always forward frame ticks and window
+        // lifecycle events to mounted children so nested `<Motion>` animations never stall.
+        if !interactive
+            && matches!(
+                event,
+                iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_)
+            )
+        {
+            return;
+        }
+        let child_cursor = if interactive {
+            cursor
+        } else {
+            iced::mouse::Cursor::Unavailable
+        };
 
         let pose = state.controller.current_pose();
         let flip = state.controller.layout_delta();
@@ -360,7 +382,7 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
                 &mut tree.children[0],
                 event,
                 child_layout,
-                cursor,
+                child_cursor,
                 renderer,
                 clipboard,
                 shell,
@@ -373,7 +395,7 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
                 &mut tree.children[0],
                 event,
                 child_layout,
-                cursor * inv,
+                child_cursor * inv,
                 renderer,
                 clipboard,
                 shell,
@@ -391,7 +413,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         renderer: &iced::Renderer,
     ) -> iced::mouse::Interaction {
         let state = tree.state.downcast_ref::<DrakiMotionState>();
-        if !state.controller.is_mounted(self.config) || !state.controller.is_interactive() {
+        if !state.controller.is_mounted(self.config)
+            || !state.controller.is_interactive(self.config)
+        {
             return iced::mouse::Interaction::None;
         }
         let bounds = layout.bounds();
@@ -499,7 +523,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'a, Message, iced::Theme, iced::Renderer>> {
         let state = tree.state.downcast_ref::<DrakiMotionState>();
-        if !state.controller.is_mounted(self.config) || !state.controller.is_interactive() {
+        if !state.controller.is_mounted(self.config)
+            || !state.controller.is_interactive(self.config)
+        {
             return None;
         }
         let pose = state.controller.current_pose();
@@ -766,5 +792,330 @@ mod tests {
         assert_eq!(animated.size(), iced::Size::new(48.0, 300.0));
         assert_eq!(animated.children().len(), 1);
         assert_eq!(animated.children()[0].size(), iced::Size::new(224.0, 400.0));
+
+        // Animated dimensions clamp to finite parent limits so narrow windows never overflow.
+        let narrow_limits = iced::advanced::layout::Limits::new(
+            iced::Size::ZERO,
+            iced::Size::new(100.0, 120.0),
+        );
+        let inner_wide = iced::advanced::layout::Node::new(iced::Size::new(280.0, 400.0));
+        let clamped_animated = wrap_child_layout(
+            inner_wide,
+            MotionPose {
+                width: Some(280.0),
+                height: Some(300.0),
+                ..MotionPose::IDENTITY
+            },
+            &narrow_limits,
+        );
+        assert_eq!(clamped_animated.size(), iced::Size::new(100.0, 120.0));
+        assert_eq!(clamped_animated.children().len(), 1);
+        assert_eq!(
+            clamped_animated.children()[0].size(),
+            iced::Size::new(280.0, 400.0)
+        );
+
+        // Negative animated dimensions clamp cleanly to zero while preserving child depth.
+        let neg_inner = iced::advanced::layout::Node::new(iced::Size::new(48.0, 48.0));
+        let clamped_neg = wrap_child_layout(
+            neg_inner,
+            MotionPose {
+                width: Some(-10.0),
+                height: Some(-5.0),
+                ..MotionPose::IDENTITY
+            },
+            &limits,
+        );
+        assert_eq!(clamped_neg.size(), iced::Size::ZERO);
+        assert_eq!(clamped_neg.children().len(), 1);
+    }
+
+    #[test]
+    fn nested_motion_inside_collapsed_visible_collapsible_receives_redraws_and_clicks_while_exiting_blocks_clicks()
+    {
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Layout, Shell};
+
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+
+        let outer_cfg = MotionConfig {
+            initial: MotionPose {
+                width: Some(48.0),
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                width: Some(224.0),
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            exit: Some(MotionPose {
+                width: Some(48.0),
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            }),
+            driver: TransitionDriver::Spring(SpringParams::SIDEBAR),
+            clip: true,
+            unmount_on_exit: false,
+            ..MotionConfig::default()
+        };
+        let inner_cfg = MotionConfig {
+            initial: MotionPose {
+                x: -48.0,
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose::IDENTITY,
+            exit: Some(MotionPose {
+                x: -48.0,
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            }),
+            driver: TransitionDriver::Tween {
+                duration: 0.1,
+                curve: &LINEAR_CURVE,
+            },
+            unmount_on_exit: true,
+            ..MotionConfig::default()
+        };
+
+        let make_tree = |outer_open: bool, inner_open: bool| -> iced::Element<'static, &'static str> {
+            let btn = iced::widget::button(iced::widget::Space::new().width(32).height(32))
+                .on_press("clicked");
+            let inner = DrakiMotion::new(btn, inner_cfg, inner_open);
+            DrakiMotion::new(inner, outer_cfg, outer_open).into()
+        };
+
+        let viewport = iced::Rectangle::with_size(iced::Size::new(400.0, 400.0));
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size());
+        let mut clipboard = iced::advanced::clipboard::Null;
+        let t0 = iced::time::Instant::now();
+
+        // Outer collapsible starts closed (48px visible rail); inner motion starts active (when=true).
+        let mut el = make_tree(false, true);
+        let mut tree = Tree::new(&el);
+        let mut node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(node.bounds().width, 48.0);
+
+        // Redraw ticks must reach the nested motion so it animates from x=-48,opacity=0 to x=0,opacity=1.
+        let mut msgs = Vec::new();
+        for i in 0..=10 {
+            let ev = iced::Event::Window(iced::window::Event::RedrawRequested(
+                t0 + Duration::from_millis(i * 16),
+            ));
+            let mut shell = Shell::new(&mut msgs);
+            el.as_widget_mut().update(
+                &mut tree,
+                &ev,
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+            if shell.is_layout_invalid() {
+                node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            }
+        }
+        let inner_state = tree.children[0].state.downcast_ref::<DrakiMotionState>();
+        assert!(inner_state.controller.current_pose().approx_eq(MotionPose::IDENTITY));
+
+        // Pointer hover & click inside the collapsed 48px visible rail must reach the button.
+        let pt = iced::Point::new(16.0, 16.0);
+        assert_eq!(
+            el.as_widget().mouse_interaction(
+                &tree,
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(pt),
+                &viewport,
+                &renderer,
+            ),
+            iced::mouse::Interaction::Pointer
+        );
+        for ev in [
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+        ] {
+            let mut shell = Shell::new(&mut msgs);
+            el.as_widget_mut().update(
+                &mut tree,
+                &ev,
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(pt),
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+        }
+        assert_eq!(msgs, vec!["clicked"]);
+
+        // Now begin exiting the dismissing inner motion: layout() flips `when` and sets `pending_retarget`,
+        // so update() must request redraw + relayout, block pointer clicks, AND still advance exit frames.
+        msgs.clear();
+        let mut el_exit = make_tree(false, false);
+        tree.diff(el_exit.as_widget());
+        node = el_exit.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+        // Anchor `t_exit` BEFORE the mouse event so `t_exit <= Instant::now()`, making the first
+        // `RedrawRequested(t_exit)` deterministically evaluate `dt = 0.0` and re-anchor `last_tick`.
+        let t_exit = iced::time::Instant::now();
+        let mut click_shell = Shell::new(&mut msgs);
+        for ev in [
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+        ] {
+            el_exit.as_widget_mut().update(
+                &mut tree,
+                &ev,
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(pt),
+                &renderer,
+                &mut clipboard,
+                &mut click_shell,
+                &viewport,
+            );
+        }
+        assert_eq!(
+            click_shell.redraw_request(),
+            iced::window::RedrawRequest::NextFrame,
+            "pending_retarget from layout() must request a redraw"
+        );
+        assert!(
+            click_shell.is_layout_invalid(),
+            "pending_retarget from layout() must trigger relayout"
+        );
+        drop(click_shell);
+        assert!(msgs.is_empty(), "exiting dismissing motion must block clicks");
+        assert_eq!(
+            el_exit.as_widget().mouse_interaction(
+                &tree,
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(pt),
+                &viewport,
+                &renderer,
+            ),
+            iced::mouse::Interaction::None
+        );
+
+        // Frame 0 anchors the synthetic clock; 50ms is mid-exit (still mounted); 150ms unmounts.
+        for (step_ms, expect_mounted) in [(0, true), (50, true), (150, false)] {
+            let ev = iced::Event::Window(iced::window::Event::RedrawRequested(
+                t_exit + Duration::from_millis(step_ms),
+            ));
+            let mut shell = Shell::new(&mut msgs);
+            el_exit.as_widget_mut().update(
+                &mut tree,
+                &ev,
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+            let st = tree.children[0].state.downcast_ref::<DrakiMotionState>();
+            assert_eq!(
+                st.controller.is_mounted(inner_cfg),
+                expect_mounted,
+                "unexpected mount state at exit t={step_ms}ms"
+            );
+            if !expect_mounted {
+                assert!(shell.is_layout_invalid(), "unmount must invalidate layout");
+            }
+        }
+
+        // Non-interactive (hidden/non-unmounting) parent must still forward RedrawRequested
+        // to mounted nested `<Motion>` children while blocking pointer events & interaction.
+        let hidden_parent_cfg = MotionConfig {
+            initial: MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose::IDENTITY,
+            driver: TransitionDriver::Tween {
+                duration: 0.2,
+                curve: &LINEAR_CURVE,
+            },
+            unmount_on_exit: false,
+            ..MotionConfig::default()
+        };
+        let nested_btn = iced::widget::button(iced::widget::Space::new().width(32).height(32))
+            .on_press("blocked");
+        let mut hidden_tree_el: iced::Element<'static, &'static str> = DrakiMotion::new(
+            DrakiMotion::new(nested_btn, inner_cfg, true),
+            hidden_parent_cfg,
+            false,
+        )
+        .into();
+        let mut hidden_tree = Tree::new(&hidden_tree_el);
+        let hidden_node = hidden_tree_el
+            .as_widget_mut()
+            .layout(&mut hidden_tree, &renderer, &limits);
+        assert!(!hidden_tree
+            .state
+            .downcast_ref::<DrakiMotionState>()
+            .controller
+            .is_interactive(hidden_parent_cfg));
+
+        let mut blocked_msgs = Vec::new();
+        for i in 0..=10 {
+            let ev = iced::Event::Window(iced::window::Event::RedrawRequested(
+                t0 + Duration::from_millis(i * 16),
+            ));
+            let mut shell = Shell::new(&mut blocked_msgs);
+            hidden_tree_el.as_widget_mut().update(
+                &mut hidden_tree,
+                &ev,
+                Layout::new(&hidden_node),
+                iced::mouse::Cursor::Available(pt),
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+        }
+        assert!(hidden_tree.children[0]
+            .state
+            .downcast_ref::<DrakiMotionState>()
+            .controller
+            .current_pose()
+            .approx_eq(MotionPose::IDENTITY));
+
+        for ev in [
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+        ] {
+            let mut shell = Shell::new(&mut blocked_msgs);
+            hidden_tree_el.as_widget_mut().update(
+                &mut hidden_tree,
+                &ev,
+                Layout::new(&hidden_node),
+                iced::mouse::Cursor::Available(pt),
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+        }
+        assert!(blocked_msgs.is_empty());
+        assert_eq!(
+            hidden_tree_el.as_widget().mouse_interaction(
+                &hidden_tree,
+                Layout::new(&hidden_node),
+                iced::mouse::Cursor::Available(pt),
+                &viewport,
+                &renderer,
+            ),
+            iced::mouse::Interaction::None
+        );
     }
 }

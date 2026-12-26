@@ -152,7 +152,7 @@ impl Element for DrakiMotion {
                 st.controller.current_pose(),
                 st.controller.layout_delta(),
                 st.controller.is_mounted(config),
-                st.controller.is_interactive(),
+                st.controller.is_interactive(config),
                 running || st.controller.is_animating(),
             )
         };
@@ -169,12 +169,14 @@ impl Element for DrakiMotion {
                 box_el = box_el.overflow_hidden();
             }
             if let Some(w) = pose.width {
-                box_el = box_el.w(px(w.max(0.0))).flex_shrink_0();
+                let clamped = px(w.max(0.0));
+                box_el = box_el.w(clamped).min_w(clamped).flex_shrink_0();
             } else if self.fill_width {
                 box_el = box_el.w_full();
             }
             if let Some(h) = pose.height {
-                box_el = box_el.h(px(h.max(0.0))).flex_shrink_0();
+                let clamped = px(h.max(0.0));
+                box_el = box_el.h(clamped).min_h(clamped).flex_shrink_0();
             } else if self.fill_height {
                 box_el = box_el.h_full();
             }

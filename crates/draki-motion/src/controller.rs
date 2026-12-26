@@ -216,10 +216,21 @@ impl MotionController {
         !(config.unmount_on_exit && self.phase == MotionPhase::Exited)
     }
 
-    /// Returns `false` while exiting or exited so closing panels/modals do not capture pointer hits.
+    /// Returns `false` when unmounted, or while a dismissing/hidden motion (`unmount_on_exit`
+    /// or a collapsed/invisible `inactive_pose`) is exiting or exited so closing panels/modals
+    /// do not capture pointer hits. Persistent collapsed states (e.g., a 48px icon rail with
+    /// `unmount_on_exit = false` and visible `inactive_pose`) remain interactive.
     #[inline]
-    pub fn is_interactive(&self) -> bool {
-        !matches!(self.phase, MotionPhase::Exiting | MotionPhase::Exited)
+    pub fn is_interactive(&self, config: MotionConfig) -> bool {
+        if !self.is_mounted(config) {
+            return false;
+        }
+        if matches!(self.phase, MotionPhase::Exiting | MotionPhase::Exited)
+            && (config.unmount_on_exit || config.inactive_pose().is_collapsed_or_hidden())
+        {
+            return false;
+        }
+        true
     }
 
     /// Returns the active FLIP layout inverse transform delta.
@@ -251,7 +262,7 @@ impl MotionController {
 
     /// Updates pointer hover state; returns `true` if target changed and redraw is needed.
     pub fn set_hovered(&mut self, config: MotionConfig, hovered: bool) -> bool {
-        if !self.is_interactive() && hovered {
+        if !self.is_interactive(config) && hovered {
             return false;
         }
         if self.hovered == hovered {
@@ -266,7 +277,7 @@ impl MotionController {
 
     /// Updates pointer press state; returns `true` if target changed and redraw is needed.
     pub fn set_pressed(&mut self, config: MotionConfig, pressed: bool) -> bool {
-        if !self.is_interactive() && pressed {
+        if !self.is_interactive(config) && pressed {
             return false;
         }
         if self.pressed == pressed {
@@ -683,14 +694,14 @@ mod tests {
 
         let mut ctrl = MotionController::new(cfg, true);
         assert!(ctrl.is_mounted(cfg));
-        assert!(ctrl.is_interactive());
+        assert!(ctrl.is_interactive(cfg));
         ctrl.tick(cfg, 0.25);
         assert_eq!(ctrl.phase(), MotionPhase::Active);
 
         // Begin exit -> still mounted for exit animation, but pointer inputs are rejected immediately.
         assert!(ctrl.set_active_when(cfg, false));
         assert!(ctrl.is_mounted(cfg));
-        assert!(!ctrl.is_interactive());
+        assert!(!ctrl.is_interactive(cfg));
         assert!(!ctrl.set_hovered(cfg, true));
         assert!(!ctrl.set_pressed(cfg, true));
         assert_eq!(ctrl.phase(), MotionPhase::Exiting);
@@ -702,7 +713,37 @@ mod tests {
         ctrl.tick(cfg, 0.15);
         assert_eq!(ctrl.phase(), MotionPhase::Exited);
         assert!(!ctrl.is_mounted(cfg));
+        assert!(!ctrl.is_interactive(cfg));
         assert!(!ctrl.set_hovered(cfg, true));
+        assert!(!ctrl.set_pressed(cfg, true));
+
+        // Reopening must enter toward `animate`, proving rejected hover/press did not poison pointer state.
+        assert!(ctrl.set_active_when(cfg, true));
+        assert_eq!(ctrl.phase(), MotionPhase::Entering);
+        assert!(!ctrl.tick(cfg, 0.25));
+        assert_eq!(ctrl.phase(), MotionPhase::Active);
+        assert!(ctrl.current_pose().approx_eq(cfg.animate));
+
+        // Isolate `unmount_on_exit` from `is_collapsed_or_hidden()`: a visible slide-out exit must
+        // still block interaction during `Exiting`.
+        let visible_exit_cfg = MotionConfig {
+            initial: MotionPose::transform(-200.0, 0.0, 1.0),
+            animate: MotionPose::IDENTITY,
+            exit: Some(MotionPose::transform(-200.0, 0.0, 1.0)),
+            driver: TransitionDriver::Tween {
+                duration: 0.2,
+                curve: &LINEAR_CURVE,
+            },
+            unmount_on_exit: true,
+            ..MotionConfig::default()
+        };
+        assert!(!visible_exit_cfg.inactive_pose().is_collapsed_or_hidden());
+        let mut slide = MotionController::new(visible_exit_cfg, true);
+        assert!(!slide.tick(visible_exit_cfg, 0.25));
+        assert!(slide.set_active_when(visible_exit_cfg, false));
+        assert_eq!(slide.phase(), MotionPhase::Exiting);
+        assert!(slide.is_mounted(visible_exit_cfg));
+        assert!(!slide.is_interactive(visible_exit_cfg));
     }
 
     #[test]
@@ -768,5 +809,106 @@ mod tests {
         draki_runtime::anim_debug::trigger_anim_replay();
         assert!(ctrl.tick(cfg, 0.0));
         assert!(ctrl.current_pose().approx_eq(cfg.initial));
+    }
+
+    #[test]
+    fn persistent_visible_collapsed_motion_remains_interactive_while_hidden_inactive_blocks() {
+        let _g = AnimDebugGuard::lock();
+
+        // Persistent 48px icon rail <-> 224px dock (`unmount_on_exit = false`, visible inactive pose).
+        let rail_cfg = MotionConfig {
+            initial: MotionPose {
+                width: Some(48.0),
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                width: Some(224.0),
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            exit: Some(MotionPose {
+                width: Some(48.0),
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            }),
+            driver: TransitionDriver::Spring(SpringParams::SIDEBAR),
+            clip: true,
+            unmount_on_exit: false,
+            ..MotionConfig::default()
+        };
+
+        let mut rail = MotionController::new(rail_cfg, false);
+        assert_eq!(rail.phase(), MotionPhase::Exited);
+        assert!(rail.is_mounted(rail_cfg));
+        assert!(rail.is_interactive(rail_cfg));
+
+        assert!(rail.set_active_when(rail_cfg, true));
+        assert!(rail.tick(rail_cfg, 1.0 / 60.0));
+        assert!(rail.current_pose().width.unwrap() > 48.0);
+        assert!(rail.is_interactive(rail_cfg));
+
+        assert!(rail.set_active_when(rail_cfg, false));
+        assert_eq!(rail.phase(), MotionPhase::Exiting);
+        assert!(rail.is_interactive(rail_cfg));
+
+        // Non-unmounting fade-out (`opacity: 0.0` when inactive) must block in both Exiting & Exited.
+        let fade_cfg = MotionConfig {
+            initial: MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose::IDENTITY,
+            unmount_on_exit: false,
+            ..MotionConfig::default()
+        };
+        let mut fade = MotionController::new(fade_cfg, false);
+        assert_eq!(fade.phase(), MotionPhase::Exited);
+        assert!(!fade.is_interactive(fade_cfg));
+
+        assert!(fade.set_active_when(fade_cfg, true));
+        assert!(fade.tick(fade_cfg, 0.1));
+        assert!(fade.current_pose().opacity > 0.1);
+        assert!(fade.is_interactive(fade_cfg));
+
+        assert!(fade.set_active_when(fade_cfg, false));
+        assert_eq!(fade.phase(), MotionPhase::Exiting);
+        assert!(!fade.is_interactive(fade_cfg));
+
+        assert!(!fade.tick(fade_cfg, 0.5));
+        assert_eq!(fade.phase(), MotionPhase::Exited);
+        assert!(fade.is_mounted(fade_cfg));
+        assert!(!fade.is_interactive(fade_cfg));
+
+        // Non-unmounting zero-width collapse (`width: 0.0`, `opacity: 1.0`) must also block in Exiting & Exited.
+        let zero_width_cfg = MotionConfig {
+            initial: MotionPose {
+                width: Some(0.0),
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                width: Some(240.0),
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            driver: TransitionDriver::Tween {
+                duration: 0.2,
+                curve: &LINEAR_CURVE,
+            },
+            unmount_on_exit: false,
+            ..MotionConfig::default()
+        };
+        let mut drawer = MotionController::new(zero_width_cfg, false);
+        assert!(!drawer.is_interactive(zero_width_cfg));
+        assert!(drawer.set_active_when(zero_width_cfg, true));
+        assert!(drawer.tick(zero_width_cfg, 0.1));
+        assert!(drawer.is_interactive(zero_width_cfg));
+        assert!(drawer.set_active_when(zero_width_cfg, false));
+        assert_eq!(drawer.phase(), MotionPhase::Exiting);
+        assert!(!drawer.is_interactive(zero_width_cfg));
+        assert!(!drawer.tick(zero_width_cfg, 0.3));
+        assert_eq!(drawer.phase(), MotionPhase::Exited);
+        assert!(!drawer.is_interactive(zero_width_cfg));
     }
 }
