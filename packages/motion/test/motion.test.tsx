@@ -246,5 +246,29 @@ describe("@draki/motion standalone package", () => {
         ),
       (err) => err instanceof StaticEvalError && err.prop === "layoutId",
     );
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () => {
+          const [open] = useUiState(true, "open");
+          return validateAndLowerNode(
+            <Collapsible open={open} axis={"horizontal" as "x"} openSize={200}>
+              <Text>Bad</Text>
+            </Collapsible>,
+          );
+        }),
+      (err) => err instanceof StaticEvalError && err.prop === "axis",
+    );
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () => {
+          const [open] = useUiState(true, "open");
+          return validateAndLowerNode(
+            <Collapsible open={open} axis="x" openSize={undefined as unknown as number}>
+              <Text>Bad</Text>
+            </Collapsible>,
+          );
+        }),
+      (err) => err instanceof StaticEvalError && err.prop === "openSize",
+    );
   });
 });

@@ -1,5 +1,6 @@
 import {
   Motion,
+  StaticEvalError,
   type BoolInput,
   type DrakiChild,
   type MotionKeyframePose,
@@ -90,6 +91,24 @@ export function Collapsible({
   transition = springs.sidebar,
   children,
 }: CollapsibleProps): RawHNode {
+  if (axis !== "x" && axis !== "y") {
+    throw new StaticEvalError(
+      `<Collapsible axis> must be "x" or "y", got ${JSON.stringify(axis)}.`,
+      { tag: "Collapsible", prop: "axis" },
+    );
+  }
+  if (typeof openSize !== "number" || !Number.isFinite(openSize) || openSize < 0) {
+    throw new StaticEvalError(
+      `<Collapsible openSize> must be a non-negative finite number, got ${JSON.stringify(openSize)}.`,
+      { tag: "Collapsible", prop: "openSize" },
+    );
+  }
+  if (typeof closedSize !== "number" || !Number.isFinite(closedSize) || closedSize < 0) {
+    throw new StaticEvalError(
+      `<Collapsible closedSize> must be a non-negative finite number, got ${JSON.stringify(closedSize)}.`,
+      { tag: "Collapsible", prop: "closedSize" },
+    );
+  }
   const shouldFade = fade ?? closedSize === 0;
   const shouldUnmount = unmountOnExit ?? closedSize === 0;
   const sizeKey = axis === "x" ? "width" : "height";

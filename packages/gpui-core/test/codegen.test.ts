@@ -2830,4 +2830,85 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(code, /track_node_bounds\([\s\S]*?Some\("submit-btn"\),\s*"Button"/);
     assert.match(code, /track_node_bounds\([\s\S]*?Some\("status-label"\),\s*"Text"/);
   });
+
+  test("binds router/theme_mode in layout-only title() and clones Input onSubmit messages outside Box::new", () => {
+    const layoutEval = runWithEvalContext({}, (ctx) => {
+      const route = useRoute();
+      useWindowTitle("Showcase · ", route.pathname);
+      const root = validateAndLowerNode(
+        jsx(Container, { children: jsx(Container, { children: "slot-host" }) }),
+      );
+      return { root, ctx };
+    });
+    const pageEval = runWithEvalContext({}, (ctx) => {
+      const [draft, setDraft] = useUiState("", "draft");
+      const [, setItems] = useUiState(["seed"], "items");
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: jsx(Input, {
+            value: draft,
+            onChange: setDraft,
+            onSubmit: batch(setItems.push(draft), setDraft.clear),
+          }),
+        }),
+      );
+      return { root, ctx };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-regression/app",
+        layouts: [
+          {
+            segments: [],
+            moduleName: "layout_root",
+            fieldName: "root",
+            appMsgVariant: "LayoutRoot",
+            viewFnName: "view_layout_root",
+            params: [],
+            slotNames: [],
+            parallelSlotIndices: [],
+            tsxPath: "app/layout.tsx",
+            ir: {
+              version: 1,
+              kind: "layout",
+              source: "app/layout.tsx",
+              root: {
+                tag: "Container",
+                props: {},
+                children: [{ kind: "node", node: { tag: "Slot", props: { name: { kind: "string", value: "children" } }, children: [] } }],
+              },
+              window_title: layoutEval.ctx.localStates.windowTitle,
+            },
+          },
+        ],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [0],
+            tsxPath: "app/page.tsx",
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              root: pageEval.root,
+              local_states: pageEval.ctx.localStates.decls,
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    assert.match(code, /pub fn title\(&self\) -> String \{\s*let router = &self\.router;/);
+    assert.match(code, /let __draki_submit_msg = [\s\S]*?Some\(Box::new\(move \|app: &mut App/);
+    assert.match(code, /app\.dispatch\(__draki_submit_msg\.clone\(\), window, cx\)/);
+  });
 });
