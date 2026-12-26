@@ -5,8 +5,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
-    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, PluginBundleMetadata,
-    SystemEvent, TargetPlatform,
+    ALL_ENGINES, ALL_TARGETS, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin,
+    EngineKind, PluginBundleMetadata, SystemEvent, TargetPlatform,
 };
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
@@ -116,6 +116,16 @@ pub trait SecretBackend: Send + Sync {
     fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError>;
     fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError>;
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError>;
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this backend.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
 }
 
 impl<B: SecretBackend + ?Sized> SecretBackend for Arc<B> {
@@ -129,6 +139,14 @@ impl<B: SecretBackend + ?Sized> SecretBackend for Arc<B> {
 
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
         (**self).delete(service, key)
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        (**self).supported_targets()
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        (**self).supported_engines()
     }
 }
 
@@ -214,60 +232,97 @@ impl SecretBackend for OsKeyringBackend {
             })
         }
     }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        DESKTOP_ENGINES
+    }
 }
 
-/// Browser `sessionStorage`-backed [`SecretBackend`] for `wasm32` web applications.
+/// Web [`SecretBackend`] for `wasm32` and headless applications.
+///
+/// By default ([`WebSessionSecretBackend::new`]), secrets are stored **only in ephemeral
+/// zeroized WASM/process memory** and are never written to browser `window.sessionStorage`.
+///
+/// Callers that explicitly want unencrypted, same-origin, tab-scoped persistence across soft
+/// page reloads on `wasm32` may opt in via [`WebSessionSecretBackend::with_session_storage`].
 ///
 /// # Security Notice
 ///
-/// Browser `window.sessionStorage` is **tab-scoped, same-origin session storage**, NOT an OS
-/// hardware-backed keychain (such as macOS Keychain, Windows Credential Manager, or Linux
-/// Secret Service). Entries are scoped to the current browser tab session and are cleared when
-/// the tab closes, but remain readable to scripts running within the same origin. Use this
-/// backend for short-lived session credentials rather than long-lived master secrets.
-///
-/// On non-`wasm32` targets, this backend stores zeroized [`SecretValue`] entries in a
-/// thread-safe in-memory map keyed by `"draki:secret:<service>:<account>"` for deterministic
-/// unit testing.
+/// Browser `window.sessionStorage` is **unencrypted, tab-scoped, same-origin storage** readable
+/// by any script on the same origin and via browser DevTools — NOT an OS hardware-backed
+/// keychain. Prefer the default ephemeral in-memory mode for sensitive credentials.
 #[derive(Default)]
 pub struct WebSessionSecretBackend {
-    #[cfg(not(target_arch = "wasm32"))]
+    use_session_storage: bool,
     entries: Mutex<BTreeMap<String, SecretValue>>,
 }
 
 impl WebSessionSecretBackend {
+    /// Creates an ephemeral in-memory web secret backend (never writes plaintext to
+    /// `window.sessionStorage`).
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            use_session_storage: false,
+            entries: Mutex::new(BTreeMap::new()),
+        }
     }
 
-    /// Formats the namespaced browser `sessionStorage` key `"draki:secret:<service>:<account>"`.
+    /// Explicitly opts in to persisting plaintext entries in browser `window.sessionStorage` on
+    /// `wasm32`.
+    ///
+    /// # Security Warning
+    ///
+    /// Entries stored in `window.sessionStorage` are **unencrypted** and readable by any script
+    /// executing in the same origin. Only use this constructor for short-lived, non-master
+    /// session tokens when persistence across same-tab reloads is explicitly required.
+    pub fn with_session_storage() -> Self {
+        Self {
+            use_session_storage: true,
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Returns `true` when browser `window.sessionStorage` persistence was explicitly opted into.
+    pub fn uses_session_storage(&self) -> bool {
+        self.use_session_storage
+    }
+
+    /// Formats a collision-free length-prefixed storage key
+    /// `"draki:secret:<service_byte_len>:<service>:<account>"`.
     pub fn storage_key(service: &str, account: &str) -> String {
-        format!("{WEB_SECRET_KEY_PREFIX}{service}:{account}")
+        format!("{WEB_SECRET_KEY_PREFIX}{}:{service}:{account}", service.len())
     }
 }
 
 impl fmt::Debug for WebSessionSecretBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let count = {
-                let guard = self
-                    .entries
-                    .lock()
-                    .expect("web session secret backend mutex poisoned");
-                guard.len()
-            };
-            f.debug_struct("WebSessionSecretBackend")
-                .field("storage", &"in-memory-session")
-                .field("entry_count", &count)
-                .finish()
-        }
         #[cfg(target_arch = "wasm32")]
-        {
-            f.debug_struct("WebSessionSecretBackend")
+        if self.use_session_storage {
+            return f
+                .debug_struct("WebSessionSecretBackend")
                 .field("storage", &"window.sessionStorage")
-                .finish()
+                .finish();
         }
+        let count = {
+            let guard = self
+                .entries
+                .lock()
+                .expect("web session secret backend mutex poisoned");
+            guard.len()
+        };
+        let storage_mode = if self.use_session_storage {
+            "window.sessionStorage"
+        } else {
+            "ephemeral-in-memory"
+        };
+        f.debug_struct("WebSessionSecretBackend")
+            .field("storage", &storage_mode)
+            .field("entry_count", &count)
+            .finish()
     }
 }
 
@@ -294,125 +349,130 @@ impl SecretBackend for WebSessionSecretBackend {
         let mut namespaced = Self::storage_key(service, key);
 
         #[cfg(target_arch = "wasm32")]
-        let result = {
-            let storage = browser_session_storage("get")?;
-            let found = storage
-                .get_item(&namespaced)
-                .map_err(|err| SecretStoreError::BackendFailed {
-                    operation: "get",
-                    message: format!("sessionStorage.getItem failed: {err:?}"),
+        if self.use_session_storage {
+            let result = (|| {
+                let storage = browser_session_storage("get")?;
+                let found = storage.get_item(&namespaced).map_err(|err| {
+                    SecretStoreError::BackendFailed {
+                        operation: "get",
+                        message: format!("sessionStorage.getItem failed: {err:?}"),
+                    }
                 })?;
-            found
-                .map(SecretValue::new)
-                .ok_or_else(|| SecretStoreError::NotFound {
-                    service: service.to_string(),
-                    key: key.to_string(),
-                })
-        };
+                found
+                    .map(SecretValue::new)
+                    .ok_or_else(|| SecretStoreError::NotFound {
+                        service: service.to_string(),
+                        key: key.to_string(),
+                    })
+            })();
+            namespaced.zeroize();
+            return result;
+        }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = {
-            let found = {
-                let guard = self
-                    .entries
-                    .lock()
-                    .expect("web session secret backend mutex poisoned");
-                guard.get(&namespaced).cloned()
-            };
-            found.ok_or_else(|| SecretStoreError::NotFound {
-                service: service.to_string(),
-                key: key.to_string(),
-            })
+        let found = {
+            let guard = self
+                .entries
+                .lock()
+                .expect("web session secret backend mutex poisoned");
+            guard.get(&namespaced).cloned()
         };
-
         namespaced.zeroize();
-        result
+        found.ok_or_else(|| SecretStoreError::NotFound {
+            service: service.to_string(),
+            key: key.to_string(),
+        })
     }
 
     fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
         let mut namespaced = Self::storage_key(service, key);
 
         #[cfg(target_arch = "wasm32")]
-        let result = {
-            let storage = browser_session_storage("set")?;
-            let mut temp_value = value.expose().to_string();
-            let outcome = storage
-                .set_item(&namespaced, &temp_value)
-                .map_err(|err| SecretStoreError::BackendFailed {
-                    operation: "set",
-                    message: format!("sessionStorage.setItem failed: {err:?}"),
+        if self.use_session_storage {
+            let result = (|| {
+                let storage = browser_session_storage("set")?;
+                let mut temp_value = value.expose().to_string();
+                let outcome = storage.set_item(&namespaced, &temp_value).map_err(|err| {
+                    SecretStoreError::BackendFailed {
+                        operation: "set",
+                        message: format!("sessionStorage.setItem failed: {err:?}"),
+                    }
                 });
-            temp_value.zeroize();
-            outcome
-        };
+                temp_value.zeroize();
+                outcome
+            })();
+            namespaced.zeroize();
+            return result;
+        }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = {
-            let secret = value.clone();
-            let _replaced = {
-                let mut guard = self
-                    .entries
-                    .lock()
-                    .expect("web session secret backend mutex poisoned");
-                guard.insert(namespaced.clone(), secret)
-            };
-            Ok(())
+        let secret = value.clone();
+        let _replaced = {
+            let mut guard = self
+                .entries
+                .lock()
+                .expect("web session secret backend mutex poisoned");
+            guard.insert(namespaced.clone(), secret)
         };
-
         namespaced.zeroize();
-        result
+        Ok(())
     }
 
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
         let mut namespaced = Self::storage_key(service, key);
 
         #[cfg(target_arch = "wasm32")]
-        let result = {
-            let storage = browser_session_storage("delete")?;
-            let existing = storage
-                .get_item(&namespaced)
-                .map_err(|err| SecretStoreError::BackendFailed {
-                    operation: "delete",
-                    message: format!("sessionStorage.getItem failed: {err:?}"),
+        if self.use_session_storage {
+            let result = (|| {
+                let storage = browser_session_storage("delete")?;
+                let existing = storage.get_item(&namespaced).map_err(|err| {
+                    SecretStoreError::BackendFailed {
+                        operation: "delete",
+                        message: format!("sessionStorage.getItem failed: {err:?}"),
+                    }
                 })?;
-            match existing {
-                Some(mut previous) => {
-                    previous.zeroize();
-                    storage
-                        .remove_item(&namespaced)
-                        .map_err(|err| SecretStoreError::BackendFailed {
-                            operation: "delete",
-                            message: format!("sessionStorage.removeItem failed: {err:?}"),
+                match existing {
+                    Some(mut previous) => {
+                        previous.zeroize();
+                        storage.remove_item(&namespaced).map_err(|err| {
+                            SecretStoreError::BackendFailed {
+                                operation: "delete",
+                                message: format!("sessionStorage.removeItem failed: {err:?}"),
+                            }
                         })
+                    }
+                    None => Err(SecretStoreError::NotFound {
+                        service: service.to_string(),
+                        key: key.to_string(),
+                    }),
                 }
-                None => Err(SecretStoreError::NotFound {
-                    service: service.to_string(),
-                    key: key.to_string(),
-                }),
-            }
-        };
+            })();
+            namespaced.zeroize();
+            return result;
+        }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = {
-            let removed = {
-                let mut guard = self
-                    .entries
-                    .lock()
-                    .expect("web session secret backend mutex poisoned");
-                guard.remove(&namespaced)
-            };
-            if removed.is_some() {
-                Ok(())
-            } else {
-                Err(SecretStoreError::NotFound {
-                    service: service.to_string(),
-                    key: key.to_string(),
-                })
-            }
+        let removed = {
+            let mut guard = self
+                .entries
+                .lock()
+                .expect("web session secret backend mutex poisoned");
+            guard.remove(&namespaced)
         };
-
         namespaced.zeroize();
-        result
+        if removed.is_some() {
+            Ok(())
+        } else {
+            Err(SecretStoreError::NotFound {
+                service: service.to_string(),
+                key: key.to_string(),
+            })
+        }
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 }
 
@@ -882,11 +942,11 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        ALL_TARGETS
+        self.store.backend.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        ALL_ENGINES
+        self.store.backend.supported_engines()
     }
 
     fn bundle_metadata(&self) -> PluginBundleMetadata {
@@ -1346,10 +1406,16 @@ mod tests {
     fn web_session_secret_backend_namespaces_keys_redacts_debug_and_supports_crud() {
         assert_eq!(
             WebSessionSecretBackend::storage_key("dev.draki.app", "oauth"),
-            "draki:secret:dev.draki.app:oauth"
+            "draki:secret:13:dev.draki.app:oauth"
+        );
+        assert_ne!(
+            WebSessionSecretBackend::storage_key("a:b", "c"),
+            WebSessionSecretBackend::storage_key("a", "b:c")
         );
 
         let backend = Arc::new(WebSessionSecretBackend::new());
+        assert!(!backend.uses_session_storage());
+        assert!(WebSessionSecretBackend::with_session_storage().uses_session_storage());
         let alpha = SecretStore::with_backend("dev.draki.alpha", Arc::clone(&backend)).unwrap();
         let beta = SecretStore::with_backend("dev.draki.beta", Arc::clone(&backend)).unwrap();
 
@@ -1701,5 +1767,76 @@ mod tests {
         assert!(parse_key_payload(r#"{"other":"x"}"#).is_err());
         assert!(parse_key_payload(r#""k" extra"#).is_err());
         assert!(parse_set_payload(r#"{"value":"only-val"}"#).is_err());
+    }
+
+    #[test]
+    fn web_secret_backend_prevents_key_collisions_defaults_ephemeral_and_os_keyring_is_desktop_only()
+    {
+        // Length-prefixed keys prevent `(service="a:b", key="c")` from colliding with `(service="a", key="b:c")`.
+        assert_eq!(
+            WebSessionSecretBackend::storage_key("a:b", "c"),
+            "draki:secret:3:a:b:c"
+        );
+        assert_eq!(
+            WebSessionSecretBackend::storage_key("a", "b:c"),
+            "draki:secret:1:a:b:c"
+        );
+
+        let shared_web = Arc::new(WebSessionSecretBackend::new());
+        assert!(!shared_web.uses_session_storage());
+        assert!(format!("{shared_web:?}").contains("ephemeral-in-memory"));
+        let store_ab = SecretStore::with_backend("a:b", Arc::clone(&shared_web)).unwrap();
+        let store_a = SecretStore::with_backend("a", Arc::clone(&shared_web)).unwrap();
+        store_ab.set("c", "secret-from-ab").unwrap();
+        store_a.set("b:c", "secret-from-a").unwrap();
+        assert_eq!(store_ab.get("c").unwrap().expose(), "secret-from-ab");
+        assert_eq!(store_a.get("b:c").unwrap().expose(), "secret-from-a");
+        store_ab.delete("c").unwrap();
+        assert!(!store_ab.exists("c").unwrap());
+        assert_eq!(store_a.get("b:c").unwrap().expose(), "secret-from-a");
+
+        // Explicit sessionStorage opt-in constructor reports mode and keeps debug redacted.
+        let opt_in = WebSessionSecretBackend::with_session_storage();
+        assert!(opt_in.uses_session_storage());
+        assert!(format!("{opt_in:?}").contains("window.sessionStorage"));
+        opt_in
+            .set("svc", "tok", &SecretValue::new("opt-in-val"))
+            .unwrap();
+        assert_eq!(opt_in.get("svc", "tok").unwrap().expose(), "opt-in-val");
+        assert!(!format!("{opt_in:?}").contains("opt-in-val"));
+
+        // Backend-driven capabilities: OsKeyringBackend is desktop-only, rejecting Web/Wasm.
+        let os_plugin = SecretStorePlugin::new("dev.draki.os").unwrap();
+        assert_eq!(os_plugin.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(os_plugin.supported_engines(), DESKTOP_ENGINES);
+        assert!(!os_plugin.metadata().supports_target(TargetPlatform::Wasm));
+        assert!(!os_plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(os_plugin.metadata().supports_engine(EngineKind::Tui));
+
+        let mut web_host = AppLifecycle::with_target_and_capacity(
+            "WebHost",
+            "dev.draki.webhost",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            8,
+        );
+        assert!(matches!(
+            web_host.register_plugin(os_plugin),
+            Err(draki_runtime::PluginError::UnsupportedPlatform {
+                plugin: PLUGIN_NAME,
+                target: TargetPlatform::Wasm,
+            })
+        ));
+
+        let mut tui_host = AppLifecycle::with_target_and_capacity(
+            "TuiHost",
+            "dev.draki.tuihost",
+            EngineKind::Tui,
+            TargetPlatform::Linux,
+            8,
+        );
+        tui_host
+            .register_plugin(SecretStorePlugin::new("dev.draki.tui").unwrap())
+            .expect("OsKeyringBackend must still support desktop TUI");
     }
 }

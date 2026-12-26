@@ -1,15 +1,56 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::{
+    ALL_ENGINES, ALL_TARGETS, DESKTOP_ENGINES, DESKTOP_TARGETS, EngineKind, TargetPlatform,
+};
 use url::Url;
 
 use crate::{AllowedSchemes, OpenerError};
+
+/// Default maximum number of opened URLs retained in [`WebOpener`]'s ring buffer.
+pub const DEFAULT_WEB_OPENED_URLS_CAPACITY: usize = 256;
+
+const WEB_DENIED_UNSAFE_SCHEMES: &[&str] = &["javascript", "vbscript", "data", "file"];
 
 /// Platform backend responsible for launching URLs, local files, and file manager reveals.
 pub trait OpenerBackend: Send + Sync {
     fn open_url(&self, url: &Url) -> Result<(), OpenerError>;
     fn open_path(&self, path: &Path) -> Result<(), OpenerError>;
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), OpenerError>;
+
+    /// Launches a URL that has already been validated by [`crate::OpenerPlugin`]'s active
+    /// [`AllowedSchemes`] policy. Backends may still enforce platform-specific hard denylists.
+    fn open_url_validated(&self, url: &Url) -> Result<(), OpenerError> {
+        self.open_url(url)
+    }
+
+    /// Synchronizes [`crate::OpenerPlugin`]'s active [`AllowedSchemes`] policy into backends
+    /// that also enforce standalone validation.
+    fn sync_allowed_schemes(&mut self, _allowed_schemes: &AllowedSchemes) {}
+
+    /// Optional initial [`AllowedSchemes`] inherited by [`crate::OpenerPlugin::new`] when a
+    /// pre-configured backend is wrapped directly.
+    fn initial_allowed_schemes(&self) -> Option<AllowedSchemes> {
+        None
+    }
+
+    /// Returns `true` if the backend supports opening local filesystem paths (allowing
+    /// [`crate::OpenerPlugin`] to pre-check `Path::exists()`).
+    fn supports_local_paths(&self) -> bool {
+        !cfg!(target_arch = "wasm32")
+    }
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this backend.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
 }
 
 impl<B: OpenerBackend + ?Sized> OpenerBackend for Arc<B> {
@@ -23,6 +64,26 @@ impl<B: OpenerBackend + ?Sized> OpenerBackend for Arc<B> {
 
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), OpenerError> {
         (**self).reveal_in_file_manager(path)
+    }
+
+    fn open_url_validated(&self, url: &Url) -> Result<(), OpenerError> {
+        (**self).open_url_validated(url)
+    }
+
+    fn initial_allowed_schemes(&self) -> Option<AllowedSchemes> {
+        (**self).initial_allowed_schemes()
+    }
+
+    fn supports_local_paths(&self) -> bool {
+        (**self).supports_local_paths()
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        (**self).supported_targets()
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        (**self).supported_engines()
     }
 }
 
@@ -132,6 +193,14 @@ impl OpenerBackend for SystemOpener {
             })
         }
     }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        DESKTOP_ENGINES
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -153,15 +222,25 @@ impl OpenerBackend for SystemOpener {
             "revealing local filesystem paths is unavailable on wasm32".to_string(),
         ))
     }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        DESKTOP_ENGINES
+    }
 }
 
-/// Web / browser [`OpenerBackend`] enforcing [`AllowedSchemes`], delegating to
-/// `window.open(url, "_blank", "noopener,noreferrer")` on `wasm32`, and recording opened URLs
-/// for headless verification.
+/// Web / browser [`OpenerBackend`] enforcing [`AllowedSchemes`] (plus a hard unsafe-scheme
+/// denylist for `javascript:`, `vbscript:`, `data:`, and `file:`), delegating to
+/// `window.open(url, "_blank", "noopener,noreferrer")` on `wasm32`, and retaining opened URLs in
+/// a bounded ring buffer for headless verification.
 #[derive(Debug)]
 pub struct WebOpener {
     allowed_schemes: AllowedSchemes,
-    opened_urls: Mutex<Vec<String>>,
+    opened_urls: Mutex<VecDeque<String>>,
+    max_opened_urls: usize,
 }
 
 impl Default for WebOpener {
@@ -178,8 +257,19 @@ impl WebOpener {
     pub fn with_allowed_schemes(allowed_schemes: AllowedSchemes) -> Self {
         Self {
             allowed_schemes,
-            opened_urls: Mutex::new(Vec::new()),
+            opened_urls: Mutex::new(VecDeque::with_capacity(DEFAULT_WEB_OPENED_URLS_CAPACITY)),
+            max_opened_urls: DEFAULT_WEB_OPENED_URLS_CAPACITY,
         }
+    }
+
+    /// Limits the number of recorded opened URLs retained in memory (minimum 1, FIFO eviction).
+    pub fn with_max_opened_urls(mut self, max_opened_urls: usize) -> Self {
+        let cap = max_opened_urls.max(1);
+        self.max_opened_urls = cap;
+        self.opened_urls = Mutex::new(VecDeque::with_capacity(
+            cap.min(DEFAULT_WEB_OPENED_URLS_CAPACITY),
+        ));
+        self
     }
 
     pub fn allowed_schemes(&self) -> &AllowedSchemes {
@@ -188,13 +278,19 @@ impl WebOpener {
 
     pub fn opened_urls(&self) -> Vec<String> {
         let guard = self.opened_urls.lock().expect("web opener mutex poisoned");
-        guard.clone()
+        guard.iter().cloned().collect()
     }
-}
 
-impl OpenerBackend for WebOpener {
-    fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
-        let validated = self.allowed_schemes.validate_url(url.as_str())?;
+    fn open_checked_url(&self, validated: &Url) -> Result<(), OpenerError> {
+        if WEB_DENIED_UNSAFE_SCHEMES
+            .iter()
+            .any(|denied| denied.eq_ignore_ascii_case(validated.scheme()))
+        {
+            return Err(OpenerError::BlockedScheme {
+                scheme: validated.scheme().to_string(),
+                url: validated.to_string(),
+            });
+        }
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -215,8 +311,34 @@ impl OpenerBackend for WebOpener {
         }
 
         let mut guard = self.opened_urls.lock().expect("web opener mutex poisoned");
-        guard.push(validated.to_string());
+        while guard.len() >= self.max_opened_urls {
+            guard.pop_front();
+        }
+        guard.push_back(validated.to_string());
         Ok(())
+    }
+}
+
+impl OpenerBackend for WebOpener {
+    fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
+        let validated = self.allowed_schemes.validate_url(url.as_str())?;
+        self.open_checked_url(&validated)
+    }
+
+    fn open_url_validated(&self, url: &Url) -> Result<(), OpenerError> {
+        self.open_checked_url(url)
+    }
+
+    fn sync_allowed_schemes(&mut self, allowed_schemes: &AllowedSchemes) {
+        self.allowed_schemes = allowed_schemes.clone();
+    }
+
+    fn initial_allowed_schemes(&self) -> Option<AllowedSchemes> {
+        Some(self.allowed_schemes.clone())
+    }
+
+    fn supports_local_paths(&self) -> bool {
+        false
     }
 
     fn open_path(&self, _path: &Path) -> Result<(), OpenerError> {
@@ -229,6 +351,14 @@ impl OpenerBackend for WebOpener {
         Err(OpenerError::Unsupported(
             "revealing local filesystem paths is unavailable in web browsers".to_string(),
         ))
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 }
 

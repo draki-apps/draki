@@ -2,13 +2,14 @@
 
 mod backend;
 
-use draki_runtime::{
-    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform,
-};
+use draki_runtime::{BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use backend::{NativeNotificationBackend, NotificationBackend, WebNotificationBackend};
+pub use backend::{
+    DEFAULT_WEB_DELIVERED_CAPACITY, NativeNotificationBackend, NotificationBackend,
+    WebNotificationBackend,
+};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "notification";
@@ -209,11 +210,11 @@ impl<B: NotificationBackend + 'static> DrakiPlugin for NotificationPlugin<B> {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        ALL_TARGETS
+        self.backend.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        ALL_ENGINES
+        self.backend.supported_engines()
     }
 
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
@@ -247,7 +248,10 @@ impl<B: NotificationBackend + 'static> DrakiPlugin for NotificationPlugin<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
+    use draki_runtime::{
+        ALL_ENGINES, ALL_TARGETS, AppCommand, AppLifecycle, DESKTOP_ENGINES, DESKTOP_TARGETS,
+        EngineKind, PluginEvent,
+    };
     use std::sync::{Arc, Mutex};
 
     struct MockNotificationBackend {
@@ -546,5 +550,64 @@ mod tests {
         host.register_plugin(plugin)
             .expect("notification plugin must support EngineKind::Web + TargetPlatform::Wasm");
         host.boot().unwrap();
+    }
+
+    #[test]
+    fn web_notification_bounds_delivered_history_and_native_backend_is_desktop_only() {
+        let backend = WebNotificationBackend::with_capacity(2);
+        for idx in 1..=4 {
+            let req = NotificationRequest::builder(format!("Alert {idx}"))
+                .build()
+                .unwrap();
+            backend.send(&req).unwrap();
+        }
+        let titles: Vec<String> = backend
+            .delivered()
+            .into_iter()
+            .map(|r| r.title().to_string())
+            .collect();
+        assert_eq!(titles, vec!["Alert 3", "Alert 4"]);
+
+        let cap_one = WebNotificationBackend::with_capacity(0);
+        cap_one
+            .send(&NotificationRequest::builder("First").build().unwrap())
+            .unwrap();
+        cap_one
+            .send(&NotificationRequest::builder("Second").build().unwrap())
+            .unwrap();
+        assert_eq!(
+            cap_one
+                .delivered()
+                .into_iter()
+                .map(|r| r.title().to_string())
+                .collect::<Vec<_>>(),
+            vec!["Second"]
+        );
+
+        let web_plugin = NotificationPlugin::web();
+        assert_eq!(web_plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(web_plugin.supported_engines(), ALL_ENGINES);
+
+        let native_plugin = NotificationPlugin::new();
+        assert_eq!(native_plugin.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(native_plugin.supported_engines(), DESKTOP_ENGINES);
+        assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
+        assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(native_plugin.metadata().supports_engine(EngineKind::Tui));
+
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebNativeNotifyReject",
+            "dev.draki.webnativenotifyreject",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            4,
+        );
+        assert!(matches!(
+            wasm_host.register_plugin(native_plugin),
+            Err(draki_runtime::PluginError::UnsupportedPlatform {
+                plugin: PLUGIN_NAME,
+                target: TargetPlatform::Wasm,
+            })
+        ));
     }
 }

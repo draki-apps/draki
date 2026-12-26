@@ -1,12 +1,19 @@
 //! Browser popup and `BroadcastChannel` bridge for multi-window web applications.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::WindowOpenOptions;
 use serde::{Deserialize, Serialize};
 
 use crate::MultiWindowError;
-use crate::spec::{WindowMessage, validate_label, validate_open_options, validate_topic};
+use crate::spec::{
+    WindowMessage, is_reserved_html_target, validate_label, validate_open_options, validate_topic,
+};
+
+/// Default maximum number of popup and message records retained per ring buffer in
+/// [`WebMultiWindowBridge`].
+pub const DEFAULT_WEB_LOG_CAPACITY: usize = 256;
 
 /// Metadata recorded when [`WebMultiWindowBridge::open_popup`] opens a browser popup window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,18 +24,50 @@ pub struct WebPopupRecord {
     pub features: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct BridgeLog {
-    opened_popups: Vec<WebPopupRecord>,
-    posted_messages: Vec<(String, WindowMessage)>,
+    opened_popups: VecDeque<WebPopupRecord>,
+    posted_messages: VecDeque<(String, WindowMessage)>,
+    max_entries: usize,
+}
+
+impl Default for BridgeLog {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_WEB_LOG_CAPACITY)
+    }
+}
+
+impl BridgeLog {
+    fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            opened_popups: VecDeque::with_capacity(cap.min(DEFAULT_WEB_LOG_CAPACITY)),
+            posted_messages: VecDeque::with_capacity(cap.min(DEFAULT_WEB_LOG_CAPACITY)),
+            max_entries: cap,
+        }
+    }
+
+    fn push_popup(&mut self, record: WebPopupRecord) {
+        while self.opened_popups.len() >= self.max_entries {
+            self.opened_popups.pop_front();
+        }
+        self.opened_popups.push_back(record);
+    }
+
+    fn push_message(&mut self, channel: String, message: WindowMessage) {
+        while self.posted_messages.len() >= self.max_entries {
+            self.posted_messages.pop_front();
+        }
+        self.posted_messages.push_back((channel, message));
+    }
 }
 
 /// Web bridge opening secondary routes in browser popup windows via
-/// `window.open(url, target)` and exchanging cross-tab messages over `BroadcastChannel`.
+/// `window.open(url, target, features)` and exchanging cross-tab messages over `BroadcastChannel`.
 ///
-/// On `wasm32`, invokes `web_sys::Window::open_with_url_and_target` and
-/// `web_sys::BroadcastChannel::post_message`. On native targets, records every opened popup
-/// and broadcast payload deterministically in memory for unit testing.
+/// On `wasm32`, invokes `web_sys::Window::open_with_url_and_target_and_features` and
+/// `web_sys::BroadcastChannel::post_message`. On native targets, records opened popups and
+/// broadcast payloads in bounded ring buffers for deterministic unit testing.
 #[derive(Debug, Clone, Default)]
 pub struct WebMultiWindowBridge {
     channel_name: Option<String>,
@@ -39,6 +78,15 @@ impl WebMultiWindowBridge {
     /// Creates a web multi-window bridge without a cross-tab `BroadcastChannel`.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a web multi-window bridge retaining at most `max_entries` (minimum 1) records per
+    /// ring buffer (`opened_popups` and `posted_messages`).
+    pub fn with_log_capacity(max_entries: usize) -> Self {
+        Self {
+            channel_name: None,
+            log: Arc::new(Mutex::new(BridgeLog::with_capacity(max_entries))),
+        }
     }
 
     /// Configures the `BroadcastChannel` name used for cross-tab [`WindowMessage`] delivery.
@@ -74,17 +122,26 @@ impl WebMultiWindowBridge {
             features.push(format!("left={}", x.round() as i32));
             features.push(format!("top={}", y.round() as i32));
         }
+        features.push("noopener".to_string());
+        features.push("noreferrer".to_string());
         features.join(",")
     }
 
     /// Opens a secondary browser popup window for validated `options`.
     ///
-    /// On `wasm32`, calls `window.open_with_url_and_target(url, label)`.
+    /// On `wasm32`, calls `window.open_with_url_and_target_and_features(url, label, features)`
+    /// with `noopener,noreferrer`. Per the HTML specification, `window.open` with `noopener`
+    /// returns `null` (`Ok(None)`) even on success, so `Ok(_)` is treated as success.
     pub fn open_popup(
         &self,
         options: &WindowOpenOptions,
     ) -> Result<WebPopupRecord, MultiWindowError> {
         let normalized = validate_open_options(options)?;
+        if is_reserved_html_target(&normalized.label) {
+            return Err(MultiWindowError::InvalidLabel {
+                label: normalized.label,
+            });
+        }
         let features = Self::format_window_features(&normalized);
         let record = WebPopupRecord {
             label: normalized.label.clone(),
@@ -97,7 +154,7 @@ impl WebMultiWindowBridge {
             let window = web_sys::window().ok_or_else(|| {
                 MultiWindowError::WebBridge("browser window is unavailable".to_string())
             })?;
-            let opened = window
+            let _ = window
                 .open_with_url_and_target_and_features(
                     &record.url,
                     &record.label,
@@ -106,12 +163,6 @@ impl WebMultiWindowBridge {
                 .map_err(|err| {
                     MultiWindowError::WebBridge(format!("window.open failed: {err:?}"))
                 })?;
-            if opened.is_none() {
-                return Err(MultiWindowError::WebBridge(format!(
-                    "browser blocked popup window `{}`",
-                    record.label
-                )));
-            }
         }
 
         {
@@ -119,7 +170,7 @@ impl WebMultiWindowBridge {
                 .log
                 .lock()
                 .expect("web multi-window bridge mutex poisoned");
-            guard.opened_popups.push(record.clone());
+            guard.push_popup(record.clone());
         }
         Ok(record)
     }
@@ -161,28 +212,26 @@ impl WebMultiWindowBridge {
                 .log
                 .lock()
                 .expect("web multi-window bridge mutex poisoned");
-            guard
-                .posted_messages
-                .push((channel_name.to_string(), message.clone()));
+            guard.push_message(channel_name.to_string(), message.clone());
         }
         Ok(())
     }
 
-    /// Returns a snapshot of all popup records opened through this bridge.
+    /// Returns a snapshot of bounded popup records opened through this bridge.
     pub fn opened_popups(&self) -> Vec<WebPopupRecord> {
         let guard = self
             .log
             .lock()
             .expect("web multi-window bridge mutex poisoned");
-        guard.opened_popups.clone()
+        guard.opened_popups.iter().cloned().collect()
     }
 
-    /// Returns a snapshot of `(channel_name, message)` pairs posted through this bridge.
+    /// Returns a snapshot of bounded `(channel_name, message)` pairs posted through this bridge.
     pub fn posted_messages(&self) -> Vec<(String, WindowMessage)> {
         let guard = self
             .log
             .lock()
             .expect("web multi-window bridge mutex poisoned");
-        guard.posted_messages.clone()
+        guard.posted_messages.iter().cloned().collect()
     }
 }

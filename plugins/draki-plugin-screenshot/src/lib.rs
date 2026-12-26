@@ -13,8 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use draki_runtime::{
-    ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, GUI_ENGINES, PluginBundleMetadata,
-    SystemEvent, TargetPlatform,
+    BootContext, DrakiPlugin, EngineKind, PluginBundleMetadata, SystemEvent, TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -300,7 +299,7 @@ fn next_staging_path(parent: &Path) -> PathBuf {
     ))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 fn ensure_secure_output_dir(dir: &Path) -> Result<PathBuf, ScreenshotError> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -373,12 +372,13 @@ fn ensure_secure_output_dir(dir: &Path) -> Result<PathBuf, ScreenshotError> {
     Ok(std::fs::canonicalize(dir)?)
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
 fn ensure_secure_output_dir(dir: &Path) -> Result<PathBuf, ScreenshotError> {
     std::fs::create_dir_all(dir)?;
     Ok(std::fs::canonicalize(dir)?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_and_validate_output_path(
     allowed_dir: &Path,
     raw_payload: &str,
@@ -494,6 +494,7 @@ fn resolve_and_validate_output_path(
     Ok((resolved, false))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn create_new_private_file(path: &Path) -> Result<std::fs::File, ScreenshotError> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -505,6 +506,7 @@ fn create_new_private_file(path: &Path) -> Result<std::fs::File, ScreenshotError
     Ok(opts.open(path)?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_png_no_symlink_follow(
     target_path: &Path,
     is_auto: bool,
@@ -563,11 +565,11 @@ impl DrakiPlugin for ScreenshotPlugin {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        ALL_TARGETS
+        self.client.backend.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        GUI_ENGINES
+        self.client.backend.supported_engines()
     }
 
     fn bundle_metadata(&self) -> PluginBundleMetadata {
@@ -673,7 +675,8 @@ impl DrakiPlugin for ScreenshotPlugin {
 mod tests {
     use super::*;
     use draki_runtime::{
-        AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, PluginEvent,
+        ALL_TARGETS, AppCommand, AppLifecycle, CommandTryRecvError, DESKTOP_TARGETS, EngineKind,
+        GUI_ENGINES, NATIVE_GUI_ENGINES, PluginEvent,
     };
     use std::collections::HashMap;
 
@@ -1629,5 +1632,99 @@ mod tests {
         }
 
         assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
+    }
+
+    #[test]
+    fn web_canvas_propagates_dom_errors_by_default_and_restricts_fallback_to_opt_in_constructor() {
+        let default_backend = WebCanvasCaptureBackend::new();
+        assert!(!default_backend.has_wasm_fallback());
+        let dom_err = ScreenshotError::CaptureFailed("no <canvas> element found".to_string());
+        assert!(matches!(
+            default_backend.resolve_wasm_capture(Err(dom_err)),
+            Err(ScreenshotError::CaptureFailed(ref msg)) if msg == "no <canvas> element found"
+        ));
+
+        let surface_only = WebCanvasCaptureBackend::with_surface(sample_image_4x3());
+        assert!(!surface_only.has_wasm_fallback());
+        assert!(matches!(
+            surface_only.resolve_wasm_capture(Err(ScreenshotError::CaptureFailed(
+                "2D context unavailable".to_string()
+            ))),
+            Err(ScreenshotError::CaptureFailed(ref msg)) if msg == "2D context unavailable"
+        ));
+
+        let custom_fallback = sample_image_4x3();
+        let opt_in = WebCanvasCaptureBackend::with_fallback_surface(custom_fallback.clone());
+        assert!(opt_in.has_wasm_fallback());
+        assert_eq!(
+            opt_in
+                .resolve_wasm_capture(Err(ScreenshotError::CaptureFailed(
+                    "headless test".to_string()
+                )))
+                .expect("explicit opt-in fallback returns synthetic surface on DOM failure"),
+            custom_fallback
+        );
+        let live_frame = CapturedImage::new(1, 1, vec![9, 8, 7, 255]).unwrap();
+        assert_eq!(
+            opt_in
+                .resolve_wasm_capture(Ok(live_frame.clone()))
+                .expect("live DOM capture wins over fallback"),
+            live_frame
+        );
+
+        // Corrupt fallback surface fails validation inside resolve_wasm_capture instead of returning junk.
+        let corrupt_fallback = CapturedImage {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 4],
+        };
+        let corrupt_opt_in = WebCanvasCaptureBackend::with_fallback_surface(corrupt_fallback);
+        assert!(matches!(
+            corrupt_opt_in.resolve_wasm_capture(Err(ScreenshotError::CaptureFailed(
+                "dom unavailable".to_string()
+            ))),
+            Err(ScreenshotError::CaptureFailed(ref msg)) if msg.contains("RGBA buffer length mismatch")
+        ));
+
+        // Native XcapBackend is desktop-only and rejects Web/Wasm/Tui via AppLifecycle.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let native_plugin = ScreenshotPlugin::new();
+            assert_eq!(native_plugin.supported_targets(), DESKTOP_TARGETS);
+            assert_eq!(native_plugin.supported_engines(), NATIVE_GUI_ENGINES);
+            assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
+            assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
+            assert!(!native_plugin.metadata().supports_engine(EngineKind::Tui));
+
+            let mut wasm_host = AppLifecycle::with_target_and_capacity(
+                "WebSnapRejectNative",
+                "dev.draki.websnaprejectnative",
+                EngineKind::Web,
+                TargetPlatform::Wasm,
+                4,
+            );
+            assert!(matches!(
+                wasm_host.register_plugin(native_plugin),
+                Err(draki_runtime::PluginError::UnsupportedPlatform {
+                    plugin: PLUGIN_NAME,
+                    target: TargetPlatform::Wasm,
+                })
+            ));
+
+            let mut tui_host = AppLifecycle::with_target_and_capacity(
+                "TuiSnapRejectNative",
+                "dev.draki.tuisnaprejectnative",
+                EngineKind::Tui,
+                TargetPlatform::Linux,
+                4,
+            );
+            assert!(matches!(
+                tui_host.register_plugin(ScreenshotPlugin::new()),
+                Err(draki_runtime::PluginError::UnsupportedEngine {
+                    plugin: PLUGIN_NAME,
+                    engine: EngineKind::Tui,
+                })
+            ));
+        }
     }
 }

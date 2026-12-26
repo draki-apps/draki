@@ -23,7 +23,7 @@ pub use spec::{
     validate_label, validate_open_options, validate_position, validate_route,
     validate_secondary_label, validate_topic,
 };
-pub use web::{WebMultiWindowBridge, WebPopupRecord};
+pub use web::{DEFAULT_WEB_LOG_CAPACITY, WebMultiWindowBridge, WebPopupRecord};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "multi-window";
@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!(record.url, "/inspector");
         assert_eq!(
             record.features,
-            "width=640,height=480,resizable=yes,popup=yes,left=100,top=80"
+            "width=640,height=480,resizable=yes,popup=yes,left=100,top=80,noopener,noreferrer"
         );
         assert_eq!(bridge.opened_popups(), vec![record]);
 
@@ -1406,5 +1406,133 @@ mod tests {
         host.shutdown();
         assert!(registry.is_empty());
         assert_eq!(registry.focused_label(), None);
+    }
+
+    #[test]
+    fn rejects_unsafe_routes_reserved_html_targets_and_bounds_web_bridge_logs() {
+        for bad_route in [
+            "//evil.com",
+            "//evil.com/path",
+            "/\\evil.com",
+            "/settings\\secret",
+            "\t/settings",
+            "/settings\r\n",
+            "/settings\0",
+            "/settings\x1f",
+            "/settings\x7f",
+        ] {
+            assert!(
+                matches!(
+                    validate_route(bad_route),
+                    Err(MultiWindowError::InvalidRoute { .. })
+                ),
+                "expected InvalidRoute for `{bad_route:?}`"
+            );
+        }
+
+        let bridge = WebMultiWindowBridge::with_log_capacity(2)
+            .with_channel_name("draki:multi-window:bounded")
+            .unwrap();
+        for reserved in ["_blank", "_BLANK", "_self", "_Self", "_parent", "_PARENT", "_top", "_ToP"]
+        {
+            assert!(
+                matches!(
+                    validate_secondary_label(reserved),
+                    Err(MultiWindowError::InvalidLabel { .. })
+                ),
+                "expected InvalidLabel for reserved target `{reserved}`"
+            );
+            assert!(
+                matches!(
+                    bridge.open_popup(&WindowOpenOptions::new(reserved).route("/ok")),
+                    Err(MultiWindowError::InvalidLabel { .. })
+                ),
+                "open_popup must reject reserved target `{reserved}`"
+            );
+        }
+        assert!(
+            bridge.opened_popups().is_empty(),
+            "rejected popups must not enter bridge log"
+        );
+
+        // format_window_features always appends noopener,noreferrer with or without position.
+        let no_pos = WebMultiWindowBridge::format_window_features(
+            &WindowOpenOptions::new("panel").size(400.0, 300.0),
+        );
+        assert_eq!(
+            no_pos,
+            "width=400,height=300,resizable=yes,popup=yes,noopener,noreferrer"
+        );
+
+        // Ring buffer enforces strict FIFO eviction on both opened_popups and posted_messages.
+        for idx in 1..=4 {
+            bridge
+                .open_popup(&WindowOpenOptions::new(format!("win-{idx}")).route(format!("/{idx}")))
+                .unwrap();
+            bridge
+                .post_message(&WindowMessage {
+                    from: "main".to_string(),
+                    to: Some(format!("win-{idx}")),
+                    topic: "sync".to_string(),
+                    payload: format!("msg-{idx}"),
+                })
+                .unwrap();
+        }
+        let popup_labels: Vec<String> = bridge
+            .opened_popups()
+            .into_iter()
+            .map(|rec| rec.label)
+            .collect();
+        assert_eq!(popup_labels, vec!["win-3", "win-4"]);
+
+        let msg_payloads: Vec<String> = bridge
+            .posted_messages()
+            .into_iter()
+            .map(|(_, msg)| msg.payload)
+            .collect();
+        assert_eq!(msg_payloads, vec!["msg-3", "msg-4"]);
+
+        // Capacity 0 safely clamps BOTH opened_popups and posted_messages to 1.
+        let cap_one = WebMultiWindowBridge::with_log_capacity(0)
+            .with_channel_name("draki:multi-window:cap-one")
+            .unwrap();
+        cap_one
+            .open_popup(&WindowOpenOptions::new("a").route("/a"))
+            .unwrap();
+        cap_one
+            .open_popup(&WindowOpenOptions::new("b").route("/b"))
+            .unwrap();
+        assert_eq!(
+            cap_one
+                .opened_popups()
+                .into_iter()
+                .map(|r| r.label)
+                .collect::<Vec<_>>(),
+            vec!["b"]
+        );
+        cap_one
+            .post_message(&WindowMessage {
+                from: "main".to_string(),
+                to: None,
+                topic: "sync".to_string(),
+                payload: "first".to_string(),
+            })
+            .unwrap();
+        cap_one
+            .post_message(&WindowMessage {
+                from: "main".to_string(),
+                to: None,
+                topic: "sync".to_string(),
+                payload: "second".to_string(),
+            })
+            .unwrap();
+        assert_eq!(
+            cap_one
+                .posted_messages()
+                .into_iter()
+                .map(|(_, m)| m.payload)
+                .collect::<Vec<_>>(),
+            vec!["second"]
+        );
     }
 }

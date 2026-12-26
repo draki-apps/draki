@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 
-use draki_runtime::WindowHandleRef;
+use draki_runtime::{DESKTOP_TARGETS, EngineKind, NATIVE_GUI_ENGINES, TargetPlatform, WindowHandleRef};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use muda::ContextMenu;
 
@@ -854,6 +854,14 @@ impl MenuBackend for NativeMenuBackend {
             }),
             event_source: Box::new(ChannelMenuEventSource::new(rx)),
         })
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
     }
 }
 

@@ -13,16 +13,16 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use draki_runtime::{
-    ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
-    PluginEvent, SystemEvent, TargetPlatform, WindowHandleRef,
+    AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError, PluginEvent, SystemEvent,
+    TargetPlatform, WindowHandleRef,
 };
 use serde::{Deserialize, Serialize};
 
 pub use accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers};
 pub use backend::{
-    ChannelMenuEventSource, ContextMenuPopupRecord, CreatedMenu, InMemoryItemKind,
-    InMemoryItemState, InMemoryMenuBackend, MenuBackend, MenuEventSource, MenuHandle,
-    WebMenuBackend,
+    ChannelMenuEventSource, ContextMenuPopupRecord, CreatedMenu,
+    DEFAULT_WEB_POPUP_HISTORY_CAPACITY, InMemoryItemKind, InMemoryItemState, InMemoryMenuBackend,
+    InlineMenuDispatcher, MenuBackend, MenuEventSource, MenuHandle, WebMenuBackend,
 };
 pub use config::{ContextMenuConfig, MenuBarConfig, MenuConfig, MenuItem, PredefinedMenuItem};
 pub use error::MenuError;
@@ -293,18 +293,18 @@ impl DrakiPlugin for MenuPlugin {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        ALL_TARGETS
+        self.backend.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        ALL_ENGINES
+        self.backend.supported_engines()
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
         if self.active.is_some() {
             return Ok(());
         }
-        let created = self
+        let mut created = self
             .backend
             .create(&self.config)
             .map_err(|err| PluginError::InitFailed {
@@ -312,12 +312,27 @@ impl DrakiPlugin for MenuPlugin {
                 message: err.to_string(),
             })?;
 
-        self.app_handle = Some(ctx.handle().clone());
+        let attach_inline = |handle: &mut Box<dyn MenuHandle>,
+                             event_source: Box<dyn MenuEventSource>|
+         -> Option<Box<dyn MenuEventSource>> {
+            let dispatch_handle = ctx.handle().clone();
+            let dispatch_listener = Arc::clone(&self.listener);
+            let dispatcher: InlineMenuDispatcher = Arc::new(move |event: &MenuEvent| {
+                dispatch_listener.on_menu_event(event);
+                let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
+                let _ = dispatch_handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
+            });
+            if handle.set_inline_dispatcher(Some(dispatcher)) {
+                None
+            } else {
+                Some(event_source)
+            }
+        };
 
         #[cfg(not(target_arch = "wasm32"))]
         let (pump, inline_source) =
             if !ctx.target().is_desktop() || ctx.engine() == EngineKind::Web {
-                (None, Some(created.event_source))
+                (None, attach_inline(&mut created.handle, created.event_source))
             } else {
                 let pump = MenuEventPump::start(
                     created.event_source,
@@ -332,8 +347,9 @@ impl DrakiPlugin for MenuPlugin {
             };
 
         #[cfg(target_arch = "wasm32")]
-        let inline_source = Some(created.event_source);
+        let inline_source = attach_inline(&mut created.handle, created.event_source);
 
+        self.app_handle = Some(ctx.handle().clone());
         self.active = Some(ActiveMenu {
             #[cfg(not(target_arch = "wasm32"))]
             pump,
@@ -382,7 +398,7 @@ impl DrakiPlugin for MenuPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
+    use draki_runtime::{ALL_TARGETS, AppCommand, AppLifecycle, EngineKind, GUI_ENGINES, PluginEvent};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -1151,9 +1167,82 @@ mod tests {
     fn enforces_web_and_desktop_targets_boot_errors_and_raii_drop_stops_pump_before_handle() {
         let wasm_plugin = MenuPlugin::web(sample_menu_config()).unwrap();
         assert_eq!(wasm_plugin.supported_targets(), ALL_TARGETS);
-        assert_eq!(wasm_plugin.supported_engines(), ALL_ENGINES);
+        assert_eq!(wasm_plugin.supported_engines(), GUI_ENGINES);
         assert!(wasm_plugin.metadata().supports_engine(EngineKind::Web));
         assert!(wasm_plugin.metadata().supports_target(TargetPlatform::Wasm));
+        assert!(!wasm_plugin.metadata().supports_engine(EngineKind::Tui));
+
+        // TUI engine must be rejected.
+        let mut tui_host = AppLifecycle::with_target_and_capacity(
+            "TuiMenu",
+            "dev.draki.tuimenu",
+            EngineKind::Tui,
+            TargetPlatform::Linux,
+            8,
+        );
+        assert!(matches!(
+            tui_host.register_plugin(MenuPlugin::web(sample_menu_config()).unwrap()),
+            Err(PluginError::UnsupportedEngine {
+                plugin: PLUGIN_NAME,
+                engine: EngineKind::Tui,
+            })
+        ));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES};
+
+            for native_plugin in [
+                MenuPlugin::new(sample_menu_config()).unwrap(),
+                MenuPlugin::with_backend(
+                    sample_menu_config(),
+                    Box::new(NativeMenuBackend::new()),
+                )
+                .unwrap(),
+            ] {
+                assert_eq!(native_plugin.supported_targets(), DESKTOP_TARGETS);
+                assert_eq!(native_plugin.supported_engines(), NATIVE_GUI_ENGINES);
+                assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
+                assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
+                assert!(!native_plugin.metadata().supports_engine(EngineKind::Tui));
+
+                let mut reject_wasm = AppLifecycle::with_target_and_capacity(
+                    "WebRejectNativeMenu",
+                    "dev.draki.webrejectnativemenu",
+                    EngineKind::Web,
+                    TargetPlatform::Wasm,
+                    4,
+                );
+                assert!(matches!(
+                    reject_wasm.register_plugin(native_plugin),
+                    Err(PluginError::UnsupportedPlatform {
+                        plugin: PLUGIN_NAME,
+                        target: TargetPlatform::Wasm,
+                    })
+                ));
+            }
+
+            let mut reject_tui = AppLifecycle::with_target_and_capacity(
+                "TuiRejectNativeMenu",
+                "dev.draki.tuirejectnativemenu",
+                EngineKind::Tui,
+                TargetPlatform::Linux,
+                4,
+            );
+            assert!(matches!(
+                reject_tui.register_plugin(
+                    MenuPlugin::with_backend(
+                        sample_menu_config(),
+                        Box::new(NativeMenuBackend::new()),
+                    )
+                    .unwrap()
+                ),
+                Err(PluginError::UnsupportedEngine {
+                    plugin: PLUGIN_NAME,
+                    engine: EngineKind::Tui,
+                })
+            ));
+        }
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebMenu",
@@ -1793,5 +1882,259 @@ mod tests {
             window_id: "main".to_string(),
         });
         assert!(backend.attached_windows().is_empty());
+    }
+
+    #[test]
+    fn web_menu_dispatches_inline_immediately_enforces_ancestor_submenus_and_bounds_popup_history()
+    {
+        // Build a 2-level nested submenu tree so we test both direct parent and grandparent disablement.
+        let nested_cfg = MenuConfig::new()
+            .with_menu_bar(MenuBarConfig::new(vec![MenuItem::Submenu {
+                id: "file".to_string(),
+                label: "File".to_string(),
+                enabled: true,
+                items: vec![MenuItem::Submenu {
+                    id: "file.export".to_string(),
+                    label: "Export".to_string(),
+                    enabled: true,
+                    items: vec![
+                        MenuItem::Action {
+                            id: "file.export.pdf".to_string(),
+                            label: "Export PDF".to_string(),
+                            accelerator: Some("Ctrl+E".to_string()),
+                            enabled: true,
+                        },
+                        MenuItem::Check {
+                            id: "file.export.embed".to_string(),
+                            label: "Embed Fonts".to_string(),
+                            accelerator: Some("Ctrl+Shift+E".to_string()),
+                            enabled: true,
+                            checked: false,
+                        },
+                    ],
+                }],
+            }]))
+            .with_context_menu(ContextMenuConfig::new("ctx-1", vec![]))
+            .with_context_menu(ContextMenuConfig::new("ctx-2", vec![]))
+            .with_context_menu(ContextMenuConfig::new("ctx-3", vec![]))
+            .with_context_menu(ContextMenuConfig::new("ctx-4", vec![]));
+
+        let backend = WebMenuBackend::with_popup_history_capacity(2);
+        // Re-entrancy check (Rule 16): callback queries backend state without deadlocking.
+        let state_check_backend = backend.clone();
+        let observed_during_cb = Arc::new(Mutex::new(Vec::new()));
+        let cb_capture = Arc::clone(&observed_during_cb);
+        backend.on_event(move |ev| {
+            let active = state_check_backend.is_active();
+            cb_capture
+                .lock()
+                .expect("cb capture mutex poisoned")
+                .push((ev.clone(), active));
+        });
+
+        let listener_events = Arc::new(Mutex::new(Vec::new()));
+        let (notify_tx, _notify_rx) = flume::bounded(16);
+        let plugin = MenuPlugin::with_backend(nested_cfg, Box::new(backend.clone()))
+            .unwrap()
+            .with_listener(Arc::new(RecordingMenuListener {
+                events: Arc::clone(&listener_events),
+                notify_tx,
+            }));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "WebMenuImmediate",
+            "dev.draki.webmenu.immediate",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            32,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        let assert_next_menu_event = |expected: MenuEvent| match cmd_rx
+            .try_recv()
+            .expect("inline web menu must emit immediately to AppHandle")
+        {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, expected.event_kind());
+                assert_eq!(
+                    serde_json::from_str::<MenuEvent>(&pe.payload).unwrap(),
+                    expected
+                );
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        };
+
+        // 1. handle_accelerator, handle_key_event, and trigger_item dispatch IMMEDIATELY
+        //    to listener AND AppHandle without calling popup_context_menu or drain_inline_events!
+        let pdf_accel = Accelerator::parse("Ctrl+E").unwrap();
+        assert_eq!(
+            backend.handle_accelerator(pdf_accel).unwrap().as_deref(),
+            Some("file.export.pdf")
+        );
+        assert_eq!(
+            *listener_events
+                .lock()
+                .expect("listener events mutex poisoned"),
+            vec![MenuEvent::ItemClicked {
+                id: "file.export.pdf".to_string()
+            }]
+        );
+        assert_next_menu_event(MenuEvent::ItemClicked {
+            id: "file.export.pdf".to_string(),
+        });
+
+        let embed_accel = Accelerator::parse("Ctrl+Shift+E").unwrap();
+        assert_eq!(
+            backend
+                .handle_key_event(embed_accel.key(), embed_accel.modifiers())
+                .unwrap()
+                .as_deref(),
+            Some("file.export.embed")
+        );
+        assert_next_menu_event(MenuEvent::CheckToggled {
+            id: "file.export.embed".to_string(),
+            checked: true,
+        });
+
+        assert!(backend.trigger_item("file.export.pdf").unwrap());
+        assert_next_menu_event(MenuEvent::ItemClicked {
+            id: "file.export.pdf".to_string(),
+        });
+        assert_eq!(
+            *observed_during_cb
+                .lock()
+                .expect("cb capture mutex poisoned"),
+            vec![
+                (
+                    MenuEvent::ItemClicked {
+                        id: "file.export.pdf".to_string(),
+                    },
+                    true,
+                ),
+                (
+                    MenuEvent::CheckToggled {
+                        id: "file.export.embed".to_string(),
+                        checked: true,
+                    },
+                    true,
+                ),
+                (
+                    MenuEvent::ItemClicked {
+                        id: "file.export.pdf".to_string(),
+                    },
+                    true,
+                ),
+            ]
+        );
+
+        // 2. Disabling grandparent submenu "file" blocks all nested descendant items & accelerators,
+        //    while directly triggering a submenu (even when disabled) still returns a submenu error.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_enabled",
+            "file\nfalse",
+        )));
+        assert!(matches!(
+            backend.trigger_item("file"),
+            Err(MenuError::BackendFailed(ref msg)) if msg.contains("submenu")
+        ));
+        assert!(matches!(
+            backend.trigger_item("file.export"),
+            Err(MenuError::BackendFailed(ref msg)) if msg.contains("submenu")
+        ));
+        assert_eq!(backend.match_accelerator(pdf_accel), None);
+        assert_eq!(backend.match_accelerator(embed_accel), None);
+        assert_eq!(backend.handle_accelerator(pdf_accel).unwrap(), None);
+        assert!(!backend.trigger_item("file.export.pdf").unwrap());
+        assert!(!backend.trigger_item("file.export.embed").unwrap());
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
+
+        // 3. Re-enabling "file" while disabling immediate parent "file.export" still blocks leaves.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_enabled",
+            "file\ntrue",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_enabled",
+            "file.export\nfalse",
+        )));
+        assert_eq!(backend.match_accelerator(pdf_accel), None);
+        assert!(!backend.trigger_item("file.export.pdf").unwrap());
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
+
+        // Re-enabling "file.export" restores matching and triggering.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_enabled",
+            "file.export\ntrue",
+        )));
+        assert_eq!(
+            backend.match_accelerator(pdf_accel).as_deref(),
+            Some("file.export.pdf")
+        );
+        assert!(backend.trigger_item("file.export.pdf").unwrap());
+        assert_next_menu_event(MenuEvent::ItemClicked {
+            id: "file.export.pdf".to_string(),
+        });
+
+        // 4. Popup history is bounded as a FIFO ring buffer (capacity 2) and capacity 0 clamps to 1.
+        for menu_id in ["ctx-1", "ctx-2", "ctx-3", "ctx-4"] {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "popup",
+                menu_id,
+            )));
+            assert_next_menu_event(MenuEvent::ContextMenuOpened {
+                id: menu_id.to_string(),
+                x: None,
+                y: None,
+            });
+        }
+        let history_ids: Vec<String> = backend
+            .popup_history()
+            .into_iter()
+            .map(|r| r.menu_id)
+            .collect();
+        assert_eq!(history_ids, vec!["ctx-3", "ctx-4"]);
+
+        // 5. Shutdown detaches inline dispatcher and deactivates backend cleanly.
+        host.shutdown();
+        assert!(!backend.is_active());
+        assert!(matches!(
+            backend.trigger_item("file.export.pdf"),
+            Err(MenuError::NotInitialized)
+        ));
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
+
+        // Capacity 0 clamps safely to 1.
+        let cap_zero = WebMenuBackend::with_popup_history_capacity(0);
+        let cap_cfg = MenuConfig::new()
+            .with_context_menu(ContextMenuConfig::new("a", vec![]))
+            .with_context_menu(ContextMenuConfig::new("b", vec![]));
+        let mut cap_created = cap_zero.create(&cap_cfg).unwrap();
+        cap_created.handle.popup_context_menu("a", None).unwrap();
+        cap_created.handle.popup_context_menu("b", None).unwrap();
+        assert_eq!(
+            cap_zero
+                .popup_history()
+                .into_iter()
+                .map(|r| r.menu_id)
+                .collect::<Vec<_>>(),
+            vec!["b"]
+        );
     }
 }

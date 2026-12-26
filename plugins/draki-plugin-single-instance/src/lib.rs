@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use web::{
-    DEFAULT_WEB_LEASE_TTL_MS, WEB_CHANNEL_PREFIX, WebInstanceLease, WebSingleInstanceCoordinator,
-    WebSingleInstanceGuard,
+    DEFAULT_WEB_FORWARDED_CAPACITY, DEFAULT_WEB_LEASE_TTL_MS, WEB_CHANNEL_PREFIX, WebInstanceLease,
+    WebSingleInstanceCoordinator, WebSingleInstanceGuard, web_lease_renewal_interval_ms,
 };
 
 /// Canonical plugin name registered in [`draki_runtime::AppLifecycle`].
@@ -1246,6 +1246,108 @@ mod tests {
 
         drop(replacement);
         assert!(!endpoint.exists());
+    }
+
+    #[test]
+    fn web_instance_id_formatters_and_lease_renewal_interval_prevent_collisions() {
+        // Renewal interval is (lease_ttl_ms / 3).max(1000).
+        assert_eq!(web_lease_renewal_interval_ms(0), 1_000);
+        assert_eq!(web_lease_renewal_interval_ms(1_500), 1_000);
+        assert_eq!(web_lease_renewal_interval_ms(3_000), 1_000);
+        assert_eq!(web_lease_renewal_interval_ms(15_000), 5_000);
+        assert_eq!(web_lease_renewal_interval_ms(u64::MAX), u64::MAX / 3);
+
+        // Random-bytes formatter covers all hex nibbles 0..=f with exact zero-padded lowercase output.
+        let sample_bytes = [
+            0x00, 0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60, 0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6,
+            0xd7, 0xfe,
+        ];
+        assert_eq!(
+            web::format_random_bytes_instance_id(&sample_bytes),
+            "tab-000a1b2c3d4e5f60718293a4b5c6d7fe"
+        );
+        assert_eq!(
+            web::format_fallback_instance_id(0x0000_018b_cf56_4a00, 0x3fe0_0000_0000_0001, 42),
+            "tab-0000018bcf564a00-3fe0000000000001-42"
+        );
+
+        // Deterministic FIFO eviction and shrink-on-reconfigure using explicit timestamps (no wall clock).
+        let coord = WebSingleInstanceCoordinator::new("dev.draki.fifo-tabs")
+            .unwrap()
+            .with_lease_ttl_ms(10_000)
+            .with_forwarded_capacity(2);
+        let host = AppLifecycle::with_target_and_capacity(
+            "Tabs",
+            "dev.draki.fifo-tabs",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            16,
+        );
+        let primary = coord
+            .acquire_at(
+                "tab-primary",
+                1_000,
+                &SecondInstancePayload::new(vec!["/primary".to_string()], "/"),
+                host.handle(),
+                Arc::new(DummySecondInstanceListener),
+                true,
+            )
+            .expect("first tab acquires primary lease");
+        let p1 = SecondInstancePayload::new(vec!["/second-1".to_string()], "/");
+        let p2 = SecondInstancePayload::new(vec!["/second-2".to_string()], "/");
+        let p3 = SecondInstancePayload::new(vec!["/second-3".to_string()], "/");
+        for (idx, payload) in [&p1, &p2, &p3].into_iter().enumerate() {
+            let err = coord
+                .acquire_at(
+                    format!("tab-sec-{idx}"),
+                    1_500,
+                    payload,
+                    host.handle(),
+                    Arc::new(DummySecondInstanceListener),
+                    true,
+                )
+                .err()
+                .expect("secondary tab must observe AlreadyRunning");
+            assert!(matches!(
+                err,
+                SingleInstanceError::AlreadyRunning { forwarded: true }
+            ));
+        }
+        assert_eq!(coord.forwarded_payloads(), vec![p2.clone(), p3.clone()]);
+
+        // Shrinking an already-populated coordinator and clamping capacity 0 -> 1 retains newest.
+        let clamped = coord.with_forwarded_capacity(0);
+        assert_eq!(clamped.forwarded_payloads(), vec![p3]);
+        drop(primary);
+
+        // Auto-generated instance IDs in `acquire()` never collide between two sequential calls.
+        let auto_coord = WebSingleInstanceCoordinator::new("dev.draki.unique-auto")
+            .unwrap()
+            .with_lease_ttl_ms(u64::MAX / 2);
+        let auto_primary = auto_coord
+            .acquire(
+                &SecondInstancePayload::new(vec!["/first".to_string()], "/"),
+                host.handle(),
+                Arc::new(DummySecondInstanceListener),
+                true,
+            )
+            .expect("first auto acquire becomes primary");
+        let auto_second_payload = SecondInstancePayload::new(vec!["/second".to_string()], "/");
+        let auto_err = auto_coord
+            .acquire(
+                &auto_second_payload,
+                host.handle(),
+                Arc::new(DummySecondInstanceListener),
+                true,
+            )
+            .err()
+            .expect("second auto acquire must generate a distinct instance_id and forward");
+        assert!(matches!(
+            auto_err,
+            SingleInstanceError::AlreadyRunning { forwarded: true }
+        ));
+        assert_eq!(auto_coord.forwarded_payloads(), vec![auto_second_payload]);
+        drop(auto_primary);
     }
 
     #[cfg(windows)]

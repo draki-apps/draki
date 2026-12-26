@@ -6,11 +6,9 @@ mod policy;
 
 use std::path::Path;
 
-use draki_runtime::{
-    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform,
-};
+use draki_runtime::{BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform};
 
-pub use backend::{OpenerBackend, SystemOpener, WebOpener};
+pub use backend::{DEFAULT_WEB_OPENED_URLS_CAPACITY, OpenerBackend, SystemOpener, WebOpener};
 pub use error::OpenerError;
 pub use policy::{AllowedSchemes, DEFAULT_ALLOWED_SCHEMES};
 
@@ -35,19 +33,22 @@ impl OpenerPlugin<WebOpener> {
 
 impl<B: OpenerBackend> OpenerPlugin<B> {
     pub fn new(backend: B) -> Self {
+        let allowed_schemes = backend.initial_allowed_schemes().unwrap_or_default();
         Self {
             backend,
-            allowed_schemes: AllowedSchemes::default(),
+            allowed_schemes,
         }
     }
 
     pub fn with_allowed_schemes(mut self, allowed_schemes: AllowedSchemes) -> Self {
         self.allowed_schemes = allowed_schemes;
+        self.backend.sync_allowed_schemes(&self.allowed_schemes);
         self
     }
 
     pub fn allow_scheme(mut self, scheme: impl AsRef<str>) -> Self {
         self.allowed_schemes = self.allowed_schemes.allow(scheme);
+        self.backend.sync_allowed_schemes(&self.allowed_schemes);
         self
     }
 
@@ -62,13 +63,14 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
     /// Validates `raw_url` against [`AllowedSchemes`] before delegating to the backend.
     pub fn open_url(&self, raw_url: &str) -> Result<(), OpenerError> {
         let parsed = self.allowed_schemes.validate_url(raw_url)?;
-        self.backend.open_url(&parsed)
+        self.backend.open_url_validated(&parsed)
     }
 
-    /// Verifies that `path` exists on disk before delegating to the backend.
+    /// Verifies that `path` exists on disk (when the backend supports local paths) before
+    /// delegating to the backend.
     pub fn open_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
         let path = path.as_ref();
-        if !path.exists() {
+        if self.backend.supports_local_paths() && !path.exists() {
             return Err(OpenerError::PathNotFound {
                 path: path.to_path_buf(),
             });
@@ -76,10 +78,11 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
         self.backend.open_path(path)
     }
 
-    /// Verifies that `path` exists on disk before revealing it in the OS file manager.
+    /// Verifies that `path` exists on disk (when the backend supports local paths) before
+    /// revealing it in the OS file manager.
     pub fn reveal_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
         let path = path.as_ref();
-        if !path.exists() {
+        if self.backend.supports_local_paths() && !path.exists() {
             return Err(OpenerError::PathNotFound {
                 path: path.to_path_buf(),
             });
@@ -94,11 +97,11 @@ impl<B: OpenerBackend + 'static> DrakiPlugin for OpenerPlugin<B> {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        ALL_TARGETS
+        self.backend.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        ALL_ENGINES
+        self.backend.supported_engines()
     }
 
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
@@ -139,7 +142,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
+    use draki_runtime::{
+        ALL_ENGINES, ALL_TARGETS, AppCommand, AppLifecycle, DESKTOP_ENGINES, DESKTOP_TARGETS,
+        EngineKind, PluginEvent,
+    };
     use tempfile::TempDir;
     use url::Url;
 
@@ -500,5 +506,141 @@ mod tests {
         host.register_plugin(plugin)
             .expect("opener plugin must support EngineKind::Web + TargetPlatform::Wasm");
         host.boot().unwrap();
+    }
+
+    #[test]
+    fn web_opener_syncs_allowed_schemes_enforces_hard_denylist_bounds_urls_and_skips_exists_check()
+    {
+        // 1. Single source of truth: OpenerPlugin::web().allow_scheme("draki") works end-to-end.
+        let custom_web = OpenerPlugin::web().allow_scheme("draki");
+        assert!(custom_web.backend().allowed_schemes().is_allowed("draki"));
+        custom_web
+            .open_url("draki://open/workspace")
+            .expect("custom allowed scheme must succeed through WebOpener");
+        assert_eq!(
+            custom_web.backend().opened_urls(),
+            vec!["draki://open/workspace".to_string()]
+        );
+
+        // Shared Arc<WebOpener> also respects OpenerPlugin::allow_scheme.
+        let shared_web = Arc::new(WebOpener::new());
+        let arc_plugin = OpenerPlugin::new(Arc::clone(&shared_web)).allow_scheme("draki");
+        arc_plugin
+            .open_url("draki://from-arc")
+            .expect("Arc<WebOpener> must honor plugin allow_scheme");
+        assert_eq!(
+            shared_web.opened_urls(),
+            vec!["draki://from-arc".to_string()]
+        );
+
+        // Pre-configured WebOpener::with_allowed_schemes is inherited (not unioned with defaults).
+        let preconfigured = OpenerPlugin::new(WebOpener::with_allowed_schemes(
+            AllowedSchemes::from_schemes(["draki"]),
+        ));
+        preconfigured
+            .open_url("draki://inherited")
+            .expect("OpenerPlugin::new must inherit backend's initial allowed schemes");
+        assert!(matches!(
+            preconfigured.open_url("https://example.com"),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "https"
+        ));
+
+        // with_allowed_schemes on OpenerPlugin::web() syncs into WebOpener and replaces defaults.
+        let replaced_policy =
+            OpenerPlugin::web().with_allowed_schemes(AllowedSchemes::from_schemes(["draki"]));
+        assert!(replaced_policy.backend().allowed_schemes().is_allowed("draki"));
+        assert!(!replaced_policy.backend().allowed_schemes().is_allowed("https"));
+        replaced_policy
+            .open_url("draki://synced")
+            .expect("synced custom scheme must succeed");
+        assert!(matches!(
+            replaced_policy.open_url("https://example.com"),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "https"
+        ));
+
+        // Hard browser unsafe-scheme denylist still blocks dangerous schemes even if allow_scheme is called.
+        let unsafe_attempt = OpenerPlugin::web()
+            .allow_scheme("javascript")
+            .allow_scheme("vbscript")
+            .allow_scheme("data")
+            .allow_scheme("file");
+        for (raw, expected_scheme) in [
+            ("javascript:alert(1)", "javascript"),
+            ("vbscript:msgbox(1)", "vbscript"),
+            ("data:text/html,<h1>x</h1>", "data"),
+            ("file:///etc/passwd", "file"),
+        ] {
+            assert!(
+                matches!(
+                    unsafe_attempt.open_url(raw),
+                    Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == expected_scheme
+                ),
+                "WebOpener must always reject `{raw}`"
+            );
+        }
+        assert!(
+            unsafe_attempt.backend().opened_urls().is_empty(),
+            "rejected unsafe schemes must never enter opened_urls"
+        );
+
+        // 2. Non-existent local paths return Unsupported (NOT PathNotFound) through WebOpener.
+        let dir = TempDir::new().expect("create temp dir");
+        let nonexistent = dir.path().join("does-not-exist.txt");
+        assert!(matches!(
+            custom_web.open_path(&nonexistent),
+            Err(OpenerError::Unsupported(_))
+        ));
+        assert!(matches!(
+            custom_web.reveal_path(&nonexistent),
+            Err(OpenerError::Unsupported(_))
+        ));
+
+        // 3. Opened URLs ring buffer enforces FIFO eviction and clamps capacity 0 -> 1.
+        let bounded = OpenerPlugin::new(WebOpener::new().with_max_opened_urls(2));
+        for idx in 1..=4 {
+            bounded
+                .open_url(&format!("https://draki.dev/{idx}"))
+                .unwrap();
+        }
+        assert_eq!(
+            bounded.backend().opened_urls(),
+            vec![
+                "https://draki.dev/3".to_string(),
+                "https://draki.dev/4".to_string(),
+            ]
+        );
+
+        let cap_zero = OpenerPlugin::new(WebOpener::new().with_max_opened_urls(0));
+        cap_zero.open_url("https://draki.dev/first").unwrap();
+        cap_zero.open_url("https://draki.dev/second").unwrap();
+        assert_eq!(
+            cap_zero.backend().opened_urls(),
+            vec!["https://draki.dev/second".to_string()]
+        );
+
+        // 4. Backend-driven targets/engines: SystemOpener is desktop-only, WebOpener is all.
+        assert_eq!(custom_web.supported_targets(), ALL_TARGETS);
+        assert_eq!(custom_web.supported_engines(), ALL_ENGINES);
+        let sys = OpenerPlugin::system();
+        assert_eq!(sys.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(sys.supported_engines(), DESKTOP_ENGINES);
+        assert!(!sys.metadata().supports_target(TargetPlatform::Wasm));
+        assert!(!sys.metadata().supports_engine(EngineKind::Web));
+        assert!(sys.metadata().supports_engine(EngineKind::Tui));
+
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebSysOpenerReject",
+            "dev.draki.websysopenerreject",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            4,
+        );
+        assert!(matches!(
+            wasm_host.register_plugin(sys),
+            Err(draki_runtime::PluginError::UnsupportedPlatform {
+                plugin: "opener",
+                target: TargetPlatform::Wasm,
+            })
+        ));
     }
 }

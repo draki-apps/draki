@@ -26,7 +26,8 @@ pub use audit::{
     audit_tree_with_options, composite_over, contrast_ratio, relative_luminance,
 };
 pub use backend::{
-    A11yBackend, AccessKitBackend, DEFAULT_MAX_UPDATES, InMemoryA11yBackend, WebAriaBackend,
+    A11yBackend, AccessKitBackend, DEFAULT_MAX_UPDATES, DomAriaSyncDiff, InMemoryA11yBackend,
+    WebAriaBackend,
 };
 pub use error::A11yError;
 pub use focus::{FocusManager, FocusTrapFrame};
@@ -821,8 +822,11 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
     }
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
-        let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
-        guard.app_handle = None;
+        {
+            let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+            guard.app_handle = None;
+        }
+        self.backend.shutdown();
     }
 }
 

@@ -1,13 +1,14 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::announcer::{A11yPreferences, AnnouncementRecord, DEFAULT_MAX_ANNOUNCEMENTS};
 use crate::error::A11yError;
-#[cfg(target_arch = "wasm32")]
 use crate::tree::A11yLivePoliteness;
 
 /// Default bounded capacity for recorded AccessKit tree updates.
 pub const DEFAULT_MAX_UPDATES: usize = 64;
+
+const ZERO_WIDTH_SPACE: char = '\u{200B}';
 
 /// Engine-agnostic accessibility delivery backend receiving AccessKit updates, announcements,
 /// and user preference changes.
@@ -15,6 +16,10 @@ pub trait A11yBackend: Send + Sync {
     fn push_tree_update(&self, update: accesskit::TreeUpdate) -> Result<(), A11yError>;
     fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError>;
     fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError>;
+
+    /// Lifecycle hook invoked on [`crate::A11yPlugin::on_shutdown`] to clean up external
+    /// accessibility resources (e.g. browser DOM live regions and root attributes).
+    fn shutdown(&self) {}
 }
 
 impl<B: A11yBackend + ?Sized> A11yBackend for Arc<B> {
@@ -28,6 +33,10 @@ impl<B: A11yBackend + ?Sized> A11yBackend for Arc<B> {
 
     fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
         (**self).set_preferences(prefs)
+    }
+
+    fn shutdown(&self) {
+        (**self).shutdown();
     }
 }
 
@@ -238,9 +247,71 @@ impl A11yBackend for InMemoryA11yBackend {
     }
 }
 
+/// Computed DOM attribute synchronization diff for a single `[data-a11y-id]` element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomAriaSyncDiff {
+    pub a11y_id: String,
+    pub set_attrs: BTreeMap<String, String>,
+    pub remove_keys: Vec<String>,
+}
+
+fn compute_dom_aria_diffs(
+    previous_keys: &mut BTreeMap<String, BTreeSet<String>>,
+    targets: &[(String, BTreeMap<String, String>)],
+) -> Vec<DomAriaSyncDiff> {
+    let mut next_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut diffs = Vec::with_capacity(targets.len());
+
+    for (a11y_id, attrs) in targets {
+        let current_keys: BTreeSet<String> = attrs.keys().cloned().collect();
+        let remove_keys = previous_keys
+            .get(a11y_id)
+            .map(|prev| {
+                prev.iter()
+                    .filter(|key| !current_keys.contains(*key))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        next_keys.insert(a11y_id.clone(), current_keys);
+        diffs.push(DomAriaSyncDiff {
+            a11y_id: a11y_id.clone(),
+            set_attrs: attrs.clone(),
+            remove_keys,
+        });
+    }
+
+    for (stale_id, old_keys) in previous_keys.iter() {
+        if !next_keys.contains_key(stale_id) && !old_keys.is_empty() {
+            diffs.push(DomAriaSyncDiff {
+                a11y_id: stale_id.clone(),
+                set_attrs: BTreeMap::new(),
+                remove_keys: old_keys.iter().cloned().collect(),
+            });
+        }
+    }
+
+    *previous_keys = next_keys;
+    diffs
+}
+
+/// Formats text for a DOM `aria-live` region so repeated identical consecutive announcements
+/// alternate with a zero-width space suffix and always trigger a DOM text mutation.
+fn format_live_announcement_text(message: &str, last_rendered: Option<&str>) -> String {
+    if last_rendered == Some(message) {
+        format!("{message}{ZERO_WIDTH_SPACE}")
+    } else {
+        message.to_string()
+    }
+}
+
 struct WebAriaBackendState {
     aria_snapshots: BTreeMap<accesskit::NodeId, BTreeMap<String, String>>,
     author_index: BTreeMap<String, accesskit::NodeId>,
+    synced_dom_keys: BTreeMap<String, BTreeSet<String>>,
+    last_dom_diffs: Vec<DomAriaSyncDiff>,
+    last_live_polite_text: Option<String>,
+    last_live_assertive_text: Option<String>,
     latest_tree_update: Option<accesskit::TreeUpdate>,
     announcements: VecDeque<AnnouncementRecord>,
     max_announcements: usize,
@@ -268,6 +339,10 @@ impl WebAriaBackend {
             state: Mutex::new(WebAriaBackendState {
                 aria_snapshots: BTreeMap::new(),
                 author_index: BTreeMap::new(),
+                synced_dom_keys: BTreeMap::new(),
+                last_dom_diffs: Vec::new(),
+                last_live_polite_text: None,
+                last_live_assertive_text: None,
                 latest_tree_update: None,
                 announcements: VecDeque::with_capacity(max_announcements),
                 max_announcements,
@@ -307,6 +382,29 @@ impl WebAriaBackend {
         guard.aria_snapshots.get(node_id).cloned()
     }
 
+    /// Returns the DOM attribute diffs computed during the most recent `push_tree_update`,
+    /// including removed stale attributes.
+    pub fn last_dom_diffs(&self) -> Vec<DomAriaSyncDiff> {
+        let guard = self
+            .state
+            .lock()
+            .expect("web aria backend mutex poisoned");
+        guard.last_dom_diffs.clone()
+    }
+
+    /// Returns the last text written to the DOM live region for `politeness`, if any.
+    pub fn last_live_region_text(&self, politeness: A11yLivePoliteness) -> Option<String> {
+        let guard = self
+            .state
+            .lock()
+            .expect("web aria backend mutex poisoned");
+        match politeness {
+            A11yLivePoliteness::Off => None,
+            A11yLivePoliteness::Polite => guard.last_live_polite_text.clone(),
+            A11yLivePoliteness::Assertive => guard.last_live_assertive_text.clone(),
+        }
+    }
+
     /// Returns the most recently pushed [`accesskit::TreeUpdate`].
     pub fn latest_tree_update(&self) -> Option<accesskit::TreeUpdate> {
         let guard = self
@@ -333,11 +431,54 @@ impl WebAriaBackend {
             .expect("web aria backend mutex poisoned");
         guard.preferences
     }
+
+    fn cleanup_state(&self, is_drop: bool) {
+        let stale_targets = {
+            let maybe_guard = match self.state.lock() {
+                Ok(guard) => Some(guard),
+                Err(_) if is_drop && std::thread::panicking() => None,
+                Err(poisoned) => panic!("web aria backend mutex poisoned: {poisoned}"),
+            };
+            if let Some(mut guard) = maybe_guard {
+                let stale: Vec<DomAriaSyncDiff> = guard
+                    .synced_dom_keys
+                    .iter()
+                    .filter(|(_, keys)| !keys.is_empty())
+                    .map(|(a11y_id, keys)| DomAriaSyncDiff {
+                        a11y_id: a11y_id.clone(),
+                        set_attrs: BTreeMap::new(),
+                        remove_keys: keys.iter().cloned().collect(),
+                    })
+                    .collect();
+                guard.synced_dom_keys.clear();
+                guard.last_dom_diffs.clear();
+                guard.last_live_polite_text = None;
+                guard.last_live_assertive_text = None;
+                stale
+            } else {
+                Vec::new()
+            }
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            sync_aria_to_dom(&stale_targets);
+            cleanup_web_dom();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = stale_targets;
+    }
 }
 
 impl Default for WebAriaBackend {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for WebAriaBackend {
+    fn drop(&mut self) {
+        self.cleanup_state(true);
     }
 }
 
@@ -360,46 +501,88 @@ impl A11yBackend for WebAriaBackend {
             aria_snapshots.insert(*node_id, attrs);
         }
 
-        #[cfg(target_arch = "wasm32")]
-        sync_aria_to_dom(&dom_targets);
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = dom_targets;
+        let dom_diffs = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("web aria backend mutex poisoned");
+            let diffs = compute_dom_aria_diffs(&mut guard.synced_dom_keys, &dom_targets);
+            guard.aria_snapshots = aria_snapshots;
+            guard.author_index = author_index;
+            guard.last_dom_diffs = diffs.clone();
+            guard.latest_tree_update = Some(update);
+            diffs
+        };
 
-        let mut guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
-        guard.aria_snapshots = aria_snapshots;
-        guard.author_index = author_index;
-        guard.latest_tree_update = Some(update);
+        #[cfg(target_arch = "wasm32")]
+        {
+            ensure_live_regions_in_dom();
+            sync_aria_to_dom(&dom_diffs);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = dom_diffs;
+
         Ok(())
     }
 
     fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError> {
-        #[cfg(target_arch = "wasm32")]
-        sync_live_announcement_to_dom(record);
+        let rendered_text = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("web aria backend mutex poisoned");
+            if guard.announcements.len() == guard.max_announcements {
+                guard.announcements.pop_front();
+            }
+            guard.announcements.push_back(record.clone());
+            match record.politeness {
+                A11yLivePoliteness::Off => None,
+                A11yLivePoliteness::Polite => {
+                    let rendered = format_live_announcement_text(
+                        &record.message,
+                        guard.last_live_polite_text.as_deref(),
+                    );
+                    guard.last_live_polite_text = Some(rendered.clone());
+                    Some(rendered)
+                }
+                A11yLivePoliteness::Assertive => {
+                    let rendered = format_live_announcement_text(
+                        &record.message,
+                        guard.last_live_assertive_text.as_deref(),
+                    );
+                    guard.last_live_assertive_text = Some(rendered.clone());
+                    Some(rendered)
+                }
+            }
+        };
 
-        let mut guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
-        if guard.announcements.len() == guard.max_announcements {
-            guard.announcements.pop_front();
+        #[cfg(target_arch = "wasm32")]
+        if let Some(rendered) = rendered_text {
+            sync_live_announcement_to_dom(record.politeness, &rendered);
         }
-        guard.announcements.push_back(record.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = rendered_text;
+
         Ok(())
     }
 
     fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("web aria backend mutex poisoned");
+            guard.preferences = prefs;
+        }
+
         #[cfg(target_arch = "wasm32")]
         sync_preferences_to_dom(prefs);
 
-        let mut guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
-        guard.preferences = prefs;
         Ok(())
+    }
+
+    fn shutdown(&self) {
+        self.cleanup_state(false);
     }
 }
 
@@ -516,69 +699,91 @@ fn accesskit_node_to_aria_attrs(node: &accesskit::Node) -> BTreeMap<String, Stri
 }
 
 #[cfg(target_arch = "wasm32")]
+const LIVE_REGION_POLITE_ID: &str = "draki-a11y-live-polite";
+#[cfg(target_arch = "wasm32")]
+const LIVE_REGION_ASSERTIVE_ID: &str = "draki-a11y-live-assertive";
+#[cfg(target_arch = "wasm32")]
+const PREFERENCE_DOM_ATTRS: &[&str] = &[
+    "data-a11y-reduced-motion",
+    "data-a11y-high-contrast",
+    "data-a11y-screen-reader",
+];
+
+#[cfg(target_arch = "wasm32")]
 fn escape_css_attr_value(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cfg(target_arch = "wasm32")]
-fn sync_aria_to_dom(targets: &[(String, BTreeMap<String, String>)]) {
+fn sync_aria_to_dom(diffs: &[DomAriaSyncDiff]) {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
 
-    for (a11y_id, attrs) in targets {
-        let selector = format!("[data-a11y-id=\"{}\"]", escape_css_attr_value(a11y_id));
+    for diff in diffs {
+        let selector = format!(
+            "[data-a11y-id=\"{}\"]",
+            escape_css_attr_value(&diff.a11y_id)
+        );
         let Ok(Some(element)) = document.query_selector(&selector) else {
             continue;
         };
-        for (key, value) in attrs {
+        for stale_key in &diff.remove_keys {
+            let _ = element.remove_attribute(stale_key);
+        }
+        for (key, value) in &diff.set_attrs {
             let _ = element.set_attribute(key, value);
         }
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn sync_live_announcement_to_dom(record: &AnnouncementRecord) {
-    let politeness = match record.politeness {
-        A11yLivePoliteness::Off => return,
-        A11yLivePoliteness::Polite => "polite",
-        A11yLivePoliteness::Assertive => "assertive",
+fn ensure_live_region(
+    document: &web_sys::Document,
+    politeness: A11yLivePoliteness,
+) -> Option<web_sys::Element> {
+    let (region_id, live_value, role_value) = match politeness {
+        A11yLivePoliteness::Off => return None,
+        A11yLivePoliteness::Polite => (LIVE_REGION_POLITE_ID, "polite", "status"),
+        A11yLivePoliteness::Assertive => (LIVE_REGION_ASSERTIVE_ID, "assertive", "alert"),
     };
+    if let Some(existing) = document.get_element_by_id(region_id) {
+        return Some(existing);
+    }
+    let el = document.create_element("div").ok()?;
+    let _ = el.set_attribute("id", region_id);
+    let _ = el.set_attribute("aria-live", live_value);
+    let _ = el.set_attribute("aria-atomic", "true");
+    let _ = el.set_attribute("role", role_value);
+    let _ = el.set_attribute(
+        "style",
+        "position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0",
+    );
+    if let Some(body) = document.body() {
+        let _ = body.append_child(&el);
+    }
+    Some(el)
+}
 
+#[cfg(target_arch = "wasm32")]
+fn ensure_live_regions_in_dom() {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
+    let _ = ensure_live_region(&document, A11yLivePoliteness::Polite);
+    let _ = ensure_live_region(&document, A11yLivePoliteness::Assertive);
+}
 
-    let region_id = format!("draki-a11y-live-{politeness}");
-    let region = match document.get_element_by_id(&region_id) {
-        Some(el) => el,
-        None => {
-            let Ok(el) = document.create_element("div") else {
-                return;
-            };
-            let _ = el.set_attribute("id", &region_id);
-            let _ = el.set_attribute("aria-live", politeness);
-            let _ = el.set_attribute("aria-atomic", "true");
-            let _ = el.set_attribute(
-                "role",
-                if record.politeness == A11yLivePoliteness::Assertive {
-                    "alert"
-                } else {
-                    "status"
-                },
-            );
-            let _ = el.set_attribute(
-                "style",
-                "position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0",
-            );
-            if let Some(body) = document.body() {
-                let _ = body.append_child(&el);
-            }
-            el
-        }
+#[cfg(target_arch = "wasm32")]
+fn sync_live_announcement_to_dom(politeness: A11yLivePoliteness, rendered_text: &str) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
     };
-
-    region.set_text_content(Some(&record.message));
+    let Some(region) = ensure_live_region(&document, politeness) else {
+        return;
+    };
+    region.set_text_content(Some(""));
+    region.set_text_content(Some(rendered_text));
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -605,4 +810,21 @@ fn sync_preferences_to_dom(prefs: A11yPreferences) {
             "false"
         },
     );
+}
+
+#[cfg(target_arch = "wasm32")]
+fn cleanup_web_dom() {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    for region_id in [LIVE_REGION_POLITE_ID, LIVE_REGION_ASSERTIVE_ID] {
+        if let Some(el) = document.get_element_by_id(region_id) {
+            el.remove();
+        }
+    }
+    if let Some(doc_el) = document.document_element() {
+        for attr in PREFERENCE_DOM_ATTRS {
+            let _ = doc_el.remove_attribute(attr);
+        }
+    }
 }

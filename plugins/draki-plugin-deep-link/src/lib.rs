@@ -72,6 +72,63 @@ fn deep_link_from_url(raw: &str, parsed: &Url) -> DeepLinkEvent {
     }
 }
 
+fn has_ascii_control(raw: &str) -> bool {
+    raw.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+fn contains_encoded_control_or_backslash(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded <= 0x1f || decoded == 0x7f || decoded == b'\\' {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_safe_relative_web_route(
+    primary_scheme: &str,
+    raw_for_event: &str,
+    candidate: &str,
+) -> Option<DeepLinkEvent> {
+    if !candidate.starts_with('/')
+        || candidate.starts_with("//")
+        || candidate.starts_with("/\\")
+        || candidate.contains('\\')
+        || has_ascii_control(candidate)
+        || contains_encoded_control_or_backslash(candidate)
+    {
+        return None;
+    }
+    let synthetic = format!("{primary_scheme}://{candidate}");
+    let inner = Url::parse(&synthetic).ok()?;
+    if inner.host_str().is_some()
+        || !inner.path().starts_with('/')
+        || inner.path().starts_with("//")
+    {
+        return None;
+    }
+    Some(deep_link_from_url(raw_for_event, &inner))
+}
+
 /// Parses a browser location `href` into a [`DeepLinkEvent`] against `allowed_schemes`.
 ///
 /// Supports:
@@ -79,7 +136,7 @@ fn deep_link_from_url(raw: &str, parsed: &Url) -> DeepLinkEvent {
 /// 2. Web (`http`/`https`) URLs carrying a `?deep_link=<url-or-path>` query parameter.
 /// 3. Web (`http`/`https`) hash routes of the form `#/<route>` mapped onto the primary allowed scheme.
 pub fn parse_web_location(href: &str, allowed_schemes: &[String]) -> Option<DeepLinkEvent> {
-    if allowed_schemes.is_empty() {
+    if allowed_schemes.is_empty() || has_ascii_control(href) {
         return None;
     }
     let parsed = Url::parse(href).ok()?;
@@ -101,6 +158,9 @@ pub fn parse_web_location(href: &str, allowed_schemes: &[String]) -> Option<Deep
         if key != "deep_link" {
             continue;
         }
+        if has_ascii_control(&value) {
+            return None;
+        }
         let trimmed = value.trim();
         if trimmed.is_empty() {
             return None;
@@ -114,22 +174,11 @@ pub fn parse_web_location(href: &str, allowed_schemes: &[String]) -> Option<Deep
             }
             return None;
         }
-        if trimmed.starts_with('/') {
-            let synthetic = format!("{primary_scheme}://{trimmed}");
-            if let Ok(inner) = Url::parse(&synthetic) {
-                return Some(deep_link_from_url(trimmed, &inner));
-            }
-        }
-        return None;
+        return parse_safe_relative_web_route(&primary_scheme, trimmed, trimmed);
     }
 
-    if let Some(fragment) = parsed.fragment()
-        && fragment.starts_with('/')
-    {
-        let synthetic = format!("{primary_scheme}://{fragment}");
-        if let Ok(inner) = Url::parse(&synthetic) {
-            return Some(deep_link_from_url(href, &inner));
-        }
+    if let Some(fragment) = parsed.fragment() {
+        return parse_safe_relative_web_route(&primary_scheme, href, fragment);
     }
 
     None
@@ -938,5 +987,57 @@ mod tests {
             AppCommand::Navigate(Location::parse("/workspace/42"))
         );
         assert_eq!(listener.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn parse_web_location_rejects_protocol_relative_backslash_and_control_char_routes() {
+        let schemes = vec!["draki".to_string()];
+
+        for bad_href in [
+            "https://app.draki.dev/?deep_link=%2F%2Fevil.com%2Fphish",
+            "https://app.draki.dev/?deep_link=%2F%5Cevil.com",
+            "https://app.draki.dev/?deep_link=%2Fsettings%5Csecret",
+            "https://app.draki.dev/?deep_link=%2Fsettings%0Aevil",
+            "https://app.draki.dev/?deep_link=%2Fsettings%0Devil",
+            "https://app.draki.dev/?deep_link=%2Fsettings%09evil",
+            "https://app.draki.dev/?deep_link=%2Fsettings%00evil",
+            "https://app.draki.dev/?deep_link=%2Fsettings%7Fevil",
+            "https://app.draki.dev/?deep_link=%0A%2Fsettings",
+            "https://app.draki.dev/#//evil.com/phish",
+            "https://app.draki.dev/#/\\evil.com",
+            "https://app.draki.dev/#/settings\\secret",
+            "https://app.draki.dev/#/settings\x00evil",
+            "https://app.draki.dev/#/settings\x1fevil",
+            "https://app.draki.dev/#/settings\x7fevil",
+            "https://app.draki.dev/#/settings\nevil",
+            "https://app.draki.dev/#/settings%00evil",
+            "https://app.draki.dev/#/settings%0Aevil",
+            "https://app.draki.dev/#/settings%0aevil",
+            "https://app.draki.dev/#/%5Cevil.com",
+            "https://app.draki.dev/#/%5cevil.com",
+            // Invalid ?deep_link= must reject without falling through to a valid #fragment.
+            "https://app.draki.dev/?deep_link=%2F%2Fevil.com#/ok",
+        ] {
+            assert_eq!(
+                parse_web_location(bad_href, &schemes),
+                None,
+                "unsafe web deep-link location must be rejected: `{bad_href:?}`"
+            );
+        }
+
+        // Safe single-slash relative query and fragment routes still parse with host == None.
+        let safe_query =
+            parse_web_location("https://app.draki.dev/?deep_link=%2Fnotes%2F42%3Ftab%3D1", &schemes)
+                .expect("safe relative query route must parse");
+        assert_eq!(safe_query.host, None);
+        assert_eq!(safe_query.path, "/notes/42");
+        assert_eq!(safe_query.query_param("tab"), Some("1"));
+
+        let safe_fragment =
+            parse_web_location("https://app.draki.dev/#/notes/42?tab=2", &schemes)
+                .expect("safe relative fragment route must parse");
+        assert_eq!(safe_fragment.host, None);
+        assert_eq!(safe_fragment.path, "/notes/42");
+        assert_eq!(safe_fragment.query_param("tab"), Some("2"));
     }
 }

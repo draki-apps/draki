@@ -1,4 +1,9 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+
+use draki_runtime::{
+    ALL_ENGINES, ALL_TARGETS, DESKTOP_ENGINES, DESKTOP_TARGETS, EngineKind, TargetPlatform,
+};
 
 use crate::{NotificationError, NotificationRequest};
 #[cfg(any(
@@ -7,14 +12,35 @@ use crate::{NotificationError, NotificationRequest};
 ))]
 use crate::NotificationUrgency;
 
+/// Default maximum number of delivered notification records retained in [`WebNotificationBackend`].
+pub const DEFAULT_WEB_DELIVERED_CAPACITY: usize = 256;
+
 /// Platform delivery backend for desktop or web notifications.
 pub trait NotificationBackend: Send + Sync {
     fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError>;
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this backend.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
 }
 
 impl<B: NotificationBackend + ?Sized> NotificationBackend for Arc<B> {
     fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
         (**self).send(request)
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        (**self).supported_targets()
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        (**self).supported_engines()
     }
 }
 
@@ -67,27 +93,54 @@ impl NotificationBackend for NativeNotificationBackend {
     fn send(&self, _request: &NotificationRequest) -> Result<(), NotificationError> {
         Err(NotificationError::UnsupportedPlatform)
     }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        DESKTOP_ENGINES
+    }
 }
 
-/// Web Notifications API backend (`web_sys::Notification` on `wasm32`, recording backend on
-/// headless hosts for deterministic testing).
-#[derive(Debug, Default)]
+/// Web Notifications API backend (`web_sys::Notification` on `wasm32`, bounded recording backend
+/// on headless hosts for deterministic testing).
+#[derive(Debug)]
 pub struct WebNotificationBackend {
-    delivered: Mutex<Vec<NotificationRequest>>,
+    delivered: Mutex<VecDeque<NotificationRequest>>,
+    max_delivered: usize,
+}
+
+impl Default for WebNotificationBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WebNotificationBackend {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(DEFAULT_WEB_DELIVERED_CAPACITY)
     }
 
-    /// Returns all notifications successfully delivered through this backend.
+    /// Creates a web notification backend retaining at most `max_delivered` (minimum 1)
+    /// delivered notification records in FIFO order.
+    pub fn with_capacity(max_delivered: usize) -> Self {
+        let cap = max_delivered.max(1);
+        Self {
+            delivered: Mutex::new(VecDeque::with_capacity(
+                cap.min(DEFAULT_WEB_DELIVERED_CAPACITY),
+            )),
+            max_delivered: cap,
+        }
+    }
+
+    /// Returns bounded notification requests successfully delivered through this backend.
     pub fn delivered(&self) -> Vec<NotificationRequest> {
         let guard = self
             .delivered
             .lock()
             .expect("web notification backend mutex poisoned");
-        guard.clone()
+        guard.iter().cloned().collect()
     }
 
     /// Clears the recorded notification log.
@@ -106,6 +159,15 @@ impl NotificationBackend for WebNotificationBackend {
 
         #[cfg(target_arch = "wasm32")]
         {
+            let ctor = js_sys::Reflect::get(
+                &js_sys::global(),
+                &wasm_bindgen::JsValue::from_str("Notification"),
+            )
+            .map_err(|_| NotificationError::UnsupportedPlatform)?;
+            if ctor.is_undefined() || ctor.is_null() {
+                return Err(NotificationError::UnsupportedPlatform);
+            }
+
             if web_sys::Notification::permission() != web_sys::NotificationPermission::Granted {
                 return Err(NotificationError::DeliveryFailed(
                     "browser notification permission is not granted".to_string(),
@@ -126,7 +188,18 @@ impl NotificationBackend for WebNotificationBackend {
             .delivered
             .lock()
             .expect("web notification backend mutex poisoned");
-        guard.push(request.clone());
+        while guard.len() >= self.max_delivered {
+            guard.pop_front();
+        }
+        guard.push_back(request.clone());
         Ok(())
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 }

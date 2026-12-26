@@ -1,11 +1,20 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+use draki_runtime::{
+    ALL_ENGINES, ALL_TARGETS, DESKTOP_TARGETS, EngineKind, NATIVE_GUI_ENGINES, TargetPlatform,
+};
 
 use crate::{
     DialogError, FileDialogOptions, MessageButtons, MessageDialogOptions, MessageDialogResult,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::MessageLevel;
+
+/// Default maximum number of message dialog requests retained in [`WebDialogBackend`]'s ring
+/// buffer.
+pub const DEFAULT_WEB_HISTORY_CAPACITY: usize = 256;
 
 /// Abstraction over native file pickers, folder pickers, save dialogs, and message dialogs.
 pub trait DialogBackend: Send + Sync {
@@ -14,6 +23,16 @@ pub trait DialogBackend: Send + Sync {
     fn pick_folder(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError>;
     fn save_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError>;
     fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError>;
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this backend.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
 }
 
 impl<B: DialogBackend + ?Sized> DialogBackend for Arc<B> {
@@ -35,6 +54,14 @@ impl<B: DialogBackend + ?Sized> DialogBackend for Arc<B> {
 
     fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
         (**self).message(options)
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        (**self).supported_targets()
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        (**self).supported_engines()
     }
 }
 
@@ -277,6 +304,14 @@ impl DialogBackend for NativeDialogBackend {
             build_sync_message_dialog(options).show(),
         ))
     }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -314,6 +349,14 @@ impl DialogBackend for NativeDialogBackend {
             "synchronous message dialogs are unavailable on wasm32".to_string(),
         ))
     }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
+    }
 }
 
 /// Web / browser [`DialogBackend`] implementing message alerts/confirmations via
@@ -322,7 +365,8 @@ impl DialogBackend for NativeDialogBackend {
 #[derive(Debug)]
 pub struct WebDialogBackend {
     default_confirm: bool,
-    history: Mutex<Vec<MessageDialogOptions>>,
+    history: Mutex<VecDeque<MessageDialogOptions>>,
+    max_history: usize,
 }
 
 impl Default for WebDialogBackend {
@@ -339,8 +383,19 @@ impl WebDialogBackend {
     pub fn with_default_confirm(default_confirm: bool) -> Self {
         Self {
             default_confirm,
-            history: Mutex::new(Vec::new()),
+            history: Mutex::new(VecDeque::with_capacity(DEFAULT_WEB_HISTORY_CAPACITY)),
+            max_history: DEFAULT_WEB_HISTORY_CAPACITY,
         }
+    }
+
+    /// Limits the number of message dialog requests retained in memory (minimum 1, FIFO eviction).
+    pub fn with_history_capacity(mut self, max_history: usize) -> Self {
+        let cap = max_history.max(1);
+        self.max_history = cap;
+        self.history = Mutex::new(VecDeque::with_capacity(
+            cap.min(DEFAULT_WEB_HISTORY_CAPACITY),
+        ));
+        self
     }
 
     /// Returns the fallback confirmation answer used in headless non-browser environments.
@@ -348,10 +403,18 @@ impl WebDialogBackend {
         self.default_confirm
     }
 
-    /// Returns all message dialog requests received by this backend.
+    /// Returns bounded message dialog requests successfully shown through this backend.
     pub fn history(&self) -> Vec<MessageDialogOptions> {
         let guard = self.history.lock().expect("web dialog mutex poisoned");
-        guard.clone()
+        guard.iter().cloned().collect()
+    }
+
+    fn record_history(&self, options: &MessageDialogOptions) {
+        let mut guard = self.history.lock().expect("web dialog mutex poisoned");
+        while guard.len() >= self.max_history {
+            guard.pop_front();
+        }
+        guard.push_back(options.clone());
     }
 }
 
@@ -394,17 +457,12 @@ impl DialogBackend for WebDialogBackend {
     }
 
     fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
-        {
-            let mut guard = self.history.lock().expect("web dialog mutex poisoned");
-            guard.push(options.clone());
-        }
-
         #[cfg(target_arch = "wasm32")]
-        {
+        let result = {
             let window = web_sys::window()
                 .ok_or_else(|| DialogError::Backend("browser window is unavailable".to_string()))?;
             let text = format_web_dialog_message(options);
-            let result = match &options.buttons {
+            match &options.buttons {
                 MessageButtons::Ok => {
                     window
                         .alert_with_message(&text)
@@ -467,14 +525,13 @@ impl DialogBackend for WebDialogBackend {
                         cancel_label.clone()
                     })
                 }
-            };
-            Ok(result)
-        }
+            }
+        };
 
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        let result = {
             let confirmed = self.default_confirm;
-            let result = match &options.buttons {
+            match &options.buttons {
                 MessageButtons::Ok => MessageDialogResult::Ok,
                 MessageButtons::OkCustom(label) => MessageDialogResult::Custom(label.clone()),
                 MessageButtons::OkCancel => {
@@ -512,8 +569,18 @@ impl DialogBackend for WebDialogBackend {
                         cancel_label.clone()
                     })
                 }
-            };
-            Ok(result)
-        }
+            }
+        };
+
+        self.record_history(options);
+        Ok(result)
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 }

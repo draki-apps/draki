@@ -1,13 +1,20 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use draki_runtime::WindowHandleRef;
+use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform, WindowHandleRef};
 
 use crate::accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers};
 use crate::config::{ContextMenuConfig, MenuBarConfig, MenuConfig, MenuItem};
 use crate::{MenuError, MenuEvent};
 
 const IN_MEMORY_EVENT_CAPACITY: usize = 128;
+
+/// Default maximum number of context menu popup records retained in [`WebMenuBackend`].
+pub const DEFAULT_WEB_POPUP_HISTORY_CAPACITY: usize = 256;
+
+/// Synchronous callback registered by [`crate::MenuPlugin`] for inline event dispatch on hosts
+/// without a background OS pump thread (`EngineKind::Web` / `TargetPlatform::Wasm`).
+pub type InlineMenuDispatcher = Arc<dyn Fn(&MenuEvent) + Send + Sync>;
 
 /// Owning handle representing active menu bar and context menu resources; dropping releases them.
 pub trait MenuHandle: Send + 'static {
@@ -30,6 +37,12 @@ pub trait MenuHandle: Send + 'static {
     ) -> Result<(), MenuError>;
 
     fn trigger_item(&mut self, id: &str) -> Result<bool, MenuError>;
+
+    /// Registers an inline synchronous dispatcher invoked immediately when menu events fire
+    /// (avoiding reliance on [`MenuEventSource::try_recv_event`]). Returns `true` when accepted.
+    fn set_inline_dispatcher(&mut self, _dispatcher: Option<InlineMenuDispatcher>) -> bool {
+        false
+    }
 }
 
 /// Event stream polled by the background menu pump until `stop_rx` signals shutdown.
@@ -52,6 +65,17 @@ pub struct CreatedMenu {
 /// Platform backend abstraction creating native or headless menu trees and event streams.
 pub trait MenuBackend: Send + Sync {
     fn create(&self, config: &MenuConfig) -> Result<CreatedMenu, MenuError>;
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this backend (defaults to [`GUI_ENGINES`],
+    /// never including [`EngineKind::Tui`]).
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
+    }
 }
 
 /// Bounded-channel event source suitable for headless backends and custom integrations.
@@ -442,17 +466,66 @@ fn index_in_memory_items(items: &[MenuItem], out: &mut HashMap<String, InMemoryI
 
 type WebMenuCallback = Arc<dyn Fn(&MenuEvent) + Send + Sync>;
 
-#[derive(Default)]
 struct WebMenuState {
     active: bool,
     menu_bar: Option<MenuBarConfig>,
     context_menus: Vec<ContextMenuConfig>,
     items: HashMap<String, InMemoryItemState>,
+    parent_submenus: HashMap<String, String>,
     accelerators: HashMap<Accelerator, String>,
-    popup_history: Vec<ContextMenuPopupRecord>,
+    popup_history: VecDeque<ContextMenuPopupRecord>,
+    max_popup_history: usize,
     active_context_menu: Option<ContextMenuPopupRecord>,
     callbacks: Vec<WebMenuCallback>,
+    inline_dispatcher: Option<InlineMenuDispatcher>,
     event_tx: Option<flume::Sender<MenuEvent>>,
+}
+
+impl Default for WebMenuState {
+    fn default() -> Self {
+        Self::with_popup_history_capacity(DEFAULT_WEB_POPUP_HISTORY_CAPACITY)
+    }
+}
+
+impl WebMenuState {
+    fn with_popup_history_capacity(max_popup_history: usize) -> Self {
+        let cap = max_popup_history.max(1);
+        Self {
+            active: false,
+            menu_bar: None,
+            context_menus: Vec::new(),
+            items: HashMap::new(),
+            parent_submenus: HashMap::new(),
+            accelerators: HashMap::new(),
+            popup_history: VecDeque::with_capacity(cap.min(DEFAULT_WEB_POPUP_HISTORY_CAPACITY)),
+            max_popup_history: cap,
+            active_context_menu: None,
+            callbacks: Vec::new(),
+            inline_dispatcher: None,
+            event_tx: None,
+        }
+    }
+
+    fn record_popup(&mut self, record: ContextMenuPopupRecord) {
+        while self.popup_history.len() >= self.max_popup_history {
+            self.popup_history.pop_front();
+        }
+        self.popup_history.push_back(record);
+    }
+
+    fn is_effectively_enabled(&self, id: &str) -> bool {
+        let mut current = Some(id);
+        while let Some(node_id) = current {
+            let Some(item) = self.items.get(node_id) else {
+                return false;
+            };
+            if !item.enabled {
+                return false;
+            }
+            current = self.parent_submenus.get(node_id).map(String::as_str);
+        }
+        true
+    }
 }
 
 /// Web / WASM [`MenuBackend`] storing menu bar & context menu trees, matching [`Accelerator`]
@@ -465,6 +538,16 @@ pub struct WebMenuBackend {
 impl WebMenuBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a web menu backend retaining at most `max_popup_history` (minimum 1) context menu
+    /// popup records in FIFO order.
+    pub fn with_popup_history_capacity(max_popup_history: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(WebMenuState::with_popup_history_capacity(
+                max_popup_history,
+            ))),
+        }
     }
 
     /// Registers a synchronous callback invoked whenever a menu item is clicked, toggled, or a
@@ -513,7 +596,7 @@ impl WebMenuBackend {
 
     pub fn popup_history(&self) -> Vec<ContextMenuPopupRecord> {
         let guard = self.state.lock().expect("web menu state mutex poisoned");
-        guard.popup_history.clone()
+        guard.popup_history.iter().cloned().collect()
     }
 
     pub fn active_context_menu(&self) -> Option<ContextMenuPopupRecord> {
@@ -526,16 +609,18 @@ impl WebMenuBackend {
         guard.active_context_menu = None;
     }
 
-    /// Returns the ID of the enabled menu item bound to `accelerator`, if any.
+    /// Returns the ID of the effectively enabled menu item (checking every ancestor submenu)
+    /// bound to `accelerator`, if any.
     pub fn match_accelerator(&self, accelerator: Accelerator) -> Option<String> {
         let guard = self.state.lock().expect("web menu state mutex poisoned");
         let item_id = guard.accelerators.get(&accelerator)?;
-        let item = guard.items.get(item_id)?;
-        item.enabled.then(|| item_id.clone())
+        guard
+            .is_effectively_enabled(item_id)
+            .then(|| item_id.clone())
     }
 
     /// Matches `accelerator` against registered menu shortcuts and triggers the corresponding
-    /// item if it is enabled, returning `Ok(Some(item_id))` when triggered.
+    /// item if it is effectively enabled, returning `Ok(Some(item_id))` when triggered.
     pub fn handle_accelerator(&self, accelerator: Accelerator) -> Result<Option<String>, MenuError> {
         let Some(item_id) = self.match_accelerator(accelerator) else {
             return Ok(None);
@@ -557,22 +642,40 @@ impl WebMenuBackend {
     }
 
     /// Triggers an action or toggles a check menu item synchronously, invoking registered
-    /// callbacks and queuing the event for the enclosing [`crate::MenuPlugin`].
+    /// callbacks and any attached inline plugin dispatcher immediately without holding locks.
     pub fn trigger_item(&self, id: &str) -> Result<bool, MenuError> {
-        let (tx, callbacks, event) = {
+        enum LeafKind {
+            Action,
+            Check,
+        }
+
+        let (tx, callbacks, inline_dispatcher, event) = {
             let mut guard = self.state.lock().expect("web menu state mutex poisoned");
             if !guard.active {
                 return Err(MenuError::NotInitialized);
             }
-            let Some(item) = guard.items.get_mut(id) else {
-                return Err(MenuError::ItemNotFound { id: id.to_string() });
+            let leaf_kind = match guard.items.get(id) {
+                None => return Err(MenuError::ItemNotFound { id: id.to_string() }),
+                Some(item) => match item.kind {
+                    InMemoryItemKind::Action => LeafKind::Action,
+                    InMemoryItemKind::Check => LeafKind::Check,
+                    InMemoryItemKind::Submenu => {
+                        return Err(MenuError::BackendFailed(format!(
+                            "submenu `{id}` cannot be triggered directly as a leaf action"
+                        )));
+                    }
+                },
             };
-            if !item.enabled {
+            if !guard.is_effectively_enabled(id) {
                 return Ok(false);
             }
-            let event = match item.kind {
-                InMemoryItemKind::Action => MenuEvent::ItemClicked { id: id.to_string() },
-                InMemoryItemKind::Check => {
+            let event = match leaf_kind {
+                LeafKind::Action => MenuEvent::ItemClicked { id: id.to_string() },
+                LeafKind::Check => {
+                    let item = guard
+                        .items
+                        .get_mut(id)
+                        .expect("item presence verified above");
                     let next = !item.checked.unwrap_or(false);
                     item.checked = Some(next);
                     if let Some(menu_bar) = &mut guard.menu_bar {
@@ -586,21 +689,23 @@ impl WebMenuBackend {
                         checked: next,
                     }
                 }
-                InMemoryItemKind::Submenu => {
-                    return Err(MenuError::BackendFailed(format!(
-                        "submenu `{id}` cannot be triggered directly as a leaf action"
-                    )));
-                }
             };
-            let tx = guard.event_tx.clone();
+            let inline_dispatcher = guard.inline_dispatcher.clone();
+            let tx = if inline_dispatcher.is_none() {
+                guard.event_tx.clone()
+            } else {
+                None
+            };
             let callbacks = guard.callbacks.clone();
-            (tx, callbacks, event)
+            (tx, callbacks, inline_dispatcher, event)
         };
 
         for cb in callbacks {
             cb(&event);
         }
-        if let Some(tx) = tx {
+        if let Some(dispatcher) = inline_dispatcher {
+            dispatcher(&event);
+        } else if let Some(tx) = tx {
             let _ = tx.try_send(event);
         }
         Ok(true)
@@ -613,13 +718,16 @@ impl MenuBackend for WebMenuBackend {
         let (tx, rx) = flume::bounded(IN_MEMORY_EVENT_CAPACITY);
 
         let mut items = HashMap::new();
+        let mut parent_submenus = HashMap::new();
         let mut accelerators = HashMap::new();
         if let Some(menu_bar) = &config.menu_bar {
             index_in_memory_items(&menu_bar.items, &mut items);
+            index_parent_submenus(&menu_bar.items, None, &mut parent_submenus);
             index_web_accelerators(&menu_bar.items, &mut accelerators)?;
         }
         for ctx_menu in &config.context_menus {
             index_in_memory_items(&ctx_menu.items, &mut items);
+            index_parent_submenus(&ctx_menu.items, None, &mut parent_submenus);
             index_web_accelerators(&ctx_menu.items, &mut accelerators)?;
         }
 
@@ -629,8 +737,10 @@ impl MenuBackend for WebMenuBackend {
             guard.menu_bar = config.menu_bar.clone();
             guard.context_menus = config.context_menus.clone();
             guard.items = items;
+            guard.parent_submenus = parent_submenus;
             guard.accelerators = accelerators;
             guard.active_context_menu = None;
+            guard.inline_dispatcher = None;
             guard.event_tx = Some(tx);
         }
 
@@ -641,6 +751,14 @@ impl MenuBackend for WebMenuBackend {
             event_source: Box::new(ChannelMenuEventSource::new(rx)),
         })
     }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
+    }
 }
 
 struct WebMenuHandle {
@@ -649,10 +767,16 @@ struct WebMenuHandle {
 
 impl Drop for WebMenuHandle {
     fn drop(&mut self) {
-        let mut guard = self.state.lock().expect("web menu state mutex poisoned");
-        guard.active = false;
-        guard.active_context_menu = None;
-        guard.event_tx = None;
+        match self.state.lock() {
+            Ok(mut guard) => {
+                guard.active = false;
+                guard.active_context_menu = None;
+                guard.inline_dispatcher = None;
+                guard.event_tx = None;
+            }
+            Err(_) if std::thread::panicking() => {}
+            Err(poisoned) => panic!("web menu state mutex poisoned: {poisoned}"),
+        }
     }
 }
 
@@ -713,7 +837,7 @@ impl MenuHandle for WebMenuHandle {
         menu_id: &str,
         position: Option<(f32, f32)>,
     ) -> Result<(), MenuError> {
-        let (tx, callbacks, event) = {
+        let (tx, callbacks, inline_dispatcher, event) = {
             let mut guard = self.state.lock().expect("web menu state mutex poisoned");
             if !guard.context_menus.iter().any(|m| m.id == menu_id) {
                 return Err(MenuError::ContextMenuNotFound {
@@ -725,7 +849,7 @@ impl MenuHandle for WebMenuHandle {
                 position,
             };
             guard.active_context_menu = Some(record.clone());
-            guard.popup_history.push(record);
+            guard.record_popup(record);
             let (x, y) = match position {
                 Some((px, py)) => (Some(px), Some(py)),
                 None => (None, None),
@@ -735,13 +859,21 @@ impl MenuHandle for WebMenuHandle {
                 x,
                 y,
             };
-            (guard.event_tx.clone(), guard.callbacks.clone(), event)
+            let inline_dispatcher = guard.inline_dispatcher.clone();
+            let tx = if inline_dispatcher.is_none() {
+                guard.event_tx.clone()
+            } else {
+                None
+            };
+            (tx, guard.callbacks.clone(), inline_dispatcher, event)
         };
 
         for cb in callbacks {
             cb(&event);
         }
-        if let Some(tx) = tx {
+        if let Some(dispatcher) = inline_dispatcher {
+            dispatcher(&event);
+        } else if let Some(tx) = tx {
             let _ = tx.try_send(event);
         }
         Ok(())
@@ -752,6 +884,35 @@ impl MenuHandle for WebMenuHandle {
             state: Arc::clone(&self.state),
         };
         backend.trigger_item(id)
+    }
+
+    fn set_inline_dispatcher(&mut self, dispatcher: Option<InlineMenuDispatcher>) -> bool {
+        let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+        guard.inline_dispatcher = dispatcher;
+        true
+    }
+}
+
+fn index_parent_submenus(
+    items: &[MenuItem],
+    parent_id: Option<&str>,
+    out: &mut HashMap<String, String>,
+) {
+    for item in items {
+        match item {
+            MenuItem::Action { id, .. } | MenuItem::Check { id, .. } => {
+                if let Some(parent) = parent_id {
+                    out.insert(id.clone(), parent.to_string());
+                }
+            }
+            MenuItem::Submenu { id, items, .. } => {
+                if let Some(parent) = parent_id {
+                    out.insert(id.clone(), parent.to_string());
+                }
+                index_parent_submenus(items, Some(id.as_str()), out);
+            }
+            MenuItem::Predefined(_) | MenuItem::Separator => {}
+        }
     }
 }
 

@@ -7,9 +7,7 @@ mod watcher;
 use std::sync::Arc;
 use std::time::Duration;
 
-use draki_runtime::{
-    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, PluginError, TargetPlatform,
-};
+use draki_runtime::{BootContext, DrakiPlugin, EngineKind, PluginError, TargetPlatform};
 
 pub use backend::{
     ClipboardBackend, ClipboardImage, InMemoryClipboard, SystemClipboard, WebClipboard,
@@ -133,11 +131,11 @@ where
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        ALL_TARGETS
+        self.backend.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        ALL_ENGINES
+        self.backend.supported_engines()
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -173,7 +171,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use draki_runtime::{AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, PluginEvent};
+    use draki_runtime::{
+        ALL_ENGINES, ALL_TARGETS, AppCommand, AppLifecycle, CommandTryRecvError, DESKTOP_ENGINES,
+        DESKTOP_TARGETS, EngineKind, PluginEvent,
+    };
 
     use super::*;
 
@@ -690,5 +691,84 @@ mod tests {
             .expect("clipboard plugin must register on EngineKind::Web + TargetPlatform::Wasm");
         host.boot()
             .expect("web clipboard boot skips OS watcher thread cleanly");
+    }
+
+    #[test]
+    fn clipboard_plugin_targets_and_engines_are_backend_driven() {
+        struct DesktopOnlyClipboard;
+        impl ClipboardBackend for DesktopOnlyClipboard {
+            fn read_text(&self) -> Result<String, ClipboardError> {
+                Err(ClipboardError::Empty)
+            }
+            fn write_text(&self, _text: &str) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+            fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+                Err(ClipboardError::Empty)
+            }
+            fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
+                image.validate()
+            }
+            fn clear(&self) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+            fn supported_targets(&self) -> &'static [TargetPlatform] {
+                DESKTOP_TARGETS
+            }
+            fn supported_engines(&self) -> &'static [EngineKind] {
+                DESKTOP_ENGINES
+            }
+        }
+
+        let in_mem = ClipboardPlugin::new(Arc::new(InMemoryClipboard::new()));
+        assert_eq!(in_mem.supported_targets(), ALL_TARGETS);
+        assert_eq!(in_mem.supported_engines(), ALL_ENGINES);
+
+        let web = ClipboardPlugin::web();
+        assert_eq!(web.supported_targets(), ALL_TARGETS);
+        assert_eq!(web.supported_engines(), ALL_ENGINES);
+
+        // Unconditionally prove ClipboardPlugin forwards desktop-only backend capabilities and
+        // rejects Web/Wasm even on headless hosts where arboard has no display server.
+        let desktop_only = ClipboardPlugin::new(Arc::new(DesktopOnlyClipboard));
+        assert_eq!(desktop_only.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(desktop_only.supported_engines(), DESKTOP_ENGINES);
+        assert!(!desktop_only.metadata().supports_target(TargetPlatform::Wasm));
+        assert!(!desktop_only.metadata().supports_engine(EngineKind::Web));
+        assert!(desktop_only.metadata().supports_engine(EngineKind::Tui));
+
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebClipRejectStub",
+            "dev.draki.webcliprejectstub",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            4,
+        );
+        assert!(matches!(
+            wasm_host.register_plugin(desktop_only),
+            Err(PluginError::UnsupportedPlatform {
+                plugin: "clipboard",
+                target: TargetPlatform::Wasm,
+            })
+        ));
+
+        let mut web_on_linux = AppLifecycle::with_target_and_capacity(
+            "WebEngineClipRejectStub",
+            "dev.draki.webenginecliprejectstub",
+            EngineKind::Web,
+            TargetPlatform::Linux,
+            4,
+        );
+        assert!(matches!(
+            web_on_linux.register_plugin(ClipboardPlugin::new(Arc::new(DesktopOnlyClipboard))),
+            Err(PluginError::UnsupportedEngine {
+                plugin: "clipboard",
+                engine: EngineKind::Web,
+            })
+        ));
+
+        // Verify SystemClipboard's declared capabilities deterministically without touching live OS I/O.
+        assert_eq!(SystemClipboard::SUPPORTED_TARGETS, DESKTOP_TARGETS);
+        assert_eq!(SystemClipboard::SUPPORTED_ENGINES, DESKTOP_ENGINES);
     }
 }

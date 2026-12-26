@@ -1,6 +1,10 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(not(target_arch = "wasm32"))]
+use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES};
+use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform};
+
 use crate::image_ops::{CapturedImage, MonitorInfo, WindowCaptureInfo};
 use crate::ScreenshotError;
 
@@ -11,17 +15,32 @@ pub trait CaptureBackend: Send + Sync {
     fn list_windows(&self) -> Result<Vec<WindowCaptureInfo>, ScreenshotError>;
     fn capture_window(&self, window_id: u32) -> Result<CapturedImage, ScreenshotError>;
     fn has_screen_permission(&self) -> bool;
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this backend.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
+    }
 }
 
 /// Browser `<canvas>` capture backend for `wasm32` / `EngineKind::Web` applications.
 ///
 /// On `wasm32`, resolves an `HtmlCanvasElement` (by optional `canvas_id` or first `<canvas>`
 /// element in `document`) and reads RGBA pixels via `CanvasRenderingContext2d::get_image_data`.
-/// On native targets (or when configured with a custom synthetic surface), returns a clean,
-/// deterministic [`CapturedImage`] surface for unit testing without requiring a browser DOM.
+/// Real DOM errors (missing `<canvas>`, non-2D context, tainted cross-origin canvas) are
+/// propagated as `Err(ScreenshotError::CaptureFailed(...))` unless the caller explicitly opts in
+/// to a synthetic fallback surface via [`Self::with_fallback_surface`].
+///
+/// On non-`wasm32` targets, returns the configured synthetic [`CapturedImage`] surface for
+/// deterministic headless unit testing.
 pub struct WebCanvasCaptureBackend {
     canvas_id: Option<String>,
     surface: Mutex<CapturedImage>,
+    wasm_fallback_enabled: bool,
     permission_granted: AtomicBool,
 }
 
@@ -32,7 +51,8 @@ impl Default for WebCanvasCaptureBackend {
 }
 
 impl WebCanvasCaptureBackend {
-    /// Creates a web canvas capture backend with a default synthetic 2x2 RGBA surface.
+    /// Creates a web canvas capture backend that captures the browser DOM `<canvas>` on `wasm32`
+    /// and propagates DOM capture errors directly (no silent synthetic fallback on `wasm32`).
     pub fn new() -> Self {
         let default_surface = CapturedImage::new(
             2,
@@ -46,6 +66,7 @@ impl WebCanvasCaptureBackend {
         Self {
             canvas_id: None,
             surface: Mutex::new(default_surface),
+            wasm_fallback_enabled: false,
             permission_granted: AtomicBool::new(true),
         }
     }
@@ -58,13 +79,31 @@ impl WebCanvasCaptureBackend {
         }
     }
 
-    /// Creates a web canvas capture backend pre-populated with a custom deterministic surface.
+    /// Creates a web canvas capture backend pre-populated with a custom surface for non-`wasm32`
+    /// tests (still propagates real DOM capture errors on `wasm32`).
     pub fn with_surface(surface: CapturedImage) -> Self {
         Self {
             canvas_id: None,
             surface: Mutex::new(surface),
+            wasm_fallback_enabled: false,
             permission_granted: AtomicBool::new(true),
         }
+    }
+
+    /// Explicitly opts in to returning `surface` when DOM `<canvas>` capture fails on `wasm32`
+    /// (intended for headless WASM tests without a DOM `<canvas>`).
+    pub fn with_fallback_surface(surface: CapturedImage) -> Self {
+        Self {
+            canvas_id: None,
+            surface: Mutex::new(surface),
+            wasm_fallback_enabled: true,
+            permission_granted: AtomicBool::new(true),
+        }
+    }
+
+    /// Returns `true` when an explicit synthetic fallback surface was opted into for `wasm32`.
+    pub fn has_wasm_fallback(&self) -> bool {
+        self.wasm_fallback_enabled
     }
 
     /// Configures whether browser screen/canvas capture permission is granted.
@@ -94,6 +133,22 @@ impl WebCanvasCaptureBackend {
             .lock()
             .expect("web canvas capture surface mutex poisoned");
         guard.clone()
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn resolve_wasm_capture(
+        &self,
+        dom_result: Result<CapturedImage, ScreenshotError>,
+    ) -> Result<CapturedImage, ScreenshotError> {
+        match dom_result {
+            Ok(captured) => Ok(captured),
+            Err(_) if self.wasm_fallback_enabled => {
+                let fallback = self.surface_snapshot();
+                fallback.validate()?;
+                Ok(fallback)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -154,21 +209,25 @@ fn capture_dom_canvas(canvas_id: Option<&str>) -> Result<CapturedImage, Screensh
 
 impl CaptureBackend for WebCanvasCaptureBackend {
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>, ScreenshotError> {
-        let surface = self.surface_snapshot();
         #[cfg(target_arch = "wasm32")]
         let (width, height, scale_factor) = {
             let scale = web_sys::window()
                 .map(|w| w.device_pixel_ratio() as f32)
                 .unwrap_or(1.0);
             match resolve_dom_canvas(self.canvas_id.as_deref()) {
-                Ok(canvas) if canvas.width() > 0 && canvas.height() > 0 => {
-                    (canvas.width(), canvas.height(), scale)
+                Ok(canvas) => (canvas.width(), canvas.height(), scale),
+                Err(_) if self.wasm_fallback_enabled => {
+                    let surface = self.surface_snapshot();
+                    (surface.width, surface.height, scale)
                 }
-                _ => (surface.width, surface.height, scale),
+                Err(err) => return Err(err),
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let (width, height, scale_factor) = (surface.width, surface.height, 1.0);
+        let (width, height, scale_factor) = {
+            let surface = self.surface_snapshot();
+            (surface.width, surface.height, 1.0)
+        };
 
         let name = match &self.canvas_id {
             Some(id) => format!("Canvas #{id}"),
@@ -195,15 +254,7 @@ impl CaptureBackend for WebCanvasCaptureBackend {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            match capture_dom_canvas(self.canvas_id.as_deref()) {
-                Ok(captured) => Ok(captured),
-                Err(_) if self.canvas_id.is_none() => {
-                    let fallback = self.surface_snapshot();
-                    fallback.validate()?;
-                    Ok(fallback)
-                }
-                Err(err) => Err(err),
-            }
+            self.resolve_wasm_capture(capture_dom_canvas(self.canvas_id.as_deref()))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -377,5 +428,13 @@ impl CaptureBackend for XcapBackend {
         {
             true
         }
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
     }
 }

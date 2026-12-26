@@ -7,12 +7,13 @@ mod options;
 use std::path::PathBuf;
 
 use draki_runtime::{
-    ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
-    SystemEvent, TargetPlatform,
+    AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError, SystemEvent, TargetPlatform,
 };
 use serde::Serialize;
 
-pub use backend::{DialogBackend, NativeDialogBackend, WebDialogBackend};
+pub use backend::{
+    DEFAULT_WEB_HISTORY_CAPACITY, DialogBackend, NativeDialogBackend, WebDialogBackend,
+};
 pub use error::DialogError;
 pub use options::{
     FileDialogOptions, FileFilter, MessageButtons, MessageDialogOptions, MessageDialogResult,
@@ -172,11 +173,11 @@ impl<B: DialogBackend + 'static> DrakiPlugin for DialogPlugin<B> {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        ALL_TARGETS
+        self.backend.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        ALL_ENGINES
+        self.backend.supported_engines()
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -227,7 +228,10 @@ impl<B: DialogBackend + 'static> DrakiPlugin for DialogPlugin<B> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use draki_runtime::{AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, PluginEvent};
+    use draki_runtime::{
+        ALL_ENGINES, ALL_TARGETS, AppCommand, AppLifecycle, CommandTryRecvError, DESKTOP_TARGETS,
+        EngineKind, NATIVE_GUI_ENGINES, PluginEvent,
+    };
 
     use super::*;
 
@@ -830,5 +834,65 @@ mod tests {
         host.register_plugin(plugin)
             .expect("dialog plugin must support EngineKind::Web + TargetPlatform::Wasm");
         host.boot().unwrap();
+    }
+
+    #[test]
+    fn web_dialog_bounds_history_ring_buffer_and_native_backend_is_desktop_only() {
+        let bounded = WebDialogBackend::new().with_history_capacity(2);
+        for idx in 1..=4 {
+            let opts = MessageDialogOptions::new()
+                .title(format!("Notice {idx}"))
+                .buttons(MessageButtons::Ok);
+            assert_eq!(bounded.message(&opts).unwrap(), MessageDialogResult::Ok);
+        }
+        let titles: Vec<String> = bounded
+            .history()
+            .into_iter()
+            .map(|o| o.title)
+            .collect();
+        assert_eq!(titles, vec!["Notice 3", "Notice 4"]);
+
+        let cap_one = WebDialogBackend::new().with_history_capacity(0);
+        cap_one
+            .message(&MessageDialogOptions::new().title("A"))
+            .unwrap();
+        cap_one
+            .message(&MessageDialogOptions::new().title("B"))
+            .unwrap();
+        assert_eq!(
+            cap_one
+                .history()
+                .into_iter()
+                .map(|o| o.title)
+                .collect::<Vec<_>>(),
+            vec!["B"]
+        );
+
+        // Backend-driven capabilities: NativeDialogBackend is desktop native GUI only.
+        let native = DialogPlugin::native();
+        assert_eq!(native.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(native.supported_engines(), NATIVE_GUI_ENGINES);
+        assert!(!native.metadata().supports_target(TargetPlatform::Wasm));
+        assert!(!native.metadata().supports_engine(EngineKind::Web));
+        assert!(!native.metadata().supports_engine(EngineKind::Tui));
+
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebNativeDialogReject",
+            "dev.draki.webnativedialogreject",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            4,
+        );
+        assert!(matches!(
+            wasm_host.register_plugin(native),
+            Err(PluginError::UnsupportedPlatform {
+                plugin: "dialog",
+                target: TargetPlatform::Wasm,
+            })
+        ));
+
+        let web = DialogPlugin::web();
+        assert_eq!(web.supported_targets(), ALL_TARGETS);
+        assert_eq!(web.supported_engines(), ALL_ENGINES);
     }
 }

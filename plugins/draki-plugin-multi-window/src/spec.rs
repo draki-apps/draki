@@ -209,19 +209,45 @@ pub fn validate_label(raw: &str) -> Result<String, MultiWindowError> {
     Ok(trimmed.to_string())
 }
 
-/// Validates a secondary window label, rejecting the reserved `"main"` label.
+/// Returns `true` if `label` matches a reserved HTML browsing-context target keyword
+/// (`_blank`, `_self`, `_parent`, `_top`) case-insensitively.
+pub(crate) fn is_reserved_html_target(label: &str) -> bool {
+    matches!(
+        label.to_ascii_lowercase().as_str(),
+        "_blank" | "_self" | "_parent" | "_top"
+    )
+}
+
+/// Validates a secondary window label, rejecting the reserved `"main"` label and reserved HTML
+/// browsing-context target keywords (`_blank`, `_self`, `_parent`, `_top`).
 pub fn validate_secondary_label(raw: &str) -> Result<String, MultiWindowError> {
     let label = validate_label(raw)?;
     if label == PRIMARY_WINDOW_LABEL {
         return Err(MultiWindowError::ReservedPrimaryLabel);
     }
+    if is_reserved_html_target(&label) {
+        return Err(MultiWindowError::InvalidLabel { label });
+    }
     Ok(label)
 }
 
 /// Validates a route URL passed to window opening or navigation.
+///
+/// Rejects protocol-relative paths (`//...`), backslash-prefixed or backslash-containing paths
+/// (`/\...`, `...\\...`), and any ASCII control characters (`\r`, `\n`, `\t`, NUL, etc.).
 pub fn validate_route(raw: &str) -> Result<String, MultiWindowError> {
+    if raw.chars().any(char::is_control) {
+        return Err(MultiWindowError::InvalidRoute {
+            route: raw.to_string(),
+        });
+    }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/\\")
+        || trimmed.contains('\\')
+    {
         return Err(MultiWindowError::InvalidRoute {
             route: raw.to_string(),
         });

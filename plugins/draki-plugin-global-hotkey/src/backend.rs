@@ -1,7 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
@@ -10,8 +10,38 @@ use std::thread::ThreadId;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES};
+use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform};
+
 use crate::shortcut::{KeyCode, Shortcut, ShortcutModifiers};
 use crate::{HotkeyError, HotkeyPressState};
+
+/// Synchronous dispatcher invoked inline for backends operating without an OS pump thread
+/// (e.g. `wasm32` / `EngineKind::Web`).
+pub type InlineHotkeyDispatcher = Arc<dyn Fn(RawHotkeyEvent) + Send + Sync>;
+
+/// RAII guard owning an active inline hotkey dispatch subscription (and browser `keydown`
+/// listener on `wasm32`). Dropping the guard detaches all listeners immediately.
+pub struct InlineHotkeyGuard {
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl InlineHotkeyGuard {
+    pub fn new(on_drop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+}
+
+impl Drop for InlineHotkeyGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.on_drop.take() {
+            cleanup();
+        }
+    }
+}
 
 /// Raw backend event carrying the native shortcut ID and press/release transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +60,26 @@ pub trait HotkeyBackend: Send + Sync {
     fn register(&self, shortcut: &Shortcut) -> Result<u32, HotkeyError>;
     fn unregister(&self, native_id: u32) -> Result<(), HotkeyError>;
     fn event_source(&self) -> Box<dyn HotkeyEventSource>;
+
+    /// Attaches an inline synchronous event dispatcher (used when no background OS event pump
+    /// thread is spawned, such as `wasm32` / `EngineKind::Web`). Dropping the returned RAII
+    /// [`InlineHotkeyGuard`] detaches both the callback and any browser DOM listeners.
+    fn start_inline_dispatch(
+        &self,
+        _dispatcher: InlineHotkeyDispatcher,
+    ) -> Result<Option<InlineHotkeyGuard>, HotkeyError> {
+        Ok(None)
+    }
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this backend.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
+    }
 }
 
 /// Bounded-channel hotkey event source suitable for tests and custom backends.
@@ -57,14 +107,75 @@ impl HotkeyEventSource for ChannelHotkeyEventSource {
 
 const WEB_HOTKEY_CHANNEL_CAPACITY: usize = 128;
 
+#[derive(Default)]
+struct WebHotkeyState {
+    registered: HashMap<u32, Shortcut>,
+    inline_dispatchers: Vec<(u64, InlineHotkeyDispatcher)>,
+    #[cfg(target_arch = "wasm32")]
+    keydown_guard: Option<WebKeydownListenerGuard>,
+}
+
+fn modifiers_from_flags(ctrl: bool, alt: bool, shift: bool, meta: bool) -> ShortcutModifiers {
+    let mut mods = ShortcutModifiers::NONE;
+    if ctrl {
+        mods.insert(ShortcutModifiers::CONTROL);
+    }
+    if alt {
+        mods.insert(ShortcutModifiers::ALT);
+    }
+    if shift {
+        mods.insert(ShortcutModifiers::SHIFT);
+    }
+    if meta {
+        mods.insert(ShortcutModifiers::META);
+    }
+    mods
+}
+
+fn dispatch_with_web_state(
+    state: &Mutex<WebHotkeyState>,
+    event_tx: &flume::Sender<RawHotkeyEvent>,
+    candidate: Shortcut,
+    press_state: HotkeyPressState,
+) -> Option<RawHotkeyEvent> {
+    let (matched_id, dispatchers) = {
+        let guard = state.lock().expect("web hotkey registry mutex poisoned");
+        let matched = guard
+            .registered
+            .iter()
+            .find_map(|(&id, &shortcut)| (shortcut == candidate).then_some(id))?;
+        let dispatchers: Vec<InlineHotkeyDispatcher> = guard
+            .inline_dispatchers
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        (matched, dispatchers)
+    };
+    let raw = RawHotkeyEvent {
+        native_id: matched_id,
+        state: press_state,
+    };
+    if dispatchers.is_empty() {
+        let _ = event_tx.try_send(raw);
+    } else {
+        for dispatcher in dispatchers {
+            dispatcher(raw);
+        }
+    }
+    Some(raw)
+}
+
 /// Browser/in-memory [`HotkeyBackend`] for `wasm32` and `EngineKind::Web` hosts.
 ///
 /// Registers [`Shortcut`] bindings in memory without spawning OS threads and exposes
 /// [`Self::dispatch_key_event`] for matching key combinations deterministically. On `wasm32`,
-/// [`Self::attach_window_keydown_listener`] binds directly to `window` `keydown` events.
+/// [`GlobalHotkeyPlugin::on_boot`](crate::GlobalHotkeyPlugin) automatically attaches a `window`
+/// `keydown` listener (ignoring repeated key events) and dispatches matched shortcuts directly
+/// inline to [`HotkeyListener`](crate::HotkeyListener) and [`draki_runtime::AppHandle`].
 pub struct WebHotkeyBackend {
     next_id: AtomicU32,
-    registered: Arc<Mutex<HashMap<u32, Shortcut>>>,
+    next_dispatcher_id: AtomicU64,
+    state: Arc<Mutex<WebHotkeyState>>,
     event_tx: flume::Sender<RawHotkeyEvent>,
     event_rx: flume::Receiver<RawHotkeyEvent>,
 }
@@ -80,14 +191,15 @@ impl WebHotkeyBackend {
         let (event_tx, event_rx) = flume::bounded(WEB_HOTKEY_CHANNEL_CAPACITY);
         Self {
             next_id: AtomicU32::new(1),
-            registered: Arc::new(Mutex::new(HashMap::new())),
+            next_dispatcher_id: AtomicU64::new(1),
+            state: Arc::new(Mutex::new(WebHotkeyState::default())),
             event_tx,
             event_rx,
         }
     }
 
-    /// Matches a key press event against registered shortcuts, enqueuing and returning the
-    /// matching [`RawHotkeyEvent`] when found.
+    /// Matches a key press event against registered shortcuts, invoking attached inline
+    /// dispatchers (or queuing into the channel when no inline dispatcher is attached).
     pub fn dispatch_key_event(
         &self,
         key: KeyCode,
@@ -109,35 +221,8 @@ impl WebHotkeyBackend {
         meta: bool,
         state: HotkeyPressState,
     ) -> Option<RawHotkeyEvent> {
-        let mut mods = ShortcutModifiers::NONE;
-        if ctrl {
-            mods.insert(ShortcutModifiers::CONTROL);
-        }
-        if alt {
-            mods.insert(ShortcutModifiers::ALT);
-        }
-        if shift {
-            mods.insert(ShortcutModifiers::SHIFT);
-        }
-        if meta {
-            mods.insert(ShortcutModifiers::META);
-        }
-        let candidate = Shortcut::new(mods, key);
-        let matched_id = {
-            let guard = self
-                .registered
-                .lock()
-                .expect("web hotkey registry mutex poisoned");
-            guard
-                .iter()
-                .find_map(|(&id, &shortcut)| (shortcut == candidate).then_some(id))
-        }?;
-        let raw = RawHotkeyEvent {
-            native_id: matched_id,
-            state,
-        };
-        let _ = self.event_tx.try_send(raw);
-        Some(raw)
+        let candidate = Shortcut::new(modifiers_from_flags(ctrl, alt, shift, meta), key);
+        dispatch_with_web_state(&self.state, &self.event_tx, candidate, state)
     }
 
     /// Non-blocking drain of the next queued [`RawHotkeyEvent`].
@@ -149,10 +234,10 @@ impl WebHotkeyBackend {
     pub fn registered_shortcuts(&self) -> Vec<(u32, Shortcut)> {
         let mut entries: Vec<(u32, Shortcut)> = {
             let guard = self
-                .registered
+                .state
                 .lock()
                 .expect("web hotkey registry mutex poisoned");
-            guard.iter().map(|(&id, &sc)| (id, sc)).collect()
+            guard.registered.iter().map(|(&id, &sc)| (id, sc)).collect()
         };
         entries.sort_by_key(|(id, _)| *id);
         entries
@@ -172,41 +257,41 @@ impl WebHotkeyBackend {
         KeyCode::parse_token(&normalized_key)
     }
 
-    /// Attaches a `keydown` event listener to the browser `window` that forwards matching
-    /// keyboard events through [`Self::dispatch_key_event`] and calls `preventDefault()`.
+    /// Attaches a `keydown` event listener to the browser `window` that forwards non-repeat
+    /// matching keyboard events through [`Self::dispatch_key_event`] and calls `preventDefault()`.
     ///
     /// Dropping the returned [`WebKeydownListenerGuard`] detaches the listener cleanly.
     #[cfg(target_arch = "wasm32")]
     pub fn attach_window_keydown_listener(
         self: &Arc<Self>,
     ) -> Result<WebKeydownListenerGuard, HotkeyError> {
-        wasm_keydown::attach(Arc::clone(self))
+        wasm_keydown::attach_state(Arc::clone(&self.state), self.event_tx.clone())
     }
 }
 
 impl HotkeyBackend for WebHotkeyBackend {
     fn register(&self, shortcut: &Shortcut) -> Result<u32, HotkeyError> {
         let mut guard = self
-            .registered
+            .state
             .lock()
             .expect("web hotkey registry mutex poisoned");
-        if guard.values().any(|existing| existing == shortcut) {
+        if guard.registered.values().any(|existing| existing == shortcut) {
             return Err(HotkeyError::RegistrationFailed {
                 shortcut: shortcut.to_string(),
                 message: "shortcut is already registered".to_string(),
             });
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        guard.insert(id, *shortcut);
+        guard.registered.insert(id, *shortcut);
         Ok(id)
     }
 
     fn unregister(&self, native_id: u32) -> Result<(), HotkeyError> {
         let mut guard = self
-            .registered
+            .state
             .lock()
             .expect("web hotkey registry mutex poisoned");
-        if guard.remove(&native_id).is_some() {
+        if guard.registered.remove(&native_id).is_some() {
             Ok(())
         } else {
             Err(HotkeyError::NotRegistered {
@@ -217,6 +302,93 @@ impl HotkeyBackend for WebHotkeyBackend {
 
     fn event_source(&self) -> Box<dyn HotkeyEventSource> {
         Box::new(ChannelHotkeyEventSource::new(self.event_rx.clone()))
+    }
+
+    fn start_inline_dispatch(
+        &self,
+        dispatcher: InlineHotkeyDispatcher,
+    ) -> Result<Option<InlineHotkeyGuard>, HotkeyError> {
+        let token = self.next_dispatcher_id.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_arch = "wasm32")]
+        let needs_keydown_listener;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("web hotkey registry mutex poisoned");
+            guard.inline_dispatchers.push((token, dispatcher));
+            #[cfg(target_arch = "wasm32")]
+            {
+                needs_keydown_listener = guard.keydown_guard.is_none();
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if needs_keydown_listener && web_sys::window().is_some() {
+            match wasm_keydown::attach_state(Arc::clone(&self.state), self.event_tx.clone()) {
+                Ok(new_guard) => {
+                    let redundant = {
+                        let mut guard = self
+                            .state
+                            .lock()
+                            .expect("web hotkey registry mutex poisoned");
+                        if guard.keydown_guard.is_none() && !guard.inline_dispatchers.is_empty() {
+                            guard.keydown_guard = Some(new_guard);
+                            None
+                        } else {
+                            Some(new_guard)
+                        }
+                    };
+                    drop(redundant);
+                }
+                Err(err) => {
+                    {
+                        let mut guard = self
+                            .state
+                            .lock()
+                            .expect("web hotkey registry mutex poisoned");
+                        guard.inline_dispatchers.retain(|(id, _)| *id != token);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let state = Arc::clone(&self.state);
+        Ok(Some(InlineHotkeyGuard::new(move || {
+            #[cfg(target_arch = "wasm32")]
+            let released_keydown: Option<WebKeydownListenerGuard> = match state.lock() {
+                Ok(mut guard) => {
+                    guard.inline_dispatchers.retain(|(id, _)| *id != token);
+                    if guard.inline_dispatchers.is_empty() {
+                        guard.keydown_guard.take()
+                    } else {
+                        None
+                    }
+                }
+                Err(_) if std::thread::panicking() => None,
+                Err(poisoned) => panic!("web hotkey registry mutex poisoned: {poisoned}"),
+            };
+            #[cfg(target_arch = "wasm32")]
+            drop(released_keydown);
+
+            #[cfg(not(target_arch = "wasm32"))]
+            match state.lock() {
+                Ok(mut guard) => {
+                    guard.inline_dispatchers.retain(|(id, _)| *id != token);
+                }
+                Err(_) if std::thread::panicking() => {}
+                Err(poisoned) => panic!("web hotkey registry mutex poisoned: {poisoned}"),
+            }
+        })))
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
     }
 }
 
@@ -237,14 +409,17 @@ impl Drop for WebKeydownListenerGuard {
 mod wasm_keydown {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
-    use super::{WebHotkeyBackend, WebKeydownListenerGuard};
-    use crate::HotkeyError;
+    use super::{
+        RawHotkeyEvent, Shortcut, WebHotkeyBackend, WebHotkeyState, WebKeydownListenerGuard,
+        dispatch_with_web_state, modifiers_from_flags,
+    };
+    use crate::{HotkeyError, HotkeyPressState};
 
     struct ActiveKeydownListener {
         window: web_sys::Window,
@@ -258,8 +433,9 @@ mod wasm_keydown {
             RefCell::new(HashMap::new());
     }
 
-    pub(super) fn attach(
-        backend: Arc<WebHotkeyBackend>,
+    pub(super) fn attach_state(
+        state: Arc<Mutex<WebHotkeyState>>,
+        event_tx: flume::Sender<RawHotkeyEvent>,
     ) -> Result<WebKeydownListenerGuard, HotkeyError> {
         let window = web_sys::window().ok_or_else(|| HotkeyError::RegistrationFailed {
             shortcut: "<window>".to_string(),
@@ -267,17 +443,40 @@ mod wasm_keydown {
         })?;
         let closure = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
             move |event: web_sys::KeyboardEvent| {
-                if let Some(code) =
+                let Some(code) =
                     WebHotkeyBackend::parse_dom_key_code(&event.code(), &event.key())
-                    && backend
-                        .dispatch_key_event(
-                            code,
-                            event.ctrl_key(),
-                            event.alt_key(),
-                            event.shift_key(),
-                            event.meta_key(),
-                        )
-                        .is_some()
+                else {
+                    return;
+                };
+                let candidate = Shortcut::new(
+                    modifiers_from_flags(
+                        event.ctrl_key(),
+                        event.alt_key(),
+                        event.shift_key(),
+                        event.meta_key(),
+                    ),
+                    code,
+                );
+                if event.repeat() {
+                    let is_registered = {
+                        let guard = state.lock().expect("web hotkey registry mutex poisoned");
+                        guard
+                            .registered
+                            .values()
+                            .any(|&shortcut| shortcut == candidate)
+                    };
+                    if is_registered {
+                        event.prevent_default();
+                    }
+                    return;
+                }
+                if dispatch_with_web_state(
+                    &state,
+                    &event_tx,
+                    candidate,
+                    HotkeyPressState::Pressed,
+                )
+                .is_some()
                 {
                     event.prevent_default();
                 }
@@ -595,6 +794,14 @@ impl HotkeyBackend for NativeHotkeyBackend {
         Box::new(NativeHotkeyEventSource {
             poll_interval: NATIVE_POLL_INTERVAL,
         })
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
     }
 }
 

@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::{
+    ALL_TARGETS, DESKTOP_TARGETS, EngineKind, GUI_ENGINES, NATIVE_GUI_ENGINES, TargetPlatform,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::WindowError;
@@ -133,6 +136,16 @@ pub(crate) fn validate_position(x: f32, y: f32) -> Result<(), WindowError> {
 pub trait WindowStateStore: Send + Sync {
     fn load(&self) -> Result<Option<WindowState>, WindowError>;
     fn save(&self, state: &WindowState) -> Result<(), WindowError>;
+
+    /// Declares the target platforms supported by this state store.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this state store.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
+    }
 }
 
 impl<S: WindowStateStore + ?Sized> WindowStateStore for Arc<S> {
@@ -142,6 +155,14 @@ impl<S: WindowStateStore + ?Sized> WindowStateStore for Arc<S> {
 
     fn save(&self, state: &WindowState) -> Result<(), WindowError> {
         (**self).save(state)
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        (**self).supported_targets()
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        (**self).supported_engines()
     }
 }
 
@@ -301,6 +322,14 @@ impl WindowStateStore for FileWindowStateStore {
             Ok(())
         }
     }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
+    }
 }
 
 /// Browser `localStorage`-backed [`WindowStateStore`] on `wasm32`, keyed by
@@ -410,6 +439,14 @@ impl WindowStateStore for WebWindowStateStore {
             guard.insert(self.storage_key.clone(), payload);
             Ok(())
         }
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
     }
 }
 

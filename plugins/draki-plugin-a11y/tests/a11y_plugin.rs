@@ -2622,3 +2622,236 @@ fn repromoting_existing_trap_in_nested_stacks_preserves_outside_focus_restoratio
     assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("a-2")));
     assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("outside")));
 }
+
+#[test]
+fn web_aria_backend_removes_stale_attributes_alternates_repeated_announcements_and_runs_shutdown() {
+    use draki_plugin_a11y::WebAriaBackend;
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. Stale ARIA attributes (disabled/hidden/invalid/expanded/checked/pressed/label) and
+    //    removed nodes are tracked for DOM removal on subsequent tree updates.
+    let mut tree_v1 = A11yTree::new(A11yNode::new(id("root"), A11yRole::Window).with_label("App"));
+    tree_v1
+        .insert_child(
+            &id("root"),
+            A11yNode::new(id("submit"), A11yRole::Button).with_state(A11yState {
+                label: Some("Submit".to_string()),
+                disabled: true,
+                hidden: true,
+                invalid: true,
+                expanded: Some(true),
+                pressed: Some(true),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    tree_v1
+        .insert_child(
+            &id("root"),
+            A11yNode::new(id("agree"), A11yRole::Checkbox).with_state(A11yState {
+                label: Some("Agree".to_string()),
+                checked: Some(CheckedState::True),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    tree_v1
+        .insert_child(
+            &id("root"),
+            A11yNode::new(id("ephemeral"), A11yRole::Status).with_label("Temporary"),
+        )
+        .unwrap();
+
+    let backend = Arc::new(WebAriaBackend::new());
+    let plugin = A11yPlugin::with_backend(Arc::clone(&backend));
+    plugin.set_tree(tree_v1).unwrap();
+
+    let v1_submit = backend.author_aria_attributes("submit").unwrap();
+    assert_eq!(v1_submit.get("aria-disabled").map(String::as_str), Some("true"));
+    assert_eq!(v1_submit.get("aria-hidden").map(String::as_str), Some("true"));
+    assert_eq!(v1_submit.get("aria-invalid").map(String::as_str), Some("true"));
+    assert_eq!(v1_submit.get("aria-expanded").map(String::as_str), Some("true"));
+    assert_eq!(v1_submit.get("aria-pressed").map(String::as_str), Some("true"));
+    assert_eq!(v1_submit.get("aria-label").map(String::as_str), Some("Submit"));
+
+    // Now clear all transient attributes on `submit` & `agree` and remove `ephemeral`.
+    let mut tree_v2 = A11yTree::new(A11yNode::new(id("root"), A11yRole::Window).with_label("App"));
+    tree_v2
+        .insert_child(&id("root"), A11yNode::new(id("submit"), A11yRole::Button))
+        .unwrap();
+    tree_v2
+        .insert_child(&id("root"), A11yNode::new(id("agree"), A11yRole::Checkbox))
+        .unwrap();
+    plugin.set_tree(tree_v2).unwrap();
+
+    let v2_submit = backend.author_aria_attributes("submit").unwrap();
+    assert_eq!(v2_submit.len(), 1);
+    assert_eq!(v2_submit.get("role").map(String::as_str), Some("button"));
+
+    let diffs = backend.last_dom_diffs();
+    let submit_diff = diffs
+        .iter()
+        .find(|d| d.a11y_id == "submit")
+        .expect("submit diff must exist");
+    assert_eq!(
+        submit_diff.remove_keys,
+        vec![
+            "aria-disabled",
+            "aria-expanded",
+            "aria-hidden",
+            "aria-invalid",
+            "aria-label",
+            "aria-pressed",
+        ]
+    );
+
+    let agree_diff = diffs
+        .iter()
+        .find(|d| d.a11y_id == "agree")
+        .expect("agree diff must exist");
+    assert_eq!(agree_diff.remove_keys, vec!["aria-checked", "aria-label"]);
+
+    let removed_diff = diffs
+        .iter()
+        .find(|d| d.a11y_id == "ephemeral")
+        .expect("removed node must emit attribute cleanup diff");
+    assert!(removed_diff.set_attrs.is_empty());
+    assert_eq!(removed_diff.remove_keys, vec!["aria-label", "role"]);
+
+    // Subsequent update (tree_v3) no longer emits any diff for already-cleaned `ephemeral`.
+    let mut tree_v3 = A11yTree::new(A11yNode::new(id("root"), A11yRole::Window).with_label("App"));
+    tree_v3
+        .insert_child(&id("root"), A11yNode::new(id("submit"), A11yRole::Button))
+        .unwrap();
+    tree_v3
+        .insert_child(&id("root"), A11yNode::new(id("agree"), A11yRole::Checkbox))
+        .unwrap();
+    plugin.set_tree(tree_v3).unwrap();
+    assert!(
+        backend
+            .last_dom_diffs()
+            .iter()
+            .all(|d| d.a11y_id != "ephemeral"),
+        "already-removed node must not keep emitting cleanup diffs on subsequent updates"
+    );
+
+    // 2. Repeated identical announcements alternate with `\u{200B}` so every announcement
+    //    triggers a distinct DOM mutation; polite and assertive channels stay independent.
+    plugin.announce("Saved", A11yLivePoliteness::Polite).unwrap();
+    assert_eq!(
+        backend.last_live_region_text(A11yLivePoliteness::Polite).as_deref(),
+        Some("Saved")
+    );
+    plugin.announce("Saved", A11yLivePoliteness::Polite).unwrap();
+    assert_eq!(
+        backend.last_live_region_text(A11yLivePoliteness::Polite).as_deref(),
+        Some("Saved\u{200B}")
+    );
+    plugin.announce("Saved", A11yLivePoliteness::Polite).unwrap();
+    assert_eq!(
+        backend.last_live_region_text(A11yLivePoliteness::Polite).as_deref(),
+        Some("Saved")
+    );
+
+    plugin.announce("Saved", A11yLivePoliteness::Assertive).unwrap();
+    assert_eq!(
+        backend
+            .last_live_region_text(A11yLivePoliteness::Assertive)
+            .as_deref(),
+        Some("Saved")
+    );
+    plugin.announce("Saved", A11yLivePoliteness::Assertive).unwrap();
+    assert_eq!(
+        backend
+            .last_live_region_text(A11yLivePoliteness::Assertive)
+            .as_deref(),
+        Some("Saved\u{200B}")
+    );
+
+    // 3. A11yPlugin::on_shutdown invokes backend.shutdown() (clearing live/diff tracking).
+    struct ShutdownSpyBackend {
+        inner: WebAriaBackend,
+        shutdown_calls: AtomicUsize,
+    }
+
+    impl A11yBackend for ShutdownSpyBackend {
+        fn push_tree_update(&self, update: accesskit::TreeUpdate) -> Result<(), A11yError> {
+            self.inner.push_tree_update(update)
+        }
+        fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError> {
+            self.inner.announce(record)
+        }
+        fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
+            self.inner.set_preferences(prefs)
+        }
+        fn shutdown(&self) {
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.shutdown();
+        }
+    }
+
+    let spy = Arc::new(ShutdownSpyBackend {
+        inner: WebAriaBackend::new(),
+        shutdown_calls: AtomicUsize::new(0),
+    });
+    let mut host = AppLifecycle::with_target_and_capacity(
+        "A11yShutdown",
+        "dev.draki.a11yshutdown",
+        EngineKind::Web,
+        TargetPlatform::Wasm,
+        8,
+    );
+    host.register_plugin(A11yPlugin::with_backend(Arc::clone(&spy)))
+        .unwrap();
+    host.boot().unwrap();
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "announce",
+        "Ready\npolite",
+    )));
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "announce",
+        "Alert\nassertive",
+    )));
+    assert_eq!(
+        spy.inner
+            .last_live_region_text(A11yLivePoliteness::Polite)
+            .as_deref(),
+        Some("Ready")
+    );
+    assert_eq!(
+        spy.inner
+            .last_live_region_text(A11yLivePoliteness::Assertive)
+            .as_deref(),
+        Some("Alert")
+    );
+    assert!(!spy.inner.last_dom_diffs().is_empty());
+
+    host.shutdown();
+    assert_eq!(spy.shutdown_calls.load(Ordering::SeqCst), 1);
+    assert!(spy.inner.last_dom_diffs().is_empty());
+    assert_eq!(
+        spy.inner.last_live_region_text(A11yLivePoliteness::Polite),
+        None
+    );
+    assert_eq!(
+        spy.inner
+            .last_live_region_text(A11yLivePoliteness::Assertive),
+        None
+    );
+
+    // Pushing a fresh tree after shutdown produces zero stale removals (synced_dom_keys was cleared).
+    let fresh_tree =
+        A11yTree::new(A11yNode::new(id("fresh-root"), A11yRole::Window).with_label("Fresh"));
+    spy.inner
+        .push_tree_update(fresh_tree.to_accesskit_update())
+        .unwrap();
+    assert!(
+        spy.inner
+            .last_dom_diffs()
+            .iter()
+            .all(|d| d.remove_keys.is_empty()),
+        "synced_dom_keys must be empty after shutdown so fresh trees emit no stale removals"
+    );
+}

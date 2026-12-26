@@ -8,8 +8,7 @@ mod vibrancy;
 use std::path::PathBuf;
 
 use draki_runtime::{
-    ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, GUI_ENGINES, PluginError, TargetPlatform,
-    WindowHandleRef,
+    BootContext, DrakiPlugin, EngineKind, PluginError, TargetPlatform, WindowHandleRef,
 };
 
 pub use controller::WindowController;
@@ -118,11 +117,11 @@ impl<S: WindowStateStore + 'static> DrakiPlugin for WindowPlugin<S> {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        ALL_TARGETS
+        self.store.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        GUI_ENGINES
+        self.store.supported_engines()
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -226,7 +225,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use draki_runtime::{
-        AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, WindowCommand,
+        ALL_TARGETS, AppCommand, AppLifecycle, CommandTryRecvError, DESKTOP_TARGETS, EngineKind,
+        GUI_ENGINES, NATIVE_GUI_ENGINES, WindowCommand,
     };
     use tempfile::TempDir;
 
@@ -825,5 +825,39 @@ mod tests {
                     && ev.kind == "persist_error"
                     && ev.payload.contains("read-only state store")
         ));
+    }
+
+    #[test]
+    fn window_plugin_targets_and_engines_are_backend_driven() {
+        let dir = TempDir::new().expect("create temp dir");
+        let file_plugin = WindowPlugin::with_file(dir.path().join("window-state.json"));
+        assert_eq!(file_plugin.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(file_plugin.supported_engines(), NATIVE_GUI_ENGINES);
+        assert!(!file_plugin.metadata().supports_target(TargetPlatform::Wasm));
+        assert!(!file_plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(!file_plugin.metadata().supports_engine(EngineKind::Tui));
+
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebFileStoreReject",
+            "dev.draki.webfilestorereject",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            4,
+        );
+        assert!(matches!(
+            wasm_host.register_plugin(file_plugin),
+            Err(PluginError::UnsupportedPlatform {
+                plugin: "window",
+                target: TargetPlatform::Wasm,
+            })
+        ));
+
+        let web_plugin = WindowPlugin::web("dev.draki.window.web").unwrap();
+        assert_eq!(web_plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(web_plugin.supported_engines(), GUI_ENGINES);
+
+        let mem_plugin = WindowPlugin::new(InMemoryWindowStateStore::new(None).unwrap());
+        assert_eq!(mem_plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(mem_plugin.supported_engines(), GUI_ENGINES);
     }
 }

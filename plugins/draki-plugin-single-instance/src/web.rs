@@ -1,5 +1,7 @@
 //! Browser `localStorage` tab-lease and `BroadcastChannel` single-instance coordination.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,13 +22,74 @@ use crate::{
 /// Default browser tab lease duration in milliseconds.
 pub const DEFAULT_WEB_LEASE_TTL_MS: u64 = 15_000;
 
+/// Default maximum number of forwarded secondary payloads retained in memory for native web
+/// coordinator inspection.
+pub const DEFAULT_WEB_FORWARDED_CAPACITY: usize = 256;
+
 /// Channel and `localStorage` prefix used by [`WebSingleInstanceCoordinator`].
 pub const WEB_CHANNEL_PREFIX: &str = "draki:single-instance:";
 
 const WEB_LEASE_KEY_SUFFIX: &str = ":lease";
 const MAX_WEB_PAYLOAD_BYTES: usize = 64 * 1024;
+const MIN_WEB_LEASE_RENEWAL_INTERVAL_MS: u64 = 1_000;
 
 static NEXT_WEB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Computes the periodic lease renewal interval in milliseconds for a given `lease_ttl_ms`.
+pub fn web_lease_renewal_interval_ms(lease_ttl_ms: u64) -> u64 {
+    (lease_ttl_ms / 3).max(MIN_WEB_LEASE_RENEWAL_INTERVAL_MS)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn format_random_bytes_instance_id(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(4 + bytes.len() * 2);
+    out.push_str("tab-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn format_fallback_instance_id(now_ms: u64, rand_bits: u64, seq: u64) -> String {
+    format!("tab-{now_ms:016x}-{rand_bits:016x}-{seq}")
+}
+
+fn generate_web_instance_id() -> String {
+    let seq = NEXT_WEB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::{JsCast, JsValue};
+
+        if let Some(window) = web_sys::window()
+            && let Ok(crypto) = window.crypto()
+        {
+            if let Ok(random_uuid_prop) =
+                js_sys::Reflect::get(&crypto, &JsValue::from_str("randomUUID"))
+                && let Ok(random_uuid_fn) = random_uuid_prop.dyn_into::<js_sys::Function>()
+                && let Ok(uuid_val) = random_uuid_fn.call0(&crypto)
+                && let Some(uuid) = uuid_val.as_string()
+                && !uuid.trim().is_empty()
+            {
+                return format!("tab-{uuid}");
+            }
+            let mut bytes = [0u8; 16];
+            if crypto.get_random_values_with_u8_array(&mut bytes).is_ok() {
+                return format_random_bytes_instance_id(&bytes);
+            }
+        }
+        format_fallback_instance_id(
+            js_sys::Date::now() as u64,
+            js_sys::Math::random().to_bits(),
+            seq,
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("tab-{seq}")
+    }
+}
 
 /// Serializable lease record written to `window.localStorage` (or in-memory state on native tests).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,11 +107,38 @@ struct PrimaryWebTarget {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
 struct NativeWebCoordinatorState {
     lease: Option<WebInstanceLease>,
     primary_target: Option<PrimaryWebTarget>,
-    forwarded_payloads: Vec<SecondInstancePayload>,
+    forwarded_payloads: VecDeque<SecondInstancePayload>,
+    max_forwarded_payloads: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for NativeWebCoordinatorState {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_WEB_FORWARDED_CAPACITY)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeWebCoordinatorState {
+    fn with_capacity(max_forwarded_payloads: usize) -> Self {
+        let cap = max_forwarded_payloads.max(1);
+        Self {
+            lease: None,
+            primary_target: None,
+            forwarded_payloads: VecDeque::with_capacity(cap.min(DEFAULT_WEB_FORWARDED_CAPACITY)),
+            max_forwarded_payloads: cap,
+        }
+    }
+
+    fn record_forwarded(&mut self, payload: SecondInstancePayload) {
+        while self.forwarded_payloads.len() >= self.max_forwarded_payloads {
+            self.forwarded_payloads.pop_front();
+        }
+        self.forwarded_payloads.push_back(payload);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +163,7 @@ mod wasm_channel {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
+    use super::{WebSingleInstanceCoordinator, current_time_ms, web_lease_renewal_interval_ms};
     use crate::{
         EVENT_SECOND_INSTANCE, PLUGIN_NAME, SecondInstanceListener, SecondInstancePayload,
         SingleInstanceError,
@@ -81,6 +172,35 @@ mod wasm_channel {
     struct ActiveWebChannel {
         channel: web_sys::BroadcastChannel,
         _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
+        window: Option<web_sys::Window>,
+        renew_interval_id: Option<i32>,
+        _on_renew: Option<Closure<dyn FnMut()>>,
+        on_pagehide: Option<Closure<dyn FnMut(web_sys::Event)>>,
+        on_beforeunload: Option<Closure<dyn FnMut(web_sys::Event)>>,
+    }
+
+    impl Drop for ActiveWebChannel {
+        fn drop(&mut self) {
+            self.channel.set_onmessage(None);
+            self.channel.close();
+            if let Some(window) = &self.window {
+                if let Some(interval_id) = self.renew_interval_id.take() {
+                    window.clear_interval_with_handle(interval_id);
+                }
+                if let Some(cb) = self.on_pagehide.take() {
+                    let _ = window.remove_event_listener_with_callback(
+                        "pagehide",
+                        cb.as_ref().unchecked_ref(),
+                    );
+                }
+                if let Some(cb) = self.on_beforeunload.take() {
+                    let _ = window.remove_event_listener_with_callback(
+                        "beforeunload",
+                        cb.as_ref().unchecked_ref(),
+                    );
+                }
+            }
+        }
     }
 
     static NEXT_CHANNEL_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -94,11 +214,13 @@ mod wasm_channel {
     }
 
     pub(super) fn open_primary_channel(
-        channel_name: &str,
+        coordinator: WebSingleInstanceCoordinator,
+        instance_id: String,
         handle: AppHandle,
         listener: Arc<dyn SecondInstanceListener>,
         focus_on_second_instance: bool,
     ) -> Result<u64, SingleInstanceError> {
+        let channel_name = coordinator.channel_name();
         let channel = web_sys::BroadcastChannel::new(channel_name).map_err(|err| {
             SingleInstanceError::IpcFailed {
                 message: format!("failed to create BroadcastChannel `{channel_name}`: {err:?}"),
@@ -124,25 +246,78 @@ mod wasm_channel {
         );
         channel.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
 
+        let mut active = ActiveWebChannel {
+            channel,
+            _on_message: on_message,
+            window: web_sys::window(),
+            renew_interval_id: None,
+            _on_renew: None,
+            on_pagehide: None,
+            on_beforeunload: None,
+        };
+
+        if let Some(window) = active.window.clone() {
+            let renew_coord = coordinator.clone();
+            let renew_id = instance_id.clone();
+            let on_renew = Closure::<dyn FnMut()>::new(move || {
+                let _ = renew_coord.renew_lease(&renew_id, current_time_ms());
+            });
+            let interval_ms = web_lease_renewal_interval_ms(coordinator.lease_ttl_ms())
+                .min(i32::MAX as u64) as i32;
+            let interval_id = window
+                .set_interval_with_callback_and_timeout_and_arguments_0(
+                    on_renew.as_ref().unchecked_ref(),
+                    interval_ms,
+                )
+                .map_err(|err| SingleInstanceError::IpcFailed {
+                    message: format!("failed to schedule lease renewal timer: {err:?}"),
+                })?;
+            active.renew_interval_id = Some(interval_id);
+            active._on_renew = Some(on_renew);
+
+            let pagehide_coord = coordinator.clone();
+            let pagehide_id = instance_id.clone();
+            let on_pagehide = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event| {
+                let _ = pagehide_coord.release_lease(&pagehide_id);
+            });
+            window
+                .add_event_listener_with_callback(
+                    "pagehide",
+                    on_pagehide.as_ref().unchecked_ref(),
+                )
+                .map_err(|err| SingleInstanceError::IpcFailed {
+                    message: format!("failed to attach pagehide lease release listener: {err:?}"),
+                })?;
+            active.on_pagehide = Some(on_pagehide);
+
+            let unload_coord = coordinator;
+            let unload_id = instance_id;
+            let on_beforeunload = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event| {
+                let _ = unload_coord.release_lease(&unload_id);
+            });
+            window
+                .add_event_listener_with_callback(
+                    "beforeunload",
+                    on_beforeunload.as_ref().unchecked_ref(),
+                )
+                .map_err(|err| SingleInstanceError::IpcFailed {
+                    message: format!(
+                        "failed to attach beforeunload lease release listener: {err:?}"
+                    ),
+                })?;
+            active.on_beforeunload = Some(on_beforeunload);
+        }
+
         let id = NEXT_CHANNEL_HANDLE.fetch_add(1, Ordering::Relaxed);
         ACTIVE_WEB_CHANNELS.with(|store| {
-            store.borrow_mut().insert(
-                id,
-                ActiveWebChannel {
-                    channel,
-                    _on_message: on_message,
-                },
-            );
+            store.borrow_mut().insert(id, active);
         });
         Ok(id)
     }
 
     pub(super) fn close_primary_channel(handle_id: u64) {
         ACTIVE_WEB_CHANNELS.with(|store| {
-            if let Some(active) = store.borrow_mut().remove(&handle_id) {
-                active.channel.set_onmessage(None);
-                active.channel.close();
-            }
+            let _ = store.borrow_mut().remove(&handle_id);
         });
     }
 
@@ -207,6 +382,24 @@ impl WebSingleInstanceCoordinator {
         self
     }
 
+    /// Configures the maximum number of forwarded secondary payloads retained in the native test
+    /// inspection ring buffer (minimum 1, FIFO eviction).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_forwarded_capacity(self, max_forwarded: usize) -> Self {
+        let cap = max_forwarded.max(1);
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("web single-instance coordinator mutex poisoned");
+            guard.max_forwarded_payloads = cap;
+            while guard.forwarded_payloads.len() > cap {
+                guard.forwarded_payloads.pop_front();
+            }
+        }
+        self
+    }
+
     pub fn app_id(&self) -> &str {
         &self.app_id
     }
@@ -254,8 +447,7 @@ impl WebSingleInstanceCoordinator {
         listener: Arc<dyn SecondInstanceListener>,
         focus_on_second_instance: bool,
     ) -> Result<WebSingleInstanceGuard, SingleInstanceError> {
-        let seq = NEXT_WEB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-        let instance_id = format!("tab-{seq}");
+        let instance_id = generate_web_instance_id();
         self.acquire_at(
             instance_id,
             current_time_ms(),
@@ -317,7 +509,8 @@ impl WebSingleInstanceCoordinator {
                 })?;
 
             let channel_handle_id = wasm_channel::open_primary_channel(
-                &self.channel_name,
+                self.clone(),
+                instance_id.clone(),
                 handle,
                 listener,
                 focus_on_second_instance,
@@ -346,7 +539,7 @@ impl WebSingleInstanceCoordinator {
                     && existing.expires_at_ms > now_ms
                     && existing.instance_id != instance_id
                 {
-                    guard.forwarded_payloads.push(payload.clone());
+                    guard.record_forwarded(payload.clone());
                     let target = guard.primary_target.as_ref().map(|primary| {
                         (
                             primary.handle.clone(),
@@ -439,8 +632,17 @@ impl WebSingleInstanceCoordinator {
 
     /// Releases the active tab lease only if it is still owned by `instance_id`.
     pub fn release_lease(&self, instance_id: &str) -> Result<bool, SingleInstanceError> {
+        self.release_lease_inner(instance_id, false)
+    }
+
+    fn release_lease_inner(
+        &self,
+        instance_id: &str,
+        is_drop: bool,
+    ) -> Result<bool, SingleInstanceError> {
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = is_drop;
             let Some(existing) = self.current_lease()? else {
                 return Ok(false);
             };
@@ -458,10 +660,13 @@ impl WebSingleInstanceCoordinator {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("web single-instance coordinator mutex poisoned");
+            let mut guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(_) if is_drop && std::thread::panicking() => return Ok(false),
+                Err(poisoned) => {
+                    panic!("web single-instance coordinator mutex poisoned: {poisoned}")
+                }
+            };
             let owns_lease = guard
                 .lease
                 .as_ref()
@@ -481,14 +686,14 @@ impl WebSingleInstanceCoordinator {
         }
     }
 
-    /// Returns a snapshot of forwarded payloads observed in native deterministic tests.
+    /// Returns a bounded snapshot of forwarded payloads observed in native deterministic tests.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn forwarded_payloads(&self) -> Vec<SecondInstancePayload> {
         let guard = self
             .state
             .lock()
             .expect("web single-instance coordinator mutex poisoned");
-        guard.forwarded_payloads.clone()
+        guard.forwarded_payloads.iter().cloned().collect()
     }
 }
 
@@ -521,7 +726,7 @@ impl Drop for WebSingleInstanceGuard {
         if let Some(handle_id) = self.channel_handle_id.take() {
             wasm_channel::close_primary_channel(handle_id);
         }
-        let _ = self.coordinator.release_lease(&self.instance_id);
+        let _ = self.coordinator.release_lease_inner(&self.instance_id, true);
     }
 }
 

@@ -1,5 +1,9 @@
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::{
+    ALL_ENGINES, ALL_TARGETS, DESKTOP_ENGINES, DESKTOP_TARGETS, EngineKind, TargetPlatform,
+};
+
 use crate::ClipboardError;
 
 /// Validated RGBA8 image payload exchanged with a [`ClipboardBackend`].
@@ -57,6 +61,16 @@ pub trait ClipboardBackend: Send + Sync {
     fn read_image(&self) -> Result<ClipboardImage, ClipboardError>;
     fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError>;
     fn clear(&self) -> Result<(), ClipboardError>;
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this backend.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
 }
 
 impl<B: ClipboardBackend + ?Sized> ClipboardBackend for Arc<B> {
@@ -78,6 +92,14 @@ impl<B: ClipboardBackend + ?Sized> ClipboardBackend for Arc<B> {
 
     fn clear(&self) -> Result<(), ClipboardError> {
         (**self).clear()
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        (**self).supported_targets()
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        (**self).supported_engines()
     }
 }
 
@@ -180,21 +202,48 @@ impl WebClipboard {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn browser_clipboard() -> Result<web_sys::Clipboard, ClipboardError> {
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let window = web_sys::window().ok_or_else(|| {
+        ClipboardError::Unsupported("browser window is unavailable".to_string())
+    })?;
+    let navigator = window.navigator();
+    let raw = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard")).map_err(|_| {
+        ClipboardError::Unsupported("navigator.clipboard property access failed".to_string())
+    })?;
+    if raw.is_undefined() || raw.is_null() {
+        return Err(ClipboardError::Unsupported(
+            "navigator.clipboard is unavailable in this browser context".to_string(),
+        ));
+    }
+    raw.dyn_into::<web_sys::Clipboard>().map_err(|_| {
+        ClipboardError::Unsupported("navigator.clipboard does not implement Clipboard".to_string())
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn mirror_browser_clipboard_text(text: &str) -> Result<(), ClipboardError> {
+    let clipboard = browser_clipboard()?;
+    let promise = clipboard.write_text(text);
+    // Await via JsFuture so browser permission denials are handled cleanly without triggering
+    // unhandled Promise rejections or leaking JS closures.
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    });
+    Ok(())
+}
+
 impl ClipboardBackend for WebClipboard {
     fn read_text(&self) -> Result<String, ClipboardError> {
         self.buffer.read_text()
     }
 
     fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
-        self.buffer.write_text(text)?;
         #[cfg(target_arch = "wasm32")]
-        {
-            if let Some(window) = web_sys::window() {
-                let clipboard = window.navigator().clipboard();
-                let _ = clipboard.write_text(text);
-            }
-        }
-        Ok(())
+        mirror_browser_clipboard_text(text)?;
+        self.buffer.write_text(text)
     }
 
     fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
@@ -206,15 +255,17 @@ impl ClipboardBackend for WebClipboard {
     }
 
     fn clear(&self) -> Result<(), ClipboardError> {
-        self.buffer.clear()?;
         #[cfg(target_arch = "wasm32")]
-        {
-            if let Some(window) = web_sys::window() {
-                let clipboard = window.navigator().clipboard();
-                let _ = clipboard.write_text("");
-            }
-        }
-        Ok(())
+        mirror_browser_clipboard_text("")?;
+        self.buffer.clear()
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 }
 
@@ -225,6 +276,12 @@ pub struct SystemClipboard {
 }
 
 impl SystemClipboard {
+    /// Target platforms supported by [`SystemClipboard`].
+    pub const SUPPORTED_TARGETS: &'static [TargetPlatform] = DESKTOP_TARGETS;
+
+    /// Rendering engines supported by [`SystemClipboard`].
+    pub const SUPPORTED_ENGINES: &'static [EngineKind] = DESKTOP_ENGINES;
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Result<Self, ClipboardError> {
         let clipboard = arboard::Clipboard::new().map_err(map_arboard_error)?;
@@ -284,6 +341,14 @@ impl ClipboardBackend for SystemClipboard {
         let mut guard = self.inner.lock().expect("system clipboard mutex poisoned");
         guard.clear().map_err(map_arboard_error)
     }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        Self::SUPPORTED_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        Self::SUPPORTED_ENGINES
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -317,5 +382,13 @@ impl ClipboardBackend for SystemClipboard {
         Err(ClipboardError::Unsupported(
             "synchronous system clipboard clear is unavailable on wasm32".to_string(),
         ))
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        Self::SUPPORTED_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        Self::SUPPORTED_ENGINES
     }
 }
