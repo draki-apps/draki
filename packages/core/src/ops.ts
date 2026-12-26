@@ -135,6 +135,9 @@ const DIRECT_BINDINGS = new Set([
 
 let lambdaVarCounter = 0;
 const nextLambdaVar = () => `__u${lambdaVarCounter++}`;
+export function resetLambdaVarCounter(): void {
+  lambdaVarCounter = 0;
+}
 const isEmptyBranch = (v: unknown) => v === null || v === undefined || v === false;
 
 function makeRawNode(

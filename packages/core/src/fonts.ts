@@ -2,7 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, extname, resolve } from "node:path";
 import { inflateSync } from "node:zlib";
-import { detectCallerDir } from "./caller_dir.ts";
+import {
+  detectCallerDir,
+  detectCallerDirFromStack,
+  getActiveEvalEntryDir,
+} from "./caller_dir.ts";
 import { StaticEvalError, type FontStyle } from "./types.ts";
 
 export const DRAKI_FONT_SYMBOL = Symbol.for("draki.font");
@@ -179,24 +183,22 @@ export function decodeWoffToSfnt(woff: Uint8Array): {
   return { bytes: new Uint8Array(out.buffer, out.byteOffset, out.byteLength), ext };
 }
 
-const FONT_CALLER_IGNORED_MARKERS = [
-  "/packages/core/src/fonts.ts",
-  "/@draki/core/src/fonts.ts",
-];
-
-function detectFontCallerDir(): string | undefined {
-  return detectCallerDir(FONT_CALLER_IGNORED_MARKERS);
-}
+export const detectFontCallerDirFromStack = detectCallerDirFromStack;
 
 function resolveFontsourceMetadataPath(
   packageName: string,
   resolveFrom?: string,
 ): string {
-  const candidateDirs = [
-    resolveFrom,
-    detectFontCallerDir(),
-    process.cwd(),
-  ].filter((d): d is string => Boolean(d));
+  const candidateDirs = Array.from(
+    new Set(
+      [
+        resolveFrom,
+        detectCallerDir(),
+        getActiveEvalEntryDir(),
+        process.cwd(),
+      ].filter((d): d is string => Boolean(d)),
+    ),
+  );
 
   for (const dir of candidateDirs) {
     try {
@@ -339,14 +341,36 @@ export function localFont(options: LocalFontOptions): FontRef {
   if (!options.family || typeof options.family !== "string") {
     throw new StaticEvalError(`localFont() requires a non-empty "family" name.`);
   }
-  const baseDir = options.resolveFrom ?? detectCallerDir() ?? process.cwd();
+  const candidateDirs = Array.from(
+    new Set(
+      [
+        options.resolveFrom,
+        detectCallerDir(),
+        getActiveEvalEntryDir(),
+        process.cwd(),
+      ].filter((d): d is string => Boolean(d)),
+    ),
+  );
   const fileList = Array.isArray(options.files) ? options.files : [options.files];
   if (fileList.length === 0) {
     throw new StaticEvalError(`localFont("${options.family}") requires at least one font file path.`);
   }
 
-  const assets = fileList.map((filePath) =>
-    loadFontFileAsset(resolve(baseDir, filePath)),
-  );
+  const assets = fileList.map((filePath) => {
+    let absPath: string | undefined;
+    for (const dir of candidateDirs) {
+      const candidate = resolve(dir, filePath);
+      if (existsSync(candidate)) {
+        absPath = candidate;
+        break;
+      }
+    }
+    if (!absPath) {
+      throw new StaticEvalError(
+        `Font file "${filePath}" not found (searched from ${candidateDirs.join(", ")}).`,
+      );
+    }
+    return loadFontFileAsset(absPath);
+  });
   return registerFontRef(options.family, assets);
 }

@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, extname, resolve } from "node:path";
-import { detectCallerDir } from "./caller_dir.ts";
+import {
+  detectCallerDir,
+  detectCallerDirFromStack,
+  getActiveEvalEntryDir,
+} from "./caller_dir.ts";
 import { StaticEvalError } from "./types.ts";
 
 export const DRAKI_IMAGE_SYMBOL = Symbol.for("draki.image");
@@ -53,16 +57,7 @@ function sanitizeAssetStem(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
 }
 
-const IMAGE_CALLER_IGNORED_MARKERS = [
-  "/packages/core/src/images.ts",
-  "/@draki/core/src/images.ts",
-  "/packages/core/src/guard",
-  "/@draki/core/src/guard",
-];
-
-function detectImageCallerDir(): string | undefined {
-  return detectCallerDir(IMAGE_CALLER_IGNORED_MARKERS);
-}
+export const detectImageCallerDirFromStack = detectCallerDirFromStack;
 
 export function registerImageFromPath(
   imagePath: string,
@@ -74,11 +69,16 @@ export function registerImageFromPath(
     );
   }
 
-  const candidateDirs = [
-    resolveFrom,
-    detectImageCallerDir(),
-    process.cwd(),
-  ].filter((d): d is string => Boolean(d));
+  const candidateDirs = Array.from(
+    new Set(
+      [
+        resolveFrom,
+        detectCallerDir(),
+        getActiveEvalEntryDir(),
+        process.cwd(),
+      ].filter((d): d is string => Boolean(d)),
+    ),
+  );
 
   let absPath: string | undefined;
   for (const dir of candidateDirs) {

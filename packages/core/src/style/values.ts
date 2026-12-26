@@ -216,6 +216,8 @@ export function parseCssPx(raw: string): number | null {
   return Number(res.value.toFixed(4));
 }
 
+const PORTION_SCALE = 1000;
+
 /** Parses a CSS length value into Draki canonical `length` IR. */
 export function parseCssLength(raw: string): Extract<IrValue, { kind: "length" }> | null {
   const s = raw.trim().toLowerCase();
@@ -226,20 +228,19 @@ export function parseCssLength(raw: string): Extract<IrValue, { kind: "length" }
     return { kind: "length", mode: "shrink" };
   }
 
-  // Exact fraction expression from Tailwind v4 `w-1/3` -> `calc(1 / 3 * 100%)`
-  const fracCalc = /^calc\(\s*(\d+)\s*\/\s*(\d+)\s*\*\s*100%\s*\)$/.exec(s);
-  if (fracCalc) {
-    const num = Number(fracCalc[1]);
-    if (num >= 1 && num <= 65535) {
-      return { kind: "length", mode: "portion", value: num };
-    }
-  }
-
   const evald = evaluateCssNumeric(s);
-  if (!evald) return null;
+  if (!evald || !Number.isFinite(evald.value)) return null;
   if (evald.unit === "%") {
+    if (evald.value < 0) return null;
+    if (evald.value === 0) return { kind: "length", mode: "fixed", value: 0 };
     if (Math.abs(evald.value - 100) < 0.01) return { kind: "length", mode: "fill" };
-    const portion = Math.max(1, Math.min(65535, Math.round(evald.value)));
+    // Preserve full numerator/denominator ratio on a fixed 1000-unit scale so
+    // `w-1/2` (500), `w-1/3` (333), `w-1/4` (250), `w-1/12` (83), and `50%` (500)
+    // share identical proportional semantics in Iced FillPortion(u16) and GPUI flex_grow.
+    const portion = Math.max(
+      1,
+      Math.min(65535, Math.round((evald.value / 100) * PORTION_SCALE)),
+    );
     return { kind: "length", mode: "portion", value: portion };
   }
   return { kind: "length", mode: "fixed", value: Number(evald.value.toFixed(4)) };

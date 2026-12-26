@@ -5,12 +5,14 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import { extractCallerDirFromStack } from "../src/caller_dir.ts";
 import {
   Button,
+  Chart,
   Column,
   ComboBox,
   Container,
   Grid,
   Image,
   Input,
+  Lottie,
   Markdown,
   Modal,
   MouseArea,
@@ -27,14 +29,19 @@ import {
   TextEditor,
   Tooltip,
   createContractAction,
+  createContractModelProxy,
   createStateProxy,
   getActiveStylePlugin,
+  parseCssLength,
   renderIrToXml,
+  runWithEvalContext,
   setActiveStylePlugin,
+  useUiState,
   validateAndLowerNode,
   withStylePlugin,
   type StylePlugin,
 } from "../src/index.ts";
+import { clearRegisteredLotties } from "../src/lottie/bake.ts";
 import { mockStylePlugin } from "./mock_style_plugin.ts";
 
 interface ProfileState {
@@ -163,7 +170,7 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
       </Container>,
     );
 
-    assert.deepEqual(ir.props.width, { kind: "length", mode: "portion", value: 1 });
+    assert.deepEqual(ir.props.width, { kind: "length", mode: "portion", value: 500 });
     assert.deepEqual(ir.props.max_width, { kind: "number", value: 512 });
     assert.deepEqual(ir.props.max_height, { kind: "number", value: 420 });
     assert.deepEqual(ir.props.border_width, { kind: "number", value: 1 });
@@ -723,7 +730,6 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
       }
     }
   });
-
   test("extractCallerDirFromStack resolves Windows, UNC, POSIX, and file:// frames", () => {
     const windowsStack = [
       "Error",
@@ -772,5 +778,182 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
       `    at async evalPage (${pathToFileURL(nativeFile).href}?t=12345:20:7)`,
     ].join("\n");
     assert.equal(extractCallerDirFromStack(fileUrlStack), dirname(nativeFile));
+  });
+
+  test("preserves fractional calc() denominators and percentage proportions on a unified 1000-unit scale", () => {
+    assert.deepEqual(parseCssLength("calc(1 / 2 * 100%)"), { kind: "length", mode: "portion", value: 500 });
+    assert.deepEqual(parseCssLength("calc(1 / 3 * 100%)"), { kind: "length", mode: "portion", value: 333 });
+    assert.deepEqual(parseCssLength("calc(2 / 3 * 100%)"), { kind: "length", mode: "portion", value: 667 });
+    assert.deepEqual(parseCssLength("calc(1 / 4 * 100%)"), { kind: "length", mode: "portion", value: 250 });
+    assert.deepEqual(parseCssLength("calc(3 / 4 * 100%)"), { kind: "length", mode: "portion", value: 750 });
+    assert.deepEqual(parseCssLength("calc(1 / 12 * 100%)"), { kind: "length", mode: "portion", value: 83 });
+    assert.deepEqual(parseCssLength("calc(11 / 12 * 100%)"), { kind: "length", mode: "portion", value: 917 });
+    // Direct percentages match fractional calc() on the same scale
+    assert.deepEqual(parseCssLength("50%"), { kind: "length", mode: "portion", value: 500 });
+    assert.deepEqual(parseCssLength("25%"), { kind: "length", mode: "portion", value: 250 });
+    assert.deepEqual(parseCssLength("calc(3 / 3 * 100%)"), { kind: "length", mode: "fill" });
+    assert.deepEqual(parseCssLength("99.995%"), { kind: "length", mode: "fill" });
+    assert.deepEqual(parseCssLength("99.98%"), { kind: "length", mode: "portion", value: 1000 });
+    assert.deepEqual(parseCssLength("0.01%"), { kind: "length", mode: "portion", value: 1 });
+    assert.deepEqual(parseCssLength("10000%"), { kind: "length", mode: "portion", value: 65535 });
+    assert.deepEqual(parseCssLength("0%"), { kind: "length", mode: "fixed", value: 0 });
+    assert.deepEqual(parseCssLength("calc(0 / 4 * 100%)"), { kind: "length", mode: "fixed", value: 0 });
+    // Invalid division by zero, negative percentages/fractions, and non-finite overflow rejected cleanly
+    assert.equal(parseCssLength("calc(1 / 0 * 100%)"), null);
+    assert.equal(parseCssLength("calc(-1 / 2 * 100%)"), null);
+    assert.equal(parseCssLength("calc(1e309 * 100%)"), null);
+    assert.equal(parseCssLength("-10%"), null);
+    assert.throws(
+      () => validateAndLowerNode(<Container style={{ width: "calc(1 / 0 * 100%)" }} />),
+      (err) => err instanceof StaticEvalError && /Invalid CSS width/.test(err.message),
+    );
+  });
+
+  test("serializes <Chart> and <Lottie> deterministically via renderIrToXml() without crashing", () => {
+    const minimalLottie = {
+      v: "5.7.4",
+      fr: 30,
+      ip: 0,
+      op: 15,
+      w: 64,
+      h: 64,
+      layers: [
+        {
+          ind: 1,
+          ty: 1,
+          sc: "#3b82f6",
+          sw: 64,
+          sh: 64,
+          ks: {
+            o: { a: 0, k: 100 },
+            r: { a: 0, k: 0 },
+            p: { a: 0, k: [0, 0, 0] },
+            a: { a: 0, k: [0, 0, 0] },
+            s: { a: 0, k: [100, 100, 100] },
+          },
+          ip: 0,
+          op: 15,
+        },
+      ],
+    };
+
+    const lowerTree = () =>
+      validateAndLowerNode(
+        <Column>
+          <Chart
+            chartType="bar"
+            labels={["Q1", "Q2"]}
+            series={[
+              { label: "Revenue", values: [12, 24], color: "#3b82f6" },
+              { label: "Expense", values: [8, 10], color: "#ef4444" },
+            ]}
+          />
+          <Lottie src={minimalLottie} loop={false} speed={1.5} />
+        </Column>,
+      );
+
+    try {
+      const xml1 = renderIrToXml(lowerTree());
+      const xml2 = renderIrToXml(lowerTree());
+      assert.equal(xml1, xml2);
+      assert.match(xml1, /<Chart chart_spec="bar\(series=2\)" \/>/);
+      assert.match(xml1, /<Lottie src="lottie\/lottie-[0-9a-f]{10}" loop="false" speed="1\.5" \/>/);
+    } finally {
+      clearRegisteredLotties();
+    }
+  });
+
+  test("populates IrTableSpec.rows_state_source for data, ui, and untagged state rows", () => {
+    const dataModel = createContractModelProxy<{ rows: Array<{ title: string }> }>({});
+    const plainState = createStateProxy<{ rows: Array<{ title: string }> }>();
+
+    const { dataIr, uiIr, plainIr } = runWithEvalContext({}, () => {
+      const [uiRows] = useUiState(["alpha", "beta"], "uiRows");
+      return {
+        dataIr: validateAndLowerNode(
+          <Table
+            rows={dataModel.rows}
+            columns={[{ header: "Title", render: (r) => <Text>{r.title}</Text> }]}
+          />,
+        ),
+        uiIr: validateAndLowerNode(
+          <Table
+            rows={uiRows}
+            columns={[{ header: "Item", render: (r) => <Text>{r}</Text> }]}
+          />,
+        ),
+        plainIr: validateAndLowerNode(
+          <Table
+            rows={plainState.rows}
+            columns={[{ header: "Title", render: (r) => <Text>{r.title}</Text> }]}
+          />,
+        ),
+      };
+    });
+
+    assert.equal(dataIr.props.table_spec?.kind, "table_spec");
+    if (dataIr.props.table_spec?.kind === "table_spec") {
+      assert.deepEqual(dataIr.props.table_spec.rows_state, ["rows"]);
+      assert.equal(dataIr.props.table_spec.rows_state_source, "data");
+      assert.equal("static_row_count" in dataIr.props.table_spec, false);
+      assert.deepEqual(dataIr.props.table_spec.columns[0]?.cell?.children, [
+        { kind: "loop_item", var_name: "row", path: ["title"] },
+      ]);
+    }
+
+    assert.equal(uiIr.props.table_spec?.kind, "table_spec");
+    if (uiIr.props.table_spec?.kind === "table_spec") {
+      assert.deepEqual(uiIr.props.table_spec.rows_state, ["ui_rows"]);
+      assert.equal(uiIr.props.table_spec.rows_state_source, "ui");
+      assert.equal("static_row_count" in uiIr.props.table_spec, false);
+      assert.deepEqual(uiIr.props.table_spec.columns[0]?.cell?.children, [
+        { kind: "loop_item", var_name: "row", path: [] },
+      ]);
+    }
+
+    assert.equal(plainIr.props.table_spec?.kind, "table_spec");
+    if (plainIr.props.table_spec?.kind === "table_spec") {
+      assert.deepEqual(plainIr.props.table_spec.rows_state, ["rows"]);
+      assert.equal("rows_state_source" in plainIr.props.table_spec, false);
+      assert.equal("static_row_count" in plainIr.props.table_spec, false);
+      assert.deepEqual(plainIr.props.table_spec.columns[0]?.cell?.children, [
+        { kind: "loop_item", var_name: "row", path: ["title"] },
+      ]);
+    }
+
+    // Invalid root state proxy, root contract model proxy, or non-array rows fails fast with StaticEvalError
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          <Table
+            // @ts-expect-error testing invalid root proxy rows
+            rows={plainState}
+            columns={[{ header: "Title", render: () => <Text>x</Text> }]}
+          />,
+        ),
+      (err) => err instanceof StaticEvalError && /Cannot pass root "state" proxy directly to <Table rows=\{...\}>/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          <Table
+            // @ts-expect-error testing invalid root contract model proxy rows
+            rows={dataModel}
+            columns={[{ header: "Title", render: () => <Text>x</Text> }]}
+          />,
+        ),
+      (err) => err instanceof StaticEvalError && /Cannot pass root "state" proxy directly to <Table rows=\{...\}>/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          <Table
+            // @ts-expect-error testing invalid non-array rows
+            rows={"not-an-array"}
+            columns={[{ header: "Title", render: () => <Text>x</Text> }]}
+          />,
+        ),
+      (err) => err instanceof StaticEvalError && /<Table rows=\{...\}> must be a static array or symbolic state array binding/.test(err.message),
+    );
   });
 });

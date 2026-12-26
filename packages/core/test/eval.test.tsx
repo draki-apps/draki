@@ -1,11 +1,27 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { generateContractTs, parseRustContract } from "../src/contract.ts";
-import { createChildrenSlotNode, createSlotNode } from "../src/eval.ts";
+import { createChildrenSlotNode, createSlotNode, evaluatePageFile } from "../src/eval.ts";
+import {
+  clearRegisteredFonts,
+  detectFontCallerDirFromStack,
+  resolveRegisteredFont,
+} from "../src/fonts.ts";
 import { assertNoDynamicStateBranching } from "../src/guard.ts";
+import {
+  clearRegisteredImages,
+  detectImageCallerDirFromStack,
+  resolveRegisteredImage,
+} from "../src/images.ts";
+import {
+  clearRegisteredLotties,
+  detectLottieCallerDirFromStack,
+  resolveRegisteredLottie,
+} from "../src/lottie/bake.ts";
+import { resetLambdaVarCounter, toIrExpr } from "../src/ops.ts";
 import {
   Column,
   For,
@@ -76,6 +92,24 @@ const Action = definePrimitive<BaseStyleSugarProps & { onClick?: unknown }>({
   allowedProps: new Set(["on_press", "bg", "color"]),
   allowStateChild: true,
 });
+
+const TSX_PRAGMA = "/** @jsxRuntime automatic */\n/** @jsxImportSource @draki/core */\n";
+
+async function createTempTsxFixture(prefix: string): Promise<string> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+  await mkdir(join(dir, "node_modules", "@draki"), { recursive: true });
+  await symlink(
+    resolve(import.meta.dirname, ".."),
+    join(dir, "node_modules", "@draki", "core"),
+    "dir",
+  );
+  await writeFile(join(dir, "package.json"), JSON.stringify({ name: "fixture", type: "module" }));
+  await writeFile(
+    join(dir, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { jsx: "react-jsx", jsxImportSource: "@draki/core" } }),
+  );
+  return dir;
+}
 
 describe("@draki/core partial evaluation & guards", () => {
   before(() => {
@@ -1643,7 +1677,6 @@ impl State {
       },
     ]);
   });
-
   test("parses catch-all, optional catch-all, dynamic, and route-group segments and enforces specificity precedence", () => {
     assert.deepEqual(parseDirSegment("docs"), { kind: "static", name: "docs" });
     assert.deepEqual(parseDirSegment("[id]"), { kind: "dynamic", name: "id" });
@@ -2075,5 +2108,621 @@ export default function WikiOpt() {
       () => runWithEvalContext({}, () => useRoute().setError(42 as unknown as string)),
       (err) => err instanceof StaticEvalError && /static string or null/.test(err.message),
     );
+  });
+
+  test("skips internal @draki/core frames (monorepo & node_modules) when resolving image, font, and lottie caller directories", async () => {
+    const monorepoImageStack = [
+      "Error",
+      "    at detectImageCallerDir (/repo/packages/core/src/images.ts:116:17)",
+      "    at registerImageFromPath (/repo/packages/core/src/images.ts:132:5)",
+      "    at lowerSrcProp (/repo/packages/core/src/guard/prop_helpers.ts:230:40)",
+      "    at lowerExplicitProp (/repo/packages/core/src/guard/prop_lower.ts:55:12)",
+      "    at validateAndLowerNode (/repo/packages/core/src/guard.ts:390:10)",
+      "    at DemoPage (/workspace/demo/app/hero/page.tsx?t=1700000-1:12:5)",
+    ].join("\n");
+    assert.equal(detectImageCallerDirFromStack(monorepoImageStack), "/workspace/demo/app/hero");
+
+    // Outer non-internal caller frame AFTER `eval.ts` proves `evalEntryDir` short-circuits at `eval.ts`
+    // rather than falling through to `/workspace/runner-caller.ts`.
+    const publishedEvalStack = [
+      "Error",
+      "    at detectCallerDir (file:///app/node_modules/@draki/core/src/caller_dir.ts:80:17)",
+      "    at lowerSrcProp (file:///app/node_modules/@draki/core/src/guard/prop_helpers.ts:230:40)",
+      "    at validateAndLowerNode (file:///app/node_modules/@draki/core/dist/guard.js:390:10)",
+      "    at evaluatePageFile (file:///app/node_modules/@draki/core/src/eval.ts:160:12)",
+      "    at runTest (/workspace/runner-caller.ts:99:3)",
+    ].join("\n");
+    const allInternalStack = [
+      "Error",
+      "    at detectCallerDir (file:///app/node_modules/@draki/core/src/caller_dir.ts:80:17)",
+      "    at evaluatePageFile (file:///app/node_modules/@draki/core/src/eval.ts:160:12)",
+      "    at runRunner (file:///app/node_modules/@draki/core/src/runner.ts:394:18)",
+    ].join("\n");
+
+    const parenPathStack = [
+      "Error",
+      "    at detectCallerDir (/repo/packages/core/src/caller_dir.ts:80:17)",
+      "    at Page (/Users/dev/My App (v2)/app/page.tsx?t=1700000-1:12:5)",
+    ].join("\n");
+    const mdxFrameStack = [
+      "Error",
+      "    at detectCallerDir (file:///app/node_modules/@draki/core/src/caller_dir.ts:80:17)",
+      "    at MDXContent (/app/docs/guide/page.mdx:8:3)",
+    ].join("\n");
+    const windowsBackslashStack = [
+      "Error",
+      "    at registerImageFromPath (C:\\repo\\node_modules\\@draki\\core\\src\\images.ts:132:5)",
+      "    at lowerSrcProp (C:\\repo\\node_modules\\@draki\\core\\src\\guard\\prop_helpers.ts:230:40)",
+      "    at Page (C:\\repo\\app\\home\\page.tsx:10:5)",
+    ].join("\n");
+    const windowsForwardSlashStack = [
+      "Error",
+      "    at localFont (C:/repo/node_modules/@draki/core/src/fonts.ts:360:5)",
+      "    at Page (C:/repo/app/home/page.tsx:10:5)",
+    ].join("\n");
+
+    for (const detector of [
+      detectImageCallerDirFromStack,
+      detectFontCallerDirFromStack,
+      detectLottieCallerDirFromStack,
+    ]) {
+      assert.equal(detector(publishedEvalStack, "/app/src/pages/home"), "/app/src/pages/home");
+      assert.equal(detector(publishedEvalStack), "/workspace");
+      assert.equal(detector(parenPathStack), "/Users/dev/My App (v2)/app");
+      assert.equal(detector(mdxFrameStack), "/app/docs/guide");
+      assert.equal(detector(windowsBackslashStack), "C:\\repo\\app\\home");
+      assert.equal(detector(windowsForwardSlashStack), "C:/repo/app/home");
+      assert.equal(detector(""), undefined);
+      assert.equal(detector(allInternalStack), undefined);
+    }
+
+    const publishedFontStack = [
+      "Error",
+      "    at detectCallerDir (file:///app/node_modules/.pnpm/@draki+core@0.1.0/node_modules/@draki/core/src/fonts.ts:200:17)",
+      "    at localFont (file:///app/node_modules/.pnpm/@draki+core@0.1.0/node_modules/@draki/core/src/fonts.ts:415:10)",
+      "    at file:///app/src/theme/fonts.ts?t=1700000-2:4:22",
+    ].join("\n");
+    assert.equal(detectFontCallerDirFromStack(publishedFontStack), "/app/src/theme");
+
+    const publishedLottieStack = [
+      "Error",
+      "    at detectLottieCallerDir (file:///app/node_modules/@draki/core/src/lottie/bake.ts:210:17)",
+      "    at lowerSrcProp (file:///app/node_modules/@draki/core/src/guard/prop_helpers.ts:215:19)",
+      "    at jsx (file:///app/node_modules/@draki/core/src/jsx-runtime.ts:201:12)",
+      "    at HeroCard (/app/src/components/HeroCard.tsx:18:9)",
+    ].join("\n");
+    assert.equal(detectLottieCallerDirFromStack(publishedLottieStack), "/app/src/components");
+
+    // End-to-end relative resolution via evaluatePageFile inside os.tmpdir() for <Image src="./...">,
+    // <Lottie src="./...">, localImage()/localLottie()/localFont() in both page and child component.
+    const tmp = await createTempTsxFixture("draki-asset-caller-");
+    try {
+      const appDir = join(tmp, "app");
+      const compDir = join(tmp, "components");
+      await mkdir(appDir, { recursive: true });
+      await mkdir(compDir, { recursive: true });
+
+      const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+      const fakeCardPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x02]);
+      const fakeTtf = Buffer.from([0x00, 0x01, 0x00, 0x00, 0x00, 0x01]);
+      const fakeCompTtf = Buffer.from([0x00, 0x01, 0x00, 0x00, 0x00, 0x02]);
+      const makeSolidLottie = (size: number, color: string) =>
+        JSON.stringify({
+          v: "5.7.4",
+          fr: 30,
+          ip: 0,
+          op: 10,
+          w: size,
+          h: size,
+          layers: [
+            {
+              ind: 1,
+              ty: 1,
+              sc: color,
+              sw: size,
+              sh: size,
+              ks: {
+                o: { a: 0, k: 100 },
+                r: { a: 0, k: 0 },
+                p: { a: 0, k: [0, 0, 0] },
+                a: { a: 0, k: [0, 0, 0] },
+                s: { a: 0, k: [100, 100, 100] },
+              },
+              ip: 0,
+              op: 10,
+            },
+          ],
+        });
+
+      await writeFile(join(appDir, "hero.png"), fakePng);
+      await writeFile(join(appDir, "spin.json"), makeSolidLottie(40, "#10b981"));
+      await writeFile(join(appDir, "sample.ttf"), fakeTtf);
+      await writeFile(join(compDir, "badge.png"), fakeCardPng);
+      await writeFile(join(compDir, "comp-spin.json"), makeSolidLottie(24, "#6366f1"));
+      await writeFile(join(compDir, "comp.ttf"), fakeCompTtf);
+
+      await writeFile(
+        join(compDir, "Badge.tsx"),
+        `${TSX_PRAGMA}import { Column, Image, Lottie, Text, localFont, localImage, localLottie } from "@draki/core";
+const badgeImg = localImage("./badge.png");
+const compLottie = localLottie("./comp-spin.json");
+const compFont = localFont({ family: "CompTestFont", files: "./comp.ttf" });
+export function Badge() {
+  return (
+    <Column>
+      <Image src={badgeImg} />
+      <Lottie src={compLottie} />
+      <Text style={{ fontFamily: compFont }}>Badge</Text>
+    </Column>
+  );
+}
+`,
+      );
+      await writeFile(
+        join(appDir, "page.tsx"),
+        `${TSX_PRAGMA}import { Column, Image, Lottie, Text, localFont } from "@draki/core";
+import { Badge } from "../components/Badge.tsx";
+export default function Page() {
+  const sampleFont = localFont({ family: "SampleTestFont", files: "./sample.ttf" });
+  return (
+    <Column>
+      <Image src="./hero.png" />
+      <Lottie src="./spin.json" />
+      <Badge />
+      <Text style={{ fontFamily: sampleFont }}>Hi</Text>
+    </Column>
+  );
+}
+`,
+      );
+
+      const doc = await evaluatePageFile({ entry: join(appDir, "page.tsx") });
+      assert.equal(doc.root.tag, "Column");
+      assert.equal(doc.root.children.length, 4);
+      const imgNode = doc.root.children[0];
+      const lottieNode = doc.root.children[1];
+      const badgeCol = doc.root.children[2];
+      const textNode = doc.root.children[3];
+      assert.equal(imgNode?.kind, "node");
+      assert.equal(lottieNode?.kind, "node");
+      assert.equal(badgeCol?.kind, "node");
+      assert.equal(textNode?.kind, "node");
+      if (
+        imgNode?.kind === "node" &&
+        lottieNode?.kind === "node" &&
+        badgeCol?.kind === "node" &&
+        textNode?.kind === "node"
+      ) {
+        assert.equal(imgNode.node.props.src?.kind, "image_asset");
+        if (imgNode.node.props.src?.kind === "image_asset") {
+          assert.match(imgNode.node.props.src.file_name, /^hero-[0-9a-f]{8}\.png$/);
+          const regImg = resolveRegisteredImage(imgNode.node.props.src.file_name);
+          assert.deepEqual(Buffer.from(regImg?.bytes ?? []), fakePng);
+        }
+
+        assert.equal(lottieNode.node.props.src?.kind, "lottie_asset");
+        let pageLottieId = "";
+        if (lottieNode.node.props.src?.kind === "lottie_asset") {
+          pageLottieId = lottieNode.node.props.src.asset_id;
+          assert.match(pageLottieId, /^lottie-[0-9a-f]{10}$/);
+          const baked = resolveRegisteredLottie(pageLottieId);
+          assert.equal(baked?.width, 40);
+          assert.equal(baked?.height, 40);
+        }
+
+        const badgeImgNode = badgeCol.node.children[0];
+        const badgeLottieNode = badgeCol.node.children[1];
+        const badgeTextNode = badgeCol.node.children[2];
+        assert.equal(badgeImgNode?.kind, "node");
+        assert.equal(badgeLottieNode?.kind, "node");
+        assert.equal(badgeTextNode?.kind, "node");
+        if (
+          badgeImgNode?.kind === "node" &&
+          badgeLottieNode?.kind === "node" &&
+          badgeTextNode?.kind === "node"
+        ) {
+          assert.equal(badgeImgNode.node.props.src?.kind, "image_asset");
+          if (badgeImgNode.node.props.src?.kind === "image_asset") {
+            assert.match(badgeImgNode.node.props.src.file_name, /^badge-[0-9a-f]{8}\.png$/);
+            const regBadge = resolveRegisteredImage(badgeImgNode.node.props.src.file_name);
+            assert.deepEqual(Buffer.from(regBadge?.bytes ?? []), fakeCardPng);
+          }
+
+          assert.equal(badgeLottieNode.node.props.src?.kind, "lottie_asset");
+          if (badgeLottieNode.node.props.src?.kind === "lottie_asset") {
+            const compLottieId = badgeLottieNode.node.props.src.asset_id;
+            assert.match(compLottieId, /^lottie-[0-9a-f]{10}$/);
+            assert.notEqual(compLottieId, pageLottieId);
+            const bakedComp = resolveRegisteredLottie(compLottieId);
+            assert.equal(bakedComp?.width, 24);
+            assert.equal(bakedComp?.height, 24);
+          }
+
+          assert.deepEqual(badgeTextNode.node.props.font_family, {
+            kind: "string",
+            value: "CompTestFont",
+          });
+          const regCompFont = resolveRegisteredFont("CompTestFont");
+          assert.equal(regCompFont?.files.length, 1);
+          assert.deepEqual(Buffer.from(regCompFont?.files[0]?.bytes ?? []), fakeCompTtf);
+        }
+
+        assert.deepEqual(textNode.node.props.font_family, {
+          kind: "string",
+          value: "SampleTestFont",
+        });
+        const regSampleFont = resolveRegisteredFont("SampleTestFont");
+        assert.equal(regSampleFont?.files.length, 1);
+        assert.deepEqual(Buffer.from(regSampleFont?.files[0]?.bytes ?? []), fakeTtf);
+      }
+
+      // Missing image reports out-of-repo appDir as the first searched directory, never internal @draki/core paths.
+      await writeFile(
+        join(appDir, "missing.tsx"),
+        `${TSX_PRAGMA}import { Image } from "@draki/core";
+export default function MissingPage() {
+  return <Image src="./does-not-exist.png" />;
+}
+`,
+      );
+      await assert.rejects(
+        () => evaluatePageFile({ entry: join(appDir, "missing.tsx") }),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          err.message.includes(`searched from ${appDir}`) &&
+          !err.message.includes("packages/core/src") &&
+          !err.message.includes("packages/core/dist"),
+      );
+    } finally {
+      clearRegisteredImages();
+      clearRegisteredLotties();
+      clearRegisteredFonts();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("guards template literal ${...} expressions, hooks, aliased .gen imports, and locally imported component files", async () => {
+    // 1. Template literal `${...}` expressions (including nested `{}` blocks), regexes with quotes,
+    //    URLs with `//`, JSX apostrophes (multi-line & same-line), JSX division, and postfix `++`.
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          'export default function P() { return <Box class={`p-4 ${model.loading ? "opacity-50" : "opacity-100"}`} />; }',
+          "p.tsx",
+        ),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes('"model.loading ?"'),
+    );
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          'export default function P() { const [open] = useUiState(false); return <Box class={`val ${({ a: 1 }).a && open ? "x" : "y"}`} />; }',
+          "p.tsx",
+        ),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes('"open ?"'),
+    );
+    assert.doesNotThrow(() =>
+      assertNoDynamicStateBranching(
+        'export default function P() { return <Box class={`a ${`model.loading ? 1 : 2`}`} />; }',
+        "p.tsx",
+      ),
+    );
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          'export default function P() { const [open] = useUiState(false); return <Box class={`a ${`model.loading ? 1 : 2`} ${open && `b`}`} />; }',
+          "p.tsx",
+        ),
+      (err: unknown) =>
+        err instanceof StaticEvalError &&
+        err.message.includes('"open &&"') &&
+        !err.message.includes("model.loading"),
+    );
+    // Quoted ternary branches after `/foo"bar/` ensure an unstripped quote inside regex would have swallowed the branch.
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          'export default function P() { const url = "https://draki.dev"; const re = /foo"bar/; return model.loading ? "yes" : "no"; }',
+          "p.tsx",
+        ),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes('"model.loading ?"'),
+    );
+    // Unescaped regexes that would genuinely trigger the guard if regex stripping were deleted.
+    assert.doesNotThrow(() =>
+      assertNoDynamicStateBranching(
+        'export default function P() { const doc = `model.loading ? "fake" : "text"`; const r1 = /model.loading ? a : b/; const r2 = /state.flag && ok/; return <Label>Don\'t panic! {doc}</Label>; }',
+        "p.tsx",
+      ),
+    );
+    // Multi-line lone quote, contraction apostrophes (multi-line & same-line), JSX division, and postfix `++` must NOT swallow expressions.
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          "export default function P() { const [open] = useUiState(false); return <Text>'hi\n{open ? 'yes' : 'no'}</Text>; }",
+          "p.tsx",
+        ),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes('"open ?"'),
+    );
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          'export default function P() { const [open] = useUiState(false); return <Text>Don\'t panic\n{open ? "yes" : "no"}</Text>; }',
+          "p.tsx",
+        ),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes('"open ?"'),
+    );
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          "export default function P() { const [open] = useUiState(false); return <Text>It's {open ? 'yes' : 'no'}</Text>; }",
+          "p.tsx",
+        ),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes('"open ?"'),
+    );
+    // Trailing `/ 2` and `/ 3` ensure deleting `canStartRegex = false` after `}` or `++` would treat `/ ... /` as a regex and swallow `open ?`.
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          'export default function P() { const [open] = useUiState(false); const count = 1; return <Text>{count} / {open ? "yes" : "no"} / 2</Text>; }',
+          "p.tsx",
+        ),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes('"open ?"'),
+    );
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          'export default function P() { const [open] = useUiState(false); let i = 1; return i++ / (open ? 1 : 2) / 3; }',
+          "p.tsx",
+        ),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes('"open ?"'),
+    );
+
+    // 2. Expanded dynamic identifiers, `<`/`>` comparisons, TS non-null `!`, and aliased `.draki/*.gen` imports.
+    const invalidCases: Array<[code: string, expected: RegExp]> = [
+      ['export default function P() { const [open, setOpen] = useUiState(false); return open ? <Box /> : <Label>X</Label>; }', /"open \?"/],
+      ['export default function P() { const [open] = useUiState(false); return open ? <Text>Hello, world</Text> : <Text>Bye</Text>; }', /"open \?"/],
+      ['export default function P() { const [open] = useUiState(false); return open ? <Text>Are you sure?</Text> : <Text>No</Text>; }', /"open \?"/],
+      ['export default function P() { const [open] = useUiState(false); if (open) return <Box />; return <Label>X</Label>; }', /"if \(open\)"/],
+      ['export default function P() { const [open] = useUiState(false); return open && <Box />; }', /"open &&"/],
+      ['export default function P() { const [open] = useUiState(false); return open || <Box />; }', /"open \|\|"/],
+      ['export default function P() { const [open] = useUiState(false); return !open; }', /"!open"/],
+      ['export default function P() { const [open] = useUiState(false); return !(open); }', /"!\(open\)"/],
+      ['export default function P() { const [open] = useUiState(false); return (open) ? <Box /> : <Label>X</Label>; }', /"open \?"/],
+      ['export default function P() { const [count] = useUiState(0); return count.gt(0) ? <Box /> : <Label>0</Label>; }', /"count\.gt\(0\) \?"/],
+      ['export default function P() { const [count] = useUiState(0); return count > 0 ? <Box /> : null; }', /"count > 0 \?"/],
+      ['export default function P() { const [count] = useUiState(0); return count < 10 && <Box />; }', /"count < 10 &&"/],
+      ['export default function P({ state }) { return state.user!.active ? <Box /> : null; }', /"state\.user!\.active \?"/],
+      ['export default function P() { const [mode] = useUiState<"a" | "b">("a"); return mode === "a" ? <Box /> : <Label>B</Label>; }', /"mode === "" \?"/],
+      ['export default function P() { const theme = useTheme(); return theme.isDark ? <Box /> : <Label>L</Label>; }', /"theme\.isDark \?"/],
+      ['export default function P() { const { isDark } = useTheme(); if (isDark) return <Box />; return <Label>L</Label>; }', /"if \(isDark\)"/],
+      ['export default function P() { const { isDark: darkMode } = useTheme(); return darkMode ? <Box /> : <Label>L</Label>; }', /"darkMode \?"/],
+      ['export default function P() { const route = useRoute(); if (route.is("/settings")) return <Box />; return <Label>H</Label>; }', /"if \(route\.is\(""\)\)"/],
+      ['export default function P() { const route = useRoute(); return route.startsWith("/a") && <Box />; }', /"route\.startsWith\(""\) &&"/],
+      ['export default function P() { const sp = useSearchParams(); return sp.has("tab") ? <Box /> : <Label>None</Label>; }', /"sp\.has\(""\) \?"/],
+      ['export default function P() { const sp = useSearchParams(); return sp.get("tab") || "default"; }', /"sp\.get\(""\) \|\|"/],
+      ['export default function P() { const p = useParams<{ id: string }>(); return p.id ? <Box /> : <Label>None</Label>; }', /"p\.id \?"/],
+      ['export default function P() { const pn = usePathname(); return pn ? <Box /> : <Label>None</Label>; }', /"pn \?"/],
+      ['import { model as m } from "./.draki/page.gen"; export default function P() { return m.loading ? <Box /> : <Label>Done</Label>; }', /"m\.loading \?"/],
+      ['import { actions, model as appModel } from "../.draki/layout.gen.ts"; export default function P() { if (appModel.dirty) return <Box />; return <Label>Ok</Label>; }', /"if \(appModel\.dirty\)"/],
+      ['import { model as m } from "./.draki/page.gen"; export default function P() { return m.ready && <Box />; }', /"m\.ready &&"/],
+      ['import * as gen from "./.draki/page.gen"; export default function P() { return gen.model.loading ? <Box /> : <Label>Ok</Label>; }', /"gen\.model\.loading \?"/],
+    ];
+    for (const [code, expected] of invalidCases) {
+      assert.throws(
+        () => assertNoDynamicStateBranching(code, "guarded.tsx"),
+        (err: unknown) => err instanceof StaticEvalError && expected.test(err.message),
+        `Expected ${expected} for: ${code}`,
+      );
+    }
+
+    // Negative controls: `import type`, inline `import { type model as m }`, JSX `?`, optional params,
+    // call-paren `helper(open) ? "a" : "b"`, theme action destructuring, TS optional types, unrelated properties.
+    assert.doesNotThrow(() =>
+      assertNoDynamicStateBranching(
+        `import type { model as m } from "./.draki/page.gen";
+import { type model as inlineModel } from "./.draki/layout.gen";
+function formatStaticFlag(m: boolean, inlineModel: boolean) {
+  return m ? (inlineModel ? "both" : "yes") : "no";
+}
+function helper(open?: unknown) {
+  return Boolean(open);
+}
+interface Props { open?: boolean; theme?: string; href?: string; }
+export function Helper(props: Props) {
+  if (props.href) {
+    const route = useRoute();
+    return <Show when={route.is(props.href)}><Label>{props.open ? "y" : "n"}</Label></Show>;
+  }
+  return <Label>Hello! {props.theme ?? "light"} {formatStaticFlag(true, false)}</Label>;
+}
+export default function P() {
+  const [open, setOpen] = useUiState(false, "open");
+  const { toggle, current } = useTheme();
+  const action = toggle || setOpen.toggle;
+  const tag = helper(open) ? "a" : "b";
+  return (
+    <Box class={\`w-full \${"bg-white"}\`}>
+      <Label>Is it open?</Label>
+      <Show when={open.not()}><Label>Closed! {current} {tag}</Label></Show>
+      <Action onClick={action}>Toggle</Action>
+    </Box>
+  );
+}`,
+        "valid.tsx",
+      ),
+    );
+
+    // 3. eval.ts scans locally imported relative component files inside os.tmpdir()
+    //    (transitive re-exports, .js->.tsx remapping, `import /* comment */ type` skip, .draki/*.gen skip, cycles).
+    const tmp = await createTempTsxFixture("draki-guard-imports-");
+    try {
+      const appDir = join(tmp, "app");
+      const compDir = join(tmp, "components");
+      const drakiDir = join(appDir, ".draki");
+      await mkdir(compDir, { recursive: true });
+      await mkdir(drakiDir, { recursive: true });
+
+      // Include a real guard-triggering pattern in `.draki/page.gen.ts` to prove the skip rule is exercised!
+      await writeFile(
+        join(drakiDir, "page.gen.ts"),
+        `import { createContractModelProxy } from "@draki/core";
+export const model = createContractModelProxy<{ loading: boolean }>({ fields: { loading: "bool" } });
+export function _generatedGuardProbe(state: { ok?: boolean }) { return state.ok ? 1 : 0; }
+`,
+      );
+      await writeFile(
+        join(appDir, "valid-gen.tsx"),
+        `${TSX_PRAGMA}import { Show, Text } from "@draki/core";
+import { model } from "./.draki/page.gen.ts";
+export default function ValidGenPage() {
+  return <Show when={model.loading}><Text>Loading</Text></Show>;
+}
+`,
+      );
+      const validGenDoc = await evaluatePageFile({ entry: join(appDir, "valid-gen.tsx") });
+      assert.equal(validGenDoc.root.tag, "Show");
+
+      // Transitive barrel re-export (`page.tsx -> ../components/index.ts -> ./Leaky.js -> Leaky.tsx`) must be caught!
+      await writeFile(
+        join(compDir, "Leaky.tsx"),
+        `${TSX_PRAGMA}import { Text } from "@draki/core";
+import { model as m } from "../app/.draki/page.gen.ts";
+export type LeakyType = string;
+export function Leaky() {
+  return m.loading ? <Text>Loading</Text> : <Text>Ready</Text>;
+}
+`,
+      );
+      await writeFile(
+        join(compDir, "index.ts"),
+        `export { Leaky } from "./Leaky.js";\n`,
+      );
+      await writeFile(
+        join(appDir, "page.tsx"),
+        `${TSX_PRAGMA}import { Leaky } from "../components";
+export default function Page() {
+  return <Leaky />;
+}
+`,
+      );
+
+      await assert.rejects(
+        () => evaluatePageFile({ entry: join(appDir, "page.tsx") }),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          err.message.includes("Leaky.tsx") &&
+          err.message.includes("m.loading ?"),
+      );
+
+      // Type-only imports (including with inline comments) must NOT trigger scanning of `Leaky.tsx`.
+      await writeFile(
+        join(appDir, "type-only.tsx"),
+        `${TSX_PRAGMA}import { Text } from "@draki/core";
+import type { LeakyType } from "../components/Leaky";
+import /* comment */ type { Leaky } from "../components/Leaky";
+type _Check = LeakyType | typeof Leaky;
+export default function TypeOnlyPage() {
+  return <Text>Type-only ok</Text>;
+}
+`,
+      );
+      const typeOnlyDoc = await evaluatePageFile({ entry: join(appDir, "type-only.tsx") });
+      assert.equal(typeOnlyDoc.root.tag, "Text");
+
+      // Cyclic local relative imports without violations must terminate cleanly and evaluate!
+      await writeFile(
+        join(compDir, "CycleA.tsx"),
+        `${TSX_PRAGMA}import { Text } from "@draki/core";
+import { CYCLE_LABEL } from "./CycleB";
+export const FROM_A = "A";
+export function CycleA() {
+  return <Text>{CYCLE_LABEL}</Text>;
+}
+`,
+      );
+      await writeFile(
+        join(compDir, "CycleB.tsx"),
+        `import { FROM_A } from "./CycleA";
+export const CYCLE_LABEL = "cycle-ok";
+export const readFromA = () => FROM_A;
+`,
+      );
+      await writeFile(
+        join(appDir, "cyclic.tsx"),
+        `${TSX_PRAGMA}import { CycleA } from "../components/CycleA";
+export default function CyclicPage() {
+  return <CycleA />;
+}
+`,
+      );
+
+      const cyclicDoc = await evaluatePageFile({ entry: join(appDir, "cyclic.tsx") });
+      assert.equal(cyclicDoc.root.tag, "Text");
+      assert.deepEqual(cyclicDoc.root.children, [{ kind: "text", value: "cycle-ok" }]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("resets lambdaVarCounter deterministically across repeated evaluations", async () => {
+    const extractLambdaVars = (node: unknown): string[] => {
+      const vars: string[] = [];
+      const walk = (v: unknown): void => {
+        if (!v || typeof v !== "object") return;
+        if (Array.isArray(v)) {
+          for (const item of v) walk(item);
+          return;
+        }
+        const rec = v as Record<string, unknown>;
+        if (rec.kind === "op_lambda" && Array.isArray(rec.params)) {
+          for (const p of rec.params) {
+            if (typeof p === "string") vars.push(p);
+          }
+        }
+        for (const child of Object.values(rec)) walk(child);
+      };
+      walk(node);
+      return vars;
+    };
+
+    // Direct resetLambdaVarCounter() determinism check
+    const model = createContractModelProxy<{ items: import("../src/index.ts").ListExpr<string> }>({
+      fields: { items: "list_str" },
+    });
+    resetLambdaVarCounter();
+    const firstExpr = toIrExpr(model.items.filter((x) => x.isEmpty().not()).map((x) => x.toUpper()));
+    resetLambdaVarCounter();
+    const secondExpr = toIrExpr(model.items.filter((x) => x.isEmpty().not()).map((x) => x.toUpper()));
+    assert.deepEqual(extractLambdaVars(firstExpr), ["__u0", "__u1"]);
+    assert.deepEqual(extractLambdaVars(secondExpr), ["__u0", "__u1"]);
+
+    // Repeated evaluatePageFile() calls inside os.tmpdir() produce identical IR and identical __u0, __u1 identifiers
+    const tmp = await createTempTsxFixture("draki-deterministic-lambda-");
+    try {
+      const pagePath = join(tmp, "page.tsx");
+      await writeFile(
+        pagePath,
+        `${TSX_PRAGMA}import { Column, Text, useUiState } from "@draki/core";
+export default function Page() {
+  const [items] = useUiState(["alpha", "beta"], "items");
+  const filtered = items.filter((s) => s.isEmpty().not()).map((s) => s.toUpper());
+  return (
+    <Column>
+      {filtered.each((item) => (
+        <Text>{item}</Text>
+      ))}
+    </Column>
+  );
+}
+`,
+      );
+
+      const doc1 = await evaluatePageFile({ entry: pagePath });
+      const doc2 = await evaluatePageFile({ entry: pagePath });
+      assert.deepEqual(extractLambdaVars(doc1.root), ["__u0", "__u1"]);
+      assert.deepEqual(extractLambdaVars(doc2.root), ["__u0", "__u1"]);
+      assert.deepEqual(doc1, doc2);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
   });
 });

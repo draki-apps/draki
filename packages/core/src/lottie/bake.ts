@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { detectCallerDir } from "../caller_dir.ts";
+import {
+  detectCallerDir,
+  detectCallerDirFromStack,
+  getActiveEvalEntryDir,
+} from "../caller_dir.ts";
 import {
   StaticEvalError,
   type BakedLottieAsset,
@@ -190,16 +194,7 @@ export function bakeLottieJson(
   return asset;
 }
 
-const LOTTIE_CALLER_IGNORED_MARKERS = [
-  "/packages/core/src/lottie/",
-  "/@draki/core/src/lottie/",
-  "/packages/core/src/guard",
-  "/@draki/core/src/guard",
-];
-
-function detectLottieCallerDir(): string | undefined {
-  return detectCallerDir(LOTTIE_CALLER_IGNORED_MARKERS);
-}
+export const detectLottieCallerDirFromStack = detectCallerDirFromStack;
 
 /**
  * Bake a local Lottie `.json` file (or inline Bodymovin JSON object) at compile
@@ -211,11 +206,16 @@ export function localLottie(
 ): LottieRef {
   let parsed: Record<string, unknown>;
   if (typeof source === "string") {
-    const candidateDirs = [
-      options?.resolveFrom,
-      detectLottieCallerDir(),
-      process.cwd(),
-    ].filter((d): d is string => Boolean(d));
+    const candidateDirs = Array.from(
+      new Set(
+        [
+          options?.resolveFrom,
+          detectCallerDir(),
+          getActiveEvalEntryDir(),
+          process.cwd(),
+        ].filter((d): d is string => Boolean(d)),
+      ),
+    );
     let absPath: string | undefined;
     for (const dir of candidateDirs) {
       const candidate = resolve(dir, source);

@@ -244,6 +244,7 @@ export interface IrTableColumn {
 export interface IrTableSpec {
   kind: "table_spec";
   rows_state?: string[];
+  rows_state_source?: StateSource;
   static_row_count?: number;
   columns: IrTableColumn[];
 }

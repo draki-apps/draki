@@ -66,6 +66,12 @@ export function lowerTableSpec(
   }
 
   const rowsBinding = extractBinding(rawRows);
+  if (rowsBinding?.kind === "state" && rowsBinding.path.length === 0) {
+    throw new StaticEvalError(
+      `Cannot pass root "state" proxy directly to <Table rows={...}>; access a concrete array field.`,
+      { tag: "Table", prop: "rows" },
+    );
+  }
   const isStateRows = rowsBinding?.kind === "state" && rowsBinding.path.length > 0;
   const isStaticRows = !isStateRows && Array.isArray(rawRows);
   if (!isStateRows && !isStaticRows) {
@@ -126,7 +132,12 @@ export function lowerTableSpec(
   });
 
   return isStateRows
-    ? { kind: "table_spec", rows_state: rowsBinding.path, columns }
+    ? {
+        kind: "table_spec",
+        rows_state: rowsBinding.path,
+        ...(rowsBinding.source ? { rows_state_source: rowsBinding.source } : {}),
+        columns,
+      }
     : { kind: "table_spec", static_row_count: (rawRows as unknown[]).length, columns };
 }
 

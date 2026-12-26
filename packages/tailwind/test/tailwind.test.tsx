@@ -360,6 +360,47 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
     assert.deepEqual(ir.props.size, { kind: "number", value: 14 });
   });
 
+  test("lowers Tailwind v4 fractional widths & heights (w-1/2, w-1/3, w-2/3, w-1/4, w-1/12, h-1/3) without dropping denominators", () => {
+    const ir = validateAndLowerNode(
+      <Column>
+        <Container class="w-1/2 h-1/3" />
+        <Container class="w-1/3" />
+        <Container class="w-2/3" />
+        <Container class="w-1/4" />
+        <Container class="w-3/4" />
+        <Container class="w-1/12" />
+        <Container class="w-11/12" />
+        <Container class="w-[50%]" />
+        <Container class="w-full" />
+      </Column>,
+    );
+
+    const widths = ir.children.map((c) => {
+      assert.equal(c.kind, "node");
+      return c.node.props.width;
+    });
+
+    assert.deepEqual(widths, [
+      { kind: "length", mode: "portion", value: 500 },
+      { kind: "length", mode: "portion", value: 333 },
+      { kind: "length", mode: "portion", value: 667 },
+      { kind: "length", mode: "portion", value: 250 },
+      { kind: "length", mode: "portion", value: 750 },
+      { kind: "length", mode: "portion", value: 83 },
+      { kind: "length", mode: "portion", value: 917 },
+      { kind: "length", mode: "portion", value: 500 },
+      { kind: "length", mode: "fill" },
+    ]);
+    assert.equal(ir.children[0]?.kind, "node");
+    if (ir.children[0]?.kind === "node") {
+      assert.deepEqual(ir.children[0].node.props.height, {
+        kind: "length",
+        mode: "portion",
+        value: 333,
+      });
+    }
+  });
+
   test("fails fast on typos, unsupported CSS properties/variants, stacked states, and disallowed props with exact diagnostics", async () => {
     assert.throws(
       () => validateAndLowerNode(<Container class="p-4 bg-not-a-color" />),
