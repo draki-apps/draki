@@ -466,6 +466,9 @@ importers:
       '@draki/iced-core':
         specifier: workspace:*
         version: link:../iced-core
+      '@draki/web-core':
+        specifier: workspace:*
+        version: link:../web-core
 
   packages/gpui-core:
     dependencies:
@@ -614,6 +617,16 @@ importers:
       '@draki/core':
         specifier: workspace:*
         version: link:../core
+
+  packages/web-core:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@draki/tailwind':
+        specifier: workspace:*
+        version: link:../tailwind
 
 packages:
 

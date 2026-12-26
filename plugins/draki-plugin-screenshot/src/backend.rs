@@ -1,3 +1,6 @@
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::image_ops::{CapturedImage, MonitorInfo, WindowCaptureInfo};
 use crate::ScreenshotError;
 
@@ -8,6 +11,236 @@ pub trait CaptureBackend: Send + Sync {
     fn list_windows(&self) -> Result<Vec<WindowCaptureInfo>, ScreenshotError>;
     fn capture_window(&self, window_id: u32) -> Result<CapturedImage, ScreenshotError>;
     fn has_screen_permission(&self) -> bool;
+}
+
+/// Browser `<canvas>` capture backend for `wasm32` / `EngineKind::Web` applications.
+///
+/// On `wasm32`, resolves an `HtmlCanvasElement` (by optional `canvas_id` or first `<canvas>`
+/// element in `document`) and reads RGBA pixels via `CanvasRenderingContext2d::get_image_data`.
+/// On native targets (or when configured with a custom synthetic surface), returns a clean,
+/// deterministic [`CapturedImage`] surface for unit testing without requiring a browser DOM.
+pub struct WebCanvasCaptureBackend {
+    canvas_id: Option<String>,
+    surface: Mutex<CapturedImage>,
+    permission_granted: AtomicBool,
+}
+
+impl Default for WebCanvasCaptureBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebCanvasCaptureBackend {
+    /// Creates a web canvas capture backend with a default synthetic 2x2 RGBA surface.
+    pub fn new() -> Self {
+        let default_surface = CapturedImage::new(
+            2,
+            2,
+            vec![
+                16, 24, 39, 255, 30, 41, 59, 255, // row 0
+                51, 65, 85, 255, 71, 85, 105, 255, // row 1
+            ],
+        )
+        .expect("default 2x2 synthetic RGBA surface is valid");
+        Self {
+            canvas_id: None,
+            surface: Mutex::new(default_surface),
+            permission_granted: AtomicBool::new(true),
+        }
+    }
+
+    /// Creates a web canvas capture backend targeting a specific DOM `<canvas id="...">`.
+    pub fn for_canvas_id(canvas_id: impl Into<String>) -> Self {
+        Self {
+            canvas_id: Some(canvas_id.into()),
+            ..Self::new()
+        }
+    }
+
+    /// Creates a web canvas capture backend pre-populated with a custom deterministic surface.
+    pub fn with_surface(surface: CapturedImage) -> Self {
+        Self {
+            canvas_id: None,
+            surface: Mutex::new(surface),
+            permission_granted: AtomicBool::new(true),
+        }
+    }
+
+    /// Configures whether browser screen/canvas capture permission is granted.
+    pub fn with_permission(self, granted: bool) -> Self {
+        self.permission_granted.store(granted, Ordering::Relaxed);
+        self
+    }
+
+    pub fn canvas_id(&self) -> Option<&str> {
+        self.canvas_id.as_deref()
+    }
+
+    /// Replaces the fallback/test capture surface after validating RGBA buffer invariants.
+    pub fn set_surface(&self, surface: CapturedImage) -> Result<(), ScreenshotError> {
+        surface.validate()?;
+        let mut guard = self
+            .surface
+            .lock()
+            .expect("web canvas capture surface mutex poisoned");
+        *guard = surface;
+        Ok(())
+    }
+
+    fn surface_snapshot(&self) -> CapturedImage {
+        let guard = self
+            .surface
+            .lock()
+            .expect("web canvas capture surface mutex poisoned");
+        guard.clone()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn resolve_dom_canvas(canvas_id: Option<&str>) -> Result<web_sys::HtmlCanvasElement, ScreenshotError> {
+    use wasm_bindgen::JsCast;
+
+    let window = web_sys::window()
+        .ok_or_else(|| ScreenshotError::CaptureFailed("browser window is unavailable".to_string()))?;
+    let document = window.document().ok_or_else(|| {
+        ScreenshotError::CaptureFailed("browser document is unavailable".to_string())
+    })?;
+    let element = match canvas_id {
+        Some(id) => document.get_element_by_id(id).ok_or_else(|| {
+            ScreenshotError::CaptureFailed(format!("canvas element `#{id}` was not found"))
+        })?,
+        None => document
+            .query_selector("canvas")
+            .map_err(|err| ScreenshotError::CaptureFailed(format!("querySelector failed: {err:?}")))?
+            .ok_or_else(|| {
+                ScreenshotError::CaptureFailed("no <canvas> element found in document".to_string())
+            })?,
+    };
+    element.dyn_into::<web_sys::HtmlCanvasElement>().map_err(|_| {
+        ScreenshotError::CaptureFailed("resolved DOM element is not an HtmlCanvasElement".to_string())
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn capture_dom_canvas(canvas_id: Option<&str>) -> Result<CapturedImage, ScreenshotError> {
+    use wasm_bindgen::JsCast;
+
+    let canvas = resolve_dom_canvas(canvas_id)?;
+    let width = canvas.width();
+    let height = canvas.height();
+    let ctx_obj = canvas
+        .get_context("2d")
+        .map_err(|err| ScreenshotError::CaptureFailed(format!("getContext(2d) failed: {err:?}")))?
+        .ok_or_else(|| {
+            ScreenshotError::CaptureFailed(
+                "2D rendering context is unavailable on target <canvas>".to_string(),
+            )
+        })?;
+    let ctx2d = ctx_obj
+        .dyn_into::<web_sys::CanvasRenderingContext2d>()
+        .map_err(|_| {
+            ScreenshotError::CaptureFailed(
+                "canvas context is not a CanvasRenderingContext2d".to_string(),
+            )
+        })?;
+    let image_data = ctx2d
+        .get_image_data(0.0, 0.0, f64::from(width), f64::from(height))
+        .map_err(|err| {
+            ScreenshotError::CaptureFailed(format!("canvas getImageData failed: {err:?}"))
+        })?;
+    CapturedImage::new(width, height, image_data.data().0)
+}
+
+impl CaptureBackend for WebCanvasCaptureBackend {
+    fn list_monitors(&self) -> Result<Vec<MonitorInfo>, ScreenshotError> {
+        let surface = self.surface_snapshot();
+        #[cfg(target_arch = "wasm32")]
+        let (width, height, scale_factor) = {
+            let scale = web_sys::window()
+                .map(|w| w.device_pixel_ratio() as f32)
+                .unwrap_or(1.0);
+            match resolve_dom_canvas(self.canvas_id.as_deref()) {
+                Ok(canvas) if canvas.width() > 0 && canvas.height() > 0 => {
+                    (canvas.width(), canvas.height(), scale)
+                }
+                _ => (surface.width, surface.height, scale),
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (width, height, scale_factor) = (surface.width, surface.height, 1.0);
+
+        let name = match &self.canvas_id {
+            Some(id) => format!("Canvas #{id}"),
+            None => "Browser Viewport".to_string(),
+        };
+        Ok(vec![MonitorInfo {
+            id: 0,
+            name,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            scale_factor,
+            is_primary: true,
+        }])
+    }
+
+    fn capture_monitor(&self, monitor_id: u32) -> Result<CapturedImage, ScreenshotError> {
+        if !self.has_screen_permission() {
+            return Err(ScreenshotError::PermissionDenied);
+        }
+        if monitor_id != 0 {
+            return Err(ScreenshotError::MonitorNotFound { id: monitor_id });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            match capture_dom_canvas(self.canvas_id.as_deref()) {
+                Ok(captured) => Ok(captured),
+                Err(_) if self.canvas_id.is_none() => {
+                    let fallback = self.surface_snapshot();
+                    fallback.validate()?;
+                    Ok(fallback)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let surface = self.surface_snapshot();
+            surface.validate()?;
+            Ok(surface)
+        }
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowCaptureInfo>, ScreenshotError> {
+        let monitor = self
+            .list_monitors()?
+            .into_iter()
+            .next()
+            .ok_or(ScreenshotError::NoMonitors)?;
+        Ok(vec![WindowCaptureInfo {
+            id: 0,
+            title: monitor.name,
+            app_name: "web".to_string(),
+            width: monitor.width,
+            height: monitor.height,
+        }])
+    }
+
+    fn capture_window(&self, window_id: u32) -> Result<CapturedImage, ScreenshotError> {
+        if !self.has_screen_permission() {
+            return Err(ScreenshotError::PermissionDenied);
+        }
+        if window_id != 0 {
+            return Err(ScreenshotError::WindowNotFound { id: window_id });
+        }
+        self.capture_monitor(0)
+    }
+
+    fn has_screen_permission(&self) -> bool {
+        self.permission_granted.load(Ordering::Relaxed)
+    }
 }
 
 /// Native desktop capture backend powered by `xcap`.

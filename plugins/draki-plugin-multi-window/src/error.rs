@@ -50,4 +50,7 @@ pub enum MultiWindowError {
 
     #[error("failed to dispatch multi-window command: {0}")]
     CommandDispatch(#[from] PluginError),
+
+    #[error("web multi-window bridge error: {0}")]
+    WebBridge(String),
 }

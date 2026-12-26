@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use draki_runtime::{
-    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, TargetPlatform,
+    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, EngineKind, NATIVE_GUI_ENGINES,
+    PluginError, TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -199,6 +200,10 @@ impl DrakiPlugin for TrayPlugin {
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -668,6 +673,58 @@ mod tests {
             *drop_log.lock().expect("drop log mutex poisoned"),
             vec!["pump_stopped", "instance_dropped"]
         );
+    }
+
+    #[test]
+    fn declares_native_gui_engines_and_rejects_web_and_tui_engines() {
+        let (_, rx) = flume::bounded(1);
+        let plugin =
+            TrayPlugin::with_backend(TrayConfig::new("t-meta"), Box::new(MockTrayBackend::new(rx)))
+                .unwrap();
+
+        assert_eq!(plugin.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(plugin.supported_engines(), NATIVE_GUI_ENGINES);
+        let meta = plugin.metadata();
+        assert!(!meta.supports_engine(EngineKind::Web));
+        assert!(!meta.supports_engine(EngineKind::Tui));
+        assert!(meta.supports_engine(EngineKind::Iced));
+        assert!(meta.supports_engine(EngineKind::Gpui));
+
+        let mut tui_host = AppLifecycle::with_target_and_capacity(
+            "TuiApp",
+            "dev.draki.tui",
+            EngineKind::Tui,
+            TargetPlatform::Linux,
+            8,
+        );
+        assert!(matches!(
+            tui_host.register_plugin(plugin),
+            Err(PluginError::UnsupportedEngine {
+                plugin: PLUGIN_NAME,
+                engine: EngineKind::Tui,
+            })
+        ));
+
+        let (_, rx_web) = flume::bounded(1);
+        let web_plugin = TrayPlugin::with_backend(
+            TrayConfig::new("t-web"),
+            Box::new(MockTrayBackend::new(rx_web)),
+        )
+        .unwrap();
+        let mut web_host = AppLifecycle::with_target_and_capacity(
+            "WebApp",
+            "dev.draki.web",
+            EngineKind::Web,
+            TargetPlatform::Linux,
+            8,
+        );
+        assert!(matches!(
+            web_host.register_plugin(web_plugin),
+            Err(PluginError::UnsupportedEngine {
+                plugin: PLUGIN_NAME,
+                engine: EngineKind::Web,
+            })
+        ));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -1,9 +1,11 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use crate::{DialogError, FileDialogOptions, MessageDialogOptions, MessageDialogResult};
+use crate::{
+    DialogError, FileDialogOptions, MessageButtons, MessageDialogOptions, MessageDialogResult,
+};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{MessageButtons, MessageLevel};
+use crate::MessageLevel;
 
 /// Abstraction over native file pickers, folder pickers, save dialogs, and message dialogs.
 pub trait DialogBackend: Send + Sync {
@@ -311,5 +313,207 @@ impl DialogBackend for NativeDialogBackend {
         Err(DialogError::Unsupported(
             "synchronous message dialogs are unavailable on wasm32".to_string(),
         ))
+    }
+}
+
+/// Web / browser [`DialogBackend`] implementing message alerts/confirmations via
+/// `window.alert` / `window.confirm` on `wasm32` (and deterministic headless simulation on native
+/// test targets), while returning [`DialogError::Unsupported`] for synchronous filesystem pickers.
+#[derive(Debug)]
+pub struct WebDialogBackend {
+    default_confirm: bool,
+    history: Mutex<Vec<MessageDialogOptions>>,
+}
+
+impl Default for WebDialogBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebDialogBackend {
+    pub fn new() -> Self {
+        Self::with_default_confirm(true)
+    }
+
+    pub fn with_default_confirm(default_confirm: bool) -> Self {
+        Self {
+            default_confirm,
+            history: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns the fallback confirmation answer used in headless non-browser environments.
+    pub fn default_confirm(&self) -> bool {
+        self.default_confirm
+    }
+
+    /// Returns all message dialog requests received by this backend.
+    pub fn history(&self) -> Vec<MessageDialogOptions> {
+        let guard = self.history.lock().expect("web dialog mutex poisoned");
+        guard.clone()
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn format_web_dialog_message(options: &MessageDialogOptions) -> String {
+    match (options.title.trim(), options.description.trim()) {
+        ("", desc) => desc.to_string(),
+        (title, "") => title.to_string(),
+        (title, desc) => format!("{title}\n\n{desc}"),
+    }
+}
+
+impl DialogBackend for WebDialogBackend {
+    fn pick_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        options.validated()?;
+        Err(DialogError::Unsupported(
+            "synchronous filesystem file picker is unavailable in web browsers".to_string(),
+        ))
+    }
+
+    fn pick_files(&self, options: &FileDialogOptions) -> Result<Option<Vec<PathBuf>>, DialogError> {
+        options.validated()?;
+        Err(DialogError::Unsupported(
+            "synchronous filesystem multi-file picker is unavailable in web browsers".to_string(),
+        ))
+    }
+
+    fn pick_folder(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        options.validated()?;
+        Err(DialogError::Unsupported(
+            "synchronous filesystem folder picker is unavailable in web browsers".to_string(),
+        ))
+    }
+
+    fn save_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        options.validated()?;
+        Err(DialogError::Unsupported(
+            "synchronous filesystem save dialog is unavailable in web browsers".to_string(),
+        ))
+    }
+
+    fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
+        {
+            let mut guard = self.history.lock().expect("web dialog mutex poisoned");
+            guard.push(options.clone());
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let window = web_sys::window()
+                .ok_or_else(|| DialogError::Backend("browser window is unavailable".to_string()))?;
+            let text = format_web_dialog_message(options);
+            let result = match &options.buttons {
+                MessageButtons::Ok => {
+                    window
+                        .alert_with_message(&text)
+                        .map_err(|_| DialogError::Backend("window.alert failed".to_string()))?;
+                    MessageDialogResult::Ok
+                }
+                MessageButtons::OkCustom(label) => {
+                    window
+                        .alert_with_message(&text)
+                        .map_err(|_| DialogError::Backend("window.alert failed".to_string()))?;
+                    MessageDialogResult::Custom(label.clone())
+                }
+                MessageButtons::OkCancel => {
+                    let confirmed = window
+                        .confirm_with_message(&text)
+                        .map_err(|_| DialogError::Backend("window.confirm failed".to_string()))?;
+                    if confirmed {
+                        MessageDialogResult::Ok
+                    } else {
+                        MessageDialogResult::Cancel
+                    }
+                }
+                MessageButtons::YesNo => {
+                    let confirmed = window
+                        .confirm_with_message(&text)
+                        .map_err(|_| DialogError::Backend("window.confirm failed".to_string()))?;
+                    if confirmed {
+                        MessageDialogResult::Yes
+                    } else {
+                        MessageDialogResult::No
+                    }
+                }
+                MessageButtons::YesNoCancel => {
+                    let confirmed = window
+                        .confirm_with_message(&text)
+                        .map_err(|_| DialogError::Backend("window.confirm failed".to_string()))?;
+                    if confirmed {
+                        MessageDialogResult::Yes
+                    } else {
+                        MessageDialogResult::Cancel
+                    }
+                }
+                MessageButtons::OkCancelCustom(ok_label, cancel_label) => {
+                    let confirmed = window
+                        .confirm_with_message(&text)
+                        .map_err(|_| DialogError::Backend("window.confirm failed".to_string()))?;
+                    MessageDialogResult::Custom(if confirmed {
+                        ok_label.clone()
+                    } else {
+                        cancel_label.clone()
+                    })
+                }
+                MessageButtons::YesNoCancelCustom(yes_label, _no_label, cancel_label) => {
+                    let confirmed = window
+                        .confirm_with_message(&text)
+                        .map_err(|_| DialogError::Backend("window.confirm failed".to_string()))?;
+                    MessageDialogResult::Custom(if confirmed {
+                        yes_label.clone()
+                    } else {
+                        cancel_label.clone()
+                    })
+                }
+            };
+            Ok(result)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let confirmed = self.default_confirm;
+            let result = match &options.buttons {
+                MessageButtons::Ok => MessageDialogResult::Ok,
+                MessageButtons::OkCustom(label) => MessageDialogResult::Custom(label.clone()),
+                MessageButtons::OkCancel => {
+                    if confirmed {
+                        MessageDialogResult::Ok
+                    } else {
+                        MessageDialogResult::Cancel
+                    }
+                }
+                MessageButtons::YesNo => {
+                    if confirmed {
+                        MessageDialogResult::Yes
+                    } else {
+                        MessageDialogResult::No
+                    }
+                }
+                MessageButtons::YesNoCancel => {
+                    if confirmed {
+                        MessageDialogResult::Yes
+                    } else {
+                        MessageDialogResult::Cancel
+                    }
+                }
+                MessageButtons::OkCancelCustom(ok_label, cancel_label) => {
+                    MessageDialogResult::Custom(if confirmed {
+                        ok_label.clone()
+                    } else {
+                        cancel_label.clone()
+                    })
+                }
+                MessageButtons::YesNoCancelCustom(yes_label, _no_label, cancel_label) => {
+                    MessageDialogResult::Custom(if confirmed {
+                        yes_label.clone()
+                    } else {
+                        cancel_label.clone()
+                    })
+                }
+            };
+            Ok(result)
+        }
     }
 }

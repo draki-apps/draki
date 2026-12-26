@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
-    ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, PluginError, SystemEvent, TargetPlatform,
+    ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, GUI_ENGINES, PluginError,
+    SystemEvent, TargetPlatform,
 };
 
 use crate::state::{DndConfig, DndEngine, DndEventListener, DndSnapshot};
@@ -178,6 +179,10 @@ impl DrakiPlugin for DndPlugin {
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {

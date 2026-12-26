@@ -7,7 +7,8 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
-    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, SystemEvent, TargetPlatform,
+    AppHandle, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin, EngineKind, PluginError,
+    SystemEvent, TargetPlatform,
 };
 use semver::Version;
 use thiserror::Error;
@@ -685,6 +686,10 @@ impl DrakiPlugin for UpdaterPlugin {
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        DESKTOP_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -1997,6 +2002,43 @@ mod tests {
             verify_ed25519_signature(&payload, &sig_url_b64, &wrong_key),
             Err(UpdaterError::InvalidSignature(ref msg))
                 if msg.contains("Ed25519 signature verification failed")
+        ));
+    }
+
+    #[test]
+    fn declares_desktop_only_engines_and_rejects_web_engine() {
+        let cfg = UpdaterConfig::new("1.0.0", "https://updates.example.com/latest.json").unwrap();
+        let transport = Arc::new(MockTransport::ok("{}".to_string(), Vec::new(), Vec::new()));
+        let installer = Arc::new(RecordingInstaller::new());
+        let engine = Arc::new(UpdaterEngine::new(
+            cfg,
+            transport,
+            installer,
+            Arc::new(DummyUpdateListener),
+        ));
+        let plugin = UpdaterPlugin::new(engine);
+
+        assert_eq!(plugin.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(plugin.supported_engines(), DESKTOP_ENGINES);
+        let meta = plugin.metadata();
+        assert!(!meta.supports_engine(EngineKind::Web));
+        assert!(meta.supports_engine(EngineKind::Iced));
+        assert!(meta.supports_engine(EngineKind::Gpui));
+        assert!(meta.supports_engine(EngineKind::Tui));
+
+        let mut web_engine_host = AppLifecycle::with_target_and_capacity(
+            "WebEngineDesktop",
+            "dev.draki.webengine",
+            EngineKind::Web,
+            TargetPlatform::Linux,
+            8,
+        );
+        assert!(matches!(
+            web_engine_host.register_plugin(plugin),
+            Err(PluginError::UnsupportedEngine {
+                plugin: PLUGIN_NAME,
+                engine: EngineKind::Web,
+            })
         ));
     }
 }

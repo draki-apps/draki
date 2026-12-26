@@ -6,9 +6,11 @@ mod policy;
 
 use std::path::Path;
 
-use draki_runtime::{ALL_TARGETS, BootContext, DrakiPlugin, SystemEvent, TargetPlatform};
+use draki_runtime::{
+    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform,
+};
 
-pub use backend::{OpenerBackend, SystemOpener};
+pub use backend::{OpenerBackend, SystemOpener, WebOpener};
 pub use error::OpenerError;
 pub use policy::{AllowedSchemes, DEFAULT_ALLOWED_SCHEMES};
 
@@ -21,6 +23,13 @@ pub struct OpenerPlugin<B: OpenerBackend = SystemOpener> {
 impl OpenerPlugin<SystemOpener> {
     pub fn system() -> Self {
         Self::new(SystemOpener::new())
+    }
+}
+
+impl OpenerPlugin<WebOpener> {
+    /// Creates an opener plugin backed by [`WebOpener`] for Web/DOM targets.
+    pub fn web() -> Self {
+        Self::new(WebOpener::new())
     }
 }
 
@@ -86,6 +95,10 @@ impl<B: OpenerBackend + 'static> DrakiPlugin for OpenerPlugin<B> {
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
@@ -439,5 +452,53 @@ mod tests {
                 RecordedAction::Reveal(file_path),
             ]
         );
+    }
+
+    #[test]
+    fn web_opener_enforces_schemes_records_urls_and_rejects_local_paths() {
+        let dir = TempDir::new().expect("create temp dir");
+        let existing = dir.path().join("demo.txt");
+        fs::write(&existing, "hi").expect("write temp file");
+
+        let plugin = OpenerPlugin::web();
+        assert_eq!(plugin.supported_engines(), ALL_ENGINES);
+        assert!(plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
+
+        plugin.open_url("https://draki.dev/web").unwrap();
+        assert_eq!(
+            plugin.backend().opened_urls(),
+            vec!["https://draki.dev/web".to_string()]
+        );
+
+        assert!(matches!(
+            plugin.open_url("javascript:alert(1)"),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "javascript"
+        ));
+        assert!(matches!(
+            plugin
+                .backend()
+                .open_url(&Url::parse("file:///etc/passwd").unwrap()),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "file"
+        ));
+        assert!(matches!(
+            plugin.open_path(&existing),
+            Err(OpenerError::Unsupported(_))
+        ));
+        assert!(matches!(
+            plugin.reveal_path(&existing),
+            Err(OpenerError::Unsupported(_))
+        ));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "WebOpenerApp",
+            "dev.draki.webopener",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            8,
+        );
+        host.register_plugin(plugin)
+            .expect("opener plugin must support EngineKind::Web + TargetPlatform::Wasm");
+        host.boot().unwrap();
     }
 }

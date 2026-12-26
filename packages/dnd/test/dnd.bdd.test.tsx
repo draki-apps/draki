@@ -1,3 +1,4 @@
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -25,6 +26,7 @@ import {
   unregisterCompilerPlugin,
   useUiState,
   validateAndLowerNode,
+  withCompilerPlugins,
   type AppIrTree,
   type CompilerPlugin,
   type IrDocument,
@@ -32,6 +34,7 @@ import {
 } from "@draki/core";
 import { generateGpuiAppRs } from "@draki/gpui-core";
 import { formatRustCode, generateAppRouterRs } from "@draki/iced-core";
+import { generateWebAppRs } from "@draki/web-core";
 import {
   DndContext,
   DragHandle,
@@ -43,6 +46,7 @@ import {
   arrayMove,
   closestCorners,
   createSnapModifier,
+  dndCompilerPlugin,
   keyboardSensor,
   pointerSensor,
   registerDndPlugin,
@@ -574,3 +578,51 @@ defineFeatureSuite(
   executeStep,
   cleanupWorld,
 );
+
+describe("@draki/dnd web engine metadata and emitter", () => {
+  test("declares supportedEngines including web and emits syntactically valid Rust for all 7 web widgets", () => {
+    assert.deepEqual(dndCompilerPlugin.supportedEngines, ["iced", "gpui", "web"]);
+    assert.equal(typeof dndCompilerPlugin.emitters?.web, "function");
+
+    const pkg = JSON.parse(
+      readFileSync(join(__dirname, "..", "package.json"), "utf8"),
+    ) as {
+      draki: {
+        engines: string[];
+        engineCrates: Record<string, Record<string, { features?: string[] }>>;
+      };
+    };
+    assert.deepEqual(pkg.draki.engines, ["iced", "gpui", "web"]);
+    assert.deepEqual(pkg.draki.engineCrates.web?.["draki-plugin-dnd"]?.features, ["web"]);
+
+    const kanban = evaluateKanbanDoc();
+    const kanbanRust = withCompilerPlugins([dndCompilerPlugin], () =>
+      generateWebAppRs(buildSinglePageTree(kanban.doc, kanban.contract), "/tmp/out"),
+    );
+    assertValidRustSyntax(kanbanRust);
+    for (const needle of [
+      'draki_plugin_dnd::web::DndContext::new("kanban".to_string()',
+      ".sensors(",
+      ".collision(draki_plugin_dnd::BuiltinCollision::ClosestCorners)",
+      ".modifiers(",
+      ".auto_scroll(",
+      'draki_plugin_dnd::web::SortableContext::new("todo".to_string()',
+      ".strategy(draki_plugin_dnd::BuiltinSortingStrategy::VerticalList)",
+      "draki_plugin_dnd::web::SortableItem::with_options(",
+      "draki_plugin_dnd::web::DragHandle::new(",
+      'draki_plugin_dnd::web::Droppable::new("archive".to_string()',
+      "draki_plugin_dnd::web::DragOverlay::new(",
+      ".into_web_node()",
+    ]) {
+      assert.ok(kanbanRust.includes(needle), `Missing ${needle} in generated web Kanban Rust`);
+    }
+
+    const pureRust = withCompilerPlugins([dndCompilerPlugin], () =>
+      generateWebAppRs(buildSinglePageTree(evaluatePureTsxDndDoc()), "/tmp/out"),
+    );
+    assertValidRustSyntax(pureRust);
+    assert.ok(pureRust.includes('draki_plugin_dnd::web::Draggable::new("chip-a".to_string()'));
+    assert.ok(pureRust.includes("__dnd_ev.active_id.clone()"));
+    assert.ok(pureRust.includes("__dnd_ev.delta.y"));
+  });
+});

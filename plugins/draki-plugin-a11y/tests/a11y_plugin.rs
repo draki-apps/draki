@@ -1747,3 +1747,191 @@ fn role_wire_parity_diamond_remove_subtree_and_concurrent_plugin_mutations_are_s
     assert_eq!(backend.announcements().last().unwrap().sequence, 80);
     assert_eq!(backend.preferences(), plugin.preferences());
 }
+
+#[test]
+fn web_aria_backend_snapshots_attributes_announcements_and_supports_web_engine() {
+    use draki_plugin_a11y::WebAriaBackend;
+    use draki_runtime::{ALL_ENGINES, DrakiPlugin};
+
+    let mut tree = A11yTree::new(A11yNode::new(id("root"), A11yRole::Window).with_label("Web App"));
+    tree.insert_child(
+        &id("root"),
+        A11yNode::new(id("title"), A11yRole::Heading)
+            .with_label("Dashboard")
+            .with_heading_level(2)
+            .unwrap(),
+    )
+    .unwrap();
+    tree.insert_child(
+        &id("root"),
+        A11yNode::new(id("toggle-btn"), A11yRole::Button).with_state(A11yState {
+            label: Some("Mute".to_string()),
+            description: Some("Toggle audio".to_string()),
+            pressed: Some(true),
+            expanded: Some(false),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    tree.insert_child(
+        &id("root"),
+        A11yNode::new(id("volume"), A11yRole::Slider).with_state(A11yState {
+            label: Some("Volume".to_string()),
+            value_now: Some(50.0),
+            value_min: Some(0.0),
+            value_max: Some(100.0),
+            value_text: Some("50%".to_string()),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    tree.insert_child(
+        &id("root"),
+        A11yNode::new(id("disabled-check"), A11yRole::Checkbox).with_state(A11yState {
+            label: Some("Agree".to_string()),
+            disabled: true,
+            checked: Some(CheckedState::Mixed),
+            required: true,
+            invalid: true,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+
+    let plugin = A11yPlugin::web().with_tree(tree);
+    assert_eq!(plugin.supported_engines(), ALL_ENGINES);
+    assert!(plugin.metadata().supports_engine(EngineKind::Web));
+    assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
+
+    let update = plugin.to_accesskit_update();
+    plugin.backend().push_tree_update(update).unwrap();
+
+    let title_attrs = plugin
+        .backend()
+        .author_aria_attributes("title")
+        .expect("title ARIA snapshot must exist");
+    assert_eq!(title_attrs.get("role").map(String::as_str), Some("heading"));
+    assert_eq!(
+        title_attrs.get("aria-label").map(String::as_str),
+        Some("Dashboard")
+    );
+    assert_eq!(
+        title_attrs.get("aria-level").map(String::as_str),
+        Some("2")
+    );
+
+    let toggle_attrs = plugin
+        .backend()
+        .author_aria_attributes("toggle-btn")
+        .expect("toggle-btn ARIA snapshot must exist");
+    assert_eq!(toggle_attrs.get("role").map(String::as_str), Some("button"));
+    assert_eq!(
+        toggle_attrs.get("aria-pressed").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        toggle_attrs.get("aria-expanded").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        toggle_attrs.get("aria-description").map(String::as_str),
+        Some("Toggle audio")
+    );
+
+    let slider_attrs = plugin
+        .backend()
+        .author_aria_attributes("volume")
+        .expect("slider ARIA snapshot must exist");
+    assert_eq!(slider_attrs.get("role").map(String::as_str), Some("slider"));
+    assert_eq!(
+        slider_attrs.get("aria-valuenow").map(String::as_str),
+        Some("50")
+    );
+    assert_eq!(
+        slider_attrs.get("aria-valuemin").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        slider_attrs.get("aria-valuemax").map(String::as_str),
+        Some("100")
+    );
+    assert_eq!(
+        slider_attrs.get("aria-valuetext").map(String::as_str),
+        Some("50%")
+    );
+
+    let check_attrs = plugin
+        .backend()
+        .author_aria_attributes("disabled-check")
+        .expect("checkbox ARIA snapshot must exist");
+    assert_eq!(
+        check_attrs.get("role").map(String::as_str),
+        Some("checkbox")
+    );
+    assert_eq!(
+        check_attrs.get("aria-checked").map(String::as_str),
+        Some("mixed")
+    );
+    assert_eq!(
+        check_attrs.get("aria-disabled").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        check_attrs.get("aria-required").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        check_attrs.get("aria-invalid").map(String::as_str),
+        Some("true")
+    );
+
+    plugin
+        .announce("Saved document", A11yLivePoliteness::Polite)
+        .unwrap();
+    plugin
+        .announce("Connection lost", A11yLivePoliteness::Assertive)
+        .unwrap();
+    assert_eq!(plugin.backend().announcements().len(), 2);
+    assert_eq!(
+        plugin.backend().announcements()[1].politeness,
+        A11yLivePoliteness::Assertive
+    );
+
+    plugin.set_reduced_motion(true).unwrap();
+    assert!(plugin.backend().preferences().reduced_motion);
+
+    let bounded = Arc::new(WebAriaBackend::with_capacity(2));
+    let mut host = AppLifecycle::with_target_and_capacity(
+        "WebA11y",
+        "dev.draki.weba11y",
+        EngineKind::Web,
+        TargetPlatform::Wasm,
+        16,
+    );
+    host.register_plugin(A11yPlugin::with_backend(Arc::clone(&bounded)))
+        .expect("a11y plugin must register on EngineKind::Web + TargetPlatform::Wasm");
+    host.boot().unwrap();
+    let root_attrs = bounded
+        .author_aria_attributes("root")
+        .expect("boot must snapshot root node ARIA attributes");
+    assert_eq!(root_attrs.get("role").map(String::as_str), Some("application"));
+    assert_eq!(bounded.aria_snapshots().len(), 1);
+
+    for msg in ["first", "second", "third"] {
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "announce",
+            format!("{msg}\npolite"),
+        )));
+    }
+    let announcements = bounded.announcements();
+    let messages: Vec<&str> = announcements
+        .iter()
+        .map(|r| r.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        vec!["second", "third"],
+        "capacity-2 WebAriaBackend must evict oldest announcement in FIFO order"
+    );
+}

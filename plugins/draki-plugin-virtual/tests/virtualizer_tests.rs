@@ -1083,3 +1083,39 @@ fn clamps_scroll_offset_syncs_viewport_and_verifies_all_newline_wire_and_control
         .count();
     assert_eq!(err_count, 2);
 }
+
+#[test]
+fn virtual_plugin_declares_all_engines_and_registers_on_web_engine() {
+    use draki_runtime::{ALL_ENGINES, DrakiPlugin};
+
+    let plugin = VirtualPlugin::new()
+        .with_virtualizer(
+            "web-feed",
+            VirtualizerOptions::new(500, SizeEstimator::fixed(40.0)).with_viewport_size(200.0),
+        )
+        .unwrap();
+
+    assert_eq!(plugin.supported_engines(), ALL_ENGINES);
+    assert!(plugin.supported_engines().contains(&EngineKind::Web));
+    assert!(plugin.metadata().supports_engine(EngineKind::Web));
+    assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
+
+    let ctrl = plugin.controller();
+    let mut host = AppLifecycle::with_target_and_capacity(
+        "WebVirtualApp",
+        "dev.draki.webvirtual",
+        EngineKind::Web,
+        TargetPlatform::Wasm,
+        16,
+    );
+    host.register_plugin(plugin)
+        .expect("virtual plugin must support EngineKind::Web + TargetPlatform::Wasm");
+    host.boot().unwrap();
+
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "set_offset",
+        "web-feed\n400\nfalse",
+    )));
+    assert_eq!(ctrl.scroll_offset("web-feed").unwrap(), 400.0);
+}

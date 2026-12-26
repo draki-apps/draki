@@ -19,6 +19,9 @@ pub mod iced;
 #[cfg(feature = "gpui")]
 pub mod gpui;
 
+#[cfg(feature = "web")]
+pub mod web;
+
 pub use collision::{
     BuiltinCollision, CollisionCandidate, CollisionContext, CollisionDetector, closest_center,
     closest_corners, pointer_within, rect_intersection,

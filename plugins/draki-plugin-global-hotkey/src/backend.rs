@@ -1,11 +1,12 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
-#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use crate::shortcut::Shortcut;
+use crate::shortcut::{KeyCode, Shortcut, ShortcutModifiers};
 use crate::{HotkeyError, HotkeyPressState};
 
 /// Raw backend event carrying the native shortcut ID and press/release transition.
@@ -47,6 +48,262 @@ impl HotkeyEventSource for ChannelHotkeyEventSource {
             .recv(stop_rx, |_| None)
             .recv(&self.rx, |res| res.ok())
             .wait()
+    }
+}
+
+const WEB_HOTKEY_CHANNEL_CAPACITY: usize = 128;
+
+/// Browser/in-memory [`HotkeyBackend`] for `wasm32` and `EngineKind::Web` hosts.
+///
+/// Registers [`Shortcut`] bindings in memory without spawning OS threads and exposes
+/// [`Self::dispatch_key_event`] for matching key combinations deterministically. On `wasm32`,
+/// [`Self::attach_window_keydown_listener`] binds directly to `window` `keydown` events.
+pub struct WebHotkeyBackend {
+    next_id: AtomicU32,
+    registered: Arc<Mutex<HashMap<u32, Shortcut>>>,
+    event_tx: flume::Sender<RawHotkeyEvent>,
+    event_rx: flume::Receiver<RawHotkeyEvent>,
+}
+
+impl Default for WebHotkeyBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebHotkeyBackend {
+    pub fn new() -> Self {
+        let (event_tx, event_rx) = flume::bounded(WEB_HOTKEY_CHANNEL_CAPACITY);
+        Self {
+            next_id: AtomicU32::new(1),
+            registered: Arc::new(Mutex::new(HashMap::new())),
+            event_tx,
+            event_rx,
+        }
+    }
+
+    /// Matches a key press event against registered shortcuts, enqueuing and returning the
+    /// matching [`RawHotkeyEvent`] when found.
+    pub fn dispatch_key_event(
+        &self,
+        key: KeyCode,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) -> Option<RawHotkeyEvent> {
+        self.dispatch_key_event_with_state(key, ctrl, alt, shift, meta, HotkeyPressState::Pressed)
+    }
+
+    /// Matches a key event with an explicit [`HotkeyPressState`] against registered shortcuts.
+    pub fn dispatch_key_event_with_state(
+        &self,
+        key: KeyCode,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+        state: HotkeyPressState,
+    ) -> Option<RawHotkeyEvent> {
+        let mut mods = ShortcutModifiers::NONE;
+        if ctrl {
+            mods.insert(ShortcutModifiers::CONTROL);
+        }
+        if alt {
+            mods.insert(ShortcutModifiers::ALT);
+        }
+        if shift {
+            mods.insert(ShortcutModifiers::SHIFT);
+        }
+        if meta {
+            mods.insert(ShortcutModifiers::META);
+        }
+        let candidate = Shortcut::new(mods, key);
+        let matched_id = {
+            let guard = self
+                .registered
+                .lock()
+                .expect("web hotkey registry mutex poisoned");
+            guard
+                .iter()
+                .find_map(|(&id, &shortcut)| (shortcut == candidate).then_some(id))
+        }?;
+        let raw = RawHotkeyEvent {
+            native_id: matched_id,
+            state,
+        };
+        let _ = self.event_tx.try_send(raw);
+        Some(raw)
+    }
+
+    /// Non-blocking drain of the next queued [`RawHotkeyEvent`].
+    pub fn try_recv_event(&self) -> Option<RawHotkeyEvent> {
+        self.event_rx.try_recv().ok()
+    }
+
+    /// Returns a deterministically ordered snapshot of registered `(native_id, shortcut)` pairs.
+    pub fn registered_shortcuts(&self) -> Vec<(u32, Shortcut)> {
+        let mut entries: Vec<(u32, Shortcut)> = {
+            let guard = self
+                .registered
+                .lock()
+                .expect("web hotkey registry mutex poisoned");
+            guard.iter().map(|(&id, &sc)| (id, sc)).collect()
+        };
+        entries.sort_by_key(|(id, _)| *id);
+        entries
+    }
+
+    /// Maps DOM `KeyboardEvent.code` (falling back to `KeyboardEvent.key`) into a [`KeyCode`].
+    pub fn parse_dom_key_code(code: &str, key: &str) -> Option<KeyCode> {
+        let normalized_code = code.trim().to_ascii_uppercase();
+        if let Some(parsed) = KeyCode::parse_token(&normalized_code) {
+            return Some(parsed);
+        }
+        let normalized_key = if key == " " {
+            "SPACE".to_string()
+        } else {
+            key.trim().to_ascii_uppercase()
+        };
+        KeyCode::parse_token(&normalized_key)
+    }
+
+    /// Attaches a `keydown` event listener to the browser `window` that forwards matching
+    /// keyboard events through [`Self::dispatch_key_event`] and calls `preventDefault()`.
+    ///
+    /// Dropping the returned [`WebKeydownListenerGuard`] detaches the listener cleanly.
+    #[cfg(target_arch = "wasm32")]
+    pub fn attach_window_keydown_listener(
+        self: &Arc<Self>,
+    ) -> Result<WebKeydownListenerGuard, HotkeyError> {
+        wasm_keydown::attach(Arc::clone(self))
+    }
+}
+
+impl HotkeyBackend for WebHotkeyBackend {
+    fn register(&self, shortcut: &Shortcut) -> Result<u32, HotkeyError> {
+        let mut guard = self
+            .registered
+            .lock()
+            .expect("web hotkey registry mutex poisoned");
+        if guard.values().any(|existing| existing == shortcut) {
+            return Err(HotkeyError::RegistrationFailed {
+                shortcut: shortcut.to_string(),
+                message: "shortcut is already registered".to_string(),
+            });
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        guard.insert(id, *shortcut);
+        Ok(id)
+    }
+
+    fn unregister(&self, native_id: u32) -> Result<(), HotkeyError> {
+        let mut guard = self
+            .registered
+            .lock()
+            .expect("web hotkey registry mutex poisoned");
+        if guard.remove(&native_id).is_some() {
+            Ok(())
+        } else {
+            Err(HotkeyError::NotRegistered {
+                id: native_id.to_string(),
+            })
+        }
+    }
+
+    fn event_source(&self) -> Box<dyn HotkeyEventSource> {
+        Box::new(ChannelHotkeyEventSource::new(self.event_rx.clone()))
+    }
+}
+
+/// RAII handle detaching a browser `window` `keydown` listener on drop.
+#[cfg(target_arch = "wasm32")]
+pub struct WebKeydownListenerGuard {
+    handle_id: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebKeydownListenerGuard {
+    fn drop(&mut self) {
+        wasm_keydown::detach(self.handle_id);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_keydown {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    use super::{WebHotkeyBackend, WebKeydownListenerGuard};
+    use crate::HotkeyError;
+
+    struct ActiveKeydownListener {
+        window: web_sys::Window,
+        closure: Closure<dyn FnMut(web_sys::KeyboardEvent)>,
+    }
+
+    static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+
+    thread_local! {
+        static ACTIVE_LISTENERS: RefCell<HashMap<u64, ActiveKeydownListener>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn attach(
+        backend: Arc<WebHotkeyBackend>,
+    ) -> Result<WebKeydownListenerGuard, HotkeyError> {
+        let window = web_sys::window().ok_or_else(|| HotkeyError::RegistrationFailed {
+            shortcut: "<window>".to_string(),
+            message: "browser window is unavailable".to_string(),
+        })?;
+        let closure = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+            move |event: web_sys::KeyboardEvent| {
+                if let Some(code) =
+                    WebHotkeyBackend::parse_dom_key_code(&event.code(), &event.key())
+                    && backend
+                        .dispatch_key_event(
+                            code,
+                            event.ctrl_key(),
+                            event.alt_key(),
+                            event.shift_key(),
+                            event.meta_key(),
+                        )
+                        .is_some()
+                {
+                    event.prevent_default();
+                }
+            },
+        );
+        window
+            .add_event_listener_with_callback("keydown", closure.as_ref().unchecked_ref())
+            .map_err(|err| HotkeyError::RegistrationFailed {
+                shortcut: "<keydown>".to_string(),
+                message: format!("failed to attach window keydown listener: {err:?}"),
+            })?;
+
+        let handle_id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
+        ACTIVE_LISTENERS.with(|store| {
+            store
+                .borrow_mut()
+                .insert(handle_id, ActiveKeydownListener { window, closure });
+        });
+        Ok(WebKeydownListenerGuard { handle_id })
+    }
+
+    pub(super) fn detach(handle_id: u64) {
+        ACTIVE_LISTENERS.with(|store| {
+            if let Some(active) = store.borrow_mut().remove(&handle_id) {
+                let _ = active.window.remove_event_listener_with_callback(
+                    "keydown",
+                    active.closure.as_ref().unchecked_ref(),
+                );
+            }
+        });
     }
 }
 

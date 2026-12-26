@@ -7,11 +7,12 @@ mod options;
 use std::path::PathBuf;
 
 use draki_runtime::{
-    ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, PluginError, SystemEvent, TargetPlatform,
+    ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
+    SystemEvent, TargetPlatform,
 };
 use serde::Serialize;
 
-pub use backend::{DialogBackend, NativeDialogBackend};
+pub use backend::{DialogBackend, NativeDialogBackend, WebDialogBackend};
 pub use error::DialogError;
 pub use options::{
     FileDialogOptions, FileFilter, MessageButtons, MessageDialogOptions, MessageDialogResult,
@@ -27,6 +28,13 @@ pub struct DialogPlugin<B: DialogBackend = NativeDialogBackend> {
 impl DialogPlugin<NativeDialogBackend> {
     pub fn native() -> Self {
         Self::new(NativeDialogBackend::new())
+    }
+}
+
+impl DialogPlugin<WebDialogBackend> {
+    /// Creates a dialog plugin backed by [`WebDialogBackend`] for Web/DOM targets.
+    pub fn web() -> Self {
+        Self::new(WebDialogBackend::new())
     }
 }
 
@@ -165,6 +173,10 @@ impl<B: DialogBackend + 'static> DrakiPlugin for DialogPlugin<B> {
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -742,5 +754,81 @@ mod tests {
             Some(PathBuf::from("/workspace/detached.txt"))
         );
         assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
+    }
+
+    #[test]
+    fn web_dialog_backend_handles_messages_rejects_fs_pickers_and_registers_on_web_engine() {
+        let plugin = DialogPlugin::web();
+        assert_eq!(plugin.supported_engines(), ALL_ENGINES);
+        assert!(plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
+
+        assert_eq!(
+            backend::format_web_dialog_message(
+                &MessageDialogOptions::new()
+                    .title("Confirm")
+                    .description("Proceed?")
+            ),
+            "Confirm\n\nProceed?"
+        );
+        assert_eq!(
+            plugin
+                .message(&MessageDialogOptions::new().title("Notice").buttons(MessageButtons::Ok))
+                .unwrap(),
+            MessageDialogResult::Ok
+        );
+        assert_eq!(
+            plugin
+                .message(
+                    &MessageDialogOptions::new()
+                        .title("Delete")
+                        .buttons(MessageButtons::YesNo)
+                )
+                .unwrap(),
+            MessageDialogResult::Yes
+        );
+        assert_eq!(plugin.backend().history().len(), 2);
+
+        let declined = DialogPlugin::new(WebDialogBackend::with_default_confirm(false));
+        assert_eq!(
+            declined
+                .message(&MessageDialogOptions::new().buttons(MessageButtons::OkCancel))
+                .unwrap(),
+            MessageDialogResult::Cancel
+        );
+        assert_eq!(
+            declined
+                .message(&MessageDialogOptions::new().buttons(MessageButtons::YesNo))
+                .unwrap(),
+            MessageDialogResult::No
+        );
+
+        assert!(matches!(
+            plugin.pick_file(&FileDialogOptions::new()),
+            Err(DialogError::Unsupported(_))
+        ));
+        assert!(matches!(
+            plugin.pick_files(&FileDialogOptions::new()),
+            Err(DialogError::Unsupported(_))
+        ));
+        assert!(matches!(
+            plugin.pick_folder(&FileDialogOptions::new()),
+            Err(DialogError::Unsupported(_))
+        ));
+        assert!(matches!(
+            plugin.save_file(&FileDialogOptions::new()),
+            Err(DialogError::Unsupported(_))
+        ));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "WebDialogApp",
+            "dev.draki.webdialog",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            8,
+        );
+        host.register_plugin(plugin)
+            .expect("dialog plugin must support EngineKind::Web + TargetPlatform::Wasm");
+        host.boot().unwrap();
     }
 }

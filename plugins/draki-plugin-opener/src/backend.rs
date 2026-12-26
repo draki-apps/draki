@@ -1,9 +1,9 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use url::Url;
 
-use crate::OpenerError;
+use crate::{AllowedSchemes, OpenerError};
 
 /// Platform backend responsible for launching URLs, local files, and file manager reveals.
 pub trait OpenerBackend: Send + Sync {
@@ -151,6 +151,83 @@ impl OpenerBackend for SystemOpener {
     fn reveal_in_file_manager(&self, _path: &Path) -> Result<(), OpenerError> {
         Err(OpenerError::Unsupported(
             "revealing local filesystem paths is unavailable on wasm32".to_string(),
+        ))
+    }
+}
+
+/// Web / browser [`OpenerBackend`] enforcing [`AllowedSchemes`], delegating to
+/// `window.open(url, "_blank", "noopener,noreferrer")` on `wasm32`, and recording opened URLs
+/// for headless verification.
+#[derive(Debug)]
+pub struct WebOpener {
+    allowed_schemes: AllowedSchemes,
+    opened_urls: Mutex<Vec<String>>,
+}
+
+impl Default for WebOpener {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebOpener {
+    pub fn new() -> Self {
+        Self::with_allowed_schemes(AllowedSchemes::default())
+    }
+
+    pub fn with_allowed_schemes(allowed_schemes: AllowedSchemes) -> Self {
+        Self {
+            allowed_schemes,
+            opened_urls: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn allowed_schemes(&self) -> &AllowedSchemes {
+        &self.allowed_schemes
+    }
+
+    pub fn opened_urls(&self) -> Vec<String> {
+        let guard = self.opened_urls.lock().expect("web opener mutex poisoned");
+        guard.clone()
+    }
+}
+
+impl OpenerBackend for WebOpener {
+    fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
+        let validated = self.allowed_schemes.validate_url(url.as_str())?;
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let window = web_sys::window().ok_or_else(|| OpenerError::ExecutionFailed {
+                target: validated.to_string(),
+                message: "browser window is unavailable".to_string(),
+            })?;
+            window
+                .open_with_url_and_target_and_features(
+                    validated.as_str(),
+                    "_blank",
+                    "noopener,noreferrer",
+                )
+                .map_err(|_| OpenerError::ExecutionFailed {
+                    target: validated.to_string(),
+                    message: "window.open failed or was blocked by the browser".to_string(),
+                })?;
+        }
+
+        let mut guard = self.opened_urls.lock().expect("web opener mutex poisoned");
+        guard.push(validated.to_string());
+        Ok(())
+    }
+
+    fn open_path(&self, _path: &Path) -> Result<(), OpenerError> {
+        Err(OpenerError::Unsupported(
+            "opening local filesystem paths is unavailable in web browsers".to_string(),
+        ))
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path) -> Result<(), OpenerError> {
+        Err(OpenerError::Unsupported(
+            "revealing local filesystem paths is unavailable in web browsers".to_string(),
         ))
     }
 }

@@ -1,8 +1,8 @@
 //! Custom URL scheme registration, parsing, and deep-link dispatch plugin for Draki.
 
 use draki_runtime::{
-    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginBundleMetadata, PluginError,
-    SystemEvent, TargetPlatform,
+    ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind,
+    PluginBundleMetadata, PluginError, SystemEvent, TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -44,6 +44,9 @@ pub struct DeepLinkUrl {
     pub fragment: Option<String>,
 }
 
+/// Alias for [`DeepLinkUrl`] representing a parsed deep-link event payload.
+pub type DeepLinkEvent = DeepLinkUrl;
+
 impl DeepLinkUrl {
     /// Returns the first query parameter value matching `key`, if present.
     pub fn query_param(&self, key: &str) -> Option<&str> {
@@ -51,6 +54,96 @@ impl DeepLinkUrl {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
+    }
+}
+
+fn deep_link_from_url(raw: &str, parsed: &Url) -> DeepLinkEvent {
+    let query = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    DeepLinkUrl {
+        raw: raw.to_string(),
+        scheme: parsed.scheme().to_string(),
+        host: parsed.host_str().map(ToString::to_string),
+        path: parsed.path().to_string(),
+        query,
+        fragment: parsed.fragment().map(ToString::to_string),
+    }
+}
+
+/// Parses a browser location `href` into a [`DeepLinkEvent`] against `allowed_schemes`.
+///
+/// Supports:
+/// 1. Direct custom-scheme URLs whose scheme matches `allowed_schemes`.
+/// 2. Web (`http`/`https`) URLs carrying a `?deep_link=<url-or-path>` query parameter.
+/// 3. Web (`http`/`https`) hash routes of the form `#/<route>` mapped onto the primary allowed scheme.
+pub fn parse_web_location(href: &str, allowed_schemes: &[String]) -> Option<DeepLinkEvent> {
+    if allowed_schemes.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(href).ok()?;
+
+    if allowed_schemes
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(parsed.scheme()))
+    {
+        return Some(deep_link_from_url(href, &parsed));
+    }
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+
+    let primary_scheme = allowed_schemes[0].to_ascii_lowercase();
+
+    for (key, value) in parsed.query_pairs() {
+        if key != "deep_link" {
+            continue;
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(inner) = Url::parse(trimmed) {
+            if allowed_schemes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(inner.scheme()))
+            {
+                return Some(deep_link_from_url(trimmed, &inner));
+            }
+            return None;
+        }
+        if trimmed.starts_with('/') {
+            let synthetic = format!("{primary_scheme}://{trimmed}");
+            if let Ok(inner) = Url::parse(&synthetic) {
+                return Some(deep_link_from_url(trimmed, &inner));
+            }
+        }
+        return None;
+    }
+
+    if let Some(fragment) = parsed.fragment()
+        && fragment.starts_with('/')
+    {
+        let synthetic = format!("{primary_scheme}://{fragment}");
+        if let Ok(inner) = Url::parse(&synthetic) {
+            return Some(deep_link_from_url(href, &inner));
+        }
+    }
+
+    None
+}
+
+/// Reads `window.location.href` on `wasm32`, returning `None` on non-WASM targets.
+pub fn read_browser_location_href() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()?.location().href().ok()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        None
     }
 }
 
@@ -184,10 +277,11 @@ struct SingleInstanceArgsEnvelope {
     args: Vec<String>,
 }
 
-/// Desktop plugin registering custom URL schemes and dispatching incoming deep links.
+/// Cross-platform plugin registering custom URL schemes and dispatching incoming deep links.
 pub struct DeepLinkPlugin {
     schemes: Vec<String>,
     initial_args: Vec<String>,
+    web_location_override: Option<String>,
     listener: Box<dyn DeepLinkListener>,
     route_mapper: Box<dyn DeepLinkRouteMapper>,
 }
@@ -208,6 +302,7 @@ impl DeepLinkPlugin {
         Self {
             schemes: config.schemes,
             initial_args: Vec::new(),
+            web_location_override: None,
             listener: Box::new(DummyDeepLinkListener),
             route_mapper: Box::new(NoopRouteMapper),
         }
@@ -215,6 +310,13 @@ impl DeepLinkPlugin {
 
     pub fn with_initial_args(mut self, args: Vec<String>) -> Self {
         self.initial_args = args;
+        self
+    }
+
+    /// Supplies an explicit browser location `href` to inspect during web/WASM boot (useful for
+    /// SSR and deterministic tests without a live browser `window.location`).
+    pub fn with_web_location(mut self, href: impl Into<String>) -> Self {
+        self.web_location_override = Some(href.into());
         self
     }
 
@@ -295,7 +397,11 @@ impl DrakiPlugin for DeepLinkPlugin {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        DESKTOP_TARGETS
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 
     fn bundle_metadata(&self) -> PluginBundleMetadata {
@@ -316,6 +422,17 @@ impl DrakiPlugin for DeepLinkPlugin {
             let urls = self.extract_from_args(&self.initial_args);
             for url in &urls {
                 self.dispatch_parsed(url, ctx.handle());
+            }
+        }
+        if !ctx.target().is_desktop() || ctx.engine() == EngineKind::Web {
+            let href = self
+                .web_location_override
+                .clone()
+                .or_else(read_browser_location_href);
+            if let Some(href) = href
+                && let Some(parsed) = parse_web_location(&href, &self.schemes)
+            {
+                self.dispatch_parsed(&parsed, ctx.handle());
             }
         }
         Ok(())
@@ -709,24 +826,117 @@ mod tests {
         );
         assert_eq!(direct_listener.snapshot(), vec![handled]);
 
-        // Desktop-only plugin must be rejected on WASM.
+        // Cross-platform deep-link plugin now supports ALL_TARGETS and ALL_ENGINES including Web/WASM.
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebApp",
             "dev.draki.web",
-            EngineKind::Gpui,
+            EngineKind::Web,
             TargetPlatform::Wasm,
             8,
         );
-        let wasm_err = wasm_host
-            .register_plugin(DeepLinkPlugin::new(["draki"]).unwrap())
-            .err()
-            .expect("deep-link plugin must be rejected on wasm");
-        assert!(matches!(
-            wasm_err,
-            PluginError::UnsupportedPlatform {
-                plugin: PLUGIN_NAME,
-                target: TargetPlatform::Wasm
+        let wasm_plugin = DeepLinkPlugin::new(["draki"]).unwrap();
+        assert_eq!(wasm_plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(wasm_plugin.supported_engines(), ALL_ENGINES);
+        assert!(wasm_plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(wasm_plugin.metadata().supports_target(TargetPlatform::Wasm));
+        wasm_host
+            .register_plugin(wasm_plugin)
+            .expect("deep-link plugin must register on EngineKind::Web + TargetPlatform::Wasm");
+        wasm_host.boot().unwrap();
+    }
+
+    #[test]
+    fn parses_web_locations_for_custom_schemes_query_params_and_hash_routes() {
+        let schemes = vec!["draki".to_string(), "drakimark".to_string()];
+
+        assert_eq!(read_browser_location_href(), None);
+
+        // 1. Direct custom scheme URL.
+        let direct = parse_web_location("draki://docs/guide?v=1#top", &schemes).unwrap();
+        assert_eq!(direct.scheme, "draki");
+        assert_eq!(direct.host.as_deref(), Some("docs"));
+        assert_eq!(direct.path, "/guide");
+        assert_eq!(direct.query_param("v"), Some("1"));
+        assert_eq!(direct.fragment.as_deref(), Some("top"));
+
+        // 2. Web URL carrying `?deep_link=<custom-scheme-url>`.
+        let from_query = parse_web_location(
+            "https://app.draki.dev/?deep_link=drakimark%3A%2F%2Fnotes%2F42%3Ftab%3Dedit",
+            &schemes,
+        )
+        .unwrap();
+        assert_eq!(from_query.scheme, "drakimark");
+        assert_eq!(from_query.host.as_deref(), Some("notes"));
+        assert_eq!(from_query.path, "/42");
+        assert_eq!(from_query.query_param("tab"), Some("edit"));
+
+        // 3. Web URL carrying `?deep_link=/relative/path`.
+        let from_rel_query =
+            parse_web_location("https://app.draki.dev/?deep_link=%2Fsettings%2Fkeys%3Fp%3D1", &schemes)
+                .unwrap();
+        assert_eq!(from_rel_query.scheme, "draki");
+        assert_eq!(from_rel_query.path, "/settings/keys");
+        assert_eq!(from_rel_query.query_param("p"), Some("1"));
+
+        // 4. Web URL carrying `#/...` hash route.
+        let from_hash =
+            parse_web_location("https://app.draki.dev/index.html#/projects/alpha?view=board", &schemes)
+                .unwrap();
+        assert_eq!(from_hash.scheme, "draki");
+        assert_eq!(from_hash.path, "/projects/alpha");
+        assert_eq!(from_hash.query_param("view"), Some("board"));
+
+        // 5. Disallowed schemes, non-route fragments, and plain web pages return None.
+        assert_eq!(
+            parse_web_location("https://app.draki.dev/?deep_link=javascript%3Aalert(1)", &schemes),
+            None
+        );
+        assert_eq!(
+            parse_web_location("https://app.draki.dev/?deep_link=evil%3A%2F%2Fbad", &schemes),
+            None
+        );
+        assert_eq!(
+            parse_web_location("https://app.draki.dev/index.html#section-1", &schemes),
+            None
+        );
+        assert_eq!(
+            parse_web_location("https://app.draki.dev/index.html", &schemes),
+            None
+        );
+        assert_eq!(parse_web_location("draki://docs/1", &[]), None);
+
+        // 6. Verify on_boot dispatches web location on EngineKind::Web + TargetPlatform::Wasm.
+        let listener = RecordingListener::new();
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "WebDeepLink",
+            "dev.draki.webdeeplink",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let cmd_rx = host.command_receiver();
+        let plugin = DeepLinkPlugin::new(["draki"])
+            .unwrap()
+            .with_web_location("https://app.draki.dev/#/workspace/42?mode=split")
+            .with_listener(listener.clone())
+            .with_route_mapper(|url: &DeepLinkUrl| Some(url.path.clone()));
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        match cmd_rx.try_recv().expect("web boot emits opened event") {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, EVENT_OPENED);
+                let decoded: DeepLinkUrl = serde_json::from_str(&pe.payload).unwrap();
+                assert_eq!(decoded.path, "/workspace/42");
+                assert_eq!(decoded.query_param("mode"), Some("split"));
             }
-        ));
+            other => panic!("expected PluginEvent, got {other:?}"),
+        }
+        assert_eq!(
+            cmd_rx.try_recv().expect("web boot navigates mapped route"),
+            AppCommand::Navigate(Location::parse("/workspace/42"))
+        );
+        assert_eq!(listener.snapshot().len(), 1);
     }
 }

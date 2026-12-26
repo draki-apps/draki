@@ -11,8 +11,8 @@ mod tree;
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
-    ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, PluginError, SystemEvent, TargetPlatform,
-    WindowHandleRef,
+    ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
+    SystemEvent, TargetPlatform, WindowHandleRef,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,9 @@ pub use audit::{
     WCAG_AA_LARGE_CONTRAST, WCAG_AA_NORMAL_CONTRAST, WCAG_AAA_NORMAL_CONTRAST, audit_tree,
     audit_tree_with_options, composite_over, contrast_ratio, relative_luminance,
 };
-pub use backend::{A11yBackend, AccessKitBackend, DEFAULT_MAX_UPDATES, InMemoryA11yBackend};
+pub use backend::{
+    A11yBackend, AccessKitBackend, DEFAULT_MAX_UPDATES, InMemoryA11yBackend, WebAriaBackend,
+};
 pub use error::A11yError;
 pub use focus::{FocusManager, FocusTrapFrame};
 pub use tree::{
@@ -104,6 +106,13 @@ pub struct A11yPlugin<B: A11yBackend = AccessKitBackend> {
 impl A11yPlugin<AccessKitBackend> {
     pub fn new() -> Self {
         Self::with_backend(AccessKitBackend::new())
+    }
+}
+
+impl A11yPlugin<WebAriaBackend> {
+    /// Creates an accessibility plugin backed by [`WebAriaBackend`] for Web/DOM targets.
+    pub fn web() -> Self {
+        Self::with_backend(WebAriaBackend::new())
     }
 }
 
@@ -504,6 +513,10 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {

@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use draki_runtime::{ALL_TARGETS, BootContext, DrakiPlugin, SystemEvent, TargetPlatform};
+use draki_runtime::{
+    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::{VirtualCommand, parse_command, validate_id};
@@ -436,6 +438,10 @@ where
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {

@@ -59,3 +59,4 @@ export {
 } from "./plugin.ts";
 export { emitGpuiDndNode } from "./emit_gpui.ts";
 export { emitIcedDndNode } from "./emit_iced.ts";
+export { emitWebDndNode } from "./emit_web.ts";

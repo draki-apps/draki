@@ -1172,3 +1172,53 @@ fn json_plugin_payloads_typed_arg_hints_drop_raii_and_concurrent_access() {
     assert!(dbg.contains("default_locale") && dbg.contains("en"));
     assert!(dbg.contains("catalog_count: 4"));
 }
+
+#[test]
+fn i18n_supports_web_engine_and_navigator_locale_detection() {
+    use draki_runtime::ALL_ENGINES;
+
+    let plugin = I18nPlugin::new("en").unwrap();
+    assert_eq!(plugin.supported_engines(), ALL_ENGINES);
+    assert!(plugin.metadata().supports_engine(EngineKind::Web));
+    assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
+
+    // On non-wasm targets, detect_web_locales returns an empty vector cleanly.
+    assert!(detect_web_locales().is_empty());
+
+    let web_engine = I18nEngine::with_web_navigator_locale("en-US").unwrap();
+    assert_eq!(web_engine.default_locale().as_str(), "en-US");
+    assert_eq!(web_engine.current_locale().as_str(), "en-US");
+    assert!(matches!(
+        I18nEngine::with_web_navigator_locale("bad--tag"),
+        Err(I18nError::InvalidLocale { .. })
+    ));
+
+    // Preferred-locale selection picks the first valid BCP-47 tag while preserving fallback.
+    let preferred = vec![
+        "invalid--tag".to_string(),
+        "fr_CA".to_string(),
+        "de-DE".to_string(),
+    ];
+    let resolved = I18nEngine::from_preferred_locales(&preferred, "en").unwrap();
+    assert_eq!(resolved.default_locale().as_str(), "en");
+    assert_eq!(resolved.current_locale().as_str(), "fr-CA");
+    resolved
+        .load_catalog_json("en", r#"{"fallback_only":"English"}"#)
+        .unwrap();
+    resolved
+        .load_catalog_json("fr", r#"{"greet":"Bonjour"}"#)
+        .unwrap();
+    assert_eq!(resolved.t("greet"), "Bonjour");
+    assert_eq!(resolved.t("fallback_only"), "English");
+
+    let mut host = AppLifecycle::with_target_and_capacity(
+        "WebI18n",
+        "dev.draki.webi18n",
+        EngineKind::Web,
+        TargetPlatform::Wasm,
+        16,
+    );
+    host.register_plugin(I18nPlugin::with_engine(resolved))
+        .expect("i18n plugin must register on EngineKind::Web + TargetPlatform::Wasm");
+    host.boot().unwrap();
+}

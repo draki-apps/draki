@@ -1,4 +1,4 @@
-//! Desktop window state persistence, vibrancy effects, and command controller plugin for Draki.
+//! Window state persistence, vibrancy effects, and command controller plugin for Draki.
 
 mod controller;
 mod error;
@@ -8,18 +8,41 @@ mod vibrancy;
 use std::path::PathBuf;
 
 use draki_runtime::{
-    BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, TargetPlatform, WindowHandleRef,
+    ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, GUI_ENGINES, PluginError, TargetPlatform,
+    WindowHandleRef,
 };
 
 pub use controller::WindowController;
 pub use error::WindowError;
 pub use state::{
-    FileWindowStateStore, InMemoryWindowStateStore, VibrancyEffect, WindowState, WindowStateStore,
-    WindowStateTracker,
+    FileWindowStateStore, InMemoryWindowStateStore, VibrancyEffect, WEB_STORAGE_KEY_PREFIX,
+    WebWindowStateStore, WindowState, WindowStateStore, WindowStateTracker,
 };
 pub use vibrancy::apply_vibrancy_effect;
 
-/// Desktop plugin that restores saved window geometry on boot, applies vibrancy on window ready,
+/// Updates the browser tab title via `document.title` on `wasm32` (no-op on native targets).
+pub fn apply_web_window_title(title: &str) -> Result<(), WindowError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let window = web_sys::window().ok_or_else(|| WindowError::WebStorage {
+            operation: "set_title",
+            reason: "browser window is unavailable".to_string(),
+        })?;
+        let document = window.document().ok_or_else(|| WindowError::WebStorage {
+            operation: "set_title",
+            reason: "browser document is unavailable".to_string(),
+        })?;
+        document.set_title(title);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = title;
+        Ok(())
+    }
+}
+
+/// GUI plugin that restores saved window geometry on boot, applies vibrancy on window ready,
 /// and persists window state on shutdown (with RAII `Drop` fallback).
 pub struct WindowPlugin<S: WindowStateStore = FileWindowStateStore> {
     store: S,
@@ -36,6 +59,13 @@ impl WindowPlugin<FileWindowStateStore> {
 
     pub fn for_app(app_id: &str) -> Result<Self, WindowError> {
         Ok(Self::new(FileWindowStateStore::for_app(app_id)?))
+    }
+}
+
+impl WindowPlugin<WebWindowStateStore> {
+    /// Creates a web-ready window plugin backed by [`WebWindowStateStore`].
+    pub fn web(app_id: &str) -> Result<Self, WindowError> {
+        Ok(Self::new(WebWindowStateStore::new(app_id)?))
     }
 }
 
@@ -88,7 +118,11 @@ impl<S: WindowStateStore + 'static> DrakiPlugin for WindowPlugin<S> {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        DESKTOP_TARGETS
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -553,24 +587,62 @@ mod tests {
     }
 
     #[test]
-    fn window_plugin_rejects_wasm_target_and_strict_vibrancy_errors_when_headless() {
-        let store = InMemoryWindowStateStore::new(None).expect("empty in-memory store");
+    fn window_plugin_supports_web_and_gui_engines_rejects_tui_and_strict_vibrancy_errors_when_headless() {
+        let web_plugin = WindowPlugin::web("dev.draki.web").expect("valid web app_id");
+        assert_eq!(web_plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(web_plugin.supported_engines(), GUI_ENGINES);
+        let meta = web_plugin.metadata();
+        assert!(meta.supports_target(TargetPlatform::Wasm));
+        assert!(meta.supports_engine(EngineKind::Web));
+        assert!(meta.supports_engine(EngineKind::Iced));
+        assert!(meta.supports_engine(EngineKind::Gpui));
+        assert!(!meta.supports_engine(EngineKind::Tui));
+
+        // Web engine + WASM target registers, boots, and shuts down cleanly.
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebApp",
             "dev.draki.web",
-            EngineKind::Gpui,
+            EngineKind::Web,
             TargetPlatform::Wasm,
+            16,
+        );
+        let rx = wasm_host.command_receiver();
+        wasm_host
+            .register_plugin(web_plugin)
+            .expect("window plugin supports web engine on wasm");
+        wasm_host.boot().expect("web window plugin boot succeeds");
+        let cmds: Vec<AppCommand> = rx.try_iter().collect();
+        assert_eq!(
+            cmds,
+            vec![
+                AppCommand::Window(WindowCommand::SetSize {
+                    width: 1280.0,
+                    height: 820.0,
+                }),
+                AppCommand::Window(WindowCommand::SetDecorations(true)),
+                AppCommand::Window(WindowCommand::SetAlwaysOnTop(false)),
+            ]
+        );
+        wasm_host.shutdown();
+
+        // TUI engine is rejected via UnsupportedEngine.
+        let tui_store = InMemoryWindowStateStore::new(None).expect("empty in-memory store");
+        let mut tui_host = AppLifecycle::with_target_and_capacity(
+            "TuiApp",
+            "dev.draki.tui",
+            EngineKind::Tui,
+            TargetPlatform::Linux,
             8,
         );
-        let err = wasm_host
-            .register_plugin(WindowPlugin::new(store))
+        let err = tui_host
+            .register_plugin(WindowPlugin::new(tui_store))
             .err()
-            .expect("window plugin is desktop-only");
+            .expect("window plugin must reject TUI engine");
         assert!(matches!(
             err,
-            PluginError::UnsupportedPlatform {
+            PluginError::UnsupportedEngine {
                 plugin: "window",
-                target: TargetPlatform::Wasm,
+                engine: EngineKind::Tui,
             }
         ));
 
@@ -599,6 +671,64 @@ mod tests {
                 ref message,
             } if message.contains("main") && message.contains("no native handle")
         ));
+    }
+
+    #[test]
+    fn web_window_state_store_persists_with_prefix_validates_inputs_and_applies_web_title() {
+        assert!(matches!(
+            WebWindowStateStore::new("../escape"),
+            Err(WindowError::InvalidAppId { .. })
+        ));
+        assert!(matches!(
+            WindowPlugin::web("   "),
+            Err(WindowError::InvalidAppId { .. })
+        ));
+
+        let store = WebWindowStateStore::new("dev.draki.web-editor").expect("valid web app id");
+        assert_eq!(store.storage_key(), "draki:window:dev.draki.web-editor");
+        assert_eq!(store.load().expect("empty web store returns None"), None);
+
+        let initial = WindowState::default()
+            .with_size(1366.0, 768.0)
+            .with_position(12.0, 24.0)
+            .with_maximized(true);
+        store.save(&initial).expect("save valid state");
+
+        // Cloned store shares the same backing localStorage map.
+        let cloned = store.clone();
+        assert_eq!(cloned.load().expect("reload from web store"), Some(initial.clone()));
+
+        // Invalid state is rejected without overwriting previously saved state.
+        assert!(matches!(
+            store.save(&WindowState::default().with_size(-10.0, 500.0)),
+            Err(WindowError::InvalidDimensions { .. })
+        ));
+        assert_eq!(store.load().expect("previous valid state preserved"), Some(initial));
+
+        // WindowPlugin with shared WebWindowStateStore restores and persists updated state on shutdown.
+        let plugin = WindowPlugin::new(store.clone());
+        let tracker = plugin.tracker();
+        {
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "WebEditor",
+                "dev.draki.web-editor",
+                EngineKind::Web,
+                TargetPlatform::Wasm,
+                16,
+            );
+            host.register_plugin(plugin).expect("register web window plugin");
+            host.boot().expect("boot restores saved state");
+            assert_eq!(tracker.snapshot().width, 1366.0);
+            tracker
+                .update(|s| {
+                    s.width = 1600.0;
+                    s.height = 900.0;
+                })
+                .expect("update tracker");
+            host.shutdown();
+        }
+        let persisted = store.load().expect("load persisted web state").unwrap();
+        assert_eq!((persisted.width, persisted.height), (1600.0, 900.0));
     }
 
     #[test]

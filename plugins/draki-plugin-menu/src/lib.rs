@@ -9,11 +9,12 @@ mod native;
 mod payload;
 
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
 use draki_runtime::{
-    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, SystemEvent, TargetPlatform,
-    WindowHandleRef,
+    ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
+    SystemEvent, TargetPlatform, WindowHandleRef,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,7 @@ pub use accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers};
 pub use backend::{
     ChannelMenuEventSource, ContextMenuPopupRecord, CreatedMenu, InMemoryItemKind,
     InMemoryItemState, InMemoryMenuBackend, MenuBackend, MenuEventSource, MenuHandle,
+    WebMenuBackend,
 };
 pub use config::{ContextMenuConfig, MenuBarConfig, MenuConfig, MenuItem, PredefinedMenuItem};
 pub use error::MenuError;
@@ -71,11 +73,13 @@ impl MenuEventListener for DummyMenuEventListener {
     fn on_menu_event(&self, _event: &MenuEvent) {}
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct MenuEventPump {
     stop_tx: Option<flume::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl MenuEventPump {
     fn start(
         source: Box<dyn MenuEventSource>,
@@ -111,6 +115,7 @@ impl MenuEventPump {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for MenuEventPump {
     fn drop(&mut self) {
         self.stop();
@@ -119,15 +124,18 @@ impl Drop for MenuEventPump {
 
 struct ActiveMenu {
     // Field order matters: stop the background pump before destroying the native menu handle.
-    pump: MenuEventPump,
+    #[cfg(not(target_arch = "wasm32"))]
+    pump: Option<MenuEventPump>,
+    inline_source: Option<Box<dyn MenuEventSource>>,
     handle: Box<dyn MenuHandle>,
 }
 
-/// Draki plugin managing native application menu bars, context menus, and runtime updates.
+/// Draki plugin managing native and web application menu bars, context menus, and runtime updates.
 pub struct MenuPlugin {
     config: MenuConfig,
     backend: Box<dyn MenuBackend>,
     listener: Arc<dyn MenuEventListener>,
+    app_handle: Option<AppHandle>,
     active: Option<ActiveMenu>,
 }
 
@@ -136,6 +144,11 @@ impl MenuPlugin {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(config: MenuConfig) -> Result<Self, MenuError> {
         Self::with_backend(config, Box::new(NativeMenuBackend::new()))
+    }
+
+    /// Creates a menu plugin backed by [`WebMenuBackend`] for Web / WASM runtimes.
+    pub fn web(config: MenuConfig) -> Result<Self, MenuError> {
+        Self::with_backend(config, Box::new(WebMenuBackend::new()))
     }
 
     /// Creates a menu plugin backed by a custom [`MenuBackend`] (such as [`InMemoryMenuBackend`]).
@@ -148,6 +161,7 @@ impl MenuPlugin {
             config,
             backend,
             listener: Arc::new(DummyMenuEventListener),
+            app_handle: None,
             active: None,
         })
     }
@@ -191,18 +205,45 @@ impl MenuPlugin {
     ) -> Result<(), MenuError> {
         payload::validate_finite_position("popup", position)?;
         let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
-        active.handle.popup_context_menu(menu_id, position)
+        active.handle.popup_context_menu(menu_id, position)?;
+        self.drain_inline_events();
+        Ok(())
     }
 
     /// Triggers a menu action item or toggles a check item by ID through the active backend.
     pub fn trigger_item(&mut self, id: &str) -> Result<bool, MenuError> {
         let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
-        active.handle.trigger_item(id)
+        let triggered = active.handle.trigger_item(id)?;
+        self.drain_inline_events();
+        Ok(triggered)
+    }
+
+    /// Drains any pending queued menu events synchronously when running without a background OS
+    /// event pump (e.g. on `EngineKind::Web` or `TargetPlatform::Wasm`).
+    pub fn drain_inline_events(&self) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let Some(source) = &active.inline_source else {
+            return;
+        };
+        while let Some(event) = source.try_recv_event() {
+            self.listener.on_menu_event(&event);
+            if let Some(handle) = &self.app_handle {
+                let payload = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                let _ = handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
+            }
+        }
     }
 
     fn teardown(&mut self) {
+        self.app_handle = None;
         if let Some(mut active) = self.active.take() {
-            active.pump.stop();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(mut pump) = active.pump.take() {
+                pump.stop();
+            }
+            let _ = active.inline_source.take();
         }
     }
 }
@@ -219,7 +260,11 @@ impl DrakiPlugin for MenuPlugin {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        DESKTOP_TARGETS
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -234,18 +279,32 @@ impl DrakiPlugin for MenuPlugin {
                 message: err.to_string(),
             })?;
 
-        let pump = MenuEventPump::start(
-            created.event_source,
-            ctx.handle().clone(),
-            Arc::clone(&self.listener),
-        )
-        .map_err(|err| PluginError::InitFailed {
-            plugin: PLUGIN_NAME,
-            message: err.to_string(),
-        })?;
+        self.app_handle = Some(ctx.handle().clone());
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let (pump, inline_source) =
+            if !ctx.target().is_desktop() || ctx.engine() == EngineKind::Web {
+                (None, Some(created.event_source))
+            } else {
+                let pump = MenuEventPump::start(
+                    created.event_source,
+                    ctx.handle().clone(),
+                    Arc::clone(&self.listener),
+                )
+                .map_err(|err| PluginError::InitFailed {
+                    plugin: PLUGIN_NAME,
+                    message: err.to_string(),
+                })?;
+                (Some(pump), None)
+            };
+
+        #[cfg(target_arch = "wasm32")]
+        let inline_source = Some(created.event_source);
 
         self.active = Some(ActiveMenu {
+            #[cfg(not(target_arch = "wasm32"))]
             pump,
+            inline_source,
             handle: created.handle,
         });
         Ok(())
@@ -1082,24 +1141,26 @@ mod tests {
     }
 
     #[test]
-    fn enforces_desktop_targets_boot_errors_and_raii_drop_stops_pump_before_handle() {
-        let wasm_plugin =
-            MenuPlugin::with_backend(sample_menu_config(), Box::new(InMemoryMenuBackend::new()))
-                .unwrap();
+    fn enforces_web_and_desktop_targets_boot_errors_and_raii_drop_stops_pump_before_handle() {
+        let wasm_plugin = MenuPlugin::web(sample_menu_config()).unwrap();
+        assert_eq!(wasm_plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(wasm_plugin.supported_engines(), ALL_ENGINES);
+        assert!(wasm_plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(wasm_plugin.metadata().supports_target(TargetPlatform::Wasm));
+
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebMenu",
             "dev.draki.webmenu",
-            EngineKind::Gpui,
+            EngineKind::Web,
             TargetPlatform::Wasm,
             8,
         );
-        assert!(matches!(
-            wasm_host.register_plugin(wasm_plugin),
-            Err(PluginError::UnsupportedPlatform {
-                plugin: PLUGIN_NAME,
-                target: TargetPlatform::Wasm,
-            })
-        ));
+        wasm_host
+            .register_plugin(wasm_plugin)
+            .expect("menu plugin must support EngineKind::Web + TargetPlatform::Wasm");
+        wasm_host
+            .boot()
+            .expect("web menu boot must succeed without spawning an OS event pump thread");
 
         let (_, rx_fail) = flume::bounded(1);
         let mut failing = OrderingBackend::new(rx_fail);
@@ -1549,5 +1610,138 @@ mod tests {
                 "trigger",
             ]
         );
+    }
+
+    #[test]
+    fn web_menu_backend_stores_trees_matches_accelerators_and_fires_callbacks_without_threads() {
+        let callback_events = Arc::new(Mutex::new(Vec::new()));
+        let cb_log = Arc::clone(&callback_events);
+        let backend = WebMenuBackend::new().with_on_event(move |ev| {
+            cb_log
+                .lock()
+                .expect("callback log mutex poisoned")
+                .push(ev.clone());
+        });
+
+        let listener_events = Arc::new(Mutex::new(Vec::new()));
+        let (notify_tx, _notify_rx) = flume::bounded(16);
+        let plugin = MenuPlugin::with_backend(sample_menu_config(), Box::new(backend.clone()))
+            .unwrap()
+            .with_listener(Arc::new(RecordingMenuListener {
+                events: Arc::clone(&listener_events),
+                notify_tx,
+            }));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "WebMenuDemo",
+            "dev.draki.webmenudemo",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        assert!(backend.is_active());
+        assert!(backend.menu_bar().is_some());
+        assert_eq!(backend.context_menus().len(), 1);
+        assert!(backend.context_menu("editor-context").is_some());
+
+        // Match and trigger accelerator shortcuts synchronously without OS threads.
+        let save_accel = Accelerator::parse("CmdOrCtrl+S").unwrap();
+        assert_eq!(
+            backend.match_accelerator(save_accel).as_deref(),
+            Some("file.save")
+        );
+        assert_eq!(
+            backend.handle_accelerator(save_accel).unwrap().as_deref(),
+            Some("file.save")
+        );
+
+        let wrap_accel = Accelerator::parse("Alt+Z").unwrap();
+        assert_eq!(
+            backend
+                .handle_key_event(wrap_accel.key(), wrap_accel.modifiers())
+                .unwrap()
+                .as_deref(),
+            Some("view.wrap")
+        );
+        assert_eq!(backend.item_state("view.wrap").unwrap().checked, Some(true));
+
+        // Disabling an item stops accelerator matching and updates the stored menu tree.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_enabled",
+            "file.save\nfalse",
+        )));
+        assert_eq!(backend.match_accelerator(save_accel), None);
+        assert_eq!(backend.handle_accelerator(save_accel).unwrap(), None);
+
+        // Updating labels and triggering / opening context menus over the bus drains inline events.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_label",
+            "view.wrap\nToggle Wrap",
+        )));
+        assert_eq!(
+            backend.item_state("view.wrap").unwrap().label,
+            "Toggle Wrap"
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "popup",
+            "editor-context\n10.0\n20.0",
+        )));
+        assert_eq!(
+            backend.active_context_menu(),
+            Some(ContextMenuPopupRecord {
+                menu_id: "editor-context".to_string(),
+                position: Some((10.0, 20.0)),
+            })
+        );
+        backend.dismiss_context_menu();
+        assert!(backend.active_context_menu().is_none());
+
+        let cb_snapshot = callback_events
+            .lock()
+            .expect("callback log mutex poisoned")
+            .clone();
+        assert_eq!(
+            cb_snapshot,
+            vec![
+                MenuEvent::ItemClicked {
+                    id: "file.save".to_string(),
+                },
+                MenuEvent::CheckToggled {
+                    id: "view.wrap".to_string(),
+                    checked: true,
+                },
+                MenuEvent::ContextMenuOpened {
+                    id: "editor-context".to_string(),
+                    x: Some(10.0),
+                    y: Some(20.0),
+                },
+            ]
+        );
+
+        // Inline draining delivered all 3 events synchronously to the listener and AppHandle.
+        assert_eq!(
+            *listener_events
+                .lock()
+                .expect("listener events mutex poisoned"),
+            cb_snapshot
+        );
+        let bus_events: Vec<MenuEvent> = cmd_rx
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                AppCommand::Plugin(pe) if pe.plugin == PLUGIN_NAME => {
+                    serde_json::from_str::<MenuEvent>(&pe.payload).ok()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bus_events, cb_snapshot);
     }
 }

@@ -182,12 +182,82 @@ impl std::fmt::Debug for I18nEngine {
     }
 }
 
+/// Reads preferred browser locales from `window.navigator.languages` / `navigator.language`
+/// on `wasm32`, returning an empty list on non-WASM targets.
+pub fn detect_web_locales() -> Vec<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(window) = web_sys::window() else {
+            return Vec::new();
+        };
+        let navigator = window.navigator();
+        let mut locales = Vec::new();
+        let langs = navigator.languages();
+        for idx in 0..langs.length() {
+            if let Some(raw) = langs.get(idx).as_string() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !locales.iter().any(|existing| existing == trimmed) {
+                    locales.push(trimmed.to_string());
+                }
+            }
+        }
+        if let Some(primary) = navigator.language() {
+            let trimmed = primary.trim();
+            if !trimmed.is_empty() && !locales.iter().any(|existing| existing == trimmed) {
+                locales.push(trimmed.to_string());
+            }
+        }
+        locales
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Vec::new()
+    }
+}
+
 impl I18nEngine {
     pub fn new(default_locale: &str) -> Result<Self, I18nError> {
         let parsed = Locale::parse(default_locale)?;
         let state = EngineState {
             default_locale: parsed.clone(),
             current_locale: parsed,
+            catalogs: BTreeMap::new(),
+            overrides: BTreeMap::new(),
+            direction_overrides: BTreeMap::new(),
+            missing_key_policy: MissingKeyPolicy::default(),
+        };
+        Ok(Self {
+            inner: Arc::new(EngineInner {
+                state: RwLock::new(state),
+                listeners: Mutex::new(Vec::new()),
+                app_handle: Mutex::new(None),
+            }),
+        })
+    }
+
+    /// Creates an [`I18nEngine`] whose `default_locale` is `fallback` and whose initial
+    /// `current_locale` is initialized from [`detect_web_locales`] when a valid BCP-47 locale is
+    /// reported by the browser.
+    pub fn with_web_navigator_locale(fallback: &str) -> Result<Self, I18nError> {
+        let detected = detect_web_locales();
+        Self::from_preferred_locales(&detected, fallback)
+    }
+
+    /// Creates an [`I18nEngine`] using `fallback` as the default locale and selecting the first
+    /// valid BCP-47 locale from `preferred` as the initial active locale.
+    pub fn from_preferred_locales(
+        preferred: &[String],
+        fallback: &str,
+    ) -> Result<Self, I18nError> {
+        let fallback_locale = Locale::parse(fallback)?;
+        let current_locale = preferred
+            .iter()
+            .find_map(|raw| Locale::parse(raw).ok())
+            .unwrap_or_else(|| fallback_locale.clone());
+        let state = EngineState {
+            default_locale: fallback_locale,
+            current_locale,
             catalogs: BTreeMap::new(),
             overrides: BTreeMap::new(),
             direction_overrides: BTreeMap::new(),
@@ -368,6 +438,9 @@ impl I18nEngine {
     }
 
     /// Dynamically loads a JSON catalog file from disk into `locale`.
+    ///
+    /// On `wasm32`, returns a clean [`I18nError::Io`] (`ErrorKind::Unsupported`) error instead
+    /// of attempting filesystem I/O.
     pub fn load_catalog_file(
         &self,
         locale: &str,
@@ -375,11 +448,27 @@ impl I18nEngine {
     ) -> Result<usize, I18nError> {
         let parsed = Locale::parse(locale)?;
         let path_ref = path.as_ref();
-        let raw = std::fs::read_to_string(path_ref).map_err(|source| I18nError::Io {
-            path: path_ref.to_path_buf(),
-            source,
-        })?;
-        self.load_catalog_json(parsed.as_str(), &raw)
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = parsed;
+            Err(I18nError::Io {
+                path: path_ref.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "loading i18n catalog files from disk is not supported on wasm32; use load_catalog_json instead",
+                ),
+            })
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let raw = std::fs::read_to_string(path_ref).map_err(|source| I18nError::Io {
+                path: path_ref.to_path_buf(),
+                source,
+            })?;
+            self.load_catalog_json(parsed.as_str(), &raw)
+        }
     }
 
     /// Removes all loaded catalog entries, overrides, and direction overrides for `locale`.

@@ -4,12 +4,13 @@ mod error;
 mod manager;
 mod registry;
 mod spec;
+mod web;
 
 use std::sync::Arc;
 
 use draki_runtime::{
-    BootContext, DESKTOP_TARGETS, DrakiPlugin, PRIMARY_WINDOW_LABEL, PluginError, PluginEvent,
-    SystemEvent, TargetPlatform, WindowHandleRef, WindowOpenOptions,
+    ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, GUI_ENGINES, PRIMARY_WINDOW_LABEL,
+    PluginError, PluginEvent, SystemEvent, TargetPlatform, WindowHandleRef, WindowOpenOptions,
 };
 use serde::Deserialize;
 
@@ -22,6 +23,7 @@ pub use spec::{
     validate_label, validate_open_options, validate_position, validate_route,
     validate_secondary_label, validate_topic,
 };
+pub use web::{WebMultiWindowBridge, WebPopupRecord};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "multi-window";
@@ -326,7 +328,11 @@ impl DrakiPlugin for MultiWindowPlugin {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        DESKTOP_TARGETS
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -899,25 +905,135 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wasm_target_platform() {
-        let mut wasm_host = AppLifecycle::with_target_and_capacity(
-            "Web",
-            "dev.draki.web",
-            EngineKind::Iced,
+    fn supports_web_engine_and_wasm_target_rejects_tui_and_web_bridge_works() {
+        let plugin = MultiWindowPlugin::new();
+        assert_eq!(plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(plugin.supported_engines(), GUI_ENGINES);
+        let meta = plugin.metadata();
+        assert!(meta.supports_target(TargetPlatform::Wasm));
+        assert!(meta.supports_engine(EngineKind::Web));
+        assert!(meta.supports_engine(EngineKind::Iced));
+        assert!(meta.supports_engine(EngineKind::Gpui));
+        assert!(!meta.supports_engine(EngineKind::Tui));
+
+        // Registers, boots, opens/navigates/messages/closes cleanly on EngineKind::Web + Wasm.
+        let mut web_host = AppLifecycle::with_target_and_capacity(
+            "WebMulti",
+            "dev.draki.web.multi",
+            EngineKind::Web,
             TargetPlatform::Wasm,
+            32,
+        );
+        let rx = web_host.command_receiver();
+        let registry = plugin.registry();
+        web_host
+            .register_plugin(plugin)
+            .expect("multi-window supports EngineKind::Web on Wasm");
+        web_host.boot().expect("web boot succeeds");
+        assert_eq!(registry.labels(), vec!["main"]);
+
+        web_host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "open",
+            r#"{"label":"preview","route":"/preview","title":"Preview","width":800,"height":600}"#,
+        )));
+        assert!(registry.exists("preview"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Open(
+                WindowOpenOptions::new("preview")
+                    .route("/preview")
+                    .title("Preview")
+                    .size(800.0, 600.0)
+            ))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "open_result", "\"preview\""))
+        );
+
+        web_host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "broadcast",
+            r#"{"from":"main","topic":"state.sync","payload":"v1"}"#,
+        )));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(ev) if ev.plugin == PLUGIN_NAME && ev.kind == "message"
+        ));
+
+        // TUI engine is rejected.
+        let mut tui_host = AppLifecycle::with_target_and_capacity(
+            "TuiApp",
+            "dev.draki.tui",
+            EngineKind::Tui,
+            TargetPlatform::Linux,
             8,
         );
-        let err = wasm_host
+        let err = tui_host
             .register_plugin(MultiWindowPlugin::new())
             .err()
-            .expect("multi-window plugin is desktop-only");
+            .expect("multi-window must reject TUI engine");
         assert!(matches!(
             err,
-            PluginError::UnsupportedPlatform {
+            PluginError::UnsupportedEngine {
                 plugin: PLUGIN_NAME,
-                target: TargetPlatform::Wasm,
+                engine: EngineKind::Tui,
             }
         ));
+
+        // WebMultiWindowBridge opens popups deterministically and posts cross-tab messages.
+        let bare_bridge = WebMultiWindowBridge::new();
+        assert_eq!(bare_bridge.channel_name(), None);
+        let msg = WindowMessage {
+            from: "main".to_string(),
+            to: Some("preview".to_string()),
+            topic: "doc.sync".to_string(),
+            payload: "hello".to_string(),
+        };
+        assert!(matches!(
+            bare_bridge.post_message(&msg),
+            Err(MultiWindowError::WebBridge(ref m)) if m.contains("not configured")
+        ));
+        assert!(matches!(
+            WebMultiWindowBridge::new().with_channel_name("   "),
+            Err(MultiWindowError::WebBridge(_))
+        ));
+
+        let bridge = WebMultiWindowBridge::new()
+            .with_channel_name("draki:multi-window:dev.draki.web")
+            .expect("valid channel name");
+        assert_eq!(
+            bridge.channel_name(),
+            Some("draki:multi-window:dev.draki.web")
+        );
+
+        let opts = WindowOpenOptions::new("inspector")
+            .route("/inspector")
+            .size(640.0, 480.0)
+            .position(100.0, 80.0);
+        let record = bridge.open_popup(&opts).expect("open popup record");
+        assert_eq!(record.label, "inspector");
+        assert_eq!(record.url, "/inspector");
+        assert_eq!(
+            record.features,
+            "width=640,height=480,resizable=yes,popup=yes,left=100,top=80"
+        );
+        assert_eq!(bridge.opened_popups(), vec![record]);
+
+        // Rejects invalid options (reserved primary label).
+        assert!(matches!(
+            bridge.open_popup(&WindowOpenOptions::new("main")),
+            Err(MultiWindowError::ReservedPrimaryLabel)
+        ));
+
+        bridge
+            .post_message(&msg)
+            .expect("post message over BroadcastChannel");
+        assert_eq!(
+            bridge.posted_messages(),
+            vec![("draki:multi-window:dev.draki.web".to_string(), msg)]
+        );
     }
 
     #[test]

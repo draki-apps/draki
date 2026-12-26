@@ -9,9 +9,11 @@ repository.workspace = true
 default = []
 iced = ["dep:iced"]
 gpui = ["dep:gpui"]
+web = ["dep:draki-web-core"]
 
 [dependencies]
 draki-runtime = { path = "../../crates/draki-runtime" }
+draki-web-core = { path = "../../crates/draki-web-core", optional = true }
 gpui = { version = "=0.3.0", optional = true }
 iced = { version = "0.14", features = ["advanced"], optional = true }
 scopeguard = "1"

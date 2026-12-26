@@ -7,9 +7,13 @@ mod watcher;
 use std::sync::Arc;
 use std::time::Duration;
 
-use draki_runtime::{ALL_TARGETS, BootContext, DrakiPlugin, PluginError, TargetPlatform};
+use draki_runtime::{
+    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, PluginError, TargetPlatform,
+};
 
-pub use backend::{ClipboardBackend, ClipboardImage, InMemoryClipboard, SystemClipboard};
+pub use backend::{
+    ClipboardBackend, ClipboardImage, InMemoryClipboard, SystemClipboard, WebClipboard,
+};
 pub use error::ClipboardError;
 pub use watcher::{ClipboardListener, ClipboardWatcher, DummyClipboardListener};
 
@@ -31,6 +35,13 @@ where
 impl ClipboardPlugin<SystemClipboard, DummyClipboardListener> {
     pub fn system() -> Result<Self, ClipboardError> {
         Ok(Self::new(Arc::new(SystemClipboard::new()?)))
+    }
+}
+
+impl ClipboardPlugin<WebClipboard, DummyClipboardListener> {
+    /// Creates a clipboard plugin backed by [`WebClipboard`] for Web/DOM targets.
+    pub fn web() -> Self {
+        Self::new(Arc::new(WebClipboard::new()))
     }
 }
 
@@ -125,11 +136,15 @@ where
         ALL_TARGETS
     }
 
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
+
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
         let Some(interval) = self.watch_interval else {
             return Ok(());
         };
-        if !ctx.target().is_desktop() {
+        if !ctx.target().is_desktop() || ctx.engine() == EngineKind::Web {
             return Ok(());
         }
         self.watcher.take();
@@ -643,5 +658,37 @@ mod tests {
             backend_err.clear(),
             Err(ClipboardError::Backend(ref msg)) if msg == "os pasteboard failed"
         ));
+    }
+
+    #[test]
+    fn web_clipboard_supports_all_engines_and_synchronized_buffer_operations() {
+        let plugin = ClipboardPlugin::web();
+        assert_eq!(plugin.supported_engines(), ALL_ENGINES);
+        assert!(plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
+
+        assert!(matches!(plugin.read_text(), Err(ClipboardError::Empty)));
+        plugin.write_text("copied on web").unwrap();
+        assert_eq!(plugin.read_text().unwrap(), "copied on web");
+
+        let img = ClipboardImage::new(1, 1, vec![10, 20, 30, 255]).unwrap();
+        plugin.write_image(&img).unwrap();
+        assert_eq!(plugin.read_image().unwrap(), img);
+
+        plugin.clear().unwrap();
+        assert!(matches!(plugin.read_text(), Err(ClipboardError::Empty)));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "WebClipboardApp",
+            "dev.draki.webclip",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let web_plugin = ClipboardPlugin::web().with_default_watching();
+        host.register_plugin(web_plugin)
+            .expect("clipboard plugin must register on EngineKind::Web + TargetPlatform::Wasm");
+        host.boot()
+            .expect("web clipboard boot skips OS watcher thread cleanly");
     }
 }

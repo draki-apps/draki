@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
-    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, SystemEvent, TargetPlatform,
+    AppHandle, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin, EngineKind, PluginError,
+    SystemEvent, TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -475,6 +476,10 @@ impl<B: AutostartBackend + 'static> DrakiPlugin for AutostartPlugin<B> {
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         DESKTOP_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        DESKTOP_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -1183,6 +1188,36 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn declares_desktop_only_engines_and_rejects_web_engine() {
+        let backend = Arc::new(InMemoryAutostartBackend::new());
+        let cfg = AutostartConfig::new("Draki", sample_abs_path()).unwrap();
+        let plugin = AutostartPlugin::with_backend(cfg, backend);
+
+        assert_eq!(plugin.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(plugin.supported_engines(), DESKTOP_ENGINES);
+        let meta = plugin.metadata();
+        assert!(!meta.supports_engine(EngineKind::Web));
+        assert!(meta.supports_engine(EngineKind::Iced));
+        assert!(meta.supports_engine(EngineKind::Gpui));
+        assert!(meta.supports_engine(EngineKind::Tui));
+
+        let mut web_engine_host = AppLifecycle::with_target_and_capacity(
+            "WebEngineDesktop",
+            "dev.draki.webengine",
+            EngineKind::Web,
+            TargetPlatform::Linux,
+            8,
+        );
+        assert!(matches!(
+            web_engine_host.register_plugin(plugin),
+            Err(PluginError::UnsupportedEngine {
+                plugin: PLUGIN_NAME,
+                engine: EngineKind::Web,
+            })
+        ));
     }
 
     fn assert_status_event(cmd: AppCommand, expected_app: &str, expected_enabled: bool) {

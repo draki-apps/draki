@@ -1,15 +1,22 @@
-//! Single-instance lock and IPC argument forwarding plugin for Draki desktop applications.
+//! Single-instance lock and IPC argument forwarding plugin for Draki desktop and web applications.
 
 mod ipc;
+mod web;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use draki_runtime::{
-    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, TargetPlatform,
+    ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
+    TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use web::{
+    DEFAULT_WEB_LEASE_TTL_MS, WEB_CHANNEL_PREFIX, WebInstanceLease, WebSingleInstanceCoordinator,
+    WebSingleInstanceGuard,
+};
 
 /// Canonical plugin name registered in [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "single-instance";
@@ -53,11 +60,21 @@ impl SecondInstancePayload {
     }
 
     pub fn from_current_env() -> Self {
-        let args = std::env::args().collect();
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        Self { args, cwd }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                args: Vec::new(),
+                cwd: "/".to_string(),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let args = std::env::args().collect();
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Self { args, cwd }
+        }
     }
 }
 
@@ -208,6 +225,7 @@ impl SingleInstanceGuard {
         validate_app_id(&config.app_id)?;
         let endpoint_path = config.endpoint_path();
         let transport = ipc::acquire_transport(
+            &config.app_id,
             endpoint_path,
             &config.payload,
             ipc::ListenerContext {
@@ -241,14 +259,19 @@ impl SingleInstanceGuard {
     }
 }
 
-/// Desktop plugin enforcing a single running instance per application identifier.
+/// Cross-platform plugin enforcing a single running instance per application identifier.
+///
+/// Uses OS IPC sockets/locks on desktop targets and [`WebSingleInstanceCoordinator`]
+/// (`localStorage` tab leases + `BroadcastChannel`) on `EngineKind::Web` / `TargetPlatform::Wasm`.
 pub struct SingleInstancePlugin {
     app_id_override: Option<String>,
     socket_dir: Option<PathBuf>,
     payload: Option<SecondInstancePayload>,
     focus_on_second_instance: bool,
     listener: Arc<dyn SecondInstanceListener>,
+    web_coordinator: Option<WebSingleInstanceCoordinator>,
     guard: Option<SingleInstanceGuard>,
+    web_guard: Option<WebSingleInstanceGuard>,
 }
 
 impl Default for SingleInstancePlugin {
@@ -265,7 +288,9 @@ impl SingleInstancePlugin {
             payload: None,
             focus_on_second_instance: true,
             listener: Arc::new(DummySecondInstanceListener),
+            web_coordinator: None,
             guard: None,
+            web_guard: None,
         }
     }
 
@@ -293,6 +318,13 @@ impl SingleInstancePlugin {
         self.listener = listener;
         self
     }
+
+    /// Attaches a custom [`WebSingleInstanceCoordinator`] used when running on `EngineKind::Web`
+    /// or `TargetPlatform::Wasm`.
+    pub fn with_web_coordinator(mut self, coordinator: WebSingleInstanceCoordinator) -> Self {
+        self.web_coordinator = Some(coordinator);
+        self
+    }
 }
 
 impl DrakiPlugin for SingleInstancePlugin {
@@ -301,11 +333,15 @@ impl DrakiPlugin for SingleInstancePlugin {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        DESKTOP_TARGETS
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
-        if self.guard.is_some() {
+        if self.guard.is_some() || self.web_guard.is_some() {
             return Ok(());
         }
         let app_id = self
@@ -324,6 +360,38 @@ impl DrakiPlugin for SingleInstancePlugin {
         }
         config = config.with_focus_on_second_instance(self.focus_on_second_instance);
 
+        let use_web = cfg!(target_arch = "wasm32")
+            || !ctx.target().is_desktop()
+            || ctx.engine() == EngineKind::Web;
+        if use_web {
+            let coordinator = match &self.web_coordinator {
+                Some(existing) => existing.clone(),
+                None => WebSingleInstanceCoordinator::new(config.app_id()).map_err(|err| {
+                    PluginError::InitFailed {
+                        plugin: PLUGIN_NAME,
+                        message: err.to_string(),
+                    }
+                })?,
+            };
+            match coordinator.acquire(
+                config.payload(),
+                ctx.handle().clone(),
+                Arc::clone(&self.listener),
+                config.focus_on_second_instance(),
+            ) {
+                Ok(web_guard) => {
+                    self.web_guard = Some(web_guard);
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(PluginError::InitFailed {
+                        plugin: PLUGIN_NAME,
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+
         match SingleInstanceGuard::acquire(&config, ctx.handle().clone(), Arc::clone(&self.listener))
         {
             Ok(guard) => {
@@ -339,6 +407,7 @@ impl DrakiPlugin for SingleInstancePlugin {
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
         self.guard = None;
+        self.web_guard = None;
     }
 }
 
@@ -610,28 +679,151 @@ mod tests {
     }
 
     #[test]
-    fn plugin_integrates_with_app_lifecycle_and_rejects_wasm() {
+    fn plugin_integrates_with_app_lifecycle_on_desktop_and_web_wasm() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let (tx, rx) = flume::bounded(2);
 
-        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+        let web_plugin = SingleInstancePlugin::new();
+        assert_eq!(web_plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(web_plugin.supported_engines(), ALL_ENGINES);
+        let meta = web_plugin.metadata();
+        assert!(meta.supports_target(TargetPlatform::Wasm));
+        assert!(meta.supports_engine(EngineKind::Web));
+        assert!(meta.supports_engine(EngineKind::Tui));
+
+        // Web + Wasm single-instance coordination works cleanly without OS threads or sockets.
+        let shared_web_coord = WebSingleInstanceCoordinator::new("dev.draki.web")
+            .expect("valid web app_id")
+            .with_lease_ttl_ms(5_000);
+        assert_eq!(shared_web_coord.channel_name(), "draki:single-instance:dev.draki.web");
+        assert_eq!(
+            shared_web_coord.storage_key(),
+            "draki:single-instance:dev.draki.web:lease"
+        );
+
+        let (web_tx, web_rx) = flume::bounded(4);
+        let mut wasm_primary = AppLifecycle::with_target_and_capacity(
             "WebApp",
             "dev.draki.web",
-            EngineKind::Gpui,
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            16,
+        );
+        let web_cmd_rx = wasm_primary.command_receiver();
+        wasm_primary
+            .register_plugin(
+                SingleInstancePlugin::new()
+                    .with_web_coordinator(shared_web_coord.clone())
+                    .with_listener(Arc::new(ChannelListener { tx: web_tx })),
+            )
+            .expect("single-instance supports web engine on wasm");
+        wasm_primary.boot().expect("primary web tab acquires lease");
+        assert!(shared_web_coord.current_lease().unwrap().is_some());
+
+        let web_second_payload = SecondInstancePayload::new(vec!["/open?doc=1".to_string()], "/");
+        let mut wasm_secondary = AppLifecycle::with_target_and_capacity(
+            "WebApp",
+            "dev.draki.web",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            16,
+        );
+        wasm_secondary
+            .register_plugin(
+                SingleInstancePlugin::new()
+                    .with_web_coordinator(shared_web_coord.clone())
+                    .with_payload(web_second_payload.clone()),
+            )
+            .expect("register secondary web plugin");
+        let web_boot_err = wasm_secondary
+            .boot()
+            .expect_err("secondary web tab must detect active lease and forward payload");
+        assert!(matches!(
+            web_boot_err,
+            PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                ref message
+            } if message.contains("forwarded: true")
+        ));
+        assert_eq!(web_rx.try_recv().unwrap(), web_second_payload);
+        assert_eq!(shared_web_coord.forwarded_payloads(), vec![web_second_payload.clone()]);
+
+        match web_cmd_rx.try_recv().unwrap() {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, EVENT_SECOND_INSTANCE);
+                let decoded: SecondInstancePayload = serde_json::from_str(&payload).unwrap();
+                assert_eq!(decoded, web_second_payload);
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+        assert_eq!(
+            web_cmd_rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Focus)
+        );
+
+        wasm_primary.shutdown();
+        assert_eq!(shared_web_coord.current_lease().unwrap(), None);
+
+        // Lease expiration & takeover determinism via WebSingleInstanceCoordinator::acquire_at.
+        let lease_host_a = AppLifecycle::with_target_and_capacity(
+            "TabA",
+            "dev.draki.lease",
+            EngineKind::Web,
             TargetPlatform::Wasm,
             8,
         );
-        let err = wasm_host
-            .register_plugin(SingleInstancePlugin::new())
-            .err()
-            .expect("desktop-only plugin must fail on wasm");
-        assert!(matches!(
-            err,
-            PluginError::UnsupportedPlatform {
-                plugin: PLUGIN_NAME,
-                target: TargetPlatform::Wasm
-            }
-        ));
+        let lease_host_b = AppLifecycle::with_target_and_capacity(
+            "TabB",
+            "dev.draki.lease",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let lease_coord = WebSingleInstanceCoordinator::new("dev.draki.lease")
+            .unwrap()
+            .with_lease_ttl_ms(1_000);
+        let guard_a = lease_coord
+            .acquire_at(
+                "tab-a",
+                10_000,
+                &SecondInstancePayload::new(vec![], "/"),
+                lease_host_a.handle(),
+                Arc::new(DummySecondInstanceListener),
+                true,
+            )
+            .expect("tab-a acquires initial lease");
+        assert!(guard_a.renew(10_500).unwrap());
+        assert_eq!(
+            lease_coord.current_lease().unwrap(),
+            Some(WebInstanceLease {
+                instance_id: "tab-a".to_string(),
+                expires_at_ms: 11_500,
+            })
+        );
+        // After expiration (t = 12_000 > 11_500), tab-b cleanly takes over.
+        let guard_b = lease_coord
+            .acquire_at(
+                "tab-b",
+                12_000,
+                &SecondInstancePayload::new(vec![], "/"),
+                lease_host_b.handle(),
+                Arc::new(DummySecondInstanceListener),
+                true,
+            )
+            .expect("tab-b takes over expired lease");
+        // Dropping stale guard_a must NOT release tab-b's active lease.
+        drop(guard_a);
+        assert_eq!(
+            lease_coord.current_lease().unwrap().map(|l| l.instance_id),
+            Some("tab-b".to_string())
+        );
+        drop(guard_b);
+        assert_eq!(lease_coord.current_lease().unwrap(), None);
 
         let mut primary = test_lifecycle("dev.draki.lifecycle");
         primary

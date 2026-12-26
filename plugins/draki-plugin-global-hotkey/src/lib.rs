@@ -1,21 +1,27 @@
-//! Desktop global keyboard shortcut plugin for Draki applications.
+//! Global and web keyboard shortcut plugin for Draki applications.
 
 mod backend;
 mod shortcut;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
 use draki_runtime::{
-    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, TargetPlatform,
+    ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, GUI_ENGINES, PluginError,
+    TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::NativeHotkeyBackend;
-pub use backend::{ChannelHotkeyEventSource, HotkeyBackend, HotkeyEventSource, RawHotkeyEvent};
+#[cfg(target_arch = "wasm32")]
+pub use backend::WebKeydownListenerGuard;
+pub use backend::{
+    ChannelHotkeyEventSource, HotkeyBackend, HotkeyEventSource, RawHotkeyEvent, WebHotkeyBackend,
+};
 pub use shortcut::{KeyCode, Shortcut, ShortcutModifiers, ShortcutParseError};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
@@ -86,11 +92,13 @@ struct RegisteredEntry {
     shortcut: Shortcut,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct HotkeyEventPump {
     stop_tx: Option<flume::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HotkeyEventPump {
     fn start(
         source: Box<dyn HotkeyEventSource>,
@@ -141,19 +149,23 @@ impl HotkeyEventPump {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for HotkeyEventPump {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-/// Draki plugin registering global desktop hotkeys on boot and releasing them on shutdown.
+/// Draki plugin registering keyboard shortcuts on boot and releasing them on shutdown.
 pub struct GlobalHotkeyPlugin {
     backend: Arc<dyn HotkeyBackend>,
     listener: Arc<dyn HotkeyListener>,
     configured: Vec<(String, Shortcut)>,
     registered: Arc<Mutex<HashMap<u32, RegisteredEntry>>>,
     registration_order: Vec<(String, u32)>,
+    handle: Option<AppHandle>,
+    booted: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pump: Option<HotkeyEventPump>,
 }
 
@@ -164,6 +176,11 @@ impl GlobalHotkeyPlugin {
         Self::with_backend(Arc::new(NativeHotkeyBackend::new()))
     }
 
+    /// Creates a web-compatible hotkey plugin backed by [`WebHotkeyBackend`].
+    pub fn web() -> Self {
+        Self::with_backend(Arc::new(WebHotkeyBackend::new()))
+    }
+
     /// Creates a global hotkey plugin backed by a custom [`HotkeyBackend`].
     pub fn with_backend(backend: Arc<dyn HotkeyBackend>) -> Self {
         Self {
@@ -172,6 +189,9 @@ impl GlobalHotkeyPlugin {
             configured: Vec::new(),
             registered: Arc::new(Mutex::new(HashMap::new())),
             registration_order: Vec::new(),
+            handle: None,
+            booted: false,
+            #[cfg(not(target_arch = "wasm32"))]
             pump: None,
         }
     }
@@ -247,7 +267,45 @@ impl GlobalHotkeyPlugin {
         Ok(())
     }
 
+    /// Dispatches a [`RawHotkeyEvent`] synchronously to the registered listener and [`AppHandle`].
+    ///
+    /// Useful on `EngineKind::Web` / `TargetPlatform::Wasm` where no background OS thread pump
+    /// is spawned.
+    pub fn dispatch_raw_event(&self, raw: RawHotkeyEvent) -> Option<HotkeyEvent> {
+        let entry = {
+            let guard = self
+                .registered
+                .lock()
+                .expect("hotkey registry mutex poisoned");
+            guard.get(&raw.native_id).cloned()
+        }?;
+        let event = HotkeyEvent {
+            id: entry.id,
+            shortcut: entry.shortcut,
+            state: raw.state,
+        };
+        self.listener.on_hotkey(&event);
+        if let Some(handle) = &self.handle {
+            let payload = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+            let _ = handle.emit_plugin_event(PLUGIN_NAME, "triggered", payload);
+        }
+        Some(event)
+    }
+
+    /// Returns `true` when a background OS hotkey pump thread is active.
+    pub fn has_active_pump(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pump.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     fn teardown(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut pump) = self.pump.take() {
             pump.stop();
         }
@@ -261,6 +319,8 @@ impl GlobalHotkeyPlugin {
             }
             let _ = self.backend.unregister(native_id);
         }
+        self.handle = None;
+        self.booted = false;
     }
 }
 
@@ -283,11 +343,15 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        DESKTOP_TARGETS
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
-        if self.pump.is_some() {
+        if self.booted {
             return Ok(());
         }
 
@@ -327,25 +391,43 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
             .into_iter()
             .map(|(id, native_id, _)| (id, native_id))
             .collect();
+        self.handle = Some(ctx.handle().clone());
 
-        let source = self.backend.event_source();
-        match HotkeyEventPump::start(
-            source,
-            Arc::clone(&self.registered),
-            ctx.handle().clone(),
-            Arc::clone(&self.listener),
-        ) {
-            Ok(pump) => {
-                self.pump = Some(pump);
-                Ok(())
+        let skip_pump = cfg!(target_arch = "wasm32")
+            || !ctx.target().is_desktop()
+            || ctx.engine() == EngineKind::Web;
+        if skip_pump {
+            self.booted = true;
+            return Ok(());
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let source = self.backend.event_source();
+            match HotkeyEventPump::start(
+                source,
+                Arc::clone(&self.registered),
+                ctx.handle().clone(),
+                Arc::clone(&self.listener),
+            ) {
+                Ok(pump) => {
+                    self.pump = Some(pump);
+                    self.booted = true;
+                    Ok(())
+                }
+                Err(err) => {
+                    self.teardown();
+                    Err(PluginError::InitFailed {
+                        plugin: PLUGIN_NAME,
+                        message: err.to_string(),
+                    })
+                }
             }
-            Err(err) => {
-                self.teardown();
-                Err(PluginError::InitFailed {
-                    plugin: PLUGIN_NAME,
-                    message: err.to_string(),
-                })
-            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.booted = true;
+            Ok(())
         }
     }
 
@@ -795,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_failure_rolls_back_multiple_hotkeys_in_reverse_and_wasm_is_rejected() {
+    fn boot_failure_rolls_back_multiple_hotkeys_in_reverse_and_tui_is_rejected() {
         let (_, event_rx) = flume::bounded(1);
         let mut raw_backend = MockHotkeyBackend::new(event_rx);
         raw_backend.fail_on_key = Some(KeyCode::KeyC);
@@ -856,21 +938,144 @@ mod tests {
             vec![reg_ids[1], reg_ids[0]]
         );
 
-        let (_, rx2) = flume::bounded(1);
-        let wasm_plugin = GlobalHotkeyPlugin::with_backend(Arc::new(MockHotkeyBackend::new(rx2)));
-        let mut wasm_host = AppLifecycle::with_target_and_capacity(
-            "WebHotkeys",
-            "dev.draki.webhotkeys",
-            EngineKind::Gpui,
-            TargetPlatform::Wasm,
+        let web_plugin = GlobalHotkeyPlugin::web();
+        assert_eq!(web_plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(web_plugin.supported_engines(), GUI_ENGINES);
+        let meta = web_plugin.metadata();
+        assert!(meta.supports_target(TargetPlatform::Wasm));
+        assert!(meta.supports_engine(EngineKind::Web));
+        assert!(meta.supports_engine(EngineKind::Iced));
+        assert!(meta.supports_engine(EngineKind::Gpui));
+        assert!(!meta.supports_engine(EngineKind::Tui));
+
+        // TUI engine is rejected.
+        let mut tui_host = AppLifecycle::with_target_and_capacity(
+            "TuiHotkeys",
+            "dev.draki.tuihotkeys",
+            EngineKind::Tui,
+            TargetPlatform::Linux,
             8,
         );
         assert!(matches!(
-            wasm_host.register_plugin(wasm_plugin),
-            Err(PluginError::UnsupportedPlatform {
+            tui_host.register_plugin(web_plugin),
+            Err(PluginError::UnsupportedEngine {
                 plugin: PLUGIN_NAME,
-                target: TargetPlatform::Wasm,
+                engine: EngineKind::Tui,
             })
         ));
+    }
+
+    #[test]
+    fn web_hotkey_backend_matches_shortcuts_and_skips_os_pump_on_web_engine() {
+        let backend = Arc::new(WebHotkeyBackend::new());
+        let save_sc = Shortcut::parse_for_platform("Ctrl+Shift+S", TargetPlatform::Wasm).unwrap();
+        let palette_sc = Shortcut::parse_for_platform("Meta+K", TargetPlatform::Wasm).unwrap();
+
+        assert_eq!(
+            WebHotkeyBackend::parse_dom_key_code("KeyS", "s"),
+            Some(KeyCode::KeyS)
+        );
+        assert_eq!(
+            WebHotkeyBackend::parse_dom_key_code("", " "),
+            Some(KeyCode::Space)
+        );
+        assert_eq!(
+            WebHotkeyBackend::parse_dom_key_code("F12", "F12"),
+            Some(KeyCode::F12)
+        );
+        assert_eq!(WebHotkeyBackend::parse_dom_key_code("Unknown", "Dead"), None);
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let (seen_tx, _seen_rx) = flume::bounded(8);
+        let mut plugin = GlobalHotkeyPlugin::with_backend(Arc::clone(&backend) as Arc<dyn HotkeyBackend>)
+            .with_listener(Arc::new(RecordingHotkeyListener {
+                events: Arc::clone(&recorded),
+                notify_tx: seen_tx,
+            }));
+        plugin.register_shortcut("save", save_sc).unwrap();
+        plugin.register_shortcut("palette", palette_sc).unwrap();
+
+        // Boot directly against a Web/Wasm BootContext so we can verify `has_active_pump() == false`.
+        let mut web_host = AppLifecycle::with_target_and_capacity(
+            "WebHotkeys",
+            "dev.draki.webhotkeys",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            16,
+        );
+        let cmd_rx = web_host.command_receiver();
+        let booted_ctx = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&booted_ctx);
+        web_host.on_boot(move |ctx| {
+            *slot.lock().expect("ctx mutex poisoned") = Some(ctx.clone());
+            Ok(())
+        });
+        web_host.boot().unwrap();
+        let ctx = booted_ctx.lock().expect("ctx mutex poisoned").take().unwrap();
+
+        plugin.on_boot(&ctx).expect("web hotkey boot must succeed");
+        assert!(
+            !plugin.has_active_pump(),
+            "EngineKind::Web / TargetPlatform::Wasm must NEVER spawn HotkeyEventPump OS thread"
+        );
+        // Second boot is an idempotent no-op without re-registering shortcuts.
+        plugin.on_boot(&ctx).expect("second web boot is idempotent");
+        assert_eq!(backend.registered_shortcuts().len(), 2);
+
+        // Non-matching modifiers or key return None.
+        assert_eq!(
+            backend.dispatch_key_event(KeyCode::KeyS, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            backend.dispatch_key_event(KeyCode::KeyX, true, false, true, false),
+            None
+        );
+
+        // Matching Ctrl+Shift+S dispatches and queues the raw event.
+        let raw_save = backend
+            .dispatch_key_event(KeyCode::KeyS, true, false, true, false)
+            .expect("Ctrl+Shift+S must match");
+        assert_eq!(raw_save.state, HotkeyPressState::Pressed);
+        assert_eq!(backend.try_recv_event(), Some(raw_save));
+
+        let dispatched = plugin
+            .dispatch_raw_event(raw_save)
+            .expect("dispatch_raw_event resolves registered shortcut");
+        assert_eq!(dispatched.id, "save");
+        assert_eq!(dispatched.shortcut, save_sc);
+        assert_eq!(
+            *recorded.lock().expect("recorded mutex poisoned"),
+            vec![dispatched.clone()]
+        );
+        match cmd_rx.try_recv().expect("expected triggered plugin event") {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, "triggered");
+                let decoded: HotkeyEvent = serde_json::from_str(&pe.payload).unwrap();
+                assert_eq!(decoded, dispatched);
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+
+        // Teardown unregisters all bindings cleanly.
+        plugin.on_shutdown(&ctx);
+        assert!(backend.registered_shortcuts().is_empty());
+
+        // Also verify GlobalHotkeyPlugin::web() registers and boots cleanly inside AppLifecycle.
+        let mut lifecycle_web = AppLifecycle::with_target_and_capacity(
+            "WebApp",
+            "dev.draki.webapp",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let mut web_hotkey_plugin = GlobalHotkeyPlugin::web();
+        web_hotkey_plugin.register("quick_open", "Ctrl+P").unwrap();
+        lifecycle_web
+            .register_plugin(web_hotkey_plugin)
+            .expect("register GlobalHotkeyPlugin::web()");
+        lifecycle_web.boot().expect("boot GlobalHotkeyPlugin::web()");
+        lifecycle_web.shutdown();
     }
 }

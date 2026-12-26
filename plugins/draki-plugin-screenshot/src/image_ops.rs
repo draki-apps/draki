@@ -104,8 +104,18 @@ impl CapturedImage {
     /// Encodes this image as PNG and writes it to `path`.
     pub fn save_png(&self, path: impl AsRef<Path>) -> Result<(), ScreenshotError> {
         let bytes = self.to_png_bytes()?;
-        std::fs::write(path, bytes)?;
-        Ok(())
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (path, bytes);
+            Err(ScreenshotError::CaptureFailed(
+                "saving screenshots to the filesystem is unsupported on wasm32; use to_png_bytes() instead".to_string(),
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::write(path, bytes)?;
+            Ok(())
+        }
     }
 
     /// Extracts a rectangular sub-region `(x, y, width, height)` with strict bounds validation.

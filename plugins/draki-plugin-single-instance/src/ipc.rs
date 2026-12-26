@@ -62,6 +62,8 @@ pub(crate) struct ActiveTransport {
     _lock_file: Option<std::fs::File>,
     #[cfg(any(unix, windows))]
     thread: Option<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    _web_guard: crate::web::WebSingleInstanceGuard,
 }
 
 impl ActiveTransport {
@@ -128,13 +130,20 @@ pub(crate) fn resolve_endpoint_path(app_id: &str, socket_dir: Option<&Path>) -> 
 }
 
 fn default_socket_dir() -> PathBuf {
-    #[cfg(target_os = "linux")]
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from("/draki-web-single-instance")
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
         return PathBuf::from(runtime_dir);
     }
-    std::env::temp_dir()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::temp_dir()
+    }
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -304,6 +313,7 @@ fn acquire_unix_init_lock(lock_path: &Path) -> Result<std::fs::File, SingleInsta
 
 #[cfg(unix)]
 pub(crate) fn acquire_transport(
+    _app_id: &str,
     endpoint_path: PathBuf,
     payload: &SecondInstancePayload,
     ctx: ListenerContext,
@@ -611,6 +621,7 @@ fn write_windows_endpoint(addr_path: &Path, port: u16, token: &str) -> Result<()
 
 #[cfg(windows)]
 pub(crate) fn acquire_transport(
+    _app_id: &str,
     endpoint_path: PathBuf,
     payload: &SecondInstancePayload,
     ctx: ListenerContext,
@@ -783,14 +794,35 @@ fn spawn_windows_listener(
     })
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn acquire_transport(
+    app_id: &str,
+    endpoint_path: PathBuf,
+    payload: &SecondInstancePayload,
+    ctx: ListenerContext,
+) -> Result<ActiveTransport, SingleInstanceError> {
+    let coordinator = crate::web::WebSingleInstanceCoordinator::new(app_id)?;
+    let web_guard = coordinator.acquire(
+        payload,
+        ctx.handle,
+        ctx.listener,
+        ctx.focus_on_second_instance,
+    )?;
+    Ok(ActiveTransport {
+        endpoint_path,
+        _web_guard: web_guard,
+    })
+}
+
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+pub(crate) fn acquire_transport(
+    _app_id: &str,
     _endpoint_path: PathBuf,
     _payload: &SecondInstancePayload,
     _ctx: ListenerContext,
 ) -> Result<ActiveTransport, SingleInstanceError> {
     Err(SingleInstanceError::IpcFailed {
-        message: "single-instance lock is only supported on desktop platforms".to_string(),
+        message: "single-instance lock is unsupported on this target platform".to_string(),
     })
 }
 

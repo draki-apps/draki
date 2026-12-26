@@ -1,6 +1,11 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -8,7 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::WindowError;
 
+#[cfg(not(target_arch = "wasm32"))]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Key prefix used by [`WebWindowStateStore`] inside browser `localStorage`.
+pub const WEB_STORAGE_KEY_PREFIX: &str = "draki:window:";
 
 /// Platform-native window backdrop vibrancy/blur material.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -155,8 +164,15 @@ impl FileWindowStateStore {
                 app_id: app_id.to_string(),
             });
         }
-        let base_dir = resolve_user_state_dir()?;
-        Ok(Self::new(base_dir.join(trimmed).join("window-state.json")))
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(WindowError::FileStoreUnsupportedOnWasm)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let base_dir = resolve_user_state_dir()?;
+            Ok(Self::new(base_dir.join(trimmed).join("window-state.json")))
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -176,6 +192,7 @@ fn is_valid_app_id(raw: &str, trimmed: &str) -> bool {
         .any(|ch| matches!(ch, ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|'))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_user_state_dir() -> Result<PathBuf, WindowError> {
     #[cfg(target_os = "macos")]
     {
@@ -202,73 +219,197 @@ fn resolve_user_state_dir() -> Result<PathBuf, WindowError> {
 
 impl WindowStateStore for FileWindowStateStore {
     fn load(&self) -> Result<Option<WindowState>, WindowError> {
-        let raw = match fs::read_to_string(&self.path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(WindowError::Io {
-                    path: self.path.clone(),
-                    source,
-                });
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(WindowError::FileStoreUnsupportedOnWasm)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let raw = match fs::read_to_string(&self.path) {
+                Ok(content) => content,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(source) => {
+                    return Err(WindowError::Io {
+                        path: self.path.clone(),
+                        source,
+                    });
+                }
+            };
+            let state: WindowState = serde_json::from_str(&raw)?;
+            state.validate()?;
+            Ok(Some(state))
+        }
+    }
+
+    fn save(&self, state: &WindowState) -> Result<(), WindowError> {
+        state.validate()?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(WindowError::FileStoreUnsupportedOnWasm)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let payload = serde_json::to_vec_pretty(state)?;
+
+            let parent = match self.path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            };
+            fs::create_dir_all(parent).map_err(|source| WindowError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+
+            let file_name = self
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("window-state.json");
+            let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
+
+            let cleanup = scopeguard::guard(tmp_path.clone(), |orphan| {
+                let _ = fs::remove_file(orphan);
+            });
+
+            {
+                let mut tmp_file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                    .map_err(|source| WindowError::Io {
+                        path: tmp_path.clone(),
+                        source,
+                    })?;
+                tmp_file
+                    .write_all(&payload)
+                    .and_then(|()| tmp_file.sync_all())
+                    .map_err(|source| WindowError::Io {
+                        path: tmp_path.clone(),
+                        source,
+                    })?;
             }
+
+            // Same-directory rename replaces the target atomically on POSIX and Windows.
+            fs::rename(&tmp_path, &self.path).map_err(|source| WindowError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+
+            // Rename succeeded; defuse orphan cleanup so we do not attempt to unlink tmp_path.
+            let _ = scopeguard::ScopeGuard::into_inner(cleanup);
+            Ok(())
+        }
+    }
+}
+
+/// Browser `localStorage`-backed [`WindowStateStore`] on `wasm32`, keyed by
+/// `"draki:window:<app_id>"`.
+///
+/// On non-`wasm32` targets, stores serialized JSON payloads in a thread-safe in-memory map so
+/// web persistence flows can be exercised deterministically in native unit tests.
+#[derive(Debug, Clone)]
+pub struct WebWindowStateStore {
+    storage_key: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    entries: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+impl WebWindowStateStore {
+    /// Creates a web window state store for `app_id`, validating identifier safety.
+    pub fn new(app_id: &str) -> Result<Self, WindowError> {
+        let trimmed = app_id.trim();
+        if !is_valid_app_id(app_id, trimmed) {
+            return Err(WindowError::InvalidAppId {
+                app_id: app_id.to_string(),
+            });
+        }
+        Ok(Self {
+            storage_key: format!("{WEB_STORAGE_KEY_PREFIX}{trimmed}"),
+            #[cfg(not(target_arch = "wasm32"))]
+            entries: Arc::new(Mutex::new(BTreeMap::new())),
+        })
+    }
+
+    /// Returns the full `localStorage` key (`"draki:window:<app_id>"`).
+    pub fn storage_key(&self) -> &str {
+        &self.storage_key
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_local_storage(operation: &'static str) -> Result<web_sys::Storage, WindowError> {
+    let window = web_sys::window().ok_or_else(|| WindowError::WebStorage {
+        operation,
+        reason: "browser window is unavailable".to_string(),
+    })?;
+    window
+        .local_storage()
+        .map_err(|err| WindowError::WebStorage {
+            operation,
+            reason: format!("{err:?}"),
+        })?
+        .ok_or_else(|| WindowError::WebStorage {
+            operation,
+            reason: "window.localStorage is unavailable".to_string(),
+        })
+}
+
+impl WindowStateStore for WebWindowStateStore {
+    fn load(&self) -> Result<Option<WindowState>, WindowError> {
+        #[cfg(target_arch = "wasm32")]
+        let raw = {
+            let storage = browser_local_storage("load")?;
+            storage
+                .get_item(&self.storage_key)
+                .map_err(|err| WindowError::WebStorage {
+                    operation: "load",
+                    reason: format!("{err:?}"),
+                })?
         };
-        let state: WindowState = serde_json::from_str(&raw)?;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let raw = {
+            let guard = self
+                .entries
+                .lock()
+                .expect("web window state store mutex poisoned");
+            guard.get(&self.storage_key).cloned()
+        };
+
+        let Some(json) = raw else {
+            return Ok(None);
+        };
+        let state: WindowState = serde_json::from_str(&json)?;
         state.validate()?;
         Ok(Some(state))
     }
 
     fn save(&self, state: &WindowState) -> Result<(), WindowError> {
         state.validate()?;
-        let payload = serde_json::to_vec_pretty(state)?;
+        let payload = serde_json::to_string(state)?;
 
-        let parent = match self.path.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir,
-            _ => Path::new("."),
-        };
-        fs::create_dir_all(parent).map_err(|source| WindowError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("window-state.json");
-        let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
-
-        let cleanup = scopeguard::guard(tmp_path.clone(), |orphan| {
-            let _ = fs::remove_file(orphan);
-        });
-
+        #[cfg(target_arch = "wasm32")]
         {
-            let mut tmp_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|source| WindowError::Io {
-                    path: tmp_path.clone(),
-                    source,
+            let storage = browser_local_storage("save")?;
+            storage
+                .set_item(&self.storage_key, &payload)
+                .map_err(|err| WindowError::WebStorage {
+                    operation: "save",
+                    reason: format!("{err:?}"),
                 })?;
-            tmp_file
-                .write_all(&payload)
-                .and_then(|()| tmp_file.sync_all())
-                .map_err(|source| WindowError::Io {
-                    path: tmp_path.clone(),
-                    source,
-                })?;
+            Ok(())
         }
 
-        // Same-directory rename replaces the target atomically on POSIX and Windows.
-        fs::rename(&tmp_path, &self.path).map_err(|source| WindowError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-
-        // Rename succeeded; defuse orphan cleanup so we do not attempt to unlink tmp_path.
-        let _ = scopeguard::ScopeGuard::into_inner(cleanup);
-        Ok(())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut guard = self
+                .entries
+                .lock()
+                .expect("web window state store mutex poisoned");
+            guard.insert(self.storage_key.clone(), payload);
+            Ok(())
+        }
     }
 }
 

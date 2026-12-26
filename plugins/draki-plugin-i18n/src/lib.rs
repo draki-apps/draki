@@ -9,12 +9,14 @@ mod plural;
 mod tests;
 
 use draki_runtime::{
-    ALL_TARGETS, BootContext, DrakiPlugin, PluginError, SystemEvent, TargetPlatform,
+    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, PluginError, SystemEvent,
+    TargetPlatform,
 };
 use serde_json::Value;
 
 pub use engine::{
-    DummyI18nEventListener, I18nEngine, I18nEvent, I18nEventListener, MissingKeyPolicy, PLUGIN_NAME,
+    DummyI18nEventListener, I18nEngine, I18nEvent, I18nEventListener, MissingKeyPolicy,
+    PLUGIN_NAME, detect_web_locales,
 };
 pub use error::I18nError;
 pub use format::{
@@ -120,6 +122,10 @@ impl DrakiPlugin for I18nPlugin {
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {

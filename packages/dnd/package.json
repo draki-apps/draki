@@ -6,6 +6,7 @@
     ".": "./src/index.ts"
   },
   "draki": {
+    "engines": ["iced", "gpui", "web"],
     "compilerPlugin": "./src/index.ts",
     "crates": {
       "draki-plugin-dnd": "0.1"
@@ -22,6 +23,12 @@
           "version": "0.1",
           "features": ["gpui"]
         }
+      },
+      "web": {
+        "draki-plugin-dnd": {
+          "version": "0.1",
+          "features": ["web"]
+        }
       }
     }
   },
@@ -30,6 +37,7 @@
   },
   "devDependencies": {
     "@draki/gpui-core": "workspace:*",
-    "@draki/iced-core": "workspace:*"
+    "@draki/iced-core": "workspace:*",
+    "@draki/web-core": "workspace:*"
   }
 }

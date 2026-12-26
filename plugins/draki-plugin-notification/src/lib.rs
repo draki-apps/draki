@@ -2,11 +2,13 @@
 
 mod backend;
 
-use draki_runtime::{ALL_TARGETS, BootContext, DrakiPlugin, SystemEvent, TargetPlatform};
+use draki_runtime::{
+    ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use backend::{NativeNotificationBackend, NotificationBackend};
+pub use backend::{NativeNotificationBackend, NotificationBackend, WebNotificationBackend};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "notification";
@@ -171,6 +173,13 @@ impl NotificationPlugin<NativeNotificationBackend> {
     }
 }
 
+impl NotificationPlugin<WebNotificationBackend> {
+    /// Creates a notification plugin using [`WebNotificationBackend`] for Web/DOM targets.
+    pub fn web() -> Self {
+        Self::with_backend(WebNotificationBackend::new())
+    }
+}
+
 impl<B: NotificationBackend> NotificationPlugin<B> {
     /// Creates a notification plugin using a custom [`NotificationBackend`].
     pub fn with_backend(backend: B) -> Self {
@@ -201,6 +210,10 @@ impl<B: NotificationBackend + 'static> DrakiPlugin for NotificationPlugin<B> {
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
     }
 
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
@@ -504,5 +517,34 @@ mod tests {
             }
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn web_notification_backend_delivers_and_registers_on_web_engine() {
+        let plugin = NotificationPlugin::web();
+        assert_eq!(plugin.supported_engines(), ALL_ENGINES);
+        assert!(plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
+
+        let req = NotificationRequest::builder("Deploy Ready")
+            .body("Web bundle built cleanly")
+            .build()
+            .unwrap();
+        plugin.send(&req).unwrap();
+        assert_eq!(plugin.backend().delivered(), vec![req]);
+
+        plugin.backend().clear_delivered();
+        assert!(plugin.backend().delivered().is_empty());
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "WebNotify",
+            "dev.draki.webnotify",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            8,
+        );
+        host.register_plugin(plugin)
+            .expect("notification plugin must support EngineKind::Web + TargetPlatform::Wasm");
+        host.boot().unwrap();
     }
 }

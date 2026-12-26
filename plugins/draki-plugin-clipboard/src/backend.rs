@@ -161,6 +161,63 @@ impl ClipboardBackend for InMemoryClipboard {
     }
 }
 
+/// Web / browser [`ClipboardBackend`] combining a thread-safe synchronized buffer with
+/// `navigator.clipboard.writeText(...)` mirroring on `wasm32`.
+#[derive(Debug, Default)]
+pub struct WebClipboard {
+    buffer: InMemoryClipboard,
+}
+
+impl WebClipboard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_text(text: impl Into<String>) -> Self {
+        Self {
+            buffer: InMemoryClipboard::with_text(text),
+        }
+    }
+}
+
+impl ClipboardBackend for WebClipboard {
+    fn read_text(&self) -> Result<String, ClipboardError> {
+        self.buffer.read_text()
+    }
+
+    fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        self.buffer.write_text(text)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(window) = web_sys::window() {
+                let clipboard = window.navigator().clipboard();
+                let _ = clipboard.write_text(text);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+        self.buffer.read_image()
+    }
+
+    fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
+        self.buffer.write_image(image)
+    }
+
+    fn clear(&self) -> Result<(), ClipboardError> {
+        self.buffer.clear()?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(window) = web_sys::window() {
+                let clipboard = window.navigator().clipboard();
+                let _ = clipboard.write_text("");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Native OS clipboard adapter backed by `arboard` on desktop and a stub adapter on WASM.
 pub struct SystemClipboard {
     #[cfg(not(target_arch = "wasm32"))]

@@ -50,4 +50,13 @@ pub enum WindowError {
         effect: VibrancyEffect,
         reason: String,
     },
+
+    #[error("file-backed window state store is unsupported on wasm32; use WebWindowStateStore instead")]
+    FileStoreUnsupportedOnWasm,
+
+    #[error("web window operation `{operation}` failed: {reason}")]
+    WebStorage {
+        operation: &'static str,
+        reason: String,
+    },
 }
