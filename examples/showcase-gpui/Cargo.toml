@@ -10,5 +10,5 @@ gpui-component = "1.1"
 draki-contract = { path = "../../crates/draki-contract" }
 draki-ops = { path = "../../crates/draki-ops" }
 draki-runtime = { path = "../../crates/draki-runtime" }
-draki-gpui-core = { path = "../../crates/draki-gpui-core", features = ["motion"] }
+draki-gpui-core = { path = "../../crates/draki-gpui-core", features = ["motion", "devtools-capture"] }
 draki-plugin-notification = { path = "../../plugins/draki-plugin-notification" }

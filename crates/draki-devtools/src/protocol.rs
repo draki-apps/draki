@@ -8,7 +8,7 @@ use draki_runtime::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::recorder::RecorderStatusSnapshot;
+use crate::recorder::{PointerButton, RecorderStatusSnapshot};
 
 /// Snapshot of the active router state, history stack, and matched layout/slot topology.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +290,50 @@ pub struct DevToolsSnapshot {
     pub recorder: RecorderStatusSnapshot,
 }
 
+/// Synthetic input event dispatched to the active app window via `DevToolsCommand::InjectInput`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum DevToolsInputEvent {
+    MouseMove {
+        x: f32,
+        y: f32,
+    },
+    MouseDown {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: PointerButton,
+    },
+    MouseUp {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: PointerButton,
+    },
+    Scroll {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        delta_x: f32,
+        delta_y: f32,
+    },
+    KeyDown {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    KeyUp {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    InsertText {
+        text: String,
+    },
+}
+
 /// Commands accepted over `POST /api/command` or WebSocket text frames.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -365,6 +409,9 @@ pub enum DevToolsCommand {
         path: Option<String>,
         #[serde(default)]
         draw_cursor: Option<bool>,
+    },
+    InjectInput {
+        event: DevToolsInputEvent,
     },
 }
 
@@ -442,7 +489,123 @@ mod tests {
             assert_eq!(parsed, variant);
         }
 
-        assert!(serde_json::from_str::<DevToolsCommand>(r#"{"type":"unknown_cmd"}"#).is_err());
+        // Explicit wire-JSON contract checks for all 7 DevToolsInputEvent variants & defaults.
+        let inject_cases: &[(&str, DevToolsCommand)] = &[
+            (
+                r#"{"type":"inject_input","event":{"action":"mouse_move","x":12.5,"y":34.0}}"#,
+                DevToolsCommand::InjectInput {
+                    event: DevToolsInputEvent::MouseMove { x: 12.5, y: 34.0 },
+                },
+            ),
+            (
+                r#"{"type":"inject_input","event":{"action":"mouse_down","x":120.5,"y":44.0}}"#,
+                DevToolsCommand::InjectInput {
+                    event: DevToolsInputEvent::MouseDown {
+                        x: 120.5,
+                        y: 44.0,
+                        button: PointerButton::Left,
+                    },
+                },
+            ),
+            (
+                r#"{"type":"inject_input","event":{"action":"mouse_up","x":120.5,"y":44.0,"button":"right"}}"#,
+                DevToolsCommand::InjectInput {
+                    event: DevToolsInputEvent::MouseUp {
+                        x: 120.5,
+                        y: 44.0,
+                        button: PointerButton::Right,
+                    },
+                },
+            ),
+            (
+                r#"{"type":"inject_input","event":{"action":"scroll","x":10.0,"y":20.0,"delta_y":-3.0}}"#,
+                DevToolsCommand::InjectInput {
+                    event: DevToolsInputEvent::Scroll {
+                        x: 10.0,
+                        y: 20.0,
+                        delta_x: 0.0,
+                        delta_y: -3.0,
+                    },
+                },
+            ),
+            (
+                r#"{"type":"inject_input","event":{"action":"key_down","key":"a"}}"#,
+                DevToolsCommand::InjectInput {
+                    event: DevToolsInputEvent::KeyDown {
+                        key: "a".into(),
+                        modifiers: Vec::new(),
+                        text: None,
+                    },
+                },
+            ),
+            (
+                r#"{"type":"inject_input","event":{"action":"key_up","key":"a","modifiers":["cmd"]}}"#,
+                DevToolsCommand::InjectInput {
+                    event: DevToolsInputEvent::KeyUp {
+                        key: "a".into(),
+                        modifiers: vec!["cmd".into()],
+                    },
+                },
+            ),
+            (
+                r#"{"type":"inject_input","event":{"action":"insert_text","text":"hello"}}"#,
+                DevToolsCommand::InjectInput {
+                    event: DevToolsInputEvent::InsertText {
+                        text: "hello".into(),
+                    },
+                },
+            ),
+        ];
+        for (raw, expected) in inject_cases {
+            let parsed: DevToolsCommand =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("parse {raw}: {e}"));
+            assert_eq!(&parsed, expected);
+        }
+
+        let key_no_text = serde_json::to_value(DevToolsCommand::InjectInput {
+            event: DevToolsInputEvent::KeyDown {
+                key: "a".into(),
+                modifiers: vec!["cmd".into()],
+                text: None,
+            },
+        })
+        .expect("serialize key_down");
+        assert_eq!(key_no_text["type"], "inject_input");
+        assert_eq!(key_no_text["event"]["action"], "key_down");
+        assert!(key_no_text["event"].get("text").is_none());
+
+        let key_with_text = serde_json::to_value(DevToolsCommand::InjectInput {
+            event: DevToolsInputEvent::KeyDown {
+                key: "A".into(),
+                modifiers: vec!["shift".into()],
+                text: Some("A".into()),
+            },
+        })
+        .expect("serialize key_down with text");
+        assert_eq!(key_with_text["event"]["text"], "A");
+
+        let unknown_cmd = serde_json::from_str::<DevToolsCommand>(r#"{"type":"unknown_cmd"}"#)
+            .expect_err("unknown command type");
+        assert!(
+            unknown_cmd.to_string().contains("unknown variant"),
+            "unexpected: {unknown_cmd}"
+        );
+        let unknown_action = serde_json::from_str::<DevToolsCommand>(
+            r#"{"type":"inject_input","event":{"action":"bogus"}}"#,
+        )
+        .expect_err("unknown input action");
+        assert!(
+            unknown_action.to_string().contains("unknown variant"),
+            "unexpected: {unknown_action}"
+        );
+        let missing_field = serde_json::from_str::<DevToolsCommand>(
+            r#"{"type":"inject_input","event":{"action":"scroll","x":1.0,"y":2.0}}"#,
+        )
+        .expect_err("missing delta_y");
+        assert!(
+            missing_field.to_string().contains("delta_y"),
+            "unexpected: {missing_field}"
+        );
     }
 
     #[test]

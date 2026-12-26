@@ -4,11 +4,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use draki_devtools::{
-    ClickRipple, DevToolsHub, KEY_BADGE_LIFETIME_MS, LivePointerTrailState, PointerButton,
-    RIPPLE_LIFETIME_MS, TRAIL_LIFETIME_MS,
+    ClickRipple, DevToolsHub, DevToolsInputEvent, KEY_BADGE_LIFETIME_MS, LivePointerTrailState,
+    PointerButton, RIPPLE_LIFETIME_MS, TRAIL_LIFETIME_MS,
 };
 use draki_plugin_screenshot::{
     CaptureBackend, ScreenshotClient, ScreenshotError, WindowCaptureInfo, XcapBackend,
@@ -584,6 +584,99 @@ struct CapturerWorker {
     join_handle: JoinHandle<()>,
 }
 
+#[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+struct RawGpuFrame {
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    rgba: Vec<u8>,
+}
+
+#[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+struct GpuFrameEncoder {
+    tx: Option<std::sync::mpsc::SyncSender<RawGpuFrame>>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+#[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+impl GpuFrameEncoder {
+    fn new(hub: Arc<DevToolsHub>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RawGpuFrame>(2);
+        let join_handle = thread::Builder::new()
+            .name("draki-gpui-gpu-encoder".to_string())
+            .spawn(move || {
+                while let Ok(frame) = rx.recv() {
+                    if !hub.is_recording() {
+                        continue;
+                    }
+                    if frame.scale_factor.is_finite() && frame.scale_factor > 1.01 {
+                        let dst_w = ((frame.width as f32) / frame.scale_factor)
+                            .round()
+                            .max(1.0) as u32;
+                        let dst_h = ((frame.height as f32) / frame.scale_factor)
+                            .round()
+                            .max(1.0) as u32;
+                        if let Ok(scaled) = draki_devtools::downsample_rgba(
+                            frame.width,
+                            frame.height,
+                            &frame.rgba,
+                            dst_w,
+                            dst_h,
+                        ) {
+                            hub.record_frame_rgba(dst_w, dst_h, &scaled);
+                            continue;
+                        }
+                    }
+                    hub.record_frame_rgba(frame.width, frame.height, &frame.rgba);
+                }
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            join_handle,
+        }
+    }
+
+    fn try_send(&self, frame: RawGpuFrame) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(frame).is_ok())
+    }
+}
+
+#[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+impl Drop for GpuFrameEncoder {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Dispatches a synthetic [`DevToolsInputEvent`] to our own GPUI window on macOS via sanctioned
+/// in-process AppKit `NSView` delivery (zero Accessibility TCC required, async on main queue to
+/// avoid re-entering GPUI's `App`/`Window` borrows).
+#[cfg(target_os = "macos")]
+pub fn inject_input(window: &Window, event: DevToolsInputEvent) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+    {
+        // SAFETY: `appkit.ns_view` is our own live GPUI NSView on the main thread.
+        unsafe {
+            draki_devtools::macos_input::dispatch_input_to_ns_view_async(
+                appkit.ns_view.as_ptr(),
+                event,
+            );
+        }
+    }
+}
+
+/// No-op input injector on non-macOS targets (Linux uses X11 xdotool; Windows uses Win32 SendInput).
+#[cfg(not(target_os = "macos"))]
+pub fn inject_input(_window: &Window, _event: DevToolsInputEvent) {}
+
 /// Lazy, RAII cross-platform background window capturer feeding RGBA frames into [`DevToolsHub`].
 ///
 /// Spawns zero background threads until recording starts, stops cleanly when recording stops, and
@@ -593,12 +686,22 @@ pub struct GpuiFrameCapturer {
     backend: Arc<dyn CaptureBackend>,
     target_title: Arc<RwLock<String>>,
     worker: Mutex<Option<CapturerWorker>>,
+    use_gpu_capture: bool,
+    last_gpu_capture: Mutex<Option<Instant>>,
+    #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+    gpu_encoder: Mutex<Option<GpuFrameEncoder>>,
 }
 
 impl GpuiFrameCapturer {
-    /// Creates a frame capturer backed by the native desktop [`XcapBackend`].
+    /// Creates a frame capturer backed by in-process GPU capture (when `devtools-capture` is
+    /// enabled on macOS/Windows) or the native desktop [`XcapBackend`] otherwise.
     pub fn new(hub: Arc<DevToolsHub>, initial_title: impl Into<String>) -> Self {
-        Self::with_backend(hub, initial_title, Arc::new(XcapBackend::new()))
+        let mut capturer = Self::with_backend(hub, initial_title, Arc::new(XcapBackend::new()));
+        capturer.use_gpu_capture = cfg!(all(
+            feature = "devtools-capture",
+            any(target_os = "macos", target_os = "windows")
+        ));
+        capturer
     }
 
     /// Creates a frame capturer with a custom [`CaptureBackend`] (useful for deterministic tests).
@@ -612,7 +715,86 @@ impl GpuiFrameCapturer {
             backend,
             target_title: Arc::new(RwLock::new(initial_title.into())),
             worker: Mutex::new(None),
+            use_gpu_capture: false,
+            last_gpu_capture: Mutex::new(None),
+            #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+            gpu_encoder: Mutex::new(None),
         }
+    }
+
+    /// Captures one in-process GPU framebuffer frame from `window` if recording is active and the
+    /// configured FPS interval has elapsed. Returns `true` when a frame was queued for encoding.
+    #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+    pub fn capture_window_frame_if_due(&self, window: &Window) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if (self.hub.is_recording() || self.hub.is_overlay_enabled())
+                && let Ok(handle) = HasWindowHandle::window_handle(window)
+                && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+            {
+                // SAFETY: `appkit.ns_view` is our own live GPUI NSView on the main thread.
+                unsafe {
+                    draki_devtools::macos_input::pump_occluded_frame_async(
+                        appkit.ns_view.as_ptr(),
+                    );
+                }
+            }
+        }
+
+        if !self.use_gpu_capture || !self.hub.is_recording() {
+            if let Ok(mut last) = self.last_gpu_capture.lock() {
+                *last = None;
+            }
+            return false;
+        }
+
+        let fps = self.hub.recorder_fps().clamp(1, 60);
+        let interval = Duration::from_millis((1000 / u64::from(fps)).max(1));
+        let now = Instant::now();
+        {
+            let mut last = self
+                .last_gpu_capture
+                .lock()
+                .expect("capturer last_gpu_capture lock poisoned");
+            if let Some(prev) = *last
+                && now.saturating_duration_since(prev) < interval
+            {
+                return false;
+            }
+            *last = Some(now);
+        }
+
+        let Ok(img) = window.render_to_image() else {
+            return false;
+        };
+        let width = img.width();
+        let height = img.height();
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let scale_factor = window.scale_factor();
+        let frame = RawGpuFrame {
+            width,
+            height,
+            scale_factor,
+            rgba: img.into_raw(),
+        };
+
+        let mut encoder_guard = self
+            .gpu_encoder
+            .lock()
+            .expect("capturer gpu_encoder lock poisoned");
+        let encoder = encoder_guard
+            .get_or_insert_with(|| GpuFrameEncoder::new(Arc::clone(&self.hub)));
+        encoder.try_send(frame)
+    }
+
+    /// No-op when `devtools-capture` is disabled or on platforms using `XcapBackend`.
+    #[cfg(not(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows"))))]
+    pub fn capture_window_frame_if_due(&self, _window: &Window) -> bool {
+        let _ = &self.last_gpu_capture;
+        false
     }
 
     /// Updates the target window title matched when enumerating desktop windows.
@@ -642,6 +824,12 @@ impl GpuiFrameCapturer {
     /// if a worker bailed out (e.g., permission denied), and replaces stale workers cleanly when
     /// recording stops and restarts between sync ticks.
     pub fn sync(&self) {
+        if self.use_gpu_capture {
+            if !self.hub.is_recording() {
+                self.stop();
+            }
+            return;
+        }
         if !self.hub.is_recording() {
             self.stop();
             return;
@@ -681,6 +869,17 @@ impl GpuiFrameCapturer {
         if let Some(worker) = worker {
             worker.stop_signal.request_stop();
             let _ = worker.join_handle.join();
+        }
+        #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+        {
+            let encoder = {
+                let mut guard = self
+                    .gpu_encoder
+                    .lock()
+                    .expect("capturer gpu_encoder lock poisoned");
+                guard.take()
+            };
+            drop(encoder);
         }
     }
 

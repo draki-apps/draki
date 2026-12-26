@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import os
 import signal
 import sys
 import time
@@ -149,7 +150,8 @@ def after_all(context) -> None:
     review = generate_review_html(context.artifacts_root)
     print(f"[draki-bdd] Video review dashboard written to {review}")
     executed: dict[tuple[str, str], bool] = getattr(context, "executed", {})
-    if executed:
+    is_ci = os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+    if executed and not is_ci:
         total = len(executed)
         passed = sum(1 for ok in executed.values() if ok)
         note = f"{context.engine} run ({passed}/{total} passed)"

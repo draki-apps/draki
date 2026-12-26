@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use draki_devtools::{
-    DevToolsCommand, DevToolsHub, DevToolsSession, LiveNodeBounds, parse_hex_rgba,
+    DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession, LiveNodeBounds,
+    parse_hex_rgba,
 };
 use draki_runtime::{Location, RouterMessage, ThemeMessage};
 
-const DEVTOOLS_POLL_INTERVAL: Duration = Duration::from_millis(60);
+const DEVTOOLS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// High-level Iced DevTools handle owning an optional live HTTP/WS [`DevToolsSession`]
 /// and an always-available shared [`DevToolsHub`].
@@ -94,10 +95,11 @@ impl IcedDevTools {
 }
 
 /// Translated action produced from a [`DevToolsCommand`] for an Iced application's `update` loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum IcedDevToolsPoll {
     Router(RouterMessage),
     Theme(ThemeMessage),
+    Input(DevToolsInputEvent),
     Refresh,
 }
 
@@ -123,6 +125,7 @@ pub fn map_command(cmd: DevToolsCommand) -> IcedDevToolsPoll {
             "toggle" => IcedDevToolsPoll::Theme(ThemeMessage::Toggle),
             _ => IcedDevToolsPoll::Refresh,
         },
+        DevToolsCommand::InjectInput { event } => IcedDevToolsPoll::Input(event),
         DevToolsCommand::SetStyleOverride { .. }
         | DevToolsCommand::ClearStyleOverride { .. }
         | DevToolsCommand::SelectElement { .. }

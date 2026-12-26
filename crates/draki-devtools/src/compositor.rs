@@ -86,6 +86,96 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Downsamples an RGBA8888 image from `(src_w, src_h)` to `(dst_w, dst_h)`.
+///
+/// Uses an exact 2x2 box average when `src_w == dst_w * 2 && src_h == dst_h * 2` (Retina 2x),
+/// and bilinear interpolation for arbitrary fractional DPI scales (e.g. 1.25x or 1.5x).
+pub fn downsample_rgba(
+    src_w: u32,
+    src_h: u32,
+    rgba: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>, String> {
+    let src_len = checked_rgba_len(src_w, src_h)?;
+    if rgba.len() < src_len {
+        return Err(format!(
+            "RGBA buffer too small: expected at least {src_len} bytes for {src_w}x{src_h}, got {}",
+            rgba.len()
+        ));
+    }
+    let dst_len = checked_rgba_len(dst_w, dst_h)?;
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(rgba[..dst_len].to_vec());
+    }
+
+    let mut out = vec![0u8; dst_len];
+    let src_stride = (src_w as usize) * 4;
+    let dst_stride = (dst_w as usize) * 4;
+
+    if src_w == dst_w.saturating_mul(2) && src_h == dst_h.saturating_mul(2) {
+        for dy in 0..(dst_h as usize) {
+            let row0 = (dy * 2) * src_stride;
+            let row1 = row0 + src_stride;
+            let dst_row = dy * dst_stride;
+            for dx in 0..(dst_w as usize) {
+                let s0 = row0 + dx * 8;
+                let s1 = row1 + dx * 8;
+                let d = dst_row + dx * 4;
+                for c in 0..4 {
+                    let sum = u32::from(rgba[s0 + c])
+                        + u32::from(rgba[s0 + 4 + c])
+                        + u32::from(rgba[s1 + c])
+                        + u32::from(rgba[s1 + 4 + c]);
+                    out[d + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    let scale_x = src_w as f32 / dst_w as f32;
+    let scale_y = src_h as f32 / dst_h as f32;
+    let max_sx = (src_w - 1) as usize;
+    let max_sy = (src_h - 1) as usize;
+
+    for dy in 0..(dst_h as usize) {
+        let sy_f = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy as f32);
+        let y0 = (sy_f.floor() as usize).min(max_sy);
+        let y1 = (y0 + 1).min(max_sy);
+        let fy = sy_f - y0 as f32;
+        let iy = 1.0 - fy;
+        let dst_row = dy * dst_stride;
+        for dx in 0..(dst_w as usize) {
+            let sx_f = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx as f32);
+            let x0 = (sx_f.floor() as usize).min(max_sx);
+            let x1 = (x0 + 1).min(max_sx);
+            let fx = sx_f - x0 as f32;
+            let ix = 1.0 - fx;
+
+            let i00 = y0 * src_stride + x0 * 4;
+            let i10 = y0 * src_stride + x1 * 4;
+            let i01 = y1 * src_stride + x0 * 4;
+            let i11 = y1 * src_stride + x1 * 4;
+            let d = dst_row + dx * 4;
+
+            let w00 = ix * iy;
+            let w10 = fx * iy;
+            let w01 = ix * fy;
+            let w11 = fx * fy;
+            for c in 0..4 {
+                let v = f32::from(rgba[i00 + c]) * w00
+                    + f32::from(rgba[i10 + c]) * w10
+                    + f32::from(rgba[i01 + c]) * w01
+                    + f32::from(rgba[i11 + c]) * w11;
+                out[d + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 /// Decodes PNG bytes (RGB, RGBA, Grayscale, Grayscale+Alpha, or Palette) into normalized RGBA8888.
 pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
@@ -1102,5 +1192,72 @@ mod tests {
             !corrupt_out.exists(),
             "truncated output file must be removed on mid-stream decode failure"
         );
+    }
+
+    #[test]
+    fn downsample_rgba_handles_identity_retina_2x_fractional_and_invalid_inputs() {
+        let solid = make_solid_rgba(4, 3, [20, 40, 60, 255]);
+        assert_eq!(downsample_rgba(4, 3, &solid, 4, 3).expect("identity"), solid);
+
+        // 2x2 Retina box filter: populate all 4 quadrants to verify X/Y strides and rounding.
+        let mut retina = vec![0u8; 4 * 4 * 4];
+        let set_px = |buf: &mut [u8], w: usize, x: usize, y: usize, px: [u8; 4]| {
+            let i = (y * w + x) * 4;
+            buf[i..i + 4].copy_from_slice(&px);
+        };
+        set_px(&mut retina, 4, 0, 0, [0, 100, 200, 255]);
+        set_px(&mut retina, 4, 1, 0, [100, 100, 200, 255]);
+        set_px(&mut retina, 4, 0, 1, [100, 200, 200, 255]);
+        set_px(&mut retina, 4, 1, 1, [200, 200, 200, 255]);
+        set_px(&mut retina, 4, 2, 0, [1, 0, 2, 255]);
+        set_px(&mut retina, 4, 3, 0, [0, 1, 0, 255]);
+        set_px(&mut retina, 4, 2, 1, [1, 0, 0, 255]);
+        set_px(&mut retina, 4, 3, 1, [0, 0, 1, 255]);
+        for (qx, qy, color) in [
+            (0usize, 2usize, [10u8, 20, 30, 128]),
+            (2usize, 2usize, [40u8, 80, 120, 200]),
+        ] {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    set_px(&mut retina, 4, qx + dx, qy + dy, color);
+                }
+            }
+        }
+        let half = downsample_rgba(4, 4, &retina, 2, 2).expect("2x downsample");
+        assert_eq!(
+            half,
+            vec![
+                100, 150, 200, 255, 1, 0, 1, 255, //
+                10, 20, 30, 128, 40, 80, 120, 200,
+            ]
+        );
+
+        // Non-square fractional 1.5x (6x3 -> 4x2) linear ramp verifies bilinear weights on both axes.
+        let mut ramp = vec![0u8; 6 * 3 * 4];
+        for y in 0..3 {
+            for x in 0..6 {
+                set_px(&mut ramp, 6, x, y, [(x * 40) as u8, (y * 100) as u8, 10, 255]);
+            }
+        }
+        let frac = downsample_rgba(6, 3, &ramp, 4, 2).expect("1.5x non-square bilinear");
+        assert_eq!(
+            frac,
+            vec![
+                10, 25, 10, 255, 70, 25, 10, 255, 130, 25, 10, 255, 190, 25, 10, 255, //
+                10, 175, 10, 255, 70, 175, 10, 255, 130, 175, 10, 255, 190, 175, 10, 255,
+            ]
+        );
+
+        for (sw, sh, dw, dh) in [(0, 4, 2, 2), (4, 0, 2, 2), (4, 4, 0, 2), (4, 4, 2, 0)] {
+            let err = downsample_rgba(sw, sh, &retina, dw, dh).expect_err("zero dim");
+            assert!(err.contains("greater than zero"), "unexpected error: {err}");
+        }
+        let short_err = downsample_rgba(4, 4, &[0u8; 4], 2, 2).expect_err("undersized buffer");
+        assert!(
+            short_err.contains("RGBA buffer too small"),
+            "unexpected error: {short_err}"
+        );
+        let ovf_err = downsample_rgba(u32::MAX, u32::MAX, &solid, 1, 1).expect_err("overflow dims");
+        assert!(ovf_err.contains("overflow"), "unexpected error: {ovf_err}");
     }
 }

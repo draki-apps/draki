@@ -515,6 +515,7 @@ impl DevToolsHub {
                     draw_cursor.unwrap_or(true),
                 );
             }
+            DevToolsCommand::InjectInput { .. } => {}
         }
 
         let _ = self.cmd_tx.try_send(cmd);

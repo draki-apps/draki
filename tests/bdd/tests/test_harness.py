@@ -1,12 +1,28 @@
-"""Unit tests for the Draki BDD harness (artifacts, review dashboard, status tracker)."""
+"""Unit tests for the Draki BDD harness (artifacts, review dashboard, status tracker, backends)."""
 
 from __future__ import annotations
 
+import base64
+import ctypes
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from draki_bdd import config
 from draki_bdd.artifacts import ScenarioArtifacts, ScenarioRecord, generate_review_html
+from draki_bdd.devtools_client import LiveNodesResponse
+from draki_bdd.platform_backend import (
+    LinuxX11Backend,
+    MacOSBackend,
+    WindowGeometry,
+    _Win32Input,
+    button_int_to_name,
+    create_platform_backend,
+    parse_key_combo,
+    resolve_win32_vk,
+)
 from draki_bdd.status_tracker import discover_scenarios, parse_existing_statuses, update_status_file
 
 
@@ -52,7 +68,13 @@ class HarnessUnitTests(unittest.TestCase):
             self.assertIn('src="videos/failed/Navigate_across_routes__gpui.mp4"', body)
             self.assertIn("AssertionError: boom", body)
 
-            # Verify drop_previous clears stale opposite-bucket artifacts and HTML escapes XSS.
+            # Verify drop_previous clears stale artifacts for gpui without touching iced.
+            iced_art = ScenarioArtifacts(
+                root,
+                feature="features/routing.feature",
+                scenario="Navigate across routes",
+                engine="iced",
+            )
             gpui_art = ScenarioArtifacts(
                 root,
                 feature="features/routing.feature",
@@ -60,9 +82,14 @@ class HarnessUnitTests(unittest.TestCase):
                 engine="gpui",
             )
             stale_failed = gpui_art.video_path(passed=False)
+            stale_trace = gpui_art.trace_path(passed=True)
+            stale_trace.write_text("{}", encoding="utf-8")
             self.assertTrue(stale_failed.exists())
+            self.assertTrue(stale_trace.exists())
             gpui_art.drop_previous()
             self.assertFalse(stale_failed.exists())
+            self.assertFalse(stale_trace.exists())
+            self.assertTrue(iced_art.video_path(passed=True).exists())
 
             xss_art = ScenarioArtifacts(
                 root,
@@ -158,9 +185,200 @@ class HarnessUnitTests(unittest.TestCase):
                 {"iced": "[x]", "gpui": "[ ]"},
             )
             self.assertEqual(
+                set(parsed2.keys()),
+                {
+                    ("features/sample.feature", "Both engines"),
+                    ("features/sample.feature", "Iced only"),
+                },
+            )
+            self.assertEqual(
                 parsed2[("features/sample.feature", "Iced only")],
                 {"iced": "[?]", "gpui": "[?]"},
             )
+
+    def test_cross_platform_binary_path_and_key_helpers(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"DRAKI_BDD_BIN": "", "CARGO_TARGET_DIR": "/tmp/custom-target"},
+            clear=False,
+        ):
+            self.assertEqual(
+                config.default_binary_path("iced", platform_name="linux"),
+                Path("/tmp/custom-target/debug/showcase-iced"),
+            )
+            self.assertEqual(
+                config.default_binary_path("gpui", platform_name="darwin"),
+                Path("/tmp/custom-target/debug/showcase-gpui"),
+            )
+            self.assertEqual(
+                config.default_binary_path("iced", platform_name="win32"),
+                Path("/tmp/custom-target/debug/showcase-iced.exe"),
+            )
+            self.assertEqual(
+                config.default_binary_path("gpui", platform_name="win32"),
+                Path("/tmp/custom-target/debug/showcase-gpui.exe"),
+            )
+
+        with mock.patch.dict(os.environ, {"DRAKI_BDD_BIN": "/opt/custom-bin"}, clear=False):
+            self.assertEqual(config.default_binary_path("iced"), Path("/opt/custom-bin"))
+
+        self.assertEqual(parse_key_combo("alt+Left"), (["alt"], "Left"))
+        self.assertEqual(parse_key_combo("cmd+shift+a"), (["cmd", "shift"], "a"))
+        self.assertEqual(parse_key_combo("BackSpace"), ([], "BackSpace"))
+        for empty_combo in ("   ", "", "+++"):
+            with self.assertRaisesRegex(ValueError, "Empty key combo"):
+                parse_key_combo(empty_combo)
+
+        self.assertEqual(button_int_to_name(1), "left")
+        self.assertEqual(button_int_to_name(2), "middle")
+        self.assertEqual(button_int_to_name(3), "right")
+        self.assertEqual(button_int_to_name(9), "other")
+
+        self.assertEqual(resolve_win32_vk("ctrl"), 0x11)
+        self.assertEqual(resolve_win32_vk("BackSpace"), 0x08)
+        self.assertEqual(resolve_win32_vk("Return"), 0x0D)
+        self.assertEqual(resolve_win32_vk("Left"), 0x25)
+        self.assertEqual(resolve_win32_vk("a"), ord("A"))
+        self.assertEqual(resolve_win32_vk("7"), ord("7"))
+        self.assertIsNone(resolve_win32_vk("UnknownKey"))
+
+        # Verify Win32 INPUT struct size matches 40 bytes on 64-bit / 28 bytes on 32-bit Windows.
+        expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        self.assertEqual(ctypes.sizeof(_Win32Input), expected_size)
+
+        self.assertIsInstance(create_platform_backend("linux"), LinuxX11Backend)
+        self.assertIsInstance(create_platform_backend("darwin"), MacOSBackend)
+
+    def test_macos_backend_dispatches_expected_devtools_input_events_and_screenshot(self) -> None:
+        class FakeClient:
+            def __init__(self, *, frame_seq: int = 3, vw: float = 1280.0, vh: float = 820.0) -> None:
+                self.commands: list[dict[str, object]] = []
+                self.frame_seq = frame_seq
+                self.vw = vw
+                self.vh = vh
+                self.frames: list[dict[str, str]] = [
+                    {"png_base64": base64.b64encode(b"\x89PNG-old").decode("ascii")},
+                    {"png_base64": base64.b64encode(b"\x89PNG-latest").decode("ascii")},
+                ]
+
+            def command(self, payload: dict[str, object]) -> dict[str, object]:
+                self.commands.append(payload)
+                return {}
+
+            def nodes(self) -> LiveNodesResponse:
+                return LiveNodesResponse(
+                    frame_seq=self.frame_seq,
+                    viewport_width=self.vw,
+                    viewport_height=self.vh,
+                    nodes=[],
+                )
+
+            def trace(self) -> dict[str, object]:
+                return {"frames": self.frames}
+
+        client = FakeClient()
+        backend = MacOSBackend()
+        win = backend.find_window(pid=42, client=client)  # type: ignore[arg-type]
+        self.assertEqual(win, WindowGeometry(wid="macos-pid:42", x=0, y=0, width=1280, height=820))
+        assert win is not None
+
+        # Boundary checks for find_window.
+        self.assertIsNone(backend.find_window(pid=42, client=None))
+        self.assertIsNone(
+            backend.find_window(pid=42, client=FakeClient(frame_seq=0))  # type: ignore[arg-type]
+        )
+        self.assertIsNone(
+            backend.find_window(pid=42, client=FakeClient(vw=100.0, vh=100.0))  # type: ignore[arg-type]
+        )
+
+        with mock.patch("draki_bdd.platform_backend.time.sleep"):
+            client.commands.clear()
+            backend.click(100.0, 200.0, button=3, win=win, client=client)  # type: ignore[arg-type]
+            self.assertTrue(all(c["type"] == "inject_input" for c in client.commands))
+            click_events = [c["event"] for c in client.commands]
+            self.assertGreaterEqual(len(click_events), 3)
+            self.assertTrue(all(ev["action"] == "mouse_move" for ev in click_events[:-2]))  # type: ignore[index]
+            self.assertEqual(click_events[-3], {"action": "mouse_move", "x": 100.0, "y": 200.0})
+            self.assertEqual(
+                click_events[-2:],
+                [
+                    {"action": "mouse_down", "x": 100.0, "y": 200.0, "button": "right"},
+                    {"action": "mouse_up", "x": 100.0, "y": 200.0, "button": "right"},
+                ],
+            )
+
+            client.commands.clear()
+            backend.drag(10.0, 20.0, 90.0, 120.0, win=win, client=client, steps=3)  # type: ignore[arg-type]
+            drag_events = [c["event"] for c in client.commands]
+            down_idx = drag_events.index(
+                {"action": "mouse_down", "x": 10.0, "y": 20.0, "button": "left"}
+            )
+            up_idx = drag_events.index(
+                {"action": "mouse_up", "x": 90.0, "y": 120.0, "button": "left"}
+            )
+            self.assertGreater(up_idx, down_idx + 1)
+            self.assertEqual(drag_events[up_idx - 1], {"action": "mouse_move", "x": 90.0, "y": 120.0})
+
+            client.commands.clear()
+            backend.scroll(100.0, 200.0, clicks=2, win=win, client=client)  # type: ignore[arg-type]
+            scroll_down = [
+                c["event"] for c in client.commands if c["event"]["action"] == "scroll"  # type: ignore[index]
+            ]
+            self.assertEqual(
+                scroll_down,
+                [
+                    {"action": "scroll", "x": 100.0, "y": 200.0, "delta_x": 0.0, "delta_y": -3.0},
+                    {"action": "scroll", "x": 100.0, "y": 200.0, "delta_x": 0.0, "delta_y": -3.0},
+                ],
+            )
+
+            client.commands.clear()
+            backend.scroll(100.0, 200.0, clicks=-1, win=win, client=client)  # type: ignore[arg-type]
+            scroll_up = [
+                c["event"] for c in client.commands if c["event"]["action"] == "scroll"  # type: ignore[index]
+            ]
+            self.assertEqual(
+                scroll_up,
+                [{"action": "scroll", "x": 100.0, "y": 200.0, "delta_x": 0.0, "delta_y": 3.0}],
+            )
+
+            client.commands.clear()
+            backend.press_key("cmd+a", client=client)  # type: ignore[arg-type]
+            self.assertEqual(
+                client.commands,
+                [
+                    {
+                        "type": "inject_input",
+                        "event": {"action": "key_down", "key": "a", "modifiers": ["cmd"]},
+                    },
+                    {
+                        "type": "inject_input",
+                        "event": {"action": "key_up", "key": "a", "modifiers": ["cmd"]},
+                    },
+                ],
+            )
+
+            client.commands.clear()
+            backend.type_text("ok", client=client)  # type: ignore[arg-type]
+            self.assertEqual(
+                client.commands,
+                [
+                    {"type": "inject_input", "event": {"action": "insert_text", "text": "o"}},
+                    {"type": "inject_input", "event": {"action": "insert_text", "text": "k"}},
+                ],
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "requires an active DevToolsClient"):
+            backend.press_key("cmd+a", client=None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shot = backend.screenshot(Path(tmp) / "fail.png", client=client)  # type: ignore[arg-type]
+            self.assertIsNotNone(shot)
+            assert shot is not None
+            self.assertEqual(shot.read_bytes(), b"\x89PNG-latest")
+            self.assertIsNone(backend.screenshot(Path(tmp) / "none.png", client=None))
+            client.frames = []
+            self.assertIsNone(backend.screenshot(Path(tmp) / "empty.png", client=client))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

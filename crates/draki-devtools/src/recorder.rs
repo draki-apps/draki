@@ -35,9 +35,10 @@ const MAX_LIVE_KEYS: usize = 6;
 const LIVE_NOTIFY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Mouse button associated with pointer press/release events and ripple styling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PointerButton {
+    #[default]
     Left,
     Right,
     Middle,

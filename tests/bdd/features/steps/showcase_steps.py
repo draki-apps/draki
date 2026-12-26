@@ -144,7 +144,7 @@ def step_clear_style_overrides(context) -> None:
 
 @when('I write "{text}" to the system clipboard')
 def step_write_clipboard(context, text: str) -> None:
-    context.app.x11.clipboard_write(text)
+    context.app.platform.clipboard_write(text)
 
 
 @then('the current route should be "{pathname}"')
@@ -341,7 +341,7 @@ def step_assert_clipboard_exact(context, expected: str) -> None:
     deadline = time.monotonic() + 5.0
     last = ""
     while time.monotonic() < deadline:
-        last = context.app.x11.clipboard_read()
+        last = context.app.platform.clipboard_read()
         if last == expected:
             return
         time.sleep(0.1)
@@ -353,7 +353,7 @@ def step_assert_clipboard(context, expected: str) -> None:
     deadline = time.monotonic() + 5.0
     last = ""
     while time.monotonic() < deadline:
-        last = context.app.x11.clipboard_read()
+        last = context.app.platform.clipboard_read()
         if expected in last:
             return
         time.sleep(0.1)
@@ -365,7 +365,7 @@ def step_assert_notification(context, summary: str) -> None:
     deadline = time.monotonic() + 5.0
     last: list[tuple[str, str]] = []
     while time.monotonic() < deadline:
-        last = context.app.x11.notifications()
+        last = context.app.platform.notifications()
         if any(summary in item[0] for item in last):
             return
         time.sleep(0.1)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Draki BDD suites locally (Linux) or inside the draki-bdd:latest Linux Docker container."""
+"""Run Draki BDD suites natively (Linux/macOS/Windows) or inside the Linux Docker container."""
 
 from __future__ import annotations
 
@@ -38,6 +38,47 @@ def run_host_codegen(engine: str) -> None:
     ]
     print(f"[draki-bdd] Codegen ({engine}): {' '.join(cmd)}", flush=True)
     subprocess.run(cmd, cwd=REPO_ROOT, check=True)
+
+
+def run_native(
+    *,
+    engine: str,
+    build: bool,
+    behave_args: list[str],
+) -> int:
+    """Build (optional) and run Behave natively on Linux, macOS, or Windows."""
+    pkg = "showcase-iced" if engine == "iced" else "showcase-gpui"
+    if build:
+        cmd = ["cargo", "build", "-p", pkg]
+        if engine == "iced":
+            cmd += ["--features", "draki-iced-core/devtools"]
+        print(f"[draki-bdd] Building {pkg} natively ({platform.system()})...", flush=True)
+        subprocess.run(cmd, cwd=REPO_ROOT, check=True)
+
+    env = dict(os.environ)
+    env["DRAKI_BDD_ENGINE"] = engine
+    src_path = str(BDD_ROOT / "src")
+    prev_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{prev_py}" if prev_py else src_path
+
+    behave_cmd = [
+        sys.executable,
+        "-m",
+        "behave",
+        f"--tags={engine}",
+        f"--tags=-skip-{engine}",
+        "--tags=-skip",
+        *behave_args,
+    ]
+
+    if platform.system() == "Linux" and not env.get("DISPLAY"):
+        xvfb_wrapper = BDD_ROOT / "docker" / "xvfb-run-bdd.sh"
+        run_cmd = ["bash", str(xvfb_wrapper), *behave_cmd]
+    else:
+        run_cmd = behave_cmd
+
+    print(f"[draki-bdd] Running natively ({platform.system()}): {' '.join(run_cmd)}", flush=True)
+    return subprocess.run(run_cmd, cwd=BDD_ROOT, env=env).returncode
 
 
 def run_in_docker(
@@ -103,30 +144,26 @@ def main() -> int:
     parser.add_argument("--engine", choices=["iced", "gpui"], required=True)
     parser.add_argument("--skip-codegen", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
-    parser.add_argument("--native", action="store_true", help="Run natively on Linux without Docker")
+    parser.add_argument(
+        "--native",
+        action="store_true",
+        help="Run natively on the current OS (Linux, macOS, or Windows) without Docker",
+    )
+    parser.add_argument(
+        "--docker",
+        action="store_true",
+        help="Force execution inside the Linux Docker container",
+    )
     args, behave_args = parser.parse_known_args()
 
     if not args.skip_codegen:
         run_host_codegen(args.engine)
 
-    if args.native and platform.system() == "Linux":
-        pkg = "showcase-iced" if args.engine == "iced" else "showcase-gpui"
-        if not args.skip_build:
-            cmd = ["cargo", "build", "-p", pkg]
-            if args.engine == "iced":
-                cmd += ["--features", "draki-iced-core/devtools"]
-            subprocess.run(cmd, cwd=REPO_ROOT, check=True)
-        env = dict(os.environ)
-        env["DRAKI_BDD_ENGINE"] = args.engine
-        env["PYTHONPATH"] = str(BDD_ROOT / "src")
-        cmd = [
-            "behave",
-            f"--tags={args.engine}",
-            f"--tags=-skip-{args.engine}",
-            "--tags=-skip",
-            *behave_args,
-        ]
-        return subprocess.run(cmd, cwd=BDD_ROOT, env=env).returncode
+    is_ci = os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+    use_native = args.native or (not args.docker and (is_ci or platform.system() == "Windows"))
+
+    if use_native:
+        return run_native(engine=args.engine, build=not args.skip_build, behave_args=behave_args)
 
     return run_in_docker(engine=args.engine, build=not args.skip_build, behave_args=behave_args)
 

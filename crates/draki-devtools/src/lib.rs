@@ -2,6 +2,7 @@
 
 pub mod compositor;
 pub mod hub;
+pub mod macos_input;
 pub mod protocol;
 pub mod recorder;
 pub mod server;
@@ -12,13 +13,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use compositor::{
-    VideoFormat, composite_pointer_overlay, decode_png_to_rgba, encode_rgba_to_png,
-    export_video_with_ffmpeg, is_ffmpeg_available,
+    VideoFormat, composite_pointer_overlay, decode_png_to_rgba, downsample_rgba,
+    encode_rgba_to_png, export_video_with_ffmpeg, is_ffmpeg_available,
 };
 pub use hub::{COMMAND_CHANNEL_CAPACITY, DevToolsHub, MAX_ACTION_LOG_ENTRIES};
 pub use protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsSnapshot, LiveNodeBounds, LiveNodesSnapshot,
-    PerfSummary, RouterSnapshot, StyleOverride, ThemeSnapshot, parse_hex_rgba,
+    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, LiveNodeBounds,
+    LiveNodesSnapshot, PerfSummary, RouterSnapshot, StyleOverride, ThemeSnapshot, parse_hex_rgba,
 };
 pub use recorder::{
     ClickRipple, DrakiTraceBundle, EnvRecordSettings, KEY_BADGE_LIFETIME_MS, KeyBadge,

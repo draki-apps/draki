@@ -6,7 +6,8 @@ use std::io;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use draki_devtools::{
-    DevToolsCommand, DevToolsHub, DevToolsSession, LiveNodeBounds, parse_hex_rgba,
+    DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession, LiveNodeBounds,
+    parse_hex_rgba,
 };
 use draki_runtime::{Location, RouterMessage, ThemeMessage};
 use gpui::{
@@ -398,6 +399,12 @@ impl GpuiDevTools {
         self.capturer.sync();
     }
 
+    /// Captures a zero-permission GPU framebuffer frame directly from GPUI's Metal/D3D11 scene
+    /// when `devtools-capture` is enabled on macOS/Windows and recording is active.
+    pub fn capture_gpu_frame_if_due(&self, window: &Window) -> bool {
+        self.capturer.capture_window_frame_if_due(window)
+    }
+
     /// Returns the shared [`DevToolsHub`] used by both Web DevTools and the native GPUI Inspector.
     #[inline]
     pub fn hub(&self) -> &Arc<DevToolsHub> {
@@ -686,10 +693,11 @@ impl Element for TrackedBoundsElement {
 }
 
 /// Translated action dispatched by a generated GPUI `App` in response to a [`DevToolsCommand`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GpuiDevToolsAction {
     Router(RouterMessage),
     Theme(ThemeMessage),
+    Input(DevToolsInputEvent),
     Refresh,
 }
 
@@ -714,6 +722,7 @@ pub fn map_command(cmd: DevToolsCommand) -> GpuiDevToolsAction {
             "toggle" => GpuiDevToolsAction::Theme(ThemeMessage::Toggle),
             _ => GpuiDevToolsAction::Refresh,
         },
+        DevToolsCommand::InjectInput { event } => GpuiDevToolsAction::Input(event),
         DevToolsCommand::SetStyleOverride { .. }
         | DevToolsCommand::ClearStyleOverride { .. }
         | DevToolsCommand::SelectElement { .. }

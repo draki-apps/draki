@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use draki_devtools::{DevToolsHub, LivePointerTrailState, PointerButton};
+use draki_devtools::{DevToolsHub, DevToolsInputEvent, LivePointerTrailState, PointerButton};
 use iced::widget::canvas;
 
 const SCROLL_LINE_PIXELS: f32 = 24.0;
@@ -532,9 +532,74 @@ pub fn capture_frame_task<M: Send + 'static>(
     }
 }
 
-/// Encodes and appends an [`iced::window::Screenshot`] RGBA framebuffer into `hub`.
+/// Encodes and appends an [`iced::window::Screenshot`] RGBA framebuffer into `hub`,
+/// downsampling HiDPI captures to logical viewport dimensions so recorded pointer coordinates
+/// align 1:1 with video pixels across Retina macOS and scaled Windows displays.
 pub fn record_screenshot(shot: &iced::window::Screenshot, hub: &DevToolsHub) {
+    if shot.scale_factor.is_finite() && shot.scale_factor > 1.01 {
+        let dst_w = ((shot.size.width as f32) / shot.scale_factor)
+            .round()
+            .max(1.0) as u32;
+        let dst_h = ((shot.size.height as f32) / shot.scale_factor)
+            .round()
+            .max(1.0) as u32;
+        if let Ok(scaled) = draki_devtools::downsample_rgba(
+            shot.size.width,
+            shot.size.height,
+            &shot.rgba,
+            dst_w,
+            dst_h,
+        ) {
+            hub.record_frame_rgba(dst_w, dst_h, &scaled);
+            return;
+        }
+    }
     hub.record_frame_rgba(shot.size.width, shot.size.height, &shot.rgba);
+}
+
+/// Dispatches a synthetic [`DevToolsInputEvent`] to our own application window on macOS using
+/// sanctioned in-process AppKit `NSView` delivery (zero Accessibility TCC required).
+/// No-op on Linux and Windows where the external OS input backend drives native events.
+#[cfg(target_os = "macos")]
+pub fn inject_input_task<M: Send + 'static>(
+    primary_window: Option<iced::window::Id>,
+    event: DevToolsInputEvent,
+    map_noop: fn() -> M,
+) -> iced::Task<M> {
+    let run_on = move |id: iced::window::Id| {
+        let ev = event.clone();
+        iced::window::run(id, move |win| {
+            if let Ok(handle) = win.window_handle()
+                && let raw_window_handle::RawWindowHandle::AppKit(appkit) = handle.as_raw()
+            {
+                // SAFETY: `appkit.ns_view` is our own live NSView returned by winit on the main thread.
+                unsafe {
+                    draki_devtools::macos_input::dispatch_input_to_ns_view_async(
+                        appkit.ns_view.as_ptr(),
+                        ev,
+                    );
+                }
+            }
+        })
+        .map(move |()| map_noop())
+    };
+    match primary_window {
+        Some(id) => run_on(id),
+        None => iced::window::oldest().then(move |opt| match opt {
+            Some(id) => run_on(id),
+            None => iced::Task::none(),
+        }),
+    }
+}
+
+/// No-op input injector on non-macOS targets (Linux uses X11 xdotool; Windows uses Win32 SendInput).
+#[cfg(not(target_os = "macos"))]
+pub fn inject_input_task<M: Send + 'static>(
+    _primary_window: Option<iced::window::Id>,
+    _event: DevToolsInputEvent,
+    _map_noop: fn() -> M,
+) -> iced::Task<M> {
+    iced::Task::none()
 }
 
 /// Returns `true` when enough time has elapsed since `last_capture` to capture the next frame at
@@ -1048,23 +1113,79 @@ mod tests {
                 rgba.extend_from_slice(&[(x * 60) as u8, (y * 80) as u8, 0xab, 0xff]);
             }
         }
-        let shot = iced::window::Screenshot::new(rgba.clone(), iced::Size::new(width, height), 2.0);
-        record_screenshot(&shot, &hub);
+        let shot_1x =
+            iced::window::Screenshot::new(rgba.clone(), iced::Size::new(width, height), 1.0);
+        record_screenshot(&shot_1x, &hub);
+
+        // Patterned 8x6 HiDPI 2x screenshot so decoded 4x3 pixels verify actual 2x2 downsampling.
+        let mut retina_rgba = vec![0u8; (8 * 6 * 4) as usize];
+        let mut expected_retina = Vec::with_capacity((4 * 3 * 4) as usize);
+        for ly in 0..3u32 {
+            for lx in 0..4u32 {
+                let r_base = (lx * 40) as u8;
+                let g_base = (ly * 60) as u8;
+                expected_retina.extend_from_slice(&[r_base + 2, g_base + 4, 100, 255]);
+                let sub = [
+                    (0, 0, [r_base, g_base, 100, 255]),
+                    (1, 0, [r_base + 4, g_base, 100, 255]),
+                    (0, 1, [r_base, g_base + 8, 100, 255]),
+                    (1, 1, [r_base + 4, g_base + 8, 100, 255]),
+                ];
+                for (ox, oy, px) in sub {
+                    let idx = (((ly * 2 + oy) * 8 + (lx * 2 + ox)) * 4) as usize;
+                    retina_rgba[idx..idx + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        let shot_2x = iced::window::Screenshot::new(retina_rgba, iced::Size::new(8, 6), 2.0);
+        record_screenshot(&shot_2x, &hub);
+
+        // Non-finite scale_factor bypasses downsampling; tiny 1x1@2x clamps target to 1x1.
+        let shot_nan =
+            iced::window::Screenshot::new(rgba.clone(), iced::Size::new(width, height), f32::NAN);
+        record_screenshot(&shot_nan, &hub);
+
+        let shot_tiny = iced::window::Screenshot::new(
+            vec![10, 20, 30, 255],
+            iced::Size::new(1, 1),
+            2.0,
+        );
+        record_screenshot(&shot_tiny, &hub);
+
+        // Undersized buffer with 2x scale fails cleanly without pushing a corrupt frame.
+        let shot_bad = iced::window::Screenshot::new(vec![0u8; 4], iced::Size::new(8, 6), 2.0);
+        record_screenshot(&shot_bad, &hub);
 
         let bundle = hub.stop_recording();
-        assert_eq!(bundle.frames.len(), 1);
-        let frame = &bundle.frames[0];
-        assert_eq!(frame.width, width);
-        assert_eq!(frame.height, height);
-        assert_eq!(frame.seq, 1);
+        // Stopped recorder ignores subsequent screenshots.
+        record_screenshot(&shot_1x, &hub);
+        assert_eq!(hub.recorder_status().frame_count, 4);
+        assert_eq!(bundle.frames.len(), 4);
 
+        let frame = &bundle.frames[0];
+        assert_eq!((frame.width, frame.height, frame.seq), (width, height, 1));
         let png_bytes = decode_standard_base64(&frame.png_base64);
         assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
-        let (dw, dh, decoded_rgba) = decode_png_to_rgba(&png_bytes).expect("valid png");
+        let (dw, dh, decoded_rgba) = decode_png_to_rgba(&png_bytes).expect("valid 1x png");
         assert_eq!((dw, dh), (width, height));
         assert_eq!(decoded_rgba, rgba);
 
-        // Verify capture_frame_task produces active task units for both Some(id) and None.
+        let retina_frame = &bundle.frames[1];
+        assert_eq!((retina_frame.width, retina_frame.height, retina_frame.seq), (4, 3, 2));
+        let retina_png = decode_standard_base64(&retina_frame.png_base64);
+        assert_eq!(&retina_png[..8], b"\x89PNG\r\n\x1a\n");
+        let (rw, rh, decoded_retina) = decode_png_to_rgba(&retina_png).expect("valid 2x png");
+        assert_eq!((rw, rh), (4, 3));
+        assert_eq!(decoded_retina, expected_retina);
+
+        assert_eq!((bundle.frames[2].width, bundle.frames[2].height), (width, height));
+        let tiny_png = decode_standard_base64(&bundle.frames[3].png_base64);
+        assert_eq!(
+            decode_png_to_rgba(&tiny_png).expect("valid 1x1 png"),
+            (1, 1, vec![10, 20, 30, 255])
+        );
+
+        // Verify capture_frame_task and inject_input_task build cleanly for both Some(id) and None.
         let task_some: iced::Task<iced::window::Screenshot> =
             capture_frame_task(Some(iced::window::Id::unique()), |s| s);
         let task_none: iced::Task<iced::window::Screenshot> = capture_frame_task(None, |s| s);
@@ -1076,5 +1197,16 @@ mod tests {
             task_none.units() >= 1,
             "capture_frame_task(None) should produce an active oldest()-fallback task unit"
         );
+
+        let inject_task = inject_input_task(
+            Some(iced::window::Id::unique()),
+            DevToolsInputEvent::MouseMove { x: 10.0, y: 20.0 },
+            || (),
+        );
+        if cfg!(target_os = "macos") {
+            assert!(inject_task.units() >= 1);
+        } else {
+            assert_eq!(inject_task.units(), 0);
+        }
     }
 }

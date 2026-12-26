@@ -9,6 +9,7 @@ default = ["motion"]
 inspector = ["gpui/inspector", "gpui-component/inspector"]
 motion = ["dep:draki-motion"]
 chart = ["dep:draki-chart"]
+devtools-capture = ["gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
 draki-chart = { path = "../draki-chart", optional = true }
