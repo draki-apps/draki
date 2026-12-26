@@ -1,5 +1,11 @@
 import type { IrChild, IrExpr, IrNode, IrValue, LocalStateDecl } from "./types.ts";
 
+/** Canonical rendering engines supported by Draki. */
+export type DrakiEngine = "iced" | "gpui" | "tui" | "web";
+
+/** Ordered list of all official Draki rendering engines. */
+export const ALL_DRAKI_ENGINES: readonly DrakiEngine[] = ["iced", "gpui", "tui", "web"];
+
 /**
  * Engine-provided emit facade passed to compiler plugin node emitters.
  * Allows external plugins to emit target-engine code without embedding into
@@ -56,8 +62,27 @@ export interface CompilerPluginInitOptions {
  */
 export interface CompilerPlugin {
   readonly name: string;
-  /** Per-engine node emitters keyed by target engine name (e.g. `"iced"`, `"gpui"`). */
+  /**
+   * Optional explicit list of engines supported by this plugin (e.g. `["iced", "gpui", "web"]`).
+   * When omitted, engine compatibility is inferred from `emitters` keys (or unrestricted if empty).
+   */
+  readonly supportedEngines?: readonly string[];
+  /** Per-engine node emitters keyed by target engine name (e.g. `"iced"`, `"gpui"`, `"web"`). */
   readonly emitters?: Readonly<Record<string, EngineNodeEmitter>>;
+}
+
+/** Returns `true` when `plugin` declares compatibility with `engine`. */
+export function pluginSupportsEngine(
+  plugin: Pick<CompilerPlugin, "supportedEngines" | "emitters">,
+  engine: string,
+): boolean {
+  if (plugin.supportedEngines && plugin.supportedEngines.length > 0) {
+    return plugin.supportedEngines.includes(engine);
+  }
+  if (plugin.emitters) {
+    return Object.prototype.hasOwnProperty.call(plugin.emitters, engine);
+  }
+  return true;
 }
 
 /** Module contract exported by a package declaring `"draki": { "compilerPlugin": "..." }`. */
@@ -134,6 +159,7 @@ export function resolvePluginNodeEmitter(
   helpers: EngineEmitHelpers,
 ): string | undefined {
   for (const plugin of getSlot().plugins.values()) {
+    if (!pluginSupportsEngine(plugin, engine)) continue;
     const emitter = plugin.emitters?.[engine];
     if (!emitter) continue;
     const emitted = emitter(node, helpers);

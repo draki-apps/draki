@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { compile } from "tailwindcss";
 import {
+  ALL_DRAKI_ENGINES,
   StaticEvalError,
   setActiveStylePlugin,
   type CompiledStyleRule,
@@ -137,6 +138,7 @@ export async function createStylePlugin(
 
   return {
     name: "@draki/tailwind",
+    supportedEngines: ALL_DRAKI_ENGINES,
     resolveTokens(tokens: readonly string[]): ResolvedClassStyles {
       const uniqueTokens: string[] = [];
       const seen = new Set<string>();

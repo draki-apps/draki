@@ -11,6 +11,7 @@
     "./types": "./src/mdx.d.ts"
   },
   "draki": {
+    "engines": ["iced", "gpui", "tui", "web"],
     "crates": {}
   },
   "dependencies": {

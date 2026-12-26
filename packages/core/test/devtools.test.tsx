@@ -21,15 +21,22 @@ import {
   Table,
   Text,
   assignDebugNodeIds,
+  clearCompilerPluginCache,
   collectDevToolsManifest,
   createStateProxy,
   localLottie,
+  pluginSupportsEngine,
+  prepareCompilerPluginsForProject,
+  resolvePluginNodeEmitter,
   runWithEvalContext,
   setActiveStylePlugin,
   useUiState,
   validateAndLowerNode,
+  withCompilerPlugins,
   type AppIrTree,
+  type CompilerPlugin,
   type DrakiChild,
+  type EngineEmitHelpers,
 } from "../src/index.ts";
 import { jsxDEV } from "../src/jsx-dev-runtime.ts";
 import { clearRegisteredLotties } from "../src/lottie/bake.ts";
@@ -1094,6 +1101,92 @@ export default defineConfig({
       };
       assert.equal(enabledOut.devtools, true);
       assert.deepEqual(enabledOut.rootComponentStack, ["DemoPage"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("runner parses engine=web and plugin metadata validates supportedEngines", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "draki-web-engine-meta-"));
+    try {
+      const webCfg = join(dir, "web.json");
+      await writeFile(webCfg, JSON.stringify({ engine: "web" }), "utf8");
+      const parsed = await parseDrakiJson(webCfg);
+      assert.equal(parsed.engine, "web");
+
+      const webAndIcedPlugin: CompilerPlugin = {
+        name: "@acme/draki-custom",
+        supportedEngines: ["iced", "web"],
+        emitters: {
+          iced: () => "iced_widget()",
+          web: () => "web_widget()",
+          gpui: () => "should_not_run()",
+        },
+      };
+      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "web"), true);
+      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "iced"), true);
+      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "gpui"), false);
+      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "tui"), false);
+
+      // Emitters-inferred and unrestricted fallback branches
+      assert.equal(pluginSupportsEngine({ emitters: { web: () => "" } }, "web"), true);
+      assert.equal(pluginSupportsEngine({ emitters: { web: () => "" } }, "gpui"), false);
+      assert.equal(pluginSupportsEngine({}, "web"), true);
+
+      const dummyNode = { tag: "CustomWidget", props: {}, children: [] } as never;
+      const dummyHelpers = { engine: "web" } as EngineEmitHelpers;
+      withCompilerPlugins([webAndIcedPlugin], () => {
+        assert.equal(resolvePluginNodeEmitter("web", dummyNode, dummyHelpers), "web_widget()");
+        assert.equal(resolvePluginNodeEmitter("gpui", dummyNode, dummyHelpers), undefined);
+      });
+
+      // Loader enforces manifest & plugin engine compatibility: skips implicit, rejects explicit
+      const pluginDir = join(dir, "node_modules", "@acme", "draki-gpui-only");
+      await mkdir(pluginDir, { recursive: true });
+      await writeFile(
+        join(pluginDir, "package.json"),
+        JSON.stringify({
+          name: "@acme/draki-gpui-only",
+          draki: {
+            engines: ["gpui"],
+            compilerPlugin: "./index.mjs",
+          },
+        }),
+        "utf8",
+      );
+      await writeFile(
+        join(pluginDir, "index.mjs"),
+        `export function createCompilerPlugin() { return { name: "@acme/draki-gpui-only", emitters: { gpui: () => "gpui()" } }; }\n`,
+        "utf8",
+      );
+      await writeFile(
+        join(dir, "package.json"),
+        JSON.stringify({
+          name: "web-project",
+          dependencies: { "@acme/draki-gpui-only": "0.1.0" },
+        }),
+        "utf8",
+      );
+
+      clearCompilerPluginCache();
+      const implicitLoaded = await prepareCompilerPluginsForProject(dir, { engines: ["web"] });
+      assert.equal(implicitLoaded.length, 0);
+
+      await assert.rejects(
+        () =>
+          prepareCompilerPluginsForProject(dir, {
+            engines: ["web"],
+            plugins: ["@acme/draki-gpui-only"],
+          }),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          err.message.includes('does not support engine "web"'),
+      );
+
+      const gpuiLoaded = await prepareCompilerPluginsForProject(dir, { engines: ["gpui"] });
+      assert.equal(gpuiLoaded.length, 1);
+      assert.equal(gpuiLoaded[0]?.name, "@acme/draki-gpui-only");
+      clearCompilerPluginCache();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

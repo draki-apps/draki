@@ -353,8 +353,10 @@ export {
   type TransformedNodeStyles,
 } from "./style/index.ts";
 export {
+  ALL_DRAKI_ENGINES,
   clearCompilerPlugins,
   getCompilerPlugins,
+  pluginSupportsEngine,
   registerCompilerPlugin,
   resolvePluginNodeEmitter,
   unregisterCompilerPlugin,
@@ -362,6 +364,7 @@ export {
   type CompilerPlugin,
   type CompilerPluginInitOptions,
   type CompilerPluginModule,
+  type DrakiEngine,
   type EngineEmitHelpers,
   type EngineNodeEmitter,
 } from "./plugin.ts";

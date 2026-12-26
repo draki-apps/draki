@@ -11,7 +11,7 @@ use draki_runtime::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Supported native rendering engines for Draki applications.
+/// Supported rendering engines for Draki applications.
 #[derive(
     Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ValueEnum,
 )]
@@ -21,12 +21,13 @@ pub enum Engine {
     Iced,
     Gpui,
     Tui,
+    Web,
 }
 
 impl Engine {
     /// Returns all supported engines in display order.
     pub const fn all() -> &'static [Self] {
-        &[Self::Iced, Self::Gpui, Self::Tui]
+        &[Self::Iced, Self::Gpui, Self::Tui, Self::Web]
     }
 
     /// Converts to the runtime [`EngineKind`].
@@ -35,6 +36,7 @@ impl Engine {
             Self::Iced => EngineKind::Iced,
             Self::Gpui => EngineKind::Gpui,
             Self::Tui => EngineKind::Tui,
+            Self::Web => EngineKind::Web,
         }
     }
 
@@ -106,6 +108,7 @@ impl From<EngineKind> for Engine {
             EngineKind::Iced => Self::Iced,
             EngineKind::Gpui => Self::Gpui,
             EngineKind::Tui => Self::Tui,
+            EngineKind::Web => Self::Web,
         }
     }
 }
@@ -422,7 +425,10 @@ mod tests {
 
     #[test]
     fn engine_helpers_and_capabilities_match_explicit_contract() {
-        assert_eq!(Engine::all(), &[Engine::Iced, Engine::Gpui, Engine::Tui]);
+        assert_eq!(
+            Engine::all(),
+            &[Engine::Iced, Engine::Gpui, Engine::Tui, Engine::Web]
+        );
 
         assert_eq!(Engine::Iced.as_str(), "iced");
         assert_eq!(Engine::Iced.to_string(), "iced");
@@ -448,6 +454,22 @@ mod tests {
         );
         assert!(!Engine::Tui.supports_target(TargetPlatform::Wasm));
         assert!(Engine::Tui.supported_bundles(TargetPlatform::Wasm).is_empty());
+
+        assert_eq!(Engine::Web.as_str(), "web");
+        assert_eq!(Engine::Web.to_string(), "web");
+        assert_eq!(Engine::Web.package_name(), "@draki/web-core");
+        assert_eq!(Engine::Web.companion_crate(), "draki-web-core");
+        assert_eq!(Engine::Web.supported_targets(), &[TargetPlatform::Wasm]);
+        assert!(Engine::Web.supports_target(TargetPlatform::Wasm));
+        assert!(!Engine::Web.supports_target(TargetPlatform::Macos));
+        assert_eq!(
+            Engine::Web.supported_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
+        assert_eq!(
+            Engine::Web.default_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
 
         for engine in [Engine::Iced, Engine::Gpui] {
             assert_eq!(

@@ -48,6 +48,8 @@ export interface StyleResolveContext {
 /** Pluggable compile-time style compiler (e.g. `@draki/tailwind`). */
 export interface StylePlugin {
   readonly name: string;
+  /** Optional explicit list of engines supported by this style plugin. */
+  readonly supportedEngines?: readonly string[];
   resolveTokens(tokens: readonly string[], ctx?: StyleResolveContext): ResolvedClassStyles;
 }
 

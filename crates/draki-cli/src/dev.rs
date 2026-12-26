@@ -238,6 +238,16 @@ pub fn format_debug_banner(
                 );
             }
         }
+        Engine::Web => {
+            out.push_str(
+                "  • Web Runtime:     DOM / WASM (`draki bundle --target wasm` for static web bundle)\n",
+            );
+            if iced_debug || time_travel {
+                out.push_str(
+                    "  • Note:            --iced-debug / --time-travel only apply to Iced and were ignored\n",
+                );
+            }
+        }
     }
 
     out
@@ -1184,13 +1194,15 @@ mod tests {
                 "--cfg",
                 "iced",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
                 "--check-cfg",
                 "cfg(tui)",
+                "--check-cfg",
+                "cfg(web)",
             ]
         );
 
@@ -1220,13 +1232,46 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
                 "--check-cfg",
                 "cfg(tui)",
+                "--check-cfg",
+                "cfg(web)",
+            ]
+        );
+
+        let web_env = build_dev_cargo_env(
+            Engine::Web,
+            9333,
+            &RecordEnvConfig::default(),
+            &AmbientRustflags {
+                encoded: Some(gpui_env[2].1.clone()),
+                rustflags: None,
+            },
+        );
+        assert_eq!(
+            web_env[2].1.split('\x1f').collect::<Vec<_>>(),
+            vec![
+                "-D",
+                "warnings",
+                "--cfg",
+                "engine=\"web\"",
+                "--cfg",
+                "web",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+                "--check-cfg",
+                "cfg(tui)",
+                "--check-cfg",
+                "cfg(web)",
             ]
         );
     }

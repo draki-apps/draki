@@ -8,6 +8,7 @@
   },
   "draki": {
     "engine": "tui",
+    "targets": ["macos", "linux", "windows"],
     "crates": {
       "draki-tui-core": "0.1"
     }

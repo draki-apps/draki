@@ -6,6 +6,7 @@
     ".": "./src/index.ts"
   },
   "draki": {
+    "engines": ["iced", "gpui", "tui", "web"],
     "crates": {
       "draki-motion": "0.1"
     },
@@ -18,6 +19,12 @@
       },
       "gpui": {
         "draki-gpui-core": {
+          "version": "0.1",
+          "features": ["motion"]
+        }
+      },
+      "web": {
+        "draki-web-core": {
           "version": "0.1",
           "features": ["motion"]
         }

@@ -26,8 +26,8 @@ pub use lifecycle::{
 };
 pub use plugin::{
     AppCommand, BootContext, DrakiPlugin, DummySystemEventListener, PRIMARY_WINDOW_LABEL,
-    PluginBundleMetadata, PluginError, PluginEvent, SystemEvent, SystemEventListener,
-    WindowCommand, WindowHandleRef, WindowOpenOptions,
+    PluginBundleMetadata, PluginError, PluginEvent, PluginMetadata, SystemEvent,
+    SystemEventListener, WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
 pub use router::{
     DEFAULT_MAX_REDIRECT_HOPS, DrakiRoute, GuardDecision, Location, NavigationResult, RouteEvent,
@@ -37,7 +37,8 @@ pub use shortcut::{
     KeyCode, Shortcut, ShortcutBinding, ShortcutKeyEvent, ShortcutModifiers, ShortcutParseError,
 };
 pub use target::{
-    ALL_TARGETS, BundleFormat, CARGO_ENCODED_RUSTFLAGS_SEP, DESKTOP_TARGETS, EngineCapabilities,
-    EngineKind, TargetPlatform,
+    ALL_ENGINES, ALL_TARGETS, BundleFormat, CARGO_ENCODED_RUSTFLAGS_SEP, DESKTOP_ENGINES,
+    DESKTOP_TARGETS, EngineCapabilities, EngineKind, GUI_ENGINES, NATIVE_GUI_ENGINES,
+    TargetPlatform, WASM_TARGETS,
 };
 pub use theme::{ThemeContext, ThemeMessage, ThemeMode, ThemePreference};

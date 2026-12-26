@@ -85,6 +85,7 @@ fn render_cargo_toml(pkg_name: &str, engine: Engine) -> String {
             "gpui = \"=0.3.0\"\ngpui-component = \"1.1\"\ndraki-gpui-core = \"0.1\""
         }
         Engine::Tui => "draki-tui-core = \"0.1\"",
+        Engine::Web => "draki-web-core = \"0.1\"",
     };
 
     format!(
@@ -195,6 +196,16 @@ pub fn main() {
 use generated::App;
 
 pub fn main() -> Result<(), draki_tui_core::TuiError> {
+    App::run()
+}
+"#
+        }
+        Engine::Web => {
+            r#"mod generated;
+
+use generated::App;
+
+pub fn main() -> Result<(), draki_web_core::WebError> {
     App::run()
 }
 "#
@@ -363,6 +374,32 @@ mod tests {
         assert_eq!(pkg_doc["scripts"]["dev"].as_str(), Some("draki dev"));
 
         let main_rs = fs::read_to_string(dir.0.join("src/main.rs")).unwrap();
+        assert!(main_rs.contains("App::run()"));
+    }
+
+    #[test]
+    fn init_scaffolds_web_project_without_build_rs() {
+        let dir = TempDir::new("web");
+        let name = init_project(&dir.0, Engine::Web, Some("my-web-app"))
+            .expect("init web should succeed");
+        assert_eq!(name, "my-web-app");
+        assert!(!dir.0.join("build.rs").exists());
+
+        let cfg = DrakiConfig::load(&dir.0.join("draki.json")).unwrap();
+        assert_eq!(cfg.engine, Engine::Web);
+
+        let cargo_doc: toml::Value =
+            toml::from_str(&fs::read_to_string(dir.0.join("Cargo.toml")).unwrap())
+                .expect("valid Cargo.toml");
+        assert!(cargo_doc["dependencies"].get("draki-web-core").is_some());
+
+        let pkg_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.0.join("package.json")).unwrap())
+                .expect("valid package.json");
+        assert!(pkg_doc["dependencies"].get("@draki/web-core").is_some());
+
+        let main_rs = fs::read_to_string(dir.0.join("src/main.rs")).unwrap();
+        assert!(main_rs.contains("draki_web_core::WebError"));
         assert!(main_rs.contains("App::run()"));
     }
 

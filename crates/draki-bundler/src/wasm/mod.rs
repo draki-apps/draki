@@ -184,6 +184,47 @@ fn render_index_html(options: &BundleOptions, module_stem: &str, uses_bindgen_js
             .as_deref()
             .unwrap_or("#0a0a0a"),
     );
+    let boot_script = if uses_bindgen_js {
+        format!("import init from './{module_stem}.js';\n      await init();")
+    } else {
+        format!(
+            "const resp = await fetch('./{module_stem}.wasm');\n      const bytes = await resp.arrayBuffer();\n      const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});\n      if (typeof instance.exports._start === 'function') {{ instance.exports._start(); }}"
+        )
+    };
+
+    if let Some(raw_mount_id) = options
+        .config
+        .wasm
+        .mount_id
+        .as_deref()
+        .filter(|id| is_safe_canvas_id(id))
+    {
+        let mount_id = html_escape(raw_mount_id);
+        return format!(
+            "<!doctype html>\n\
+             <html lang=\"en\">\n\
+               <head>\n\
+                 <meta charset=\"utf-8\" />\n\
+                 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n\
+                 <meta name=\"theme-color\" content=\"{theme_color}\" />\n\
+                 <title>{title}</title>\n\
+                 <link rel=\"manifest\" href=\"./manifest.json\" />\n\
+                 <link rel=\"icon\" type=\"image/png\" href=\"./icon-192.png\" />\n\
+                 <style>\n\
+                   html, body {{ margin: 0; padding: 0; width: 100%; min-height: 100%; background: {bg_color}; font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }}\n\
+                   #{mount_id} {{ width: 100%; min-height: 100vh; }}\n\
+                 </style>\n\
+               </head>\n\
+               <body>\n\
+                 <div id=\"{mount_id}\"></div>\n\
+                 <script type=\"module\">\n\
+                   {boot_script}\n\
+                 </script>\n\
+               </body>\n\
+             </html>\n"
+        );
+    }
+
     let raw_canvas_id = options
         .config
         .wasm
@@ -192,14 +233,6 @@ fn render_index_html(options: &BundleOptions, module_stem: &str, uses_bindgen_js
         .filter(|id| is_safe_canvas_id(id))
         .unwrap_or("draki-canvas");
     let canvas_id = html_escape(raw_canvas_id);
-
-    let boot_script = if uses_bindgen_js {
-        format!("import init from './{module_stem}.js';\n      await init();")
-    } else {
-        format!(
-            "const resp = await fetch('./{module_stem}.wasm');\n      const bytes = await resp.arrayBuffer();\n      const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});\n      if (typeof instance.exports._start === 'function') {{ instance.exports._start(); }}"
-        )
-    };
 
     format!(
         "<!doctype html>\n\

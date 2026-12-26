@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  pluginSupportsEngine,
   registerCompilerPlugin,
   type CompilerPlugin,
   type CompilerPluginModule,
@@ -17,8 +18,25 @@ interface PackageJsonShape {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   draki?: {
+    engine?: string;
+    engines?: string[];
     compilerPlugin?: string | boolean;
   };
+}
+
+function collectManifestEngines(draki: PackageJsonShape["draki"]): string[] {
+  const allowed: string[] = [];
+  if (typeof draki?.engine === "string" && draki.engine.trim().length > 0) {
+    allowed.push(draki.engine.trim());
+  }
+  if (Array.isArray(draki?.engines)) {
+    for (const e of draki.engines) {
+      if (typeof e === "string" && e.trim().length > 0 && !allowed.includes(e.trim())) {
+        allowed.push(e.trim());
+      }
+    }
+  }
+  return allowed;
 }
 
 function extractPluginEntry(pkg: PackageJsonShape, field: string | boolean): string {
@@ -89,6 +107,8 @@ export function clearCompilerPluginCache(): void {
 export interface PrepareCompilerPluginsOptions {
   /** Optional explicit plugin names configured in `draki.json`. */
   plugins?: readonly string[];
+  /** Active target engine name(s) used to validate plugin engine compatibility. */
+  engines?: readonly string[];
 }
 
 /**
@@ -102,7 +122,8 @@ export async function prepareCompilerPluginsForProject(
 ): Promise<CompilerPlugin[]> {
   const absProjectDir = resolve(projectDir);
   const explicitKey = options.plugins ? [...options.plugins].sort().join(",") : "";
-  const cacheKey = `${absProjectDir}::${explicitKey}`;
+  const enginesKey = options.engines ? [...options.engines].sort().join(",") : "";
+  const cacheKey = `${absProjectDir}::${explicitKey}::${enginesKey}`;
 
   if (COMPILER_PLUGIN_CACHE.has(cacheKey)) {
     const cached = COMPILER_PLUGIN_CACHE.get(cacheKey)!;
@@ -116,18 +137,34 @@ export async function prepareCompilerPluginsForProject(
     ...Object.keys(projectPkg?.devDependencies ?? {}),
   ]);
 
+  const explicitSet = new Set<string>();
   for (const name of options.plugins ?? []) {
     const trimmed = name.trim();
     if (trimmed.length > 0 && isDrakiPackageName(trimmed)) {
       depNames.add(trimmed);
+      explicitSet.add(trimmed);
     }
   }
 
+  const targetEngines = options.engines?.filter((e) => e.trim().length > 0) ?? [];
   const loaded: CompilerPlugin[] = [];
   for (const name of depNames) {
     if (!isDrakiPackageName(name)) continue;
     const found = await resolveInstalledPackageDir(name, absProjectDir);
     if (!found?.pkg.draki?.compilerPlugin) continue;
+
+    const manifestEngines = collectManifestEngines(found.pkg.draki);
+    if (manifestEngines.length > 0 && targetEngines.length > 0) {
+      const unsupported = targetEngines.find((e) => !manifestEngines.includes(e));
+      if (unsupported) {
+        if (explicitSet.has(name)) {
+          throw new StaticEvalError(
+            `Compiler plugin "${name}" does not support engine "${unsupported}" (supported: ${manifestEngines.join(", ")}).`,
+          );
+        }
+        continue;
+      }
+    }
 
     const relEntry = extractPluginEntry(found.pkg, found.pkg.draki.compilerPlugin);
     const entryPath = resolve(found.dir, relEntry);
@@ -138,6 +175,21 @@ export async function prepareCompilerPluginsForProject(
       );
     }
     const plugin = await mod.createCompilerPlugin({ projectDir: absProjectDir });
+    if (targetEngines.length > 0) {
+      const unsupported = targetEngines.find((e) => !pluginSupportsEngine(plugin, e));
+      if (unsupported) {
+        if (explicitSet.has(name)) {
+          const supported =
+            plugin.supportedEngines && plugin.supportedEngines.length > 0
+              ? plugin.supportedEngines
+              : Object.keys(plugin.emitters ?? {});
+          throw new StaticEvalError(
+            `Compiler plugin "${plugin.name}" does not support engine "${unsupported}" (supported: ${supported.join(", ")}).`,
+          );
+        }
+        continue;
+      }
+    }
     registerCompilerPlugin(plugin);
     loaded.push(plugin);
   }

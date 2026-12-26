@@ -968,13 +968,15 @@ mod tests {
                 "--cfg",
                 "iced",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
                 "--check-cfg",
                 "cfg(tui)",
+                "--check-cfg",
+                "cfg(web)",
             ]
         );
 
@@ -1005,13 +1007,15 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
                 "--check-cfg",
                 "cfg(tui)",
+                "--check-cfg",
+                "cfg(web)",
             ]
         );
 
@@ -1039,13 +1043,39 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
                 "--check-cfg",
                 "cfg(tui)",
+                "--check-cfg",
+                "cfg(web)",
+            ]
+        );
+
+        let web_cfg = DrakiConfig::for_engine(Engine::Web);
+        let web_plan = plan_build_launch(Some(&web_cfg), false, false, &empty);
+        assert_eq!(web_plan.engine, Engine::Web);
+        assert_eq!(web_plan.cargo_args, vec!["build"]);
+        assert_eq!(
+            web_plan.env_vars[0].1.split('\x1f').collect::<Vec<_>>(),
+            vec![
+                "--cfg",
+                "engine=\"web\"",
+                "--cfg",
+                "web",
+                "--check-cfg",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
+                "--check-cfg",
+                "cfg(iced)",
+                "--check-cfg",
+                "cfg(gpui)",
+                "--check-cfg",
+                "cfg(tui)",
+                "--check-cfg",
+                "cfg(web)",
             ]
         );
 
@@ -1205,13 +1235,15 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"tui\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
                 "--check-cfg",
                 "cfg(tui)",
+                "--check-cfg",
+                "cfg(web)",
             ]
         );
     }

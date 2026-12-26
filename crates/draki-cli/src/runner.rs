@@ -379,11 +379,19 @@ fn main() {
     let kv = "iced";
     #[cfg(engine = "gpui")]
     let kv = "gpui";
+    #[cfg(engine = "tui")]
+    let kv = "tui";
+    #[cfg(engine = "web")]
+    let kv = "web";
 
     #[cfg(iced)]
     let bare = "iced";
     #[cfg(gpui)]
     let bare = "gpui";
+    #[cfg(tui)]
+    let bare = "tui";
+    #[cfg(web)]
+    let bare = "web";
 
     #[cfg(user_extra)]
     let extra = "yes";
@@ -394,6 +402,10 @@ fn main() {
     assert_eq!(bare == "iced", cfg!(iced));
     assert_eq!(kv == "gpui", cfg!(engine = "gpui"));
     assert_eq!(bare == "gpui", cfg!(gpui));
+    assert_eq!(kv == "tui", cfg!(engine = "tui"));
+    assert_eq!(bare == "tui", cfg!(tui));
+    assert_eq!(kv == "web", cfg!(engine = "web"));
+    assert_eq!(bare == "web", cfg!(web));
 
     println!("{kv}:{bare}:{extra}");
 }
@@ -449,6 +461,25 @@ fn main() {
         assert_eq!(
             String::from_utf8_lossy(&gpui_out.stdout).trim(),
             "gpui:gpui:yes"
+        );
+
+        // 2b. Switching from GPUI to Web via ambient CARGO_ENCODED_RUSTFLAGS.
+        let web_env = vec![build_engine_cfg_env(
+            Engine::Web,
+            &AmbientRustflags {
+                encoded: Some(gpui_env[0].1.clone()),
+                rustflags: Some("--not-a-valid-rustc-flag-must-be-ignored".to_string()),
+            },
+        )];
+        let web_out = run_isolated(&run_args, &web_env);
+        assert!(
+            web_out.status.success(),
+            "web build failed: {}",
+            String::from_utf8_lossy(&web_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&web_out.stdout).trim(),
+            "web:web:yes"
         );
 
         // 3. Unknown engine value still caught by `--check-cfg` under `#![deny(unexpected_cfgs)]`.

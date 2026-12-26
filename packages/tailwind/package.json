@@ -6,6 +6,7 @@
     ".": "./src/index.ts"
   },
   "draki": {
+    "engines": ["iced", "gpui", "tui", "web"],
     "stylePlugin": "./src/index.ts",
     "crates": {}
   },

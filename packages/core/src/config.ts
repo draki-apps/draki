@@ -64,6 +64,7 @@ export async function buildProject(
   });
   await prepareCompilerPluginsForProject(absProjectDir, {
     ...(config.plugins ? { plugins: config.plugins } : {}),
+    engines: targets.map((t) => t.name),
   });
 
   const tree = await discoverAndEvaluateAppTree(absAppDir);

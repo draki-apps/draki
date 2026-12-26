@@ -204,6 +204,9 @@ fn resolve_bundle_execution_with_target_dir(
         .unwrap_or_else(|| "draki-app".to_string());
 
     let mut bundle_config = config.bundle.clone().unwrap_or_default();
+    if config.engine == Engine::Web && bundle_config.wasm.mount_id.is_none() {
+        bundle_config.wasm.mount_id = Some("draki-app".to_string());
+    }
     if bundle_config.version.is_none() {
         bundle_config.version = cargo_meta.version;
     }
@@ -532,6 +535,8 @@ mod tests {
         let text = format_targets_output(None, false).expect("render targets table");
         assert!(text.contains("Engine: iced"));
         assert!(text.contains("Engine: gpui"));
+        assert!(text.contains("Engine: tui"));
+        assert!(text.contains("Engine: web"));
         assert!(text.contains("wasm32-unknown-unknown"));
         assert!(text.contains("dmg"));
         assert!(text.contains("deb"));
@@ -542,6 +547,96 @@ mod tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["engine"], "gpui");
         assert_eq!(arr[0]["supportsWasmBundle"], true);
+
+        let web_json = format_targets_output(Some(Engine::Web), true).expect("render web json");
+        let web_parsed: serde_json::Value = serde_json::from_str(&web_json).unwrap();
+        let web_arr = web_parsed.as_array().expect("json array");
+        assert_eq!(web_arr.len(), 1);
+        assert_eq!(web_arr[0]["engine"], "web");
+        assert_eq!(web_arr[0]["package"], "@draki/web-core");
+        assert_eq!(web_arr[0]["companionCrate"], "draki-web-core");
+        assert_eq!(web_arr[0]["supportsWasmBundle"], true);
+        assert_eq!(web_arr[0]["supportsRawWindowHandle"], false);
+        let targets = web_arr[0]["targets"].as_array().expect("targets array");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0]["platform"], "wasm");
+    }
+
+    #[test]
+    fn web_engine_bundle_defaults_to_wasm_dom_mount_and_rejects_desktop_targets() {
+        let tmp = TempDir::new().expect("temp dir");
+        let project = tmp.path().join("web-demo");
+        let out_dir = tmp.path().join("dist");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"web-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(project.join("draki.json"), r#"{"engine": "web"}"#).unwrap();
+
+        let fake_wasm = project.join("web_demo.wasm");
+        fs::write(&fake_wasm, b"\0asm\x01\0\0\0").unwrap();
+
+        let plan = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: None,
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: Some(out_dir.clone()),
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("web engine should default to wasm target");
+        assert_eq!(plan.plan.target_platform, TargetPlatform::Wasm);
+        assert_eq!(plan.plan.target_triple, "wasm32-unknown-unknown");
+        assert_eq!(plan.plan.formats, vec![BundleFormat::Wasm]);
+        assert_eq!(plan.bundle_config.wasm.mount_id.as_deref(), Some("draki-app"));
+
+        let bad_target = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("macos".to_string()),
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect_err("web engine must reject macos target");
+        assert!(matches!(
+            bad_target.downcast_ref::<BundlerError>(),
+            Some(BundlerError::EngineUnsupportedTarget {
+                engine: draki_runtime::EngineKind::Web,
+                target: TargetPlatform::Macos,
+            })
+        ));
+
+        cmd_bundle(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: None,
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: Some(out_dir.clone()),
+            binary: Some(fake_wasm),
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: false,
+        })
+        .expect("web engine bundle with explicit wasm binary should succeed");
+
+        let html = fs::read_to_string(out_dir.join("wasm/index.html")).expect("read index.html");
+        assert!(html.contains("<div id=\"draki-app\"></div>"));
+        assert!(!html.contains("<canvas"));
     }
 
     #[test]

@@ -134,6 +134,8 @@ pub struct WasmBundleConfig {
     #[serde(default)]
     pub canvas_id: Option<String>,
     #[serde(default)]
+    pub mount_id: Option<String>,
+    #[serde(default)]
     pub public_dir: Option<PathBuf>,
     #[serde(default = "default_wasm_optimize")]
     pub optimize: bool,
@@ -150,6 +152,7 @@ impl Default for WasmBundleConfig {
             theme_color: None,
             background_color: None,
             canvas_id: None,
+            mount_id: None,
             public_dir: None,
             optimize: true,
         }

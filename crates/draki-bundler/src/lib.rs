@@ -102,7 +102,12 @@ pub struct BundleOutput {
 
 /// Validates engine target/bundle capabilities and plans the exact compile + bundle pipeline.
 pub fn plan_bundle(req: &BundlePlanRequest) -> Result<BundlePlan> {
-    let (target_triple, target_platform) = resolve_target_triple(req.target.as_deref())?;
+    let effective_target = match req.target.as_deref() {
+        Some(target) => Some(target),
+        None if req.engine == EngineKind::Web => Some("wasm"),
+        None => None,
+    };
+    let (target_triple, target_platform) = resolve_target_triple(effective_target)?;
 
     if !req.engine.supports_target(target_platform) {
         return Err(BundlerError::EngineUnsupportedTarget {

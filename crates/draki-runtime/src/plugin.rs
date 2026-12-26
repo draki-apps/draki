@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::lifecycle::AppHandle;
 use crate::router::Location;
-use crate::target::{DESKTOP_TARGETS, EngineKind, TargetPlatform};
+use crate::target::{ALL_ENGINES, DESKTOP_TARGETS, EngineKind, TargetPlatform};
 use crate::theme::{ThemeMessage, ThemeMode};
 
 /// Errors produced by Draki lifecycle management and plugins.
@@ -16,6 +16,12 @@ pub enum PluginError {
     UnsupportedPlatform {
         plugin: &'static str,
         target: TargetPlatform,
+    },
+
+    #[error("plugin `{plugin}` does not support rendering engine `{engine}`")]
+    UnsupportedEngine {
+        plugin: &'static str,
+        engine: EngineKind,
     },
 
     #[error("duplicate plugin registration for `{name}`")]
@@ -394,7 +400,30 @@ fn extend_unique(target: &mut Vec<String>, incoming: Vec<String>) {
     }
 }
 
-/// Cross-engine plugin interface executed by `draki-iced-core`, `draki-gpui-core`, and WASM hosts.
+/// Static metadata describing a plugin's identity, engine/target compatibility,
+/// and optional platform packaging contributions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginMetadata {
+    pub name: &'static str,
+    pub supported_targets: &'static [TargetPlatform],
+    pub supported_engines: &'static [EngineKind],
+    pub bundle_metadata: PluginBundleMetadata,
+}
+
+impl PluginMetadata {
+    /// Returns `true` if this plugin supports the given target platform.
+    pub fn supports_target(&self, target: TargetPlatform) -> bool {
+        self.supported_targets.contains(&target)
+    }
+
+    /// Returns `true` if this plugin supports the given rendering engine.
+    pub fn supports_engine(&self, engine: EngineKind) -> bool {
+        self.supported_engines.contains(&engine)
+    }
+}
+
+/// Cross-engine plugin interface executed by `draki-iced-core`, `draki-gpui-core`,
+/// `draki-tui-core`, and `draki-web-core` hosts.
 pub trait DrakiPlugin: Send + 'static {
     /// Unique lowercase plugin identifier (e.g. `"screenshot"`, `"tray"`).
     fn name(&self) -> &'static str;
@@ -404,9 +433,25 @@ pub trait DrakiPlugin: Send + 'static {
         DESKTOP_TARGETS
     }
 
+    /// Rendering engines supported by this plugin. Defaults to all engines.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
+
     /// Optional packaging metadata merged into platform manifests by `draki bundle`.
     fn bundle_metadata(&self) -> PluginBundleMetadata {
         PluginBundleMetadata::default()
+    }
+
+    /// Returns a structured metadata snapshot combining identity, target/engine support,
+    /// and packaging metadata.
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            name: self.name(),
+            supported_targets: self.supported_targets(),
+            supported_engines: self.supported_engines(),
+            bundle_metadata: self.bundle_metadata(),
+        }
     }
 
     /// Invoked on the host main thread during application boot.

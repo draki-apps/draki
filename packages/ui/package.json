@@ -5,6 +5,10 @@
   "exports": {
     ".": "./src/index.tsx"
   },
+  "draki": {
+    "engines": ["iced", "gpui", "tui", "web"],
+    "crates": {}
+  },
   "dependencies": {
     "@draki/chart": "workspace:*",
     "@draki/core": "workspace:*",

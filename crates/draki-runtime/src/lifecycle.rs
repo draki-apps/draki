@@ -8,7 +8,8 @@ use thiserror::Error;
 
 use crate::plugin::{
     AppCommand, BootContext, DrakiPlugin, PluginBundleMetadata, PluginError, PluginEvent,
-    SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef, WindowOpenOptions,
+    PluginMetadata, SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef,
+    WindowOpenOptions,
 };
 use crate::router::Location;
 use crate::target::{EngineKind, TargetPlatform};
@@ -318,7 +319,7 @@ impl AppLifecycle {
         }
     }
 
-    /// Registers a plugin after validating uniqueness and platform compatibility.
+    /// Registers a plugin after validating uniqueness, target platform, and engine compatibility.
     pub fn register_plugin<P: DrakiPlugin>(&mut self, plugin: P) -> Result<&mut Self, PluginError> {
         let name = plugin.name();
         if self.plugins.iter().any(|existing| existing.name() == name) {
@@ -331,16 +332,25 @@ impl AppLifecycle {
                 target,
             });
         }
+        let engine = self.handle.engine();
+        if !plugin.supported_engines().contains(&engine) {
+            return Err(PluginError::UnsupportedEngine {
+                plugin: name,
+                engine,
+            });
+        }
         self.plugins.push(Box::new(plugin));
         Ok(self)
     }
 
-    /// Registers a plugin, ignoring it if unsupported on the current target platform.
+    /// Registers a plugin, ignoring it if unsupported on the current target platform or engine.
     pub fn register_plugin_if_supported<P: DrakiPlugin>(
         &mut self,
         plugin: P,
     ) -> Result<bool, PluginError> {
-        if !plugin.supported_targets().contains(&self.handle.target()) {
+        if !plugin.supported_targets().contains(&self.handle.target())
+            || !plugin.supported_engines().contains(&self.handle.engine())
+        {
             return Ok(false);
         }
         self.register_plugin(plugin)?;
@@ -387,6 +397,11 @@ impl AppLifecycle {
     /// Returns the list of registered plugin names in registration order.
     pub fn plugin_names(&self) -> Vec<&'static str> {
         self.plugins.iter().map(|p| p.name()).collect()
+    }
+
+    /// Returns static metadata snapshots for all registered plugins in registration order.
+    pub fn plugin_metadata(&self) -> Vec<PluginMetadata> {
+        self.plugins.iter().map(|p| p.metadata()).collect()
     }
 
     /// Aggregates packaging metadata from every registered plugin.
@@ -944,5 +959,81 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn validates_plugin_supported_engines_and_exposes_plugin_metadata() {
+        use crate::target::{DESKTOP_ENGINES, GUI_ENGINES};
+
+        struct EngineScopedPlugin {
+            name: &'static str,
+            targets: &'static [TargetPlatform],
+            engines: &'static [EngineKind],
+        }
+
+        impl DrakiPlugin for EngineScopedPlugin {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+
+            fn supported_targets(&self) -> &'static [TargetPlatform] {
+                self.targets
+            }
+
+            fn supported_engines(&self) -> &'static [EngineKind] {
+                self.engines
+            }
+        }
+
+        let mut web_host = AppLifecycle::with_target_and_capacity(
+            "WebApp",
+            "dev.draki.web",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            4,
+        );
+
+        let desktop_only = EngineScopedPlugin {
+            name: "desktop-engine-only",
+            targets: ALL_TARGETS,
+            engines: DESKTOP_ENGINES,
+        };
+        let err = web_host
+            .register_plugin(desktop_only)
+            .err()
+            .expect("desktop-only engine plugin must fail on web engine");
+        assert!(matches!(
+            err,
+            PluginError::UnsupportedEngine {
+                plugin: "desktop-engine-only",
+                engine: EngineKind::Web,
+            }
+        ));
+
+        let skipped = web_host
+            .register_plugin_if_supported(EngineScopedPlugin {
+                name: "desktop-engine-only",
+                targets: ALL_TARGETS,
+                engines: DESKTOP_ENGINES,
+            })
+            .unwrap();
+        assert!(!skipped);
+
+        let accepted = web_host
+            .register_plugin_if_supported(EngineScopedPlugin {
+                name: "gui-plugin",
+                targets: ALL_TARGETS,
+                engines: GUI_ENGINES,
+            })
+            .unwrap();
+        assert!(accepted);
+
+        let metadata = web_host.plugin_metadata();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0].name, "gui-plugin");
+        assert!(metadata[0].supports_engine(EngineKind::Web));
+        assert!(metadata[0].supports_engine(EngineKind::Iced));
+        assert!(!metadata[0].supports_engine(EngineKind::Tui));
+        assert!(metadata[0].supports_target(TargetPlatform::Wasm));
     }
 }

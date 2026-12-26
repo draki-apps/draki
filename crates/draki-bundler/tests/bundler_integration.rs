@@ -68,6 +68,7 @@ fn sample_bundle_config() -> BundleConfig {
             theme_color: Some("#111827".to_string()),
             background_color: Some("#030712".to_string()),
             canvas_id: Some("sample-canvas".to_string()),
+            mount_id: None,
             public_dir: None,
             optimize: false,
         },
@@ -1355,6 +1356,7 @@ fn wasm_bundle_escapes_html_and_sanitizes_unsafe_canvas_id() {
             theme_color: Some("\"><img src=x>".to_string()),
             background_color: Some("#000</style><script>bad()</script>".to_string()),
             canvas_id: Some("bad} body{display:none".to_string()),
+            mount_id: None,
             public_dir: None,
             optimize: false,
         },
@@ -1387,6 +1389,69 @@ fn wasm_bundle_escapes_html_and_sanitizes_unsafe_canvas_id() {
     assert!(!index_html.contains("</style><script>bad()"));
     assert!(index_html.contains("<canvas id=\"draki-canvas\"></canvas>"));
     assert!(index_html.contains("#draki-canvas {"));
+}
+
+#[test]
+fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
+    let tmp = TempDir::new().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let out_valid = tmp.path().join("out-valid");
+    let out_unsafe = tmp.path().join("out-unsafe");
+    fs::create_dir_all(&project_dir).unwrap();
+    let wasm_bin = create_dummy_binary(&project_dir, "web_demo.wasm", b"\0asm\x01\x00\x00\x00");
+
+    let valid_opts = BundleOptions {
+        project_dir: project_dir.clone(),
+        binary_path: wasm_bin.clone(),
+        binary_name: "web-demo".to_string(),
+        out_dir: out_valid,
+        target_triple: "wasm32-unknown-unknown".to_string(),
+        target_platform: TargetPlatform::Wasm,
+        formats: vec![BundleFormat::Wasm],
+        config: BundleConfig {
+            wasm: WasmBundleConfig {
+                mount_id: Some("draki-app".to_string()),
+                optimize: false,
+                ..WasmBundleConfig::default()
+            },
+            ..BundleConfig::default()
+        },
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    };
+    let valid_out = bundle_project(&valid_opts).expect("valid mount_id bundle should succeed");
+    let valid_html = fs::read_to_string(valid_out.artifacts[0].path.join("index.html")).unwrap();
+    assert!(valid_html.contains("<div id=\"draki-app\"></div>"));
+    assert!(valid_html.contains("#draki-app {"));
+    assert!(!valid_html.contains("<canvas"));
+
+    let unsafe_opts = BundleOptions {
+        project_dir,
+        binary_path: wasm_bin,
+        binary_name: "web-demo".to_string(),
+        out_dir: out_unsafe,
+        target_triple: "wasm32-unknown-unknown".to_string(),
+        target_platform: TargetPlatform::Wasm,
+        formats: vec![BundleFormat::Wasm],
+        config: BundleConfig {
+            wasm: WasmBundleConfig {
+                mount_id: Some("bad} body{display:none".to_string()),
+                optimize: false,
+                ..WasmBundleConfig::default()
+            },
+            ..BundleConfig::default()
+        },
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(Vec::new()),
+    };
+    let unsafe_out = bundle_project(&unsafe_opts).expect("unsafe mount_id should fall back cleanly");
+    let unsafe_html = fs::read_to_string(unsafe_out.artifacts[0].path.join("index.html")).unwrap();
+    assert!(!unsafe_html.contains("body{display:none"));
+    assert!(unsafe_html.contains("<canvas id=\"draki-canvas\"></canvas>"));
 }
 
 #[cfg(unix)]
