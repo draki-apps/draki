@@ -14,7 +14,16 @@ ENGINE = os.environ.get("DRAKI_BDD_ENGINE", "iced").strip().lower()
 RECORD_FPS = max(1, min(60, int(os.environ.get("DRAKI_BDD_FPS", "15"))))
 UI_TIMEOUT = float(os.environ.get("DRAKI_BDD_TIMEOUT", "15.0"))
 POLL_INTERVAL = float(os.environ.get("DRAKI_BDD_POLL_INTERVAL", "0.08"))
-ARTIFACTS_DIR = Path(os.environ.get("DRAKI_BDD_ARTIFACTS_DIR", str(BDD_ROOT / ".tmp")))
+def resolve_artifacts_dir(raw: str | None = None) -> Path:
+    """Resolve `DRAKI_BDD_ARTIFACTS_DIR` (relative paths anchor to REPO_ROOT)."""
+    value = (os.environ.get("DRAKI_BDD_ARTIFACTS_DIR", "") if raw is None else raw).strip()
+    if not value:
+        return BDD_ROOT / ".tmp"
+    p = Path(value)
+    return p if p.is_absolute() else (REPO_ROOT / p).resolve()
+
+
+ARTIFACTS_DIR = resolve_artifacts_dir()
 ICED_BACKEND = os.environ.get("DRAKI_BDD_ICED_BACKEND", "wgpu")
 _DEFAULT_NOTIFY_LOG = (
     "/tmp/draki-notifications.log"

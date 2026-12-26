@@ -137,7 +137,12 @@ class DrakiAppDriver:
         # 3. Prove the app rendered at least one full frame with live node bounds.
         self._wait_for_first_frame(timeout=timeout)
         # 4. Wait for initial entrance/Collapsible animations to settle so clicks never hit moving bounds.
-        self.wait_until_layout_stable(timeout=2.0)
+        # Iced records frame_seq=1 before first-frame GPU shader compilation completes, so require
+        # frame_seq to advance past the initial frame before declaring the layout settled.
+        self.wait_until_layout_stable(
+            timeout=max(4.0, min(timeout, 8.0)),
+            require_frame_advance=(self.engine == "iced"),
+        )
 
     def _ensure_alive(self) -> None:
         if self._proc is not None and self._proc.poll() is not None:
@@ -253,6 +258,7 @@ class DrakiAppDriver:
         interval: float = 0.08,
         tolerance_px: float = 1.0,
         raise_on_timeout: bool = True,
+        require_frame_advance: bool = False,
     ) -> None:
         assert self.client is not None
         initial_seq = self.client.nodes().frame_seq
@@ -261,6 +267,7 @@ class DrakiAppDriver:
             time.sleep(min_wait)
         deadline = time.monotonic() + timeout
         prev_bounds: dict[str, tuple[float, float, float, float]] | None = None
+        prev_seq: int | None = None
         stable_rounds = 0
         while time.monotonic() < deadline:
             self._ensure_alive()
@@ -270,6 +277,12 @@ class DrakiAppDriver:
                 for n in res.nodes
                 if n.test_id and n.is_visible
             }
+            if require_frame_advance and res.frame_seq <= initial_seq:
+                prev_bounds = cur_bounds
+                prev_seq = res.frame_seq
+                stable_rounds = 0
+                time.sleep(interval)
+                continue
             if prev_bounds is not None and cur_bounds and cur_bounds.keys() == prev_bounds.keys():
                 max_delta = 0.0
                 for key, rect in cur_bounds.items():
@@ -281,15 +294,19 @@ class DrakiAppDriver:
                         abs(rect[2] - old[2]),
                         abs(rect[3] - old[3]),
                     )
-                if max_delta <= tolerance_px and (res.frame_seq > initial_seq or min_wait > 0):
-                    stable_rounds += 1
-                    if stable_rounds >= 2:
-                        return
-                elif max_delta > tolerance_px:
+                if max_delta <= tolerance_px:
+                    if not require_frame_advance or (
+                        prev_seq is not None and res.frame_seq > prev_seq
+                    ):
+                        stable_rounds += 1
+                        if stable_rounds >= 2:
+                            return
+                else:
                     stable_rounds = 0
             else:
                 stable_rounds = 0
             prev_bounds = cur_bounds
+            prev_seq = res.frame_seq
             time.sleep(interval)
         if raise_on_timeout:
             raise AssertionError(f"Layout did not stabilize within {timeout:.1f}s")

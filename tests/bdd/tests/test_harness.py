@@ -12,7 +12,8 @@ from unittest import mock
 
 from draki_bdd import config
 from draki_bdd.artifacts import ScenarioArtifacts, ScenarioRecord, generate_review_html
-from draki_bdd.devtools_client import LiveNodesResponse
+from draki_bdd.devtools_client import LiveNode, LiveNodesResponse
+from draki_bdd.driver import DrakiAppDriver
 from draki_bdd.platform_backend import (
     LinuxX11Backend,
     MacOSBackend,
@@ -219,6 +220,12 @@ class HarnessUnitTests(unittest.TestCase):
                 Path("/tmp/custom-target/debug/showcase-gpui.exe"),
             )
 
+        self.assertEqual(
+            config.resolve_artifacts_dir("tests/bdd/ci-artifacts"),
+            (config.REPO_ROOT / "tests/bdd/ci-artifacts").resolve(),
+        )
+        self.assertEqual(config.resolve_artifacts_dir(""), config.BDD_ROOT / ".tmp")
+
         with mock.patch.dict(os.environ, {"DRAKI_BDD_BIN": "/opt/custom-bin"}, clear=False):
             self.assertEqual(config.default_binary_path("iced"), Path("/opt/custom-bin"))
 
@@ -379,6 +386,84 @@ class HarnessUnitTests(unittest.TestCase):
             self.assertIsNone(backend.screenshot(Path(tmp) / "none.png", client=None))
             client.frames = []
             self.assertIsNone(backend.screenshot(Path(tmp) / "empty.png", client=client))  # type: ignore[arg-type]
+
+    def test_wait_until_layout_stable_waits_for_frame_advance_and_settled_bounds(self) -> None:
+        def make_res(seq: int, width: float) -> LiveNodesResponse:
+            return LiveNodesResponse(
+                frame_seq=seq,
+                viewport_width=1280.0,
+                viewport_height=800.0,
+                nodes=[
+                    LiveNode(
+                        node_id="1",
+                        test_id="sidebar-panel",
+                        tag="Container",
+                        text="",
+                        x=0.0,
+                        y=0.0,
+                        width=width,
+                        height=800.0,
+                    )
+                ],
+            )
+
+        # Simulate Iced cold shader warm-up: frame_seq=1 stalls at collapsed width=64,
+        # then expands 64 -> 150 -> 236 and settles across distinct rendered frames.
+        sequence = [
+            make_res(1, 64.0),  # initial_seq
+            make_res(1, 64.0),  # stalled frame 1
+            make_res(1, 64.0),  # still stalled frame 1 (must NOT count as stable)
+            make_res(2, 150.0),  # animating
+            make_res(3, 236.0),  # reaches openSize
+            make_res(3, 236.0),  # duplicate frame 3 (must NOT count as second distinct frame)
+            make_res(4, 236.0),  # distinct stable frame #1
+            make_res(5, 236.0),  # distinct stable frame #2 -> returns
+        ]
+
+        class SequenceClient:
+            def __init__(self, items: list[LiveNodesResponse]) -> None:
+                self.items = items
+                self.idx = 0
+
+            def nodes(self) -> LiveNodesResponse:
+                item = self.items[min(self.idx, len(self.items) - 1)]
+                self.idx += 1
+                return item
+
+        driver = DrakiAppDriver(engine="iced", platform_backend=MacOSBackend())
+        seq_client = SequenceClient(sequence)
+        driver.client = seq_client  # type: ignore[assignment]
+        with mock.patch("draki_bdd.driver.time.sleep"):
+            driver.wait_until_layout_stable(
+                timeout=2.0,
+                min_wait=0.0,
+                interval=0.0,
+                require_frame_advance=True,
+            )
+        self.assertEqual(seq_client.idx, len(sequence))
+
+        # Without require_frame_advance (e.g. idle GPUI), constant frame_seq still settles cleanly.
+        idle_client = SequenceClient([make_res(25, 236.0)] * 4)
+        driver.client = idle_client  # type: ignore[assignment]
+        with mock.patch("draki_bdd.driver.time.sleep"):
+            driver.wait_until_layout_stable(
+                timeout=2.0,
+                min_wait=0.0,
+                interval=0.0,
+                require_frame_advance=False,
+            )
+        self.assertEqual(idle_client.idx, 4)
+
+        # Stuck frame_seq=1 under require_frame_advance=True must time out instead of passing early.
+        stuck_client = SequenceClient([make_res(1, 64.0)])
+        driver.client = stuck_client  # type: ignore[assignment]
+        with self.assertRaisesRegex(AssertionError, "Layout did not stabilize"):
+            driver.wait_until_layout_stable(
+                timeout=0.05,
+                min_wait=0.0,
+                interval=0.01,
+                require_frame_advance=True,
+            )
 
 
 if __name__ == "__main__":
