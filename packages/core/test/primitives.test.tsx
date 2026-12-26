@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test } from "node:test";
+import { extractCallerDirFromStack } from "../src/caller_dir.ts";
 import {
   Button,
   Column,
@@ -719,5 +722,55 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
         }
       }
     }
+  });
+
+  test("extractCallerDirFromStack resolves Windows, UNC, POSIX, and file:// frames", () => {
+    const windowsStack = [
+      "Error",
+      "    at detectCallerDir (D:\\a\\draki\\draki\\packages\\core\\src\\caller_dir.ts:81:35)",
+      "    at detectImageCallerDir (D:\\a\\draki\\draki\\packages\\core\\src\\images.ts:62:10)",
+      "    at registerImageFromPath (D:\\a\\draki\\draki\\packages\\core\\src\\images.ts:74:5)",
+      "    at Object.<anonymous> (D:\\a\\draki\\draki\\examples\\app-router-demo\\app\\widgets\\page.tsx:56:19)",
+    ].join("\n");
+    assert.equal(
+      extractCallerDirFromStack(windowsStack, ["/packages/core/src/images.ts"]),
+      "D:\\a\\draki\\draki\\examples\\app-router-demo\\app\\widgets",
+    );
+
+    const bareWindowsStack = [
+      "Error",
+      "    at localLottie (D:\\a\\draki\\draki\\packages\\core\\src\\lottie\\bake.ts:210:12)",
+      "    at D:\\a\\draki\\draki\\examples\\markdown-editor\\app\\page.tsx:12:22",
+    ].join("\n");
+    assert.equal(
+      extractCallerDirFromStack(bareWindowsStack, ["/packages/core/src/lottie/"]),
+      "D:\\a\\draki\\draki\\examples\\markdown-editor\\app",
+    );
+
+    const parensWindowsStack = [
+      "Error",
+      "    at render (C:\\Program Files (x86)\\Draki App\\app\\page.tsx:14:9)",
+    ].join("\n");
+    assert.equal(
+      extractCallerDirFromStack(parensWindowsStack),
+      "C:\\Program Files (x86)\\Draki App\\app",
+    );
+
+    const uncStack = [
+      "Error",
+      "    at \\\\fileserver\\share\\draki\\app\\page.tsx:8:3",
+    ].join("\n");
+    assert.equal(
+      extractCallerDirFromStack(uncStack),
+      "\\\\fileserver\\share\\draki\\app",
+    );
+
+    const nativeFile = resolve(process.cwd(), "examples/markdown-editor/app/page.tsx");
+    const fileUrlStack = [
+      "Error",
+      "    at ModuleJob.run (node:internal/modules/esm/module_job:262:25)",
+      `    at async evalPage (${pathToFileURL(nativeFile).href}?t=12345:20:7)`,
+    ].join("\n");
+    assert.equal(extractCallerDirFromStack(fileUrlStack), dirname(nativeFile));
   });
 });

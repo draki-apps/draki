@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, extname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, extname, resolve } from "node:path";
+import { detectCallerDir } from "./caller_dir.ts";
 import { StaticEvalError } from "./types.ts";
 
 export const DRAKI_IMAGE_SYMBOL = Symbol.for("draki.image");
@@ -53,32 +53,15 @@ function sanitizeAssetStem(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
 }
 
+const IMAGE_CALLER_IGNORED_MARKERS = [
+  "/packages/core/src/images.ts",
+  "/@draki/core/src/images.ts",
+  "/packages/core/src/guard",
+  "/@draki/core/src/guard",
+];
+
 function detectImageCallerDir(): string | undefined {
-  const stack = new Error().stack;
-  if (!stack) return undefined;
-  const lines = stack.split("\n").slice(2);
-  for (const line of lines) {
-    const match =
-      /(?:file:\/\/)?(\/[^\s):?]+\.[cm]?[jt]sx?)(?:\?[^\s):]+)?:\d+:\d+/.exec(line) ??
-      /\((file:\/\/[^\s):?]+)(?:\?[^\s):]+)?:\d+:\d+\)/.exec(line);
-    if (!match) continue;
-    let filePath = match[1]!;
-    if (filePath.startsWith("file://")) {
-      try {
-        filePath = fileURLToPath(filePath);
-      } catch {
-        continue;
-      }
-    }
-    if (
-      filePath.includes("/packages/core/src/images.ts") ||
-      filePath.includes("/packages/core/src/guard.ts")
-    ) {
-      continue;
-    }
-    return dirname(filePath);
-  }
-  return undefined;
+  return detectCallerDir(IMAGE_CALLER_IGNORED_MARKERS);
 }
 
 export function registerImageFromPath(

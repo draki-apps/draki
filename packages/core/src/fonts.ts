@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, extname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
+import { detectCallerDir } from "./caller_dir.ts";
 import { StaticEvalError, type FontStyle } from "./types.ts";
 
 export const DRAKI_FONT_SYMBOL = Symbol.for("draki.font");
@@ -179,27 +179,13 @@ export function decodeWoffToSfnt(woff: Uint8Array): {
   return { bytes: new Uint8Array(out.buffer, out.byteOffset, out.byteLength), ext };
 }
 
-function detectCallerDir(): string | undefined {
-  const stack = new Error().stack;
-  if (!stack) return undefined;
-  const lines = stack.split("\n").slice(2);
-  for (const line of lines) {
-    const match =
-      /(?:file:\/\/)?(\/[^\s):]+\.[cm]?[jt]sx?):\d+:\d+/.exec(line) ??
-      /\((file:\/\/[^\s):]+):\d+:\d+\)/.exec(line);
-    if (!match) continue;
-    let filePath = match[1]!;
-    if (filePath.startsWith("file://")) {
-      try {
-        filePath = fileURLToPath(filePath);
-      } catch {
-        continue;
-      }
-    }
-    if (filePath.includes("/packages/core/src/fonts.ts")) continue;
-    return dirname(filePath);
-  }
-  return undefined;
+const FONT_CALLER_IGNORED_MARKERS = [
+  "/packages/core/src/fonts.ts",
+  "/@draki/core/src/fonts.ts",
+];
+
+function detectFontCallerDir(): string | undefined {
+  return detectCallerDir(FONT_CALLER_IGNORED_MARKERS);
 }
 
 function resolveFontsourceMetadataPath(
@@ -208,7 +194,7 @@ function resolveFontsourceMetadataPath(
 ): string {
   const candidateDirs = [
     resolveFrom,
-    detectCallerDir(),
+    detectFontCallerDir(),
     process.cwd(),
   ].filter((d): d is string => Boolean(d));
 

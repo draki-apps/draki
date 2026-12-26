@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
+import { detectCallerDir } from "../caller_dir.ts";
 import {
   StaticEvalError,
   type BakedLottieAsset,
@@ -190,31 +190,15 @@ export function bakeLottieJson(
   return asset;
 }
 
+const LOTTIE_CALLER_IGNORED_MARKERS = [
+  "/packages/core/src/lottie/",
+  "/@draki/core/src/lottie/",
+  "/packages/core/src/guard",
+  "/@draki/core/src/guard",
+];
+
 function detectLottieCallerDir(): string | undefined {
-  const stack = new Error().stack;
-  if (!stack) return undefined;
-  for (const line of stack.split("\n").slice(2)) {
-    const match =
-      /(?:file:\/\/)?(\/[^\s):?]+\.[cm]?[jt]sx?)(?:\?[^\s):]+)?:\d+:\d+/.exec(line) ??
-      /\((file:\/\/[^\s):?]+)(?:\?[^\s):]+)?:\d+:\d+\)/.exec(line);
-    if (!match) continue;
-    let filePath = match[1]!;
-    if (filePath.startsWith("file://")) {
-      try {
-        filePath = fileURLToPath(filePath);
-      } catch {
-        continue;
-      }
-    }
-    if (
-      filePath.includes("/packages/core/src/lottie/") ||
-      filePath.includes("/packages/core/src/guard")
-    ) {
-      continue;
-    }
-    return dirname(filePath);
-  }
-  return undefined;
+  return detectCallerDir(LOTTIE_CALLER_IGNORED_MARKERS);
 }
 
 /**
