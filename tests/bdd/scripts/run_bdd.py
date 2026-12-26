@@ -88,7 +88,7 @@ def run_in_docker(
         "-e",
         f"DRAKI_BDD_FPS={os.environ.get('DRAKI_BDD_FPS', '15')}",
         "-e",
-        f"DRAKI_BDD_ICED_BACKEND={os.environ.get('DRAKI_BDD_ICED_BACKEND', 'tiny-skia')}",
+        f"DRAKI_BDD_ICED_BACKEND={os.environ.get('DRAKI_BDD_ICED_BACKEND', 'wgpu')}",
         DOCKER_IMAGE,
         "bash",
         "-c",

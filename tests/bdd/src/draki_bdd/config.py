@@ -13,7 +13,7 @@ RECORD_FPS = max(1, min(60, int(os.environ.get("DRAKI_BDD_FPS", "15"))))
 UI_TIMEOUT = float(os.environ.get("DRAKI_BDD_TIMEOUT", "15.0"))
 POLL_INTERVAL = float(os.environ.get("DRAKI_BDD_POLL_INTERVAL", "0.08"))
 ARTIFACTS_DIR = Path(os.environ.get("DRAKI_BDD_ARTIFACTS_DIR", str(BDD_ROOT / ".tmp")))
-ICED_BACKEND = os.environ.get("DRAKI_BDD_ICED_BACKEND", "tiny-skia")
+ICED_BACKEND = os.environ.get("DRAKI_BDD_ICED_BACKEND", "wgpu")
 NOTIFICATIONS_LOG = Path(os.environ.get("DRAKI_BDD_NOTIFICATIONS_LOG", "/tmp/draki-notifications.log"))
 
 

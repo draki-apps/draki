@@ -48,11 +48,10 @@ export default function RootLayout({
     <Container class="w-full h-full bg-zinc-50 dark:bg-zinc-950">
       <Row class="w-full h-full">
       <Collapsible
-        axis="horizontal"
+        axis="x"
         open={sidebarOpen}
-        collapsedWidth={64}
-        expandedWidth={236}
-        class="h-full"
+        closedSize={64}
+        openSize={236}
       >
         <Container
           data-testid="sidebar-panel"
@@ -166,7 +165,7 @@ export default function RootLayout({
       </Collapsible>
 
       <Column class="w-full h-full">
-        <Container class="w-full px-5 py-3 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
+        <Container class="w-full pl-5 pr-24 py-3 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
           <Row class="w-full items-center gap-3">
             <Text style={{ fontFamily: sans }} class="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
               Showcase

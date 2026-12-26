@@ -109,11 +109,10 @@ export default function MotionPage() {
               Toggle Accordion
             </KitButton>
             <Collapsible
-              axis="vertical"
+              axis="y"
               open={accordionOpen}
-              collapsedHeight={0}
-              expandedHeight={88}
-              class="w-full"
+              closedSize={0}
+              openSize={88}
             >
               <Container
                 data-testid="motion-accordion-body"

@@ -118,8 +118,9 @@ class X11Display:
         )
 
     def focus_window(self, wid: str) -> None:
-        self._run(["xdotool", "windowactivate", "--sync", wid], check=False)
+        self._run(["xdotool", "windowactivate", wid], check=False)
         self._run(["xdotool", "windowraise", wid], check=False)
+        time.sleep(0.05)
 
     def mouse_location(self) -> tuple[int, int]:
         res = self._run(["xdotool", "getmouselocation", "--shell"], check=False)
@@ -140,7 +141,7 @@ class X11Display:
         sx, sy = self.mouse_location()
         tx, ty = int(round(target_x)), int(round(target_y))
         if abs(tx - sx) <= 2 and abs(ty - sy) <= 2:
-            self._run(["xdotool", "mousemove", "--sync", str(tx), str(ty)], check=False)
+            self._run(["xdotool", "mousemove", str(tx), str(ty)], check=False)
             return
         step_sleep = duration / max(1, steps)
         for i in range(1, steps + 1):
@@ -149,7 +150,7 @@ class X11Display:
             iy = int(round(sy + (ty - sy) * t))
             self._run(["xdotool", "mousemove", str(ix), str(iy)], check=False)
             time.sleep(step_sleep)
-        self._run(["xdotool", "mousemove", "--sync", str(tx), str(ty)], check=False)
+        self._run(["xdotool", "mousemove", str(tx), str(ty)], check=False)
 
     def click(self, x: float, y: float, *, button: int = 1) -> None:
         self.smooth_move(x, y)

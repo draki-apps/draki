@@ -123,8 +123,8 @@ class DrakiAppDriver:
         )
         # 3. Prove the app rendered at least one full frame with live node bounds.
         self._wait_for_first_frame(timeout=timeout)
-        # Let initial entrance animation and recorder frame capture stabilize slightly.
-        time.sleep(0.25)
+        # 4. Wait for initial entrance/Collapsible animations to settle so clicks never hit moving bounds.
+        self.wait_until_layout_stable(timeout=2.0)
 
     def _ensure_alive(self) -> None:
         if self._proc is not None and self._proc.poll() is not None:
@@ -230,8 +230,78 @@ class DrakiAppDriver:
             f"Element data-testid={test_id!r} remained visible after {timeout:.1f}s"
         )
 
+    def wait_until_layout_stable(
+        self,
+        *,
+        timeout: float = 2.5,
+        min_wait: float = 0.45,
+        interval: float = 0.08,
+        tolerance_px: float = 1.0,
+    ) -> None:
+        # Give entrance spring animations (e.g. boot Collapsible) time to begin ticking
+        # before sampling consecutive layout frames; otherwise two polls of frame_seq=1
+        # look spuriously "stable" while still at the initial pre-tick pose.
+        if min_wait > 0:
+            time.sleep(min_wait)
+        deadline = time.monotonic() + timeout
+        prev_bounds: dict[str, tuple[float, float, float, float]] | None = None
+        stable_rounds = 0
+        while time.monotonic() < deadline:
+            cur_nodes = [n for n in self.nodes() if n.test_id and n.is_visible]
+            cur_bounds = {
+                f"{n.node_id}:{n.test_id}": (n.x, n.y, n.width, n.height)
+                for n in cur_nodes
+            }
+            if prev_bounds is not None and cur_bounds and cur_bounds.keys() == prev_bounds.keys():
+                max_delta = 0.0
+                for key, rect in cur_bounds.items():
+                    old = prev_bounds[key]
+                    max_delta = max(
+                        max_delta,
+                        abs(rect[0] - old[0]),
+                        abs(rect[1] - old[1]),
+                        abs(rect[2] - old[2]),
+                        abs(rect[3] - old[3]),
+                    )
+                if max_delta <= tolerance_px:
+                    stable_rounds += 1
+                    if stable_rounds >= 2:
+                        return
+                else:
+                    stable_rounds = 0
+            else:
+                stable_rounds = 0
+            prev_bounds = cur_bounds
+            time.sleep(interval)
+
+    def _wait_for_stable_node(
+        self,
+        test_id: str,
+        *,
+        nth: int = 0,
+        timeout: float = config.UI_TIMEOUT,
+    ) -> LiveNode:
+        node = self.wait_for_node(test_id, nth=nth, timeout=timeout)
+        settle_deadline = time.monotonic() + 1.0
+        while time.monotonic() < settle_deadline:
+            time.sleep(0.05)
+            matching = [n for n in self.nodes(test_id) if n.is_visible]
+            if len(matching) <= nth:
+                node = self.wait_for_node(test_id, nth=nth, timeout=timeout)
+                continue
+            latest = matching[nth]
+            if (
+                abs(latest.x - node.x) <= 1.5
+                and abs(latest.y - node.y) <= 1.5
+                and abs(latest.width - node.width) <= 1.5
+                and abs(latest.height - node.height) <= 1.5
+            ):
+                return latest
+            node = latest
+        return node
+
     def click(self, test_id: str, *, nth: int = 0, button: int = 1) -> LiveNode:
-        node = self.wait_for_node(test_id, nth=nth)
+        node = self._wait_for_stable_node(test_id, nth=nth)
         win = self.refresh_window()
         self.x11.focus_window(win.wid)
         cx, cy = node.center
@@ -244,7 +314,7 @@ class DrakiAppDriver:
         return self.click(test_id, nth=nth, button=3)
 
     def hover(self, test_id: str, *, nth: int = 0) -> LiveNode:
-        node = self.wait_for_node(test_id, nth=nth)
+        node = self._wait_for_stable_node(test_id, nth=nth)
         win = self.refresh_window()
         self.x11.focus_window(win.wid)
         cx, cy = node.center
