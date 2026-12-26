@@ -24,7 +24,7 @@ Feature: App Router, Collapsible Sidebar, Parallel Slot, and Theme Switching
     When I record the width of "sidebar-panel"
     And I click "toggle-sidebar-btn"
     Then the width of "sidebar-panel" should be smaller than recorded
-    When I wait 350 ms
+    When I wait for the layout to stabilize
     And I record the width of "sidebar-panel"
     And I click "toggle-sidebar-btn"
     Then the width of "sidebar-panel" should be larger than recorded

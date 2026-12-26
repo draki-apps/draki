@@ -256,19 +256,47 @@ describe("@draki/motion standalone package", () => {
             </Collapsible>,
           );
         }),
-      (err) => err instanceof StaticEvalError && err.prop === "axis",
+      (err) =>
+        err instanceof StaticEvalError &&
+        err.tag === "Collapsible" &&
+        err.prop === "axis" &&
+        /"x" or "y"/.test(err.message),
     );
-    assert.throws(
-      () =>
-        runWithEvalContext({}, () => {
-          const [open] = useUiState(true, "open");
-          return validateAndLowerNode(
-            <Collapsible open={open} axis="x" openSize={undefined as unknown as number}>
-              <Text>Bad</Text>
-            </Collapsible>,
-          );
-        }),
-      (err) => err instanceof StaticEvalError && err.prop === "openSize",
-    );
+    for (const badOpen of [undefined as unknown as number, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () =>
+          runWithEvalContext({}, () => {
+            const [open] = useUiState(true, "open");
+            return validateAndLowerNode(
+              <Collapsible open={open} axis="x" openSize={badOpen}>
+                <Text>Bad</Text>
+              </Collapsible>,
+            );
+          }),
+        (err) =>
+          err instanceof StaticEvalError &&
+          err.tag === "Collapsible" &&
+          err.prop === "openSize" &&
+          /non-negative finite/.test(err.message),
+      );
+    }
+    for (const badClosed of [-5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () =>
+          runWithEvalContext({}, () => {
+            const [open] = useUiState(true, "open");
+            return validateAndLowerNode(
+              <Collapsible open={open} axis="y" openSize={120} closedSize={badClosed}>
+                <Text>Bad</Text>
+              </Collapsible>,
+            );
+          }),
+        (err) =>
+          err instanceof StaticEvalError &&
+          err.tag === "Collapsible" &&
+          err.prop === "closedSize" &&
+          /non-negative finite/.test(err.message),
+      );
+    }
   });
 });

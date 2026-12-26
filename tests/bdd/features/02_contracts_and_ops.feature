@@ -26,7 +26,8 @@ Feature: Rust Contracts, Async Actions, Typed Enums, and draki_ops
     And there should be 3 visible "task-row" elements
     When I type "Ship video review dashboard" into "task-input"
     And I click "task-add-btn"
-    Then "task-count-badge" should have text "Showing 4 items"
+    Then "task-input" should have empty text
+    And "task-count-badge" should have text "Showing 4 items"
     And there should be 4 visible "task-row" elements
     When I type "VIDEO" into "task-search-input"
     Then "task-count-badge" should have text "Showing 2 items"

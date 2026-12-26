@@ -64,13 +64,6 @@ class X11Display:
             )
             if res.returncode == 0:
                 candidates.extend(line.strip() for line in res.stdout.splitlines() if line.strip())
-        if not candidates:
-            res = self._run(
-                ["xdotool", "search", "--onlyvisible", "--class", "."],
-                check=False,
-            )
-            if res.returncode == 0:
-                candidates.extend(line.strip() for line in res.stdout.splitlines() if line.strip())
 
         best: WindowGeometry | None = None
         for wid in reversed(candidates):

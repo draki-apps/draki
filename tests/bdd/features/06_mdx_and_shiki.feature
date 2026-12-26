@@ -13,3 +13,7 @@ Feature: Compile-Time MDX, Shiki Dual-Theme Code Blocks, and Embedded TSX Compon
     When I click "theme-toggle-btn"
     Then the current theme should be "dark"
     And "mdx-counter-value" should have text "MDX Clicks: 2"
+    When I click "mdx-internal-link"
+    Then the current route should be "/items/from-mdx"
+    And "dynamic-item-id" should have text "ID: from-mdx"
+    And "dynamic-item-query" should have text "Tab: source"

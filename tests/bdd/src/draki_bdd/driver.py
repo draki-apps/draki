@@ -63,6 +63,7 @@ class DrakiAppDriver:
         self.port: int = 0
         self.client: DevToolsClient | None = None
         self.window: WindowGeometry | None = None
+        self._title_hint: str | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_file: Any = None
 
@@ -84,6 +85,7 @@ class DrakiAppDriver:
             )
 
         self.x11.clear_notifications()
+        self._title_hint = title_hint
         self.port = _allocate_free_port()
         env = dict(os.environ)
         env["DRAKI_DEVTOOLS"] = "1"
@@ -155,22 +157,24 @@ class DrakiAppDriver:
     def _wait_for_first_frame(self, *, timeout: float) -> LiveNodesResponse:
         assert self.client is not None
         deadline = time.monotonic() + timeout
+        last_err: Exception | None = None
         while time.monotonic() < deadline:
             self._ensure_alive()
             try:
                 res = self.client.nodes()
                 if res.frame_seq >= 1 and res.nodes:
                     return res
-            except Exception:
-                pass
+            except Exception as err:
+                last_err = err
             time.sleep(config.POLL_INTERVAL)
         raise AssertionError(
-            f"App did not report any live tracked nodes via GET /api/nodes within {timeout:.1f}s"
+            f"App did not report any live tracked nodes via GET /api/nodes "
+            f"within {timeout:.1f}s (last error: {last_err})"
         )
 
     def refresh_window(self) -> WindowGeometry:
         assert self._proc is not None
-        geom = self.x11.find_window(pid=self._proc.pid)
+        geom = self.x11.find_window(pid=self._proc.pid, title_hint=self._title_hint)
         if geom is not None:
             self.window = geom
         assert self.window is not None
@@ -237,20 +241,23 @@ class DrakiAppDriver:
         min_wait: float = 0.45,
         interval: float = 0.08,
         tolerance_px: float = 1.0,
+        raise_on_timeout: bool = True,
     ) -> None:
-        # Give entrance spring animations (e.g. boot Collapsible) time to begin ticking
-        # before sampling consecutive layout frames; otherwise two polls of frame_seq=1
-        # look spuriously "stable" while still at the initial pre-tick pose.
+        assert self.client is not None
+        initial_seq = self.client.nodes().frame_seq
+        # Allow entrance springs (e.g. boot Collapsible) to begin ticking before sampling.
         if min_wait > 0:
             time.sleep(min_wait)
         deadline = time.monotonic() + timeout
         prev_bounds: dict[str, tuple[float, float, float, float]] | None = None
         stable_rounds = 0
         while time.monotonic() < deadline:
-            cur_nodes = [n for n in self.nodes() if n.test_id and n.is_visible]
+            self._ensure_alive()
+            res = self.client.nodes()
             cur_bounds = {
                 f"{n.node_id}:{n.test_id}": (n.x, n.y, n.width, n.height)
-                for n in cur_nodes
+                for n in res.nodes
+                if n.test_id and n.is_visible
             }
             if prev_bounds is not None and cur_bounds and cur_bounds.keys() == prev_bounds.keys():
                 max_delta = 0.0
@@ -263,16 +270,18 @@ class DrakiAppDriver:
                         abs(rect[2] - old[2]),
                         abs(rect[3] - old[3]),
                     )
-                if max_delta <= tolerance_px:
+                if max_delta <= tolerance_px and (res.frame_seq > initial_seq or min_wait > 0):
                     stable_rounds += 1
                     if stable_rounds >= 2:
                         return
-                else:
+                elif max_delta > tolerance_px:
                     stable_rounds = 0
             else:
                 stable_rounds = 0
             prev_bounds = cur_bounds
             time.sleep(interval)
+        if raise_on_timeout:
+            raise AssertionError(f"Layout did not stabilize within {timeout:.1f}s")
 
     def _wait_for_stable_node(
         self,
@@ -330,10 +339,14 @@ class DrakiAppDriver:
             self.x11.press_key("ctrl+a")
             time.sleep(0.05)
             self.x11.press_key("BackSpace")
-            time.sleep(0.05)
+            if node.tag in ("Input", "GpuiInput"):
+                self.wait_for_text(test_id, "", contains=False, nth=nth, timeout=5.0)
         if text:
             self.x11.type_text(text)
-            time.sleep(0.12)
+            if node.tag in ("Input", "GpuiInput"):
+                self.wait_for_text(test_id, text, contains=False, nth=nth, timeout=5.0)
+            else:
+                time.sleep(0.12)
         return node
 
     def press_key(self, key_combo: str) -> None:
@@ -343,18 +356,29 @@ class DrakiAppDriver:
         time.sleep(0.12)
 
     def scroll_on(self, test_id: str, *, clicks: int) -> None:
-        node = self.wait_for_node(test_id)
+        node = self._wait_for_stable_node(test_id)
+        win = self.refresh_window()
+        self.x11.focus_window(win.wid)
         cx, cy = node.center
         sx, sy = self._to_screen(cx, cy)
         self.x11.scroll(sx, sy, clicks=clicks)
         time.sleep(0.15)
 
     def drag_slider(self, test_id: str, fraction: float) -> LiveNode:
-        node = self.wait_for_node(test_id)
+        node = self._wait_for_stable_node(test_id)
+        win = self.refresh_window()
+        self.x11.focus_window(win.wid)
         clamped = max(0.05, min(0.95, fraction))
-        start_x, start_y = self._to_screen(node.x + node.width * 0.15, node.y + node.height / 2.0)
-        end_x, end_y = self._to_screen(node.x + node.width * clamped, node.y + node.height / 2.0)
-        self.x11.drag(start_x, start_y, end_x, end_y)
+        cy = node.y + node.height / 2.0
+        if self.engine == "gpui":
+            # GPUI Slider emits clickable '-' / '+' stepper controls at the left and right edges.
+            target_x = (node.x + node.width - 10.0) if clamped >= 0.5 else (node.x + 10.0)
+            sx, sy = self._to_screen(target_x, cy)
+            self.x11.click(sx, sy)
+        else:
+            start_x, start_y = self._to_screen(node.x + node.width * 0.15, cy)
+            end_x, end_y = self._to_screen(node.x + node.width * clamped, cy)
+            self.x11.drag(start_x, start_y, end_x, end_y)
         time.sleep(0.15)
         return node
 
@@ -516,3 +540,8 @@ class DrakiAppDriver:
             except Exception:
                 pass
             self._log_file = None
+        try:
+            self.x11.clear_notifications()
+            self.x11.clipboard_write("")
+        except Exception:
+            pass

@@ -16,8 +16,10 @@ Feature: Interactive Form Controls, useUiState, data-active, and batch()
     And "form-ready-pill" should have text "Ready"
     When I click "form-plan-pro"
     Then "form-plan-status" should have text "Plan: Pro"
+    And "form-volume-value" should have text "40%"
     When I drag slider "form-volume-slider" to 75%
-    And I click "form-preset-btn"
+    Then "form-volume-value" should not have text "40%"
+    When I click "form-preset-btn"
     Then "form-greeting" should have text "Hello, Draki User"
     And "form-volume-value" should have text "85%"
     And "form-submit-count" should have text "Batches: 1"

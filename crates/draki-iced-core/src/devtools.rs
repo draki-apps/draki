@@ -1148,5 +1148,41 @@ mod tests {
         let snap2 = hub.live_nodes();
         assert_eq!(snap2.frame_seq, 2);
         assert!(snap2.nodes.is_empty());
+
+        // Frame 3: hiding a tracked node via StyleOverride collapses its reported bounds to 0x0.
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#1".into(),
+            patch: StyleOverride {
+                hidden: Some(true),
+                ..StyleOverride::default()
+            },
+        });
+        let hidden_btn = wrap_tracked_element(
+            iced::widget::container(iced::widget::text("Save"))
+                .width(120)
+                .height(40)
+                .into(),
+            "page:Home#1",
+            Some("save-btn"),
+            "Button",
+            Some("Save".into()),
+            &hub,
+        );
+        let mut root3: iced::Element<'_, ()> = wrap_frame_bounds_scope(hidden_btn, &hub);
+        let mut tree3 = Tree::new(&root3);
+        let layout_node3 = root3.as_widget_mut().layout(&mut tree3, &renderer, &limits);
+        root3.as_widget().draw(
+            &tree3,
+            &mut renderer,
+            &iced::Theme::Light,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&layout_node3),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let snap3 = hub.live_nodes();
+        assert_eq!(snap3.frame_seq, 3);
+        assert_eq!(snap3.nodes.len(), 1);
+        assert_eq!((snap3.nodes[0].width, snap3.nodes[0].height), (0.0, 0.0));
     }
 }

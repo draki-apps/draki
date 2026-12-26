@@ -29,7 +29,6 @@ Feature: Overlays, Segmented Tabs, Modal Dialog, Tooltip, RichText, and ScrollAr
     And "showcase-qr" should be visible
     And "scroll-list" should be visible
     When I hover "tooltip-trigger"
-    And I wait 200 ms
+    And I record the y position of item 0 of "scroll-item"
     And I scroll down 5 ticks on "scroll-list"
-    And I wait 200 ms
-    Then "scroll-list" should be visible
+    Then item 0 of "scroll-item" should have scrolled upward

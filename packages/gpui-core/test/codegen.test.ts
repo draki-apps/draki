@@ -2798,43 +2798,74 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
   });
 
   test("emits track_node_bounds with live text when data-testid is present under devtools", () => {
-    const raw = validateAndLowerNode(
-      jsx(Column, {
-        children: [
-          jsx(Button, { "data-testid": "submit-btn", children: "Save" }),
-          jsx(Text, { "data-testid": "status-label", children: "Ready" }),
-        ],
-      }),
-    );
-    const code = generateGpuiAppRs(
-      {
-        version: 1,
-        layouts: [],
-        parallelSlots: [],
-        pages: [
-          {
-            segments: [],
-            variantName: "Home",
-            moduleName: "page_home",
-            params: [],
-            layoutIndices: [],
-            tsxPath: "app/page.tsx",
-            ir: { version: 1, kind: "page", source: "app/page.tsx", root: raw },
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [name, setName] = useUiState("", "name");
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Button, { "data-testid": "submit-btn", children: "Save" }),
+            jsx(Text, { "data-testid": "status-label", children: "Ready" }),
+            jsx(Input, { "data-testid": "name-input", value: name, onChange: setName }),
+            jsx(Container, { "data-testid": "panel-box", children: jsx(Text, { children: "Untagged" }) }),
+          ],
+        }),
+      );
+      return { root, ctx };
+    });
+    const tree = {
+      appDir: "/tmp/draki-gpui-bounds/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          tsxPath: "app/page.tsx",
+          ir: {
+            version: 1 as const,
+            kind: "page" as const,
+            source: "app/page.tsx",
+            root: evalRes.root,
+            local_states: evalRes.ctx.localStates.decls,
           },
-        ],
-      },
-      "/tmp/src/generated",
-      { devtools: true },
-    );
+        },
+      ],
+    };
+    const code = generateGpuiAppRs(tree, "/tmp/src/generated", { devtools: true });
     assertValidRustSyntax(code);
-    assert.match(code, /track_node_bounds\([\s\S]*?Some\("submit-btn"\),\s*"Button"/);
-    assert.match(code, /track_node_bounds\([\s\S]*?Some\("status-label"\),\s*"Text"/);
+    assert.doesNotMatch(code, /\bfn undefined\b/);
+    assert.match(
+      code,
+      /track_node_bounds\([\s\S]*?Some\("submit-btn"\),\s*"Button",\s*Some\(\("Save"\)\.to_string\(\)\)\)/,
+    );
+    assert.match(
+      code,
+      /track_node_bounds\([\s\S]*?Some\("status-label"\),\s*"Text",\s*Some\(\("Ready"\)\.to_string\(\)\)\)/,
+    );
+    assert.match(
+      code,
+      /track_node_bounds\([\s\S]*?Some\("name-input"\),\s*"Input",\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\)\)/,
+    );
+    assert.match(
+      code,
+      /track_node_bounds\([\s\S]*?Some\("panel-box"\),\s*"Container",\s*None\)/,
+    );
+
+    const prodCode = generateGpuiAppRs(tree, "/tmp/src/generated", { devtools: false });
+    assertValidRustSyntax(prodCode);
+    assert.doesNotMatch(prodCode, /track_node_bounds\(/);
   });
 
   test("binds router/theme_mode in layout-only title() and clones Input onSubmit messages outside Box::new", () => {
     const layoutEval = runWithEvalContext({}, (ctx) => {
       const route = useRoute();
-      useWindowTitle("Showcase · ", route.pathname);
+      const theme = useTheme();
+      useWindowTitle("Showcase · ", route.pathname, " (", theme.current, ")");
       const root = validateAndLowerNode(
         jsx(Container, { children: jsx(Container, { children: "slot-host" }) }),
       );
@@ -2907,8 +2938,80 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
 
     assertValidRustSyntax(code);
-    assert.match(code, /pub fn title\(&self\) -> String \{\s*let router = &self\.router;/);
+    assert.match(
+      code,
+      /pub fn title\(&self\) -> String \{\s*let router = &self\.router;\s*let theme_mode = self\.theme_context\(\);\s*format!\("Showcase · \{\} \(\{\}\)", router\.pathname\(\), theme_mode\.as_str\(\)\)/,
+    );
     assert.match(code, /let __draki_submit_msg = [\s\S]*?Some\(Box::new\(move \|app: &mut App/);
     assert.match(code, /app\.dispatch\(__draki_submit_msg\.clone\(\), window, cx\)/);
+  });
+
+  test("scopes auto-generated GPUI InputHost keys per route so sibling pages never collide", () => {
+    const homeEval = runWithEvalContext({}, (ctx) => {
+      const [draft, setDraft] = useUiState("", "draft");
+      const root = validateAndLowerNode(
+        jsx(Input, { value: draft, placeholder: "Home draft", onChange: setDraft }),
+      );
+      return { root, ctx };
+    });
+    const formsEval = runWithEvalContext({}, (ctx) => {
+      const [name, setName] = useUiState("", "name");
+      const root = validateAndLowerNode(
+        jsx(Input, { value: name, placeholder: "Form name", onChange: setName }),
+      );
+      return { root, ctx };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-keys/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            tsxPath: "app/page.tsx",
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              root: homeEval.root,
+              local_states: homeEval.ctx.localStates.decls,
+            },
+          },
+          {
+            segments: [{ kind: "static", name: "forms" }],
+            variantName: "Forms",
+            moduleName: "page_forms",
+            appMsgVariant: "PageForms",
+            viewFnName: "view_page_forms",
+            params: [],
+            layoutIndices: [],
+            tsxPath: "app/forms/page.tsx",
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/forms/page.tsx",
+              root: formsEval.root,
+              local_states: formsEval.ctx.localStates.decls,
+            },
+          },
+        ],
+      },
+      "/tmp/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    const keys = [...code.matchAll(/inputs\.ensure_input\("([^"]+)"/g)].map((m) => m[1]);
+    assert.equal(keys.length, 2);
+    assert.notEqual(keys[0], keys[1], `expected distinct InputHost keys across routes, got ${JSON.stringify(keys)}`);
+    assert.ok(keys[0]!.includes("page_home"));
+    assert.ok(keys[1]!.includes("page_forms"));
   });
 });

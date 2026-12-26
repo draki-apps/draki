@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import {
   Button,
   Column,
+  Container,
   Input,
   StaticEvalError,
   Text,
@@ -4282,36 +4283,66 @@ describe("@draki/iced-core codegen", () => {
   });
 
   test("emits wrap_tracked_element with live text when data-testid is present under devtools", () => {
-    const raw = validateAndLowerNode(
-      jsx(Column, {
-        children: [
-          jsx(Button, { "data-testid": "submit-btn", children: "Save" }),
-          jsx(Text, { "data-testid": "status-label", children: "Ready" }),
-        ],
-      }),
-    );
-    const code = generateAppRouterRs(
-      {
-        version: 1,
-        layouts: [],
-        parallelSlots: [],
-        pages: [
-          {
-            segments: [],
-            variantName: "Home",
-            moduleName: "page_home",
-            params: [],
-            layoutIndices: [],
-            tsxPath: "app/page.tsx",
-            ir: { version: 1, kind: "page", source: "app/page.tsx", root: raw },
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [name, setName] = useUiState("", "name");
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Button, { "data-testid": "submit-btn", children: "Save" }),
+            jsx(Text, { "data-testid": "status-label", children: "Ready" }),
+            jsx(Input, { "data-testid": "name-input", value: name, onChange: setName }),
+            jsx(Container, { "data-testid": "panel-box", children: jsx(Text, { children: "Untagged" }) }),
+          ],
+        }),
+      );
+      return { root, ctx };
+    });
+    const tree = {
+      appDir: "/tmp/draki-iced-bounds/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          tsxPath: "app/page.tsx",
+          ir: {
+            version: 1 as const,
+            kind: "page" as const,
+            source: "app/page.tsx",
+            root: evalRes.root,
+            local_states: evalRes.ctx.localStates.decls,
           },
-        ],
-      },
-      "/tmp/src/generated",
-      { devtools: true },
-    );
+        },
+      ],
+    };
+    const code = generateAppRouterRs(tree, "/tmp/src/generated", { devtools: true });
     assertValidRustSyntax(code);
-    assert.match(code, /wrap_tracked_element\([\s\S]*?Some\("submit-btn"\),\s*"Button"/);
-    assert.match(code, /wrap_tracked_element\([\s\S]*?Some\("status-label"\),\s*"Text"/);
+    assert.doesNotMatch(code, /\bfn undefined\b/);
+    assert.match(
+      code,
+      /wrap_tracked_element\([\s\S]*?Some\("submit-btn"\),\s*"Button",\s*Some\(\("Save"\)\.to_string\(\)\),\s*devtools_hub\)/,
+    );
+    assert.match(
+      code,
+      /wrap_tracked_element\([\s\S]*?Some\("status-label"\),\s*"Text",\s*Some\(\("Ready"\)\.to_string\(\)\),\s*devtools_hub\)/,
+    );
+    assert.match(
+      code,
+      /wrap_tracked_element\([\s\S]*?Some\("name-input"\),\s*"Input",\s*Some\(\(state\.name\.as_str\(\)\)\.to_string\(\)\),\s*devtools_hub\)/,
+    );
+    assert.match(
+      code,
+      /wrap_tracked_element\([\s\S]*?Some\("panel-box"\),\s*"Container",\s*None,\s*devtools_hub\)/,
+    );
+
+    const prodCode = generateAppRouterRs(tree, "/tmp/src/generated", { devtools: false });
+    assertValidRustSyntax(prodCode);
+    assert.doesNotMatch(prodCode, /wrap_tracked_element\(/);
   });
 });

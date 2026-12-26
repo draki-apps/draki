@@ -1098,14 +1098,42 @@ mod tests {
         assert_eq!(f1.frame_seq, 1);
         assert_eq!((f1.viewport_width, f1.viewport_height), (1280.0, 800.0));
         assert_eq!(f1.nodes.len(), 1);
+        assert_eq!(f1.nodes[0].node_id, "page:Home#1");
         assert_eq!(f1.nodes[0].test_id.as_deref(), Some("save-btn"));
+        assert_eq!(f1.nodes[0].tag.as_deref(), Some("Button"));
         assert_eq!(f1.nodes[0].text.as_deref(), Some("Save"));
+        assert_eq!(
+            (f1.nodes[0].x, f1.nodes[0].y, f1.nodes[0].width, f1.nodes[0].height),
+            (120.0, 44.0, 96.0, 36.0)
+        );
 
-        // Subsequent frame atomically replaces stale nodes from previous route/view.
-        hub.begin_frame_nodes(1280.0, 800.0);
+        // Staging Frame 2 must not disturb committed Frame 1 until commit_frame_nodes(),
+        // and negative / non-finite viewport dimensions clamp cleanly to 0.0.
+        hub.begin_frame_nodes(-5.0, f32::NAN);
+        hub.record_node_bounds(LiveNodeBounds {
+            node_id: "page:Other#1".into(),
+            test_id: Some("other".into()),
+            tag: Some("Text".into()),
+            text: Some("Other".into()),
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 16.0,
+        });
+        assert_eq!(hub.live_nodes(), f1);
+
         hub.commit_frame_nodes();
         let f2 = hub.live_nodes();
         assert_eq!(f2.frame_seq, 2);
-        assert!(f2.nodes.is_empty());
+        assert_eq!((f2.viewport_width, f2.viewport_height), (0.0, 0.0));
+        assert_eq!(f2.nodes.len(), 1);
+        assert_eq!(f2.nodes[0].test_id.as_deref(), Some("other"));
+
+        // Empty frame atomically clears stale nodes from previous route/view.
+        hub.begin_frame_nodes(1280.0, 800.0);
+        hub.commit_frame_nodes();
+        let f3 = hub.live_nodes();
+        assert_eq!(f3.frame_seq, 3);
+        assert!(f3.nodes.is_empty());
     }
 }

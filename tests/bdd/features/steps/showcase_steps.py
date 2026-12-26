@@ -62,10 +62,21 @@ def step_wait_ms(context, ms: int) -> None:
     time.sleep(ms / 1000.0)
 
 
+@when("I wait for the layout to stabilize")
+def step_wait_layout_stable(context) -> None:
+    context.app.wait_until_layout_stable(min_wait=0.2, raise_on_timeout=True)
+
+
 @when('I record the width of "{test_id}"')
 def step_record_width(context, test_id: str) -> None:
     node = context.app.wait_for_node(test_id)
     context.measured_width = node.width
+
+
+@when('I record the y position of item {index:d} of "{test_id}"')
+def step_record_y_nth(context, index: int, test_id: str) -> None:
+    node = context.app.wait_for_node(test_id, nth=index)
+    context.measured_y = node.y
 
 
 @when('I send DevTools router push to "{url}"')
@@ -161,9 +172,53 @@ def step_assert_text_exact(context, test_id: str, expected: str) -> None:
     context.app.wait_for_text(test_id, expected, contains=False)
 
 
+@then('"{test_id}" should have empty text')
+def step_assert_text_empty(context, test_id: str) -> None:
+    context.app.wait_for_text(test_id, "", contains=False)
+
+
+@then('"{test_id}" should not have text "{unexpected}"')
+def step_assert_text_not_equal(context, test_id: str, unexpected: str) -> None:
+    deadline = time.monotonic() + 5.0
+    last_text: str | None = None
+    while time.monotonic() < deadline:
+        matching = [n for n in context.app.nodes(test_id) if n.is_visible]
+        if matching:
+            last_text = matching[0].text or ""
+            if last_text != unexpected:
+                return
+        time.sleep(0.08)
+    raise AssertionError(
+        f"Expected data-testid={test_id!r} text to differ from {unexpected!r}, still {last_text!r}"
+    )
+
+
 @then('"{test_id}" should contain text "{expected}"')
 def step_assert_text_contains(context, test_id: str, expected: str) -> None:
     context.app.wait_for_text(test_id, expected, contains=True)
+
+
+@then('item {index:d} of "{test_id}" should have scrolled upward')
+def step_assert_scrolled_upward(context, index: int, test_id: str) -> None:
+    assert context.measured_y is not None, "no y position recorded beforehand"
+    deadline = time.monotonic() + 5.0
+    last_y: float | None = None
+    while time.monotonic() < deadline:
+        matching = [n for n in context.app.nodes(test_id) if n.is_visible]
+        if len(matching) <= index:
+            return
+        last_y = matching[index].y
+        # GPUI shifts screen-space y upward (smaller y); Iced culls scrolled-off top rows
+        # so the new first visible row has a larger content-space y than the original top row.
+        if last_y < context.measured_y - 5.0 or (
+            index == 0 and last_y > context.measured_y + 20.0
+        ):
+            return
+        time.sleep(0.08)
+    raise AssertionError(
+        f"Expected item {index} of {test_id!r} to scroll away from y={context.measured_y:.1f}px, "
+        f"still y={last_y}"
+    )
 
 
 @then('there should be {count:d} visible "{test_id}" elements')
@@ -177,7 +232,7 @@ def step_assert_width_smaller(context, test_id: str) -> None:
     deadline = time.monotonic() + 5.0
     last_w = context.measured_width
     while time.monotonic() < deadline:
-        nodes = context.app.nodes(test_id)
+        nodes = [n for n in context.app.nodes(test_id) if n.is_visible]
         if nodes:
             last_w = nodes[0].width
             if last_w < context.measured_width - 20.0:
@@ -195,7 +250,7 @@ def step_assert_width_larger(context, test_id: str) -> None:
     deadline = time.monotonic() + 5.0
     last_w = context.measured_width
     while time.monotonic() < deadline:
-        nodes = context.app.nodes(test_id)
+        nodes = [n for n in context.app.nodes(test_id) if n.is_visible]
         if nodes:
             last_w = nodes[0].width
             if last_w > context.measured_width + 20.0:
@@ -209,10 +264,50 @@ def step_assert_width_larger(context, test_id: str) -> None:
 
 @then('the DevTools snapshot should report layout_explain as {expected}')
 def step_assert_layout_explain(context, expected: str) -> None:
-    want = expected.strip().lower() == "true"
+    normalized = expected.strip().lower()
+    if normalized not in ("true", "false"):
+        raise ValueError(f"expected 'true' or 'false' for layout_explain, got {expected!r}")
+    want = normalized == "true"
     snap = context.app.snapshot()
     actual = bool(snap.get("layout_explain"))
     assert actual is want, f"expected layout_explain={want}, got {actual}"
+
+
+@then('the DevTools snapshot should have style override bg "{hex_color}" on "{test_id}"')
+def step_assert_style_override_bg(context, hex_color: str, test_id: str) -> None:
+    node = context.app.wait_for_node(test_id)
+    snap = context.app.snapshot()
+    overrides = snap.get("style_overrides", {})
+    patch = overrides.get(node.node_id)
+    assert patch is not None, f"no style override recorded for {node.node_id} ({overrides})"
+    assert patch.get("bg") == hex_color, f"expected bg={hex_color!r}, got {patch!r}"
+
+
+@then("the DevTools snapshot should have no style overrides")
+def step_assert_no_style_overrides(context) -> None:
+    snap = context.app.snapshot()
+    overrides = snap.get("style_overrides", {})
+    assert overrides == {}, f"expected empty style_overrides, got {overrides!r}"
+
+
+@then("the DevTools snapshot should report anim_debug time_scale as {expected:f}")
+def step_assert_anim_time_scale(context, expected: float) -> None:
+    snap = context.app.snapshot()
+    actual = float(snap.get("anim_debug", {}).get("time_scale", -1.0))
+    assert abs(actual - expected) < 1e-3, f"expected time_scale={expected}, got {actual}"
+
+
+@then('the DevTools snapshot page state should contain "{snippet}"')
+def step_assert_page_state_contains(context, snippet: str) -> None:
+    deadline = time.monotonic() + 5.0
+    last_state = ""
+    while time.monotonic() < deadline:
+        snap = context.app.snapshot()
+        last_state = str(snap.get("page_state_debug", ""))
+        if snippet in last_state:
+            return
+        time.sleep(0.08)
+    raise AssertionError(f"Expected page_state_debug to contain {snippet!r}, got {last_state!r}")
 
 
 @then("the DevTools recorder should have captured frames")
@@ -239,6 +334,18 @@ def step_assert_live_charts(context, count: int) -> None:
             return
         time.sleep(0.1)
     raise AssertionError(f"Expected at least {count} live charts in DevTools snapshot, got {last}")
+
+
+@then('the system clipboard should equal "{expected}"')
+def step_assert_clipboard_exact(context, expected: str) -> None:
+    deadline = time.monotonic() + 5.0
+    last = ""
+    while time.monotonic() < deadline:
+        last = context.app.x11.clipboard_read()
+        if last == expected:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"Expected clipboard to equal {expected!r}, got {last!r}")
 
 
 @then('the system clipboard should contain "{expected}"')

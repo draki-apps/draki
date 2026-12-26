@@ -6,11 +6,14 @@ Feature: DevTools Live Inspection, Recording, and Engine-Specific Capabilities
     When I enable DevTools layout explain
     Then the DevTools snapshot should report layout_explain as true
     When I set DevTools style override on "overview-heading" with bg "#1e293b"
-    And I set DevTools animation time scale to 0.5
-    And I wait 250 ms
-    And I clear DevTools style overrides
-    And I reset DevTools animation debug
-    And I disable DevTools layout explain
+    Then the DevTools snapshot should have style override bg "#1e293b" on "overview-heading"
+    When I set DevTools animation time scale to 0.5
+    Then the DevTools snapshot should report anim_debug time_scale as 0.5
+    When I clear DevTools style overrides
+    Then the DevTools snapshot should have no style overrides
+    When I reset DevTools animation debug
+    Then the DevTools snapshot should report anim_debug time_scale as 1.0
+    When I disable DevTools layout explain
     Then the DevTools snapshot should report layout_explain as false
     And the DevTools recorder should have captured frames
 
@@ -35,8 +38,13 @@ Feature: DevTools Live Inspection, Recording, and Engine-Specific Capabilities
     Then the current route should be "/charts"
     And "gpui-studio-heading" should have text "GPUI Liquid Glass & Resizable Studio"
     And "gpui-studio-split" should be visible
+    And "gpui-md-editor" should be visible
+    And "gpui-md-preview" should be visible
     And "gpui-studio-mode" should have text "initial"
+    And the DevTools snapshot page state should contain "GPUI Liquid Glass Studio"
     When I click "gpui-studio-preset-btn"
     Then "gpui-studio-mode" should have text "alt"
+    And the DevTools snapshot page state should contain "Updated GPUI Preview"
     When I click "gpui-studio-reset-btn"
     Then "gpui-studio-mode" should have text "initial"
+    And the DevTools snapshot page state should contain "GPUI Liquid Glass Studio"

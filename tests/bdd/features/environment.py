@@ -65,6 +65,7 @@ def before_scenario(context, scenario) -> None:
     )
     context.last_snapshot = None
     context.measured_width = None
+    context.measured_y = None
 
 
 def after_scenario(context, scenario) -> None:
@@ -86,32 +87,42 @@ def after_scenario(context, scenario) -> None:
     saved_trace: Path | None = None
 
     if app is not None:
-        if not passed:
-            screenshot_path = app.save_screenshot(artifacts.screenshot_path())
-            if screenshot_path is not None:
-                print(f"[draki-bdd] Failure screenshot saved to {screenshot_path}")
         try:
-            metrics = app.export_recording(video_path=video_path, trace_path=trace_path)
-            metrics_frames = metrics.frame_count
-            metrics_clicks = metrics.click_count
-            metrics_events = metrics.event_count
-            saved_video = metrics.video_path
-            saved_trace = metrics.trace_path
-            if saved_video is not None:
-                print(
-                    f"[draki-bdd] Video saved to {saved_video} "
-                    f"({metrics_frames}f, {metrics_clicks} clicks, {metrics_events} events)"
-                )
-        except Exception as err:
-            print(f"[draki-bdd] Recording export failed: {err}")
+            if not passed:
+                screenshot_path = app.save_screenshot(artifacts.screenshot_path())
+                if screenshot_path is not None:
+                    print(f"[draki-bdd] Failure screenshot saved to {screenshot_path}")
+            try:
+                metrics = app.export_recording(video_path=video_path, trace_path=trace_path)
+                metrics_frames = metrics.frame_count
+                metrics_clicks = metrics.click_count
+                metrics_events = metrics.event_count
+                saved_video = metrics.video_path
+                saved_trace = metrics.trace_path
+                if saved_video is not None:
+                    print(
+                        f"[draki-bdd] Video saved to {saved_video} "
+                        f"({metrics_frames}f, {metrics_clicks} clicks, {metrics_events} events)"
+                    )
+                elif passed and metrics_frames > 0:
+                    raise RuntimeError(
+                        f"Recording captured {metrics_frames} frames but MP4 export produced no file"
+                    )
+            except Exception as err:
+                print(f"[draki-bdd] Recording export failed: {err}")
+                if passed:
+                    passed = False
+                    error_msg = f"Recording export failed: {err}"
 
-        if not passed:
-            logs = app.read_logs()
-            if logs.strip():
-                tail = "\n".join(logs.splitlines()[-50:])
-                print(f"[draki-bdd] App log tail ({context.engine}):\n{tail}")
-            error_msg = _extract_scenario_error(scenario)
-        app.stop()
+            if not passed:
+                logs = app.read_logs()
+                if logs.strip():
+                    tail = "\n".join(logs.splitlines()[-50:])
+                    print(f"[draki-bdd] App log tail ({context.engine}):\n{tail}")
+                if error_msg is None:
+                    error_msg = _extract_scenario_error(scenario)
+        finally:
+            app.stop()
 
     log_path = artifacts.log_path()
     record = ScenarioRecord(
