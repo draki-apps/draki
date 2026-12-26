@@ -1,4 +1,5 @@
 import {
+  comparePrefixSpecificity,
   isCatchAllSegment,
   isFsSegmentPrefix,
   isParamSegment,
@@ -11,7 +12,35 @@ import {
   type RouteBoundaryEntry,
   type RouteSegment,
 } from "@draki/core";
+import { assertIdent } from "../emit/primitives.ts";
 import type { TreeAnimAnalysis } from "../emit.ts";
+
+export function paramLocalIdent(param: string): string {
+  return `__draki_param_${assertIdent(param, "route param")}`;
+}
+
+export function stateVariantParamField(param: string, hasState: boolean): string {
+  const ident = assertIdent(param, "route param");
+  return hasState && ident === "state" ? "__param_state" : ident;
+}
+
+export function sortNotFoundEntries<
+  T extends Pick<RouteBoundaryEntry, "segments" | "fsSegments">,
+>(entries: readonly T[]): T[] {
+  return [...entries].sort((a, b) => {
+    const specDiff = comparePrefixSpecificity(a.segments, b.segments);
+    if (specDiff !== 0) return specDiff;
+    const aFsLen = a.fsSegments ? a.fsSegments.length : a.segments.length;
+    const bFsLen = b.fsSegments ? b.fsSegments.length : b.segments.length;
+    return aFsLen - bFsLen;
+  });
+}
+
+export function sortScopedNotFoundEntries<
+  T extends Pick<RouteBoundaryEntry, "segments" | "fsSegments">,
+>(entries: readonly T[]): T[] {
+  return sortNotFoundEntries(entries).filter((e) => e.segments.length > 0);
+}
 
 function irValueHasLocalAction(val: IrValue): boolean {
   if (val.kind === "local_action") return true;
@@ -24,7 +53,7 @@ function irValueHasLocalAction(val: IrValue): boolean {
       (col) =>
         (col.header_node ? irHasLocalActions(col.header_node) : false) ||
         (col.cell ? irHasLocalActions(col.cell) : false) ||
-        (col.static_cells ? col.static_cells.some(irHasLocalActions) : false),
+        (col.static_cells ? col.static_cells.some((cell) => irHasLocalActions(cell)) : false),
     );
   }
   if (val.kind === "pane_grid_spec") {
@@ -68,9 +97,21 @@ export function emitPluginDispatchUpdateArm(
   return [
     `            ${pat} => {`,
     "                if let Some(cb) = on_result {",
+    "                    let req_id = __draki_extract_plugin_correlation_id(&event.payload)",
+    "                        .unwrap_or_else(|| {",
+    "                            let id = self.next_plugin_request_id;",
+    "                            self.next_plugin_request_id =",
+    "                                self.next_plugin_request_id.wrapping_add(1).max(1);",
+    "                            id",
+    "                        });",
     "                    let target_win = self.active_update_window;",
+    "                    while self.pending_plugin_results.len() >= 256 {",
+    "                        let _ = self.pending_plugin_results.remove(0);",
+    "                    }",
     "                    self.pending_plugin_results.push((",
+    "                        req_id,",
     "                        event.plugin.clone(),",
+    "                        target_win,",
     "                        Box::new(move |val| {",
     `                            let msg = ${wrapResultExpr};`,
     "                            if let Some(win_id) = target_win {",
@@ -122,18 +163,20 @@ export function emitSegmentMatchCondition(segments: RouteSegment[]): SegmentMatc
       if (seg.kind === "static") {
         checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
       } else {
+        const paramIdent = assertIdent(seg.name, "route param");
         checks.push(`!segments[${i}].is_empty()`);
         const expr = `segments[${i}].to_string()`;
-        extracts.push(`${seg.name}: ${expr}`);
-        paramExprs.set(seg.name, expr);
+        extracts.push(`${paramIdent}: ${expr}`);
+        paramExprs.set(paramIdent, expr);
       }
     }
 
+    const lastIdent = assertIdent(last.name, "route param");
     const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
     checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
     const tailExpr = `${tailSlice}.join("/")`;
-    extracts.push(`${last.name}: ${tailExpr}`);
-    paramExprs.set(last.name, tailExpr);
+    extracts.push(`${lastIdent}: ${tailExpr}`);
+    paramExprs.set(lastIdent, tailExpr);
 
     return { cond: checks.join(" && "), extracts, paramExprs };
   }
@@ -146,10 +189,11 @@ export function emitSegmentMatchCondition(segments: RouteSegment[]): SegmentMatc
     if (seg.kind === "static") {
       checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
     } else {
+      const paramIdent = assertIdent(seg.name, "route param");
       checks.push(`!segments[${i}].is_empty()`);
       const expr = `segments[${i}].to_string()`;
-      extracts.push(`${seg.name}: ${expr}`);
-      paramExprs.set(seg.name, expr);
+      extracts.push(`${paramIdent}: ${expr}`);
+      paramExprs.set(paramIdent, expr);
     }
   }
   return { cond: checks.join(" && "), extracts, paramExprs };
@@ -160,7 +204,10 @@ export interface PrefixMatchEmission {
   paramBindings: string[];
 }
 
-export function emitPrefixMatchCondition(segments: RouteSegment[]): PrefixMatchEmission {
+export function emitPrefixMatchCondition(
+  segments: RouteSegment[],
+  neededParams?: ReadonlySet<string>,
+): PrefixMatchEmission {
   if (segments.length === 0) {
     return { cond: null, paramBindings: [] };
   }
@@ -172,41 +219,55 @@ export function emitPrefixMatchCondition(segments: RouteSegment[]): PrefixMatchE
   if (isCatchAllSegment(last)) {
     const prefixLen = segments.length - 1;
     if (last.kind === "catch_all") {
-      checks.push(prefixLen === 0 ? "!segments.is_empty()" : `segments.len() > ${prefixLen}`);
+      checks.push(
+        prefixLen === 0 ? "!__draki_segments.is_empty()" : `__draki_segments.len() > ${prefixLen}`,
+      );
     } else if (prefixLen === 1) {
-      checks.push("!segments.is_empty()");
+      checks.push("!__draki_segments.is_empty()");
     } else if (prefixLen > 1) {
-      checks.push(`segments.len() >= ${prefixLen}`);
+      checks.push(`__draki_segments.len() >= ${prefixLen}`);
     }
 
     for (let i = 0; i < prefixLen; i++) {
       const seg = segments[i]!;
       if (seg.kind === "static") {
-        checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+        checks.push(`__draki_segments[${i}] == ${JSON.stringify(seg.name)}`);
       } else {
-        checks.push(`!segments[${i}].is_empty()`);
-        paramBindings.push(`let ${seg.name} = segments[${i}];`);
+        const local = paramLocalIdent(seg.name);
+        checks.push(`!__draki_segments[${i}].is_empty()`);
+        if (!neededParams || neededParams.has(seg.name)) {
+          paramBindings.push(`let ${local} = __draki_segments[${i}];`);
+        }
       }
     }
 
-    const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
+    const lastIdent = assertIdent(last.name, "route param");
+    const lastLocal = paramLocalIdent(lastIdent);
+    const tailSlice = prefixLen === 0 ? "__draki_segments" : `__draki_segments[${prefixLen}..]`;
     checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
-    paramBindings.push(
-      `let __draki_${last.name}_owned = ${tailSlice}.join("/");`,
-      `let ${last.name} = __draki_${last.name}_owned.as_str();`,
-    );
+    if (!neededParams || neededParams.has(lastIdent)) {
+      paramBindings.push(
+        `let __draki_owned_${lastIdent} = ${tailSlice}.join("/");`,
+        `let ${lastLocal} = __draki_owned_${lastIdent}.as_str();`,
+      );
+    }
 
     return { cond: checks.join(" && "), paramBindings };
   }
 
-  checks.push(segments.length === 1 ? "!segments.is_empty()" : `segments.len() >= ${segments.length}`);
+  checks.push(
+    segments.length === 1 ? "!__draki_segments.is_empty()" : `__draki_segments.len() >= ${segments.length}`,
+  );
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     if (seg.kind === "static") {
-      checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+      checks.push(`__draki_segments[${i}] == ${JSON.stringify(seg.name)}`);
     } else {
-      checks.push(`!segments[${i}].is_empty()`);
-      paramBindings.push(`let ${seg.name} = segments[${i}];`);
+      const local = paramLocalIdent(seg.name);
+      checks.push(`!__draki_segments[${i}].is_empty()`);
+      if (!neededParams || neededParams.has(seg.name)) {
+        paramBindings.push(`let ${local} = __draki_segments[${i}];`);
+      }
     }
   }
   return { cond: checks.join(" && "), paramBindings };
@@ -224,25 +285,29 @@ export function emitRouteToPathnameArm(
   }
 
   const last = page.segments[page.segments.length - 1]!;
-  const bindings = page.params.join(", ");
+  const bindings = page.params
+    .map((p) => `${assertIdent(p, "route param")}: ${paramLocalIdent(p)}`)
+    .join(", ");
 
   if (isCatchAllSegment(last)) {
+    const lastLocal = paramLocalIdent(last.name);
     const prefix = page.segments.slice(0, -1);
-    const prefixParams = prefix.filter(isParamSegment).map((s) => s.name);
+    const prefixParams = prefix.filter(isParamSegment).map((s) => paramLocalIdent(s.name));
     if (prefix.length === 0) {
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
+      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
     }
     if (prefixParams.length === 0) {
       const prefixLiteral = "/" + prefix.map((s) => s.name).join("/");
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixLiteral}/{}`)}, __draki_rest) } }`;
+      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixLiteral}/{}`)}, __draki_rest) } }`;
     }
     const prefixFmt = "/" + prefix.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
     const prefixArgs = prefixParams.join(", ");
-    return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
+    return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
   }
 
   const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
-  return `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`;
+  const fmtArgs = page.params.map(paramLocalIdent).join(", ");
+  return `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${fmtArgs}),`;
 }
 
 export function emitInitialUrl(segments: RouteSegment[]): string {
@@ -281,19 +346,21 @@ export function findNearestBoundary(
 export function formatDynamicStatePattern(
   allParams: readonly string[],
   neededParams: readonly string[],
+  hasState = true,
 ): string {
   if (neededParams.length === 0) return "{ state, .. }";
+  const bindings = neededParams
+    .map((p) => `${stateVariantParamField(p, hasState)}: ${paramLocalIdent(p)}`)
+    .join(", ");
   const allBound = neededParams.length >= allParams.length;
-  return allBound
-    ? `{ state, ${neededParams.join(", ")} }`
-    : `{ state, ${neededParams.join(", ")}, .. }`;
+  return allBound ? `{ state, ${bindings} }` : `{ state, ${bindings}, .. }`;
 }
 
 export function formatUpdateCallArgs(
   updateParams: readonly string[],
   updateNeedsPathname: boolean,
 ): string {
-  const args = ["msg", ...updateParams.map((p) => `${p}.as_str()`)];
+  const args = ["__draki_msg", ...updateParams.map((p) => `${paramLocalIdent(p)}.as_str()`)];
   if (updateNeedsPathname) args.push("self.router.pathname()");
   return args.join(", ");
 }
@@ -307,8 +374,6 @@ export interface EmittedSlotMeta {
   animatedVariantPatterns: string[];
   shortcutMatcherFnName?: string;
   shortcutMatcherDef?: string;
-  inputIdsFnName?: string;
-  inputIdsFnDef?: string;
 }
 
 export interface EmittedBoundaryMeta {
@@ -317,12 +382,14 @@ export interface EmittedBoundaryMeta {
   hasMsg: boolean;
   hasContinuousAnim: boolean;
   paramsType?: string;
+  shortcutCheckLines: string[];
 }
 
 export interface EmittedBoundaries {
   loadingByEntry: Map<RouteBoundaryEntry, EmittedBoundaryMeta>;
   errorByEntry: Map<RouteBoundaryEntry, EmittedBoundaryMeta>;
   notFoundRenderBody: string[];
+  notFoundShortcutBody: string[];
   hasAnimatedNotFound: boolean;
   hasAnimatedLoading: boolean;
   hasAnimatedError: boolean;
@@ -333,6 +400,8 @@ export interface RouterEmitCollector {
   devtools: boolean;
   hasAnyShortcuts: boolean;
   trackShortcutInputs: boolean;
+  hasAnyComboBox: boolean;
+  hasDynamicStatefulLayout: boolean;
   allShortcuts: IrShortcutDecl[];
   devtoolsRoutes?: Map<string, DevToolsRouteEntry>;
   devtoolsRouteMetaArms: string[];
@@ -343,6 +412,10 @@ export interface RouterEmitCollector {
   routeToPathArms: string[];
   appMsgVariants: string[];
   layoutStateFields: string[];
+  layoutDynamicKeyFields: string[];
+  layoutDynamicKeyHelperDefs: string[];
+  layoutDynamicInitExprs: string[];
+  layoutDynamicSyncBlocks: string[];
   layoutMountExprs: string[];
   layoutHasState: boolean[];
   layoutHasContinuousAnim: boolean[];
@@ -350,13 +423,11 @@ export interface RouterEmitCollector {
   boundaryMountExprs: string[];
   layoutShortcutHelpers: Array<string | undefined>;
   layoutShortcutHelperDefs: string[];
-  layoutInputIds: string[][];
   pageStateVariants: string[];
   fromRouteArms: string[];
   pageMountArms: string[];
   animatedPagePatterns: string[];
   shortcutMatchArms: string[];
-  shortcutInputIdArms: string[];
   updateArms: string[];
   viewArms: string[];
   titleArms: string[];

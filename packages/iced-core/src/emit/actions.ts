@@ -66,6 +66,9 @@ function emitContractActionArg(
     return `${prefix}${assertIdent(enumType, "contract enum")}::${assertIdent(toPascalCase(arg.value), "contract enum variant")}`;
   }
   if (arg.kind === "literal_string") return `${escapeRustString(arg.value)}.to_string()`;
+  if (arg.kind === "param") {
+    return `params.${assertIdent(arg.name, "route param")}.to_string()`;
+  }
   if (arg.kind === "state") {
     const code = statePathExpr(arg.path, ctx, arg.source);
     if (arg.source !== "data" && arg.path.length === 1 && ctx.autoMessages) {
@@ -260,7 +263,8 @@ export function emitDirectAppMessageExpr(
   if (val.kind === "route_action") {
     return `AppMessage::Router(${emitRouteMessage(val)})`;
   }
-  const targetVariant = appMsgVariant ?? (ctx.mode.kind === "routed_layout" ? ctx.mode.appMsgVariant : undefined);
+  const targetVariant =
+    appMsgVariant ?? (ctx.mode.kind === "routed_layout" ? ctx.mode.appMsgVariant : undefined);
   const wrapApp = (inner: string): string => {
     if (!targetVariant) {
       throw new StaticEvalError(

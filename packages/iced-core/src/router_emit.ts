@@ -13,6 +13,8 @@ import {
   emitSvgPoolConstants,
   type TreeAnimAnalysis,
 } from "./emit.ts";
+import { irNodeHasTag } from "./emit/context.ts";
+import { assertIdent } from "./emit/primitives.ts";
 import {
   emitMotionCurveConstants,
   emitMotionTrackConstants,
@@ -23,7 +25,10 @@ import { emitInitialUrl, type RouterEmitCollector } from "./router/helpers.ts";
 import { emitLayoutsCode } from "./router/layouts_emit.ts";
 import { emitPagesCode } from "./router/pages_emit.ts";
 import { emitRouterAndThemeRuntime } from "./router/runtime_emit.ts";
-import { emitIcedShortcutHelpers } from "./router/shortcuts_emit.ts";
+import {
+  emitIcedComboBoxFocusHelpers,
+  emitIcedShortcutHelpers,
+} from "./router/shortcuts_emit.ts";
 import { emitParallelSlotCode } from "./router/slots_emit.ts";
 import { emitAppTaskTrait } from "./state_emit.ts";
 
@@ -80,15 +85,33 @@ export function generateAppRouterRs(
       ...s.pages.flatMap((p) => p.ir.shortcuts ?? []),
       ...(s.fallback?.ir.shortcuts ?? []),
     ]),
+    ...(tree.notFoundEntries ?? []).flatMap((b) => b.ir.shortcuts ?? []),
+    ...(tree.loadingEntries ?? []).flatMap((b) => b.ir.shortcuts ?? []),
+    ...(tree.errorEntries ?? []).flatMap((b) => b.ir.shortcuts ?? []),
   ];
   const hasAnyShortcuts = allShortcuts.length > 0;
   const trackShortcutInputs = allShortcuts.some((s) => !s.allow_in_input);
+
+  const allIrRoots = [
+    ...tree.layouts.map((l) => l.ir.root),
+    ...tree.pages.map((p) => p.ir.root),
+    ...tree.parallelSlots.flatMap((s) => [
+      ...s.pages.map((p) => p.ir.root),
+      ...(s.fallback ? [s.fallback.ir.root] : []),
+    ]),
+    ...(tree.notFoundEntries ?? []).map((b) => b.ir.root),
+    ...(tree.loadingEntries ?? []).map((b) => b.ir.root),
+    ...(tree.errorEntries ?? []).map((b) => b.ir.root),
+  ];
+  const hasAnyComboBox = trackShortcutInputs && allIrRoots.some((r) => irNodeHasTag(r, "ComboBox"));
 
   const col: RouterEmitCollector = {
     outDir,
     devtools,
     hasAnyShortcuts,
     trackShortcutInputs,
+    hasAnyComboBox,
+    hasDynamicStatefulLayout: false,
     allShortcuts,
     devtoolsRoutes,
     devtoolsRouteMetaArms: [],
@@ -99,6 +122,10 @@ export function generateAppRouterRs(
     routeToPathArms: [],
     appMsgVariants: [],
     layoutStateFields: [],
+    layoutDynamicKeyFields: [],
+    layoutDynamicKeyHelperDefs: [],
+    layoutDynamicInitExprs: [],
+    layoutDynamicSyncBlocks: [],
     layoutMountExprs: [],
     layoutHasState: [],
     layoutHasContinuousAnim: [],
@@ -106,13 +133,11 @@ export function generateAppRouterRs(
     boundaryMountExprs: [],
     layoutShortcutHelpers: [],
     layoutShortcutHelperDefs: [],
-    layoutInputIds: [],
     pageStateVariants: [],
     fromRouteArms: [],
     pageMountArms: [],
     animatedPagePatterns: [],
     shortcutMatchArms: [],
-    shortcutInputIdArms: [],
     updateArms: [],
     viewArms: [],
     titleArms: [],
@@ -160,7 +185,7 @@ export function generateAppRouterRs(
     initialPage.params.length === 0
       ? `Route::${initialPage.variantName}`
       : `Route::${initialPage.variantName} { ${initialPage.params
-          .map((p) => `${p}: String::new()`)
+          .map((p) => `${assertIdent(p, "route param")}: String::new()`)
           .join(", ")} }`;
 
   const hasAnySlot = slotMeta.length > 0;
@@ -170,17 +195,6 @@ export function generateAppRouterRs(
   const motionConsts = emitMotionCurveConstants(col.motionCurves);
   const motionTrackConsts = emitMotionTrackConstants(col.motionTracks);
 
-  const allIrRoots = [
-    ...tree.layouts.map((l) => l.ir.root),
-    ...tree.pages.map((p) => p.ir.root),
-    ...tree.parallelSlots.flatMap((s) => [
-      ...s.pages.map((p) => p.ir.root),
-      ...(s.fallback ? [s.fallback.ir.root] : []),
-    ]),
-    ...(tree.notFoundEntries ?? []).map((b) => b.ir.root),
-    ...(tree.loadingEntries ?? []).map((b) => b.ir.root),
-    ...(tree.errorEntries ?? []).map((b) => b.ir.root),
-  ];
   const fontIncludeLines = collectReferencedFontAssets(allIrRoots).map(
     (asset) =>
       `            std::borrow::Cow::Borrowed(include_bytes!(${JSON.stringify(`fonts/${asset.fileName}`)}).as_slice()),`,
@@ -246,29 +260,69 @@ export function generateAppRouterRs(
     "",
     ...col.paramsStructs,
     "",
-    ...emitRouterAndThemeRuntime(
-      col.routeVariants,
-      col.routeMatchBlocks,
-      col.routeToPathArms,
-      col.appMsgVariants,
+    ...emitRouterAndThemeRuntime({
+      routeVariants: col.routeVariants,
+      routeMatchBlocks: col.routeMatchBlocks,
+      routeToPathArms: col.routeToPathArms,
+      appMsgVariants: col.appMsgVariants,
       devtools,
       hasAnyShortcuts,
-    ),
+      trackShortcutInputs,
+    }),
     ...(hasAnyShortcuts ? ["", ...emitIcedShortcutHelpers(allShortcuts)] : []),
+    ...(trackShortcutInputs && hasAnyComboBox ? ["", ...emitIcedComboBoxFocusHelpers()] : []),
     "",
     "#[derive(Debug, Default)]",
     "pub struct LayoutStates {",
     ...col.layoutStateFields,
+    ...col.layoutDynamicKeyFields,
     "}",
     "",
     "#[allow(dead_code)]",
     "impl LayoutStates {",
+    ...(col.hasDynamicStatefulLayout
+      ? [
+          ...col.layoutDynamicKeyHelperDefs,
+          "",
+          "    pub fn from_pathname(pathname: &str) -> Self {",
+          "        Self {",
+          ...col.layoutDynamicInitExprs,
+          "            ..Self::default()",
+          "        }",
+          "    }",
+          "",
+        ]
+      : []),
     "    #[allow(unused_variables, clippy::unit_arg)]",
     "    pub fn on_mount(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
     ...(col.layoutMountExprs.length > 0
       ? [`        iced::Task::batch([${col.layoutMountExprs.join(", ")}])`]
       : ["        iced::Task::none()"]),
     "    }",
+    ...(col.hasDynamicStatefulLayout
+      ? (() => {
+          const hasDynamicMount = col.layoutDynamicSyncBlocks.some((b) =>
+            b.includes("tasks.push("),
+          );
+          return [
+            "",
+            "    #[allow(unused_variables, clippy::unit_arg)]",
+            "    pub fn sync_for_pathname(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
+            ...(hasDynamicMount ? ["        let mut tasks = Vec::new();"] : []),
+            ...col.layoutDynamicSyncBlocks,
+            ...(hasDynamicMount
+              ? [
+                  "        if tasks.is_empty() {",
+                  "            iced::Task::none()",
+                  "        } else {",
+                  "            iced::Task::batch(tasks)",
+                  "        }",
+                ]
+              : ["        iced::Task::none()"]),
+            "    }",
+          ];
+        })()
+      : []),
     "}",
     ...(hasBoundaryState
       ? [
@@ -330,7 +384,7 @@ export function generateAppRouterRs(
     ...col.fromRouteArms,
     "        }",
     "    }",
-    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    #[allow(unused_variables, unreachable_patterns, clippy::unit_arg)]",
     "    pub fn on_mount(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
     ...(col.pageMountArms.length > 0
       ? ["        match self {", ...col.pageMountArms, "            _ => iced::Task::none(),", "        }"]
@@ -341,6 +395,7 @@ export function generateAppRouterRs(
     ...emitAppStructAndImpl({
       hasAnySlot,
       hasBoundaryState,
+      hasDynamicStatefulLayout: col.hasDynamicStatefulLayout,
       initialUrl,
       initialFallbackState,
       defaultTheme,
@@ -351,6 +406,7 @@ export function generateAppRouterRs(
       updateArms: col.updateArms,
       viewArms: col.viewArms,
       notFoundRenderBody: boundaries.notFoundRenderBody,
+      notFoundShortcutBody: boundaries.notFoundShortcutBody,
       titleArms: col.titleArms,
       hasExhaustiveTitleArms: col.titleArms.length === tree.pages.length,
       defaultTitleExpr: col.defaultTitleExpr ?? '"Draki App".to_string()',
@@ -358,15 +414,12 @@ export function generateAppRouterRs(
       devtoolsRouteMetaArms: col.devtoolsRouteMetaArms,
       windowConfig,
       hasAnyShortcuts,
+      trackShortcutInputs,
       shortcutMatchArms: col.shortcutMatchArms,
-      shortcutInputIdArms: col.shortcutInputIdArms,
       layoutShortcutHelperDefs: col.layoutShortcutHelperDefs,
     }),
     "",
-    ...slotMeta.flatMap((s) => [
-      ...(s.shortcutMatcherDef ? [s.shortcutMatcherDef, ""] : []),
-      ...(s.inputIdsFnDef ? [s.inputIdsFnDef, ""] : []),
-    ]),
+    ...slotMeta.flatMap((s) => (s.shortcutMatcherDef ? [s.shortcutMatcherDef, ""] : [])),
     ...slotRenderFnDefs,
     "",
     ...col.viewFns,

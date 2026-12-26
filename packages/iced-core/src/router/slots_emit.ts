@@ -3,11 +3,14 @@ import {
   type AppIrTree,
   type ParallelSlotEntry,
 } from "@draki/core";
+import { assertIdent } from "../emit/primitives.ts";
 import {
   emitPluginDispatchUpdateArm,
   emitSegmentMatchCondition,
   formatDynamicStatePattern,
   formatUpdateCallArgs,
+  paramLocalIdent,
+  stateVariantParamField,
   type EmittedSlotMeta,
   type RouterEmitCollector,
 } from "./helpers.ts";
@@ -29,7 +32,6 @@ export function emitParallelSlotCode(
   const mountArms: string[] = [];
   const animatedVariantPatterns: string[] = [];
   const shortcutArms: string[] = [];
-  const inputIdArms: string[] = [];
 
   const sortedSlotPages = [...slot.pages].sort((a, b) =>
     compareRouteSpecificity(a.segments, b.segments),
@@ -50,7 +52,9 @@ export function emitParallelSlotCode(
     const paramsType =
       page.params.length > 0 ? `${slot.pascalId}${page.variantName}Params` : undefined;
     if (paramsType) {
-      const fields = page.params.map((p) => `    pub ${p}: &'a str,`).join("\n");
+      const fields = page.params
+        .map((p) => `    pub ${assertIdent(p, "route param")}: &'a str,`)
+        .join("\n");
       col.paramsStructs.push(
         [
           "#[derive(Debug, Clone, Copy)]",
@@ -72,13 +76,18 @@ export function emitParallelSlotCode(
       variants.push(`    ${page.variantName},`);
       keyArms.push(`            Self::${page.variantName} => ${JSON.stringify(page.variantName)}.to_string(),`);
     } else if (!unit.hasState && page.params.length > 0) {
-      const fields = page.params.map((p) => `${p}: String`).join(", ");
-      const bindings = page.params.join(", ");
+      const fields = page.params
+        .map((p) => `${stateVariantParamField(p, false)}: String`)
+        .join(", ");
+      const bindings = page.params
+        .map((p) => `${stateVariantParamField(p, false)}: ${paramLocalIdent(p)}`)
+        .join(", ");
+      const fmtArgs = page.params.map(paramLocalIdent).join(", ");
       variants.push(`    ${page.variantName} { ${fields} },`);
       keyArms.push(
         `            Self::${page.variantName} { ${bindings} } => format!(${JSON.stringify(
           `${page.variantName}:${page.params.map(() => "{}").join("/")}`,
-        )}, ${bindings}),`,
+        )}, ${fmtArgs}),`,
       );
     } else if (unit.hasState && page.params.length === 0) {
       variants.push(`    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`);
@@ -89,7 +98,7 @@ export function emitParallelSlotCode(
         const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
         col.updateArms.push(
           [
-            `            AppMessage::${page.appMsgVariant}(msg) => {`,
+            `            AppMessage::${page.appMsgVariant}(__draki_msg) => {`,
             `                if let ${enumName}::${page.variantName}(state) = &mut self.slots.${slot.fieldName} {`,
             `                    state.update(${uArgs}).into_app_task(AppMessage::${page.appMsgVariant})`,
             "                } else {",
@@ -105,24 +114,29 @@ export function emitParallelSlotCode(
         }
       }
     } else {
-      const fields = page.params.map((p) => `${p}: String`).join(", ");
-      const bindings = page.params.join(", ");
+      const fields = page.params
+        .map((p) => `${stateVariantParamField(p, true)}: String`)
+        .join(", ");
+      const bindings = page.params
+        .map((p) => `${stateVariantParamField(p, true)}: ${paramLocalIdent(p)}`)
+        .join(", ");
+      const fmtArgs = page.params.map(paramLocalIdent).join(", ");
       variants.push(
         `    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`,
       );
       keyArms.push(
         `            Self::${page.variantName} { ${bindings}, .. } => format!(${JSON.stringify(
           `${page.variantName}:${page.params.map(() => "{}").join("/")}`,
-        )}, ${bindings}),`,
+        )}, ${fmtArgs}),`,
       );
       if (unit.hasMsg) {
         const pluginArm = emitPluginDispatchUpdateArm(page.appMsgVariant, unit);
         if (pluginArm) col.updateArms.push(pluginArm);
-        const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
+        const uPat = formatDynamicStatePattern(page.params, unit.updateParams, true);
         const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
         col.updateArms.push(
           [
-            `            AppMessage::${page.appMsgVariant}(msg) => {`,
+            `            AppMessage::${page.appMsgVariant}(__draki_msg) => {`,
             `                if let ${enumName}::${page.variantName} ${uPat} = &mut self.slots.${slot.fieldName} {`,
             `                    state.update(${uArgs}).into_app_task(AppMessage::${page.appMsgVariant})`,
             "                } else {",
@@ -132,7 +146,7 @@ export function emitParallelSlotCode(
           ].join("\n"),
         );
         if (unit.hasOnMount) {
-          const mPat = formatDynamicStatePattern(page.params, []);
+          const mPat = formatDynamicStatePattern(page.params, [], true);
           mountArms.push(
             `            Self::${page.variantName} ${mPat} => state.on_mount().into_app_task(AppMessage::${page.appMsgVariant}),`,
           );
@@ -149,14 +163,17 @@ export function emitParallelSlotCode(
     } else if (page.params.length === 0) {
       constructExpr = `Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default())`;
     } else {
-      const initArgs = page.params.map((p) => `${p}.clone()`).join(", ");
+      const initArgs = page.params.map((p) => `${paramLocalIdent(p)}.clone()`).join(", ");
       const stateInit = unit.hasNewConstructor
         ? `${unit.stateModName}::${unit.stateType}::new(${initArgs})`
         : `${unit.stateModName}::${unit.stateType}::default()`;
       const bindings = page.params
-        .map((p) => `let ${p} = ${paramExprs.get(p) ?? "String::new()"};`)
+        .map((p) => `let ${paramLocalIdent(p)} = ${paramExprs.get(assertIdent(p, "route param")) ?? "String::new()"};`)
         .join(" ");
-      constructExpr = `{ ${bindings} Self::${page.variantName} { state: ${stateInit}, ${page.params.join(", ")} } }`;
+      const paramAssigns = page.params
+        .map((p) => `${stateVariantParamField(p, true)}: ${paramLocalIdent(p)}`)
+        .join(", ");
+      constructExpr = `{ ${bindings} Self::${page.variantName} { state: ${stateInit}, ${paramAssigns} } }`;
     }
 
     matchBlocks.push(`        if ${cond} {\n            return ${constructExpr};\n        }`);
@@ -189,27 +206,33 @@ export function emitParallelSlotCode(
       ? `|event| match event { RouteEvent::Local(msg) => AppMessage::${page.appMsgVariant}(msg), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`
       : `|event| match event { RouteEvent::Local(()) => unreachable!(), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`;
 
+    const ownedParamFields = page.params
+      .map((p) => `${assertIdent(p, "route param")}: ${paramLocalIdent(p)}.as_str()`)
+      .join(", ");
     const callArgs: string[] = [];
     if (unit.hasState) callArgs.push("state");
     if (paramsType) {
-      callArgs.push(`${paramsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`);
+      callArgs.push(`${paramsType} { ${ownedParamFields} }`);
     }
     callArgs.push("router", "theme_mode", "anim");
     if (col.devtools) callArgs.push("devtools_hub");
 
+    const patParamBindings = page.params
+      .map((p) => `${stateVariantParamField(p, unit.hasState)}: ${paramLocalIdent(p)}`)
+      .join(", ");
     let pat: string;
     let animPat: string;
     if (!unit.hasState && page.params.length === 0) {
       pat = `${enumName}::${page.variantName}`;
       animPat = pat;
     } else if (!unit.hasState) {
-      pat = `${enumName}::${page.variantName} { ${page.params.join(", ")} }`;
+      pat = `${enumName}::${page.variantName} { ${patParamBindings} }`;
       animPat = `${enumName}::${page.variantName} { .. }`;
     } else if (page.params.length === 0) {
       pat = `${enumName}::${page.variantName}(state)`;
       animPat = `${enumName}::${page.variantName}(_)`;
     } else {
-      pat = `${enumName}::${page.variantName} { state, ${page.params.join(", ")} }`;
+      pat = `${enumName}::${page.variantName} { state, ${patParamBindings} }`;
       animPat = `${enumName}::${page.variantName} { .. }`;
     }
     if (unit.anim.hasContinuousAnim) animatedVariantPatterns.push(animPat);
@@ -218,18 +241,13 @@ export function emitParallelSlotCode(
     );
     if (unit.shortcutCheckLines.length > 0) {
       const paramBind = paramsType
-        ? [`            let params = ${paramsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} };`]
+        ? [`            let params = ${paramsType} { ${ownedParamFields} };`]
         : [];
       const bodyLines = unit.shortcutCheckLines.map((line) =>
         line.startsWith("    ") ? line.slice(4) : line,
       );
       shortcutArms.push(
         [`        ${pat} => {`, ...paramBind, ...bodyLines, "        }"].join("\n"),
-      );
-    }
-    if (unit.inputIds.length > 0) {
-      inputIdArms.push(
-        `        ${animPat} => &[${unit.inputIds.map((id) => JSON.stringify(id)).join(", ")}],`,
       );
     }
   }
@@ -241,7 +259,6 @@ export function emitParallelSlotCode(
   mountArms.push(...fb.mountArms);
   animatedVariantPatterns.push(...fb.animatedVariantPatterns);
   shortcutArms.push(...fb.shortcutArms);
-  inputIdArms.push(...fb.inputIdArms);
 
   const enumDef = [
     "#[derive(Debug)]",
@@ -268,7 +285,7 @@ export function emitParallelSlotCode(
     `        ${fb.fallbackConstruct}`,
     "    }",
     "",
-    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    #[allow(unused_variables, unreachable_patterns, clippy::unit_arg)]",
     "    pub fn on_mount(&mut self, pathname: &str) -> iced::Task<AppMessage> {",
     ...(mountArms.length > 0
       ? ["        match self {", ...mountArms, "            _ => iced::Task::none(),", "        }"]
@@ -304,28 +321,13 @@ export function emitParallelSlotCode(
   if (shortcutArms.length > 0) {
     shortcutMatcherFnName = `match_slot_${slot.fieldName}_shortcut`;
     shortcutMatcherDef = [
-      "#[allow(unused_variables, unreachable_patterns, clippy::needless_borrows_for_generic_args)]",
+      "#[allow(unused_variables, unreachable_patterns, clippy::single_match, clippy::collapsible_match, clippy::needless_borrows_for_generic_args)]",
       `fn ${shortcutMatcherFnName}(slot: &${enumName}, router: &Router, theme_mode: ThemeContext, event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<AppMessage> {`,
       "    match slot {",
       ...shortcutArms,
       "        _ => {}",
       "    }",
       "    None",
-      "}",
-    ].join("\n");
-  }
-
-  let inputIdsFnName: string | undefined;
-  let inputIdsFnDef: string | undefined;
-  if (inputIdArms.length > 0) {
-    inputIdsFnName = `slot_${slot.fieldName}_input_ids`;
-    inputIdsFnDef = [
-      "#[allow(dead_code, unreachable_patterns)]",
-      `fn ${inputIdsFnName}(slot: &${enumName}) -> &'static [&'static str] {`,
-      "    match slot {",
-      ...inputIdArms,
-      "        _ => &[],",
-      "    }",
       "}",
     ].join("\n");
   }
@@ -338,6 +340,5 @@ export function emitParallelSlotCode(
     renderFnDef,
     animatedVariantPatterns,
     ...(shortcutMatcherFnName ? { shortcutMatcherFnName, shortcutMatcherDef } : {}),
-    ...(inputIdsFnName ? { inputIdsFnName, inputIdsFnDef } : {}),
   };
 }

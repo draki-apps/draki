@@ -1,15 +1,26 @@
+export interface RouterRuntimeEmitParams {
+  routeVariants: string[];
+  routeMatchBlocks: string[];
+  routeToPathArms: string[];
+  appMsgVariants: string[];
+  devtools?: boolean;
+  hasAnyShortcuts?: boolean;
+  trackShortcutInputs?: boolean;
+}
+
 /**
  * Emits target-agnostic `draki_runtime` re-exports, thin Iced theme conversion glue,
  * the app-specific `Route` enum (`impl DrakiRoute`), and `AppMessage`.
  */
-export function emitRouterAndThemeRuntime(
-  routeVariants: string[],
-  routeMatchBlocks: string[],
-  routeToPathArms: string[],
-  appMsgVariants: string[],
+export function emitRouterAndThemeRuntime({
+  routeVariants,
+  routeMatchBlocks,
+  routeToPathArms,
+  appMsgVariants,
   devtools = false,
   hasAnyShortcuts = false,
-): string[] {
+  trackShortcutInputs = false,
+}: RouterRuntimeEmitParams): string[] {
   return [
     "#[allow(unused_imports)]",
     "pub use draki_runtime::{",
@@ -80,9 +91,12 @@ export function emitRouterAndThemeRuntime(
     "    Noop,",
     ...(hasAnyShortcuts
       ? [
-          "    ShortcutKey(draki_runtime::shortcut::ShortcutKeyEvent),",
-          "    ShortcutFocusProbe(u64, bool),",
-          "    ShortcutFocusComplete(u64),",
+          "    ShortcutKey(iced::window::Id, draki_runtime::shortcut::ShortcutKeyEvent),",
+          ...(trackShortcutInputs
+            ? [
+                "    ShortcutFocusResolved(iced::window::Id, draki_runtime::shortcut::ShortcutKeyEvent, bool),",
+              ]
+            : []),
         ]
       : []),
     ...(devtools

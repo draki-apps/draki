@@ -11,7 +11,7 @@
     "crates": {
       "iced": {
         "version": "0.14",
-        "features": ["svg", "image"]
+        "features": ["svg", "image", "advanced"]
       },
       "draki-iced-core": "0.1"
     }

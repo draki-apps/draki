@@ -49,7 +49,6 @@ export interface EmittedRoutedUnit {
   updateParams: string[];
   updateNeedsPathname: boolean;
   shortcutCheckLines: string[];
-  inputIds: string[];
 }
 
 /**
@@ -97,9 +96,6 @@ export function emitRoutedUnitViewAndState(
   col.recordTransitionConfig(anim);
 
   const hoistPool = createViewHoistPool(ir.root);
-  const inputIdCollector = col.trackShortcutInputs
-    ? { prefix: moduleName, next: 0, ids: [] as string[] }
-    : undefined;
   const viewCtx = {
     ...(combinedFields ? combinedFields.ctxFields : {}),
     mode:
@@ -125,12 +121,13 @@ export function emitRoutedUnitViewAndState(
     hoistPool,
     autoMessages,
     devtools: col.devtools,
-    ...(inputIdCollector ? { inputIdCollector } : {}),
+    hasAnyShortcuts: col.hasAnyShortcuts,
+    trackComboBoxFocus: col.trackShortcutInputs && col.hasAnyComboBox,
   };
   const body = emitNode(ir.root, viewCtx);
   const shortcutCheckLines = emitUnitShortcutChecks(
     ir.shortcuts,
-    { ...viewCtx, hoistPool: undefined, inputIdCollector: undefined },
+    { ...viewCtx, hoistPool: undefined },
     appMsgVariant,
     "                ",
   );
@@ -220,6 +217,5 @@ export function emitRoutedUnitViewAndState(
     updateParams,
     updateNeedsPathname,
     shortcutCheckLines,
-    inputIds: inputIdCollector ? inputIdCollector.ids : [],
   };
 }

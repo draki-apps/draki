@@ -12,6 +12,17 @@ export function sanitizeVariantSeed(raw: string): string {
   return raw.replace(/[^A-Za-z0-9]+/g, "_");
 }
 
+function emitEffectArgForFormat(arg: EffectArgExpr, cb: OpEmitCallbacks): string {
+  const raw = cb.emitEffectArgAsString(arg);
+  if (raw.endsWith(".to_string()")) {
+    return raw.slice(0, -".to_string()".length);
+  }
+  if (raw.endsWith(".clone()")) {
+    return `&${raw.slice(0, -".clone()".length)}`;
+  }
+  return raw;
+}
+
 function emitEffectArgAsStrRef(arg: EffectArgExpr, cb: OpEmitCallbacks): string {
   const raw = cb.emitEffectArgAsString(arg);
   if (raw.startsWith('"') && raw.endsWith(".to_string()")) {
@@ -256,7 +267,7 @@ function emitPluginPayloadExpr(
   }
   if (op.args.length === 0) return "String::new()";
   if (op.args.length === 1) return cb.emitEffectArgAsString(op.args[0]!);
-  return `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => cb.emitEffectArgAsString(a)).join(", ")})`;
+  return `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => emitEffectArgForFormat(a, cb)).join(", ")})`;
 }
 
 export interface OpEmitCallbacks {

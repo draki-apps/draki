@@ -246,16 +246,19 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
     );
   }
   let expr = `iced::widget::text_editor(&${statePathExpr(contentProp.path, ctx, contentProp.source)})`;
-  if (ctx.inputIdCollector && ctx.loopItemOwned === undefined) {
-    const editorId = `__draki_ed_${ctx.inputIdCollector.prefix}_${ctx.inputIdCollector.next++}`;
-    ctx.inputIdCollector.ids.push(editorId);
-    expr += `.id(iced::widget::Id::new(${escapeRustString(editorId)}))`;
-  }
   if (node.props.placeholder) {
     expr += `.placeholder(${emitStringRefExpr(node.props.placeholder, ctx)})`;
   }
   if (node.props.on_action) {
     expr += `.on_action(${emitPayloadMessageClosure(node.props.on_action, "TextEditor", "onAction", ctx)})`;
+  }
+  if (ctx.hasAnyShortcuts) {
+    // Iced 0.14 `TextEditor` handles `Binding::Unfocus` (Escape) without calling
+    // `shell.capture_event()`, leaving `status == Ignored` while already clearing focus.
+    // Wrapping `Binding::Unfocus` in `Binding::Sequence(vec![Binding::Unfocus])` triggers
+    // `shell.capture_event()` so `allowInInput: false` Escape shortcuts do not fire on the
+    // unfocus keypress, while a second Escape after unfocus fires normally.
+    expr += `.key_binding(|key_press| match iced::widget::text_editor::Binding::from_key_press(key_press) { Some(iced::widget::text_editor::Binding::Unfocus) => Some(iced::widget::text_editor::Binding::Sequence(vec![iced::widget::text_editor::Binding::Unfocus])), other => other })`;
   }
   if (node.props.highlight) {
     const syntaxExpr = emitStringRefExpr(node.props.highlight, ctx, `"md"`);
@@ -271,6 +274,16 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
   const fontExpr = emitFontStruct(node.props, "TextEditor");
   if (fontExpr) expr += `.font(${fontExpr})`;
   return expr;
+}
+
+function wrapClosureOutput(rawClosure: string, ctor: string): string {
+  if (rawClosure.startsWith("|v| ")) {
+    return `|v| ${ctor}(${rawClosure.slice(4)})`;
+  }
+  if (rawClosure.startsWith("|_| ")) {
+    return `|_| ${ctor}(${rawClosure.slice(4)})`;
+  }
+  return `move |v| ${ctor}((${rawClosure})(v))`;
 }
 
 export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
@@ -291,14 +304,47 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
     const valExpr = statePathExpr(node.props.value.path, ctx, node.props.value.source);
     selectionExpr = `(!${valExpr}.is_empty()).then_some(&${valExpr})`;
   }
-  const onSelected = emitPayloadMessageClosure(handlerProp, "ComboBox", "onSelect", ctx);
+  const rawOnSelected = emitPayloadMessageClosure(handlerProp, "ComboBox", "onSelect", ctx);
+  const onSelected = ctx.trackComboBoxFocus
+    ? wrapClosureOutput(rawOnSelected, "__DrakiComboBoxMsg::Selected")
+    : rawOnSelected;
   let expr = `iced::widget::combo_box(${stateRef}, ${placeholder}, ${selectionExpr}, ${onSelected})`;
   if (node.props.on_query_change) {
-    expr += `.on_input(${emitPayloadMessageClosure(node.props.on_query_change, "ComboBox", "onQueryChange", ctx)})`;
+    const rawOnInput = emitPayloadMessageClosure(
+      node.props.on_query_change,
+      "ComboBox",
+      "onQueryChange",
+      ctx,
+    );
+    expr += `.on_input(${
+      ctx.trackComboBoxFocus ? wrapClosureOutput(rawOnInput, "__DrakiComboBoxMsg::Inner") : rawOnInput
+    })`;
+  }
+  if (ctx.trackComboBoxFocus) {
+    if (node.props.on_open) {
+      expr += `.on_open(__DrakiComboBoxMsg::Opened(Some(${emitUnitMessageExpr(node.props.on_open, "ComboBox", "onOpen", ctx)})))`;
+    } else {
+      expr += ".on_open(__DrakiComboBoxMsg::Opened(None))";
+    }
+    if (node.props.on_close) {
+      expr += `.on_close(__DrakiComboBoxMsg::Closed(Some(${emitUnitMessageExpr(node.props.on_close, "ComboBox", "onClose", ctx)})))`;
+    } else {
+      expr += ".on_close(__DrakiComboBoxMsg::Closed(None))";
+    }
+  } else {
+    if (node.props.on_open) {
+      expr += `.on_open(${emitUnitMessageExpr(node.props.on_open, "ComboBox", "onOpen", ctx)})`;
+    }
+    if (node.props.on_close) {
+      expr += `.on_close(${emitUnitMessageExpr(node.props.on_close, "ComboBox", "onClose", ctx)})`;
+    }
   }
   const width = readLength(node.props, "width", "ComboBox");
   if (width) expr += `.width(${emitLength(width)})`;
   const padding = readPadding(node.props, "padding", "ComboBox");
   if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (ctx.trackComboBoxFocus) {
+    return `__DrakiComboBoxFocus::new(${expr})`;
+  }
   return expr;
 }

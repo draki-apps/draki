@@ -14,7 +14,6 @@ export interface SlotFallbackOutput {
   mountArms: string[];
   animatedVariantPatterns: string[];
   shortcutArms: string[];
-  inputIdArms: string[];
 }
 
 export function emitSlotFallback(
@@ -29,7 +28,6 @@ export function emitSlotFallback(
   const mountArms: string[] = [];
   const animatedVariantPatterns: string[] = [];
   const shortcutArms: string[] = [];
-  const inputIdArms: string[] = [];
 
   if (!slot.fallback) {
     variants.push("    Empty,");
@@ -43,7 +41,6 @@ export function emitSlotFallback(
       mountArms,
       animatedVariantPatterns,
       shortcutArms,
-      inputIdArms,
     };
   }
 
@@ -74,7 +71,7 @@ export function emitSlotFallback(
       const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
       col.updateArms.push(
         [
-          `            AppMessage::${fb.appMsgVariant}(msg) => {`,
+          `            AppMessage::${fb.appMsgVariant}(__draki_msg) => {`,
           `                if let ${enumName}::Default(state) = &mut self.slots.${slot.fieldName} {`,
           `                    state.update(${uArgs}).into_app_task(AppMessage::${fb.appMsgVariant})`,
           "                } else {",
@@ -106,7 +103,6 @@ export function emitSlotFallback(
   if (col.devtools) {
     fnParams.push("    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,");
   }
-
   col.viewFns.push(
     [
       "#[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
@@ -142,12 +138,6 @@ export function emitSlotFallback(
     );
     shortcutArms.push([`        ${fbPat} => {`, ...bodyLines, "        }"].join("\n"));
   }
-  if (unit.inputIds.length > 0) {
-    const fbAnimPat = unit.hasState ? `${enumName}::Default(_)` : `${enumName}::Default`;
-    inputIdArms.push(
-      `        ${fbAnimPat} => &[${unit.inputIds.map((id) => JSON.stringify(id)).join(", ")}],`,
-    );
-  }
 
   return {
     fallbackConstruct,
@@ -157,6 +147,5 @@ export function emitSlotFallback(
     mountArms,
     animatedVariantPatterns,
     shortcutArms,
-    inputIdArms,
   };
 }

@@ -45,8 +45,10 @@ export interface EmitViewContext {
   loopItemLocalBorrow?: boolean;
   /** Enable embedded DevTools element wrappers and live chart instrumentation. */
   devtools?: boolean;
-  /** Collects static input/editor widget IDs for in-app shortcut focus guards. */
-  inputIdCollector?: { prefix: string; next: number; ids: string[] };
+  /** True when the app declares any in-app keyboard shortcuts (wires TextEditor Escape capture). */
+  hasAnyShortcuts?: boolean;
+  /** True when `<ComboBox>` should be wrapped in `__DrakiComboBoxFocus` for focusable::count(). */
+  trackComboBoxFocus?: boolean;
 }
 
 export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;
@@ -77,6 +79,20 @@ function visitChildNodes(n: IrNode, visit: (child: IrNode) => void): void {
   for (const child of n.children) {
     if (child.kind === "node") visit(child.node);
   }
+}
+
+export function irNodeHasTag(root: IrNode, tag: string): boolean {
+  let found = false;
+  function visit(n: IrNode): void {
+    if (found) return;
+    if (n.tag === tag) {
+      found = true;
+      return;
+    }
+    visitChildNodes(n, visit);
+  }
+  visit(root);
+  return found;
 }
 
 export function analyzeNodeAnimations(node: IrNode): TreeAnimAnalysis {

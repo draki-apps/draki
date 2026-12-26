@@ -4,15 +4,19 @@ import { describe, test } from "node:test";
 import {
   Button,
   Column,
+  ComboBox,
   Container,
+  For,
   Input,
   StaticEvalError,
   Text,
   TextEditor,
   batch,
+  createContractAction,
   localLottie,
   navigate,
   runWithEvalContext,
+  useParams,
   useRoute,
   useShortcut,
   useShortcuts,
@@ -41,6 +45,21 @@ function assertValidRustSyntax(code: string): void {
     0,
     `Generated Rust failed rustfmt syntax check:\n${res.stderr}`,
   );
+}
+
+function extractBraceBlock(src: string, openIdx: number): { body: string; endIdx: number } {
+  assert.equal(src[openIdx], "{");
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        return { body: src.slice(openIdx + 1, i), endIdx: i + 1 };
+      }
+    }
+  }
+  throw new Error("unbalanced braces in generated Rust block");
 }
 
 function emitSinglePageApp(
@@ -3804,7 +3823,10 @@ describe("@draki/iced-core codegen", () => {
     const nfDocsIdx = renderNotFoundBlock.indexOf("view_not_found_docs(");
     const nfRootIdx = renderNotFoundBlock.indexOf("view_not_found_root(");
     assert.ok(nfDocsIdx > 0 && nfRootIdx > nfDocsIdx);
-    assert.match(renderNotFoundBlock, /!segments\.is_empty\(\)\s*&&\s*segments\[0\] == "docs"/);
+    assert.match(
+      renderNotFoundBlock,
+      /!__draki_segments\.is_empty\(\)\s*&&\s*__draki_segments\[0\] == "docs"/,
+    );
 
     // Boundary local state & useRoute() controls
     assert.ok(code.includes("pub boundaries: BoundaryStates"));
@@ -3920,10 +3942,10 @@ describe("@draki/iced-core codegen", () => {
     assert.ok(!code.includes("struct BoundaryStates"));
     assert.match(code, /RouteEvent::Router\(\s*RouterMessage::SetError\(None\)\s*\)/);
     assert.match(code, /if __draki_rest\.is_empty\(\)\s*\{\s*"\/"\.to_string\(\)/);
-    assert.match(code, /format!\("\/\{\}\/\{\}", org, __draki_rest\)/);
+    assert.match(code, /format!\("\/\{\}\/\{\}", __draki_param_org, __draki_rest\)/);
     const renderNotFound = code.slice(code.indexOf("fn render_not_found"), code.indexOf("pub fn view("));
-    assert.match(renderNotFound, /let org = segments\[1\];/);
-    assert.ok(renderNotFound.includes("NotFoundOrgsOrgParams { org }"));
+    assert.match(renderNotFound, /let __draki_param_org = __draki_segments\[1\];/);
+    assert.match(renderNotFound, /NotFoundOrgsOrgParams\s*\{\s*org:\s*__draki_param_org,?\s*\}/);
     assert.ok(renderNotFound.includes("404 — Page Not Found"));
   });
 
@@ -4111,6 +4133,8 @@ describe("@draki/iced-core codegen", () => {
       parallelSlots: [
         {
           name: "inspector",
+          layoutIndex: 0,
+          baseSegments: [],
           fieldName: "inspector",
           pascalId: "Inspector",
           pages: [],
@@ -4154,12 +4178,100 @@ describe("@draki/iced-core codegen", () => {
       const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out", { devtools }));
       assertValidRustSyntax(code);
       assert.ok(code.includes("const DRAKI_DECLARED_SHORTCUTS:"));
-      assert.ok(code.includes("ShortcutKey(draki_runtime::shortcut::ShortcutKeyEvent)"));
-      assert.ok(code.includes("ShortcutFocusProbe(u64, bool)"));
-      assert.ok(code.includes("ShortcutFocusComplete(u64)"));
-      assert.ok(code.includes("iced::widget::operation::is_focused"));
+      assert.match(
+        code,
+        /ShortcutKey\(\s*iced::window::Id,\s*draki_runtime::shortcut::ShortcutKeyEvent,?\s*\)/,
+      );
+      assert.match(
+        code,
+        /ShortcutFocusResolved\(\s*iced::window::Id,\s*draki_runtime::shortcut::ShortcutKeyEvent,\s*bool,?\s*\)/,
+      );
+      // Old broken static-ID probing machinery must be completely gone.
+      assert.ok(!code.includes("ShortcutFocusProbe("));
+      assert.ok(!code.includes("ShortcutFocusComplete("));
+      assert.ok(!code.includes("fn active_shortcut_input_ids("));
+      assert.ok(!code.includes("fn slot_inspector_input_ids("));
+      assert.ok(!code.includes("__draki_in_"));
+      assert.ok(!code.includes("__draki_ed_"));
       assert.ok(code.includes("fn match_slot_inspector_shortcut("));
-      assert.ok(code.includes("fn slot_inspector_input_ids("));
+      assert.ok(code.includes("fn match_not_found_shortcut("));
+      assert.ok(code.includes("fn dispatch_shortcut_for_window("));
+
+      // Verify single Iced 0.14 focusable::count() probe (with multi-window operation::scope)
+      // and primary_window_closed guard in BOTH handle_shortcut_key and dispatch_shortcut_for_window.
+      const dispatchStart = code.indexOf("fn dispatch_shortcut_for_window(");
+      const handleStart = code.indexOf("fn handle_shortcut_key(", dispatchStart);
+      const handleEnd = code.indexOf("pub fn subscription(", handleStart);
+      assert.ok(dispatchStart > 0 && handleStart > dispatchStart && handleEnd > handleStart);
+      const dispatchBody = code.slice(dispatchStart, handleStart);
+      const handleBody = code.slice(handleStart, handleEnd);
+      assert.match(
+        dispatchBody,
+        /if self\.primary_window_closed\s*\|\|\s*\(self\.primary_window\.is_some\(\)\s*&&\s*self\.primary_window\s*!=\s*Some\(window_id\)\)\s*\{\s*return iced::Task::none\(\);/,
+      );
+      assert.match(
+        handleBody,
+        /if !self\.secondary_windows\.contains_key\(&window_id\)\s*&&\s*\(self\.primary_window_closed\s*\|\|\s*\(self\.primary_window\.is_some\(\)\s*&&\s*self\.primary_window\s*!=\s*Some\(window_id\)\)\)\s*\{\s*return iced::Task::none\(\);/,
+      );
+      assert.ok(handleBody.includes("iced::advanced::widget::operate("));
+      assert.ok(handleBody.includes("iced::advanced::widget::operation::focusable::count()"));
+      assert.ok(handleBody.includes("iced::advanced::widget::operation::scope("));
+      assert.ok(handleBody.includes("__draki_window_root_id(window_id)"));
+      assert.ok(handleBody.includes("count.focused.is_some()"));
+
+      // Verify view_for_window tags window root containers with __draki_window_root_id(window),
+      // strictly scoped to pub fn view_for_window's own function body.
+      const appImplStart = code.indexOf("impl App {");
+      assert.ok(appImplStart > 0);
+      const viewWinStart = code.indexOf("pub fn view_for_window(", appImplStart);
+      assert.ok(viewWinStart > appImplStart);
+      const viewWinBody = extractBraceBlock(code, code.indexOf("{", viewWinStart)).body;
+      assert.ok(viewWinBody.includes(".id(__draki_window_root_id(window))"));
+
+      // Verify App::update routes ShortcutKey & ShortcutFocusResolved cleanly in both devtools modes.
+      const updateStart = code.indexOf("pub fn update(", appImplStart);
+      assert.ok(updateStart > appImplStart);
+      const updateBody = extractBraceBlock(code, code.indexOf("{", updateStart)).body;
+      assert.match(
+        updateBody,
+        /AppMessage::ShortcutKey\(win_id,\s*event\)\s*=>\s*self\.handle_shortcut_key\(win_id,\s*event\)/,
+      );
+      assert.match(
+        updateBody,
+        /AppMessage::ShortcutFocusResolved\(win_id,\s*event,\s*focused\)\s*=>\s*\{\s*self\.dispatch_shortcut_for_window\(win_id,\s*event,\s*focused\)\s*\}/,
+      );
+      if (devtools) {
+        const applyStart = code.indexOf("fn apply_message(", appImplStart);
+        assert.ok(applyStart > appImplStart && updateStart > applyStart);
+        const applyBody = extractBraceBlock(code, code.indexOf("{", applyStart)).body;
+        assert.match(
+          applyBody,
+          /AppMessage::ShortcutKey\(win_id,\s*event\)\s*=>\s*self\.handle_shortcut_key\(win_id,\s*event\)/,
+        );
+        assert.match(
+          applyBody,
+          /AppMessage::ShortcutFocusResolved\(win_id,\s*event,\s*focused\)\s*=>\s*\{\s*self\.dispatch_shortcut_for_window\(win_id,\s*event,\s*focused\)\s*\}/,
+        );
+        assert.match(updateBody, /self\.apply_message\(other\)/);
+      }
+
+      // Verify TextEditor Escape unfocus capture wrapper is emitted when shortcuts exist.
+      const viewHomeStart = code.indexOf("fn view_page_home");
+      assert.ok(viewHomeStart > 0);
+      const viewHomeCompact = extractBraceBlock(code, code.indexOf("{", viewHomeStart))
+        .body.replace(/\s+/g, " ");
+      assert.match(
+        viewHomeCompact,
+        /iced::widget::text_editor\(\s*&state\.editor,?\s*\).*\.key_binding\(\s*\|key_press\|\s*(?:\{\s*)?match iced::widget::text_editor::Binding::from_key_press\(\s*key_press,?\s*\)\s*\{\s*Some\(\s*iced::widget::text_editor::Binding::Unfocus,?\s*\)\s*=>\s*(?:\{\s*)?Some\(\s*iced::widget::text_editor::Binding::Sequence\(\s*vec!\[\s*iced::widget::text_editor::Binding::Unfocus,?\s*\],?\s*\),?\s*\),?\s*(?:\}\s*)?other\s*=>\s*other,?\s*\},?\s*(?:\}\s*)?,?\s*\)/,
+      );
+      // Explicit user `id` on <Input> is strictly preserved inside fn view_slot_inspector_default.
+      const viewSlotStart = code.indexOf("fn view_slot_inspector_default");
+      assert.ok(viewSlotStart > 0);
+      const viewSlotBody = extractBraceBlock(code, code.indexOf("{", viewSlotStart)).body;
+      assert.match(
+        viewSlotBody,
+        /text_input\([\s\S]*?\.id\(iced::widget::Id::new\("slot-filter"\)\)/,
+      );
 
       // Verify platform-portable ShortcutBinding emissions (cmd_or_ctrl: true, exact modifiers & flags).
       assert.match(
@@ -4180,20 +4292,9 @@ describe("@draki/iced-core codegen", () => {
       );
       assert.match(code, /RouterMessage::Push\(\s*Location::parse\(\s*"\/settings",?\s*\),?\s*\)/);
 
-      // Correlate widget .id(...) emissions with active_shortcut_input_ids() and slot_inspector_input_ids().
-      assert.match(code, /text_input\([\s\S]*?\.id\(iced::widget::Id::new\("__draki_in_page_home_0"\)\)/);
-      assert.match(code, /text_editor\([\s\S]*?\.id\(iced::widget::Id::new\("__draki_ed_page_home_1"\)\)/);
-      assert.match(code, /text_input\([\s\S]*?\.id\(iced::widget::Id::new\("slot-filter"\)\)/);
-      const idsStart = code.indexOf("fn active_shortcut_input_ids(");
-      const idsEnd = code.indexOf("fn handle_shortcut_key(", idsStart);
-      assert.ok(idsStart > 0 && idsEnd > idsStart);
-      const idsBody = code.slice(idsStart, idsEnd);
-      assert.match(idsBody, /vec!\["__draki_in_page_home_0",\s*"__draki_ed_page_home_1"\]/);
-      assert.ok(idsBody.includes("slot_inspector_input_ids(&self.slots.inspector)"));
-
       // Scope LIFO + when-guard + page-before-slot-before-layout assertions strictly to fn match_shortcut.
       const matchStart = code.indexOf("fn match_shortcut(");
-      const matchEnd = code.indexOf("fn active_shortcut_input_ids(", matchStart);
+      const matchEnd = code.indexOf("fn dispatch_shortcut_for_window(", matchStart);
       assert.ok(matchStart > 0 && matchEnd > matchStart);
       const matchBody = code.slice(matchStart, matchEnd);
 
@@ -4211,9 +4312,13 @@ describe("@draki/iced-core codegen", () => {
         matchBody,
         /PageState::Settings => \{\s*if let Some\(msg\) = match_slot_inspector_shortcut\([\s\S]*?if let Some\(msg\) = self\.match_layout_root_shortcut/,
       );
+      // 404 branch delegates to match_not_found_shortcut so layout & slot shortcuts still work on 404.
+      assert.ok(matchBody.includes("self.match_not_found_shortcut(event, input_focused)"));
     }
 
-    // Negative control: app where all shortcuts set allowInInput: true skips input ID tracking.
+    // Control: app where all shortcuts set allowInInput: true still emits shortcut dispatch
+    // (DRAKI_DECLARED_SHORTCUTS + direct dispatch_shortcut_for_window(..., false)), while skipping
+    // focusable::count() & iced::advanced.
     const allowInInputPage = runWithEvalContext({}, (ctx) => {
       const [val, setVal] = useUiState("", "val");
       useShortcut("Escape", setVal.clear, { allowInInput: true });
@@ -4250,9 +4355,27 @@ describe("@draki/iced-core codegen", () => {
       ),
     );
     assertValidRustSyntax(allowAllCode);
-    assert.ok(!allowAllCode.includes("__draki_in_"));
+    assert.ok(allowAllCode.includes("const DRAKI_DECLARED_SHORTCUTS:"));
+    const allowHandleStart = allowAllCode.indexOf("fn handle_shortcut_key(");
+    const allowHandleEnd = allowAllCode.indexOf("pub fn subscription(", allowHandleStart);
+    assert.ok(allowHandleStart > 0 && allowHandleEnd > allowHandleStart);
+    const allowHandleBody = allowAllCode.slice(allowHandleStart, allowHandleEnd);
+    assert.ok(allowHandleBody.includes("self.dispatch_shortcut_for_window(window_id, event, false)"));
+    assert.ok(!allowAllCode.includes("iced::advanced"));
+    assert.ok(!allowAllCode.includes("ShortcutFocusResolved"));
+    assert.ok(!allowAllCode.includes("__draki_window_root_id"));
 
-    // Negative control: app without shortcuts emits zero shortcut runtime boilerplate.
+    // Negative control: app without shortcuts emits zero shortcut runtime boilerplate and no TextEditor key_binding.
+    const plainWithEditorEval = runWithEvalContext({}, (ctx) => {
+      const ed = useTextEditor("", "ed");
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/settings/page.tsx",
+        local_states: ctx.localStates.decls,
+        root: validateAndLowerNode(jsx(TextEditor, { content: ed, placeholder: "Plain" })),
+      };
+    });
     const plainCode = formatRustCode(
       generateAppRouterRs(
         {
@@ -4269,7 +4392,7 @@ describe("@draki/iced-core codegen", () => {
               viewFnName: "view_page_settings",
               params: [],
               layoutIndices: [],
-              ir: settingsEval,
+              ir: plainWithEditorEval,
             },
           ],
         },
@@ -4280,6 +4403,1759 @@ describe("@draki/iced-core codegen", () => {
     assert.ok(!plainCode.includes("DRAKI_DECLARED_SHORTCUTS"));
     assert.ok(!plainCode.includes("ShortcutKey("));
     assert.ok(!plainCode.includes("fn match_shortcut("));
+    assert.ok(!plainCode.includes("iced::advanced"));
+    assert.ok(!plainCode.includes(".key_binding("));
+  });
+
+  test("emits dynamic layout useParams() shortcuts, dynamic layout param reset, updateParams filtering, and <For> input focus safety", () => {
+    const orgContract: RustContractSpec = {
+      rsPath: "app/orgs/[org]/layout.rs",
+      genTsPath: "app/orgs/[org]/.draki/layout.gen.ts",
+      structName: "OrgLayoutState",
+      messageName: "Message",
+      enums: [],
+      fields: [],
+      methods: [
+        { name: "load_org", kind: "action", params: [], onMount: true },
+        {
+          name: "pin_org",
+          kind: "action",
+          params: [{ name: "org", rustType: "&str", tsType: "string" }],
+        },
+      ],
+    };
+
+    const orgLayoutEval: IrDocument = runWithEvalContext({ allowedParams: ["org"] }, (ctx) => {
+      const { org } = useParams<{ org: string }>();
+      const [targetOrg] = useUiState("acme", "targetOrg");
+      const [drawerOpen, setDrawerOpen] = useUiState(false, "drawerOpen");
+      const pinOrg = createContractAction<[string]>("PinOrg", { payload: true });
+      useShortcut("CmdOrCtrl+P", setDrawerOpen.toggle, { when: targetOrg.eq(org) });
+      useShortcut("Alt+P", pinOrg(org));
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Text, { children: org }),
+            jsx(Text, { children: drawerOpen.select("open", "closed") }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/orgs/[org]/layout.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    // Page under dynamic layout with NO shortcuts of its own + <For> inputs/editors
+    const orgDetailEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [items] = useUiState(["a", "b"], "items");
+      const [query, setQuery] = useUiState("", "query");
+      const ed = useTextEditor("", "ed");
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(For, {
+              each: items,
+              children: () => jsx(Input, { value: query, onChange: setQuery }),
+            }),
+            jsx(For, {
+              each: items.filter((s) => s.isEmpty().not()),
+              children: () => jsx(TextEditor, { content: ed }),
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/orgs/[org]/detail/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [
+        {
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          tsxPath: "app/orgs/[org]/layout.tsx",
+          rsPath: "app/orgs/[org]/layout.rs",
+          contract: orgContract,
+          moduleName: "layout_orgs_org",
+          fieldName: "orgs_org",
+          appMsgVariant: "LayoutOrgsOrg",
+          viewFnName: "view_layout_orgs_org",
+          params: ["org"],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: orgLayoutEval,
+        },
+      ],
+      parallelSlots: [
+        {
+          name: "inspector",
+          layoutIndex: 0,
+          baseSegments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          fieldName: "inspector",
+          pascalId: "Inspector",
+          pages: [],
+          fallback: {
+            tsxPath: "app/orgs/[org]/@inspector/default.tsx",
+            moduleName: "slot_inspector_default",
+            appMsgVariant: "SlotInspectorDefault",
+            viewFnName: "view_slot_inspector_default",
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/orgs/[org]/@inspector/default.tsx",
+              root: validateAndLowerNode(jsx(Text, { children: "Inspector" })),
+            },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+            { kind: "static", name: "detail" },
+          ],
+          tsxPath: "app/orgs/[org]/detail/page.tsx",
+          variantName: "OrgsOrgDetail",
+          moduleName: "page_orgs_org_detail",
+          appMsgVariant: "PageOrgsOrgDetail",
+          viewFnName: "view_page_orgs_org_detail",
+          params: ["org"],
+          layoutIndices: [0],
+          ir: orgDetailEval,
+        },
+      ],
+    };
+
+    const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out", { devtools: true }));
+    assertValidRustSyntax(code);
+
+    // 1. Dynamic layout shortcut helper takes params: LayoutOrgsOrgParams<'_> and converts param arg with .to_string().
+    const helperStart = code.indexOf("fn match_layout_orgs_org_shortcut(");
+    const helperEnd = code.indexOf("fn match_not_found_shortcut(", helperStart);
+    assert.ok(helperStart > 0 && helperEnd > helperStart);
+    const helperBody = code.slice(helperStart, helperEnd);
+    assert.match(helperBody, /params:\s*LayoutOrgsOrgParams<'_>/);
+    assert.match(helperBody, /draki_ops::str_eq\(\s*&state\.ui\.target_org,\s*params\.org,?\s*\)/);
+    assert.ok(helperBody.includes("params.org.to_string()"));
+
+    // 2. Child page without its own shortcuts still binds `org` hygienically in match_shortcut to call the dynamic layout helper.
+    const matchStart = code.indexOf("fn match_shortcut(");
+    assert.ok(matchStart > 0);
+    const matchBody = extractBraceBlock(code, code.indexOf("{", matchStart)).body;
+    assert.match(
+      matchBody,
+      /PageState::OrgsOrgDetail\s*\{\s*state,\s*org:\s*__draki_param_org,?\s*\}\s*=>\s*\{[\s\S]*?self\.match_layout_orgs_org_shortcut\(\s*LayoutOrgsOrgParams\s*\{\s*org:\s*__draki_param_org\.as_str\(\),?\s*\},\s*event,\s*input_focused,?\s*\)/,
+    );
+
+    // 3. Scope LayoutStates dynamic param assertions strictly to struct + impl LayoutStates
+    // (stopping before InspectorSlotState / ParallelSlotStates so slot methods cannot mask missing layout methods).
+    const layoutStructStart = code.indexOf("pub struct LayoutStates");
+    const slotEnumStart = code.indexOf("pub enum InspectorSlotState", layoutStructStart);
+    assert.ok(layoutStructStart > 0 && slotEnumStart > layoutStructStart);
+    const layoutStatesBlock = code.slice(layoutStructStart, slotEnumStart);
+    assert.ok(layoutStatesBlock.includes("__draki_key_orgs_org: Option<String>"));
+    assert.ok(
+      layoutStatesBlock.includes("fn __draki_key_for_orgs_org(pathname: &str) -> Option<String>"),
+    );
+    assert.ok(layoutStatesBlock.includes("pub fn from_pathname(pathname: &str) -> Self"));
+    assert.match(
+      layoutStatesBlock,
+      /if Self::__draki_key_for_orgs_org\(pathname\)\.is_some\(\)\s*\{\s*self\.orgs_org\s*\.on_mount\(\)/,
+    );
+    assert.match(
+      layoutStatesBlock,
+      /pub fn sync_for_pathname\(&mut self,\s*pathname: &str\)[\s\S]*?self\.orgs_org\s*=\s*[\w:]+::default\(\);[\s\S]*?if self\.__draki_key_orgs_org\.is_some\(\)\s*\{[\s\S]*?self\.orgs_org\s*\.on_mount\(\)/,
+    );
+    const appDefaultStart = code.indexOf("impl Default for App");
+    const appImplStart = code.indexOf("impl App {", appDefaultStart);
+    assert.ok(appDefaultStart > 0 && appImplStart > appDefaultStart);
+    assert.ok(
+      code.slice(appDefaultStart, appImplStart).includes("LayoutStates::from_pathname(router.pathname())"),
+    );
+    const openSecStart = code.indexOf("fn open_secondary_window(");
+    const openSecEnd = code.indexOf("fn handle_window_command(", openSecStart);
+    assert.ok(openSecStart > 0 && openSecEnd > openSecStart);
+    assert.ok(
+      code.slice(openSecStart, openSecEnd).includes("LayoutStates::from_pathname(&initial_path)"),
+    );
+    assert.ok(code.includes("self.layouts.sync_for_pathname(&next_path)"));
+
+    // 4. <For> inputs emit zero static IDs, while <TextEditor> inside <For> wraps Escape strictly inside view_page_orgs_org_detail.
+    assert.ok(!code.includes("__draki_in_"));
+    assert.ok(!code.includes("__draki_ed_"));
+    const viewDetailStart = code.indexOf("fn view_page_orgs_org_detail");
+    assert.ok(viewDetailStart > 0);
+    const viewDetailBody = extractBraceBlock(code, code.indexOf("{", viewDetailStart)).body;
+    assert.ok(viewDetailBody.includes("iced::widget::text_editor::Binding::Sequence"));
+
+    // 5. DevTools matched_route formats route pattern with leading slash strictly inside fn devtools_route_meta.
+    const metaStart = code.indexOf("fn devtools_route_meta(");
+    const metaEnd = code.indexOf("fn sync_devtools(", metaStart);
+    assert.ok(metaStart > 0 && metaEnd > metaStart);
+    assert.ok(code.slice(metaStart, metaEnd).includes('Some("/orgs/[org]/detail".to_string())'));
+
+    // 6. Multi-param dynamic layout (/[org]/[repo]/layout.tsx): composite NUL-delimited key +
+    // updateParams filtering (only binds `org`, NOT unused `repo`) + StaticEvalError on unknown param.
+    const multiParamLayoutDoc: IrDocument = {
+      version: 1,
+      kind: "layout",
+      source: "app/orgs/[org]/[repo]/layout.tsx",
+      local_states: [{ id: "clicks", kind: "int", initial: 0 }],
+      root: {
+        tag: "Button",
+        props: {
+          on_press: {
+            kind: "local_action",
+            ops: [
+              {
+                op: "plugin_effect",
+                plugin: "opener",
+                command: "open_url",
+                args: [{ kind: "param", name: "org" }],
+              },
+            ],
+          },
+        },
+        children: [{ kind: "text", value: "Open Org" }],
+      },
+    };
+    const multiParamCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [
+            {
+              segments: [
+                { kind: "static", name: "orgs" },
+                { kind: "dynamic", name: "org" },
+                { kind: "dynamic", name: "repo" },
+              ],
+              tsxPath: "app/orgs/[org]/[repo]/layout.tsx",
+              moduleName: "layout_orgs_org_repo",
+              fieldName: "orgs_org_repo",
+              appMsgVariant: "LayoutOrgsOrgRepo",
+              viewFnName: "view_layout_orgs_org_repo",
+              params: ["org", "repo"],
+              slotNames: [],
+              parallelSlotIndices: [],
+              ir: multiParamLayoutDoc,
+            },
+          ],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [
+                { kind: "static", name: "orgs" },
+                { kind: "dynamic", name: "org" },
+                { kind: "dynamic", name: "repo" },
+              ],
+              tsxPath: "app/orgs/[org]/[repo]/page.tsx",
+              variantName: "OrgsOrgRepo",
+              moduleName: "page_orgs_org_repo",
+              appMsgVariant: "PageOrgsOrgRepo",
+              viewFnName: "view_page_orgs_org_repo",
+              params: ["org", "repo"],
+              layoutIndices: [0],
+              ir: {
+                version: 1,
+                kind: "page",
+                source: "app/orgs/[org]/[repo]/page.tsx",
+                root: validateAndLowerNode(jsx(Text, { children: "Repo" })),
+              },
+            },
+          ],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(multiParamCode);
+    const multiLayoutImplStart = multiParamCode.indexOf("impl LayoutStates");
+    assert.ok(multiLayoutImplStart > 0);
+    const multiLayoutBlock = extractBraceBlock(
+      multiParamCode,
+      multiParamCode.indexOf("{", multiLayoutImplStart),
+    ).body;
+    assert.match(
+      multiLayoutBlock,
+      /format!\(\s*"\{\}\\0\{\}",\s*__draki_param_org,\s*__draki_param_repo,?\s*\)/,
+    );
+    const multiArmStart = multiParamCode.indexOf("AppMessage::LayoutOrgsOrgRepo(__draki_msg) =>");
+    assert.ok(multiArmStart > 0);
+    const multiArmBody = extractBraceBlock(
+      multiParamCode,
+      multiParamCode.indexOf("{", multiArmStart),
+    ).body;
+    assert.match(
+      multiArmBody,
+      /Route::OrgsOrgRepo\s*\{\s*org:\s*__draki_param_org,\s*\.\.\s*\}/,
+    );
+    assert.ok(!multiArmBody.includes("__draki_param_repo"));
+
+    assert.throws(
+      () =>
+        generateAppRouterRs(
+          {
+            appDir: "/tmp/app",
+            layouts: [
+              {
+                segments: [
+                  { kind: "static", name: "orgs" },
+                  { kind: "dynamic", name: "org" },
+                ],
+                tsxPath: "app/orgs/[org]/layout.tsx",
+                moduleName: "layout_orgs_org",
+                fieldName: "orgs_org",
+                appMsgVariant: "LayoutOrgsOrg",
+                viewFnName: "view_layout_orgs_org",
+                params: ["org"],
+                slotNames: [],
+                parallelSlotIndices: [],
+                ir: {
+                  ...multiParamLayoutDoc,
+                  root: {
+                    tag: "Button",
+                    props: {
+                      on_press: {
+                        kind: "local_action",
+                        ops: [
+                          {
+                            op: "plugin_effect",
+                            plugin: "opener",
+                            command: "open_url",
+                            args: [{ kind: "param", name: "missing_param" }],
+                          },
+                        ],
+                      },
+                    },
+                    children: [{ kind: "text", value: "Bad" }],
+                  },
+                },
+              },
+            ],
+            parallelSlots: [],
+            pages: [
+              {
+                segments: [
+                  { kind: "static", name: "orgs" },
+                  { kind: "dynamic", name: "org" },
+                ],
+                tsxPath: "app/orgs/[org]/page.tsx",
+                variantName: "OrgsOrg",
+                moduleName: "page_orgs_org",
+                appMsgVariant: "PageOrgsOrg",
+                viewFnName: "view_page_orgs_org",
+                params: ["org"],
+                layoutIndices: [0],
+                ir: {
+                  version: 1,
+                  kind: "page",
+                  source: "app/orgs/[org]/page.tsx",
+                  root: validateAndLowerNode(jsx(Text, { children: "Org" })),
+                },
+              },
+            ],
+          },
+          "/tmp/out",
+        ),
+      (err: unknown) =>
+        err instanceof StaticEvalError && /unknown route param "missing_param"/.test(err.message),
+    );
+
+    // 7. Negative control: static stateful layout does NOT emit LayoutStates::from_pathname or sync_for_pathname.
+    const staticLayoutCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [
+            {
+              segments: [],
+              tsxPath: "app/layout.tsx",
+              moduleName: "layout_root",
+              fieldName: "root",
+              appMsgVariant: "LayoutRoot",
+              viewFnName: "view_layout_root",
+              params: [],
+              slotNames: [],
+              parallelSlotIndices: [],
+              ir: {
+                version: 1,
+                kind: "layout",
+                source: "app/layout.tsx",
+                local_states: [{ id: "open", kind: "bool", initial: false }],
+                root: validateAndLowerNode(jsx(Text, { children: "Static Layout" })),
+              },
+            },
+          ],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "app/page.tsx",
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [0],
+              ir: {
+                version: 1,
+                kind: "page",
+                source: "app/page.tsx",
+                root: validateAndLowerNode(jsx(Text, { children: "Home" })),
+              },
+            },
+          ],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(staticLayoutCode);
+    const staticLsImplStart = staticLayoutCode.indexOf("impl LayoutStates");
+    assert.ok(staticLsImplStart > 0);
+    const staticLsBlock = extractBraceBlock(
+      staticLayoutCode,
+      staticLayoutCode.indexOf("{", staticLsImplStart),
+    ).body;
+    assert.ok(!staticLsBlock.includes("fn from_pathname"));
+    assert.ok(!staticLsBlock.includes("fn sync_for_pathname"));
+  });
+
+  test("emits boundary shortcuts (not-found, error, loading) with render_surface precedence and 404 layout/slot support", () => {
+    const rootLayoutEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [open, setOpen] = useUiState(false, "open");
+      useShortcut("CmdOrCtrl+B", setOpen.toggle);
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/layout.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: open.select("on", "off") })),
+      };
+    });
+
+    const orgLayoutEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [pinned, setPinned] = useUiState(false, "pinned");
+      useShortcut("Alt+P", setPinned.toggle);
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/orgs/[org]/layout.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: pinned.select("p", "u") })),
+      };
+    });
+
+    const slotFallbackContract: RustContractSpec = {
+      rsPath: "app/@inspector/default.rs",
+      genTsPath: "app/@inspector/.draki/default.gen.ts",
+      structName: "InspectorDefaultState",
+      messageName: "Message",
+      enums: [],
+      fields: [],
+      methods: [
+        { name: "load_inspector", kind: "action", params: [], onMount: true },
+        { name: "toggle_pin", kind: "action", params: [] },
+      ],
+    };
+
+    const inspectorFallbackEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const togglePin = createContractAction("TogglePin");
+      useShortcut("CmdOrCtrl+I", togglePin);
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/@inspector/default.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: "Inspector" })),
+      };
+    });
+
+    const pageWithShortcutEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [saved, setSaved] = useUiState(0, "saved");
+      useShortcut("CmdOrCtrl+S", setSaved.inc(1));
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/orgs/[org]/settings/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: saved })),
+      };
+    });
+
+    const errorBoundaryEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [retries, setRetries] = useUiState(0, "retries");
+      const route = useRoute();
+      useShortcut("CmdOrCtrl+S", setRetries.inc(1));
+      useShortcut("Escape", route.clearError);
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/orgs/[org]/error.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: retries })),
+      };
+    });
+
+    // Loading boundary has NO shortcuts of its own — must STILL block hidden page CmdOrCtrl+S!
+    const loadingBoundaryEval: IrDocument = runWithEvalContext({}, () => ({
+      version: 1 as const,
+      kind: "page" as const,
+      source: "app/orgs/[org]/loading.tsx",
+      root: validateAndLowerNode(jsx(Text, { children: "Loading" })),
+    }));
+
+    const scopedNotFoundEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [nfClicks, setNfClicks] = useUiState(0, "nfClicks");
+      useShortcut("CmdOrCtrl+R", setNfClicks.inc(1));
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/orgs/[org]/not-found.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: nfClicks })),
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: ["inspector"],
+          parallelSlotIndices: [0],
+          ir: rootLayoutEval,
+        },
+        {
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          tsxPath: "app/orgs/[org]/layout.tsx",
+          moduleName: "layout_orgs_org",
+          fieldName: "orgs_org",
+          appMsgVariant: "LayoutOrgsOrg",
+          viewFnName: "view_layout_orgs_org",
+          params: ["org"],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: orgLayoutEval,
+        },
+      ],
+      parallelSlots: [
+        {
+          name: "inspector",
+          layoutIndex: 0,
+          baseSegments: [],
+          fieldName: "inspector",
+          pascalId: "Inspector",
+          pages: [],
+          fallback: {
+            tsxPath: "app/@inspector/default.tsx",
+            rsPath: "app/@inspector/default.rs",
+            contract: slotFallbackContract,
+            moduleName: "slot_inspector_default",
+            appMsgVariant: "SlotInspectorDefault",
+            viewFnName: "view_slot_inspector_default",
+            ir: inspectorFallbackEval,
+          },
+        },
+      ],
+      errorEntries: [
+        {
+          kind: "error",
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          tsxPath: "app/orgs/[org]/error.tsx",
+          moduleName: "error_orgs_org",
+          fieldName: "error_orgs_org",
+          appMsgVariant: "ErrorOrgsOrg",
+          viewFnName: "view_error_orgs_org",
+          params: ["org"],
+          layoutIndices: [0, 1],
+          ir: errorBoundaryEval,
+        },
+      ],
+      loadingEntries: [
+        {
+          kind: "loading",
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          tsxPath: "app/orgs/[org]/loading.tsx",
+          moduleName: "loading_orgs_org",
+          fieldName: "loading_orgs_org",
+          appMsgVariant: "LoadingOrgsOrg",
+          viewFnName: "view_loading_orgs_org",
+          params: ["org"],
+          layoutIndices: [0, 1],
+          ir: loadingBoundaryEval,
+        },
+      ],
+      notFoundEntries: [
+        {
+          kind: "not_found",
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          tsxPath: "app/orgs/[org]/not-found.tsx",
+          moduleName: "not_found_orgs_org",
+          fieldName: "not_found_orgs_org",
+          appMsgVariant: "NotFoundOrgsOrg",
+          viewFnName: "view_not_found_orgs_org",
+          params: ["org"],
+          layoutIndices: [0, 1],
+          ir: scopedNotFoundEval,
+        },
+      ],
+      pages: [
+        {
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+            { kind: "static", name: "settings" },
+          ],
+          tsxPath: "app/orgs/[org]/settings/page.tsx",
+          variantName: "OrgsOrgSettings",
+          moduleName: "page_orgs_org_settings",
+          appMsgVariant: "PageOrgsOrgSettings",
+          viewFnName: "view_page_orgs_org_settings",
+          params: ["org"],
+          layoutIndices: [0, 1],
+          ir: pageWithShortcutEval,
+        },
+      ],
+    };
+
+    const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out"));
+    assertValidRustSyntax(code);
+
+    // 1. match_shortcut guards page shortcuts behind error (with Escape -> ClearError) and loading boundaries,
+    // and places wrapping layout/slot shortcut fallthroughs strictly OUTSIDE the if/else-if boundary block.
+    const matchStart = code.indexOf("fn match_shortcut(");
+    const matchEnd = code.indexOf("fn dispatch_shortcut_for_window(", matchStart);
+    assert.ok(matchStart > 0 && matchEnd > matchStart);
+    const matchBody = code.slice(matchStart, matchEnd);
+    const errIfIdx = matchBody.indexOf("if router.error().is_some()");
+    assert.ok(errIfIdx > 0, "expected error boundary guard in match_shortcut");
+    const errBlock = extractBraceBlock(matchBody, matchBody.indexOf("{", errIfIdx));
+    const elseLoadingIdx = matchBody.indexOf("else if !router.is_loading()", errBlock.endIdx);
+    assert.ok(elseLoadingIdx > 0, "expected !router.is_loading() guard after error branch");
+    const pageBlock = extractBraceBlock(matchBody, matchBody.indexOf("{", elseLoadingIdx));
+    const fallbackArmIdx = matchBody.indexOf("_ => {}", pageBlock.endIdx);
+    assert.ok(fallbackArmIdx > pageBlock.endIdx);
+    const afterBoundaryChain = matchBody.slice(pageBlock.endIdx, fallbackArmIdx);
+
+    assert.ok(errBlock.body.includes("let state = &self.boundaries.error_orgs_org;"));
+    assert.ok(errBlock.body.includes("AppMessage::ErrorOrgsOrg("));
+    assert.match(
+      errBlock.body,
+      /KeyCode::Escape[\s\S]*?AppMessage::Router\(RouterMessage::ClearError\)/,
+    );
+    assert.ok(pageBlock.body.includes("AppMessage::PageOrgsOrgSettings("));
+    const dynLayoutAfterIdx = afterBoundaryChain.indexOf("self.match_layout_orgs_org_shortcut(");
+    const slotAfterIdx = afterBoundaryChain.indexOf("match_slot_inspector_shortcut(");
+    const rootLayoutAfterIdx = afterBoundaryChain.indexOf("self.match_layout_root_shortcut(");
+    assert.ok(
+      dynLayoutAfterIdx > 0 && slotAfterIdx > dynLayoutAfterIdx && rootLayoutAfterIdx > slotAfterIdx,
+      "layout and slot shortcuts must fall through OUTSIDE the error/loading if-else chain",
+    );
+
+    // 2. match_not_found_shortcut: split at `return None;` into scopedBranch and fallbackBranch.
+    const nfStart = code.indexOf("fn match_not_found_shortcut(");
+    const nfEnd = code.indexOf("fn match_shortcut(", nfStart);
+    assert.ok(nfStart > 0 && nfEnd > nfStart);
+    const nfBody = code.slice(nfStart, nfEnd);
+    const splitIdx = nfBody.indexOf("return None;");
+    assert.ok(splitIdx > 0);
+    const scopedBranch = nfBody.slice(0, splitIdx);
+    const fallbackBranch = nfBody.slice(splitIdx + "return None;".length);
+
+    const scNfIdx = scopedBranch.indexOf("AppMessage::NotFoundOrgsOrg(");
+    const scOrgIdx = scopedBranch.search(
+      /self\.match_layout_orgs_org_shortcut\(\s*LayoutOrgsOrgParams\s*\{\s*org:\s*__draki_param_org,?\s*\}/,
+    );
+    const scSlotIdx = scopedBranch.search(/match_slot_inspector_shortcut\(\s*&self\.slots\.inspector/);
+    const scRootIdx = scopedBranch.indexOf("self.match_layout_root_shortcut(event, input_focused)");
+    assert.ok(scopedBranch.includes("let state = &self.boundaries.not_found_orgs_org;"));
+    assert.ok(scNfIdx > 0 && scOrgIdx > scNfIdx && scSlotIdx > scOrgIdx && scRootIdx > scSlotIdx);
+
+    const fbSlotIdx = fallbackBranch.search(/match_slot_inspector_shortcut\(\s*&self\.slots\.inspector/);
+    const fbRootIdx = fallbackBranch.indexOf("self.match_layout_root_shortcut(event, input_focused)");
+    assert.ok(fbSlotIdx > 0 && fbRootIdx > fbSlotIdx);
+    assert.ok(!fallbackBranch.includes("match_layout_orgs_org_shortcut"));
+    assert.ok(!fallbackBranch.includes("not_found_orgs_org"));
+
+    // 3. Slot fallback on_mount and sync_for_pathname strictly scoped inside impl InspectorSlotState.
+    const slotImplStart = code.indexOf("impl InspectorSlotState");
+    const slotImplEnd = code.indexOf("pub struct ParallelSlotStates", slotImplStart);
+    assert.ok(slotImplStart > 0 && slotImplEnd > slotImplStart);
+    const slotImplBody = code.slice(slotImplStart, slotImplEnd);
+    assert.match(
+      slotImplBody,
+      /pub fn on_mount\([\s\S]*?Self::Default\(state\)\s*=>\s*state[\s\S]*?\.on_mount\(\)[\s\S]*?\.into_app_task\(AppMessage::SlotInspectorDefault\)/,
+    );
+    assert.match(
+      slotImplBody,
+      /pub fn sync_for_pathname\([\s\S]*?self\.on_mount\(pathname\)/,
+    );
+
+    // 4. Boundary matrix: shortcut-less error boundary + shortcut-bearing loading boundary + page.
+    const loadingWithShortcutEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [cancels, setCancels] = useUiState(0, "cancels");
+      useShortcut("Escape", setCancels.inc(1));
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/orgs/[org]/loading.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: cancels })),
+      };
+    });
+    const silentErrorEval: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/orgs/[org]/error.tsx",
+      root: validateAndLowerNode(jsx(Text, { children: "Silent Error" })),
+    };
+    const matrixCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          ...tree,
+          errorEntries: [{ ...tree.errorEntries![0]!, ir: silentErrorEval }],
+          loadingEntries: [{ ...tree.loadingEntries![0]!, ir: loadingWithShortcutEval }],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(matrixCode);
+    const matrixMatchStart = matrixCode.indexOf("fn match_shortcut(");
+    assert.ok(matrixMatchStart > 0);
+    const matrixMatchBody = extractBraceBlock(
+      matrixCode,
+      matrixCode.indexOf("{", matrixMatchStart),
+    ).body;
+    assert.match(
+      matrixMatchBody,
+      /if router\.error\(\)\.is_none\(\)\s*&&\s*router\.is_loading\(\)\s*\{[\s\S]*?AppMessage::LoadingOrgsOrg\([\s\S]*?\}\s*else if router\.error\(\)\.is_none\(\)\s*\{[\s\S]*?AppMessage::PageOrgsOrgSettings\(/,
+    );
+
+    // 5. Boundary-only shortcuts (not-found-only, error-only, loading-only) enable shortcut runtime
+    // and dispatch the boundary shortcut strictly inside the expected matcher.
+    const baseHomePage: AppIrTree["pages"] = [
+      {
+        segments: [],
+        tsxPath: "app/page.tsx",
+        variantName: "Home",
+        moduleName: "page_home",
+        appMsgVariant: "PageHome",
+        viewFnName: "view_page_home",
+        params: [],
+        layoutIndices: [],
+        ir: {
+          version: 1,
+          kind: "page",
+          source: "app/page.tsx",
+          root: validateAndLowerNode(jsx(Text, { children: "Home" })),
+        },
+      },
+    ];
+    const boundaryOnlyCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [],
+          parallelSlots: [],
+          notFoundEntries: [
+            {
+              kind: "not_found",
+              segments: [],
+              tsxPath: "app/not-found.tsx",
+              moduleName: "not_found_root",
+              fieldName: "not_found_root",
+              appMsgVariant: "NotFoundRoot",
+              viewFnName: "view_not_found_root",
+              params: [],
+              layoutIndices: [],
+              ir: scopedNotFoundEval,
+            },
+          ],
+          pages: baseHomePage,
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(boundaryOnlyCode);
+    assert.ok(boundaryOnlyCode.includes("const DRAKI_DECLARED_SHORTCUTS:"));
+    const boNfStart = boundaryOnlyCode.indexOf("fn match_not_found_shortcut(");
+    const boNfEnd = boundaryOnlyCode.indexOf("fn match_shortcut(", boNfStart);
+    assert.ok(boNfStart > 0 && boNfEnd > boNfStart);
+    assert.match(
+      boundaryOnlyCode.slice(boNfStart, boNfEnd),
+      /KeyCode::KeyR[\s\S]*?AppMessage::NotFoundRoot\(/,
+    );
+
+    const errorOnlyCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [],
+          parallelSlots: [],
+          errorEntries: [
+            {
+              kind: "error",
+              segments: [],
+              tsxPath: "app/error.tsx",
+              moduleName: "error_root",
+              fieldName: "error_root",
+              appMsgVariant: "ErrorRoot",
+              viewFnName: "view_error_root",
+              params: [],
+              layoutIndices: [],
+              ir: errorBoundaryEval,
+            },
+          ],
+          pages: baseHomePage,
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(errorOnlyCode);
+    assert.ok(errorOnlyCode.includes("const DRAKI_DECLARED_SHORTCUTS:"));
+    const eoMatchStart = errorOnlyCode.indexOf("fn match_shortcut(");
+    assert.ok(eoMatchStart > 0);
+    const eoMatchBody = extractBraceBlock(
+      errorOnlyCode,
+      errorOnlyCode.indexOf("{", eoMatchStart),
+    ).body;
+    assert.match(
+      eoMatchBody,
+      /if router\.error\(\)\.is_some\(\)\s*\{[\s\S]*?AppMessage::ErrorRoot\(/,
+    );
+
+    const loadingOnlyCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [],
+          parallelSlots: [],
+          loadingEntries: [
+            {
+              kind: "loading",
+              segments: [],
+              tsxPath: "app/loading.tsx",
+              moduleName: "loading_root",
+              fieldName: "loading_root",
+              appMsgVariant: "LoadingRoot",
+              viewFnName: "view_loading_root",
+              params: [],
+              layoutIndices: [],
+              ir: loadingWithShortcutEval,
+            },
+          ],
+          pages: baseHomePage,
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(loadingOnlyCode);
+    assert.ok(loadingOnlyCode.includes("const DRAKI_DECLARED_SHORTCUTS:"));
+    const loMatchStart = loadingOnlyCode.indexOf("fn match_shortcut(");
+    assert.ok(loMatchStart > 0);
+    const loMatchBody = extractBraceBlock(
+      loadingOnlyCode,
+      loadingOnlyCode.indexOf("{", loMatchStart),
+    ).body;
+    assert.match(
+      loMatchBody,
+      /if router\.is_loading\(\)\s*\{[\s\S]*?AppMessage::LoadingRoot\(/,
+    );
+
+    // 6. Regression: static page with TWO shortcuts under error.tsx (without loading.tsx) must guard
+    // BOTH page shortcuts strictly inside the else / router.error().is_none() block (both with & without error shortcuts).
+    const twoShortcutPageEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [a, setA] = useUiState(0, "a");
+      const [b, setB] = useUiState(0, "b");
+      useShortcut("CmdOrCtrl+S", setA.inc(1));
+      useShortcut("CmdOrCtrl+K", setB.inc(1));
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Column, { children: [jsx(Text, { children: a }), jsx(Text, { children: b })] })),
+      };
+    });
+    for (const errHasShortcuts of [true, false]) {
+      const twoScCode = formatRustCode(
+        generateAppRouterRs(
+          {
+            appDir: "/tmp/app",
+            layouts: [],
+            parallelSlots: [],
+            errorEntries: [
+              {
+                kind: "error",
+                segments: [],
+                tsxPath: "app/error.tsx",
+                moduleName: "error_root",
+                fieldName: "error_root",
+                appMsgVariant: "ErrorRoot",
+                viewFnName: "view_error_root",
+                params: [],
+                layoutIndices: [],
+                ir: errHasShortcuts ? errorBoundaryEval : silentErrorEval,
+              },
+            ],
+            pages: [
+              {
+                segments: [],
+                tsxPath: "app/page.tsx",
+                variantName: "Home",
+                moduleName: "page_home",
+                appMsgVariant: "PageHome",
+                viewFnName: "view_page_home",
+                params: [],
+                layoutIndices: [],
+                ir: twoShortcutPageEval,
+              },
+            ],
+          },
+          "/tmp/out",
+        ),
+      );
+      assertValidRustSyntax(twoScCode);
+      const ms = twoScCode.indexOf("fn match_shortcut(");
+      assert.ok(ms > 0);
+      const mb = extractBraceBlock(twoScCode, twoScCode.indexOf("{", ms)).body;
+      const homeArmIdx = mb.indexOf("PageState::Home(state) =>");
+      assert.ok(homeArmIdx > 0);
+      const homeArmBody = extractBraceBlock(mb, mb.indexOf("{", homeArmIdx)).body;
+      let guardedPageBlock: { body: string; endIdx: number };
+      if (errHasShortcuts) {
+        const errIf = homeArmBody.indexOf("if router.error().is_some()");
+        assert.ok(errIf >= 0);
+        const errBlk = extractBraceBlock(homeArmBody, homeArmBody.indexOf("{", errIf));
+        const elseIdx = homeArmBody.indexOf("else", errBlk.endIdx);
+        assert.ok(elseIdx >= 0);
+        guardedPageBlock = extractBraceBlock(homeArmBody, homeArmBody.indexOf("{", elseIdx));
+      } else {
+        const errNoneIf = homeArmBody.indexOf("if router.error().is_none()");
+        assert.ok(errNoneIf >= 0);
+        guardedPageBlock = extractBraceBlock(homeArmBody, homeArmBody.indexOf("{", errNoneIf));
+      }
+      assert.ok(guardedPageBlock.body.includes("page_home::Message::IncA"));
+      assert.ok(guardedPageBlock.body.includes("page_home::Message::IncB"));
+      const afterGuard = homeArmBody.slice(guardedPageBlock.endIdx);
+      assert.ok(!afterGuard.includes("page_home::Message::IncA"));
+      assert.ok(!afterGuard.includes("page_home::Message::IncB"));
+    }
+  });
+
+  test("emits tree-scoped __DrakiComboBoxFocus protection, platform-gated AltGr/non-US guards, PageState query/hash preservation, and plugin correlation IDs", () => {
+    const comboPageEval: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [fruit, setFruit] = useUiState("", "fruit");
+      const [count, setCount] = useUiState(0, "count");
+      useShortcut("CmdOrCtrl+K", setCount.inc(1));
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(ComboBox, {
+              options: ["Apple", "Orange"],
+              value: fruit,
+              onSelect: setFruit,
+              placeholder: "Fruit",
+            }),
+            jsx(Text, { children: count }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    // Attach a real plugin_effect with target_field (to exercise EmitPluginEvent correlation producer)
+    // and a second ComboBox with explicit on_open/on_close handlers (to verify forwarding via Opened(Some)/Closed(Some)).
+    const comboAndPluginDoc: IrDocument = {
+      ...comboPageEval,
+      local_states: [
+        ...(comboPageEval.local_states ?? []),
+        { id: "picked", kind: "string", initial: "" },
+        { id: "custom_combo_state", kind: "combo_box", options: ["One", "Two"] },
+      ],
+      root: {
+        ...comboPageEval.root,
+        children: [
+          ...comboPageEval.root.children,
+          {
+            kind: "node" as const,
+            node: {
+              tag: "ComboBox",
+              props: {
+                state: { kind: "state" as const, path: ["custom_combo_state"] },
+                value: { kind: "state" as const, path: ["fruit"] },
+                on_select: { kind: "local_setter" as const, field: "fruit", valueKind: "string" as const },
+                on_query_change: { kind: "local_setter" as const, field: "fruit", valueKind: "string" as const },
+                on_open: {
+                  kind: "local_action" as const,
+                  ops: [{ op: "inc" as const, field: "count", by: 1 }],
+                },
+                on_close: {
+                  kind: "local_action" as const,
+                  ops: [{ op: "dec" as const, field: "count", by: 1 }],
+                },
+              },
+              children: [],
+            },
+          },
+          {
+            kind: "node" as const,
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action" as const,
+                  ops: [
+                    {
+                      op: "plugin_effect" as const,
+                      plugin: "dialog",
+                      command: "pick_file",
+                      args: [],
+                      target_field: "picked",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text" as const, value: "Pick File" }],
+            },
+          },
+        ],
+      },
+    };
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          ir: comboAndPluginDoc,
+        },
+      ],
+    };
+
+    const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out"));
+    assertValidRustSyntax(code);
+
+    // 1. Tree-scoped __DrakiComboBoxFocus widget wrapper (no App-level open_combo_boxes counter!).
+    assert.ok(!code.includes("open_combo_boxes"));
+    assert.ok(!code.includes("ComboBoxOpened"));
+    assert.ok(!code.includes("ComboBoxClosed"));
+    assert.ok(!code.includes("ComboBoxSelected"));
+    assert.ok(code.includes("enum __DrakiComboBoxMsg<M>"));
+    const focusableImplStart = code.indexOf(
+      "impl iced::advanced::widget::operation::Focusable for __DrakiComboBoxFocusState",
+    );
+    assert.ok(focusableImplStart > 0);
+    const focusableImplBody = extractBraceBlock(
+      code,
+      code.indexOf("{", focusableImplStart),
+    ).body;
+    assert.match(focusableImplBody, /fn is_focused\(&self\) -> bool\s*\{\s*self\.open\s*\}/);
+    const focusFnIdx = focusableImplBody.indexOf("fn focus(&mut self)");
+    const unfocusFnIdx = focusableImplBody.indexOf("fn unfocus(&mut self)");
+    assert.ok(focusFnIdx > 0 && unfocusFnIdx > focusFnIdx);
+    const focusFnBody = extractBraceBlock(
+      focusableImplBody,
+      focusableImplBody.indexOf("{", focusFnIdx),
+    ).body;
+    const unfocusFnBody = extractBraceBlock(
+      focusableImplBody,
+      focusableImplBody.indexOf("{", unfocusFnIdx),
+    ).body;
+    assert.ok(!focusFnBody.includes("self.open"), "Focusable::focus must be a no-op to avoid desync");
+    assert.ok(!unfocusFnBody.includes("self.open"), "Focusable::unfocus must be a no-op to avoid desync");
+
+    const shellFnStart = code.indexOf("fn __draki_run_combo_box_shell<M>(");
+    assert.ok(shellFnStart > 0);
+    const shellFnBody = extractBraceBlock(code, code.indexOf("{", shellFnStart)).body;
+    assert.match(
+      shellFnBody,
+      /__DrakiComboBoxMsg::Opened\(user\)\s*=>\s*\{\s*state\.open = true;\s*if let Some\(m\) = user\s*\{\s*shell\.publish\(m\);/,
+    );
+    assert.match(
+      shellFnBody,
+      /__DrakiComboBoxMsg::Closed\(user\)\s*=>\s*\{\s*state\.open = false;\s*if let Some\(m\) = user\s*\{\s*shell\.publish\(m\);/,
+    );
+    assert.match(
+      shellFnBody,
+      /__DrakiComboBoxMsg::Selected\(m\)\s*=>\s*\{\s*state\.open = false;\s*shell\.publish\(m\);/,
+    );
+    assert.match(
+      shellFnBody,
+      /__DrakiComboBoxMsg::Inner\(m\)\s*=>\s*\{\s*shell\.publish\(m\);/,
+    );
+
+    assert.ok(code.includes("struct __DrakiComboBoxOverlay<'a, M>"));
+    assert.match(
+      code,
+      /if state\.open\s*\{\s*operation\.focusable\(None,\s*layout\.bounds\(\),\s*state\);/,
+    );
+    const viewHomeStart = code.indexOf("fn view_page_home");
+    assert.ok(viewHomeStart > 0);
+    const viewHomeBody = extractBraceBlock(code, code.indexOf("{", viewHomeStart)).body;
+    assert.ok(viewHomeBody.includes("__DrakiComboBoxFocus::new("));
+    assert.ok(viewHomeBody.includes(".on_open(__DrakiComboBoxMsg::Opened(None))"));
+    assert.ok(viewHomeBody.includes(".on_close(__DrakiComboBoxMsg::Closed(None))"));
+    assert.match(viewHomeBody, /\.on_open\(__DrakiComboBoxMsg::Opened\(Some\(/);
+    assert.match(viewHomeBody, /\.on_close\(__DrakiComboBoxMsg::Closed\(Some\(/);
+    assert.match(viewHomeBody, /\.on_input\(\|[^|]+\|\s*(?:\{\s*)?__DrakiComboBoxMsg::Inner\(/);
+    assert.ok(viewHomeBody.includes("__DrakiComboBoxMsg::Selected("));
+
+    // 2. Platform-gated Windows AltGr & non-US layout guards in __draki_iced_key_to_code_for_platform.
+    const keyPlatStart = code.indexOf("fn __draki_iced_key_to_code_for_platform(");
+    const keyToCodeStart = code.indexOf("fn __draki_iced_key_to_code(", keyPlatStart);
+    const keyEventStart = code.indexOf("fn __draki_iced_key_event(", keyToCodeStart);
+    const comboMsgStart = code.indexOf("enum __DrakiComboBoxMsg<M>", keyEventStart);
+    assert.ok(
+      keyPlatStart > 0 &&
+        keyToCodeStart > keyPlatStart &&
+        keyEventStart > keyToCodeStart &&
+        comboMsgStart > keyEventStart,
+    );
+    const keyPlatBody = code.slice(keyPlatStart, keyToCodeStart);
+    const keyToCodeBody = code.slice(keyToCodeStart, keyEventStart);
+    const keyEventBody = code.slice(keyEventStart, comboMsgStart);
+    assert.match(keyPlatBody, /text:\s*Option<&str>/);
+    assert.match(keyPlatBody, /platform:\s*draki_runtime::TargetPlatform/);
+    assert.match(
+      keyPlatBody,
+      /let has_cmd_mod\s*=\s*modifiers\.contains\(ShortcutModifiers::CONTROL\)\s*\|\|\s*modifiers\.contains\(ShortcutModifiers::META\);/,
+    );
+    assert.match(
+      keyPlatBody,
+      /let has_printable_text\s*=\s*text\.is_some_and\(\|t\|\s*t\.chars\(\)\.any\(\|c\|\s*!c\.is_control\(\)\)\);/,
+    );
+    assert.match(
+      keyPlatBody,
+      /let is_windows_altgr\s*=\s*platform\s*==\s*draki_runtime::TargetPlatform::Windows\s*&&\s*modifiers\.contains\(ShortcutModifiers::CONTROL\)\s*&&\s*modifiers\.contains\(ShortcutModifiers::ALT\)\s*&&\s*has_printable_text;/,
+    );
+    assert.match(
+      keyPlatBody,
+      /Key::Character\(ch\)\s*=>\s*\{\s*if is_windows_altgr\s*\{\s*return None;\s*\}\s*let s = ch\.as_str\(\);\s*if let Some\(code\) = KeyCode::parse_token\(s\)\s*\{\s*Some\(code\)\s*\}\s*else if modifiers\.contains\(ShortcutModifiers::SHIFT\)\s*&&\s*let Some\(code\) = KeyCode::from_shifted_symbol\(s\)\s*\{\s*Some\(code\)\s*\}\s*else if has_cmd_mod\s*\{\s*__draki_iced_physical_to_code\(physical\)\s*\}\s*else\s*\{\s*None\s*\}/,
+    );
+    assert.match(
+      keyPlatBody,
+      /Key::Unidentified\s*=>\s*\{\s*if is_windows_altgr\s*\{\s*None\s*\}\s*else\s*\{\s*__draki_iced_physical_to_code\(physical\)/,
+    );
+    assert.match(
+      keyToCodeBody,
+      /__draki_iced_key_to_code_for_platform\(\s*key,\s*physical,\s*modifiers,\s*text,\s*draki_runtime::TargetPlatform::current\(\),?\s*\)/,
+    );
+    assert.ok(keyEventBody.includes("text.as_deref()"));
+
+    // 3. PageState preserved across query/hash-only navigation, scoped strictly to AppMessage::Router(router_msg).
+    const routerArmStart = code.indexOf("AppMessage::Router(router_msg) =>");
+    const themeArmStart = code.indexOf("AppMessage::Theme(", routerArmStart);
+    assert.ok(routerArmStart > 0 && themeArmStart > routerArmStart);
+    const routerArmBody = code.slice(routerArmStart, themeArmStart);
+    const prevRouteIdx = routerArmBody.indexOf("let prev_route = self.router.current_route::<Route>();");
+    const matchRouterIdx = routerArmBody.indexOf("match router_msg");
+    const ifChangedIdx = routerArmBody.indexOf("if changed");
+    const nextRouteIdx = routerArmBody.indexOf("let next_route = self.router.current_route::<Route>();");
+    assert.ok(
+      prevRouteIdx > 0 &&
+        matchRouterIdx > prevRouteIdx &&
+        ifChangedIdx > matchRouterIdx &&
+        nextRouteIdx > ifChangedIdx,
+      "prev_route must be captured before match router_msg and next_route after if changed",
+    );
+    assert.match(
+      routerArmBody.slice(nextRouteIdx),
+      /let route_changed = next_route != prev_route;[\s\S]*?if route_changed\s*&&\s*let Some\(route\) = &next_route\s*\{\s*self\.page = PageState::from_route\(route\);/,
+    );
+
+    // 4. Plugin correlation producer (EmitPluginEvent), consumer (AppCommand::Plugin), JSON scanner,
+    // and WindowClosed cleanup (secondary + primary).
+    const extractStart = code.indexOf("fn __draki_extract_plugin_correlation_id(payload: &str) -> Option<u64>");
+    const parsePayloadStart = code.indexOf("fn __draki_parse_plugin_result_payload(", extractStart);
+    assert.ok(extractStart > 0 && parsePayloadStart > extractStart);
+    const extractBody = code.slice(extractStart, parsePayloadStart);
+    assert.ok(extractBody.includes("let mut escaped = false;"));
+    assert.ok(extractBody.includes("let valid_term ="));
+    assert.match(extractBody, /if key == "correlationId"\s*\{\s*return Some\(id\);/);
+
+    const producerStart = code.indexOf("AppMessage::PageHome(page_home::Message::EmitPluginEvent");
+    assert.ok(producerStart > 0, "EmitPluginEvent producer arm must be emitted for plugin_effect");
+    const producerBody = extractBraceBlock(code, code.indexOf("{", producerStart)).body;
+    assert.ok(producerBody.includes("let id = self.next_plugin_request_id;"));
+    assert.match(
+      producerBody,
+      /self\.next_plugin_request_id\s*=\s*self\.next_plugin_request_id\.wrapping_add\(1\)\.max\(1\);/,
+    );
+    assert.ok(producerBody.includes("while self.pending_plugin_results.len() >= 256"));
+    assert.ok(producerBody.includes("let target_win = self.active_update_window;"));
+    assert.match(
+      producerBody,
+      /if let Some\(win_id\) = target_win\s*\{\s*AppMessage::WindowMessage\(win_id,\s*Box::new\(msg\)\)/,
+    );
+
+    const consumerStart = code.indexOf("AppCommand::Plugin(event) =>");
+    const consumerEnd = code.indexOf("AppCommand::Exit =>", consumerStart);
+    assert.ok(consumerStart > 0 && consumerEnd > consumerStart);
+    const consumerBody = code.slice(consumerStart, consumerEnd);
+    assert.match(
+      consumerBody,
+      /match corr_id\s*\{\s*Some\(cid\)\s*=>\s*pending\s*\.iter\(\)\s*\.position\(\|\(id,\s*plugin,\s*_,\s*_\)\|\s*(?:\{\s*)?\*id == cid && plugin == &event\.plugin(?:\s*\})?\),\s*None\s*=>\s*pending\s*\.iter\(\)\s*\.position\(\|\(_,\s*plugin,\s*_,\s*_\)\|\s*(?:\{\s*)?plugin == &event\.plugin(?:\s*\})?\),?\s*\}/,
+    );
+    assert.ok(
+      !consumerBody.includes(".or_else("),
+      "correlated plugin event with missing corr_id must NOT fall back to FIFO",
+    );
+
+    const winClosedStart = code.indexOf("AppMessage::WindowClosed(id) =>");
+    const winCloseReqStart = code.indexOf("AppMessage::WindowCloseRequested(_)", winClosedStart);
+    assert.ok(winClosedStart > 0 && winCloseReqStart > winClosedStart);
+    const winClosedBody = code.slice(winClosedStart, winCloseReqStart);
+    assert.ok(winClosedBody.includes("let is_primary_closed = self.primary_window == Some(id);"));
+    assert.match(
+      winClosedBody,
+      /self\.pending_plugin_results\s*\.retain\(\|\(_,\s*_,\s*win,\s*_\)\|\s*(?:\{\s*)?\*win != Some\(id\) && !\(is_primary_closed && win\.is_none\(\)\)(?:\s*\})?\);/,
+    );
+    assert.ok(winClosedBody.includes("self.primary_window_closed = true;"));
+
+    // 5. Negative controls:
+    // (a) ComboBox without shortcuts omits __DrakiComboBoxFocus & __DrakiComboBoxMsg.
+    const comboNoShortcutCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "app/page.tsx",
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [],
+              ir: {
+                version: 1,
+                kind: "page",
+                source: "app/page.tsx",
+                local_states: comboPageEval.local_states,
+                root: comboPageEval.root,
+              },
+            },
+          ],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(comboNoShortcutCode);
+    assert.ok(!comboNoShortcutCode.includes("__DrakiComboBoxFocus"));
+    assert.ok(!comboNoShortcutCode.includes("__DrakiComboBoxMsg"));
+
+    // (b) ComboBox with only allowInInput: true shortcuts also omits __DrakiComboBoxFocus.
+    const comboAllowAllCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "app/page.tsx",
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [],
+              ir: {
+                version: 1,
+                kind: "page",
+                source: "app/page.tsx",
+                local_states: comboPageEval.local_states,
+                shortcuts: comboPageEval.shortcuts!.map((s) => ({ ...s, allow_in_input: true })),
+                root: comboPageEval.root,
+              },
+            },
+          ],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(comboAllowAllCode);
+    assert.ok(!comboAllowAllCode.includes("__DrakiComboBoxFocus"));
+    assert.ok(!comboAllowAllCode.includes("iced::advanced"));
+
+    // (c) Shortcut app without ComboBox omits __DrakiComboBoxFocus.
+    const noComboCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "app/page.tsx",
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [],
+              ir: {
+                version: 1,
+                kind: "page",
+                source: "app/page.tsx",
+                shortcuts: comboPageEval.shortcuts,
+                local_states: [{ id: "count", kind: "int", initial: 0 }],
+                root: validateAndLowerNode(jsx(Text, { children: "No ComboBox" })),
+              },
+            },
+          ],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(noComboCode);
+    assert.ok(!noComboCode.includes("__DrakiComboBoxFocus"));
+    assert.ok(!noComboCode.includes("__DrakiComboBoxMsg"));
+  });
+
+  test("emits route-aware dynamic LayoutStates (sibling route groups, higher-specificity not-found, orphan layout) and hygienic route params", () => {
+    // 1. Route-aware dynamic LayoutStates with static sibling /about, sibling route group (public)/orgs/[org],
+    // higher-specificity /orgs/special/not-found.tsx (outside /orgs/[org]/layout.tsx), and an orphan dynamic layout.
+    const statefulLayoutDoc = (source: string): IrDocument => ({
+      version: 1,
+      kind: "layout",
+      source,
+      local_states: [{ id: "hits", kind: "int", initial: 0 }],
+      root: validateAndLowerNode(jsx(Text, { children: source })),
+    });
+    const routeAwareTree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [
+        {
+          segments: [],
+          fsSegments: [],
+          tsxPath: "app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: {
+            version: 1,
+            kind: "layout",
+            source: "app/layout.tsx",
+            root: validateAndLowerNode(jsx(Text, { children: "Root" })),
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          fsSegments: [
+            { kind: "group", name: "app" },
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          tsxPath: "app/(app)/orgs/[org]/layout.tsx",
+          moduleName: "layout_app_orgs_org",
+          fieldName: "app_orgs_org",
+          appMsgVariant: "LayoutAppOrgsOrg",
+          viewFnName: "view_layout_app_orgs_org",
+          params: ["org"],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: {
+            version: 1,
+            kind: "layout",
+            source: "app/(app)/orgs/[org]/layout.tsx",
+            local_states: [{ id: "hits", kind: "int", initial: 0 }],
+            root: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "opener",
+                      command: "open_url",
+                      args: [{ kind: "param", name: "org" }],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Open" }],
+            },
+          },
+        },
+        {
+          segments: [{ kind: "dynamic", name: "orphan" }],
+          tsxPath: "app/[orphan]/layout.tsx",
+          moduleName: "layout_orphan",
+          fieldName: "orphan",
+          appMsgVariant: "LayoutOrphan",
+          viewFnName: "view_layout_orphan",
+          params: ["orphan"],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: statefulLayoutDoc("app/[orphan]/layout.tsx"),
+        },
+      ],
+      parallelSlots: [],
+      notFoundEntries: [
+        {
+          kind: "not_found",
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "static", name: "special" },
+          ],
+          tsxPath: "app/orgs/special/not-found.tsx",
+          moduleName: "not_found_orgs_special",
+          fieldName: "not_found_orgs_special",
+          appMsgVariant: "NotFoundOrgsSpecial",
+          viewFnName: "view_not_found_orgs_special",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/orgs/special/not-found.tsx",
+            root: validateAndLowerNode(jsx(Text, { children: "Special 404" })),
+          },
+        },
+        {
+          kind: "not_found",
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+          ],
+          tsxPath: "app/(app)/orgs/[org]/not-found.tsx",
+          moduleName: "not_found_app_orgs_org",
+          fieldName: "not_found_app_orgs_org",
+          appMsgVariant: "NotFoundAppOrgsOrg",
+          viewFnName: "view_not_found_app_orgs_org",
+          params: ["org"],
+          layoutIndices: [0, 1],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/(app)/orgs/[org]/not-found.tsx",
+            root: validateAndLowerNode(jsx(Text, { children: "Org 404" })),
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [{ kind: "static", name: "about" }],
+          tsxPath: "app/about/page.tsx",
+          variantName: "About",
+          moduleName: "page_about",
+          appMsgVariant: "PageAbout",
+          viewFnName: "view_page_about",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/about/page.tsx",
+            root: validateAndLowerNode(jsx(Text, { children: "About" })),
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+            { kind: "static", name: "settings" },
+          ],
+          tsxPath: "app/(app)/orgs/[org]/settings/page.tsx",
+          variantName: "OrgsOrgSettings",
+          moduleName: "page_orgs_org_settings",
+          appMsgVariant: "PageOrgsOrgSettings",
+          viewFnName: "view_page_orgs_org_settings",
+          params: ["org"],
+          layoutIndices: [0, 1],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/(app)/orgs/[org]/settings/page.tsx",
+            root: validateAndLowerNode(jsx(Text, { children: "Settings" })),
+          },
+        },
+        {
+          segments: [
+            { kind: "static", name: "orgs" },
+            { kind: "dynamic", name: "org" },
+            { kind: "static", name: "public" },
+          ],
+          tsxPath: "app/(public)/orgs/[org]/public/page.tsx",
+          variantName: "OrgsOrgPublic",
+          moduleName: "page_orgs_org_public",
+          appMsgVariant: "PageOrgsOrgPublic",
+          viewFnName: "view_page_orgs_org_public",
+          params: ["org"],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/(public)/orgs/[org]/public/page.tsx",
+            root: validateAndLowerNode(jsx(Text, { children: "Public" })),
+          },
+        },
+      ],
+    };
+
+    const routeAwareCode = formatRustCode(generateAppRouterRs(routeAwareTree, "/tmp/out"));
+    assertValidRustSyntax(routeAwareCode);
+    const appOrgKeyStart = routeAwareCode.indexOf(
+      "fn __draki_key_for_app_orgs_org(pathname: &str) -> Option<String>",
+    );
+    assert.ok(appOrgKeyStart > 0);
+    const appOrgKeyBody = extractBraceBlock(
+      routeAwareCode,
+      routeAwareCode.indexOf("{", appOrgKeyStart),
+    ).body;
+    assert.ok(appOrgKeyBody.includes("Route::match_pathname(pathname)"));
+    assert.match(appOrgKeyBody, /Route::OrgsOrgSettings\s*\{\s*org:\s*__draki_param_org,?\s*\}/);
+    assert.ok(!appOrgKeyBody.includes("Route::About"));
+    assert.ok(!appOrgKeyBody.includes("Route::OrgsOrgPublic"));
+    // Higher-specificity /orgs/special/not-found.tsx denies activation BEFORE /orgs/[org]/not-found.tsx!
+    const specialDenyIdx = appOrgKeyBody.search(
+      /__draki_segments\[0\] == "orgs"\s*&&\s*__draki_segments\[1\] == "special"[\s\S]*?return None;/,
+    );
+    const orgNfIdx = appOrgKeyBody.search(
+      /__draki_segments\[0\] == "orgs"\s*&&\s*!__draki_segments\[1\]\.is_empty\(\)[\s\S]*?let __draki_param_org = __draki_segments\[1\];/,
+    );
+    assert.ok(specialDenyIdx > 0 && orgNfIdx > specialDenyIdx);
+
+    // Dynamic layout App::update uses labeled `'__draki_nf:` block to avoid clippy::if_same_then_else
+    // when shadowing /orgs/special/not-found.tsx precedes /orgs/[org]/not-found.tsx.
+    const appOrgUpdateStart = routeAwareCode.indexOf("AppMessage::LayoutAppOrgsOrg(__draki_msg) =>");
+    assert.ok(appOrgUpdateStart > 0);
+    const appOrgUpdateBody = extractBraceBlock(
+      routeAwareCode,
+      routeAwareCode.indexOf("{", appOrgUpdateStart),
+    ).body;
+    assert.match(
+      appOrgUpdateBody,
+      /let __draki_nf_active = '__draki_nf:\s*\{[\s\S]*?__draki_segments\[1\] == "special"[\s\S]*?break '__draki_nf false;[\s\S]*?!__draki_segments\[1\]\.is_empty\(\)[\s\S]*?\};\s*if __draki_nf_active\s*\{[\s\S]*?let __draki_param_org = __draki_segments\[1\];/,
+    );
+
+    const orphanKeyStart = routeAwareCode.indexOf(
+      "fn __draki_key_for_orphan(_pathname: &str) -> Option<String>",
+    );
+    assert.ok(orphanKeyStart > 0);
+    const orphanKeyBody = extractBraceBlock(
+      routeAwareCode,
+      routeAwareCode.indexOf("{", orphanKeyStart),
+    ).body.trim();
+    assert.equal(orphanKeyBody, "None");
+
+    // 2. Route parameter hygiene: [state], [event], [msg], [segments] emit collision-free Rust,
+    // and Rust 2024 keyword [type] throws StaticEvalError.
+    const hygienePageEval: IrDocument = runWithEvalContext(
+      { allowedParams: ["state", "event", "msg", "segments"] },
+      (ctx) => {
+        const params = useParams<{
+          state: string;
+          event: string;
+          msg: string;
+          segments: string;
+        }>();
+        const [count, setCount] = useUiState(0, "count");
+        useShortcut("CmdOrCtrl+H", setCount.inc(1));
+        return {
+          version: 1 as const,
+          kind: "page" as const,
+          source: "app/[state]/[event]/[msg]/[segments]/page.tsx",
+          local_states: ctx.localStates.decls,
+          shortcuts: ctx.localStates.shortcuts,
+          root: validateAndLowerNode(
+            jsx(Column, {
+              children: [
+                jsx(Text, { children: params.state }),
+                jsx(Text, { children: params.event }),
+                jsx(Text, { children: params.msg }),
+                jsx(Text, { children: params.segments }),
+                jsx(Text, { children: count }),
+              ],
+            }),
+          ),
+        };
+      },
+    );
+    const hygieneCode = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [
+            {
+              segments: [{ kind: "dynamic", name: "state" }],
+              tsxPath: "app/[state]/layout.tsx",
+              moduleName: "layout_state",
+              fieldName: "state_layout",
+              appMsgVariant: "LayoutState",
+              viewFnName: "view_layout_state",
+              params: ["state"],
+              slotNames: [],
+              parallelSlotIndices: [],
+              ir: {
+                version: 1,
+                kind: "layout",
+                source: "app/[state]/layout.tsx",
+                local_states: [{ id: "open", kind: "bool", initial: false }],
+                root: validateAndLowerNode(jsx(Text, { children: "Layout" })),
+              },
+            },
+          ],
+          parallelSlots: [],
+          notFoundEntries: [
+            {
+              kind: "not_found",
+              segments: [{ kind: "dynamic", name: "state" }],
+              tsxPath: "app/[state]/not-found.tsx",
+              moduleName: "not_found_state",
+              fieldName: "not_found_state",
+              appMsgVariant: "NotFoundState",
+              viewFnName: "view_not_found_state",
+              params: ["state"],
+              layoutIndices: [0],
+              ir: {
+                version: 1,
+                kind: "page",
+                source: "app/[state]/not-found.tsx",
+                root: validateAndLowerNode(jsx(Text, { children: "404" })),
+              },
+            },
+          ],
+          pages: [
+            {
+              segments: [
+                { kind: "dynamic", name: "state" },
+                { kind: "dynamic", name: "event" },
+                { kind: "dynamic", name: "msg" },
+                { kind: "dynamic", name: "segments" },
+              ],
+              tsxPath: "app/[state]/[event]/[msg]/[segments]/page.tsx",
+              variantName: "Hygiene",
+              moduleName: "page_hygiene",
+              appMsgVariant: "PageHygiene",
+              viewFnName: "view_page_hygiene",
+              params: ["state", "event", "msg", "segments"],
+              layoutIndices: [0],
+              ir: hygienePageEval,
+            },
+          ],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(hygieneCode);
+    assert.match(
+      hygieneCode,
+      /pub enum PageState\s*\{[\s\S]*?Hygiene\s*\{\s*state:\s*page_hygiene::State,\s*__param_state:\s*String,\s*event:\s*String,\s*msg:\s*String,\s*segments:\s*String,?\s*\}/,
+    );
+    assert.ok(hygieneCode.includes("__draki_param_state"));
+    assert.ok(hygieneCode.includes("__draki_param_event"));
+    assert.ok(hygieneCode.includes("__draki_param_msg"));
+    assert.ok(hygieneCode.includes("__draki_param_segments"));
+
+    assert.throws(
+      () =>
+        generateAppRouterRs(
+          {
+            appDir: "/tmp/app",
+            layouts: [],
+            parallelSlots: [],
+            pages: [
+              {
+                segments: [{ kind: "dynamic", name: "type" }],
+                tsxPath: "app/[type]/page.tsx",
+                variantName: "BadType",
+                moduleName: "page_bad_type",
+                appMsgVariant: "PageBadType",
+                viewFnName: "view_page_bad_type",
+                params: ["type"],
+                layoutIndices: [],
+                ir: {
+                  version: 1,
+                  kind: "page",
+                  source: "app/[type]/page.tsx",
+                  root: validateAndLowerNode(jsx(Text, { children: "Bad" })),
+                },
+              },
+            ],
+          },
+          "/tmp/out",
+        ),
+      (err: unknown) =>
+        err instanceof StaticEvalError &&
+        /Invalid Rust route param "type": "type" is a reserved Rust 2024 keyword\./.test(
+          err.message,
+        ),
+    );
   });
 
   test("emits wrap_tracked_element with live text when data-testid is present under devtools", () => {

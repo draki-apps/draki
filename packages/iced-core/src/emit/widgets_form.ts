@@ -37,16 +37,7 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
   let expr = `iced::widget::text_input(${placeholder}, ${value})`;
 
   const explicitId = readString(node.props, "id", "Input");
-  let widgetId = explicitId;
-  if (ctx.inputIdCollector && ctx.loopItemOwned === undefined) {
-    if (!widgetId) {
-      widgetId = `__draki_in_${ctx.inputIdCollector.prefix}_${ctx.inputIdCollector.next++}`;
-    }
-    if (!ctx.inputIdCollector.ids.includes(widgetId)) {
-      ctx.inputIdCollector.ids.push(widgetId);
-    }
-  }
-  if (widgetId) expr += `.id(iced::widget::Id::new(${escapeRustString(widgetId)}))`;
+  if (explicitId) expr += `.id(iced::widget::Id::new(${escapeRustString(explicitId)}))`;
 
   const disabled = node.props.disabled;
   const onChange = node.props.on_change;
