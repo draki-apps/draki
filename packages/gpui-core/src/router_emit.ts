@@ -68,7 +68,7 @@ function irValueHasLocalAction(val: IrValue): boolean {
       (col) =>
         (col.header_node ? irHasLocalActions(col.header_node) : false) ||
         (col.cell ? irHasLocalActions(col.cell) : false) ||
-        (col.static_cells ? col.static_cells.some(irHasLocalActions) : false),
+        (col.static_cells ? col.static_cells.some((cell) => irHasLocalActions(cell)) : false),
     );
   }
   if (val.kind === "pane_grid_spec") {
@@ -845,7 +845,7 @@ function emitGpuiBoundaryUnit(
   tree: AppIrTree,
   col: Collector,
 ): EmittedGpuiBoundaryMeta {
-  if (entry.contract?.methods.some((m) => m.kind === "constructor" && m.params.length > 0)) {
+  if (entry.contract?.hasNewConstructor) {
     throw new StaticEvalError(
       `Route boundary contract "${entry.rsPath}" cannot define a parameterized constructor new(...); boundary states must implement Default.`,
     );
@@ -1658,7 +1658,28 @@ export function generateGpuiAppRs(
   const initThemeMode = defaultTheme === "light" ? "ThemeMode::Light" : "ThemeMode::Dark";
 
   const hasExhaustiveTitleArms = col.titleArms.length === tree.pages.length;
-  const defaultTitleExpr = col.defaultTitleExpr ?? '"Draki App".to_string()';
+  const fallbackTitleExpr =
+    windowTitle !== undefined
+      ? `${JSON.stringify(windowTitle)}.to_string()`
+      : '"Draki App".to_string()';
+  const defaultTitleExpr = col.defaultTitleExpr ?? fallbackTitleExpr;
+  const rootLayoutIdx = tree.layouts.findIndex((l) =>
+    l.fsSegments ? l.fsSegments.length === 0 : l.segments.length === 0,
+  );
+  const rootLayoutShortcutHelper =
+    rootLayoutIdx >= 0 ? col.layoutShortcutHelpers[rootLayoutIdx] : undefined;
+  const rootNotFoundEntry = notFoundEntries.find((b) =>
+    b.fsSegments ? b.fsSegments.length === 0 : b.segments.length === 0,
+  );
+  const notFoundTitleExpr =
+    rootNotFoundEntry?.ir.window_title && rootNotFoundEntry.ir.window_title.length > 0
+      ? (() => {
+          const raw = emitOwnedTextChildren(rootNotFoundEntry.ir.window_title, "Text", {
+            mode: { kind: "routed_page", pages: tree.pages },
+          });
+          return raw.startsWith("format!(") ? raw : `(${raw}).to_string()`;
+        })()
+      : defaultTitleExpr;
 
   const slotStateFields = slotMeta.map((s) => `    pub ${s.fieldName}: ${s.enumName},`);
   const slotInitFields = slotMeta.map(
@@ -1903,7 +1924,15 @@ export function generateGpuiAppRs(
           ...col.shortcutMatchArms,
           "                _ => {}",
           "            }",
-          "        }",
+          ...(rootLayoutShortcutHelper
+            ? [
+                "        } else if let Some(msg) = self." +
+                  rootLayoutShortcutHelper +
+                  "(event, input_focused) {",
+                "            return Some(msg);",
+                "        }",
+              ]
+            : ["        }"]),
           "        if !input_focused && !event.captured && !event.repeat {",
           "            if event.shortcut == draki_runtime::shortcut::Shortcut::new(",
           "                draki_runtime::shortcut::ShortcutModifiers::ALT,",
@@ -1930,7 +1959,7 @@ export function generateGpuiAppRs(
     ...(col.titleArms.length > 0
       ? [
           "        if router.current_route::<Route>().is_none() {",
-          `            return ${defaultTitleExpr};`,
+          `            return ${notFoundTitleExpr};`,
           "        }",
           "        match &self.page {",
           ...col.titleArms,
@@ -2129,6 +2158,7 @@ export function generateGpuiAppRs(
     "    window: HostWindowConfig,",
     "}",
     "",
+    "#[allow(clippy::needless_update)]",
     "impl Default for AppBuilder {",
     "    fn default() -> Self {",
     "        Self {",

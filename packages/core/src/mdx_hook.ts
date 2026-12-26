@@ -91,7 +91,8 @@ async function importMdxPlugin(projectDir: string): Promise<MdxPluginModule> {
   }
 
   try {
-    return (await import("@draki/mdx")) as MdxPluginModule;
+    const optionalMdxPkg = "@draki/mdx";
+    return (await import(optionalMdxPkg)) as MdxPluginModule;
   } catch (err) {
     throw new StaticEvalError(
       `MDX files or "mdx" plugin config were detected in "${projectDir}", ` +

@@ -8,6 +8,7 @@ import {
   type MotionKeyframePose,
   type MotionPose,
   type MotionTransition,
+  type MotionVariants,
   type PrimitiveSpec,
   type RawFragment,
   type RawHNode,
@@ -63,11 +64,17 @@ export interface SvgProps extends BaseStyleSugarProps {
 export const Svg = definePrimitive<SvgProps>(SVG_PRIMITIVE_SPEC);
 
 export interface MotionProps {
-  initial?: MotionPose;
-  animate?: MotionKeyframePose;
-  whileHover?: MotionPose;
-  whileTap?: MotionPose;
+  initial?: MotionPose | string;
+  animate?: MotionKeyframePose | string;
+  exit?: MotionPose | string;
+  whileHover?: MotionPose | string;
+  whileTap?: MotionPose | string;
+  variants?: MotionVariants;
   when?: BoolInput;
+  clip?: boolean;
+  unmountOnExit?: boolean;
+  layout?: boolean;
+  layoutId?: string;
   transition?: MotionTransition;
   children?: DrakiChild;
 }

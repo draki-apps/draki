@@ -149,13 +149,13 @@ export function emitContractRustModule(
         toPascalCase(method.thenMethod ?? ""),
         "async callback variant",
       );
-      const mapCall = method.thenPayloadRustType
-        ? `${msgModName}::${messageType}::${thenVariant}(res)`
-        : `${msgModName}::${messageType}::${thenVariant}`;
+      const spawnBody = method.thenPayloadRustType
+        ? `let res = fut.await; ${msgModName}::${messageType}::${thenVariant}(res)`
+        : `let _ = fut.await; ${msgModName}::${messageType}::${thenVariant}`;
       updateArms.push(
         `            ${pat} => {`,
         `                let fut = ${call};`,
-        `                GpuiEffect::Spawn(Box::pin(async move { let res = fut.await; ${mapCall} }))`,
+        `                GpuiEffect::Spawn(Box::pin(async move { ${spawnBody} }))`,
         "            }",
       );
     } else {
@@ -182,7 +182,7 @@ export function emitContractRustModule(
         `    use super::${modIdent}::*;`,
         "",
         "    #[derive(Debug, Clone)]",
-        "    #[allow(dead_code, clippy::enum_variant_names)]",
+        "    #[allow(dead_code, clippy::enum_variant_names, clippy::large_enum_variant)]",
         `    pub enum ${messageType} {`,
         ...variantLines,
         "    }",

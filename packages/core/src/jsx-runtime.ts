@@ -312,6 +312,13 @@ export function jsxDEV(
 
 export namespace JSX {
   export type Element = RawHNode | RawFragment;
+  // Supports Draki primitives/components plus compile-time lowered SVG icon
+  // libraries (e.g. react-icons returning ReactNode, lucide-react forwardRef).
+  export type ElementType =
+    | keyof IntrinsicElements
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    | ((props: any) => any)
+    | { $$typeof: symbol };
   export interface ElementChildrenAttribute {
     children: {};
   }

@@ -435,6 +435,8 @@ function summarizeIrValue(key: string, val: IrValue): string {
       return `chart(${val.chart_type}, ${val.series.length} series)`;
     case "lottie_asset":
       return `lottie:${val.asset_id}`;
+    case "plugin_data":
+      return `plugin:${val.plugin}.${val.type}`;
     case "node":
       return `<${val.node.tag}>`;
   }

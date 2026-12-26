@@ -34,7 +34,7 @@ export function LineChart({
     tooltip,
     animate,
     ...rest,
-  });
+  }) as RawHNode;
 }
 
 /** Engine-agnostic native Area Chart (standard, stacked, or percent-stacked). */
@@ -57,7 +57,7 @@ export function AreaChart({
     tooltip,
     animate,
     ...rest,
-  });
+  }) as RawHNode;
 }
 
 /** Engine-agnostic native Bar Chart (grouped, stacked, percent-stacked, vertical or horizontal, supports negative values). */
@@ -80,7 +80,7 @@ export function BarChart({
     animate,
     barRadius,
     ...rest,
-  });
+  }) as RawHNode;
 }
 
 /** Convenience Stacked Bar Chart (`stacking="stacked"` by default). */
@@ -117,7 +117,7 @@ export function DonutChart({
     animate,
     donutRatio,
     ...rest,
-  });
+  }) as RawHNode;
 }
 
 /** Engine-agnostic native full Pie Chart (`donutRatio={0}`). */
@@ -146,7 +146,7 @@ export function ScatterChart({
     tooltip,
     animate,
     ...rest,
-  });
+  }) as RawHNode;
 }
 
 /** Engine-agnostic native multi-series Radar / Spider Chart. */
@@ -169,7 +169,7 @@ export function RadarChart({
     tooltip,
     animate,
     ...rest,
-  });
+  }) as RawHNode;
 }
 
 /** Engine-agnostic native Combo Chart combining bar, line, and area series with optional dual Y-axes. */
@@ -194,7 +194,7 @@ export function ComboChart({
     animate,
     barRadius,
     ...rest,
-  });
+  }) as RawHNode;
 }
 
 export interface RadialChartProps extends BaseChartComponentProps {
@@ -225,7 +225,7 @@ export function RadialChart({
     animate,
     donutRatio,
     ...rest,
-  });
+  }) as RawHNode;
 }
 
 export interface SparklineProps {
@@ -234,6 +234,7 @@ export interface SparklineProps {
   variant?: "line" | "area" | "bar";
   color?: string;
   darkColor?: string;
+  width?: number;
   height?: number;
   area?: boolean;
   smooth?: boolean;
@@ -250,6 +251,7 @@ export function Sparkline({
   variant = "area",
   color = "#6366f1",
   darkColor = "#818cf8",
+  width,
   height = 38,
   area,
   smooth = true,
@@ -266,7 +268,7 @@ export function Sparkline({
 
   return jsx(Chart, {
     chartType: "sparkline",
-    style: { height },
+    style: { ...(width !== undefined ? { width } : {}), height },
     smooth,
     grid: false,
     axes: false,
@@ -286,5 +288,5 @@ export function Sparkline({
         strokeWidth: 2,
       },
     ],
-  });
+  }) as RawHNode;
 }

@@ -340,7 +340,9 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
     if (m.kind !== "async_action" || !m.thenMethod) continue;
     const target = methods.find((c) => c.name === m.thenMethod);
     if (!target) throw new StaticEvalError(`Async action "${m.name}" in ${rsPath} references #[draki(then = "${m.thenMethod}")], which was not found in #[draki_actions] impl ${structName}.`);
-    target.kind = "callback";
+    if (target.kind !== "async_action") {
+      target.kind = "callback";
+    }
     if (target.params.length === 1) m.thenPayloadRustType = target.params[0]!.rustType;
   }
 

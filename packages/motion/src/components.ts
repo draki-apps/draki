@@ -53,7 +53,7 @@ export function AnimatePresence({
     ...(layoutId !== undefined ? { layoutId } : {}),
     transition,
     children,
-  });
+  }) as RawHNode;
 }
 
 export interface CollapsibleProps {
@@ -134,7 +134,7 @@ export function Collapsible({
     unmountOnExit: shouldUnmount,
     transition,
     children,
-  });
+  }) as RawHNode;
 }
 
 export interface MotionGroupProps {
@@ -161,5 +161,5 @@ export function MotionGroup({
       staggerDirection: direction,
     },
     children,
-  });
+  }) as RawHNode;
 }
