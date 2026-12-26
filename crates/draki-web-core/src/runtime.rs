@@ -1,6 +1,6 @@
 //! Web application runtime, effect dispatcher, lifecycle host, and headless test driver.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ use draki_runtime::{
     SystemEventListener, TargetPlatform, ThemeMode, WindowCommand, WindowHandleRef,
     WindowOpenOptions,
 };
+use draki_runtime::shortcut::ShortcutKeyEvent;
 
 use crate::error::WebError;
 use crate::node::{WebKeyEvent, WebNode, WebPointerEvent};
@@ -121,6 +122,29 @@ pub trait WebApplication {
     fn pathname(&self) -> Option<&str> {
         None
     }
+
+    /// Optional current full URL (pathname + query + hash) used for browser URL synchronization.
+    fn current_url(&self) -> Option<String> {
+        self.pathname().map(str::to_string)
+    }
+
+    /// Synchronizes the operating system's preferred color scheme when following
+    /// `ThemePreference::System`, without overriding explicit Light/Dark user choices.
+    fn sync_system_theme(&mut self, _mode: ThemeMode) -> WebEffect<Self::Message> {
+        WebEffect::None
+    }
+
+    /// Handles an application-level keyboard shortcut event.
+    ///
+    /// Return `Some(effect)` when handled (including `Some(WebEffect::None)` for direct
+    /// state mutations), or `None` when unhandled.
+    fn on_shortcut_key(
+        &mut self,
+        _event: ShortcutKeyEvent,
+        _focused_in_input: bool,
+    ) -> Option<WebEffect<Self::Message>> {
+        None
+    }
 }
 
 /// Configuration for running or mounting a [`WebApp`].
@@ -182,15 +206,19 @@ pub struct WebController<A: WebApplication> {
     motion: crate::motion::WebMotionManager,
     clipboard: Option<String>,
     current_title: String,
-    last_pathname: Option<String>,
+    last_app_title: String,
+    title_overridden_in_turn: bool,
+    last_url: Option<String>,
     secondary_windows: BTreeMap<String, WindowOpenOptions>,
-    pending_plugin_results: Vec<(String, PendingPluginCb<A::Message>)>,
+    pending_plugin_results: VecDeque<(String, PendingPluginCb<A::Message>)>,
     async_tx: flume::Sender<A::Message>,
     async_rx: flume::Receiver<A::Message>,
     #[cfg(not(target_arch = "wasm32"))]
     unobserved_async_completions: usize,
     #[cfg(target_arch = "wasm32")]
     async_wake: Option<std::rc::Rc<dyn Fn()>>,
+    has_rendered: bool,
+    render_revision: u64,
     mounted: bool,
     exited: bool,
 }
@@ -209,7 +237,8 @@ impl<A: WebApplication> WebController<A> {
         } else {
             listeners
         };
-        let initial_title = config.title.clone().unwrap_or_else(|| app.title());
+        let app_title = app.title();
+        let initial_title = config.title.clone().unwrap_or_else(|| app_title.clone());
         Self {
             app,
             config,
@@ -220,15 +249,19 @@ impl<A: WebApplication> WebController<A> {
             motion: crate::motion::WebMotionManager::new(),
             clipboard: None,
             current_title: initial_title,
-            last_pathname: None,
+            last_app_title: app_title,
+            title_overridden_in_turn: false,
+            last_url: None,
             secondary_windows: BTreeMap::new(),
-            pending_plugin_results: Vec::new(),
+            pending_plugin_results: VecDeque::new(),
             async_tx,
             async_rx,
             #[cfg(not(target_arch = "wasm32"))]
             unobserved_async_completions: 0,
             #[cfg(target_arch = "wasm32")]
             async_wake: None,
+            has_rendered: false,
+            render_revision: 0,
             mounted: false,
             exited: false,
         }
@@ -237,6 +270,20 @@ impl<A: WebApplication> WebController<A> {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn set_async_wake(&mut self, wake: std::rc::Rc<dyn Fn()>) {
         self.async_wake = Some(wake);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn is_rendered(&self) -> bool {
+        self.has_rendered
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn render_revision(&self) -> u64 {
+        self.render_revision
+    }
+
+    pub fn current_url(&self) -> Option<String> {
+        self.app.current_url()
     }
 
     pub fn app(&self) -> &A {
@@ -302,7 +349,10 @@ impl<A: WebApplication> WebController<A> {
         if let Some(lifecycle) = &self.lifecycle {
             let mut guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
             guard.boot()?;
-            guard.notify_window_ready(&WindowHandleRef::headless("main"))?;
+            if let Err(err) = guard.notify_window_ready(&WindowHandleRef::headless("main")) {
+                guard.shutdown();
+                return Err(err.into());
+            }
         }
         self.mounted = true;
         self.emit_web_event(&WebEvent::Mounted {
@@ -328,20 +378,32 @@ impl<A: WebApplication> WebController<A> {
             self.rendered = render_tree_with_theme(&node, theme);
         }
 
+        self.has_rendered = true;
+        self.render_revision = self.render_revision.wrapping_add(1);
+
         let next_title = self.app.title();
-        if !next_title.is_empty() && next_title != self.current_title {
-            self.current_title = next_title.clone();
-            self.emit_web_event(&WebEvent::TitleChanged(next_title));
+        if self.title_overridden_in_turn {
+            self.title_overridden_in_turn = false;
+            self.last_app_title = next_title;
+        } else if !next_title.is_empty() && next_title != self.last_app_title {
+            self.last_app_title = next_title.clone();
+            if next_title != self.current_title {
+                self.current_title = next_title.clone();
+                self.emit_web_event(&WebEvent::TitleChanged(next_title));
+            }
         }
 
-        if let Some(path) = self.app.pathname().map(ToString::to_string)
-            && self.last_pathname.as_deref() != Some(path.as_str())
+        if let Some(url) = self.app.current_url()
+            && self.last_url.as_deref() != Some(url.as_str())
         {
-            self.last_pathname = Some(path.clone());
-            self.notify_lifecycle(&SystemEvent::RouteChanged {
-                pathname: path.clone(),
-            });
-            self.emit_web_event(&WebEvent::Navigated(path));
+            self.last_url = Some(url.clone());
+            let pathname = self
+                .app
+                .pathname()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| draki_runtime::Location::parse(&url).pathname);
+            self.notify_lifecycle(&SystemEvent::RouteChanged { pathname });
+            self.emit_web_event(&WebEvent::Navigated(url));
         }
 
         self.emit_web_event(&WebEvent::Rendered {
@@ -356,30 +418,137 @@ impl<A: WebApplication> WebController<A> {
         self.render();
     }
 
-    /// Advances active motion controllers by `dt_secs` and re-renders if any animation ticked.
+    /// Notifies the application of the host/OS preferred color scheme and re-renders if needed.
+    pub fn sync_system_theme(&mut self, mode: ThemeMode) {
+        let prev_theme = self.app.theme_mode();
+        let fx = self.app.sync_system_theme(mode);
+        let had_effect = !matches!(fx, WebEffect::None);
+        self.run_effect(fx);
+        if had_effect || self.app.theme_mode() != prev_theme || !self.has_rendered {
+            self.render();
+        }
+    }
+
+    /// Dispatches an application-level keyboard shortcut and returns `true` if handled.
+    pub fn shortcut_key(&mut self, event: ShortcutKeyEvent, focused_in_input: bool) -> bool {
+        let Some(fx) = self.app.on_shortcut_key(event, focused_in_input) else {
+            return false;
+        };
+        self.run_effect(fx);
+        self.render();
+        true
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn dispatch_input_event(
+        &mut self,
+        target: &str,
+        value: String,
+        slide: Option<f32>,
+    ) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let (on_input, on_slide) = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .map(|h| (h.on_input.clone(), h.on_slide.clone()))
+            .unwrap_or((None, None));
+        let mut messages = Vec::new();
+        if let Some(cb) = on_input {
+            messages.push(cb(value));
+        }
+        if let (Some(cb), Some(num)) = (on_slide, slide) {
+            messages.push(cb(num));
+        }
+        self.dispatch_batch(messages)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn dispatch_keydown_event(
+        &mut self,
+        target: &str,
+        submit: bool,
+        event: WebKeyEvent,
+    ) -> bool {
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let (on_submit, on_key_down, on_key_down_many) = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .map(|h| {
+                (
+                    h.on_submit.clone(),
+                    h.on_key_down.clone(),
+                    h.on_key_down_many.clone(),
+                )
+            })
+            .unwrap_or((None, None, None));
+        let mut messages = Vec::new();
+        if submit && let Some(msg) = on_submit {
+            messages.push(msg);
+        }
+        if let Some(cb) = on_key_down {
+            messages.push(cb(event.clone()));
+        }
+        if let Some(cb) = on_key_down_many {
+            messages.extend(cb(event));
+        }
+        self.dispatch_batch(messages)
+    }
+
+    fn dispatch_batch(&mut self, messages: Vec<A::Message>) -> bool {
+        if messages.is_empty() {
+            return false;
+        }
+        for msg in messages {
+            let fx = self.app.update(msg);
+            self.run_effect(fx);
+        }
+        self.render();
+        true
+    }
+
+    /// Advances active motion controllers by `dt_secs` and re-renders if any animation ticked
+    /// or any queued async/host command was processed.
     pub fn tick(&mut self, dt_secs: f32) -> bool {
-        self.pump_channels();
+        let pumped = self.pump_channels_changed();
         #[cfg(feature = "motion")]
         {
+            let had_active = self.motion.has_active_animations();
             let active = self.motion.tick(dt_secs);
-            self.render();
+            if had_active || active || pumped {
+                self.render();
+            }
             active
         }
         #[cfg(not(feature = "motion"))]
         {
             let _ = dt_secs;
+            if pumped {
+                self.render();
+            }
             false
         }
     }
 
     /// Drains queued async messages and host [`AppCommand`]s without blocking.
     pub fn pump_channels(&mut self) {
+        let _ = self.pump_channels_changed();
+    }
+
+    fn pump_channels_changed(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(msg) = self.async_rx.try_recv() {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.unobserved_async_completions =
                     self.unobserved_async_completions.saturating_add(1);
             }
+            changed = true;
             let fx = self.app.update(msg);
             self.run_effect(fx);
         }
@@ -392,8 +561,10 @@ impl<A: WebApplication> WebController<A> {
         };
 
         for cmd in commands {
+            changed = true;
             self.handle_host_command(cmd);
         }
+        changed
     }
 
     /// Blocks up to `timeout` for the next completed [`WebEffect::Spawn`] message, dispatches it,
@@ -569,17 +740,20 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
-        let cb = self
+        let (single, many) = self
             .rendered
             .handlers
             .get(&draki_id)
-            .and_then(|h| h.on_key_down.clone());
-        if let Some(cb) = cb {
-            let msg = cb(event);
-            self.dispatch(msg);
-            return true;
+            .map(|h| (h.on_key_down.clone(), h.on_key_down_many.clone()))
+            .unwrap_or((None, None));
+        let mut messages = Vec::new();
+        if let Some(cb) = single {
+            messages.push(cb(event.clone()));
         }
-        false
+        if let Some(cb) = many {
+            messages.extend(cb(event));
+        }
+        self.dispatch_batch(messages)
     }
 
     /// Dispatches a pointer-down event to the matching element.
@@ -587,17 +761,20 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
-        let cb = self
+        let (single, many) = self
             .rendered
             .handlers
             .get(&draki_id)
-            .and_then(|h| h.on_pointer_down.clone());
-        if let Some(cb) = cb {
-            let msg = cb(event);
-            self.dispatch(msg);
-            return true;
+            .map(|h| (h.on_pointer_down.clone(), h.on_pointer_down_many.clone()))
+            .unwrap_or((None, None));
+        let mut messages = Vec::new();
+        if let Some(cb) = single {
+            messages.push(cb(event));
         }
-        false
+        if let Some(cb) = many {
+            messages.extend(cb(event));
+        }
+        self.dispatch_batch(messages)
     }
 
     /// Dispatches a pointer-move event to the matching element.
@@ -605,17 +782,20 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
-        let cb = self
+        let (single, many) = self
             .rendered
             .handlers
             .get(&draki_id)
-            .and_then(|h| h.on_pointer_move.clone());
-        if let Some(cb) = cb {
-            let msg = cb(event);
-            self.dispatch(msg);
-            return true;
+            .map(|h| (h.on_pointer_move.clone(), h.on_pointer_move_many.clone()))
+            .unwrap_or((None, None));
+        let mut messages = Vec::new();
+        if let Some(cb) = single {
+            messages.push(cb(event));
         }
-        false
+        if let Some(cb) = many {
+            messages.extend(cb(event));
+        }
+        self.dispatch_batch(messages)
     }
 
     /// Dispatches a pointer-up event to the matching element.
@@ -623,17 +803,20 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
-        let cb = self
+        let (single, many) = self
             .rendered
             .handlers
             .get(&draki_id)
-            .and_then(|h| h.on_pointer_up.clone());
-        if let Some(cb) = cb {
-            let msg = cb(event);
-            self.dispatch(msg);
-            return true;
+            .map(|h| (h.on_pointer_up.clone(), h.on_pointer_up_many.clone()))
+            .unwrap_or((None, None));
+        let mut messages = Vec::new();
+        if let Some(cb) = single {
+            messages.push(cb(event));
         }
-        false
+        if let Some(cb) = many {
+            messages.extend(cb(event));
+        }
+        self.dispatch_batch(messages)
     }
 
     /// Dispatches a scroll offset update to the matching element.
@@ -660,15 +843,22 @@ impl<A: WebApplication> WebController<A> {
         self.render();
     }
 
-    /// Shuts down lifecycle plugins cleanly (idempotent).
+    /// Shuts down lifecycle plugins cleanly (idempotent and safe during stack unwinding).
     pub fn shutdown(&mut self) {
         if !self.mounted {
             return;
         }
         self.mounted = false;
         if let Some(lifecycle) = &self.lifecycle {
-            let mut guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
-            guard.shutdown();
+            match lifecycle.lock() {
+                Ok(mut guard) => guard.shutdown(),
+                Err(_) if std::thread::panicking() => {
+                    // Unwinding after a panic poisoned the lifecycle mutex; abort teardown
+                    // without running hooks or emitting Unmounted against corrupted state.
+                    return;
+                }
+                Err(_) => panic!("web lifecycle mutex poisoned"),
+            }
         }
         self.emit_web_event(&WebEvent::Unmounted);
     }
@@ -703,8 +893,11 @@ impl<A: WebApplication> WebController<A> {
                 self.exited = true;
             }
             AppCommand::Window(WindowCommand::SetTitle(title)) => {
-                self.current_title = title.clone();
-                self.emit_web_event(&WebEvent::TitleChanged(title.clone()));
+                self.title_overridden_in_turn = true;
+                if title != &self.current_title {
+                    self.current_title = title.clone();
+                    self.emit_web_event(&WebEvent::TitleChanged(title.clone()));
+                }
             }
             AppCommand::Window(WindowCommand::Open(opts)) => {
                 let label = opts.label.clone();
@@ -724,12 +917,13 @@ impl<A: WebApplication> WebController<A> {
                 }
             }
             AppCommand::Plugin(event) => {
-                if let Some(pos) = self
-                    .pending_plugin_results
-                    .iter()
-                    .position(|(plugin, _)| plugin == &event.plugin)
+                if is_plugin_result_kind(&event.kind)
+                    && let Some(pos) = self
+                        .pending_plugin_results
+                        .iter()
+                        .position(|(plugin, _)| plugin == &event.plugin)
+                    && let Some((_, cb)) = self.pending_plugin_results.remove(pos)
                 {
-                    let (_, cb) = self.pending_plugin_results.remove(pos);
                     let msg = cb(Some(event.payload.clone()));
                     let fx = self.app.update(msg);
                     self.run_effect(fx);
@@ -757,9 +951,36 @@ impl<A: WebApplication> WebController<A> {
                 crate::dom::write_browser_clipboard(&text);
             }
             WebEffect::ClipboardRead(cb) => {
-                let msg = cb(self.clipboard.clone());
-                let fx = self.app.update(msg);
-                self.run_effect(fx);
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let fallback = self.clipboard.clone();
+                    if let Some(promise) = crate::dom::read_browser_clipboard_promise() {
+                        let tx = self.async_tx.clone();
+                        let wake = self.async_wake.clone();
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let text = match wasm_bindgen_futures::JsFuture::from(promise).await {
+                                Ok(val) => val.as_string().or(fallback),
+                                Err(_) => fallback,
+                            };
+                            let msg = cb(text);
+                            if tx.send_async(msg).await.is_ok()
+                                && let Some(wake) = wake
+                            {
+                                wake();
+                            }
+                        });
+                    } else {
+                        let msg = cb(fallback);
+                        let fx = self.app.update(msg);
+                        self.run_effect(fx);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let msg = cb(self.clipboard.clone());
+                    let fx = self.app.update(msg);
+                    self.run_effect(fx);
+                }
             }
             WebEffect::Navigate(url) => {
                 self.handle_host_command(AppCommand::Navigate(draki_runtime::Location::parse(
@@ -767,12 +988,20 @@ impl<A: WebApplication> WebController<A> {
                 )));
             }
             WebEffect::SetTitle(title) => {
-                self.current_title = title.clone();
-                self.emit_web_event(&WebEvent::TitleChanged(title));
+                self.title_overridden_in_turn = true;
+                if title != self.current_title {
+                    self.current_title = title.clone();
+                    self.emit_web_event(&WebEvent::TitleChanged(title));
+                }
             }
             WebEffect::PluginEffect { event, on_result } => {
                 if let Some(cb) = on_result {
-                    self.pending_plugin_results.push((event.plugin.clone(), cb));
+                    let capacity = self.config.event_capacity.max(1);
+                    if self.pending_plugin_results.len() >= capacity {
+                        self.pending_plugin_results.pop_front();
+                    }
+                    self.pending_plugin_results
+                        .push_back((event.plugin.clone(), cb));
                 }
                 self.notify_lifecycle(&SystemEvent::Plugin(event));
             }
@@ -783,7 +1012,7 @@ impl<A: WebApplication> WebController<A> {
                     let wake = self.async_wake.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         let msg = fut.await;
-                        if tx.try_send(msg).is_ok()
+                        if tx.send_async(msg).await.is_ok()
                             && let Some(wake) = wake
                         {
                             wake();
@@ -794,7 +1023,7 @@ impl<A: WebApplication> WebController<A> {
                 {
                     std::thread::spawn(move || {
                         let msg = block_on_future(fut);
-                        let _ = tx.try_send(msg);
+                        let _ = tx.send(msg);
                     });
                 }
             }
@@ -811,6 +1040,10 @@ impl<A: WebApplication> Drop for WebController<A> {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn is_plugin_result_kind(kind: &str) -> bool {
+    kind == "result" || kind == "pong" || kind.ends_with("_result")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -900,6 +1133,11 @@ impl<A: WebApplication> WebAppBuilder<A> {
 
     pub fn sync_system_theme(mut self, enabled: bool) -> Self {
         self.config.sync_system_theme = enabled;
+        self
+    }
+
+    pub fn event_capacity(mut self, capacity: usize) -> Self {
+        self.config.event_capacity = capacity.max(1);
         self
     }
 
@@ -1075,6 +1313,14 @@ impl<A: WebApplication> WebTestDriver<A> {
         self.controller.title()
     }
 
+    pub fn current_url(&self) -> Option<String> {
+        self.controller.current_url()
+    }
+
+    pub fn has_active_animations(&self) -> bool {
+        self.controller.has_active_animations()
+    }
+
     pub fn html(&self) -> &str {
         &self.controller.rendered().html
     }
@@ -1185,6 +1431,14 @@ impl<A: WebApplication> WebTestDriver<A> {
 
     pub fn navigate(&mut self, url: &str) {
         self.controller.navigate(url);
+    }
+
+    pub fn sync_system_theme(&mut self, mode: ThemeMode) {
+        self.controller.sync_system_theme(mode);
+    }
+
+    pub fn shortcut_key(&mut self, event: ShortcutKeyEvent, focused_in_input: bool) -> bool {
+        self.controller.shortcut_key(event, focused_in_input)
     }
 
     pub fn tick(&mut self, dt_secs: f32) -> bool {

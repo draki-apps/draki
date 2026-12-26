@@ -18,6 +18,7 @@ pub mod node;
 pub mod preview;
 pub mod render;
 pub mod runtime;
+mod sanitize;
 pub mod style;
 
 #[cfg(feature = "chart")]

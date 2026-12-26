@@ -22,27 +22,37 @@ impl WebColor {
 
     /// Creates a color from normalized `0.0..=1.0` floating-point channels.
     pub fn from_f32(r: f32, g: f32, b: f32, a: f32) -> Self {
-        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let to_u8 = |v: f32| {
+            if v.is_finite() {
+                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                0
+            }
+        };
+        let alpha = if a.is_finite() {
+            a.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
             r: to_u8(r),
             g: to_u8(g),
             b: to_u8(b),
-            a: a.clamp(0.0, 1.0),
+            a: alpha,
         }
     }
 
     /// Formats this color as a valid CSS color token.
     pub fn to_css(&self) -> String {
-        if (self.a - 1.0).abs() < 0.001 {
+        let alpha = if self.a.is_finite() {
+            self.a.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if (alpha - 1.0).abs() < 0.001 {
             format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
         } else {
-            format!(
-                "rgba({}, {}, {}, {:.3})",
-                self.r,
-                self.g,
-                self.b,
-                self.a.clamp(0.0, 1.0)
-            )
+            format!("rgba({}, {}, {}, {:.3})", self.r, self.g, self.b, alpha)
         }
     }
 }
@@ -115,22 +125,26 @@ impl WebSpacing {
     }
 
     pub fn to_css(&self) -> String {
-        if (self.top - self.right).abs() < f32::EPSILON
-            && (self.right - self.bottom).abs() < f32::EPSILON
-            && (self.bottom - self.left).abs() < f32::EPSILON
+        let norm = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let top = norm(self.top);
+        let right = norm(self.right);
+        let bottom = norm(self.bottom);
+        let left = norm(self.left);
+
+        if (top - right).abs() < f32::EPSILON
+            && (right - bottom).abs() < f32::EPSILON
+            && (bottom - left).abs() < f32::EPSILON
         {
-            format_px(self.top)
-        } else if (self.top - self.bottom).abs() < f32::EPSILON
-            && (self.left - self.right).abs() < f32::EPSILON
-        {
-            format!("{} {}", format_px(self.top), format_px(self.right))
+            format_px(top)
+        } else if (top - bottom).abs() < f32::EPSILON && (left - right).abs() < f32::EPSILON {
+            format!("{} {}", format_px(top), format_px(right))
         } else {
             format!(
                 "{} {} {} {}",
-                format_px(self.top),
-                format_px(self.right),
-                format_px(self.bottom),
-                format_px(self.left)
+                format_px(top),
+                format_px(right),
+                format_px(bottom),
+                format_px(left)
             )
         }
     }
@@ -438,7 +452,12 @@ impl WebStyle {
     }
 
     pub fn opacity(mut self, value: f32) -> Self {
-        self.opacity = Some(value.clamp(0.0, 1.0));
+        let clamped = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.opacity = Some(clamped);
         self
     }
 
@@ -600,10 +619,16 @@ impl WebStyle {
         self.to_css_declarations().is_empty()
     }
 
-    /// Serializes all populated fields into deterministic CSS property declarations.
+    /// Serializes all populated fields into deterministic, sanitized CSS property declarations.
     pub fn to_css_declarations(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        let mut push = |k: &str, v: String| out.push((k.to_string(), v));
+        let mut push = |k: &str, v: String| {
+            if crate::sanitize::is_valid_css_property_name(k)
+                && crate::sanitize::is_safe_css_value(&v)
+            {
+                out.push((k.to_string(), v));
+            }
+        };
 
         if let Some(v) = &self.display {
             push("display", v.clone());
@@ -752,7 +777,7 @@ impl WebStyle {
             push("user-select", v.clone());
         }
         for (k, v) in &self.custom {
-            out.push((k.clone(), v.clone()));
+            push(k, v.clone());
         }
         out
     }
@@ -768,7 +793,7 @@ impl WebStyle {
 }
 
 fn format_px(v: f32) -> String {
-    if v.abs() < 0.0001 {
+    if !v.is_finite() || v.abs() < 0.0001 {
         "0".to_string()
     } else {
         format!("{}px", trim_float(v))
@@ -776,6 +801,9 @@ fn format_px(v: f32) -> String {
 }
 
 fn trim_float(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
     let s = format!("{v:.3}");
     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
     if trimmed == "-0" || trimmed.is_empty() {

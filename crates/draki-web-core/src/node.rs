@@ -37,6 +37,10 @@ pub struct WebHandlers<M> {
     pub on_pointer_move: Option<Rc<dyn Fn(WebPointerEvent) -> M>>,
     pub on_pointer_up: Option<Rc<dyn Fn(WebPointerEvent) -> M>>,
     pub on_key_down: Option<Rc<dyn Fn(WebKeyEvent) -> M>>,
+    pub on_pointer_down_many: Option<Rc<dyn Fn(WebPointerEvent) -> Vec<M>>>,
+    pub on_pointer_move_many: Option<Rc<dyn Fn(WebPointerEvent) -> Vec<M>>>,
+    pub on_pointer_up_many: Option<Rc<dyn Fn(WebPointerEvent) -> Vec<M>>>,
+    pub on_key_down_many: Option<Rc<dyn Fn(WebKeyEvent) -> Vec<M>>>,
     pub on_scroll: Option<Rc<dyn Fn(f32) -> M>>,
 }
 
@@ -55,6 +59,10 @@ impl<M> Default for WebHandlers<M> {
             on_pointer_move: None,
             on_pointer_up: None,
             on_key_down: None,
+            on_pointer_down_many: None,
+            on_pointer_move_many: None,
+            on_pointer_up_many: None,
+            on_key_down_many: None,
             on_scroll: None,
         }
     }
@@ -75,6 +83,10 @@ impl<M: Clone> Clone for WebHandlers<M> {
             on_pointer_move: self.on_pointer_move.clone(),
             on_pointer_up: self.on_pointer_up.clone(),
             on_key_down: self.on_key_down.clone(),
+            on_pointer_down_many: self.on_pointer_down_many.clone(),
+            on_pointer_move_many: self.on_pointer_move_many.clone(),
+            on_pointer_up_many: self.on_pointer_up_many.clone(),
+            on_key_down_many: self.on_key_down_many.clone(),
             on_scroll: self.on_scroll.clone(),
         }
     }
@@ -111,6 +123,26 @@ impl<M: 'static> WebHandlers<M> {
             on_key_down: self.on_key_down.map(|cb| -> Rc<dyn Fn(WebKeyEvent) -> U> {
                 Rc::new(move |ev| f(cb(ev)))
             }),
+            on_pointer_down_many: self.on_pointer_down_many.map(
+                |cb| -> Rc<dyn Fn(WebPointerEvent) -> Vec<U>> {
+                    Rc::new(move |ev| cb(ev).into_iter().map(f).collect())
+                },
+            ),
+            on_pointer_move_many: self.on_pointer_move_many.map(
+                |cb| -> Rc<dyn Fn(WebPointerEvent) -> Vec<U>> {
+                    Rc::new(move |ev| cb(ev).into_iter().map(f).collect())
+                },
+            ),
+            on_pointer_up_many: self.on_pointer_up_many.map(
+                |cb| -> Rc<dyn Fn(WebPointerEvent) -> Vec<U>> {
+                    Rc::new(move |ev| cb(ev).into_iter().map(f).collect())
+                },
+            ),
+            on_key_down_many: self.on_key_down_many.map(
+                |cb| -> Rc<dyn Fn(WebKeyEvent) -> Vec<U>> {
+                    Rc::new(move |ev| cb(ev).into_iter().map(f).collect())
+                },
+            ),
             on_scroll: self.on_scroll.map(|cb| -> Rc<dyn Fn(f32) -> U> {
                 Rc::new(move |v| f(cb(v)))
             }),
@@ -477,6 +509,38 @@ impl<M> WebNode<M> {
         self
     }
 
+    pub fn on_pointer_down_many<F>(mut self, f: F) -> Self
+    where
+        F: Fn(WebPointerEvent) -> Vec<M> + 'static,
+    {
+        self.handlers.on_pointer_down_many = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_pointer_move_many<F>(mut self, f: F) -> Self
+    where
+        F: Fn(WebPointerEvent) -> Vec<M> + 'static,
+    {
+        self.handlers.on_pointer_move_many = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_pointer_up_many<F>(mut self, f: F) -> Self
+    where
+        F: Fn(WebPointerEvent) -> Vec<M> + 'static,
+    {
+        self.handlers.on_pointer_up_many = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_key_down_many<F>(mut self, f: F) -> Self
+    where
+        F: Fn(WebKeyEvent) -> Vec<M> + 'static,
+    {
+        self.handlers.on_key_down_many = Some(Rc::new(f));
+        self
+    }
+
     pub fn on_scroll<F>(mut self, f: F) -> Self
     where
         F: Fn(f32) -> M + 'static,
@@ -736,11 +800,13 @@ pub fn button<M>(child: WebNode<M>) -> WebNode<M> {
 }
 
 pub fn link<M>(href: impl Into<String>, child: WebNode<M>) -> WebNode<M> {
+    let raw = href.into();
+    let safe_href = crate::render::sanitize_url(&raw, false).unwrap_or_else(|| "#".to_string());
     WebNode::from_kind(WebNodeKind::Element {
         tag: "a".to_string(),
         children: vec![child],
     })
-    .attr("href", href)
+    .attr("href", safe_href)
     .style(WebStyle::new().cursor("pointer"))
 }
 
@@ -891,8 +957,10 @@ pub fn opaque<M>(child: WebNode<M>) -> WebNode<M> {
 }
 
 pub fn image<M>(src: impl Into<String>, alt: impl Into<String>) -> WebNode<M> {
+    let raw = src.into();
+    let safe_src = crate::render::sanitize_url(&raw, true).unwrap_or_default();
     WebNode::from_kind(WebNodeKind::Image {
-        src: src.into(),
+        src: safe_src,
         alt: alt.into(),
     })
 }
@@ -934,7 +1002,7 @@ pub fn chart<M>(spec: draki_chart::ChartSpec, width: f32, height: f32) -> WebNod
 /// Web-specific semantic HTML element node (e.g. `header`, `nav`, `main`, `section`, `article`, `footer`).
 pub fn web_html<M>(tag: impl Into<String>, children: Vec<WebNode<M>>) -> WebNode<M> {
     let raw = tag.into();
-    let safe_tag = sanitize_html_tag(&raw);
+    let safe_tag = crate::sanitize::sanitize_html_tag(&raw);
     WebNode::from_kind(WebNodeKind::Element {
         tag: safe_tag,
         children,
@@ -948,11 +1016,13 @@ pub fn web_canvas<M>(width: Option<u32>, height: Option<u32>) -> WebNode<M> {
 
 /// Web-specific `<a>` anchor node with optional target/rel attributes.
 pub fn web_anchor<M>(href: impl Into<String>, children: Vec<WebNode<M>>) -> WebNode<M> {
+    let raw = href.into();
+    let safe_href = crate::render::sanitize_url(&raw, false).unwrap_or_else(|| "#".to_string());
     WebNode::from_kind(WebNodeKind::Element {
         tag: "a".to_string(),
         children,
     })
-    .attr("href", href)
+    .attr("href", safe_href)
 }
 
 /// Web-specific portal node targeting an external DOM selector (e.g. `#modal-root`).
@@ -961,20 +1031,4 @@ pub fn web_portal<M>(target: impl Into<String>, children: Vec<WebNode<M>>) -> We
         target: target.into(),
         children,
     })
-}
-
-fn sanitize_html_tag(raw: &str) -> String {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty()
-        || !trimmed
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        return "div".to_string();
-    }
-    trimmed
 }

@@ -1,6 +1,9 @@
 //! Pure-Rust Markdown renderer producing semantic [`crate::WebNode`] trees.
 
-use crate::node::{WebNode, WebTextSpan, column, divider, rich_text, text, web_anchor, web_html};
+use crate::node::{
+    WebNode, WebTextSpan, column, divider, image, rich_text, text, web_anchor, web_html,
+};
+use crate::render::sanitize_url;
 use crate::style::{WebColor, WebSpacing, WebStyle};
 
 /// Parses Markdown source into a semantic column of [`WebNode`] elements.
@@ -118,9 +121,20 @@ pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
             continue;
         }
 
+        if let Some((alt, src)) = parse_standalone_image(trimmed) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            if let Some(safe_src) = sanitize_url(src, true) {
+                blocks.push(image(safe_src, alt));
+            } else {
+                blocks.push(text(alt));
+            }
+            continue;
+        }
+
         if let Some((label, href)) = parse_standalone_link(trimmed) {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
-            blocks.push(web_anchor(href, vec![text(label)]));
+            let safe_href = sanitize_url(href, false).unwrap_or_else(|| "#".to_string());
+            blocks.push(web_anchor(safe_href, vec![text(label)]));
             continue;
         }
 
@@ -145,6 +159,16 @@ fn parse_heading(line: &str) -> Option<(usize, &str)> {
     }
     let rest = line[hashes..].strip_prefix(' ')?;
     Some((hashes, rest.trim()))
+}
+
+fn parse_standalone_image(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("![")?;
+    let (alt, tail) = rest.split_once("](")?;
+    let src = tail.strip_suffix(')')?;
+    if src.is_empty() {
+        return None;
+    }
+    Some((alt, src))
 }
 
 fn parse_standalone_link(line: &str) -> Option<(&str, &str)> {

@@ -1,10 +1,15 @@
 //! Pure-Rust virtual DOM renderer producing HTML, scoped CSS, and queryable event trees.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use draki_runtime::ThemeMode;
 
 use crate::node::{WebHandlers, WebNode, WebNodeKind, WebTextSpan};
+use crate::sanitize::{
+    is_url_attr, sanitize_attr_name, sanitize_html_tag, sanitize_raw_html, sanitize_srcset,
+    sanitize_svg_markup, sanitize_url_list,
+};
+pub(crate) use crate::sanitize::sanitize_url;
 use crate::style::WebStyle;
 
 /// Flattened metadata snapshot of a rendered element used by tests and DOM reconciliation.
@@ -79,6 +84,7 @@ impl<M> RenderedTree<M> {
 
 struct RenderCtx<M> {
     next_id: usize,
+    #[cfg(feature = "chart")]
     theme: ThemeMode,
     css_rules: Vec<String>,
     elements: Vec<RenderedElement>,
@@ -87,8 +93,11 @@ struct RenderCtx<M> {
 
 impl<M> RenderCtx<M> {
     fn new(theme: ThemeMode) -> Self {
+        #[cfg(not(feature = "chart"))]
+        let _ = theme;
         Self {
             next_id: 0,
+            #[cfg(feature = "chart")]
             theme,
             css_rules: Vec::new(),
             elements: Vec::new(),
@@ -127,6 +136,25 @@ impl<M> RenderCtx<M> {
             }
         }
     }
+
+    fn push_element(
+        &mut self,
+        draki_id: &str,
+        tag: &str,
+        node: &WebNode<M>,
+        extra: &[(&str, &str)],
+        text_content: String,
+    ) {
+        self.elements.push(RenderedElement {
+            draki_id: draki_id.to_string(),
+            tag: tag.to_string(),
+            id: node.id.clone(),
+            test_id: node.test_id.clone(),
+            classes: node.classes.clone(),
+            attrs: sanitized_element_attrs(tag, &node.attrs, extra),
+            text_content,
+        });
+    }
 }
 
 /// Renders a [`WebNode`] tree to HTML, scoped CSS, and a handler lookup table using [`ThemeMode::Dark`].
@@ -148,11 +176,20 @@ pub fn render_tree<M: Clone>(
 pub fn render_tree_with_theme<M: Clone>(
     node: &WebNode<M>,
     theme: ThemeMode,
-    #[cfg(feature = "motion")] motion: Option<&mut crate::motion::WebMotionManager>,
+    #[cfg(feature = "motion")] mut motion: Option<&mut crate::motion::WebMotionManager>,
 ) -> RenderedTree<M> {
     let mut ctx = RenderCtx::new(theme);
     #[cfg(feature = "motion")]
-    let html = render_node(node, &mut ctx, motion, None);
+    let html = {
+        if let Some(mgr) = motion.as_deref_mut() {
+            mgr.begin_render();
+        }
+        let out = render_node(node, &mut ctx, motion.as_deref_mut(), None);
+        if let Some(mgr) = motion {
+            mgr.end_render();
+        }
+        out
+    };
     #[cfg(not(feature = "motion"))]
     let html = render_node(node, &mut ctx, None);
 
@@ -237,32 +274,9 @@ fn render_node<M: Clone>(
             out
         }
         WebNodeKind::Text(content) => {
-            let inline = merged_style.to_inline_css();
-            let has_wrapper_attrs = node.id.is_some()
-                || node.test_id.is_some()
-                || !node.classes.is_empty()
-                || !node.attrs.is_empty()
-                || !inline.is_empty()
-                || has_any_handler(&node.handlers);
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "span".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: content.clone(),
-            });
-            if has_wrapper_attrs {
-                let open = format_open_tag("span", &draki_id, node, &merged_style, &[]);
-                format!("{open}{}</span>", escape_html(content))
-            } else {
-                format!(
-                    "<span data-draki-id=\"{}\">{}</span>",
-                    escape_attr(&draki_id),
-                    escape_html(content)
-                )
-            }
+            ctx.push_element(&draki_id, "span", node, &[], content.clone());
+            let open = format_open_tag("span", &draki_id, node, &merged_style, &[]);
+            format!("{open}{}</span>", escape_html(content))
         }
         WebNodeKind::RichText(spans) => {
             let mut inner = String::new();
@@ -271,43 +285,27 @@ fn render_node<M: Clone>(
                 plain.push_str(&span.text);
                 inner.push_str(&render_text_span(span));
             }
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "p".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: plain,
-            });
+            ctx.push_element(&draki_id, "p", node, &[], plain);
             let open = format_open_tag("p", &draki_id, node, &merged_style, &[]);
             format!("{open}{inner}</p>")
         }
         WebNodeKind::RawHtml { tag, html } => {
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: tag.clone(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: String::new(),
-            });
-            let open = format_open_tag(tag, &draki_id, node, &merged_style, &[]);
-            format!("{open}{html}</{tag}>")
+            let safe_tag = sanitize_html_tag(tag);
+            let is_void = matches!(safe_tag.as_str(), "hr" | "br" | "img" | "input");
+            let safe_html = sanitize_raw_html(html);
+            ctx.push_element(&draki_id, &safe_tag, node, &[], String::new());
+            let open = format_open_tag(&safe_tag, &draki_id, node, &merged_style, &[]);
+            if is_void {
+                open
+            } else {
+                format!("{open}{safe_html}</{safe_tag}>")
+            }
         }
         WebNodeKind::Element { tag, children } => {
-            let is_void = matches!(tag.as_str(), "hr" | "br" | "img" | "input");
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: tag.clone(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: String::new(),
-            });
-            let open = format_open_tag(tag, &draki_id, node, &merged_style, &[]);
+            let safe_tag = sanitize_html_tag(tag);
+            let is_void = matches!(safe_tag.as_str(), "hr" | "br" | "img" | "input");
+            ctx.push_element(&draki_id, &safe_tag, node, &[], String::new());
+            let open = format_open_tag(&safe_tag, &draki_id, node, &merged_style, &[]);
             if is_void {
                 open
             } else {
@@ -319,7 +317,7 @@ fn render_node<M: Clone>(
                     let piece = render_node(child, ctx, None);
                     inner.push_str(&piece);
                 }
-                format!("{open}{inner}</{tag}>")
+                format!("{open}{inner}</{safe_tag}>")
             }
         }
         WebNodeKind::Input {
@@ -336,15 +334,7 @@ fn render_node<M: Clone>(
             if *disabled {
                 extra.push(("disabled", "true"));
             }
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "input".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: value.clone(),
-            });
+            ctx.push_element(&draki_id, "input", node, &extra, value.clone());
             format_open_tag("input", &draki_id, node, &merged_style, &extra)
         }
         WebNodeKind::TextArea {
@@ -361,15 +351,7 @@ fn render_node<M: Clone>(
             if *disabled {
                 extra.push(("disabled", "true"));
             }
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "textarea".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: value.clone(),
-            });
+            ctx.push_element(&draki_id, "textarea", node, &extra, value.clone());
             let open = format_open_tag("textarea", &draki_id, node, &merged_style, &extra);
             format!("{open}{}</textarea>", escape_html(value))
         }
@@ -395,23 +377,7 @@ fn render_node<M: Clone>(
             if *disabled {
                 extra.push(("disabled", "true"));
             }
-            let mut attrs = node.attrs.clone();
-            if is_switch {
-                attrs.insert("role".to_string(), "switch".to_string());
-                attrs.insert(
-                    "aria-checked".to_string(),
-                    if *checked { "true" } else { "false" }.to_string(),
-                );
-            }
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "input".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs,
-                text_content: label.clone(),
-            });
+            ctx.push_element(&draki_id, "input", node, &extra, label.clone());
             let open = format_open_tag("input", &draki_id, node, &merged_style, &extra);
             if label.is_empty() {
                 open
@@ -440,36 +406,15 @@ fn render_node<M: Clone>(
             if *disabled {
                 extra.push(("disabled", "true"));
             }
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "input".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: val_s.clone(),
-            });
+            ctx.push_element(&draki_id, "input", node, &extra, val_s.clone());
             format_open_tag("input", &draki_id, node, &merged_style, &extra)
         }
         WebNodeKind::Progress { value, max } => {
             let val_s = value.to_string();
             let max_s = max.to_string();
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "progress".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: val_s.clone(),
-            });
-            let open = format_open_tag(
-                "progress",
-                &draki_id,
-                node,
-                &merged_style,
-                &[("value", val_s.as_str()), ("max", max_s.as_str())],
-            );
+            let extra = [("value", val_s.as_str()), ("max", max_s.as_str())];
+            ctx.push_element(&draki_id, "progress", node, &extra, val_s.clone());
+            let open = format_open_tag("progress", &draki_id, node, &merged_style, &extra);
             format!("{open}</progress>")
         }
         WebNodeKind::Select {
@@ -482,15 +427,13 @@ fn render_node<M: Clone>(
             if *disabled {
                 extra.push(("disabled", "true"));
             }
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "select".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: selected.clone().unwrap_or_default(),
-            });
+            ctx.push_element(
+                &draki_id,
+                "select",
+                node,
+                &extra,
+                selected.clone().unwrap_or_default(),
+            );
             let open = format_open_tag("select", &draki_id, node, &merged_style, &extra);
             let mut inner = String::new();
             if selected.is_none() && !placeholder.is_empty() {
@@ -531,54 +474,26 @@ fn render_node<M: Clone>(
             if *disabled {
                 extra.push(("disabled", "true"));
             }
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "input".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: label.clone(),
-            });
+            ctx.push_element(&draki_id, "input", node, &extra, label.clone());
             let open = format_open_tag("input", &draki_id, node, &merged_style, &extra);
             format!("<label>{open}<span>{}</span></label>", escape_html(label))
         }
         WebNodeKind::Image { src, alt } => {
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "img".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: alt.clone(),
-            });
-            format_open_tag(
-                "img",
-                &draki_id,
-                node,
-                &merged_style,
-                &[("src", src.as_str()), ("alt", alt.as_str())],
-            )
+            let safe_src = sanitize_url(src, true);
+            let mut extra = Vec::with_capacity(2);
+            if let Some(ref url) = safe_src {
+                extra.push(("src", url.as_str()));
+            }
+            extra.push(("alt", alt.as_str()));
+            ctx.push_element(&draki_id, "img", node, &extra, alt.clone());
+            format_open_tag("img", &draki_id, node, &merged_style, &extra)
         }
         WebNodeKind::Svg { markup } => {
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "div".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: String::new(),
-            });
-            let open = format_open_tag(
-                "div",
-                &draki_id,
-                node,
-                &merged_style,
-                &[("data-draki-svg", "true")],
-            );
-            format!("{open}{markup}</div>")
+            let safe_svg = sanitize_svg_markup(markup);
+            let extra = [("data-draki-svg", "true")];
+            ctx.push_element(&draki_id, "div", node, &extra, String::new());
+            let open = format_open_tag("div", &draki_id, node, &merged_style, &extra);
+            format!("{open}{safe_svg}</div>")
         }
         WebNodeKind::Canvas { width, height } => {
             let w_s = width.map(|w| w.to_string());
@@ -590,35 +505,14 @@ fn render_node<M: Clone>(
             if let Some(h) = h_s.as_deref() {
                 extra.push(("height", h));
             }
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "canvas".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: String::new(),
-            });
+            ctx.push_element(&draki_id, "canvas", node, &extra, String::new());
             let open = format_open_tag("canvas", &draki_id, node, &merged_style, &extra);
             format!("{open}</canvas>")
         }
         WebNodeKind::Portal { target, children } => {
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "div".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs: node.attrs.clone(),
-                text_content: String::new(),
-            });
-            let open = format_open_tag(
-                "div",
-                &draki_id,
-                node,
-                &merged_style,
-                &[("data-draki-portal", target.as_str())],
-            );
+            let extra = [("data-draki-portal", target.as_str())];
+            ctx.push_element(&draki_id, "div", node, &extra, String::new());
+            let open = format_open_tag("div", &draki_id, node, &merged_style, &extra);
             let mut inner = String::new();
             for child in children {
                 #[cfg(feature = "motion")]
@@ -663,8 +557,6 @@ fn render_node<M: Clone>(
                 *height,
                 ctx.theme.is_dark(),
             );
-            let mut attrs = node.attrs.clone();
-            attrs.insert("data-draki-chart".to_string(), "true".to_string());
             let chart_label = spec
                 .x_axis
                 .title
@@ -672,22 +564,9 @@ fn render_node<M: Clone>(
                 .or_else(|| spec.y_axis.title.clone())
                 .or_else(|| spec.series.first().map(|s| s.label.clone()))
                 .unwrap_or_default();
-            ctx.elements.push(RenderedElement {
-                draki_id: draki_id.clone(),
-                tag: "div".to_string(),
-                id: node.id.clone(),
-                test_id: node.test_id.clone(),
-                classes: node.classes.clone(),
-                attrs,
-                text_content: chart_label,
-            });
-            let open = format_open_tag(
-                "div",
-                &draki_id,
-                node,
-                &merged_style,
-                &[("data-draki-chart", "true")],
-            );
+            let extra = [("data-draki-chart", "true")];
+            ctx.push_element(&draki_id, "div", node, &extra, chart_label);
+            let open = format_open_tag("div", &draki_id, node, &merged_style, &extra);
             format!("{open}{svg_markup}</div>")
         }
     }
@@ -724,6 +603,65 @@ fn render_text_span(span: &WebTextSpan) -> String {
     }
 }
 
+fn sanitized_element_attrs(
+    tag: &str,
+    node_attrs: &BTreeMap<String, String>,
+    extra: &[(&str, &str)],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in collect_safe_attrs(tag, node_attrs, extra) {
+        out.insert(k, v);
+    }
+    out
+}
+
+fn collect_safe_attrs(
+    tag: &str,
+    node_attrs: &BTreeMap<String, String>,
+    extra: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(node_attrs.len() + extra.len());
+    let mut seen = HashSet::with_capacity(node_attrs.len() + extra.len());
+
+    let mut push_attr = |raw_name: &str, raw_val: &str| {
+        let Some(attr_name) = sanitize_attr_name(raw_name) else {
+            return;
+        };
+        if seen.contains(&attr_name) {
+            return;
+        }
+        let resolved = if is_url_attr(&attr_name) {
+            let allow_data_image = tag.eq_ignore_ascii_case("img") && attr_name == "src";
+            if let Some(safe_url) = sanitize_url(raw_val, allow_data_image) {
+                Some(safe_url)
+            } else if tag.eq_ignore_ascii_case("a") && attr_name == "href" {
+                Some("#".to_string())
+            } else {
+                None
+            }
+        } else if attr_name == "srcset" {
+            sanitize_srcset(raw_val)
+        } else if attr_name == "ping" {
+            sanitize_url_list(raw_val)
+        } else {
+            Some(raw_val.to_string())
+        };
+
+        if let Some(val) = resolved {
+            seen.insert(attr_name.clone());
+            out.push((attr_name, val));
+        }
+    };
+
+    for (k, v) in extra {
+        push_attr(k, v);
+    }
+    for (k, v) in node_attrs {
+        push_attr(k, v);
+    }
+    out
+}
+
 fn format_open_tag<M>(
     tag: &str,
     draki_id: &str,
@@ -745,13 +683,8 @@ fn format_open_tag<M>(
     if !inline_css.is_empty() {
         out.push_str(&format!(" style=\"{}\"", escape_attr(&inline_css)));
     }
-    for (k, v) in &node.attrs {
-        out.push_str(&format!(" {}=\"{}\"", sanitize_attr_name(k), escape_attr(v)));
-    }
-    for (k, v) in extra {
-        if !node.attrs.contains_key(*k) {
-            out.push_str(&format!(" {}=\"{}\"", sanitize_attr_name(k), escape_attr(v)));
-        }
+    for (k, v) in collect_safe_attrs(tag, &node.attrs, extra) {
+        out.push_str(&format!(" {k}=\"{}\"", escape_attr(&v)));
     }
     out.push('>');
     out
@@ -770,19 +703,11 @@ fn has_any_handler<M>(h: &WebHandlers<M>) -> bool {
         || h.on_pointer_move.is_some()
         || h.on_pointer_up.is_some()
         || h.on_key_down.is_some()
+        || h.on_pointer_down_many.is_some()
+        || h.on_pointer_move_many.is_some()
+        || h.on_pointer_up_many.is_some()
+        || h.on_key_down_many.is_some()
         || h.on_scroll.is_some()
-}
-
-fn sanitize_attr_name(name: &str) -> String {
-    let clean: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
-        .collect();
-    if clean.is_empty() {
-        "data-attr".to_string()
-    } else {
-        clean
-    }
 }
 
 pub(crate) fn escape_html(input: &str) -> String {

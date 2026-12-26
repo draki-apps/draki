@@ -360,8 +360,6 @@ fn web_driver_renders_widgets_styles_charts_markdown_and_dispatches_events() {
     assert_eq!(driver.find_by_role("main").len(), 1);
     assert!(driver.find_by_test_id("drawer-content").is_none());
 
-    let dark_svg = driver.html().to_string();
-
     assert!(driver.click("inc-btn"));
     assert_eq!(driver.app().count, 1);
     assert!(driver.text_content().contains("Count: 1"));
@@ -379,12 +377,29 @@ fn web_driver_renders_widgets_styles_charts_markdown_and_dispatches_events() {
     assert!(driver.toggle("agree-check", true));
     assert!(driver.app().agreed);
 
+    fn extract_chart_svg(html: &str) -> &str {
+        let chart_start = html
+            .find("data-draki-chart=\"true\"")
+            .expect("chart container");
+        let svg_start = html[chart_start..]
+            .find("<svg ")
+            .expect("chart svg start")
+            + chart_start;
+        let svg_end = html[svg_start..]
+            .find("</svg>")
+            .expect("chart svg end")
+            + svg_start
+            + "</svg>".len();
+        &html[svg_start..svg_end]
+    }
+
+    let dark_chart_svg = extract_chart_svg(driver.html()).to_string();
     assert!(driver.toggle("theme-switch", false));
     assert_eq!(driver.app().theme_mode(), ThemeMode::Light);
     assert!(driver.document_html().contains("data-theme=\"light\""));
     assert_ne!(
-        driver.html(),
-        dark_svg,
+        extract_chart_svg(driver.html()),
+        dark_chart_svg,
         "chart SVG theme palette must update when switching dark -> light"
     );
 
@@ -562,15 +577,22 @@ fn style_serialization_span_merge_and_xss_escaping_handle_boundaries() {
         .html
         .contains("&lt;script&gt;alert('x')&amp;\"&lt;/script&gt;"));
     assert!(rendered.html.contains("id=\"a&quot;b&lt;/style&gt;&lt;script&gt;\""));
-    assert!(!rendered.html.contains(" onmouseover=\"evil()\""));
-    assert!(rendered
-        .html
-        .contains("data-badonclick=\"&quot; onmouseover=&quot;evil()\""));
+    assert!(!rendered.html.contains("onmouseover"));
+    assert!(!rendered.html.contains("data-badonclick"));
+    assert!(!rendered.scoped_css.contains("</style>"));
+    assert!(!rendered.scoped_css.contains("evil()"));
 
     let doc = render_document_html(&rendered, "</title><script>", ThemeMode::Light, "draki-app");
     assert!(doc.contains("&lt;/title&gt;&lt;script&gt;"));
     assert!(!doc.contains("</style><script>evil()"));
-    assert!(doc.contains("<\\/style><script>evil()"));
+
+    let raw_tree = draki_web_core::RenderedTree::<Msg> {
+        scoped_css: ".x { content: '</style><script>evil()'; }".to_string(),
+        ..draki_web_core::RenderedTree::default()
+    };
+    let defense_doc = render_document_html(&raw_tree, "Safe", ThemeMode::Light, "draki-app");
+    assert!(!defense_doc.contains("</style><script>evil()"));
+    assert!(defense_doc.contains("<\\/style><script>evil()"));
 }
 
 #[test]
