@@ -1,0 +1,6 @@
+{
+  "engine": "iced",
+  "appDir": "./app",
+  "outDir": "./src/generated",
+  "defaultTheme": "dark"
+}

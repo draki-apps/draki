@@ -15,7 +15,7 @@ import {
 import type { ViewHoistPool } from "../emit/hoist.ts";
 import { AutoMessageCollector, emitAutoStateModule } from "../state_emit.ts";
 import { buildCombinedViewFields, emitCombinedStateModule } from "./combined_emit.ts";
-import { toPosixPath, type RouterEmitCollector } from "./helpers.ts";
+import { irHasLocalActions, toPosixPath, type RouterEmitCollector } from "./helpers.ts";
 
 export interface EmitRoutedUnitOptions {
   moduleName: string;
@@ -39,6 +39,8 @@ export interface EmittedRoutedUnit {
   stateType?: string;
   msgModName: string;
   messageType?: string;
+  uiModName?: string;
+  pluginDispatchVariant?: string;
   hasState: boolean;
   hasMsg: boolean;
   hasOnMount: boolean;
@@ -64,8 +66,9 @@ export function emitRoutedUnitViewAndState(
     );
   }
 
-  const isCombined = Boolean(contract) && localStates.length > 0;
-  const isAutoState = !contract && localStates.length > 0;
+  const needsUiAutoModule = localStates.length > 0 || irHasLocalActions(ir.root);
+  const isCombined = Boolean(contract) && needsUiAutoModule;
+  const isAutoState = !contract && needsUiAutoModule;
   const autoMessages = isCombined
     ? new AutoMessageCollector(localStates, "UiMessage")
     : isAutoState
@@ -125,6 +128,8 @@ export function emitRoutedUnitViewAndState(
   let hasOnMount = dataHasOnMount;
   let updateParams: string[] = [];
   let updateNeedsPathname = false;
+  let uiModName: string | undefined;
+  let pluginDispatchVariant: string | undefined;
 
   if (isCombined && contract && contractMod && autoMessages && combinedFields) {
     if (rsPath) {
@@ -154,6 +159,8 @@ export function emitRoutedUnitViewAndState(
     col.modDecls.push(combinedMod.code);
     stateModName = combinedMod.combinedModName;
     msgModName = combinedMod.combinedModName;
+    uiModName = combinedFields.uiModName;
+    pluginDispatchVariant = autoMod.pluginDispatchVariant;
     stateType = "State";
     messageType = combinedMod.hasMsg ? "Message" : undefined;
     hasOnMount = combinedMod.hasOnMount;
@@ -172,6 +179,7 @@ export function emitRoutedUnitViewAndState(
     col.modDecls.push(autoMod.code);
     stateType = "State";
     messageType = autoMod.hasMsg ? "Message" : undefined;
+    pluginDispatchVariant = autoMod.pluginDispatchVariant;
     hasOnMount = false;
     updateParams = autoMod.updateParams;
     updateNeedsPathname = autoMod.updateNeedsPathname;
@@ -187,6 +195,8 @@ export function emitRoutedUnitViewAndState(
     stateType,
     msgModName,
     messageType,
+    uiModName,
+    pluginDispatchVariant,
     hasState: Boolean(stateType),
     hasMsg: Boolean(messageType),
     hasOnMount,

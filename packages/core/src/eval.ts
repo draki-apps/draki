@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runWithEvalContext } from "./context.ts";
 import { assertNoDynamicStateBranching, validateAndLowerNode } from "./guard.ts";
+import { withComponentFrame } from "./jsx-runtime.ts";
 import {
   StaticEvalError,
   DRAKI_HNODE_SYMBOL,
@@ -68,7 +69,12 @@ export async function evaluatePageFile(
           props[slotName] = createSlotNode(slotName);
         }
       }
-      const rawTree = (mod.default as (p: Record<string, unknown>) => unknown)(props);
+      const componentFn = mod.default as ((p: Record<string, unknown>) => unknown) & {
+        displayName?: string;
+      };
+      const componentName =
+        componentFn.displayName || componentFn.name || (kind === "layout" ? "Layout" : "Page");
+      const rawTree = withComponentFrame(componentName, () => componentFn(props));
       const lowered = validateAndLowerNode(rawTree, {
         allowSlot: kind === "layout",
         expectedSlots: slotNames,

@@ -52,6 +52,7 @@ export async function buildProject(
   for (const target of targets) {
     const files = await target.emitAppRouter(tree, {
       projectDir: absProjectDir,
+      ...(config.devtools ? { devtools: true } : {}),
     });
     for (const file of files) {
       await writeGeneratedFile(file);

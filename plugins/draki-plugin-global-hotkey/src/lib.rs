@@ -1,0 +1,865 @@
+//! Desktop global keyboard shortcut plugin for Draki applications.
+
+mod backend;
+mod shortcut;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use draki_runtime::{
+    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, TargetPlatform,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::NativeHotkeyBackend;
+pub use backend::{ChannelHotkeyEventSource, HotkeyBackend, HotkeyEventSource, RawHotkeyEvent};
+pub use shortcut::{KeyCode, Shortcut, ShortcutModifiers};
+
+/// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
+pub const PLUGIN_NAME: &str = "global-hotkey";
+
+/// Typed errors returned by shortcut parsing, registration, and teardown.
+#[derive(Debug, Error)]
+pub enum HotkeyError {
+    #[error("invalid shortcut `{input}`: {reason}")]
+    InvalidShortcut { input: String, reason: String },
+
+    #[error("shortcut string must not be empty")]
+    EmptyShortcut,
+
+    #[error("duplicate shortcut registration for `{id}` ({shortcut})")]
+    DuplicateShortcut { id: String, shortcut: String },
+
+    #[error("failed to register global shortcut `{shortcut}`: {message}")]
+    RegistrationFailed { shortcut: String, message: String },
+
+    #[error("hotkey `{id}` is not registered")]
+    NotRegistered { id: String },
+}
+
+/// Key press transition reported by a global shortcut trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyPressState {
+    Pressed,
+    Released,
+}
+
+/// High-level event emitted when a registered global hotkey is triggered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyEvent {
+    pub id: String,
+    pub shortcut: Shortcut,
+    pub state: HotkeyPressState,
+}
+
+/// Observer notified whenever a registered global hotkey fires.
+pub trait HotkeyListener: Send + Sync {
+    fn on_hotkey(&self, event: &HotkeyEvent);
+}
+
+/// Null Object implementation of [`HotkeyListener`] discarding all events.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DummyHotkeyListener;
+
+impl HotkeyListener for DummyHotkeyListener {
+    fn on_hotkey(&self, _event: &HotkeyEvent) {}
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredEntry {
+    id: String,
+    shortcut: Shortcut,
+}
+
+struct HotkeyEventPump {
+    stop_tx: Option<flume::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl HotkeyEventPump {
+    fn start(
+        source: Box<dyn HotkeyEventSource>,
+        registry: Arc<Mutex<HashMap<u32, RegisteredEntry>>>,
+        handle: AppHandle,
+        listener: Arc<dyn HotkeyListener>,
+    ) -> Result<Self, HotkeyError> {
+        let (stop_tx, stop_rx) = flume::bounded::<()>(1);
+        let worker = std::thread::Builder::new()
+            .name("draki-hotkey-pump".to_string())
+            .spawn(move || {
+                while let Some(raw) = source.wait_event(&stop_rx) {
+                    let entry = {
+                        let guard = registry.lock().expect("hotkey registry mutex poisoned");
+                        guard.get(&raw.native_id).cloned()
+                    };
+                    if let Some(entry) = entry {
+                        let event = HotkeyEvent {
+                            id: entry.id,
+                            shortcut: entry.shortcut,
+                            state: raw.state,
+                        };
+                        listener.on_hotkey(&event);
+                        let payload = serde_json::to_string(&event)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        let _ = handle.emit_plugin_event(PLUGIN_NAME, "triggered", payload);
+                    }
+                }
+            })
+            .map_err(|err| HotkeyError::RegistrationFailed {
+                shortcut: "<pump>".to_string(),
+                message: err.to_string(),
+            })?;
+
+        Ok(Self {
+            stop_tx: Some(stop_tx),
+            worker: Some(worker),
+        })
+    }
+
+    fn stop(&mut self) {
+        if let Some(stop_tx) = self.stop_tx.take() {
+            let _ = stop_tx.try_send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for HotkeyEventPump {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Draki plugin registering global desktop hotkeys on boot and releasing them on shutdown.
+pub struct GlobalHotkeyPlugin {
+    backend: Arc<dyn HotkeyBackend>,
+    listener: Arc<dyn HotkeyListener>,
+    configured: Vec<(String, Shortcut)>,
+    registered: Arc<Mutex<HashMap<u32, RegisteredEntry>>>,
+    registration_order: Vec<(String, u32)>,
+    pump: Option<HotkeyEventPump>,
+}
+
+impl GlobalHotkeyPlugin {
+    /// Creates a global hotkey plugin backed by the native desktop [`NativeHotkeyBackend`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new() -> Self {
+        Self::with_backend(Arc::new(NativeHotkeyBackend::new()))
+    }
+
+    /// Creates a global hotkey plugin backed by a custom [`HotkeyBackend`].
+    pub fn with_backend(backend: Arc<dyn HotkeyBackend>) -> Self {
+        Self {
+            backend,
+            listener: Arc::new(DummyHotkeyListener),
+            configured: Vec::new(),
+            registered: Arc::new(Mutex::new(HashMap::new())),
+            registration_order: Vec::new(),
+            pump: None,
+        }
+    }
+
+    /// Registers a [`HotkeyListener`] to observe hotkey triggers alongside [`AppHandle`].
+    pub fn with_listener(mut self, listener: Arc<dyn HotkeyListener>) -> Self {
+        self.listener = listener;
+        self
+    }
+
+    /// Parses and stages a shortcut to be registered during [`DrakiPlugin::on_boot`].
+    pub fn register(
+        &mut self,
+        id: impl Into<String>,
+        shortcut: &str,
+    ) -> Result<&mut Self, HotkeyError> {
+        let parsed = Shortcut::parse(shortcut)?;
+        self.register_shortcut(id, parsed)
+    }
+
+    /// Stages a pre-parsed [`Shortcut`], rejecting empty IDs and duplicate IDs or bindings.
+    pub fn register_shortcut(
+        &mut self,
+        id: impl Into<String>,
+        shortcut: Shortcut,
+    ) -> Result<&mut Self, HotkeyError> {
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(HotkeyError::InvalidShortcut {
+                input: shortcut.to_string(),
+                reason: "hotkey id must not be empty".to_string(),
+            });
+        }
+        if self
+            .configured
+            .iter()
+            .any(|(existing_id, existing_shortcut)| {
+                existing_id == &id || existing_shortcut == &shortcut
+            })
+        {
+            return Err(HotkeyError::DuplicateShortcut {
+                id,
+                shortcut: shortcut.to_string(),
+            });
+        }
+        self.configured.push((id, shortcut));
+        Ok(self)
+    }
+
+    /// Unregisters an active shortcut by its logical identifier.
+    /// Keeps internal state intact if the backend fails to unregister.
+    pub fn unregister_by_id(&mut self, id: &str) -> Result<(), HotkeyError> {
+        let Some(pos) = self
+            .registration_order
+            .iter()
+            .position(|(registered_id, _)| registered_id == id)
+        else {
+            return Err(HotkeyError::NotRegistered { id: id.to_string() });
+        };
+
+        let native_id = self.registration_order[pos].1;
+        self.backend.unregister(native_id)?;
+
+        self.registration_order.remove(pos);
+        self.configured.retain(|(cfg_id, _)| cfg_id != id);
+        {
+            let mut guard = self
+                .registered
+                .lock()
+                .expect("hotkey registry mutex poisoned");
+            guard.remove(&native_id);
+        }
+        Ok(())
+    }
+
+    fn teardown(&mut self) {
+        if let Some(mut pump) = self.pump.take() {
+            pump.stop();
+        }
+        while let Some((_, native_id)) = self.registration_order.pop() {
+            {
+                let mut guard = self
+                    .registered
+                    .lock()
+                    .expect("hotkey registry mutex poisoned");
+                guard.remove(&native_id);
+            }
+            let _ = self.backend.unregister(native_id);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for GlobalHotkeyPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for GlobalHotkeyPlugin {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+impl DrakiPlugin for GlobalHotkeyPlugin {
+    fn name(&self) -> &'static str {
+        PLUGIN_NAME
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        if self.pump.is_some() {
+            return Ok(());
+        }
+
+        let mut registered_so_far: Vec<(String, u32, Shortcut)> =
+            Vec::with_capacity(self.configured.len());
+        for (id, shortcut) in &self.configured {
+            match self.backend.register(shortcut) {
+                Ok(native_id) => registered_so_far.push((id.clone(), native_id, *shortcut)),
+                Err(err) => {
+                    for (_, prev_id, _) in registered_so_far.into_iter().rev() {
+                        let _ = self.backend.unregister(prev_id);
+                    }
+                    return Err(PluginError::InitFailed {
+                        plugin: PLUGIN_NAME,
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        {
+            let mut guard = self
+                .registered
+                .lock()
+                .expect("hotkey registry mutex poisoned");
+            for (id, native_id, shortcut) in &registered_so_far {
+                guard.insert(
+                    *native_id,
+                    RegisteredEntry {
+                        id: id.clone(),
+                        shortcut: *shortcut,
+                    },
+                );
+            }
+        }
+        self.registration_order = registered_so_far
+            .into_iter()
+            .map(|(id, native_id, _)| (id, native_id))
+            .collect();
+
+        let source = self.backend.event_source();
+        match HotkeyEventPump::start(
+            source,
+            Arc::clone(&self.registered),
+            ctx.handle().clone(),
+            Arc::clone(&self.listener),
+        ) {
+            Ok(pump) => {
+                self.pump = Some(pump);
+                Ok(())
+            }
+            Err(err) => {
+                self.teardown();
+                Err(PluginError::InitFailed {
+                    plugin: PLUGIN_NAME,
+                    message: err.to_string(),
+                })
+            }
+        }
+    }
+
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        self.teardown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use draki_runtime::{AppCommand, AppLifecycle, EngineKind};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    struct MockHotkeyBackend {
+        next_id: AtomicU32,
+        fail_on_key: Option<KeyCode>,
+        fail_unregister_id: Mutex<Option<u32>>,
+        registered_log: Arc<Mutex<Vec<(u32, Shortcut)>>>,
+        unregistered_log: Arc<Mutex<Vec<u32>>>,
+        event_rx: Mutex<Option<flume::Receiver<RawHotkeyEvent>>>,
+    }
+
+    impl MockHotkeyBackend {
+        fn new(event_rx: flume::Receiver<RawHotkeyEvent>) -> Self {
+            Self {
+                next_id: AtomicU32::new(100),
+                fail_on_key: None,
+                fail_unregister_id: Mutex::new(None),
+                registered_log: Arc::new(Mutex::new(Vec::new())),
+                unregistered_log: Arc::new(Mutex::new(Vec::new())),
+                event_rx: Mutex::new(Some(event_rx)),
+            }
+        }
+    }
+
+    impl HotkeyBackend for MockHotkeyBackend {
+        fn register(&self, shortcut: &Shortcut) -> Result<u32, HotkeyError> {
+            if self.fail_on_key == Some(shortcut.key()) {
+                return Err(HotkeyError::RegistrationFailed {
+                    shortcut: shortcut.to_string(),
+                    message: "simulated OS conflict".to_string(),
+                });
+            }
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut guard = self
+                    .registered_log
+                    .lock()
+                    .expect("registered log mutex poisoned");
+                guard.push((id, *shortcut));
+            }
+            Ok(id)
+        }
+
+        fn unregister(&self, native_id: u32) -> Result<(), HotkeyError> {
+            let should_fail = {
+                let guard = self
+                    .fail_unregister_id
+                    .lock()
+                    .expect("fail_unregister_id mutex poisoned");
+                *guard == Some(native_id)
+            };
+            if should_fail {
+                return Err(HotkeyError::RegistrationFailed {
+                    shortcut: native_id.to_string(),
+                    message: "simulated unregister failure".to_string(),
+                });
+            }
+            {
+                let mut guard = self
+                    .unregistered_log
+                    .lock()
+                    .expect("unregistered log mutex poisoned");
+                guard.push(native_id);
+            }
+            Ok(())
+        }
+
+        fn event_source(&self) -> Box<dyn HotkeyEventSource> {
+            let rx = {
+                let mut guard = self.event_rx.lock().expect("mock event rx mutex poisoned");
+                guard.take().unwrap_or_else(|| flume::bounded(1).1)
+            };
+            Box::new(ChannelHotkeyEventSource::new(rx))
+        }
+    }
+
+    struct RecordingHotkeyListener {
+        events: Arc<Mutex<Vec<HotkeyEvent>>>,
+        notify_tx: flume::Sender<()>,
+    }
+
+    impl HotkeyListener for RecordingHotkeyListener {
+        fn on_hotkey(&self, event: &HotkeyEvent) {
+            {
+                let mut guard = self.events.lock().expect("hotkey events mutex poisoned");
+                guard.push(event.clone());
+            }
+            self.notify_tx
+                .send(())
+                .expect("test hotkey listener notify channel unexpectedly closed");
+        }
+    }
+
+    #[test]
+    fn shortcut_parser_covers_all_modifiers_platform_resolution_keys_display_and_errors() {
+        let mac_cmd = Shortcut::parse_for_platform("CmdOrCtrl+Shift+S", TargetPlatform::Macos)
+            .expect("CmdOrCtrl+Shift+S must parse on macOS");
+        assert_eq!(
+            mac_cmd,
+            Shortcut::new(
+                ShortcutModifiers::META.union(ShortcutModifiers::SHIFT),
+                KeyCode::KeyS
+            )
+        );
+        assert_eq!(mac_cmd.to_string(), "Meta+Shift+S");
+
+        for target in [
+            TargetPlatform::Linux,
+            TargetPlatform::Windows,
+            TargetPlatform::Wasm,
+        ] {
+            let non_mac = Shortcut::parse_for_platform("cmdorctrl+shift+s", target)
+                .expect("lowercase CmdOrCtrl+Shift+S must parse on non-macOS");
+            assert_eq!(
+                non_mac,
+                Shortcut::new(
+                    ShortcutModifiers::CONTROL.union(ShortcutModifiers::SHIFT),
+                    KeyCode::KeyS
+                )
+            );
+            assert_eq!(non_mac.to_string(), "Ctrl+Shift+S");
+        }
+
+        let all_mods = Shortcut::parse_for_platform(
+            "Super + Control + Option + Shift + F12",
+            TargetPlatform::Windows,
+        )
+        .expect("all four modifiers with spaces and F12 must parse");
+        assert_eq!(
+            all_mods,
+            Shortcut::new(
+                ShortcutModifiers::META
+                    .union(ShortcutModifiers::CONTROL)
+                    .union(ShortcutModifiers::ALT)
+                    .union(ShortcutModifiers::SHIFT),
+                KeyCode::F12
+            )
+        );
+        assert_eq!(all_mods.to_string(), "Meta+Ctrl+Alt+Shift+F12");
+        assert_eq!(
+            all_mods.to_string().parse::<Shortcut>().unwrap(),
+            all_mods
+        );
+
+        let special_cases = [
+            ("Alt+Space", KeyCode::Space, "Alt+Space"),
+            ("Ctrl+Enter", KeyCode::Enter, "Ctrl+Enter"),
+            ("Ctrl+Return", KeyCode::Enter, "Ctrl+Enter"),
+            ("Escape", KeyCode::Escape, "Escape"),
+            ("Esc", KeyCode::Escape, "Escape"),
+            ("Shift+Tab", KeyCode::Tab, "Shift+Tab"),
+            ("Command+Backspace", KeyCode::Backspace, "Meta+Backspace"),
+            ("Ctrl+ArrowUp", KeyCode::ArrowUp, "Ctrl+ArrowUp"),
+            ("Ctrl+Up", KeyCode::ArrowUp, "Ctrl+ArrowUp"),
+            ("Ctrl+ArrowDown", KeyCode::ArrowDown, "Ctrl+ArrowDown"),
+            ("Ctrl+Down", KeyCode::ArrowDown, "Ctrl+ArrowDown"),
+            ("Ctrl+ArrowLeft", KeyCode::ArrowLeft, "Ctrl+ArrowLeft"),
+            ("Ctrl+Left", KeyCode::ArrowLeft, "Ctrl+ArrowLeft"),
+            ("Ctrl+ArrowRight", KeyCode::ArrowRight, "Ctrl+ArrowRight"),
+            ("Ctrl+Right", KeyCode::ArrowRight, "Ctrl+ArrowRight"),
+            ("Alt+9", KeyCode::Digit9, "Alt+9"),
+            ("Alt+Digit0", KeyCode::Digit0, "Alt+0"),
+            ("CommandOrControl+KeyA", KeyCode::KeyA, "Ctrl+A"),
+            ("F1", KeyCode::F1, "F1"),
+        ];
+        for (input, expected_key, expected_display) in special_cases {
+            let parsed = Shortcut::parse_for_platform(input, TargetPlatform::Linux)
+                .unwrap_or_else(|err| panic!("failed to parse `{input}`: {err}"));
+            assert_eq!(parsed.key(), expected_key);
+            assert_eq!(parsed.to_string(), expected_display);
+            assert_eq!(
+                Shortcut::parse_for_platform(&parsed.to_string(), TargetPlatform::Linux).unwrap(),
+                parsed
+            );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use global_hotkey::hotkey::{Code, Modifiers};
+            let native = all_mods.to_native_hotkey();
+            assert_eq!(
+                native.mods,
+                Modifiers::META | Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT
+            );
+            assert_eq!(native.key, Code::F12);
+        }
+
+        assert!(matches!(
+            Shortcut::parse_for_platform("   ", TargetPlatform::Macos),
+            Err(HotkeyError::EmptyShortcut)
+        ));
+
+        let invalid_cases = [
+            ("Ctrl+Shift", TargetPlatform::Macos, "non-modifier main key"),
+            ("Ctrl+Control+A", TargetPlatform::Macos, "duplicate modifier"),
+            ("CmdOrCtrl+Cmd+S", TargetPlatform::Macos, "duplicate modifier"),
+            ("CmdOrCtrl+Ctrl+S", TargetPlatform::Linux, "duplicate modifier"),
+            ("Ctrl+A+B", TargetPlatform::Macos, "multiple main keys"),
+            ("Ctrl+A+Shift", TargetPlatform::Macos, "before the main key"),
+            ("Ctrl++A", TargetPlatform::Macos, "empty token"),
+            ("Ctrl+A+", TargetPlatform::Macos, "empty token"),
+            ("+A", TargetPlatform::Macos, "empty token"),
+            ("Ctrl+UnknownKey", TargetPlatform::Macos, "unrecognized modifier or key"),
+        ];
+        for (invalid, target, expected_reason) in invalid_cases {
+            let err = Shortcut::parse_for_platform(invalid, target)
+                .expect_err(&format!("`{invalid}` must be rejected"));
+            assert!(
+                matches!(
+                    err,
+                    HotkeyError::InvalidShortcut { ref input, ref reason }
+                        if input == invalid && reason.contains(expected_reason)
+                ),
+                "unexpected error for `{invalid}`: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_id_duplicate_id_and_duplicate_shortcut_bindings() {
+        let (_, rx) = flume::bounded(1);
+        let backend = Arc::new(MockHotkeyBackend::new(rx));
+        let mut plugin = GlobalHotkeyPlugin::with_backend(backend);
+
+        let empty_id = plugin
+            .register("   ", "Shift+A")
+            .err()
+            .expect("empty hotkey id must fail");
+        assert!(matches!(
+            empty_id,
+            HotkeyError::InvalidShortcut { ref reason, .. } if reason.contains("must not be empty")
+        ));
+
+        plugin.register("capture", "Ctrl+Shift+S").unwrap();
+
+        let dup_id = plugin
+            .register("capture", "Ctrl+Shift+K")
+            .err()
+            .expect("duplicate logical id must fail");
+        assert!(matches!(
+            dup_id,
+            HotkeyError::DuplicateShortcut { ref id, .. } if id == "capture"
+        ));
+
+        let dup_binding = plugin
+            .register("other", "Control+Shift+S")
+            .err()
+            .expect("duplicate shortcut combination must fail");
+        assert!(matches!(
+            dup_binding,
+            HotkeyError::DuplicateShortcut { ref id, .. } if id == "other"
+        ));
+    }
+
+    #[test]
+    fn forwards_triggers_ignores_unknown_ids_and_unregisters_in_reverse_order() {
+        let (event_tx, event_rx) = flume::bounded(8);
+        let (seen_tx, seen_rx) = flume::bounded(8);
+        let backend = Arc::new(MockHotkeyBackend::new(event_rx));
+        let registered_log = Arc::clone(&backend.registered_log);
+        let unregistered_log = Arc::clone(&backend.unregistered_log);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+
+        let first_sc = Shortcut::parse_for_platform("Cmd+Shift+S", TargetPlatform::Macos).unwrap();
+        let second_sc = Shortcut::parse_for_platform("Alt+F5", TargetPlatform::Macos).unwrap();
+
+        let mut plugin =
+            GlobalHotkeyPlugin::with_backend(Arc::clone(&backend) as Arc<dyn HotkeyBackend>)
+                .with_listener(Arc::new(RecordingHotkeyListener {
+                    events: Arc::clone(&recorded),
+                    notify_tx: seen_tx,
+                }));
+        plugin.register_shortcut("screenshot", first_sc).unwrap();
+        plugin.register_shortcut("refresh", second_sc).unwrap();
+
+        let expected_events = vec![
+            HotkeyEvent {
+                id: "screenshot".to_string(),
+                shortcut: first_sc,
+                state: HotkeyPressState::Pressed,
+            },
+            HotkeyEvent {
+                id: "refresh".to_string(),
+                shortcut: second_sc,
+                state: HotkeyPressState::Released,
+            },
+        ];
+
+        let (first_native_id, second_native_id);
+        {
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "HotkeyApp",
+                "dev.draki.hotkeys",
+                EngineKind::Gpui,
+                TargetPlatform::Macos,
+                16,
+            );
+            let cmd_rx = host.command_receiver();
+            host.register_plugin(plugin).unwrap();
+            host.boot().unwrap();
+            // Second boot is an idempotent no-op.
+            host.boot().unwrap();
+
+            let registered_snapshot = registered_log
+                .lock()
+                .expect("registered log mutex poisoned")
+                .clone();
+            assert_eq!(registered_snapshot.len(), 2);
+            assert_eq!(registered_snapshot[0].1, first_sc);
+            assert_eq!(registered_snapshot[1].1, second_sc);
+            first_native_id = registered_snapshot[0].0;
+            second_native_id = registered_snapshot[1].0;
+
+            // Unknown native ID must be silently ignored by the pump.
+            event_tx
+                .send(RawHotkeyEvent {
+                    native_id: u32::MAX,
+                    state: HotkeyPressState::Pressed,
+                })
+                .unwrap();
+            event_tx
+                .send(RawHotkeyEvent {
+                    native_id: first_native_id,
+                    state: HotkeyPressState::Pressed,
+                })
+                .unwrap();
+            event_tx
+                .send(RawHotkeyEvent {
+                    native_id: second_native_id,
+                    state: HotkeyPressState::Released,
+                })
+                .unwrap();
+
+            for expected in &expected_events {
+                seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let cmd = cmd_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                match cmd {
+                    AppCommand::Plugin(pe) => {
+                        assert_eq!(pe.plugin, PLUGIN_NAME);
+                        assert_eq!(pe.kind, "triggered");
+                        let decoded: HotkeyEvent = serde_json::from_str(&pe.payload).unwrap();
+                        assert_eq!(decoded, *expected);
+                    }
+                    other => panic!("expected AppCommand::Plugin, got {other:?}"),
+                }
+            }
+        }
+
+        // Shutdown/Drop must unregister in strict reverse registration order.
+        assert_eq!(
+            *unregistered_log
+                .lock()
+                .expect("unregistered log mutex poisoned"),
+            vec![second_native_id, first_native_id]
+        );
+        assert_eq!(
+            *recorded.lock().expect("recorded mutex poisoned"),
+            expected_events
+        );
+    }
+
+    #[test]
+    fn unregister_by_id_handles_not_registered_backend_errors_and_re_registration() {
+        let (_event_tx, event_rx) = flume::bounded(4);
+        let backend = Arc::new(MockHotkeyBackend::new(event_rx));
+        let registered_log = Arc::clone(&backend.registered_log);
+        let unregistered_log = Arc::clone(&backend.unregistered_log);
+
+        let sc_a = Shortcut::parse_for_platform("Ctrl+A", TargetPlatform::Linux).unwrap();
+        let mut plugin =
+            GlobalHotkeyPlugin::with_backend(Arc::clone(&backend) as Arc<dyn HotkeyBackend>);
+        plugin.register_shortcut("alpha", sc_a).unwrap();
+
+        assert!(matches!(
+            plugin.unregister_by_id("missing"),
+            Err(HotkeyError::NotRegistered { ref id }) if id == "missing"
+        ));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "UnregApp",
+            "dev.draki.unreg",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            8,
+        );
+        let booted_ctx = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&booted_ctx);
+        host.on_boot(move |ctx| {
+            *slot.lock().expect("ctx mutex poisoned") = Some(ctx.clone());
+            Ok(())
+        });
+        host.boot().unwrap();
+        let ctx = booted_ctx.lock().expect("ctx mutex poisoned").take().unwrap();
+
+        plugin.on_boot(&ctx).unwrap();
+        let native_id = registered_log
+            .lock()
+            .expect("registered log mutex poisoned")[0]
+            .0;
+
+        // Simulated backend unregister error must preserve internal tracking so retry succeeds.
+        *backend
+            .fail_unregister_id
+            .lock()
+            .expect("fail_unregister_id mutex poisoned") = Some(native_id);
+        assert!(matches!(
+            plugin.unregister_by_id("alpha"),
+            Err(HotkeyError::RegistrationFailed { .. })
+        ));
+
+        *backend
+            .fail_unregister_id
+            .lock()
+            .expect("fail_unregister_id mutex poisoned") = None;
+        plugin
+            .unregister_by_id("alpha")
+            .expect("retry after transient backend failure must succeed");
+        assert!(matches!(
+            plugin.unregister_by_id("alpha"),
+            Err(HotkeyError::NotRegistered { ref id }) if id == "alpha"
+        ));
+
+        // Unregistered ID/shortcut can now be cleanly re-staged.
+        plugin.register_shortcut("alpha", sc_a).unwrap();
+
+        // Shutdown must NOT double-unregister already-unregistered native_id.
+        plugin.on_shutdown(&ctx);
+        assert_eq!(
+            *unregistered_log
+                .lock()
+                .expect("unregistered log mutex poisoned"),
+            vec![native_id]
+        );
+    }
+
+    #[test]
+    fn boot_failure_rolls_back_multiple_hotkeys_in_reverse_and_wasm_is_rejected() {
+        let (_, event_rx) = flume::bounded(1);
+        let mut raw_backend = MockHotkeyBackend::new(event_rx);
+        raw_backend.fail_on_key = Some(KeyCode::KeyC);
+        let backend = Arc::new(raw_backend);
+        let registered_log = Arc::clone(&backend.registered_log);
+        let unregistered_log = Arc::clone(&backend.unregistered_log);
+
+        let mut plugin =
+            GlobalHotkeyPlugin::with_backend(Arc::clone(&backend) as Arc<dyn HotkeyBackend>);
+        plugin
+            .register_shortcut(
+                "first",
+                Shortcut::parse_for_platform("Ctrl+A", TargetPlatform::Linux).unwrap(),
+            )
+            .unwrap();
+        plugin
+            .register_shortcut(
+                "second",
+                Shortcut::parse_for_platform("Ctrl+B", TargetPlatform::Linux).unwrap(),
+            )
+            .unwrap();
+        plugin
+            .register_shortcut(
+                "third",
+                Shortcut::parse_for_platform("Ctrl+C", TargetPlatform::Linux).unwrap(),
+            )
+            .unwrap();
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "RollbackApp",
+            "dev.draki.rollback",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            8,
+        );
+        host.register_plugin(plugin).unwrap();
+
+        let err = host.boot().expect_err("third hotkey failure must fail boot");
+        assert!(matches!(
+            err,
+            PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                ..
+            }
+        ));
+
+        let reg_ids: Vec<u32> = registered_log
+            .lock()
+            .expect("registered log mutex poisoned")
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(reg_ids.len(), 2);
+        assert_eq!(
+            *unregistered_log
+                .lock()
+                .expect("unregistered log mutex poisoned"),
+            vec![reg_ids[1], reg_ids[0]]
+        );
+
+        let (_, rx2) = flume::bounded(1);
+        let wasm_plugin = GlobalHotkeyPlugin::with_backend(Arc::new(MockHotkeyBackend::new(rx2)));
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebHotkeys",
+            "dev.draki.webhotkeys",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            8,
+        );
+        assert!(matches!(
+            wasm_host.register_plugin(wasm_plugin),
+            Err(PluginError::UnsupportedPlatform {
+                plugin: PLUGIN_NAME,
+                target: TargetPlatform::Wasm,
+            })
+        ));
+    }
+}

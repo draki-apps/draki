@@ -1,0 +1,225 @@
+//! Cross-platform native and WebAssembly application bundler for Draki.
+//!
+//! Supports pure-Rust packaging across host operating systems:
+//! - macOS: `.app` bundles + compressed UDIF `.dmg` images (HFS+ via `fstool` + `.DS_Store` + `udif`)
+//! - Linux: `.deb`, `.rpm`, and `.AppImage` / `.AppDir`
+//! - Windows: portable `.zip`, NSIS `.nsi` (`makensis`), and WiX `.wxs` (`wix` / `candle`+`light`)
+//! - WebAssembly: static web distribution (`bundle/wasm/`)
+//! - Optional updater manifest (`update-manifest.json`) hashed with `aws-lc-rs::digest::SHA256`
+
+pub mod config;
+pub mod error;
+pub mod linux;
+pub mod macos;
+pub mod runner;
+pub mod updater;
+pub mod wasm;
+pub mod windows;
+
+use std::path::PathBuf;
+
+use draki_runtime::{BundleFormat, EngineKind, PluginBundleMetadata, TargetPlatform};
+
+pub use config::{
+    BuildRunner, BundleConfig, FileAssociation, LinuxBundleConfig, MacosBundleConfig,
+    UpdaterBundleConfig, WasmBundleConfig, WindowsBundleConfig,
+};
+pub use error::{BundlerError, Result};
+pub use runner::{
+    BuildCommandSpec, arch_from_triple, execute_build_step, host_target_triple, plan_build_command,
+    resolve_runner, resolve_target_triple,
+};
+pub use updater::{UpdateArtifactEntry, UpdateManifest, sha256_bytes, sha256_file};
+
+/// Request parameters for planning a compile + bundle pipeline via [`plan_bundle`].
+#[derive(Debug, Clone)]
+pub struct BundlePlanRequest {
+    pub engine: EngineKind,
+    pub target_dir: PathBuf,
+    pub binary_name: String,
+    pub host_triple: String,
+    pub target: Option<String>,
+    pub requested_formats: Option<Vec<BundleFormat>>,
+    pub configured_formats: Vec<BundleFormat>,
+    pub runner: BuildRunner,
+    pub out_dir: Option<PathBuf>,
+    pub explicit_binary: Option<PathBuf>,
+    pub release: bool,
+    pub emit_updater_manifest: bool,
+}
+
+/// Validated execution plan produced by [`plan_bundle`] before compiling or packaging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundlePlan {
+    pub engine: EngineKind,
+    pub target_triple: String,
+    pub target_platform: TargetPlatform,
+    pub formats: Vec<BundleFormat>,
+    pub build_command: Option<BuildCommandSpec>,
+    pub binary_path: PathBuf,
+    pub out_dir: PathBuf,
+    pub emit_updater_manifest: bool,
+}
+
+/// Full input options for [`bundle_project`].
+#[derive(Debug, Clone)]
+pub struct BundleOptions {
+    pub project_dir: PathBuf,
+    pub binary_path: PathBuf,
+    pub binary_name: String,
+    pub out_dir: PathBuf,
+    pub target_triple: String,
+    pub target_platform: TargetPlatform,
+    pub formats: Vec<BundleFormat>,
+    pub config: BundleConfig,
+    pub plugin_metadata: PluginBundleMetadata,
+    pub no_sign: bool,
+    pub emit_updater_manifest: bool,
+}
+
+/// A single distributable artifact produced by [`bundle_project`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleArtifact {
+    pub format: BundleFormat,
+    pub path: PathBuf,
+    pub notes: Vec<String>,
+}
+
+/// Complete output of [`bundle_project`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleOutput {
+    pub artifacts: Vec<BundleArtifact>,
+    pub updater_manifest: Option<PathBuf>,
+}
+
+/// Validates engine target/bundle capabilities and plans the exact compile + bundle pipeline.
+pub fn plan_bundle(req: &BundlePlanRequest) -> Result<BundlePlan> {
+    let (target_triple, target_platform) = resolve_target_triple(req.target.as_deref())?;
+
+    if !req.engine.supports_target(target_platform) {
+        return Err(BundlerError::EngineUnsupportedTarget {
+            engine: req.engine,
+            target: target_platform,
+        });
+    }
+
+    let raw_formats = if let Some(explicit) = &req.requested_formats {
+        explicit.clone()
+    } else if !req.configured_formats.is_empty() {
+        req.configured_formats
+            .iter()
+            .copied()
+            .filter(|f| f.platform() == target_platform)
+            .collect()
+    } else {
+        req.engine.default_bundles(target_platform).to_vec()
+    };
+
+    let formats = if raw_formats.is_empty() {
+        req.engine.default_bundles(target_platform).to_vec()
+    } else {
+        dedup_preserve_order(raw_formats)
+    };
+
+    let supported = req.engine.supported_bundles(target_platform);
+    for &format in &formats {
+        if format.platform() != target_platform {
+            return Err(BundlerError::IncompatibleBundleFormat {
+                format,
+                target: target_platform,
+            });
+        }
+        if !supported.contains(&format) {
+            return Err(BundlerError::EngineUnsupportedBundle {
+                engine: req.engine,
+                format,
+                target: target_platform,
+            });
+        }
+    }
+
+    let (build_command, binary_path) = if let Some(explicit_bin) = &req.explicit_binary {
+        (None, explicit_bin.clone())
+    } else {
+        let cmd = plan_build_command(
+            &req.target_dir,
+            &req.binary_name,
+            &req.host_triple,
+            &target_triple,
+            target_platform,
+            req.runner,
+            req.release,
+        );
+        let expected_bin = cmd.expected_binary_path.clone();
+        (Some(cmd), expected_bin)
+    };
+
+    let out_dir = req
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| req.target_dir.join("bundle").join(&target_triple));
+
+    Ok(BundlePlan {
+        engine: req.engine,
+        target_triple,
+        target_platform,
+        formats,
+        build_command,
+        binary_path,
+        out_dir,
+        emit_updater_manifest: req.emit_updater_manifest,
+    })
+}
+
+/// Packages a compiled binary into the requested platform bundles and optional updater manifest.
+pub fn bundle_project(options: &BundleOptions) -> Result<BundleOutput> {
+    if !options.binary_path.is_file() {
+        return Err(BundlerError::MissingBinary {
+            path: options.binary_path.clone(),
+        });
+    }
+
+    let formats = dedup_preserve_order(options.formats.clone());
+    if formats.is_empty() {
+        return Err(BundlerError::InvalidConfig {
+            message: "at least one bundle format must be requested".to_string(),
+        });
+    }
+
+    for &format in &formats {
+        if format.platform() != options.target_platform {
+            return Err(BundlerError::IncompatibleBundleFormat {
+                format,
+                target: options.target_platform,
+            });
+        }
+    }
+
+    let artifacts = match options.target_platform {
+        TargetPlatform::Macos => macos::bundle_macos(options, &formats)?,
+        TargetPlatform::Linux => linux::bundle_linux(options, &formats)?,
+        TargetPlatform::Windows => windows::bundle_windows(options, &formats)?,
+        TargetPlatform::Wasm => vec![wasm::bundle_wasm(options)?],
+    };
+
+    let updater_manifest = if options.emit_updater_manifest || options.config.updater.enabled {
+        Some(updater::write_update_manifest(options, &artifacts)?)
+    } else {
+        None
+    };
+
+    Ok(BundleOutput {
+        artifacts,
+        updater_manifest,
+    })
+}
+
+fn dedup_preserve_order<T: Eq + Copy>(items: Vec<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}

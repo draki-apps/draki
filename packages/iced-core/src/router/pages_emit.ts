@@ -1,6 +1,7 @@
 import type { AppIrTree } from "@draki/core";
 import { emitTextChildren } from "../emit.ts";
 import {
+  emitPluginDispatchUpdateArm,
   emitSegmentMatchCondition,
   formatDynamicStatePattern,
   formatUpdateCallArgs,
@@ -80,6 +81,8 @@ export function emitPagesCode(
           `            Route::${page.variantName} => Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default()),`,
         );
         if (unit.hasMsg) {
+          const pluginArm = emitPluginDispatchUpdateArm(page.appMsgVariant, unit);
+          if (pluginArm) col.updateArms.push(pluginArm);
           const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
           const bodyLines =
             tree.pages.length === 1
@@ -131,6 +134,8 @@ export function emitPagesCode(
           `            Route::${page.variantName} { ${bindings} } => Self::${page.variantName} { state: ${stateInit}, ${paramAssigns} },`,
         );
         if (unit.hasMsg) {
+          const pluginArm = emitPluginDispatchUpdateArm(page.appMsgVariant, unit);
+          if (pluginArm) col.updateArms.push(pluginArm);
           const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
           const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
           const bodyLines =

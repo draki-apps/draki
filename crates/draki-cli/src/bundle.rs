@@ -1,0 +1,632 @@
+//! CLI orchestration for `draki targets` and `draki bundle`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
+use draki_bundler::{
+    BuildRunner, BundleConfig, BundleOptions, BundlePlan, BundlePlanRequest, bundle_project,
+    execute_build_step, host_target_triple, plan_bundle,
+};
+use draki_runtime::{BundleFormat, PluginBundleMetadata, TargetPlatform};
+use serde::Serialize;
+
+use crate::config::{DrakiConfig, Engine};
+use crate::manifest::{is_draki_package_name, read_package_json};
+use crate::runner::invoke_ts_runner;
+
+/// CLI-facing wrapper around [`draki_bundler::BuildRunner`] implementing [`clap::ValueEnum`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum CliBuildRunner {
+    #[default]
+    Auto,
+    Cargo,
+    Cross,
+    #[value(name = "cargo-xwin")]
+    CargoXwin,
+}
+
+impl From<CliBuildRunner> for BuildRunner {
+    fn from(value: CliBuildRunner) -> Self {
+        match value {
+            CliBuildRunner::Auto => Self::Auto,
+            CliBuildRunner::Cargo => Self::Cargo,
+            CliBuildRunner::Cross => Self::Cross,
+            CliBuildRunner::CargoXwin => Self::CargoXwin,
+        }
+    }
+}
+
+/// Parsed CLI options for `draki bundle`.
+#[derive(Debug, Clone)]
+pub struct BundleCliArgs {
+    pub config: PathBuf,
+    pub target: Option<String>,
+    pub bundles: Option<Vec<String>>,
+    pub runner: CliBuildRunner,
+    pub out_dir: Option<PathBuf>,
+    pub binary: Option<PathBuf>,
+    pub skip_codegen: bool,
+    pub debug: bool,
+    pub no_sign: bool,
+    pub updater: bool,
+    pub dry_run: bool,
+}
+
+/// Fully resolved plan + merged metadata ready for execution or dry-run reporting.
+#[derive(Debug, Clone)]
+pub struct ResolvedBundleExecution {
+    pub project_dir: PathBuf,
+    pub abs_config: PathBuf,
+    pub config: DrakiConfig,
+    pub binary_name: String,
+    pub bundle_config: BundleConfig,
+    pub plugin_metadata: PluginBundleMetadata,
+    pub plan: BundlePlan,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineTargetsReport {
+    engine: &'static str,
+    package: &'static str,
+    companion_crate: &'static str,
+    supports_raw_window_handle: bool,
+    supports_wasm_bundle: bool,
+    targets: Vec<TargetBundlesReport>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetBundlesReport {
+    platform: &'static str,
+    default_triple: &'static str,
+    supported_bundles: Vec<&'static str>,
+    default_bundles: Vec<&'static str>,
+}
+
+/// Renders the `draki targets` report in either human-readable table or JSON format.
+pub fn format_targets_output(engine_filter: Option<Engine>, as_json: bool) -> Result<String> {
+    let engines: Vec<Engine> = match engine_filter {
+        Some(engine) => vec![engine],
+        None => Engine::all().to_vec(),
+    };
+
+    let reports: Vec<EngineTargetsReport> = engines
+        .into_iter()
+        .map(|engine| {
+            let caps = engine.capabilities();
+            let targets = engine
+                .supported_targets()
+                .iter()
+                .map(|&platform| TargetBundlesReport {
+                    platform: platform.as_str(),
+                    default_triple: platform.default_triple(),
+                    supported_bundles: engine
+                        .supported_bundles(platform)
+                        .iter()
+                        .map(|b| b.as_str())
+                        .collect(),
+                    default_bundles: engine
+                        .default_bundles(platform)
+                        .iter()
+                        .map(|b| b.as_str())
+                        .collect(),
+                })
+                .collect();
+
+            EngineTargetsReport {
+                engine: engine.as_str(),
+                package: engine.package_name(),
+                companion_crate: engine.companion_crate(),
+                supports_raw_window_handle: caps.supports_raw_window_handle,
+                supports_wasm_bundle: caps.supports_wasm_bundle,
+                targets,
+            }
+        })
+        .collect();
+
+    if as_json {
+        return Ok(serde_json::to_string_pretty(&reports)?);
+    }
+
+    let mut out = String::new();
+    for (idx, report) in reports.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "Engine: {} ({} / {})\n",
+            report.engine, report.package, report.companion_crate
+        ));
+        out.push_str(&format!(
+            "  Capabilities: raw-window-handle={}, wasm-bundle={}\n",
+            report.supports_raw_window_handle, report.supports_wasm_bundle
+        ));
+        for target in &report.targets {
+            out.push_str(&format!(
+                "  - {:<8} ({:<26}) bundles=[{}] default=[{}]\n",
+                target.platform,
+                target.default_triple,
+                target.supported_bundles.join(", "),
+                target.default_bundles.join(", "),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Prints the `draki targets` report to stdout.
+pub fn cmd_targets(engine_filter: Option<Engine>, as_json: bool) -> Result<()> {
+    let output = format_targets_output(engine_filter, as_json)?;
+    print!("{output}");
+    if as_json {
+        println!();
+    }
+    Ok(())
+}
+
+/// Resolves config, Cargo metadata, plugin bundle metadata, and validated [`BundlePlan`]
+/// without executing compilation or packaging.
+pub fn resolve_bundle_execution(args: &BundleCliArgs) -> Result<ResolvedBundleExecution> {
+    let abs_config = resolve_abs_path(&args.config)?;
+    let config = DrakiConfig::load(&abs_config)?;
+    let project_dir = abs_config
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let cargo_meta = read_cargo_package_meta(&project_dir.join("Cargo.toml"));
+    let explicit_binary = match &args.binary {
+        Some(path) => Some(resolve_abs_path(path)?),
+        None => None,
+    };
+
+    let binary_name = cargo_meta
+        .bin_name
+        .clone()
+        .or_else(|| cargo_meta.package_name.clone())
+        .or_else(|| {
+            explicit_binary
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "draki-app".to_string());
+
+    let mut bundle_config = config.bundle.clone().unwrap_or_default();
+    if bundle_config.version.is_none() {
+        bundle_config.version = cargo_meta.version;
+    }
+    if bundle_config.description.is_none() {
+        bundle_config.description = cargo_meta.description;
+    }
+    if bundle_config.homepage.is_none() {
+        bundle_config.homepage = cargo_meta.homepage;
+    }
+
+    let requested_formats = match &args.bundles {
+        Some(raw_list) => {
+            let mut parsed = Vec::with_capacity(raw_list.len());
+            for item in raw_list {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let fmt = BundleFormat::parse(trimmed).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown bundle format `{trimmed}` (expected one of: app, dmg, deb, rpm, appimage, zip, nsis, msi, wasm)"
+                    )
+                })?;
+                parsed.push(fmt);
+            }
+            if parsed.is_empty() {
+                bail!("`--bundles` must specify at least one bundle format");
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let target_dir = resolve_cargo_target_dir(&project_dir);
+    let out_dir = match &args.out_dir {
+        Some(dir) => Some(resolve_abs_path(dir)?),
+        None => None,
+    };
+
+    let plan = plan_bundle(&BundlePlanRequest {
+        engine: config.engine.kind(),
+        target_dir,
+        binary_name: binary_name.clone(),
+        host_triple: host_target_triple().to_string(),
+        target: args.target.clone(),
+        requested_formats,
+        configured_formats: bundle_config.targets.clone(),
+        runner: args.runner.into(),
+        out_dir,
+        explicit_binary,
+        release: !args.debug,
+        emit_updater_manifest: args.updater || bundle_config.updater.enabled,
+    })?;
+
+    let mut plugin_metadata = config.resolve_plugin_bundle_metadata(&binary_name);
+    merge_installed_package_metadata(&project_dir, plan.target_platform, &mut plugin_metadata)?;
+
+    Ok(ResolvedBundleExecution {
+        project_dir,
+        abs_config,
+        config,
+        binary_name,
+        bundle_config,
+        plugin_metadata,
+        plan,
+    })
+}
+
+/// Runs `draki bundle`: validates engine/target/bundle capabilities, runs optional TSX codegen
+/// and Cargo/cross/cargo-xwin build, then invokes `draki-bundler`.
+pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
+    let resolved = resolve_bundle_execution(args)?;
+
+    if args.dry_run {
+        print_dry_run_plan(&resolved, args);
+        return Ok(());
+    }
+
+    if let Some(build_spec) = &resolved.plan.build_command {
+        if !args.skip_codegen {
+            let runner_args = vec![
+                "build".to_string(),
+                "--config".to_string(),
+                resolved.abs_config.to_string_lossy().into_owned(),
+            ];
+            invoke_ts_runner(&resolved.project_dir, &runner_args)?;
+        }
+        println!("Running: {}", build_spec.display_command());
+        execute_build_step(&resolved.project_dir, build_spec)?;
+    }
+
+    let options = BundleOptions {
+        project_dir: resolved.project_dir,
+        binary_path: resolved.plan.binary_path,
+        binary_name: resolved.binary_name,
+        out_dir: resolved.plan.out_dir,
+        target_triple: resolved.plan.target_triple,
+        target_platform: resolved.plan.target_platform,
+        formats: resolved.plan.formats,
+        config: resolved.bundle_config,
+        plugin_metadata: resolved.plugin_metadata,
+        no_sign: args.no_sign,
+        emit_updater_manifest: resolved.plan.emit_updater_manifest,
+    };
+
+    let output = bundle_project(&options)?;
+    for artifact in &output.artifacts {
+        println!("[{}] {}", artifact.format, artifact.path.display());
+        for note in &artifact.notes {
+            println!("  note: {note}");
+        }
+    }
+    if let Some(manifest_path) = &output.updater_manifest {
+        println!("[updater] {}", manifest_path.display());
+    }
+
+    Ok(())
+}
+
+fn print_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) {
+    let formats: Vec<&str> = resolved.plan.formats.iter().map(|f| f.as_str()).collect();
+    println!(
+        "[dry-run] engine={} target={} ({}) bundles=[{}]",
+        resolved.plan.engine,
+        resolved.plan.target_triple,
+        resolved.plan.target_platform,
+        formats.join(", ")
+    );
+    if let Some(build_spec) = &resolved.plan.build_command {
+        if !args.skip_codegen {
+            println!(
+                "[dry-run] codegen: draki-core build --config {}",
+                resolved.abs_config.display()
+            );
+        }
+        println!("[dry-run] compile: {}", build_spec.display_command());
+    } else {
+        println!(
+            "[dry-run] binary: {} (compile skipped)",
+            resolved.plan.binary_path.display()
+        );
+    }
+    println!("[dry-run] out-dir: {}", resolved.plan.out_dir.display());
+    if resolved.plan.emit_updater_manifest {
+        println!(
+            "[dry-run] updater: {}",
+            resolved.plan.out_dir.join("update-manifest.json").display()
+        );
+    }
+}
+
+#[derive(Debug, Default)]
+struct CargoPackageMeta {
+    package_name: Option<String>,
+    bin_name: Option<String>,
+    version: Option<String>,
+    description: Option<String>,
+    homepage: Option<String>,
+}
+
+fn read_cargo_package_meta(cargo_toml_path: &Path) -> CargoPackageMeta {
+    let Ok(raw) = fs::read_to_string(cargo_toml_path) else {
+        return CargoPackageMeta::default();
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return CargoPackageMeta::default();
+    };
+
+    let pkg = doc.get("package").and_then(toml::Value::as_table);
+    let first_bin = doc
+        .get("bin")
+        .and_then(toml::Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(toml::Value::as_table)
+        .and_then(|tbl| tbl.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(ToString::to_string);
+
+    CargoPackageMeta {
+        package_name: pkg
+            .and_then(|t| t.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(ToString::to_string),
+        bin_name: first_bin,
+        version: pkg
+            .and_then(|t| t.get("version"))
+            .and_then(toml::Value::as_str)
+            .map(ToString::to_string),
+        description: pkg
+            .and_then(|t| t.get("description"))
+            .and_then(toml::Value::as_str)
+            .map(ToString::to_string),
+        homepage: pkg
+            .and_then(|t| t.get("homepage"))
+            .and_then(toml::Value::as_str)
+            .map(ToString::to_string),
+    }
+}
+
+fn resolve_cargo_target_dir(project_dir: &Path) -> PathBuf {
+    if let Some(env_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        let path = PathBuf::from(env_dir);
+        if !path.as_os_str().is_empty() {
+            return path;
+        }
+    }
+
+    for ancestor in project_dir.ancestors() {
+        let cargo_toml = ancestor.join("Cargo.toml");
+        if let Ok(raw) = fs::read_to_string(&cargo_toml)
+            && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
+            && doc.get("workspace").is_some()
+        {
+            return ancestor.join("target");
+        }
+    }
+
+    project_dir.join("target")
+}
+
+fn merge_installed_package_metadata(
+    project_dir: &Path,
+    target_platform: TargetPlatform,
+    out_meta: &mut PluginBundleMetadata,
+) -> Result<()> {
+    let pkg_json_path = project_dir.join("package.json");
+    if !pkg_json_path.is_file() {
+        return Ok(());
+    }
+    let pkg_json = read_package_json(&pkg_json_path)?;
+    for pkg_name in pkg_json
+        .dependencies
+        .keys()
+        .chain(pkg_json.dev_dependencies.keys())
+        .filter(|name| is_draki_package_name(name))
+    {
+        for ancestor in project_dir.ancestors() {
+            let mut candidate = ancestor.join("node_modules");
+            for seg in pkg_name.split('/') {
+                candidate.push(seg);
+            }
+            candidate.push("package.json");
+            if candidate.is_file() {
+                let installed = read_package_json(&candidate)?;
+                if let Some(manifest) = installed.draki {
+                    manifest.check_target_compatibility(pkg_name, target_platform)?;
+                    if let Some(bundle_meta) = manifest.bundle_metadata {
+                        out_meta.merge_from(bundle_meta);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_abs_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    let cwd = std::env::current_dir().context("failed to read current working directory")?;
+    Ok(cwd.join(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn targets_output_renders_both_engines_in_text_and_json() {
+        let text = format_targets_output(None, false).expect("render targets table");
+        assert!(text.contains("Engine: iced"));
+        assert!(text.contains("Engine: gpui"));
+        assert!(text.contains("wasm32-unknown-unknown"));
+        assert!(text.contains("dmg"));
+        assert!(text.contains("deb"));
+
+        let json_str = format_targets_output(Some(Engine::Gpui), true).expect("render json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let arr = parsed.as_array().expect("json array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["engine"], "gpui");
+        assert_eq!(arr[0]["supportsWasmBundle"], true);
+    }
+
+    #[test]
+    fn resolves_bundle_plan_and_executes_with_explicit_binary_and_plugin_metadata() {
+        let tmp = TempDir::new().expect("temp dir");
+        let project = tmp.path().join("my-app");
+        let out_dir = tmp.path().join("dist");
+        fs::create_dir_all(&project).unwrap();
+
+        fs::write(
+            project.join("Cargo.toml"),
+            r#"[package]
+name = "my-notes"
+version = "2.1.0"
+edition = "2024"
+description = "Cross-platform notes"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            project.join("draki.json"),
+            r#"{
+                "engine": "iced",
+                "plugins": ["screenshot", "deep-link"],
+                "bundle": {
+                    "productName": "My Notes",
+                    "identifier": "dev.draki.mynotes",
+                    "urlSchemes": ["mynotes"]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let fake_bin = project.join("my-notes-bin");
+        fs::write(&fake_bin, b"#!/bin/sh\necho hi\n").unwrap();
+
+        // Dry-run / plan check for WASM target.
+        let wasm_plan = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("wasm".to_string()),
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: Some(out_dir.clone()),
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: true,
+            dry_run: true,
+        })
+        .expect("wasm bundle plan should succeed");
+        assert_eq!(wasm_plan.plan.target_triple, "wasm32-unknown-unknown");
+        assert_eq!(wasm_plan.plan.target_platform, TargetPlatform::Wasm);
+        assert_eq!(wasm_plan.plan.formats, vec![BundleFormat::Wasm]);
+        assert_eq!(wasm_plan.bundle_config.version.as_deref(), Some("2.1.0"));
+        assert!(wasm_plan.plan.emit_updater_manifest);
+
+        // Incompatible bundle format fails BEFORE compile.
+        let bad = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("x86_64-unknown-linux-gnu".to_string()),
+            bundles: Some(vec!["dmg".to_string()]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        });
+        assert!(bad.is_err(), "dmg on linux target must be rejected upfront");
+
+        // End-to-end execution with `--binary` for macOS `.app` verifies merged plugin Info.plist.
+        cmd_bundle(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec!["app".to_string()]),
+            runner: CliBuildRunner::Auto,
+            out_dir: Some(out_dir.clone()),
+            binary: Some(fake_bin),
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: true,
+            dry_run: false,
+        })
+        .expect("cmd_bundle with --binary should succeed");
+
+        let plist_path = out_dir.join("macos/My Notes.app/Contents/Info.plist");
+        let plist_val = plist::Value::from_file(&plist_path).expect("parse generated Info.plist");
+        let dict = plist_val.as_dictionary().unwrap();
+        assert!(
+            dict.get("NSScreenCaptureUsageDescription")
+                .and_then(plist::Value::as_string)
+                .is_some_and(|s| s.contains("My Notes")),
+            "screenshot plugin must inject NSScreenCaptureUsageDescription into Info.plist"
+        );
+        assert!(out_dir.join("update-manifest.json").is_file());
+    }
+
+    #[test]
+    fn rejects_desktop_only_draki_package_when_bundling_wasm() {
+        let tmp = TempDir::new().expect("temp dir");
+        let project = tmp.path().join("app");
+        let pkg_dir = project.join("node_modules/@draki/plugin-screenshot");
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        fs::write(project.join("draki.json"), r#"{"engine": "iced"}"#).unwrap();
+        fs::write(
+            project.join("package.json"),
+            r#"{"name": "app-ui", "dependencies": {"@draki/plugin-screenshot": "0.1.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{
+                "name": "@draki/plugin-screenshot",
+                "draki": {
+                    "targets": ["macos", "linux", "windows"],
+                    "crates": { "draki-plugin-screenshot": "0.1" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let err = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("wasm".to_string()),
+            bundles: Some(vec!["wasm".to_string()]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect_err("desktop-only package must block wasm bundle");
+
+        assert!(err.to_string().contains("does not include `wasm`"));
+    }
+}

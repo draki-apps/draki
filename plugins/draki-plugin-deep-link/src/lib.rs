@@ -1,0 +1,719 @@
+//! Custom URL scheme registration, parsing, and deep-link dispatch plugin for Draki.
+
+use std::sync::Arc;
+
+use draki_runtime::{
+    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginBundleMetadata, PluginError,
+    SystemEvent, TargetPlatform,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::Url;
+
+/// Canonical plugin name registered in [`draki_runtime::AppLifecycle`].
+pub const PLUGIN_NAME: &str = "deep-link";
+
+/// [`draki_runtime::PluginEvent::kind`] emitted when a registered deep-link URL is opened.
+pub const EVENT_OPENED: &str = "opened";
+
+const SINGLE_INSTANCE_PLUGIN: &str = "single-instance";
+const SINGLE_INSTANCE_SECOND_INSTANCE_KIND: &str = "second-instance";
+
+/// Errors produced while registering schemes or parsing incoming deep-link URLs.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DeepLinkError {
+    #[error("invalid URL scheme `{scheme}`: {reason}")]
+    InvalidScheme { scheme: String, reason: String },
+
+    #[error("at least one URL scheme must be registered")]
+    EmptySchemes,
+
+    #[error("URL scheme `{scheme}` is not registered")]
+    UnregisteredScheme { scheme: String },
+
+    #[error("invalid deep-link URL `{raw}`: {message}")]
+    InvalidUrl { raw: String, message: String },
+}
+
+/// Parsed representation of a validated deep-link URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepLinkUrl {
+    pub raw: String,
+    pub scheme: String,
+    pub host: Option<String>,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub fragment: Option<String>,
+}
+
+impl DeepLinkUrl {
+    /// Returns the first query parameter value matching `key`, if present.
+    pub fn query_param(&self, key: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Observer invoked whenever a validated deep-link URL is dispatched.
+pub trait DeepLinkListener: Send + Sync {
+    fn on_deep_link(&self, url: &DeepLinkUrl);
+}
+
+/// Null Object implementation of [`DeepLinkListener`] that discards all notifications.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DummyDeepLinkListener;
+
+impl DeepLinkListener for DummyDeepLinkListener {
+    fn on_deep_link(&self, _url: &DeepLinkUrl) {}
+}
+
+/// Maps a parsed [`DeepLinkUrl`] to an internal application route passed to [`AppHandle::navigate`].
+pub trait DeepLinkRouteMapper: Send + Sync {
+    fn map_route(&self, url: &DeepLinkUrl) -> Option<String>;
+}
+
+/// Null Object implementation of [`DeepLinkRouteMapper`] that never triggers navigation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopRouteMapper;
+
+impl DeepLinkRouteMapper for NoopRouteMapper {
+    fn map_route(&self, _url: &DeepLinkUrl) -> Option<String> {
+        None
+    }
+}
+
+impl<F> DeepLinkRouteMapper for F
+where
+    F: Fn(&DeepLinkUrl) -> Option<String> + Send + Sync,
+{
+    fn map_route(&self, url: &DeepLinkUrl) -> Option<String> {
+        self(url)
+    }
+}
+
+/// Validates and normalizes an RFC 3986 URL scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+///
+/// `http` and `https` are rejected unless `allow_http` is `true`.
+pub fn validate_scheme(raw: &str, allow_http: bool) -> Result<String, DeepLinkError> {
+    if raw.is_empty() {
+        return Err(DeepLinkError::InvalidScheme {
+            scheme: raw.to_string(),
+            reason: "scheme must not be empty".to_string(),
+        });
+    }
+
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return Err(DeepLinkError::InvalidScheme {
+            scheme: raw.to_string(),
+            reason: "scheme must start with an ASCII letter".to_string(),
+        });
+    }
+
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Err(DeepLinkError::InvalidScheme {
+            scheme: raw.to_string(),
+            reason: "scheme may only contain ASCII letters, digits, `+`, `-`, or `.`".to_string(),
+        });
+    }
+
+    let normalized = raw.to_ascii_lowercase();
+    if !allow_http && matches!(normalized.as_str(), "http" | "https") {
+        return Err(DeepLinkError::InvalidScheme {
+            scheme: raw.to_string(),
+            reason: "standard web schemes `http`/`https` require explicit opt-in".to_string(),
+        });
+    }
+
+    Ok(normalized)
+}
+
+/// Validated scheme configuration for [`DeepLinkPlugin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepLinkConfig {
+    schemes: Vec<String>,
+}
+
+impl DeepLinkConfig {
+    /// Builds a configuration from custom URL schemes (disallowing `http`/`https`).
+    pub fn new<I, S>(schemes: I) -> Result<Self, DeepLinkError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self::with_http_policy(schemes, false)
+    }
+
+    /// Builds a configuration with explicit control over whether `http`/`https` are accepted.
+    pub fn with_http_policy<I, S>(schemes: I, allow_http: bool) -> Result<Self, DeepLinkError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut normalized = Vec::new();
+        for raw in schemes {
+            let scheme = validate_scheme(raw.as_ref(), allow_http)?;
+            if !normalized.contains(&scheme) {
+                normalized.push(scheme);
+            }
+        }
+        if normalized.is_empty() {
+            return Err(DeepLinkError::EmptySchemes);
+        }
+        Ok(Self {
+            schemes: normalized,
+        })
+    }
+
+    pub fn schemes(&self) -> &[String] {
+        &self.schemes
+    }
+}
+
+#[derive(Deserialize)]
+struct SingleInstanceArgsEnvelope {
+    args: Vec<String>,
+}
+
+/// Desktop plugin registering custom URL schemes and dispatching incoming deep links.
+pub struct DeepLinkPlugin {
+    schemes: Vec<String>,
+    initial_args: Vec<String>,
+    listener: Arc<dyn DeepLinkListener>,
+    route_mapper: Arc<dyn DeepLinkRouteMapper>,
+}
+
+impl DeepLinkPlugin {
+    /// Creates a plugin for the given custom URL schemes (disallowing `http`/`https`).
+    pub fn new<I, S>(schemes: I) -> Result<Self, DeepLinkError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let config = DeepLinkConfig::new(schemes)?;
+        Ok(Self::from_config(config))
+    }
+
+    /// Creates a plugin from a validated [`DeepLinkConfig`].
+    pub fn from_config(config: DeepLinkConfig) -> Self {
+        Self {
+            schemes: config.schemes,
+            initial_args: Vec::new(),
+            listener: Arc::new(DummyDeepLinkListener),
+            route_mapper: Arc::new(NoopRouteMapper),
+        }
+    }
+
+    pub fn with_initial_args(mut self, args: Vec<String>) -> Self {
+        self.initial_args = args;
+        self
+    }
+
+    pub fn with_listener(mut self, listener: Arc<dyn DeepLinkListener>) -> Self {
+        self.listener = listener;
+        self
+    }
+
+    pub fn with_route_mapper<M: DeepLinkRouteMapper + 'static>(mut self, mapper: M) -> Self {
+        self.route_mapper = Arc::new(mapper);
+        self
+    }
+
+    pub fn schemes(&self) -> &[String] {
+        &self.schemes
+    }
+
+    /// Parses and validates `raw` against the plugin's registered URL schemes.
+    pub fn parse_url(&self, raw: &str) -> Result<DeepLinkUrl, DeepLinkError> {
+        let parsed = Url::parse(raw).map_err(|err| DeepLinkError::InvalidUrl {
+            raw: raw.to_string(),
+            message: err.to_string(),
+        })?;
+
+        let scheme = parsed.scheme().to_string();
+        if !self.schemes.iter().any(|registered| registered == &scheme) {
+            return Err(DeepLinkError::UnregisteredScheme { scheme });
+        }
+
+        let query = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+
+        Ok(DeepLinkUrl {
+            raw: raw.to_string(),
+            scheme,
+            host: parsed.host_str().map(ToString::to_string),
+            path: parsed.path().to_string(),
+            query,
+            fragment: parsed.fragment().map(ToString::to_string),
+        })
+    }
+
+    /// Extracts all arguments in `args` that parse as deep links matching a registered scheme.
+    pub fn extract_from_args(&self, args: &[String]) -> Vec<DeepLinkUrl> {
+        args.iter()
+            .filter_map(|arg| self.parse_url(arg).ok())
+            .collect()
+    }
+
+    /// Validates `raw`, emits a `"deep-link"` `"opened"` event, navigates if mapped, and notifies
+    /// the configured [`DeepLinkListener`].
+    pub fn handle_url(
+        &self,
+        raw: &str,
+        handle: &AppHandle,
+    ) -> Result<DeepLinkUrl, DeepLinkError> {
+        let parsed = self.parse_url(raw)?;
+        self.dispatch_parsed(&parsed, handle);
+        Ok(parsed)
+    }
+
+    fn dispatch_parsed(&self, parsed: &DeepLinkUrl, handle: &AppHandle) {
+        if let Ok(json) = serde_json::to_string(parsed) {
+            let _ = handle.emit_plugin_event(PLUGIN_NAME, EVENT_OPENED, json);
+        }
+        if let Some(route) = self.route_mapper.map_route(parsed) {
+            let _ = handle.navigate(&route);
+        }
+        self.listener.on_deep_link(parsed);
+    }
+}
+
+impl DrakiPlugin for DeepLinkPlugin {
+    fn name(&self) -> &'static str {
+        PLUGIN_NAME
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn bundle_metadata(&self) -> PluginBundleMetadata {
+        PluginBundleMetadata {
+            macos_url_schemes: self.schemes.clone(),
+            linux_mime_types: self
+                .schemes
+                .iter()
+                .map(|scheme| format!("x-scheme-handler/{scheme}"))
+                .collect(),
+            windows_url_schemes: self.schemes.clone(),
+            ..PluginBundleMetadata::default()
+        }
+    }
+
+    fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        if !self.initial_args.is_empty() {
+            let urls = self.extract_from_args(&self.initial_args);
+            for url in &urls {
+                self.dispatch_parsed(url, ctx.handle());
+            }
+        }
+        Ok(())
+    }
+
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let SystemEvent::Plugin(plugin_event) = event else {
+            return;
+        };
+        if plugin_event.plugin != SINGLE_INSTANCE_PLUGIN
+            || plugin_event.kind != SINGLE_INSTANCE_SECOND_INSTANCE_KIND
+        {
+            return;
+        }
+        let Ok(envelope) = serde_json::from_str::<SingleInstanceArgsEnvelope>(&plugin_event.payload)
+        else {
+            return;
+        };
+        for url in self.extract_from_args(&envelope.args) {
+            self.dispatch_parsed(&url, ctx.handle());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, Location, PluginEvent};
+
+    use super::*;
+
+    struct RecordingListener {
+        received: Mutex<Vec<DeepLinkUrl>>,
+    }
+
+    impl RecordingListener {
+        fn new() -> Self {
+            Self {
+                received: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<DeepLinkUrl> {
+            self.received
+                .lock()
+                .expect("recording listener mutex poisoned")
+                .clone()
+        }
+    }
+
+    impl DeepLinkListener for RecordingListener {
+        fn on_deep_link(&self, url: &DeepLinkUrl) {
+            self.received
+                .lock()
+                .expect("recording listener mutex poisoned")
+                .push(url.clone());
+        }
+    }
+
+    #[test]
+    fn validates_and_normalizes_schemes_per_rfc3986() {
+        assert_eq!(validate_scheme("Draki", false).unwrap(), "draki");
+        assert_eq!(
+            validate_scheme("my+App-2.0", false).unwrap(),
+            "my+app-2.0"
+        );
+        assert_eq!(
+            validate_scheme("http-custom", false).unwrap(),
+            "http-custom"
+        );
+        assert_eq!(validate_scheme("HTTPS", true).unwrap(), "https");
+
+        for invalid in [
+            "",
+            " ",
+            " draki",
+            "draki ",
+            "my app",
+            "1app",
+            "-app",
+            "+app",
+            ".app",
+            "my_app",
+            "app:name",
+            "app/path",
+            "http",
+            "HTTPS",
+        ] {
+            let err = validate_scheme(invalid, false)
+                .expect_err("invalid or disallowed scheme must fail");
+            assert!(
+                matches!(err, DeepLinkError::InvalidScheme { ref scheme, .. } if scheme == invalid),
+                "unexpected error for `{invalid}`: {err:?}"
+            );
+        }
+
+        let empty_err = DeepLinkPlugin::new(Vec::<String>::new())
+            .err()
+            .expect("empty scheme list must fail");
+        assert_eq!(empty_err, DeepLinkError::EmptySchemes);
+
+        // Duplicates are normalized and deduplicated while preserving order.
+        let cfg = DeepLinkConfig::new(["Draki", "drakimark", "DRAKI"]).unwrap();
+        assert_eq!(cfg.schemes(), &["draki", "drakimark"]);
+
+        // Explicit opt-in allows standard http/https schemes.
+        let web_cfg = DeepLinkConfig::with_http_policy(["HTTPS", "draki"], true).unwrap();
+        let web_plugin = DeepLinkPlugin::from_config(web_cfg);
+        let parsed_web = web_plugin
+            .parse_url("https://draki.dev/docs/getting-started?v=2#install")
+            .expect("explicitly allowed https scheme must parse");
+        assert_eq!(parsed_web.scheme, "https");
+        assert_eq!(parsed_web.host.as_deref(), Some("draki.dev"));
+        assert_eq!(parsed_web.path, "/docs/getting-started");
+        assert_eq!(parsed_web.query_param("v"), Some("2"));
+        assert_eq!(parsed_web.fragment.as_deref(), Some("install"));
+    }
+
+    #[test]
+    fn parses_deep_link_components_and_rejects_unregistered_or_malformed_urls() {
+        let plugin = DeepLinkPlugin::new(["draki", "drakimark"]).unwrap();
+
+        let parsed = plugin
+            .parse_url("DRAKI://notes/42?tab=edit&tag=rust%20lang&tag=ui#heading-1")
+            .expect("valid registered deep link must parse");
+        assert_eq!(parsed.scheme, "draki");
+        assert_eq!(parsed.host.as_deref(), Some("notes"));
+        assert_eq!(parsed.path, "/42");
+        assert_eq!(
+            parsed.query,
+            vec![
+                ("tab".to_string(), "edit".to_string()),
+                ("tag".to_string(), "rust lang".to_string()),
+                ("tag".to_string(), "ui".to_string()),
+            ]
+        );
+        assert_eq!(parsed.query_param("tab"), Some("edit"));
+        assert_eq!(
+            parsed.query_param("tag"),
+            Some("rust lang"),
+            "query_param must return the first value for duplicate keys"
+        );
+        assert_eq!(parsed.query_param("missing"), None);
+        assert_eq!(parsed.fragment.as_deref(), Some("heading-1"));
+
+        // Hostless triple-slash URL and opaque URL without authority (`//`).
+        let hostless = plugin.parse_url("drakimark:///workspace/doc").unwrap();
+        assert_eq!(hostless.host, None);
+        assert_eq!(hostless.path, "/workspace/doc");
+
+        let opaque = plugin.parse_url("draki:notes/42?flag=1").unwrap();
+        assert_eq!(opaque.host, None);
+        assert_eq!(opaque.path, "notes/42");
+        assert_eq!(opaque.query_param("flag"), Some("1"));
+
+        let unregistered = plugin
+            .parse_url("unknown://notes/1")
+            .expect_err("unregistered scheme must fail");
+        assert_eq!(
+            unregistered,
+            DeepLinkError::UnregisteredScheme {
+                scheme: "unknown".to_string()
+            }
+        );
+
+        for bad_raw in ["not a url", ""] {
+            let malformed = plugin
+                .parse_url(bad_raw)
+                .expect_err("malformed URL must fail");
+            assert!(matches!(
+                malformed,
+                DeepLinkError::InvalidUrl { ref raw, ref message }
+                    if raw == bad_raw && !message.is_empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn produces_exact_platform_bundle_metadata_and_extracts_argv() {
+        let plugin = DeepLinkPlugin::new(["Draki", "draki-mark"]).unwrap();
+        let meta = plugin.bundle_metadata();
+
+        assert_eq!(meta.macos_url_schemes, vec!["draki", "draki-mark"]);
+        assert_eq!(
+            meta.linux_mime_types,
+            vec![
+                "x-scheme-handler/draki",
+                "x-scheme-handler/draki-mark"
+            ]
+        );
+        assert_eq!(meta.windows_url_schemes, vec!["draki", "draki-mark"]);
+        assert!(meta.macos_info_plist.is_empty());
+        assert!(meta.entitlements.is_empty());
+
+        let argv = vec![
+            "/Applications/Draki.app/Contents/MacOS/draki".to_string(),
+            "--verbose".to_string(),
+            "https://example.com/ignored".to_string(),
+            "draki://open/welcome?first=1".to_string(),
+            "not-a-link".to_string(),
+            "draki-mark://settings/theme#dark".to_string(),
+        ];
+        let extracted = plugin.extract_from_args(&argv);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].scheme, "draki");
+        assert_eq!(extracted[0].host.as_deref(), Some("open"));
+        assert_eq!(extracted[0].path, "/welcome");
+        assert_eq!(extracted[1].scheme, "draki-mark");
+        assert_eq!(extracted[1].fragment.as_deref(), Some("dark"));
+    }
+
+    #[test]
+    fn lifecycle_pipes_single_instance_event_and_cold_start_args_into_deep_link_dispatch() {
+        let listener = Arc::new(RecordingListener::new());
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "DrakiMark",
+            "dev.draki.mark",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+
+        let plugin = DeepLinkPlugin::new(["draki"])
+            .unwrap()
+            .with_initial_args(vec![
+                "draki".to_string(),
+                "draki://docs/intro".to_string(),
+            ])
+            .with_listener(Arc::clone(&listener) as Arc<dyn DeepLinkListener>)
+            .with_route_mapper(|url: &DeepLinkUrl| {
+                let host_seg = url.host.as_deref().unwrap_or("");
+                Some(format!("/{host_seg}{}", url.path))
+            });
+
+        host.register_plugin(plugin).expect("register deep-link plugin");
+        host.boot().expect("boot lifecycle");
+
+        // Cold-start arg should emit PluginEvent and Navigate command.
+        let boot_ev = cmd_rx.try_recv().expect("boot deep-link event");
+        match boot_ev {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, EVENT_OPENED);
+                let decoded: DeepLinkUrl = serde_json::from_str(&payload).unwrap();
+                assert_eq!(decoded.raw, "draki://docs/intro");
+            }
+            other => panic!("expected PluginEvent, got {other:?}"),
+        }
+        assert_eq!(
+            cmd_rx.try_recv().expect("boot navigate command"),
+            AppCommand::Navigate(Location::parse("/docs/intro"))
+        );
+
+        // Pipe a single-instance forwarded event carrying multiple deep links into AppLifecycle.
+        let forwarded_json = serde_json::json!({
+            "args": [
+                "/usr/bin/draki",
+                "draki://notes/99?mode=preview",
+                "other://skip",
+                "draki://projects/alpha"
+            ],
+            "cwd": "/tmp"
+        })
+        .to_string();
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            SINGLE_INSTANCE_PLUGIN,
+            SINGLE_INSTANCE_SECOND_INSTANCE_KIND,
+            forwarded_json,
+        )));
+
+        // Unrelated, wrong-kind, or malformed events are safely ignored.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            SINGLE_INSTANCE_PLUGIN,
+            SINGLE_INSTANCE_SECOND_INSTANCE_KIND,
+            "not-json",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            SINGLE_INSTANCE_PLUGIN,
+            "other-kind",
+            r#"{"args":["draki://ignored-kind"]}"#,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "unrelated",
+            "second-instance",
+            r#"{"args":["draki://ignored"]}"#,
+        )));
+
+        let second_ev = cmd_rx.try_recv().expect("second-instance deep-link event");
+        match second_ev {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, EVENT_OPENED);
+                let decoded: DeepLinkUrl = serde_json::from_str(&payload).unwrap();
+                assert_eq!(decoded.host.as_deref(), Some("notes"));
+                assert_eq!(decoded.path, "/99");
+                assert_eq!(decoded.query_param("mode"), Some("preview"));
+            }
+            other => panic!("expected PluginEvent, got {other:?}"),
+        }
+        assert_eq!(
+            cmd_rx.try_recv().expect("second-instance navigate command"),
+            AppCommand::Navigate(Location::parse("/notes/99"))
+        );
+
+        let third_ev = cmd_rx
+            .try_recv()
+            .expect("second deep-link in same single-instance event");
+        match third_ev {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, EVENT_OPENED);
+                let decoded: DeepLinkUrl = serde_json::from_str(&payload).unwrap();
+                assert_eq!(decoded.raw, "draki://projects/alpha");
+            }
+            other => panic!("expected PluginEvent, got {other:?}"),
+        }
+        assert_eq!(
+            cmd_rx.try_recv().expect("third navigate command"),
+            AppCommand::Navigate(Location::parse("/projects/alpha"))
+        );
+        assert!(cmd_rx.try_recv().is_err(), "no extra commands should be emitted");
+
+        let observed = listener.snapshot();
+        assert_eq!(observed.len(), 3);
+        assert_eq!(observed[0].raw, "draki://docs/intro");
+        assert_eq!(observed[1].raw, "draki://notes/99?mode=preview");
+        assert_eq!(observed[2].raw, "draki://projects/alpha");
+
+        // Verify handle_url directly rejects unregistered schemes without emitting commands,
+        // and succeeds with default NoopRouteMapper (emits EVENT_OPENED, no Navigate).
+        let direct_listener = Arc::new(RecordingListener::new());
+        let direct = DeepLinkPlugin::new(["draki"])
+            .unwrap()
+            .with_listener(Arc::clone(&direct_listener) as Arc<dyn DeepLinkListener>);
+        let err = direct
+            .handle_url("mailto:test@example.com", &host.handle())
+            .expect_err("unregistered scheme must fail");
+        assert_eq!(
+            err,
+            DeepLinkError::UnregisteredScheme {
+                scheme: "mailto".to_string()
+            }
+        );
+        assert!(cmd_rx.try_recv().is_err());
+
+        let handled = direct
+            .handle_url("draki://settings/profile?section=keys", &host.handle())
+            .expect("registered scheme must succeed via handle_url");
+        assert_eq!(handled.host.as_deref(), Some("settings"));
+        assert_eq!(handled.path, "/profile");
+        assert_eq!(handled.query_param("section"), Some("keys"));
+        match cmd_rx.try_recv().expect("handle_url must emit EVENT_OPENED") {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, EVENT_OPENED);
+                let decoded: DeepLinkUrl = serde_json::from_str(&payload).unwrap();
+                assert_eq!(decoded, handled);
+            }
+            other => panic!("expected PluginEvent, got {other:?}"),
+        }
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "default NoopRouteMapper must not emit AppCommand::Navigate"
+        );
+        assert_eq!(direct_listener.snapshot(), vec![handled]);
+
+        // Desktop-only plugin must be rejected on WASM.
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebApp",
+            "dev.draki.web",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let wasm_err = wasm_host
+            .register_plugin(DeepLinkPlugin::new(["draki"]).unwrap())
+            .err()
+            .expect("deep-link plugin must be rejected on wasm");
+        assert!(matches!(
+            wasm_err,
+            PluginError::UnsupportedPlatform {
+                plugin: PLUGIN_NAME,
+                target: TargetPlatform::Wasm
+            }
+        ));
+    }
+}

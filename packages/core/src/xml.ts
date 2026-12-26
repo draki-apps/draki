@@ -45,6 +45,10 @@ function formatLocalOp(op: LocalStateOp): string {
       return "focus_previous";
     case "widget_snap_to_end":
       return `snap_to_end:${op.target_id}`;
+    case "plugin_effect":
+      return op.target_field
+        ? `plugin:${op.plugin}.${op.command}->${op.target_field}`
+        : `plugin:${op.plugin}.${op.command}`;
     default:
       return `${op.op}:${op.field}`;
   }

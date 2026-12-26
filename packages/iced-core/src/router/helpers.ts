@@ -1,5 +1,58 @@
-import type { RouteSegment } from "@draki/core";
+import type { IrNode, IrValue, RouteSegment } from "@draki/core";
 import type { TreeAnimAnalysis } from "../emit.ts";
+
+function irValueHasLocalAction(val: IrValue): boolean {
+  if (val.kind === "local_action") return true;
+  if (val.kind === "combined_action") {
+    return val.actions.some((a) => a.kind === "local_action");
+  }
+  if (val.kind === "node") return irHasLocalActions(val.node);
+  if (val.kind === "table_spec") {
+    return val.columns.some(
+      (col) =>
+        (col.header_node ? irHasLocalActions(col.header_node) : false) ||
+        (col.cell ? irHasLocalActions(col.cell) : false) ||
+        (col.static_cells ? col.static_cells.some(irHasLocalActions) : false),
+    );
+  }
+  if (val.kind === "pane_grid_spec") {
+    return val.panes.some((pane) => irHasLocalActions(pane.body));
+  }
+  return false;
+}
+
+export function irHasLocalActions(node: IrNode): boolean {
+  for (const val of Object.values(node.props)) {
+    if (irValueHasLocalAction(val)) return true;
+  }
+  for (const child of node.children) {
+    if (child.kind === "node" && irHasLocalActions(child.node)) return true;
+  }
+  return false;
+}
+
+export function emitPluginDispatchUpdateArm(
+  appMsgVariant: string,
+  unit: {
+    isCombined: boolean;
+    msgModName: string;
+    messageType?: string;
+    uiModName?: string;
+    pluginDispatchVariant?: string;
+  },
+): string | undefined {
+  if (!unit.pluginDispatchVariant || !unit.messageType) return undefined;
+  const pat =
+    unit.isCombined && unit.uiModName
+      ? `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::Ui(${unit.uiModName}::UiMessage::${unit.pluginDispatchVariant}(event)))`
+      : `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::${unit.pluginDispatchVariant}(event))`;
+  return [
+    `            ${pat} => {`,
+    "                self.notify_lifecycle_event(&SystemEvent::Plugin(event));",
+    "                iced::Task::none()",
+    "            }",
+  ].join("\n");
+}
 
 export function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/");

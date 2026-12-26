@@ -20,14 +20,19 @@ import {
   createContractModelProxy,
   createStateProxy,
   definePrimitive,
+  dialog,
   focus,
   focusNext,
   focusPrevious,
   fontsource,
   localLottie,
+  notify,
+  opener,
   parseHrefUrl,
+  pluginEffect,
   renderIrToXml,
   runWithEvalContext,
+  screenshot,
   snapToEnd,
   useMarkdown,
   useParams,
@@ -1173,5 +1178,133 @@ impl State {
         assert.equal(createBtn.node.props.on_press.actions[1]?.kind, "local_action");
       }
     }
+  });
+
+  test("lowers declarative pluginEffect, opener, notify, dialog, and screenshot into extensible plugin_effect ops", () => {
+    const ActionBtn = definePrimitive<{ onClick?: unknown; children?: unknown }>({
+      tag: "ActionBtn",
+      allowedProps: new Set(["on_press"]),
+    });
+
+    const { ir, xml } = runWithEvalContext({ allowedParams: ["slug"] }, () => {
+      const [filePath, setFilePath] = useUiState("", "filePath");
+      const [shotPath, setShotPath] = useUiState("", "shotPath");
+      const [status, setStatus] = useUiState("idle", "status");
+      const [flag, setFlag] = useUiState(false, "flag");
+      const params = useParams<{ slug: string }>();
+      const pathname = usePathname();
+      void flag;
+
+      // Invalid pluginEffect arguments fail fast at compile time.
+      assert.throws(() => pluginEffect("", "cmd"), StaticEvalError);
+      assert.throws(() => pluginEffect("bad plugin!", "cmd"), StaticEvalError);
+      assert.throws(() => pluginEffect("valid", ""), StaticEvalError);
+      assert.throws(
+        () =>
+          pluginEffect(
+            "dialog",
+            "open_file",
+            [],
+            setFlag as unknown as import("../src/index.ts").StringSetter,
+          ),
+        StaticEvalError,
+      );
+
+      const node = validateAndLowerNode(
+        <Box>
+          <ActionBtn onClick={opener.openUrl("https://draki.dev")}>Docs</ActionBtn>
+          <ActionBtn onClick={opener.openPath(filePath)}>Reveal</ActionBtn>
+          <ActionBtn onClick={notify("Saved", pathname)}>Notify</ActionBtn>
+          <ActionBtn onClick={batch(setStatus("picking"), dialog.openFile(setFilePath))}>
+            Open
+          </ActionBtn>
+          <ActionBtn onClick={dialog.saveFile(setFilePath)}>Save As</ActionBtn>
+          <ActionBtn onClick={screenshot.capturePrimary(setShotPath)}>Capture</ActionBtn>
+          <ActionBtn
+            onClick={pluginEffect("telemetry", "track", [params.slug, 42, true], setStatus)}
+          >
+            Track
+          </ActionBtn>
+        </Box>,
+      );
+      return { ir: node, xml: renderIrToXml(node) };
+    });
+
+    const opsOf = (idx: number) => {
+      const child = ir.children[idx];
+      assert.equal(child?.kind, "node");
+      assert.equal(child.node.props.on_press?.kind, "local_action");
+      return child.node.props.on_press.ops;
+    };
+
+    assert.deepEqual(opsOf(0), [
+      {
+        op: "plugin_effect",
+        plugin: "opener",
+        command: "open_url",
+        args: [{ kind: "string", value: "https://draki.dev" }],
+      },
+    ]);
+    assert.deepEqual(opsOf(1), [
+      {
+        op: "plugin_effect",
+        plugin: "opener",
+        command: "open_path",
+        args: [{ kind: "state", field: "file_path" }],
+      },
+    ]);
+    assert.deepEqual(opsOf(2), [
+      {
+        op: "plugin_effect",
+        plugin: "notification",
+        command: "send",
+        args: [{ kind: "string", value: "Saved" }, { kind: "route_pathname" }],
+      },
+    ]);
+    assert.deepEqual(opsOf(3), [
+      { op: "set_string", field: "status", value: "picking" },
+      {
+        op: "plugin_effect",
+        plugin: "dialog",
+        command: "open_file",
+        args: [],
+        target_field: "file_path",
+      },
+    ]);
+    assert.deepEqual(opsOf(4), [
+      {
+        op: "plugin_effect",
+        plugin: "dialog",
+        command: "save_file",
+        args: [],
+        target_field: "file_path",
+      },
+    ]);
+    assert.deepEqual(opsOf(5), [
+      {
+        op: "plugin_effect",
+        plugin: "screenshot",
+        command: "capture_primary",
+        args: [],
+        target_field: "shot_path",
+      },
+    ]);
+    assert.deepEqual(opsOf(6), [
+      {
+        op: "plugin_effect",
+        plugin: "telemetry",
+        command: "track",
+        args: [
+          { kind: "param", name: "slug" },
+          { kind: "number", value: 42 },
+          { kind: "boolean", value: true },
+        ],
+        target_field: "status",
+      },
+    ]);
+
+    assert.match(xml, /plugin:opener\.open_url/);
+    assert.match(xml, /plugin:dialog\.open_file-&gt;file_path/);
+    assert.match(xml, /plugin:screenshot\.capture_primary-&gt;shot_path/);
   });
 });

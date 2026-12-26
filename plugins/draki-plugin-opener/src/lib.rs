@@ -1,0 +1,443 @@
+//! Cross-platform URL and local path opener plugin with scheme allowlist protection for Draki.
+
+mod backend;
+mod error;
+mod policy;
+
+use std::path::Path;
+
+use draki_runtime::{ALL_TARGETS, BootContext, DrakiPlugin, SystemEvent, TargetPlatform};
+
+pub use backend::{OpenerBackend, SystemOpener};
+pub use error::OpenerError;
+pub use policy::{AllowedSchemes, DEFAULT_ALLOWED_SCHEMES};
+
+/// Cross-platform opener plugin enforcing URL scheme allowlists and local path existence checks.
+pub struct OpenerPlugin<B: OpenerBackend = SystemOpener> {
+    backend: B,
+    allowed_schemes: AllowedSchemes,
+}
+
+impl OpenerPlugin<SystemOpener> {
+    pub fn system() -> Self {
+        Self::new(SystemOpener::new())
+    }
+}
+
+impl<B: OpenerBackend> OpenerPlugin<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            allowed_schemes: AllowedSchemes::default(),
+        }
+    }
+
+    pub fn with_allowed_schemes(mut self, allowed_schemes: AllowedSchemes) -> Self {
+        self.allowed_schemes = allowed_schemes;
+        self
+    }
+
+    pub fn allow_scheme(mut self, scheme: impl AsRef<str>) -> Self {
+        self.allowed_schemes = self.allowed_schemes.allow(scheme);
+        self
+    }
+
+    pub fn allowed_schemes(&self) -> &AllowedSchemes {
+        &self.allowed_schemes
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Validates `raw_url` against [`AllowedSchemes`] before delegating to the backend.
+    pub fn open_url(&self, raw_url: &str) -> Result<(), OpenerError> {
+        let parsed = self.allowed_schemes.validate_url(raw_url)?;
+        self.backend.open_url(&parsed)
+    }
+
+    /// Verifies that `path` exists on disk before delegating to the backend.
+    pub fn open_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(OpenerError::PathNotFound {
+                path: path.to_path_buf(),
+            });
+        }
+        self.backend.open_path(path)
+    }
+
+    /// Verifies that `path` exists on disk before revealing it in the OS file manager.
+    pub fn reveal_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(OpenerError::PathNotFound {
+                path: path.to_path_buf(),
+            });
+        }
+        self.backend.reveal_in_file_manager(path)
+    }
+}
+
+impl<B: OpenerBackend + 'static> DrakiPlugin for OpenerPlugin<B> {
+    fn name(&self) -> &'static str {
+        "opener"
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let SystemEvent::Plugin(plugin_event) = event else {
+            return;
+        };
+        if plugin_event.plugin != self.name() {
+            return;
+        }
+
+        let (success_kind, result) = match plugin_event.kind.as_str() {
+            "open_url" => ("opened", self.open_url(&plugin_event.payload)),
+            "open_path" => ("opened", self.open_path(&plugin_event.payload)),
+            "reveal_path" => ("revealed", self.reveal_path(&plugin_event.payload)),
+            _ => return,
+        };
+
+        match result {
+            Ok(()) => {
+                let _ = ctx.handle().emit_plugin_event(
+                    "opener",
+                    success_kind,
+                    plugin_event.payload.as_str(),
+                );
+            }
+            Err(err) => {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event("opener", "error", err.to_string());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
+    use tempfile::TempDir;
+    use url::Url;
+
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecordedAction {
+        Url(String),
+        Path(PathBuf),
+        Reveal(PathBuf),
+    }
+
+    #[derive(Default)]
+    struct MockOpenerBackend {
+        actions: Mutex<Vec<RecordedAction>>,
+        next_error: Mutex<Option<String>>,
+    }
+
+    impl MockOpenerBackend {
+        fn actions(&self) -> Vec<RecordedAction> {
+            let guard = self.actions.lock().expect("mock opener mutex poisoned");
+            guard.clone()
+        }
+
+        fn set_next_error(&self, error: Option<&str>) {
+            let mut guard = self.next_error.lock().expect("mock opener mutex poisoned");
+            *guard = error.map(str::to_string);
+        }
+
+        fn check_error(&self, target: String) -> Result<(), OpenerError> {
+            let maybe_err = {
+                let guard = self.next_error.lock().expect("mock opener mutex poisoned");
+                guard.clone()
+            };
+            if let Some(message) = maybe_err {
+                return Err(OpenerError::ExecutionFailed { target, message });
+            }
+            Ok(())
+        }
+    }
+
+    impl OpenerBackend for MockOpenerBackend {
+        fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
+            self.check_error(url.to_string())?;
+            let mut guard = self.actions.lock().expect("mock opener mutex poisoned");
+            guard.push(RecordedAction::Url(url.to_string()));
+            Ok(())
+        }
+
+        fn open_path(&self, path: &Path) -> Result<(), OpenerError> {
+            self.check_error(path.display().to_string())?;
+            let mut guard = self.actions.lock().expect("mock opener mutex poisoned");
+            guard.push(RecordedAction::Path(path.to_path_buf()));
+            Ok(())
+        }
+
+        fn reveal_in_file_manager(&self, path: &Path) -> Result<(), OpenerError> {
+            self.check_error(path.display().to_string())?;
+            let mut guard = self.actions.lock().expect("mock opener mutex poisoned");
+            guard.push(RecordedAction::Reveal(path.to_path_buf()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn scheme_allowlist_blocks_unsafe_and_malformed_urls_and_enforces_custom_policies() {
+        let mock = Arc::new(MockOpenerBackend::default());
+        let plugin = OpenerPlugin::new(Arc::clone(&mock))
+            .allow_scheme("  DRAKI: ")
+            .allow_scheme("")
+            .allow_scheme(":");
+
+        for (raw, blocked_scheme) in [
+            ("javascript:alert(1)", "javascript"),
+            ("JAVASCRIPT:alert(1)", "javascript"),
+            ("file:///etc/passwd", "file"),
+            ("FILE:///etc/passwd", "file"),
+            ("data:text/html,<h1>x</h1>", "data"),
+        ] {
+            assert!(
+                matches!(
+                    plugin.open_url(raw),
+                    Err(OpenerError::BlockedScheme { ref scheme, ref url })
+                        if scheme == blocked_scheme && url == raw
+                ),
+                "expected BlockedScheme for `{raw}`"
+            );
+        }
+
+        for malformed in ["", "not a valid url", "/etc/passwd"] {
+            assert!(
+                matches!(
+                    plugin.open_url(malformed),
+                    Err(OpenerError::InvalidUrl { ref url, .. }) if url == malformed
+                ),
+                "expected InvalidUrl for `{malformed}`"
+            );
+        }
+        assert!(
+            mock.actions().is_empty(),
+            "blocked or invalid URLs must never reach backend"
+        );
+
+        plugin
+            .open_url("http://draki.dev")
+            .expect("http is allowed by default");
+        plugin
+            .open_url("https://draki.dev/docs")
+            .expect("https is allowed by default");
+        plugin
+            .open_url("mailto:support@draki.dev")
+            .expect("mailto is allowed by default");
+        plugin
+            .open_url("draki://workspace/open")
+            .expect("custom normalized scheme succeeds");
+
+        assert_eq!(
+            mock.actions(),
+            vec![
+                RecordedAction::Url("http://draki.dev/".to_string()),
+                RecordedAction::Url("https://draki.dev/docs".to_string()),
+                RecordedAction::Url("mailto:support@draki.dev".to_string()),
+                RecordedAction::Url("draki://workspace/open".to_string()),
+            ]
+        );
+
+        // Verify AllowedSchemes::empty(), disallow(), and from_schemes() policies.
+        let empty_policy = AllowedSchemes::empty();
+        assert!(matches!(
+            empty_policy.validate_url("https://draki.dev"),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "https"
+        ));
+
+        let https_only = AllowedSchemes::default().disallow("HTTP:");
+        assert!(matches!(
+            https_only.validate_url("http://draki.dev"),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "http"
+        ));
+        assert!(https_only.validate_url("https://draki.dev").is_ok());
+
+        let custom_plugin = OpenerPlugin::new(Arc::clone(&mock))
+            .with_allowed_schemes(AllowedSchemes::from_schemes(["HTTPS:"]));
+        assert!(matches!(
+            custom_plugin.open_url("mailto:a@b.com"),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "mailto"
+        ));
+    }
+
+    #[test]
+    fn opener_validates_paths_supports_directories_and_propagates_backend_errors() {
+        let dir = TempDir::new().expect("create temp dir");
+        let existing = dir.path().join("report.txt");
+        let missing = dir.path().join("does-not-exist.txt");
+        fs::write(&existing, "hello").expect("create temp file");
+
+        let mock = Arc::new(MockOpenerBackend::default());
+        let plugin = OpenerPlugin::new(Arc::clone(&mock));
+
+        assert!(matches!(
+            plugin.open_path(&missing),
+            Err(OpenerError::PathNotFound { ref path }) if path == &missing
+        ));
+        assert!(matches!(
+            plugin.reveal_path(&missing),
+            Err(OpenerError::PathNotFound { ref path }) if path == &missing
+        ));
+        assert!(matches!(
+            plugin.open_path(Path::new("")),
+            Err(OpenerError::PathNotFound { ref path }) if path == Path::new("")
+        ));
+        assert!(mock.actions().is_empty());
+
+        plugin.open_path(&existing).expect("open existing file");
+        plugin.reveal_path(&existing).expect("reveal existing file");
+        plugin
+            .open_path(dir.path())
+            .expect("open existing directory");
+        plugin
+            .reveal_path(dir.path())
+            .expect("reveal existing directory");
+
+        assert_eq!(
+            mock.actions(),
+            vec![
+                RecordedAction::Path(existing.clone()),
+                RecordedAction::Reveal(existing.clone()),
+                RecordedAction::Path(dir.path().to_path_buf()),
+                RecordedAction::Reveal(dir.path().to_path_buf()),
+            ]
+        );
+
+        // Backend execution errors must propagate with exact target and cause.
+        mock.set_next_error(Some("xdg-open exited with status 1"));
+        assert!(matches!(
+            plugin.open_url("https://draki.dev"),
+            Err(OpenerError::ExecutionFailed {
+                ref target,
+                ref message,
+            }) if target == "https://draki.dev/" && message == "xdg-open exited with status 1"
+        ));
+        assert!(matches!(
+            plugin.open_path(&existing),
+            Err(OpenerError::ExecutionFailed {
+                ref target,
+                ref message,
+            }) if target == &existing.display().to_string()
+                && message == "xdg-open exited with status 1"
+        ));
+    }
+
+    #[test]
+    fn opener_plugin_handles_system_events_through_app_lifecycle() {
+        let dir = TempDir::new().expect("create temp dir");
+        let file_path = dir.path().join("notes.md");
+        let missing_path = dir.path().join("missing.md");
+        fs::write(&file_path, "# Notes").expect("write notes fixture");
+
+        let mock = Arc::new(MockOpenerBackend::default());
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "DrakiBrowser",
+            "dev.draki.browser",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            16,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(OpenerPlugin::new(Arc::clone(&mock)))
+            .expect("opener supports ALL_TARGETS");
+        host.boot().expect("boot opener plugin");
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "opener",
+            "open_url",
+            "https://example.com",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "opener",
+            "open_url",
+            "javascript:void(0)",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "opener",
+            "open_path",
+            file_path.to_string_lossy().as_ref(),
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "opener",
+            "reveal_path",
+            file_path.to_string_lossy().as_ref(),
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "opener",
+            "reveal_path",
+            missing_path.to_string_lossy().as_ref(),
+        )));
+
+        mock.set_next_error(Some("launcher crashed"));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "opener",
+            "open_url",
+            "https://failing.example",
+        )));
+
+        // Foreign plugin events and unknown/result kinds must be ignored without feedback loops.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "other",
+            "open_url",
+            "https://ignored.example",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "opener",
+            "opened",
+            "https://example.com",
+        )));
+
+        let events: Vec<PluginEvent> = rx
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                AppCommand::Plugin(ev) => Some(ev),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(events.len(), 6);
+        assert!(events.iter().all(|ev| ev.plugin == "opener"));
+        assert_eq!(
+            events[0],
+            PluginEvent::new("opener", "opened", "https://example.com")
+        );
+        assert_eq!(events[1].kind, "error");
+        assert!(events[1].payload.contains("javascript"));
+        assert_eq!(
+            events[2],
+            PluginEvent::new("opener", "opened", file_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            events[3],
+            PluginEvent::new("opener", "revealed", file_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(events[4].kind, "error");
+        assert!(events[4].payload.contains("does not exist"));
+        assert_eq!(events[5].kind, "error");
+        assert!(events[5].payload.contains("launcher crashed"));
+
+        assert_eq!(
+            mock.actions(),
+            vec![
+                RecordedAction::Url("https://example.com/".to_string()),
+                RecordedAction::Path(file_path.clone()),
+                RecordedAction::Reveal(file_path),
+            ]
+        );
+    }
+}

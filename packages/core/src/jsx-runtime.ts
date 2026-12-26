@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import {
   evaluateReactComponentWrapper,
   isReactComponentWrapper,
@@ -9,6 +10,8 @@ import {
   DRAKI_FRAGMENT_SYMBOL,
   DRAKI_HNODE_SYMBOL,
   DRAKI_PRIMITIVE_SYMBOL,
+  type IrDebugMeta,
+  type IrSourceLocation,
   type PrimitiveSpec,
   type RawFragment,
   type RawHNode,
@@ -16,9 +19,164 @@ import {
 
 export const Fragment = Symbol.for("draki.Fragment");
 
+export interface JsxDevSource {
+  fileName?: string;
+  lineNumber?: number;
+  columnNumber?: number;
+}
+
 type ComponentFn = ((props: Record<string, unknown>) => unknown) & {
   [DRAKI_PRIMITIVE_SYMBOL]?: PrimitiveSpec;
+  displayName?: string;
 };
+
+const COMPONENT_STACK_KEY = Symbol.for("draki.componentEvalStack");
+const globalStore = globalThis as Record<symbol, string[] | undefined>;
+const componentEvalStack: string[] = (globalStore[COMPONENT_STACK_KEY] ??= []);
+
+const SELF_RUNTIME_PATHS = (() => {
+  const paths = new Set<string>();
+  try {
+    if (typeof import.meta.url === "string" && import.meta.url.startsWith("file://")) {
+      const normalized = fileURLToPath(import.meta.url).replace(/\\/g, "/");
+      paths.add(normalized);
+      paths.add(normalized.replace(/jsx-runtime\.ts$/, "jsx-dev-runtime.ts"));
+    }
+  } catch {
+    // Fall back to suffix matching when import.meta.url is unavailable.
+  }
+  return paths;
+})();
+
+export function getComponentStackSnapshot(): string[] {
+  return [...componentEvalStack];
+}
+
+export function withComponentFrame<T>(name: string, fn: () => T): T {
+  componentEvalStack.push(name);
+  try {
+    return fn();
+  } finally {
+    componentEvalStack.pop();
+  }
+}
+
+export function withComponentStack<T>(
+  frames: readonly string[] | undefined,
+  fn: () => T,
+): T {
+  if (!frames || frames.length === 0) return fn();
+  const saved = componentEvalStack.splice(0, componentEvalStack.length, ...frames);
+  try {
+    return fn();
+  } finally {
+    componentEvalStack.splice(0, componentEvalStack.length, ...saved);
+  }
+}
+
+function normalizeFilePath(raw: string): string {
+  const qIdx = raw.indexOf("?");
+  const withoutQuery = qIdx === -1 ? raw : raw.slice(0, qIdx);
+  if (withoutQuery.startsWith("file://")) {
+    try {
+      return fileURLToPath(withoutQuery);
+    } catch {
+      return withoutQuery;
+    }
+  }
+  return withoutQuery;
+}
+
+function normalizeJsxSource(devSource?: JsxDevSource): IrSourceLocation | undefined {
+  if (!devSource || typeof devSource.fileName !== "string" || devSource.fileName.length === 0) {
+    return undefined;
+  }
+  const line =
+    typeof devSource.lineNumber === "number" && Number.isFinite(devSource.lineNumber)
+      ? devSource.lineNumber
+      : undefined;
+  if (line === undefined || line <= 0) return undefined;
+
+  const file = normalizeFilePath(devSource.fileName);
+  const col =
+    typeof devSource.columnNumber === "number" &&
+    Number.isFinite(devSource.columnNumber) &&
+    devSource.columnNumber >= 0
+      ? devSource.columnNumber
+      : undefined;
+  return col !== undefined ? { file, line, col } : { file, line };
+}
+
+function isInternalRuntimeFrame(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  if (normalized.startsWith("node:")) return true;
+  if (SELF_RUNTIME_PATHS.has(normalized)) return true;
+  return (
+    normalized.endsWith("/packages/core/src/jsx-runtime.ts") ||
+    normalized.endsWith("/packages/core/src/jsx-dev-runtime.ts") ||
+    normalized.endsWith("/@draki/core/src/jsx-runtime.ts") ||
+    normalized.endsWith("/@draki/core/src/jsx-dev-runtime.ts")
+  );
+}
+
+function parseV8StackLine(line: string): IrSourceLocation | undefined {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("at ")) return undefined;
+
+  let locPart: string;
+  if (trimmed.endsWith(")")) {
+    const openIdx = trimmed.indexOf(" (");
+    if (openIdx === -1) return undefined;
+    locPart = trimmed.slice(openIdx + 2, -1);
+  } else {
+    locPart = trimmed.replace(/^at\s+(?:async\s+)?/, "");
+  }
+
+  const match = /^(.*):(\d+):(\d+)$/.exec(locPart);
+  if (!match) return undefined;
+
+  const file = normalizeFilePath(match[1]!);
+  if (isInternalRuntimeFrame(file)) return undefined;
+  if (!/\.tsx?$/i.test(file)) return undefined;
+
+  const lineNum = Number(match[2]);
+  const colNum = Number(match[3]);
+  if (!Number.isFinite(lineNum) || lineNum <= 0) return undefined;
+
+  return Number.isFinite(colNum) && colNum > 0
+    ? { file, line: lineNum, col: colNum }
+    : { file, line: lineNum };
+}
+
+function captureCallerSource(): IrSourceLocation | undefined {
+  try {
+    const stack = new Error().stack;
+    if (!stack) return undefined;
+    const lines = stack.split("\n");
+    for (let i = 1; i < lines.length; i++) {
+      const loc = parseV8StackLine(lines[i]!);
+      if (loc) return loc;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function buildDebugMeta(
+  devSource?: JsxDevSource,
+  extraComponent?: string,
+): IrDebugMeta | undefined {
+  const source = normalizeJsxSource(devSource) ?? captureCallerSource();
+  const stack = extraComponent
+    ? [...componentEvalStack, extraComponent]
+    : [...componentEvalStack];
+  if (stack.length === 0 && !source) return undefined;
+  return {
+    ...(stack.length > 0 ? { componentStack: stack } : {}),
+    ...(source ? { source } : {}),
+  };
+}
 
 function normalizeChildrenProp(children: unknown): unknown[] {
   if (children === undefined || children === null) {
@@ -27,10 +185,11 @@ function normalizeChildrenProp(children: unknown): unknown[] {
   return Array.isArray(children) ? children : [children];
 }
 
-export function jsx(
+function createElementInternal(
   type: ComponentFn | typeof Fragment | string | Record<string, unknown>,
   props: Record<string, unknown> | null,
   _key?: unknown,
+  devSource?: JsxDevSource,
 ): RawHNode | RawFragment | unknown {
   const safeProps = props ?? {};
 
@@ -50,12 +209,18 @@ export function jsx(
   }
 
   if (isReactComponentWrapper(type)) {
+    const wrapperName =
+      typeof type.displayName === "string" && type.displayName.length > 0
+        ? type.displayName
+        : undefined;
     const evaluated = evaluateReactComponentWrapper(
       type as Record<string, unknown>,
       safeProps,
     );
     const loweredSvg = tryLowerReactIconElement(evaluated);
     if (loweredSvg) {
+      const debug = buildDebugMeta(devSource, wrapperName);
+      if (debug) loweredSvg.debug = debug;
       return loweredSvg;
     }
     throw new StaticEvalError(
@@ -67,36 +232,48 @@ export function jsx(
     const spec = type[DRAKI_PRIMITIVE_SYMBOL];
     if (spec) {
       const { children, ...restProps } = safeProps;
+      const debug = buildDebugMeta(devSource);
       return {
         [DRAKI_HNODE_SYMBOL]: true,
         tag: spec.tag,
         spec,
         rawProps: restProps,
         rawChildren: normalizeChildrenProp(children),
+        ...(debug ? { debug } : {}),
       } satisfies RawHNode;
     }
 
     // Compile-time partial evaluation: execute user function components eagerly
     // so cva / twMerge / props destructuring collapse down to pure primitives.
-    const evaluated = type(safeProps);
+    const componentName = type.displayName || type.name || "Anonymous";
+    let evaluated: unknown;
+    componentEvalStack.push(componentName);
+    try {
+      evaluated = type(safeProps);
+    } finally {
+      componentEvalStack.pop();
+    }
+
     if (
       evaluated &&
       typeof evaluated === "object" &&
       typeof (evaluated as { then?: unknown }).then === "function"
     ) {
       throw new StaticEvalError(
-        `Component <${type.name || "Anonymous"}> returned a Promise. Async components are forbidden in compile-time TSX evaluation.`,
-        { tag: type.name || "Anonymous" },
+        `Component <${componentName}> returned a Promise. Async components are forbidden in compile-time TSX evaluation.`,
+        { tag: componentName },
       );
     }
     if (isReactElementLike(evaluated)) {
       const loweredSvg = tryLowerReactIconElement(evaluated);
       if (loweredSvg) {
+        const debug = buildDebugMeta(devSource, componentName);
+        if (debug) loweredSvg.debug = debug;
         return loweredSvg;
       }
       throw new StaticEvalError(
-        `Component <${type.name || "Anonymous"}> returned a non-SVG React element. Only static SVG icon libraries (e.g. react-icons, lucide-react) can be lowered to native primitives.`,
-        { tag: type.name || "Anonymous" },
+        `Component <${componentName}> returned a non-SVG React element. Only static SVG icon libraries (e.g. react-icons, lucide-react) can be lowered to native primitives.`,
+        { tag: componentName },
       );
     }
     return evaluated;
@@ -105,8 +282,32 @@ export function jsx(
   throw new StaticEvalError(`Unsupported JSX element type: ${String(type)}.`);
 }
 
-export const jsxs = jsx;
-export const jsxDEV = jsx;
+export function jsx(
+  type: ComponentFn | typeof Fragment | string | Record<string, unknown>,
+  props: Record<string, unknown> | null,
+  key?: unknown,
+): RawHNode | RawFragment | unknown {
+  return createElementInternal(type, props, key, undefined);
+}
+
+export function jsxs(
+  type: ComponentFn | typeof Fragment | string | Record<string, unknown>,
+  props: Record<string, unknown> | null,
+  key?: unknown,
+): RawHNode | RawFragment | unknown {
+  return createElementInternal(type, props, key, undefined);
+}
+
+export function jsxDEV(
+  type: ComponentFn | typeof Fragment | string | Record<string, unknown>,
+  props: Record<string, unknown> | null,
+  key?: unknown,
+  _isStaticChildren?: boolean,
+  source?: JsxDevSource,
+  _self?: unknown,
+): RawHNode | RawFragment | unknown {
+  return createElementInternal(type, props, key, source);
+}
 
 export namespace JSX {
   export type Element = RawHNode | RawFragment;

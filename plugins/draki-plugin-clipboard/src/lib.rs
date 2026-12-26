@@ -1,0 +1,626 @@
+//! Cross-platform clipboard read/write and RAII change-watcher plugin for Draki.
+
+mod backend;
+mod error;
+mod watcher;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use draki_runtime::{ALL_TARGETS, BootContext, DrakiPlugin, PluginError, TargetPlatform};
+
+pub use backend::{ClipboardBackend, ClipboardImage, InMemoryClipboard, SystemClipboard};
+pub use error::ClipboardError;
+pub use watcher::{ClipboardListener, ClipboardWatcher, DummyClipboardListener};
+
+/// Default polling interval used when clipboard watching is enabled.
+pub const DEFAULT_WATCH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Cross-platform clipboard plugin with optional background change watching managed via RAII.
+pub struct ClipboardPlugin<B = SystemClipboard, L = DummyClipboardListener>
+where
+    B: ClipboardBackend + ?Sized + 'static,
+    L: ClipboardListener + ?Sized + 'static,
+{
+    backend: Arc<B>,
+    listener: Arc<L>,
+    watch_interval: Option<Duration>,
+    watcher: Option<ClipboardWatcher>,
+}
+
+impl ClipboardPlugin<SystemClipboard, DummyClipboardListener> {
+    pub fn system() -> Result<Self, ClipboardError> {
+        Ok(Self::new(Arc::new(SystemClipboard::new()?)))
+    }
+}
+
+impl<B> ClipboardPlugin<B, DummyClipboardListener>
+where
+    B: ClipboardBackend + ?Sized + 'static,
+{
+    pub fn new(backend: Arc<B>) -> Self {
+        Self {
+            backend,
+            listener: Arc::new(DummyClipboardListener),
+            watch_interval: None,
+            watcher: None,
+        }
+    }
+}
+
+impl<B, L> ClipboardPlugin<B, L>
+where
+    B: ClipboardBackend + ?Sized + 'static,
+    L: ClipboardListener + ?Sized + 'static,
+{
+    pub fn with_listener<NewL>(self, listener: Arc<NewL>) -> ClipboardPlugin<B, NewL>
+    where
+        NewL: ClipboardListener + ?Sized + 'static,
+    {
+        ClipboardPlugin {
+            backend: self.backend,
+            listener,
+            watch_interval: self.watch_interval,
+            watcher: self.watcher,
+        }
+    }
+
+    pub fn with_watching(mut self, interval: Duration) -> Result<Self, ClipboardError> {
+        if interval.is_zero() {
+            return Err(ClipboardError::InvalidPollInterval);
+        }
+        self.watch_interval = Some(interval);
+        Ok(self)
+    }
+
+    pub fn with_default_watching(mut self) -> Self {
+        self.watch_interval = Some(DEFAULT_WATCH_INTERVAL);
+        self
+    }
+
+    pub fn without_watching(mut self) -> Self {
+        self.watch_interval = None;
+        self
+    }
+
+    pub fn backend(&self) -> &Arc<B> {
+        &self.backend
+    }
+
+    pub fn is_watching(&self) -> bool {
+        self.watcher.is_some()
+    }
+
+    pub fn read_text(&self) -> Result<String, ClipboardError> {
+        self.backend.read_text()
+    }
+
+    pub fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        self.backend.write_text(text)
+    }
+
+    pub fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+        self.backend.read_image()
+    }
+
+    pub fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
+        self.backend.write_image(image)
+    }
+
+    pub fn clear(&self) -> Result<(), ClipboardError> {
+        self.backend.clear()
+    }
+}
+
+impl<B, L> DrakiPlugin for ClipboardPlugin<B, L>
+where
+    B: ClipboardBackend + ?Sized + 'static,
+    L: ClipboardListener + ?Sized + 'static,
+{
+    fn name(&self) -> &'static str {
+        "clipboard"
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        let Some(interval) = self.watch_interval else {
+            return Ok(());
+        };
+        if !ctx.target().is_desktop() {
+            return Ok(());
+        }
+        self.watcher.take();
+        let watcher = ClipboardWatcher::start(
+            Arc::clone(&self.backend),
+            Arc::clone(&self.listener),
+            ctx.handle().clone(),
+            interval,
+        )
+        .map_err(|err| PluginError::InitFailed {
+            plugin: self.name(),
+            message: err.to_string(),
+        })?;
+        self.watcher = Some(watcher);
+        Ok(())
+    }
+
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        self.watcher.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
+
+    use super::*;
+
+    struct ChannelListener {
+        tx: flume::Sender<String>,
+    }
+
+    impl ClipboardListener for ChannelListener {
+        fn on_change(&self, text: &str) {
+            let _ = self.tx.try_send(text.to_string());
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum PollSnapshot {
+        Text(String),
+        Empty,
+        Occupied,
+    }
+
+    struct ObservingClipboard {
+        inner: InMemoryClipboard,
+        occupied: AtomicBool,
+        poll_tx: flume::Sender<PollSnapshot>,
+    }
+
+    impl ObservingClipboard {
+        fn with_text(text: &str, poll_tx: flume::Sender<PollSnapshot>) -> Self {
+            Self {
+                inner: InMemoryClipboard::with_text(text),
+                occupied: AtomicBool::new(false),
+                poll_tx,
+            }
+        }
+
+        fn set_occupied(&self, occupied: bool) {
+            self.occupied.store(occupied, Ordering::SeqCst);
+        }
+    }
+
+    impl ClipboardBackend for ObservingClipboard {
+        fn read_text(&self) -> Result<String, ClipboardError> {
+            if self.occupied.load(Ordering::SeqCst) {
+                let _ = self.poll_tx.try_send(PollSnapshot::Occupied);
+                return Err(ClipboardError::Occupied);
+            }
+            let res = self.inner.read_text();
+            let snapshot = match &res {
+                Ok(text) => PollSnapshot::Text(text.clone()),
+                Err(ClipboardError::Empty) => PollSnapshot::Empty,
+                Err(_) => PollSnapshot::Occupied,
+            };
+            let _ = self.poll_tx.try_send(snapshot);
+            res
+        }
+
+        fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+            self.inner.write_text(text)
+        }
+
+        fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+            self.inner.read_image()
+        }
+
+        fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
+            self.inner.write_image(image)
+        }
+
+        fn clear(&self) -> Result<(), ClipboardError> {
+            self.inner.clear()
+        }
+    }
+
+    struct FailingClipboard {
+        error_kind: Mutex<u8>,
+    }
+
+    impl FailingClipboard {
+        fn new(kind: u8) -> Self {
+            Self {
+                error_kind: Mutex::new(kind),
+            }
+        }
+
+        fn err(&self) -> ClipboardError {
+            let kind = *self
+                .error_kind
+                .lock()
+                .expect("failing clipboard mutex poisoned");
+            match kind {
+                0 => ClipboardError::Occupied,
+                1 => ClipboardError::Unsupported("headless test".to_string()),
+                _ => ClipboardError::Backend("os pasteboard failed".to_string()),
+            }
+        }
+    }
+
+    impl ClipboardBackend for FailingClipboard {
+        fn read_text(&self) -> Result<String, ClipboardError> {
+            Err(self.err())
+        }
+
+        fn write_text(&self, _text: &str) -> Result<(), ClipboardError> {
+            Err(self.err())
+        }
+
+        fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+            Err(self.err())
+        }
+
+        fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
+            image.validate()?;
+            Err(self.err())
+        }
+
+        fn clear(&self) -> Result<(), ClipboardError> {
+            Err(self.err())
+        }
+    }
+
+    #[test]
+    fn in_memory_clipboard_handles_text_image_overwrite_and_clear() {
+        let clipboard = InMemoryClipboard::new();
+
+        assert!(matches!(clipboard.read_text(), Err(ClipboardError::Empty)));
+        assert!(matches!(clipboard.read_image(), Err(ClipboardError::Empty)));
+
+        clipboard.write_text("hello draki").expect("write text");
+        assert_eq!(clipboard.read_text().expect("read text"), "hello draki");
+        assert!(matches!(clipboard.read_image(), Err(ClipboardError::Empty)));
+
+        let pixels = vec![255, 0, 0, 255, 0, 255, 0, 255];
+        let img = ClipboardImage::new(2, 1, pixels).expect("valid 2x1 RGBA image");
+        clipboard.write_image(&img).expect("write image");
+        assert_eq!(clipboard.read_image().expect("read image"), img);
+        assert!(matches!(clipboard.read_text(), Err(ClipboardError::Empty)));
+
+        // Overwriting an image with text replaces the image slot cleanly.
+        clipboard
+            .write_text("back to text")
+            .expect("overwrite image with text");
+        assert_eq!(clipboard.read_text().expect("read text"), "back to text");
+        assert!(matches!(clipboard.read_image(), Err(ClipboardError::Empty)));
+
+        clipboard.clear().expect("clear clipboard");
+        assert!(matches!(clipboard.read_text(), Err(ClipboardError::Empty)));
+    }
+
+    #[test]
+    fn clipboard_image_rejects_invalid_dimensions_buffers_and_preserves_existing_content() {
+        assert!(matches!(
+            ClipboardImage::new(0, 4, Vec::new()),
+            Err(ClipboardError::ZeroImageDimensions {
+                width: 0,
+                height: 4
+            })
+        ));
+        assert!(matches!(
+            ClipboardImage::new(4, 0, Vec::new()),
+            Err(ClipboardError::ZeroImageDimensions {
+                width: 4,
+                height: 0
+            })
+        ));
+        assert!(matches!(
+            ClipboardImage::new(2, 2, vec![0; 12]),
+            Err(ClipboardError::InvalidImageBuffer {
+                width: 2,
+                height: 2,
+                actual_bytes: 12,
+                expected_bytes: 16,
+            })
+        ));
+        assert!(matches!(
+            ClipboardImage::new(2, 2, vec![0; 20]),
+            Err(ClipboardError::InvalidImageBuffer {
+                width: 2,
+                height: 2,
+                actual_bytes: 20,
+                expected_bytes: 16,
+            })
+        ));
+        assert!(matches!(
+            ClipboardImage::new(usize::MAX, 2, Vec::new()),
+            Err(ClipboardError::ImageSizeOverflow {
+                width: usize::MAX,
+                height: 2
+            })
+        ));
+        assert!(matches!(
+            ClipboardImage::new(usize::MAX / 2, 1, Vec::new()),
+            Err(ClipboardError::ImageSizeOverflow {
+                width,
+                height: 1
+            }) if width == usize::MAX / 2
+        ));
+
+        // Direct struct literal bypasses `new()`; `write_image` rejects it without clobbering state.
+        let clipboard = InMemoryClipboard::with_text("keep-me");
+        let raw_bad = ClipboardImage {
+            width: 0,
+            height: 2,
+            rgba: Vec::new(),
+        };
+        assert!(matches!(
+            clipboard.write_image(&raw_bad),
+            Err(ClipboardError::ZeroImageDimensions {
+                width: 0,
+                height: 2
+            })
+        ));
+        assert_eq!(clipboard.read_text().expect("prior text intact"), "keep-me");
+    }
+
+    #[test]
+    fn clipboard_watcher_deduplicates_handles_clear_and_occupied_and_wakes_immediately() {
+        let host = AppLifecycle::with_target_and_capacity(
+            "ClipboardTest",
+            "dev.draki.clip",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+        let (poll_tx, poll_rx) = flume::bounded(32);
+        let backend = Arc::new(ObservingClipboard::with_text("initial", poll_tx));
+        let (seen_tx, seen_rx) = flume::bounded(8);
+        let listener = Arc::new(ChannelListener { tx: seen_tx });
+
+        let err = ClipboardWatcher::start(
+            Arc::clone(&backend),
+            Arc::clone(&listener),
+            host.handle(),
+            Duration::ZERO,
+        )
+        .err()
+        .expect("zero poll interval must be rejected");
+        assert!(matches!(err, ClipboardError::InvalidPollInterval));
+
+        let watcher = ClipboardWatcher::start(
+            Arc::clone(&backend),
+            Arc::clone(&listener),
+            host.handle(),
+            Duration::from_millis(5),
+        )
+        .expect("start clipboard watcher");
+        // Drain the synchronous baseline poll performed during `start()`.
+        assert_eq!(
+            poll_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("baseline poll recorded"),
+            PollSnapshot::Text("initial".to_string())
+        );
+
+        backend.write_text("copied-1").expect("write copied-1");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("watcher notifies listener on first change"),
+            "copied-1"
+        );
+        assert_eq!(
+            cmd_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("watcher emits PluginEvent to AppHandle"),
+            AppCommand::Plugin(PluginEvent::new("clipboard", "changed", "copied-1"))
+        );
+
+        // Wait for 2 unchanged polls and prove deduplication emits no duplicates.
+        let mut unchanged_polls = 0;
+        while unchanged_polls < 2 {
+            if poll_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("poll observed")
+                == PollSnapshot::Text("copied-1".to_string())
+            {
+                unchanged_polls += 1;
+            }
+        }
+        assert_eq!(seen_rx.try_recv(), Err(flume::TryRecvError::Empty));
+        assert_eq!(cmd_rx.try_recv(), Err(flume::TryRecvError::Empty));
+
+        // Transient ClipboardError::Occupied must NOT reset `last_seen` or re-emit "copied-1".
+        backend.set_occupied(true);
+        while poll_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("occupied poll observed")
+            != PollSnapshot::Occupied
+        {}
+        backend.set_occupied(false);
+        while poll_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("recovered poll observed")
+            != PollSnapshot::Text("copied-1".to_string())
+        {}
+        assert_eq!(seen_rx.try_recv(), Err(flume::TryRecvError::Empty));
+
+        // Clear clipboard, wait until watcher observes `Empty`, then re-copy the SAME text.
+        backend.clear().expect("clear clipboard");
+        while poll_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("empty poll observed")
+            != PollSnapshot::Empty
+        {}
+        backend
+            .write_text("copied-1")
+            .expect("re-write same text after clear");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("same text re-emits after clear"),
+            "copied-1"
+        );
+        assert_eq!(
+            cmd_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("AppHandle receives re-emitted event"),
+            AppCommand::Plugin(PluginEvent::new("clipboard", "changed", "copied-1"))
+        );
+
+        drop(watcher);
+
+        // Verify immediate wakeup on Drop even when poll_interval is 60 seconds.
+        let long_watcher = ClipboardWatcher::start(
+            Arc::clone(&backend),
+            Arc::new(DummyClipboardListener),
+            host.handle(),
+            Duration::from_secs(60),
+        )
+        .expect("start long-interval watcher");
+
+        let start = Instant::now();
+        drop(long_watcher);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "watcher Drop must interrupt recv_timeout immediately without waiting out 60s interval"
+        );
+    }
+
+    #[test]
+    fn clipboard_plugin_integrates_with_lifecycle_stops_thread_and_propagates_errors() {
+        let backend = Arc::new(InMemoryClipboard::new());
+        let (seen_tx, seen_rx) = flume::bounded(8);
+        let listener = Arc::new(ChannelListener { tx: seen_tx });
+
+        // Reject zero watch interval and verify direct plugin read/write delegation.
+        let err = ClipboardPlugin::new(Arc::clone(&backend))
+            .with_watching(Duration::ZERO)
+            .err()
+            .expect("zero interval rejected");
+        assert!(matches!(err, ClipboardError::InvalidPollInterval));
+
+        let plugin = ClipboardPlugin::new(Arc::clone(&backend))
+            .with_listener(Arc::clone(&listener))
+            .without_watching()
+            .with_watching(Duration::from_millis(5))
+            .expect("configure watch interval");
+        assert!(!plugin.is_watching());
+        plugin.write_text("direct").expect("direct write");
+        assert_eq!(plugin.read_text().expect("direct read"), "direct");
+        let pixel = ClipboardImage::new(1, 1, vec![1, 2, 3, 255]).expect("1x1 image");
+        plugin.write_image(&pixel).expect("direct image write");
+        assert_eq!(plugin.read_image().expect("direct image read"), pixel);
+        plugin.clear().expect("direct clear");
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "ClipApp",
+            "dev.draki.clipapp",
+            EngineKind::Gpui,
+            TargetPlatform::Linux,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+
+        assert_eq!(Arc::strong_count(&backend), 2);
+        assert_eq!(Arc::strong_count(&listener), 2);
+        host.register_plugin(plugin)
+            .expect("register clipboard plugin");
+        host.boot().expect("boot starts watcher");
+
+        // Strong counts rise to 3 while worker thread owns its clones.
+        assert_eq!(Arc::strong_count(&backend), 3);
+        assert_eq!(Arc::strong_count(&listener), 3);
+
+        backend.write_text("lifecycle-paste").expect("write text");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("listener receives lifecycle paste"),
+            "lifecycle-paste"
+        );
+        assert_eq!(
+            cmd_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("AppHandle receives clipboard event"),
+            AppCommand::Plugin(PluginEvent::new("clipboard", "changed", "lifecycle-paste"))
+        );
+
+        host.shutdown();
+        // Joining the worker thread drops its Arc clones deterministically back to 2.
+        assert_eq!(Arc::strong_count(&backend), 2);
+        assert_eq!(Arc::strong_count(&listener), 2);
+
+        backend.write_text("after-shutdown").expect("write text");
+        assert_eq!(seen_rx.try_recv(), Err(flume::TryRecvError::Empty));
+        assert_eq!(cmd_rx.try_recv(), Err(flume::TryRecvError::Empty));
+
+        drop(host);
+        drop(listener);
+        assert_eq!(seen_rx.try_recv(), Err(flume::TryRecvError::Disconnected));
+
+        // Verify immediate shutdown interruption on a 60s ClipboardPlugin watcher.
+        let slow_backend = Arc::new(InMemoryClipboard::new());
+        let mut slow_host = AppLifecycle::with_target_and_capacity(
+            "SlowClip",
+            "dev.draki.slowclip",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            8,
+        );
+        let slow_plugin = ClipboardPlugin::new(Arc::clone(&slow_backend))
+            .with_watching(Duration::from_secs(60))
+            .expect("60s interval");
+        slow_host
+            .register_plugin(slow_plugin)
+            .expect("register slow watcher");
+        slow_host.boot().expect("boot slow watcher");
+        assert_eq!(Arc::strong_count(&slow_backend), 3);
+        let shutdown_start = Instant::now();
+        slow_host.shutdown();
+        assert!(shutdown_start.elapsed() < Duration::from_secs(5));
+        assert_eq!(Arc::strong_count(&slow_backend), 2);
+
+        // Verify WASM target skips spawning a background watcher thread (strong_count stays 2).
+        let wasm_backend = Arc::new(InMemoryClipboard::new());
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WasmClip",
+            "dev.draki.wasmclip",
+            EngineKind::Iced,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let wasm_plugin = ClipboardPlugin::new(Arc::clone(&wasm_backend)).with_default_watching();
+        assert_eq!(Arc::strong_count(&wasm_backend), 2);
+        wasm_host
+            .register_plugin(wasm_plugin)
+            .expect("clipboard supports WASM");
+        wasm_host.boot().expect("wasm boot skips thread watcher");
+        assert_eq!(Arc::strong_count(&wasm_backend), 2);
+
+        // Verify backend errors propagate cleanly without swallowing causes.
+        let occupied = ClipboardPlugin::new(Arc::new(FailingClipboard::new(0)));
+        assert!(matches!(occupied.read_text(), Err(ClipboardError::Occupied)));
+        let unsupported = ClipboardPlugin::new(Arc::new(FailingClipboard::new(1)));
+        assert!(matches!(
+            unsupported.write_text("x"),
+            Err(ClipboardError::Unsupported(ref msg)) if msg == "headless test"
+        ));
+        let backend_err = ClipboardPlugin::new(Arc::new(FailingClipboard::new(2)));
+        assert!(matches!(
+            backend_err.clear(),
+            Err(ClipboardError::Backend(ref msg)) if msg == "os pasteboard failed"
+        ));
+    }
+}

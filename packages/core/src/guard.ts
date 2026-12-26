@@ -10,12 +10,13 @@ import {
   describeInvalidValue, isRawFragment, isRawHNode,
 } from "./guard/source_guard.ts";
 import { applyAutoWidgetStateAndInvariants } from "./guard/widget_state.ts";
+import { withComponentStack } from "./jsx-runtime.ts";
 import { applyStaggerToMotionChildren, lowerMotionProps, type StaggerConfig } from "./motion.ts";
 import { createLoopIndexProxy, createLoopItemProxy, extractBinding } from "./proxy.ts";
 import { isReactElementLike, tryLowerReactIconElement } from "./svg.ts";
 import {
   StaticEvalError, type InteractionState, type IrChild,
-  type IrDataStyleRule, type IrNode, type IrValue, type PrimitiveSpec, type DrakiBinding,
+  type IrDataStyleRule, type IrDebugMeta, type IrNode, type IrValue, type PrimitiveSpec, type DrakiBinding,
 } from "./types.ts";
 
 export { assertNoDynamicStateBranching };
@@ -196,6 +197,36 @@ export function validateAndLowerNode(raw: unknown, options: ValidateOptions = {}
   return root;
 }
 
+function buildDebugMeta(
+  rawDebug: IrDebugMeta | undefined,
+  classParts?: string[],
+  dataAttrKeys?: string[],
+): IrDebugMeta | undefined {
+  const hasClass = Boolean(classParts && classParts.length > 0);
+  const hasDataAttrs = Boolean(dataAttrKeys && dataAttrKeys.length > 0);
+  if (!rawDebug && !hasClass && !hasDataAttrs) return undefined;
+
+  const meta: IrDebugMeta = {};
+  if (rawDebug?.id !== undefined) meta.id = rawDebug.id;
+  if (rawDebug?.componentStack && rawDebug.componentStack.length > 0) {
+    meta.componentStack = [...rawDebug.componentStack];
+  }
+  if (rawDebug?.source) {
+    meta.source = { ...rawDebug.source };
+  }
+  if (hasClass) {
+    meta.className = classParts!.join(" ");
+  } else if (rawDebug?.className) {
+    meta.className = rawDebug.className;
+  }
+  if (hasDataAttrs) {
+    meta.dataAttrs = [...dataAttrKeys!];
+  } else if (rawDebug?.dataAttrs && rawDebug.dataAttrs.length > 0) {
+    meta.dataAttrs = [...rawDebug.dataAttrs];
+  }
+  return Object.keys(meta).length > 0 ? meta : undefined;
+}
+
 function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
   if (!isRawHNode(raw) && isReactElementLike(raw)) {
     const lowered = tryLowerReactIconElement(raw);
@@ -216,7 +247,13 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     const count = (ctx.seenSlots.get(slotName) ?? 0) + 1;
     ctx.seenSlots.set(slotName, count);
     if (count > 1) throw new StaticEvalError(`Layout component rendered {${slotName}} more than once. Child Element ownership can only be placed in one slot.`, { tag: "Slot" });
-    return { tag: "Slot", props: { name: { kind: "string", value: slotName } }, children: [] };
+    const slotDebug = buildDebugMeta(raw.debug);
+    return {
+      tag: "Slot",
+      props: { name: { kind: "string", value: slotName } },
+      children: [],
+      ...(slotDebug ? { debug: slotDebug } : {}),
+    };
   }
 
   // 1. Collect Tailwind `class` / `className` sugar and `data-*` attributes.
@@ -315,7 +352,11 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
       const canonicalKey = PROP_ALIASES[rawKey] ?? rawKey;
       props[canonicalKey] = lowerExplicitProp(spec, rawKey, canonicalKey, value, ctx, validateNodeInner);
     }
-    if (tag === "Table") props.table_spec = lowerTableSpec(rawProps, ctx, validateNodeInner);
+    if (tag === "Table") {
+      props.table_spec = withComponentStack(raw.debug?.componentStack, () =>
+        lowerTableSpec(rawProps, ctx, validateNodeInner),
+      );
+    }
     if (tag === "PaneGrid") props.pane_grid_spec = lowerPaneGridSpec(rawProps, props, ctx, validateNodeInner);
     if (tag === "Chart") props.chart_spec = lowerChartSpec(rawProps);
   }
@@ -331,11 +372,19 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     if (flatForChildren.length !== 1 || typeof flatForChildren[0] !== "function") {
       throw new StaticEvalError(`<For> expects a single render function child: <For each={state.items}>{(item) => ...}</For>.`, { tag: "For" });
     }
-    const rendered = (flatForChildren[0] as (item: unknown, index: number) => unknown)(
-      createLoopItemProxy("item"),
-      createLoopIndexProxy("index"),
+    const rendered = withComponentStack(raw.debug?.componentStack, () =>
+      (flatForChildren[0] as (item: unknown, index: number) => unknown)(
+        createLoopItemProxy("item"),
+        createLoopIndexProxy("index"),
+      ),
     );
-    return { tag: "For", props, children: [{ kind: "node", node: validateNodeInner(rendered, ctx) }] };
+    const forDebug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs));
+    return {
+      tag: "For",
+      props,
+      children: [{ kind: "node", node: validateNodeInner(rendered, ctx) }],
+      ...(forDebug ? { debug: forDebug } : {}),
+    };
   }
 
   // 5. Lower & validate children recursively.
@@ -387,5 +436,7 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     };
   }
   if (dataStyles.length > 0) node.data_styles = dataStyles;
+  const debug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs));
+  if (debug) node.debug = debug;
   return node;
 }

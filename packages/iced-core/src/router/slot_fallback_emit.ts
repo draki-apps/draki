@@ -1,5 +1,6 @@
 import type { AppIrTree, ParallelSlotEntry } from "@draki/core";
 import {
+  emitPluginDispatchUpdateArm,
   formatUpdateCallArgs,
   type RouterEmitCollector,
 } from "./helpers.ts";
@@ -61,6 +62,8 @@ export function emitSlotFallback(
     keyArms.push(`            Self::Default(_) => "__default__".to_string(),`);
     fallbackConstruct = `Self::Default(${unit.stateModName}::${unit.stateType}::default())`;
     if (unit.hasMsg) {
+      const pluginArm = emitPluginDispatchUpdateArm(fb.appMsgVariant, unit);
+      if (pluginArm) col.updateArms.push(pluginArm);
       const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
       col.updateArms.push(
         [

@@ -16,7 +16,10 @@ export function formatFloat(n: number): string {
 export interface OpEmitCallbacks {
   getDecl(field: string): LocalStateDecl;
   emitEffectArgExpr(arg: EffectArgExpr): string;
+  emitEffectArgAsString(arg: EffectArgExpr): string;
   ensureClipboardReadVariant(targetField: string): string;
+  ensurePluginResultVariant(targetField: string): string;
+  ensurePluginDispatchVariant(): string;
   messageType: string;
   markAsync(): void;
 }
@@ -139,6 +142,23 @@ export function emitSingleLocalOp(
         taskExpr: `iced::widget::operation::snap_to_end(iced::widget::Id::new(${escapeRustString(op.target_id)}))`,
       };
     }
+    case "plugin_effect": {
+      cb.markAsync();
+      const dispatchVariant = cb.ensurePluginDispatchVariant();
+      if (op.target_field) {
+        cb.ensurePluginResultVariant(op.target_field);
+      }
+      const payloadExpr =
+        op.args.length === 0
+          ? "String::new()"
+          : op.args.length === 1
+            ? cb.emitEffectArgAsString(op.args[0]!)
+            : `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => cb.emitEffectArgAsString(a)).join(", ")})`;
+      return {
+        bodyLines: [],
+        taskExpr: `iced::Task::done(${cb.messageType}::${dispatchVariant}(draki_runtime::PluginEvent::new(${escapeRustString(op.plugin)}, ${escapeRustString(op.command)}, ${payloadExpr})))`,
+      };
+    }
   }
 }
 
@@ -167,6 +187,7 @@ export function preferredActionVariantName(
       case "widget_focus_next": return "Focus_next";
       case "widget_focus_previous": return "Focus_previous";
       case "widget_snap_to_end": return `Snap_end_${only.target_id}`;
+      case "plugin_effect": return `Plugin_${only.plugin}_${only.command}`;
     }
   }
   if (ops.length > 1) {
@@ -174,11 +195,13 @@ export function preferredActionVariantName(
     const label =
       "field" in first
         ? first.field
-        : "target_field" in first
+        : "target_field" in first && first.target_field
           ? first.target_field
           : "target_id" in first
             ? first.target_id
-            : "effect";
+            : "plugin" in first
+              ? `${first.plugin}_${first.command}`
+              : "effect";
     return `Batch_${label}`;
   }
   return `Action${fallbackIdx}`;

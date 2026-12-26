@@ -1,0 +1,2149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Draki DevTools</title>
+<style>
+:root {
+  --bg-0: #0d1016;
+  --bg-1: #131722;
+  --bg-2: #191f2e;
+  --bg-3: #202739;
+  --bg-hover: #252e44;
+  --bg-active: rgba(56, 189, 248, 0.14);
+  --border: #252c3d;
+  --border-strong: #333e57;
+  --text-0: #edf2f7;
+  --text-1: #a8b3cf;
+  --text-2: #6b7694;
+  --accent: #38bdf8;
+  --accent-strong: #0ea5e9;
+  --indigo: #818cf8;
+  --emerald: #34d399;
+  --amber: #fbbf24;
+  --rose: #fb7185;
+  --purple: #c084fc;
+  --tag: #5eead4;
+  --attr: #93c5fd;
+  --str: #fcd34d;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --radius: 6px;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-0);
+  color: var(--text-0);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button, input, select {
+  font-family: inherit;
+  font-size: inherit;
+  color: var(--text-0);
+}
+
+button {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 9px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  white-space: nowrap;
+}
+button:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-strong); }
+button:disabled { opacity: 0.4; cursor: not-allowed; }
+button.primary {
+  background: rgba(14, 165, 233, 0.2);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #bae6fd;
+}
+button.primary:hover:not(:disabled) { background: rgba(14, 165, 233, 0.32); }
+button.active {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: var(--accent);
+  color: #e0f2fe;
+}
+button.danger {
+  background: rgba(251, 113, 133, 0.12);
+  border-color: rgba(251, 113, 133, 0.35);
+  color: #fecdd3;
+}
+button.danger:hover:not(:disabled) { background: rgba(251, 113, 133, 0.24); }
+button.ghost { background: transparent; border-color: transparent; color: var(--text-1); }
+button.ghost:hover:not(:disabled) { background: var(--bg-2); color: var(--text-0); }
+button.sm { padding: 2px 7px; font-size: 11.5px; }
+
+input[type="text"], input[type="number"], input[type="search"] {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 8px;
+  color: var(--text-0);
+  outline: none;
+  transition: border-color 0.12s ease;
+}
+input[type="text"]:focus, input[type="number"]:focus, input[type="search"]:focus {
+  border-color: var(--accent);
+}
+input[type="color"] {
+  width: 26px;
+  height: 24px;
+  padding: 1px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-0);
+  cursor: pointer;
+}
+input[type="range"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.dim { color: var(--text-2); }
+.muted { color: var(--text-1); }
+
+/* Layout Shell */
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  min-height: 40px;
+  flex-shrink: 0;
+}
+
+.topbar-left, .topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 13px;
+  letter-spacing: -0.01em;
+}
+.brand-sub {
+  color: var(--text-2);
+  font-weight: 400;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-1);
+}
+.pill.engine-gpui { border-color: rgba(129, 140, 248, 0.45); background: rgba(129, 140, 248, 0.14); color: #c7d2fe; }
+.pill.engine-iced { border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.14); color: #bae6fd; }
+.pill.route-pill {
+  font-family: var(--mono);
+  font-weight: 500;
+  color: var(--emerald);
+  border-color: rgba(52, 211, 153, 0.3);
+  background: rgba(52, 211, 153, 0.08);
+  cursor: pointer;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill.tag-pill { background: rgba(94, 234, 212, 0.1); border-color: rgba(94, 234, 212, 0.25); color: var(--tag); font-family: var(--mono); }
+.pill.comp-pill { background: rgba(192, 132, 252, 0.12); border-color: rgba(192, 132, 252, 0.3); color: #e9d5ff; font-family: var(--mono); font-size: 10.5px; padding: 1px 6px; }
+.pill.warn-pill { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.35); color: var(--amber); }
+
+.ws-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amber);
+  box-shadow: 0 0 6px currentColor;
+}
+.ws-dot.connected { background: var(--emerald); color: var(--emerald); }
+.ws-dot.polling { background: var(--amber); color: var(--amber); }
+.ws-dot.offline { background: var(--rose); color: var(--rose); }
+
+/* Tab Strip */
+.tabbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 10px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+.tab {
+  position: relative;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 8px 12px;
+  color: var(--text-1);
+  font-weight: 500;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tab:hover { background: rgba(255, 255, 255, 0.03); color: var(--text-0); }
+.tab.active { color: var(--accent); background: transparent; }
+.tab.active::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 2px 2px 0 0;
+}
+.tab-badge {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  color: var(--text-1);
+}
+.tab.active .tab-badge { background: rgba(56, 189, 248, 0.18); color: var(--accent); }
+
+/* Main Workspace */
+.workspace {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+.panel {
+  display: none;
+  height: 100%;
+  overflow: hidden;
+}
+.panel.active { display: flex; flex-direction: column; }
+
+.split {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane-left { flex: 1.2; border-right: 1px solid var(--border); }
+.pane-right { flex: 0.95; background: var(--bg-1); }
+
+.pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.pane-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-2);
+}
+.scroll {
+  flex: 1;
+  overflow: auto;
+  padding: 10px 12px;
+}
+.scroll-tight { flex: 1; overflow: auto; padding: 6px; }
+
+/* Cards & Grids */
+.card {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 11px 12px;
+  margin-bottom: 10px;
+}
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.card-title {
+  font-weight: 600;
+  color: var(--text-0);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 10px; }
+.grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+.grid-4 { display: grid; grid-template-columns: repeat(4, minmax(140px, 1fr)); gap: 10px; }
+@media (max-width: 900px) {
+  .split { flex-direction: column; }
+  .pane-left { border-right: none; border-bottom: 1px solid var(--border); }
+  .grid-4 { grid-template-columns: repeat(2, 1fr); }
+}
+
+/* Elements Tree */
+.tree-group-hdr {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  padding: 6px 8px 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 12px;
+  user-select: none;
+  white-space: nowrap;
+}
+.tree-row:hover { background: var(--bg-2); }
+.tree-row.selected { background: var(--bg-active); outline: 1px solid rgba(56, 189, 248, 0.45); }
+.tree-toggle {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  font-size: 9px;
+  flex-shrink: 0;
+}
+.tree-toggle:hover { color: var(--text-0); }
+.tree-tag { color: var(--tag); font-weight: 600; }
+.tree-id { color: var(--text-2); font-size: 11px; }
+.tree-cls {
+  color: var(--attr);
+  font-size: 11px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.85;
+}
+.tree-txt { color: var(--str); font-size: 11px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.override-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  flex-shrink: 0;
+}
+
+/* Style Inspector */
+.prop-grid {
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  gap: 6px 8px;
+  align-items: center;
+}
+.prop-label { color: var(--text-1); font-size: 11.5px; }
+.color-field { display: flex; align-items: center; gap: 6px; }
+.color-field input[type="text"] { flex: 1; font-family: var(--mono); font-size: 11.5px; }
+.token-cloud { display: flex; flex-wrap: wrap; gap: 4px; }
+.token {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  color: var(--attr);
+}
+.source-links { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 11px;
+  font-weight: 500;
+}
+.source-link:hover { background: var(--bg-hover); border-color: var(--accent); }
+
+/* Tables */
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+td {
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(37, 44, 61, 0.6);
+  vertical-align: middle;
+}
+tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+/* Router Timeline */
+.address-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.address-bar input { flex: 1; font-family: var(--mono); }
+.history-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  margin-bottom: 4px;
+  background: var(--bg-2);
+}
+.history-item:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.history-item.current {
+  background: var(--bg-active);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+.history-idx {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-2);
+  min-width: 24px;
+}
+
+/* Transport Bar (Animations) */
+.transport {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.seg-group {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.seg-group button {
+  border: none;
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  padding: 4px 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.seg-group button:last-child { border-right: none; }
+.scrub-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 220px;
+}
+.scrub-wrap input[type="range"] { flex: 1; }
+
+.curve-svg {
+  width: 100%;
+  height: 110px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  display: block;
+}
+
+/* Charts */
+.toggle-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+.toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  font-size: 11.5px;
+  user-select: none;
+}
+.toggle-chip.overridden { border-color: var(--amber); background: rgba(251, 191, 36, 0.1); }
+.swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.chart-preview-svg {
+  width: 100%;
+  height: 130px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  display: block;
+  margin-bottom: 10px;
+}
+
+/* State & Actions */
+details.state-box {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  margin-bottom: 8px;
+}
+details.state-box summary {
+  cursor: pointer;
+  padding: 7px 10px;
+  font-weight: 600;
+  color: var(--text-0);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  list-style: none;
+}
+details.state-box summary::-webkit-details-marker { display: none; }
+details.state-box pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #cbd5e1;
+  overflow: auto;
+  max-height: 220px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.kind-badge {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  text-transform: uppercase;
+}
+.kind-router { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; }
+.kind-theme { background: rgba(192, 132, 252, 0.16); color: #e9d5ff; }
+.kind-action { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; }
+.dur-fast { color: var(--emerald); }
+.dur-mid { color: var(--amber); }
+.dur-slow { color: var(--rose); }
+
+/* KPI Cards */
+.kpi {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+.kpi-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-2);
+}
+.kpi-val {
+  font-family: var(--mono);
+  font-size: 22px;
+  font-weight: 700;
+  margin-top: 4px;
+  letter-spacing: -0.02em;
+}
+.perf-svg {
+  width: 100%;
+  height: 190px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  display: block;
+}
+
+.empty {
+  text-align: center;
+  color: var(--text-2);
+  padding: 28px 16px;
+  font-size: 12px;
+}
+.section-hdr {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-2);
+  margin: 12px 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.section-hdr:first-child { margin-top: 0; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="20" height="20" rx="5" fill="#0ea5e9" fill-opacity="0.18" stroke="#38bdf8" stroke-width="1.8"/>
+          <path d="M8 8.5L12 12L8 15.5M13 15.5H16.5" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Draki DevTools</span>
+        <span class="brand-sub" id="hdr-title">Connecting...</span>
+      </div>
+      <span class="pill" id="hdr-engine">ENGINE</span>
+      <span class="pill" id="hdr-ws-pill" title="Live connection status">
+        <span class="ws-dot" id="hdr-ws-dot"></span>
+        <span id="hdr-ws-text">Connecting</span>
+      </span>
+      <span class="pill route-pill" id="hdr-route" title="Current route (click to open Router tab)">/</span>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-theme-quick" title="Toggle app theme">Theme: dark</button>
+      <button id="btn-layout-quick" title="Toggle Layout Explain outlines in native app">Layout Outlines</button>
+    </div>
+  </header>
+
+  <!-- Tab Strip -->
+  <nav class="tabbar" role="tablist">
+    <button class="tab active" data-tab="elements">Elements <span class="tab-badge" id="badge-elements">0</span></button>
+    <button class="tab" data-tab="router">Router <span class="tab-badge" id="badge-router">0</span></button>
+    <button class="tab" data-tab="animations">Animations <span class="tab-badge" id="badge-animations">0</span></button>
+    <button class="tab" data-tab="charts">Charts <span class="tab-badge" id="badge-charts">0</span></button>
+    <button class="tab" data-tab="state">State &amp; Actions <span class="tab-badge" id="badge-actions">0</span></button>
+    <button class="tab" data-tab="perf">Performance <span class="tab-badge" id="badge-perf">0µs</span></button>
+  </nav>
+
+  <!-- Panels -->
+  <main class="workspace">
+    <!-- 1. Elements -->
+    <section class="panel active" id="panel-elements">
+      <div class="split">
+        <div class="pane pane-left">
+          <div class="pane-header">
+            <input type="search" id="el-search" placeholder="Filter by tag, component, class, id, file..." style="flex:1" />
+            <button class="sm" id="el-expand-all">Expand</button>
+            <button class="sm" id="el-collapse-all">Collapse</button>
+          </div>
+          <div class="scroll-tight" id="el-tree"></div>
+        </div>
+        <div class="pane pane-right">
+          <div class="pane-header">
+            <span class="pane-title">Styles &amp; Computed</span>
+            <div style="display:flex;gap:6px">
+              <button class="sm" id="btn-reset-node">Reset Node</button>
+              <button class="sm danger" id="btn-reset-all-styles">Reset All</button>
+            </div>
+          </div>
+          <div class="scroll" id="el-inspector"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Router -->
+    <section class="panel" id="panel-router">
+      <div class="address-bar">
+        <button id="btn-router-back" title="Back">←</button>
+        <button id="btn-router-forward" title="Forward">→</button>
+        <input type="text" id="router-url-input" placeholder="/path?query=1#hash" />
+        <button class="primary" id="btn-router-push">Push</button>
+        <button id="btn-router-replace">Replace</button>
+      </div>
+      <div class="scroll">
+        <div class="card" id="router-meta"></div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">History Stack Timeline</span>
+              <span class="dim mono" id="router-cursor-info">cursor 0 / 0</span>
+            </div>
+            <div id="router-history"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">Registered Routes</span>
+              <span class="dim" id="router-routes-count">0 routes</span>
+            </div>
+            <div id="router-routes"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Animations -->
+    <section class="panel" id="panel-animations">
+      <div class="transport">
+        <button class="primary" id="btn-anim-pause">Pause</button>
+        <div class="seg-group" id="anim-speed-group">
+          <button data-scale="0.1">0.1x</button>
+          <button data-scale="0.25">0.25x</button>
+          <button data-scale="0.5">0.5x</button>
+          <button data-scale="1">1x</button>
+          <button data-scale="2">2x</button>
+        </div>
+        <div class="scrub-wrap">
+          <button class="sm" id="btn-anim-live">Live</button>
+          <input type="range" id="anim-scrub-slider" min="0" max="5" step="0.01" value="0" />
+          <span class="mono" id="anim-scrub-readout" style="min-width:60px">LIVE</span>
+        </div>
+        <button id="btn-anim-replay">Replay All <span class="tab-badge" id="anim-epoch-badge">0</span></button>
+        <button class="danger" id="btn-anim-reset">Reset</button>
+      </div>
+      <div class="scroll" id="anim-content"></div>
+    </section>
+
+    <!-- 4. Charts -->
+    <section class="panel" id="panel-charts">
+      <div class="pane-header">
+        <span class="pane-title">Live &amp; Manifest Charts</span>
+        <button class="sm danger" id="btn-charts-reset-all">Reset All Overrides</button>
+      </div>
+      <div class="scroll" id="charts-content"></div>
+    </section>
+
+    <!-- 5. State & Actions -->
+    <section class="panel" id="panel-state">
+      <div class="pane-header">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="pane-title">Theme</span>
+          <div class="seg-group" id="theme-switcher">
+            <button data-theme="light">Light</button>
+            <button data-theme="dark">Dark</button>
+            <button data-theme="system">System</button>
+            <button data-theme="toggle">Toggle</button>
+          </div>
+          <span class="dim mono" id="theme-status-readout">mode: dark · pref: system</span>
+        </div>
+      </div>
+      <div class="split">
+        <div class="pane pane-left">
+          <div class="pane-header">
+            <span class="pane-title">Runtime State Debug</span>
+          </div>
+          <div class="scroll" id="state-panes"></div>
+        </div>
+        <div class="pane pane-right">
+          <div class="pane-header" style="flex-wrap:wrap">
+            <div class="seg-group" id="action-kind-filter">
+              <button class="active" data-kind="all">All</button>
+              <button data-kind="router">Router</button>
+              <button data-kind="theme">Theme</button>
+              <button data-kind="action">Action</button>
+            </div>
+            <input type="search" id="action-text-filter" placeholder="Filter actions..." style="flex:1;min-width:110px" />
+            <button class="sm danger" id="btn-clear-logs">Clear</button>
+          </div>
+          <div class="scroll-tight" id="action-timeline"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Performance -->
+    <section class="panel" id="panel-perf">
+      <div class="scroll">
+        <div class="grid-4" id="perf-kpis"></div>
+        <div class="card" style="margin-top:10px">
+          <div class="card-header">
+            <span class="card-title">Recent Action Durations (µs)</span>
+            <span class="dim mono" id="perf-chart-meta">0 samples</span>
+          </div>
+          <div id="perf-chart"></div>
+        </div>
+        <div class="card" id="perf-layout-card"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const state = {
+    snapshot: null,
+    activeTab: "elements",
+    ws: null,
+    wsConnected: false,
+    pollTimer: null,
+    reconnectDelay: 500,
+    collapsedNodes: new Set(),
+    elementSearch: "",
+    selectedNodeId: null,
+    lastInspectorNodeId: null,
+    lastInspectorOverrideJson: "",
+    actionKind: "all",
+    actionFilter: "",
+    routeParamsDraft: {},
+    hoverTimer: null,
+    lastHovered: null,
+    manifestCacheKey: "",
+    normalizedTree: [],
+    nodeMap: new Map(),
+  };
+
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtNum(n, digits = 2) {
+    if (typeof n !== "number" || !Number.isFinite(n)) return "—";
+    return Math.abs(n - Math.round(n)) < 1e-4 ? String(Math.round(n)) : n.toFixed(digits);
+  }
+
+  function fmtUs(us) {
+    if (typeof us !== "number" || !Number.isFinite(us)) return "0µs";
+    if (us >= 1000) return (us / 1000).toFixed(2) + "ms";
+    return Math.round(us) + "µs";
+  }
+
+  function durClass(us) {
+    if (us >= 16000) return "dur-slow";
+    if (us >= 4000) return "dur-mid";
+    return "dur-fast";
+  }
+
+  function formatSourceLinks(file, line, col, absFile) {
+    if (!file && !absFile) return "";
+    const displayFile = file || absFile;
+    const linkTarget = absFile || file;
+    const ln = line || 1;
+    const cl = col || 1;
+    const loc = `${displayFile}:${ln}${col ? ":" + col : ""}`;
+    const cleanPath = String(linkTarget).startsWith("/") ? linkTarget : "/" + linkTarget;
+    const vscodeHref = `vscode://file${encodeURI(cleanPath)}:${ln}:${cl}`;
+    const cursorHref = `cursor://file${encodeURI(cleanPath)}:${ln}:${cl}`;
+    return `
+      <div class="mono muted" style="font-size:11.5px;word-break:break-all">${esc(loc)}</div>
+      <div class="source-links">
+        <a class="source-link" href="${esc(vscodeHref)}">VS Code</a>
+        <a class="source-link" href="${esc(cursorHref)}">Cursor</a>
+      </div>`;
+  }
+
+  function colorHexOrDefault(val, fallback) {
+    if (typeof val !== "string") return fallback;
+    const m = val.trim().match(/^#?([0-9a-fA-F]{6})/);
+    return m ? "#" + m[1] : fallback;
+  }
+
+  // ---------- Networking (WebSocket + HTTP Fallback) ----------
+  function setWsStatus(mode, label) {
+    const dot = document.getElementById("hdr-ws-dot");
+    const txt = document.getElementById("hdr-ws-text");
+    dot.className = "ws-dot " + mode;
+    txt.textContent = label;
+  }
+
+  async function sendCommand(cmd) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      try {
+        state.ws.send(JSON.stringify(cmd));
+        return;
+      } catch (_) {}
+    }
+    try {
+      const res = await fetch("/api/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cmd),
+      });
+      if (res.ok) {
+        const snap = await res.json();
+        applySnapshot(snap);
+      }
+    } catch (_) {}
+  }
+
+  async function pollSnapshot() {
+    try {
+      const res = await fetch("/api/snapshot", { cache: "no-store" });
+      if (res.ok) {
+        const snap = await res.json();
+        if (!state.wsConnected) setWsStatus("polling", "HTTP Poll");
+        applySnapshot(snap);
+      }
+    } catch (_) {
+      if (!state.wsConnected) setWsStatus("offline", "Offline");
+    }
+  }
+
+  function startPolling() {
+    if (state.pollTimer) return;
+    pollSnapshot();
+    state.pollTimer = setInterval(pollSnapshot, 1500);
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function connectWs() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${location.host}/ws`;
+    try {
+      const ws = new WebSocket(wsUrl);
+      state.ws = ws;
+      ws.onopen = () => {
+        state.wsConnected = true;
+        state.reconnectDelay = 500;
+        stopPolling();
+        setWsStatus("connected", "Live WS");
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data && typeof data.engine === "string") {
+            applySnapshot(data);
+          }
+        } catch (_) {}
+      };
+      ws.onclose = () => {
+        state.wsConnected = false;
+        setWsStatus("polling", "Reconnecting...");
+        startPolling();
+        setTimeout(connectWs, state.reconnectDelay);
+        state.reconnectDelay = Math.min(state.reconnectDelay * 1.6, 5000);
+      };
+      ws.onerror = () => {
+        try { ws.close(); } catch (_) {}
+      };
+    } catch (_) {
+      startPolling();
+    }
+  }
+
+  // ---------- Manifest Normalization ----------
+  function normalizeNode(raw, pathId) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = String(raw.id ?? raw.node_id ?? raw.nodeId ?? pathId);
+    const tag = String(raw.tag ?? raw.kind ?? raw.name ?? "Node");
+    const comps = raw.components ?? raw.component_stack ?? raw.componentStack ?? raw.breadcrumbs ?? [];
+    const components = Array.isArray(comps) ? comps.map(String) : [];
+    const src = raw.source ?? raw.location ?? {};
+    const file = src.file ?? raw.file ?? null;
+    const absFile = src.absFile ?? src.abs_file ?? raw.absFile ?? null;
+    const line = src.line ?? raw.line ?? null;
+    const col = src.col ?? src.column ?? raw.col ?? raw.column ?? null;
+    const scope = raw.scope ?? null;
+    let className = raw.className ?? raw.class_name ?? raw.classes ?? "";
+    if (Array.isArray(className)) className = className.join(" ");
+    className = String(className || "");
+    const text = raw.text ?? raw.content ?? null;
+    const props = (raw.props && typeof raw.props === "object") ? raw.props
+      : (raw.computed && typeof raw.computed === "object") ? raw.computed
+      : (raw.styles && typeof raw.styles === "object") ? raw.styles : {};
+    const rawChildren = Array.isArray(raw.children) ? raw.children : [];
+    const children = [];
+    rawChildren.forEach((child, idx) => {
+      const inner = child && child.kind === "node" && child.node ? child.node : child;
+      const norm = normalizeNode(inner, `${id}.${idx}`);
+      if (norm) children.push(norm);
+    });
+    return { id, scope, tag, components, file, absFile, line, col, className, text, props, raw, children };
+  }
+
+  function rebuildManifestIndex(manifest) {
+    const key = JSON.stringify(manifest || {});
+    if (key === state.manifestCacheKey) return;
+    state.manifestCacheKey = key;
+    state.normalizedTree = [];
+    state.nodeMap = new Map();
+
+    const groups = [];
+    const m = manifest && typeof manifest === "object" ? manifest : {};
+
+    function addGroup(label, rootRaw, prefix) {
+      if (!rootRaw) return;
+      const arr = Array.isArray(rootRaw) ? rootRaw : [rootRaw];
+      const nodes = [];
+      arr.forEach((item, idx) => {
+        const n = normalizeNode(item, `${prefix}-${idx}`);
+        if (n) nodes.push(n);
+      });
+      if (nodes.length) groups.push({ label, nodes });
+    }
+
+    if (m.tree) addGroup("App Tree", m.tree, "tree");
+    if (m.elements) {
+      const arr = Array.isArray(m.elements) ? m.elements : [m.elements];
+      const scoped = new Map();
+      arr.forEach((item, idx) => {
+        const n = normalizeNode(item, `el-${idx}`);
+        if (!n) return;
+        const label = n.scope || "Elements";
+        if (!scoped.has(label)) scoped.set(label, []);
+        scoped.get(label).push(n);
+      });
+      scoped.forEach((nodes, label) => groups.push({ label, nodes }));
+    }
+    if (m.nodes) addGroup("Nodes", Array.isArray(m.nodes) ? m.nodes : Object.values(m.nodes), "node");
+    if (Array.isArray(m.layouts)) {
+      m.layouts.forEach((l, i) => addGroup(`Layout: ${l.name || l.route || l.id || i}`, l.tree || l.root || l.elements, `layout-${i}`));
+    }
+    if (Array.isArray(m.pages)) {
+      m.pages.forEach((p, i) => addGroup(`Page: ${p.route || p.pattern || p.path || p.file || i}`, p.tree || p.root || p.elements, `page-${i}`));
+    }
+    if (Array.isArray(m.slots)) {
+      m.slots.forEach((s, i) => addGroup(`Slot: ${s.name || s.id || i}`, s.tree || s.root || s.elements, `slot-${i}`));
+    }
+    if (Array.isArray(m.routes)) {
+      m.routes.forEach((r, i) => {
+        if (r && typeof r === "object" && (r.tree || r.root || r.elements)) {
+          addGroup(`Route: ${r.pattern || r.path || r.route || i}`, r.tree || r.root || r.elements, `route-${i}`);
+        }
+      });
+    }
+
+    function walk(node) {
+      state.nodeMap.set(node.id, node);
+      node.children.forEach(walk);
+    }
+    groups.forEach((g) => g.nodes.forEach(walk));
+    state.normalizedTree = groups;
+  }
+
+  function extractRoutes(manifest) {
+    const m = manifest && typeof manifest === "object" ? manifest : {};
+    const raw = Array.isArray(m.routes) ? m.routes : (Array.isArray(m.pages) ? m.pages : []);
+    return raw.map((item) => {
+      if (typeof item === "string") {
+        return { pattern: item, file: null, layouts: [], slots: [] };
+      }
+      const srcFile = typeof item.source === "string" ? item.source : (item.source?.file ?? null);
+      return {
+        pattern: String(item.pattern ?? item.path ?? item.route ?? "/"),
+        file: item.file ?? srcFile,
+        layouts: Array.isArray(item.layoutIds) ? item.layoutIds : (Array.isArray(item.layouts) ? item.layouts : []),
+        slots: Array.isArray(item.slots) ? item.slots : [],
+      };
+    });
+  }
+
+  function extractRouteParams(pattern) {
+    const params = [];
+    const re = /\[\[\.\.\.([^\]]+)\]\]|\[\.\.\.([^\]]+)\]|\[([^\]]+)\]|(?::([a-zA-Z0-9_]+))/g;
+    let m;
+    while ((m = re.exec(pattern)) !== null) {
+      params.push({ token: m[0], name: m[1] || m[2] || m[3] || m[4] });
+    }
+    return params;
+  }
+
+  function extractAnimations(manifest) {
+    const m = manifest && typeof manifest === "object" ? manifest : {};
+    const anim = m.animations && typeof m.animations === "object" ? m.animations : {};
+    const motion = [];
+    const lottie = [];
+    const css = [];
+
+    const rawMotion = m.motions ?? anim.motion ?? m.motion_nodes ?? m.motion ?? [];
+    if (Array.isArray(rawMotion)) rawMotion.forEach((x) => motion.push(x));
+
+    const rawLottie = m.lotties ?? anim.lottie ?? m.lottie_assets ?? m.lottie ?? [];
+    if (Array.isArray(rawLottie)) rawLottie.forEach((x) => lottie.push(x));
+    else if (rawLottie && typeof rawLottie === "object") {
+      Object.entries(rawLottie).forEach(([k, v]) => lottie.push({ id: k, ...v }));
+    }
+
+    const rawCss = m.cssAnimations ?? anim.css ?? m.css_animations ?? [];
+    if (Array.isArray(rawCss)) rawCss.forEach((x) => css.push(x));
+
+    // Also discover inline motion/css annotations on tree nodes if not already listed
+    if (motion.length === 0 || css.length === 0) {
+      state.nodeMap.forEach((node) => {
+        const ms = node.raw?.motion ?? node.props?.motion;
+        if (motion.length === 0 && ms && typeof ms === "object") {
+          motion.push({ node_id: node.id, tag: node.tag, file: node.file, absFile: node.absFile, line: node.line, ...ms });
+        }
+        const animProp = node.props?.animation ?? node.props?.animate;
+        if (css.length === 0 && typeof animProp === "string" && animProp !== "none") {
+          css.push({ node_id: node.id, tag: node.tag, kind: animProp, transition: node.props?.transition, file: node.file, absFile: node.absFile, line: node.line });
+        }
+      });
+    }
+    return { motion, lottie, css };
+  }
+
+  function computeStats(values) {
+    const nums = (Array.isArray(values) ? values : []).filter((v) => typeof v === "number" && Number.isFinite(v));
+    if (!nums.length) return { min: 0, max: 0, avg: 0, sum: 0 };
+    let min = nums[0], max = nums[0], sum = 0;
+    for (const v of nums) {
+      if (v < min) min = v;
+      if (v > max) max = v;
+      sum += v;
+    }
+    return { min, max, avg: sum / nums.length, sum };
+  }
+
+  function extractCharts(manifest, snap) {
+    const byId = new Map();
+    const m = manifest && typeof manifest === "object" ? manifest : {};
+    const manifestCharts = Array.isArray(m.charts) ? m.charts : [];
+    manifestCharts.forEach((c, idx) => {
+      const id = String(c.nodeId ?? c.chart_id ?? c.id ?? `chart-${idx}`);
+      const series = (Array.isArray(c.series) ? c.series : []).map((s, si) => {
+        const vals = Array.isArray(s.values) ? s.values : (Array.isArray(s.staticValues) ? s.staticValues : []);
+        const stats = computeStats(vals);
+        return {
+          label: String(s.label ?? `Series ${si + 1}`),
+          color: typeof s.color === "string" ? s.color : "#38bdf8",
+          values: vals,
+          min: s.min ?? stats.min,
+          max: s.max ?? stats.max,
+          avg: s.avg ?? stats.avg,
+          sum: s.sum ?? stats.sum,
+        };
+      });
+      byId.set(id, {
+        chart_id: id,
+        chart_type: String(c.chartType ?? c.chart_type ?? c.type ?? "line"),
+        labels: Array.isArray(c.labels) ? c.labels : [],
+        series,
+        smooth: c.smooth ?? true,
+        show_grid: c.showGrid ?? c.show_grid ?? true,
+        show_axes: c.showAxes ?? c.show_axes ?? true,
+        show_legend: c.showLegend ?? c.show_legend ?? (series.length > 1),
+        show_tooltip: c.showTooltip ?? c.show_tooltip ?? true,
+        animate: c.animate ?? true,
+        file: c.file ?? c.source?.file ?? null,
+        absFile: c.absFile ?? c.source?.absFile ?? null,
+        line: c.line ?? c.source?.line ?? null,
+        live: false,
+      });
+    });
+
+    const liveCharts = Array.isArray(snap?.live_charts) ? snap.live_charts : [];
+    liveCharts.forEach((lc) => {
+      const prev = byId.get(lc.chart_id);
+      byId.set(lc.chart_id, {
+        ...lc,
+        file: prev?.file ?? null,
+        absFile: prev?.absFile ?? null,
+        line: prev?.line ?? null,
+        live: true,
+      });
+    });
+    return Array.from(byId.values());
+  }
+
+  // ---------- Rendering ----------
+  function applySnapshot(snap) {
+    state.snapshot = snap;
+    if (snap.selected_node !== undefined && state.selectedNodeId === null && snap.selected_node) {
+      state.selectedNodeId = snap.selected_node;
+    }
+    rebuildManifestIndex(snap.manifest);
+    renderHeader(snap);
+    renderActiveTab(snap);
+  }
+
+  function renderHeader(snap) {
+    document.getElementById("hdr-title").textContent = snap.app_title || "Draki App";
+    const engEl = document.getElementById("hdr-engine");
+    const eng = (snap.engine || "unknown").toUpperCase();
+    engEl.textContent = eng;
+    engEl.className = "pill " + (eng.includes("GPUI") ? "engine-gpui" : "engine-iced");
+
+    document.getElementById("hdr-route").textContent = snap.router?.current_url || "/";
+    document.getElementById("btn-theme-quick").textContent = `Theme: ${snap.theme?.mode || "dark"}`;
+
+    const layBtn = document.getElementById("btn-layout-quick");
+    layBtn.classList.toggle("active", Boolean(snap.layout_explain));
+    layBtn.textContent = snap.layout_explain ? "Layout Outlines: ON" : "Layout Outlines";
+
+    // Tab badges
+    document.getElementById("badge-elements").textContent = String(state.nodeMap.size);
+    document.getElementById("badge-router").textContent = String(snap.router?.history?.length || 0);
+    const anims = extractAnimations(snap.manifest);
+    document.getElementById("badge-animations").textContent = String(anims.motion.length + anims.lottie.length + anims.css.length);
+    const charts = extractCharts(snap.manifest, snap);
+    document.getElementById("badge-charts").textContent = String(charts.length);
+    document.getElementById("badge-actions").textContent = String(snap.actions?.length || 0);
+    document.getElementById("badge-perf").textContent = fmtUs(snap.perf?.avg_us || 0);
+  }
+
+  function renderActiveTab(snap) {
+    if (!snap) return;
+    switch (state.activeTab) {
+      case "elements": renderElementsTab(snap); break;
+      case "router": renderRouterTab(snap); break;
+      case "animations": renderAnimationsTab(snap); break;
+      case "charts": renderChartsTab(snap); break;
+      case "state": renderStateTab(snap); break;
+      case "perf": renderPerfTab(snap); break;
+    }
+  }
+
+  // ----- Tab 1: Elements -----
+  function nodeMatchesFilter(node, q) {
+    if (!q) return true;
+    const hay = [node.tag, node.id, node.className, node.file, node.text, ...node.components]
+      .filter(Boolean).join(" ").toLowerCase();
+    if (hay.includes(q)) return true;
+    return node.children.some((c) => nodeMatchesFilter(c, q));
+  }
+
+  function renderElementsTab(snap) {
+    const treeEl = document.getElementById("el-tree");
+    const q = state.elementSearch.trim().toLowerCase();
+    const overrides = snap.style_overrides || {};
+    const selectedId = state.selectedNodeId || snap.selected_node;
+
+    if (!state.normalizedTree.length) {
+      treeEl.innerHTML = `<div class="empty">No element tree present in manifest.<br/><span class="dim">Provide <code>elements</code>, <code>tree</code>, or <code>pages</code> in the app DevTools manifest.</span></div>`;
+    } else {
+      let html = "";
+      function renderNode(node, depth) {
+        if (!nodeMatchesFilter(node, q)) return;
+        const hasKids = node.children.length > 0;
+        const collapsed = !q && state.collapsedNodes.has(node.id);
+        const isSel = selectedId === node.id;
+        const hasOv = Boolean(overrides[node.id]);
+        const compBadges = node.components.slice(-2).map((c) => `<span class="pill comp-pill">${esc(c)}</span>`).join("");
+        const clsPreview = node.className ? `<span class="tree-cls">.${esc(node.className)}</span>` : "";
+        const txtPreview = node.text ? `<span class="tree-txt">"${esc(node.text)}"</span>` : "";
+
+        html += `<div class="tree-row${isSel ? " selected" : ""}" data-node-id="${esc(node.id)}" style="padding-left:${6 + depth * 15}px">
+          <span class="tree-toggle" data-toggle-id="${esc(node.id)}">${hasKids ? (collapsed ? "▸" : "▾") : "·"}</span>
+          <span class="tree-tag">&lt;${esc(node.tag)}&gt;</span>
+          <span class="tree-id">#${esc(node.id)}</span>
+          ${compBadges}
+          ${clsPreview}
+          ${txtPreview}
+          ${hasOv ? `<span class="override-dot" title="Active style override"></span>` : ""}
+        </div>`;
+
+        if (hasKids && !collapsed) {
+          node.children.forEach((child) => renderNode(child, depth + 1));
+        }
+      }
+
+      state.normalizedTree.forEach((group) => {
+        html += `<div class="tree-group-hdr"><span>${esc(group.label)}</span></div>`;
+        group.nodes.forEach((n) => renderNode(n, 0));
+      });
+      treeEl.innerHTML = html || `<div class="empty">No elements match "${esc(state.elementSearch)}".</div>`;
+    }
+
+    renderElementInspector(snap, selectedId);
+  }
+
+  function renderElementInspector(snap, nodeId) {
+    const container = document.getElementById("el-inspector");
+    const node = nodeId ? state.nodeMap.get(nodeId) : null;
+    const overrides = snap.style_overrides || {};
+    const ov = nodeId ? (overrides[nodeId] || {}) : {};
+    const ovJson = JSON.stringify(ov);
+
+    if (!node && !nodeId) {
+      state.lastInspectorNodeId = null;
+      container.innerHTML = `<div class="empty">Select an element from the tree to inspect React breadcrumbs, source links, Tailwind classes, and apply live style overrides.</div>`;
+      return;
+    }
+
+    const active = document.activeElement;
+    const editingInInspector = active && container.contains(active) && (active.tagName === "INPUT");
+    if (state.lastInspectorNodeId === nodeId && state.lastInspectorOverrideJson === ovJson && editingInInspector) {
+      return;
+    }
+    state.lastInspectorNodeId = nodeId;
+    state.lastInspectorOverrideJson = ovJson;
+
+    const tag = node ? node.tag : "Node";
+    const comps = node ? node.components : [];
+    const tokens = node && node.className ? node.className.split(/\s+/).filter(Boolean) : [];
+    const propsEntries = node ? Object.entries(node.props || {}).filter(([, v]) => v !== null && v !== undefined && typeof v !== "object") : [];
+
+    container.innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title"><span class="pill tag-pill">&lt;${esc(tag)}&gt;</span> <span class="mono muted">#${esc(nodeId)}</span></span>
+        </div>
+        ${comps.length ? `<div style="margin-bottom:8px;display:flex;flex-wrap:wrap;gap:4px;align-items:center"><span class="dim" style="font-size:11px">Components:</span> ${comps.map((c) => `<span class="pill comp-pill">${esc(c)}</span>`).join(`<span class="dim">›</span>`)}</div>` : ""}
+        ${node && (node.file || node.absFile) ? formatSourceLinks(node.file, node.line, node.col, node.absFile) : `<div class="dim">No TSX source location recorded</div>`}
+      </div>
+
+      ${tokens.length ? `
+      <div class="card">
+        <div class="card-header"><span class="card-title">Tailwind Classes</span><span class="dim mono">${tokens.length}</span></div>
+        <div class="token-cloud">${tokens.map((t) => `<span class="token">${esc(t)}</span>`).join("")}</div>
+      </div>` : ""}
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Live Style Override</span>
+          ${Object.keys(ov).length ? `<span class="pill warn-pill">Active</span>` : `<span class="dim">Default</span>`}
+        </div>
+        <div class="prop-grid" id="style-override-form" data-node-id="${esc(nodeId)}">
+          <label class="prop-label">Background</label>
+          <div class="color-field">
+            <input type="color" data-color-for="bg" value="${esc(colorHexOrDefault(ov.bg, "#1e293b"))}" />
+            <input type="text" data-field="bg" placeholder="#rrggbb or #rrggbbaa" value="${esc(ov.bg ?? "")}" />
+          </div>
+
+          <label class="prop-label">Text Color</label>
+          <div class="color-field">
+            <input type="color" data-color-for="color" value="${esc(colorHexOrDefault(ov.color, "#f8fafc"))}" />
+            <input type="text" data-field="color" placeholder="#rrggbb" value="${esc(ov.color ?? "")}" />
+          </div>
+
+          <label class="prop-label">Border Color</label>
+          <div class="color-field">
+            <input type="color" data-color-for="border_color" value="${esc(colorHexOrDefault(ov.border_color, "#38bdf8"))}" />
+            <input type="text" data-field="border_color" placeholder="#rrggbb" value="${esc(ov.border_color ?? "")}" />
+          </div>
+
+          <label class="prop-label">Border Width</label>
+          <input type="number" min="0" step="0.5" data-num="border_width" placeholder="px" value="${ov.border_width ?? ""}" />
+
+          <label class="prop-label">Padding</label>
+          <input type="number" min="0" step="1" data-num="padding" placeholder="px" value="${ov.padding ?? ""}" />
+
+          <label class="prop-label">Radius</label>
+          <input type="number" min="0" step="1" data-num="radius" placeholder="px" value="${ov.radius ?? ""}" />
+
+          <label class="prop-label">Opacity</label>
+          <div style="display:flex;align-items:center;gap:8px">
+            <input type="range" min="0" max="1" step="0.05" data-range="opacity" value="${ov.opacity ?? 1}" style="flex:1" />
+            <span class="mono muted" id="ov-opacity-val" style="min-width:34px">${fmtNum(ov.opacity ?? 1, 2)}</span>
+          </div>
+
+          <label class="prop-label">Visibility</label>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" data-bool="hidden" ${ov.hidden ? "checked" : ""} />
+            <span>Hidden</span>
+          </label>
+        </div>
+      </div>
+
+      ${propsEntries.length ? `
+      <div class="card">
+        <div class="card-header"><span class="card-title">Static / Computed Props</span></div>
+        <table>
+          <thead><tr><th>Prop</th><th>Value</th></tr></thead>
+          <tbody>
+            ${propsEntries.map(([k, v]) => `<tr><td class="mono muted">${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`).join("")}
+          </tbody>
+        </table>
+      </div>` : ""}
+    `;
+  }
+
+  // ----- Tab 2: Router -----
+  function renderRouterTab(snap) {
+    const r = snap.router || {};
+    const urlInput = document.getElementById("router-url-input");
+    if (document.activeElement !== urlInput) {
+      urlInput.value = r.current_url || "/";
+    }
+    document.getElementById("btn-router-back").disabled = !r.can_go_back;
+    document.getElementById("btn-router-forward").disabled = !r.can_go_forward;
+
+    const queryEntries = Object.entries(r.query || {});
+    const layouts = r.active_layouts || [];
+    const slots = r.active_slots || [];
+
+    document.getElementById("router-meta").innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:${queryEntries.length ? "10px" : "0"}">
+        <div><span class="dim">Pathname: </span><span class="mono" style="color:var(--emerald)">${esc(r.pathname || "/")}</span></div>
+        <div><span class="dim">Matched: </span><span class="pill tag-pill">${esc(r.matched_route || "unmatched")}</span></div>
+        <div><span class="dim">Hash: </span><span class="mono muted">${r.hash ? "#" + esc(r.hash) : "none"}</span></div>
+        <div><span class="dim">Layouts: </span>${layouts.length ? layouts.map((l) => `<span class="pill comp-pill">${esc(l)}</span>`).join(" ") : `<span class="dim">none</span>`}</div>
+        <div><span class="dim">Parallel Slots: </span>${slots.length ? slots.map((s) => `<span class="pill">${esc(s)}</span>`).join(" ") : `<span class="dim">none</span>`}</div>
+      </div>
+      ${queryEntries.length ? `
+      <table>
+        <thead><tr><th>Query Param</th><th>Value</th></tr></thead>
+        <tbody>${queryEntries.map(([k, v]) => `<tr><td class="mono" style="color:var(--attr)">${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`).join("")}</tbody>
+      </table>` : ""}
+    `;
+
+    // History Timeline
+    const history = r.history || [];
+    document.getElementById("router-cursor-info").textContent = `cursor ${r.cursor ?? 0} / ${Math.max(history.length - 1, 0)}`;
+    document.getElementById("router-history").innerHTML = history.length
+      ? history.map((entry, idx) => `
+          <div class="history-item${idx === r.cursor ? " current" : ""}" data-jump-idx="${idx}">
+            <span class="history-idx">#${idx}</span>
+            <span class="mono" style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(entry)}</span>
+            ${idx === r.cursor ? `<span class="pill" style="border-color:var(--accent);color:var(--accent)">CURRENT</span>` : `<span class="dim" style="font-size:11px">Jump</span>`}
+          </div>`).join("")
+      : `<div class="empty">History stack is empty.</div>`;
+
+    // Registered Routes Table
+    const routes = extractRoutes(snap.manifest);
+    document.getElementById("router-routes-count").textContent = `${routes.length} routes`;
+    const routesBox = document.getElementById("router-routes");
+    if (document.activeElement && routesBox.contains(document.activeElement) && document.activeElement.tagName === "INPUT") {
+      return;
+    }
+    routesBox.innerHTML = routes.length
+      ? `<table>
+          <thead><tr><th>Pattern</th><th>Params</th><th style="width:82px"></th></tr></thead>
+          <tbody>
+            ${routes.map((rt, idx) => {
+              const params = extractRouteParams(rt.pattern);
+              const inputs = params.map((p) => {
+                const draftKey = `${rt.pattern}::${p.name}`;
+                const val = state.routeParamsDraft[draftKey] ?? "";
+                return `<input type="text" class="mono" style="width:92px;padding:2px 6px;margin-right:4px" data-route-param="${esc(draftKey)}" placeholder="${esc(p.name)}" value="${esc(val)}" />`;
+              }).join("");
+              return `<tr>
+                <td>
+                  <div class="mono" style="color:var(--tag)">${esc(rt.pattern)}</div>
+                  ${rt.file ? `<div class="dim mono" style="font-size:10.5px">${esc(rt.file)}</div>` : ""}
+                </td>
+                <td>${inputs || `<span class="dim">static</span>`}</td>
+                <td><button class="sm primary" data-nav-route="${idx}">Navigate</button></td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>`
+      : `<div class="empty">No registered routes in manifest.</div>`;
+  }
+
+  // ----- Tab 3: Animations -----
+  function renderEasingCurveSvg(curve, scrubFrac) {
+    const pts = Array.isArray(curve) && curve.length >= 2 ? curve : [0, 1];
+    let minY = 0, maxY = 1;
+    for (const y of pts) {
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const padY = Math.max(0.12, (maxY - minY) * 0.12);
+    const lo = minY - padY, hi = maxY + padY;
+    const W = 280, H = 110, padX = 14, topY = 10, botY = 96;
+    const mapX = (t) => padX + t * (W - padX * 2);
+    const mapY = (v) => botY - ((v - lo) / (hi - lo || 1)) * (botY - topY);
+
+    const d = pts.map((y, i) => {
+      const t = i / (pts.length - 1);
+      return `${i === 0 ? "M" : "L"}${mapX(t).toFixed(1)},${mapY(y).toFixed(1)}`;
+    }).join(" ");
+
+    const y0 = mapY(0).toFixed(1);
+    const y1 = mapY(1).toFixed(1);
+
+    let scrubMarker = "";
+    if (typeof scrubFrac === "number" && Number.isFinite(scrubFrac)) {
+      const cl = Math.max(0, Math.min(1, scrubFrac));
+      const idxF = cl * (pts.length - 1);
+      const i0 = Math.floor(idxF);
+      const i1 = Math.min(pts.length - 1, i0 + 1);
+      const val = pts[i0] + (pts[i1] - pts[i0]) * (idxF - i0);
+      const cx = mapX(cl).toFixed(1);
+      const cy = mapY(val).toFixed(1);
+      scrubMarker = `<line x1="${cx}" y1="${topY}" x2="${cx}" y2="${botY}" stroke="#fbbf24" stroke-dasharray="3 2" stroke-width="1"/>
+        <circle cx="${cx}" cy="${cy}" r="4" fill="#fbbf24" stroke="#0d1016" stroke-width="1.5"/>`;
+    }
+
+    return `<svg class="curve-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <line x1="${padX}" y1="${y0}" x2="${W - padX}" y2="${y0}" stroke="#252c3d" stroke-width="1"/>
+      <line x1="${padX}" y1="${y1}" x2="${W - padX}" y2="${y1}" stroke="#252c3d" stroke-dasharray="3 3" stroke-width="1"/>
+      <path d="${d}" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      ${scrubMarker}
+    </svg>`;
+  }
+
+  function formatPose(pose) {
+    if (!pose || typeof pose !== "object") return "—";
+    const parts = [];
+    if (pose.x !== undefined) parts.push(`x:${fmtNum(pose.x)}`);
+    if (pose.y !== undefined) parts.push(`y:${fmtNum(pose.y)}`);
+    if (pose.scale !== undefined) parts.push(`s:${fmtNum(pose.scale)}`);
+    if (pose.opacity !== undefined) parts.push(`o:${fmtNum(pose.opacity)}`);
+    return parts.join(" ") || "—";
+  }
+
+  function renderAnimationsTab(snap) {
+    const ad = snap.anim_debug || { paused: false, time_scale: 1, scrub_secs: null, replay_epoch: 0 };
+    const pauseBtn = document.getElementById("btn-anim-pause");
+    pauseBtn.textContent = ad.paused ? "▶ Play" : "⏸ Pause";
+    pauseBtn.classList.toggle("active", Boolean(ad.paused));
+
+    document.querySelectorAll("#anim-speed-group button").forEach((btn) => {
+      const s = Number(btn.dataset.scale);
+      btn.classList.toggle("active", Math.abs(s - ad.time_scale) < 0.01);
+    });
+
+    const isScrub = ad.scrub_secs !== null && ad.scrub_secs !== undefined;
+    const liveBtn = document.getElementById("btn-anim-live");
+    liveBtn.classList.toggle("active", !isScrub);
+    liveBtn.textContent = isScrub ? "Scrubbing" : "Live";
+
+    const slider = document.getElementById("anim-scrub-slider");
+    if (document.activeElement !== slider && isScrub) {
+      slider.value = String(ad.scrub_secs);
+    }
+    document.getElementById("anim-scrub-readout").textContent = isScrub ? `${Number(ad.scrub_secs).toFixed(2)}s` : `${Number(ad.time_scale || 1).toFixed(2)}x`;
+    document.getElementById("anim-epoch-badge").textContent = String(ad.replay_epoch || 0);
+
+    const { motion, lottie, css } = extractAnimations(snap.manifest);
+    const content = document.getElementById("anim-content");
+
+    let html = "";
+    html += `<div class="section-hdr">Motion Nodes <span class="tab-badge">${motion.length}</span></div>`;
+    if (motion.length) {
+      html += `<div class="grid-2">` + motion.map((m, i) => {
+        const dur = Number(m.duration ?? 0.35);
+        const delay = Number(m.delay ?? 0);
+        const scrubFrac = isScrub && dur > 0 ? Math.max(0, Math.min(1, (ad.scrub_secs - delay) / dur)) : null;
+        const mFile = m.file ?? m.source?.file ?? null;
+        const mAbs = m.absFile ?? m.source?.absFile ?? null;
+        const mLine = m.line ?? m.source?.line ?? null;
+        const mCol = m.col ?? m.source?.col ?? null;
+        const repType = m.repeatType || m.repeat_type || "loop";
+        return `<div class="card">
+          <div class="card-header">
+            <span class="card-title"><span class="pill tag-pill">&lt;${esc(m.tag || "Motion")}&gt;</span> <span class="mono muted">#${esc(m.nodeId || m.node_id || m.id || i)}</span></span>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <span class="pill mono">${fmtNum(dur)}s</span>
+              ${delay ? `<span class="pill mono">delay ${fmtNum(delay)}s</span>` : ""}
+              ${m.repeat ? `<span class="pill mono">repeat ${esc(m.repeat)} (${esc(repType)})</span>` : ""}
+            </div>
+          </div>
+          ${renderEasingCurveSvg(m.curve, scrubFrac)}
+          <table style="margin-top:8px">
+            <thead><tr><th>Initial</th><th>Animate</th><th>Hover</th><th>Tap</th></tr></thead>
+            <tbody>
+              <tr>
+                <td class="mono">${esc(formatPose(m.initial))}</td>
+                <td class="mono" style="color:var(--accent)">${esc(formatPose(m.animate))}</td>
+                <td class="mono muted">${esc(formatPose(m.whileHover || m.while_hover || m.hover))}</td>
+                <td class="mono muted">${esc(formatPose(m.whileTap || m.while_tap || m.tap))}</td>
+              </tr>
+            </tbody>
+          </table>
+          ${(mFile || mAbs) ? `<div style="margin-top:6px">${formatSourceLinks(mFile, mLine, mCol, mAbs)}</div>` : ""}
+        </div>`;
+      }).join("") + `</div>`;
+    } else {
+      html += `<div class="card"><div class="empty">No Motion nodes discovered in manifest. Global transport controls still steer the runtime <code>AnimClock</code>.</div></div>`;
+    }
+
+    html += `<div class="section-hdr">Lottie Assets <span class="tab-badge">${lottie.length}</span></div>`;
+    if (lottie.length) {
+      html += `<div class="grid-3">` + lottie.map((l, i) => {
+        const frames = l.totalFrames ?? l.frame_count ?? l.frames_count ?? (Array.isArray(l.timeline) ? l.timeline.length : (Array.isArray(l.frames) ? l.frames.length : 0));
+        const fps = Number(l.fps || 60);
+        const dur = fps > 0 && frames > 0 ? (frames / fps).toFixed(2) + "s" : "—";
+        const shapes = l.shapeCount ?? l.shape_count ?? l.shapes_count ?? (Array.isArray(l.shapes) ? l.shapes.length : "—");
+        const ops = l.opCount ?? l.op_count ?? l.ops_count ?? (Array.isArray(l.ops) ? l.ops.length : "—");
+        return `<div class="card">
+          <div class="card-header">
+            <span class="card-title mono">${esc(l.assetId || l.id || l.asset_id || `lottie-${i}`)}</span>
+            <span class="pill mono">${esc(l.width ?? "?")}×${esc(l.height ?? "?")}</span>
+          </div>
+          <div class="prop-grid">
+            <span class="prop-label">Frame Rate</span><span class="mono">${esc(fps)} fps</span>
+            <span class="prop-label">Frames / Dur</span><span class="mono">${esc(frames)} (${esc(dur)})</span>
+            <span class="prop-label">Shapes / Ops</span><span class="mono">${esc(shapes)} shapes · ${esc(ops)} ops</span>
+          </div>
+        </div>`;
+      }).join("") + `</div>`;
+    } else {
+      html += `<div class="card"><div class="empty">No Lottie assets in manifest.</div></div>`;
+    }
+
+    html += `<div class="section-hdr">CSS Animations <span class="tab-badge">${css.length}</span></div>`;
+    if (css.length) {
+      html += `<div class="card"><table>
+        <thead><tr><th>Node</th><th>Animation</th><th>Transition / Easing</th><th>Source</th></tr></thead>
+        <tbody>
+          ${css.map((c, i) => {
+            const cFile = c.file ?? c.source?.file ?? null;
+            const cLine = c.line ?? c.source?.line ?? 1;
+            const kind = c.animate || c.kind || c.animation || c.name || "transition";
+            const trans = [c.transition, c.durationMs ? `${c.durationMs}ms` : null, c.easing].filter(Boolean).join(" · ");
+            return `<tr>
+              <td class="mono"><span class="tree-tag">&lt;${esc(c.tag || "Box")}&gt;</span> <span class="dim">#${esc(c.nodeId || c.node_id || c.id || i)}</span></td>
+              <td><span class="pill comp-pill">${esc(kind)}</span></td>
+              <td class="mono muted">${esc(trans || "—")}</td>
+              <td class="mono dim">${esc(cFile ? `${cFile}:${cLine}` : "—")}</td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table></div>`;
+    } else {
+      html += `<div class="card"><div class="empty">No CSS animations in manifest.</div></div>`;
+    }
+
+    content.innerHTML = html;
+  }
+
+  // ----- Tab 4: Charts -----
+  function renderChartPreviewSvg(chart, effSmooth, effGrid) {
+    const W = 420, H = 130, padL = 16, padR = 16, padT = 14, padB = 18;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const series = chart.series || [];
+    const allVals = series.flatMap((s) => s.values || []).filter((v) => Number.isFinite(v));
+    if (!allVals.length) {
+      return `<svg class="chart-preview-svg" viewBox="0 0 ${W} ${H}"><text x="${W/2}" y="${H/2}" fill="#6b7694" font-size="12" text-anchor="middle">No numeric data points</text></svg>`;
+    }
+
+    const gridLines = effGrid ? [0, 0.25, 0.5, 0.75, 1].map((f) => {
+      const y = (padT + f * plotH).toFixed(1);
+      return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#202739" stroke-width="1"/>`;
+    }).join("") : "";
+
+    if (chart.chart_type === "donut") {
+      const vals = series[0]?.values || allVals;
+      const total = vals.reduce((a, b) => a + Math.max(0, b), 0) || 1;
+      const palette = ["#38bdf8", "#818cf8", "#34d399", "#fbbf24", "#fb7185", "#c084fc"];
+      const cx = W / 2, cy = H / 2, r = 44;
+      const circ = 2 * Math.PI * r;
+      let acc = 0;
+      const rings = vals.map((v, idx) => {
+        const frac = Math.max(0, v) / total;
+        const dash = frac * circ;
+        const offset = -acc * circ;
+        acc += frac;
+        return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${series[idx]?.color || palette[idx % palette.length]}" stroke-width="16" stroke-dasharray="${dash.toFixed(1)} ${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>`;
+      }).join("");
+      return `<svg class="chart-preview-svg" viewBox="0 0 ${W} ${H}">${rings}</svg>`;
+    }
+
+    const minV = Math.min(0, ...allVals);
+    const maxV = Math.max(...allVals);
+    const span = (maxV - minV) || 1;
+    const mapY = (v) => padT + plotH - ((v - minV) / span) * plotH;
+
+    if (chart.chart_type === "bar") {
+      const maxLen = Math.max(...series.map((s) => (s.values || []).length), 1);
+      const groupW = plotW / maxLen;
+      const barW = Math.max(3, (groupW * 0.76) / Math.max(series.length, 1));
+      let bars = "";
+      series.forEach((s, si) => {
+        (s.values || []).forEach((v, i) => {
+          const x = padL + i * groupW + groupW * 0.12 + si * barW;
+          const y = mapY(v);
+          const h = Math.max(2, padT + plotH - y);
+          bars += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(barW - 1).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${esc(s.color || "#38bdf8")}" opacity="0.88"/>`;
+        });
+      });
+      return `<svg class="chart-preview-svg" viewBox="0 0 ${W} ${H}">${gridLines}${bars}</svg>`;
+    }
+
+    let paths = "";
+    series.forEach((s) => {
+      const vals = s.values || [];
+      if (!vals.length) return;
+      const pts = vals.map((v, i) => [
+        padL + (vals.length === 1 ? plotW / 2 : (i / (vals.length - 1)) * plotW),
+        mapY(v),
+      ]);
+      let d = "";
+      if (effSmooth && pts.length > 2) {
+        d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const p0 = pts[i], p1 = pts[i + 1];
+          const mx = ((p0[0] + p1[0]) / 2).toFixed(1);
+          d += ` C${mx},${p0[1].toFixed(1)} ${mx},${p1[1].toFixed(1)} ${p1[0].toFixed(1)},${p1[1].toFixed(1)}`;
+        }
+      } else {
+        d = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+      }
+      const color = esc(s.color || "#38bdf8");
+      if (chart.chart_type === "area") {
+        const last = pts[pts.length - 1], first = pts[0];
+        const areaD = `${d} L${last[0].toFixed(1)},${(padT + plotH).toFixed(1)} L${first[0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+        paths += `<path d="${areaD}" fill="${color}" fill-opacity="0.18"/>`;
+      }
+      paths += `<path d="${d}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    });
+
+    return `<svg class="chart-preview-svg" viewBox="0 0 ${W} ${H}">${gridLines}${paths}</svg>`;
+  }
+
+  function renderChartsTab(snap) {
+    const charts = extractCharts(snap.manifest, snap);
+    const overrides = snap.chart_overrides || {};
+    const container = document.getElementById("charts-content");
+
+    if (!charts.length) {
+      container.innerHTML = `<div class="empty">No charts reported yet.<br/><span class="dim">Charts declared in the manifest or reported via <code>report_live_chart()</code> will appear here with live overrides.</span></div>`;
+      return;
+    }
+
+    const flagKeys = [
+      ["show_grid", "Grid"],
+      ["show_axes", "Axes"],
+      ["show_legend", "Legend"],
+      ["show_tooltip", "Tooltip"],
+      ["smooth", "Smooth"],
+      ["animate", "Animate"],
+    ];
+
+    container.innerHTML = `<div class="grid-2">` + charts.map((c) => {
+      const ov = overrides[c.chart_id] || {};
+      const eff = (key) => ov[key] !== undefined && ov[key] !== null ? Boolean(ov[key]) : Boolean(c[key]);
+      const hasOv = Object.keys(ov).length > 0;
+      const toggles = flagKeys.map(([key, label]) => {
+        const overridden = ov[key] !== undefined && ov[key] !== null;
+        return `<label class="toggle-chip${overridden ? " overridden" : ""}">
+          <input type="checkbox" data-chart-id="${esc(c.chart_id)}" data-chart-flag="${key}" ${eff(key) ? "checked" : ""} />
+          <span>${label}</span>
+        </label>`;
+      }).join("");
+
+      const rows = (c.series || []).map((s) => `<tr>
+        <td><span style="display:inline-flex;align-items:center;gap:6px"><span class="swatch" style="background:${esc(s.color || "#38bdf8")}"></span>${esc(s.label)}</span></td>
+        <td class="mono">${(s.values || []).length}</td>
+        <td class="mono">${fmtNum(s.min)}</td>
+        <td class="mono">${fmtNum(s.max)}</td>
+        <td class="mono">${fmtNum(s.avg)}</td>
+        <td class="mono">${fmtNum(s.sum)}</td>
+      </tr>`).join("");
+
+      return `<div class="card">
+        <div class="card-header">
+          <span class="card-title">
+            <span class="mono">${esc(c.chart_id)}</span>
+            <span class="pill tag-pill">${esc(c.chart_type)}</span>
+            ${c.live ? `<span class="pill" style="color:var(--emerald);border-color:rgba(52,211,153,0.35)">LIVE</span>` : `<span class="pill">MANIFEST</span>`}
+          </span>
+          <button class="sm${hasOv ? " danger" : ""}" data-chart-reset="${esc(c.chart_id)}">Reset</button>
+        </div>
+        <div class="toggle-bar">${toggles}</div>
+        ${renderChartPreviewSvg(c, eff("smooth"), eff("show_grid"))}
+        <table>
+          <thead><tr><th>Series</th><th>Count</th><th>Min</th><th>Max</th><th>Avg</th><th>Sum</th></tr></thead>
+          <tbody>${rows || `<tr><td colspan="6" class="dim">No series</td></tr>`}</tbody>
+        </table>
+      </div>`;
+    }).join("") + `</div>`;
+  }
+
+  // ----- Tab 5: State & Actions -----
+  function renderStateTab(snap) {
+    const mode = snap.theme?.mode || "dark";
+    const pref = snap.theme?.preference || "system";
+    document.getElementById("theme-status-readout").textContent = `mode: ${mode} · pref: ${pref}`;
+    document.querySelectorAll("#theme-switcher button").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.theme === pref);
+    });
+
+    const panes = [
+      ["PageState", snap.page_state_debug],
+      ["LayoutStates", snap.layouts_state_debug],
+      ["ParallelSlotStates", snap.slots_state_debug],
+    ];
+    document.getElementById("state-panes").innerHTML = panes.map(([title, raw]) => `
+      <details class="state-box" open>
+        <summary>
+          <span>${title}</span>
+          <span class="dim mono">${raw ? raw.length + " chars" : "empty"}</span>
+        </summary>
+        <pre>${esc(raw || "(empty)")}</pre>
+      </details>
+    `).join("");
+
+    const q = state.actionFilter.trim().toLowerCase();
+    const actions = (snap.actions || []).slice().reverse().filter((a) => {
+      if (state.actionKind !== "all" && a.kind !== state.actionKind) return false;
+      if (!q) return true;
+      return `${a.label} ${a.kind} ${a.route_before} ${a.route_after}`.toLowerCase().includes(q);
+    });
+
+    const timeline = document.getElementById("action-timeline");
+    if (!actions.length) {
+      timeline.innerHTML = `<div class="empty">No matching actions recorded.</div>`;
+      return;
+    }
+
+    timeline.innerHTML = `<table>
+      <thead><tr><th>#</th><th>Kind</th><th>Action</th><th>Route Transition</th><th>Duration</th></tr></thead>
+      <tbody>
+        ${actions.map((a) => {
+          const changed = a.route_before !== a.route_after;
+          const kindCls = a.kind === "router" ? "kind-router" : (a.kind === "theme" ? "kind-theme" : "kind-action");
+          return `<tr>
+            <td class="mono dim">${a.seq}</td>
+            <td><span class="kind-badge ${kindCls}">${esc(a.kind)}</span></td>
+            <td class="mono">${esc(a.label)}</td>
+            <td class="mono" style="font-size:11px;color:${changed ? "var(--emerald)" : "var(--text-2)"}">${esc(a.route_before)} → ${esc(a.route_after)}</td>
+            <td class="mono ${durClass(a.duration_us)}">${fmtUs(a.duration_us)}</td>
+          </tr>`;
+        }).join("")}
+      </tbody>
+    </table>`;
+  }
+
+  // ----- Tab 6: Performance -----
+  function renderPerfTab(snap) {
+    const p = snap.perf || { total_actions: 0, avg_us: 0, p95_us: 0, max_us: 0, recent_us: [] };
+    document.getElementById("perf-kpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Total Actions</div><div class="kpi-val">${p.total_actions}</div></div>
+      <div class="kpi"><div class="kpi-label">Avg Duration</div><div class="kpi-val ${durClass(p.avg_us)}">${fmtUs(p.avg_us)}</div></div>
+      <div class="kpi"><div class="kpi-label">P95 Duration</div><div class="kpi-val ${durClass(p.p95_us)}">${fmtUs(p.p95_us)}</div></div>
+      <div class="kpi"><div class="kpi-label">Max Duration</div><div class="kpi-val ${durClass(p.max_us)}">${fmtUs(p.max_us)}</div></div>
+    `;
+
+    const samples = p.recent_us || [];
+    document.getElementById("perf-chart-meta").textContent = `${samples.length} recent samples`;
+    const chartBox = document.getElementById("perf-chart");
+    if (!samples.length) {
+      chartBox.innerHTML = `<div class="empty">Interact with the app to record action timing bars.</div>`;
+    } else {
+      const W = 720, H = 190, padL = 42, padR = 12, padT = 14, padB = 22;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const maxVal = Math.max(100, ...samples);
+      const step = plotW / samples.length;
+      const barW = Math.max(3, step * 0.72);
+      const bars = samples.map((v, i) => {
+        const h = Math.max(2, (v / maxVal) * plotH);
+        const x = padL + i * step + (step - barW) / 2;
+        const y = padT + plotH - h;
+        const fill = v >= 16000 ? "#fb7185" : (v >= 4000 ? "#fbbf24" : "#38bdf8");
+        return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${fill}"><title>#${i + 1}: ${v}µs</title></rect>`;
+      }).join("");
+      const budgetLine = maxVal >= 12000 ? (() => {
+        const by = padT + plotH - Math.min(1, 16667 / maxVal) * plotH;
+        return `<line x1="${padL}" y1="${by.toFixed(1)}" x2="${W - padR}" y2="${by.toFixed(1)}" stroke="#fb7185" stroke-dasharray="4 3" stroke-width="1"/>
+          <text x="${W - padR - 4}" y="${(by - 4).toFixed(1)}" fill="#fb7185" font-size="10" text-anchor="end">16.6ms (60fps)</text>`;
+      })() : "";
+
+      chartBox.innerHTML = `<svg class="perf-svg" viewBox="0 0 ${W} ${H}">
+        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#252c3d"/>
+        <text x="${padL - 6}" y="${padT + 8}" fill="#6b7694" font-size="10" text-anchor="end">${fmtUs(maxVal)}</text>
+        <text x="${padL - 6}" y="${padT + plotH}" fill="#6b7694" font-size="10" text-anchor="end">0</text>
+        ${budgetLine}
+        ${bars}
+      </svg>`;
+    }
+
+    const ovCount = Object.keys(snap.style_overrides || {}).length;
+    document.getElementById("perf-layout-card").innerHTML = `
+      <div class="card-header">
+        <span class="card-title">Layout Diagnostics</span>
+        <button class="${snap.layout_explain ? "active" : ""}" id="btn-perf-layout-toggle">
+          ${snap.layout_explain ? "Disable Layout Explain" : "Enable Layout Explain"}
+        </button>
+      </div>
+      <div class="muted">Draws live layout bounding boxes and node identifiers in the native viewport. Active live style overrides: <span class="mono">${ovCount}</span>.</div>
+    `;
+  }
+
+  // ---------- Event Wiring ----------
+  document.querySelectorAll(".tab").forEach((tabBtn) => {
+    tabBtn.addEventListener("click", () => {
+      state.activeTab = tabBtn.dataset.tab;
+      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === tabBtn));
+      document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${state.activeTab}`));
+      renderActiveTab(state.snapshot);
+    });
+  });
+
+  document.getElementById("hdr-route").addEventListener("click", () => {
+    document.querySelector('.tab[data-tab="router"]').click();
+  });
+
+  document.getElementById("btn-theme-quick").addEventListener("click", () => {
+    sendCommand({ type: "theme_set", mode: "toggle" });
+  });
+
+  document.getElementById("btn-layout-quick").addEventListener("click", () => {
+    sendCommand({ type: "toggle_layout_explain", enabled: !state.snapshot?.layout_explain });
+  });
+
+  // Elements interactions
+  document.getElementById("el-search").addEventListener("input", (e) => {
+    state.elementSearch = e.target.value;
+    if (state.snapshot) renderElementsTab(state.snapshot);
+  });
+
+  document.getElementById("el-expand-all").addEventListener("click", () => {
+    state.collapsedNodes.clear();
+    if (state.snapshot) renderElementsTab(state.snapshot);
+  });
+
+  document.getElementById("el-collapse-all").addEventListener("click", () => {
+    state.nodeMap.forEach((n) => { if (n.children.length) state.collapsedNodes.add(n.id); });
+    if (state.snapshot) renderElementsTab(state.snapshot);
+  });
+
+  const treeEl = document.getElementById("el-tree");
+  treeEl.addEventListener("click", (e) => {
+    const toggle = e.target.closest("[data-toggle-id]");
+    if (toggle) {
+      const tid = toggle.dataset.toggleId;
+      if (state.collapsedNodes.has(tid)) state.collapsedNodes.delete(tid);
+      else state.collapsedNodes.add(tid);
+      if (state.snapshot) renderElementsTab(state.snapshot);
+      return;
+    }
+    const row = e.target.closest("[data-node-id]");
+    if (row) {
+      state.selectedNodeId = row.dataset.nodeId;
+      sendCommand({ type: "select_element", node_id: state.selectedNodeId });
+      if (state.snapshot) renderElementsTab(state.snapshot);
+    }
+  });
+
+  treeEl.addEventListener("mouseover", (e) => {
+    const row = e.target.closest("[data-node-id]");
+    const nid = row ? row.dataset.nodeId : null;
+    if (nid === state.lastHovered) return;
+    state.lastHovered = nid;
+    clearTimeout(state.hoverTimer);
+    state.hoverTimer = setTimeout(() => {
+      sendCommand({ type: "hover_element", node_id: nid });
+    }, 40);
+  });
+
+  treeEl.addEventListener("mouseleave", () => {
+    if (state.lastHovered !== null) {
+      state.lastHovered = null;
+      clearTimeout(state.hoverTimer);
+      sendCommand({ type: "hover_element", node_id: null });
+    }
+  });
+
+  document.getElementById("btn-reset-node").addEventListener("click", () => {
+    if (state.selectedNodeId) {
+      sendCommand({ type: "clear_style_override", node_id: state.selectedNodeId });
+    }
+  });
+
+  document.getElementById("btn-reset-all-styles").addEventListener("click", () => {
+    sendCommand({ type: "clear_style_override", node_id: null });
+  });
+
+  document.getElementById("el-inspector").addEventListener("input", (e) => {
+    const form = e.target.closest("#style-override-form");
+    if (!form) return;
+    const nodeId = form.dataset.nodeId;
+    const t = e.target;
+    const patch = {};
+
+    if (t.dataset.colorFor) {
+      const field = t.dataset.colorFor;
+      const textInput = form.querySelector(`input[data-field="${field}"]`);
+      if (textInput) textInput.value = t.value;
+      patch[field] = t.value;
+    } else if (t.dataset.field) {
+      patch[t.dataset.field] = t.value;
+    } else if (t.dataset.num) {
+      if (t.value === "") return;
+      const v = Number(t.value);
+      if (Number.isFinite(v)) patch[t.dataset.num] = v;
+    } else if (t.dataset.range) {
+      const v = Number(t.value);
+      const readout = document.getElementById("ov-opacity-val");
+      if (readout) readout.textContent = fmtNum(v, 2);
+      patch[t.dataset.range] = v;
+    } else if (t.dataset.bool) {
+      patch[t.dataset.bool] = t.checked;
+    }
+    if (Object.keys(patch).length) {
+      sendCommand({ type: "set_style_override", node_id: nodeId, patch });
+    }
+  });
+
+  // Router interactions
+  document.getElementById("btn-router-back").addEventListener("click", () => sendCommand({ type: "router_back" }));
+  document.getElementById("btn-router-forward").addEventListener("click", () => sendCommand({ type: "router_forward" }));
+  document.getElementById("btn-router-push").addEventListener("click", () => {
+    const url = document.getElementById("router-url-input").value.trim() || "/";
+    sendCommand({ type: "router_push", url });
+  });
+  document.getElementById("btn-router-replace").addEventListener("click", () => {
+    const url = document.getElementById("router-url-input").value.trim() || "/";
+    sendCommand({ type: "router_replace", url });
+  });
+  document.getElementById("router-url-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") document.getElementById("btn-router-push").click();
+  });
+
+  document.getElementById("router-history").addEventListener("click", (e) => {
+    const item = e.target.closest("[data-jump-idx]");
+    if (item) sendCommand({ type: "router_jump", index: Number(item.dataset.jumpIdx) });
+  });
+
+  const routerRoutesEl = document.getElementById("router-routes");
+  routerRoutesEl.addEventListener("input", (e) => {
+    if (e.target.dataset.routeParam) {
+      state.routeParamsDraft[e.target.dataset.routeParam] = e.target.value;
+    }
+  });
+  routerRoutesEl.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-nav-route]");
+    if (!btn || !state.snapshot) return;
+    const routes = extractRoutes(state.snapshot.manifest);
+    const rt = routes[Number(btn.dataset.navRoute)];
+    if (!rt) return;
+    let url = rt.pattern;
+    for (const p of extractRouteParams(rt.pattern)) {
+      const val = (state.routeParamsDraft[`${rt.pattern}::${p.name}`] || "").trim() || "1";
+      url = url.replace(p.token, encodeURIComponent(val));
+    }
+    sendCommand({ type: "router_push", url });
+  });
+
+  // Animation transport interactions
+  document.getElementById("btn-anim-pause").addEventListener("click", () => {
+    sendCommand({ type: "anim_set_paused", paused: !state.snapshot?.anim_debug?.paused });
+  });
+  document.getElementById("anim-speed-group").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-scale]");
+    if (btn) sendCommand({ type: "anim_set_time_scale", scale: Number(btn.dataset.scale) });
+  });
+  document.getElementById("btn-anim-live").addEventListener("click", () => {
+    const isScrub = state.snapshot?.anim_debug?.scrub_secs !== null && state.snapshot?.anim_debug?.scrub_secs !== undefined;
+    if (isScrub) {
+      sendCommand({ type: "anim_set_scrub", secs: null });
+    } else {
+      const v = Number(document.getElementById("anim-scrub-slider").value) || 0;
+      sendCommand({ type: "anim_set_scrub", secs: v });
+    }
+  });
+  document.getElementById("anim-scrub-slider").addEventListener("input", (e) => {
+    const v = Number(e.target.value);
+    document.getElementById("anim-scrub-readout").textContent = `${v.toFixed(2)}s`;
+    sendCommand({ type: "anim_set_scrub", secs: v });
+  });
+  document.getElementById("btn-anim-replay").addEventListener("click", () => sendCommand({ type: "anim_replay" }));
+  document.getElementById("btn-anim-reset").addEventListener("click", () => sendCommand({ type: "anim_reset" }));
+
+  // Charts interactions
+  document.getElementById("btn-charts-reset-all").addEventListener("click", () => {
+    sendCommand({ type: "chart_clear_override", chart_id: null });
+  });
+  document.getElementById("charts-content").addEventListener("change", (e) => {
+    const cb = e.target;
+    if (cb.dataset.chartId && cb.dataset.chartFlag) {
+      sendCommand({
+        type: "chart_set_override",
+        chart_id: cb.dataset.chartId,
+        patch: { [cb.dataset.chartFlag]: cb.checked },
+      });
+    }
+  });
+  document.getElementById("charts-content").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-chart-reset]");
+    if (btn) sendCommand({ type: "chart_clear_override", chart_id: btn.dataset.chartReset });
+  });
+
+  // State & Actions interactions
+  document.getElementById("theme-switcher").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-theme]");
+    if (btn) sendCommand({ type: "theme_set", mode: btn.dataset.theme });
+  });
+  document.getElementById("action-kind-filter").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-kind]");
+    if (!btn) return;
+    state.actionKind = btn.dataset.kind;
+    document.querySelectorAll("#action-kind-filter button").forEach((b) => b.classList.toggle("active", b === btn));
+    if (state.snapshot) renderStateTab(state.snapshot);
+  });
+  document.getElementById("action-text-filter").addEventListener("input", (e) => {
+    state.actionFilter = e.target.value;
+    if (state.snapshot) renderStateTab(state.snapshot);
+  });
+  document.getElementById("btn-clear-logs").addEventListener("click", () => sendCommand({ type: "clear_logs" }));
+
+  // Performance interactions
+  document.getElementById("perf-layout-card").addEventListener("click", (e) => {
+    if (e.target.closest("#btn-perf-layout-toggle")) {
+      sendCommand({ type: "toggle_layout_explain", enabled: !state.snapshot?.layout_explain });
+    }
+  });
+
+  // Boot
+  pollSnapshot();
+  connectWs();
+})();
+</script>
+</body>
+</html>

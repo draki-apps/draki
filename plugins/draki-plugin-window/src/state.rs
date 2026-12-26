@@ -1,0 +1,356 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::WindowError;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Platform-native window backdrop vibrancy/blur material.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VibrancyEffect {
+    #[default]
+    None,
+    HudWindow,
+    Sidebar,
+    Mica,
+    Acrylic,
+    Blur,
+}
+
+/// Serializable window geometry, chrome flags, and vibrancy settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowState {
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default = "default_decorations")]
+    pub decorations: bool,
+    #[serde(default)]
+    pub vibrancy: VibrancyEffect,
+}
+
+fn default_decorations() -> bool {
+    true
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            width: 1280.0,
+            height: 820.0,
+            x: None,
+            y: None,
+            maximized: false,
+            always_on_top: false,
+            decorations: true,
+            vibrancy: VibrancyEffect::None,
+        }
+    }
+}
+
+impl WindowState {
+    pub fn with_size(mut self, width: f32, height: f32) -> Self {
+        self.width = width;
+        self.height = height;
+        self
+    }
+
+    pub fn with_position(mut self, x: f32, y: f32) -> Self {
+        self.x = Some(x);
+        self.y = Some(y);
+        self
+    }
+
+    pub fn with_maximized(mut self, maximized: bool) -> Self {
+        self.maximized = maximized;
+        self
+    }
+
+    pub fn with_always_on_top(mut self, always_on_top: bool) -> Self {
+        self.always_on_top = always_on_top;
+        self
+    }
+
+    pub fn with_decorations(mut self, decorations: bool) -> Self {
+        self.decorations = decorations;
+        self
+    }
+
+    pub fn with_vibrancy(mut self, vibrancy: VibrancyEffect) -> Self {
+        self.vibrancy = vibrancy;
+        self
+    }
+
+    /// Validates that dimensions are finite and strictly positive, and coordinates are complete and finite.
+    pub fn validate(&self) -> Result<(), WindowError> {
+        validate_dimensions(self.width, self.height)?;
+        match (self.x, self.y) {
+            (Some(x), Some(y)) => validate_position(x, y),
+            (None, None) => Ok(()),
+            (Some(_), None) | (None, Some(_)) => Err(WindowError::IncompletePosition),
+        }
+    }
+}
+
+pub(crate) fn validate_dimensions(width: f32, height: f32) -> Result<(), WindowError> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err(WindowError::InvalidDimensions { width, height });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_position(x: f32, y: f32) -> Result<(), WindowError> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(WindowError::InvalidPosition { x, y });
+    }
+    Ok(())
+}
+
+/// Persistence backend for storing and restoring [`WindowState`].
+pub trait WindowStateStore: Send + Sync {
+    fn load(&self) -> Result<Option<WindowState>, WindowError>;
+    fn save(&self, state: &WindowState) -> Result<(), WindowError>;
+}
+
+impl<S: WindowStateStore + ?Sized> WindowStateStore for Arc<S> {
+    fn load(&self) -> Result<Option<WindowState>, WindowError> {
+        (**self).load()
+    }
+
+    fn save(&self, state: &WindowState) -> Result<(), WindowError> {
+        (**self).save(state)
+    }
+}
+
+/// JSON file-backed [`WindowStateStore`] using atomic temp-file write + rename.
+#[derive(Debug, Clone)]
+pub struct FileWindowStateStore {
+    path: PathBuf,
+}
+
+impl FileWindowStateStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Resolves a per-application window state file under the OS user state/data directory.
+    pub fn for_app(app_id: &str) -> Result<Self, WindowError> {
+        let trimmed = app_id.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || trimmed.contains('\0')
+        {
+            return Err(WindowError::InvalidAppId {
+                app_id: app_id.to_string(),
+            });
+        }
+        let base_dir = resolve_user_state_dir()?;
+        Ok(Self::new(base_dir.join(trimmed).join("window-state.json")))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn resolve_user_state_dir() -> Result<PathBuf, WindowError> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library").join("Application Support"))
+            .ok_or(WindowError::StateDirUnavailable)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .ok_or(WindowError::StateDirUnavailable)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg));
+        }
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".local").join("state"))
+            .ok_or(WindowError::StateDirUnavailable)
+    }
+}
+
+impl WindowStateStore for FileWindowStateStore {
+    fn load(&self) -> Result<Option<WindowState>, WindowError> {
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(WindowError::Io {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+        };
+        let state: WindowState = serde_json::from_str(&raw)?;
+        state.validate()?;
+        Ok(Some(state))
+    }
+
+    fn save(&self, state: &WindowState) -> Result<(), WindowError> {
+        state.validate()?;
+        let payload = serde_json::to_vec_pretty(state)?;
+
+        let parent = match self.path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent).map_err(|source| WindowError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("window-state.json");
+        let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
+
+        let cleanup = scopeguard::guard(tmp_path.clone(), |orphan| {
+            let _ = fs::remove_file(orphan);
+        });
+
+        {
+            let mut tmp_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|source| WindowError::Io {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+            tmp_file
+                .write_all(&payload)
+                .and_then(|()| tmp_file.sync_all())
+                .map_err(|source| WindowError::Io {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+        }
+
+        // Same-directory rename replaces the target atomically on POSIX and Windows.
+        fs::rename(&tmp_path, &self.path).map_err(|source| WindowError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+
+        // Rename succeeded; defuse orphan cleanup so we do not attempt to unlink tmp_path.
+        let _ = scopeguard::ScopeGuard::into_inner(cleanup);
+        Ok(())
+    }
+}
+
+/// Thread-safe in-memory [`WindowStateStore`] suitable for tests and ephemeral hosts.
+#[derive(Debug, Default)]
+pub struct InMemoryWindowStateStore {
+    state: Mutex<Option<WindowState>>,
+}
+
+impl InMemoryWindowStateStore {
+    pub fn new(initial: Option<WindowState>) -> Result<Self, WindowError> {
+        if let Some(ref state) = initial {
+            state.validate()?;
+        }
+        Ok(Self {
+            state: Mutex::new(initial),
+        })
+    }
+}
+
+impl WindowStateStore for InMemoryWindowStateStore {
+    fn load(&self) -> Result<Option<WindowState>, WindowError> {
+        let snapshot = {
+            let guard = self
+                .state
+                .lock()
+                .expect("in-memory window state store mutex poisoned");
+            guard.clone()
+        };
+        if let Some(ref state) = snapshot {
+            state.validate()?;
+        }
+        Ok(snapshot)
+    }
+
+    fn save(&self, state: &WindowState) -> Result<(), WindowError> {
+        state.validate()?;
+        let mut guard = self
+            .state
+            .lock()
+            .expect("in-memory window state store mutex poisoned");
+        *guard = Some(state.clone());
+        Ok(())
+    }
+}
+
+/// Shared handle allowing the host loop to update the live [`WindowState`] persisted on shutdown.
+#[derive(Debug, Clone)]
+pub struct WindowStateTracker {
+    state: Arc<Mutex<WindowState>>,
+}
+
+impl WindowStateTracker {
+    pub(crate) fn new(initial: WindowState) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(initial)),
+        }
+    }
+
+    pub fn snapshot(&self) -> WindowState {
+        let guard = self
+            .state
+            .lock()
+            .expect("window state tracker mutex poisoned");
+        guard.clone()
+    }
+
+    pub fn replace(&self, next: WindowState) -> Result<(), WindowError> {
+        next.validate()?;
+        let mut guard = self
+            .state
+            .lock()
+            .expect("window state tracker mutex poisoned");
+        *guard = next;
+        Ok(())
+    }
+
+    pub fn update<F>(&self, mutate: F) -> Result<(), WindowError>
+    where
+        F: FnOnce(&mut WindowState),
+    {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("window state tracker mutex poisoned");
+        let mut candidate = guard.clone();
+        mutate(&mut candidate);
+        candidate.validate()?;
+        *guard = candidate;
+        Ok(())
+    }
+}

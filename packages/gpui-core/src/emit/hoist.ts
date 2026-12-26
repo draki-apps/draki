@@ -1,0 +1,122 @@
+import type { IrExpr, IrNode } from "@draki/core";
+import { exprUsesLoopIndex, exprUsesLoopItem, exprUsesOpVar } from "./expr.ts";
+
+export interface HoistedBinding {
+  name: string;
+  init: string;
+}
+
+type HoistableExpr = Extract<IrExpr, { kind: "method_call" | "op_call" }>;
+
+function hoistKey(expr: HoistableExpr): string {
+  return JSON.stringify(expr);
+}
+
+/**
+ * CSE hoisting pool: repeated non-loop `method_call` and `draki_ops` (`op_call`)
+ * expressions within a single view function are emitted once as `let __draki_cN = ...;`.
+ */
+export class ViewHoistPool {
+  private readonly eligibleKeys: Set<string>;
+  private readonly keyToVar = new Map<string, string>();
+  public readonly bindings: HoistedBinding[] = [];
+
+  constructor(eligibleKeys: Set<string>) {
+    this.eligibleKeys = eligibleKeys;
+  }
+
+  public isEligible(expr: HoistableExpr): boolean {
+    if (exprUsesLoopItem(expr) || exprUsesLoopIndex(expr) || exprUsesOpVar(expr)) {
+      return false;
+    }
+    return this.eligibleKeys.has(hoistKey(expr));
+  }
+
+  public intern(expr: HoistableExpr, buildInit: () => string): string {
+    const key = hoistKey(expr);
+    const existing = this.keyToVar.get(key);
+    if (existing) return existing;
+    const init = buildInit();
+    const name = `__draki_c${this.bindings.length}`;
+    this.bindings.push({ name, init });
+    this.keyToVar.set(key, name);
+    return name;
+  }
+
+  public isHoistedIdent(code: string): boolean {
+    return /^__draki_c\d+$/.test(code);
+  }
+
+  public emitLetStatements(indent: string): string[] {
+    return this.bindings.map((b) => `${indent}let ${b.name} = ${b.init};`);
+  }
+}
+
+export function createViewHoistPool(root: IrNode): ViewHoistPool {
+  const counts = new Map<string, number>();
+
+  function visitExpr(expr: IrExpr): void {
+    switch (expr.kind) {
+      case "method_call":
+      case "op_call":
+        for (const a of expr.args) visitExpr(a);
+        if (!exprUsesLoopItem(expr) && !exprUsesLoopIndex(expr) && !exprUsesOpVar(expr)) {
+          const key = hoistKey(expr);
+          counts.set(key, (counts.get(key) ?? 0) + 1);
+        }
+        break;
+      case "op_lambda":
+        visitExpr(expr.body);
+        break;
+      default:
+        break;
+    }
+  }
+
+  function visitNode(n: IrNode): void {
+    for (const val of Object.values(n.props)) {
+      if (val.kind === "expr") {
+        visitExpr(val.expr);
+      } else if (val.kind === "node") {
+        visitNode(val.node);
+      } else if (val.kind === "contract_action") {
+        if (val.args) {
+          for (const a of val.args) visitExpr(a);
+        }
+      } else if (val.kind === "combined_action") {
+        for (const act of val.actions) {
+          if (act.kind === "contract_action" && act.args) {
+            for (const a of act.args) visitExpr(a);
+          }
+        }
+      } else if (val.kind === "table_spec") {
+        for (const col of val.columns) {
+          if (col.header_node) visitNode(col.header_node);
+          if (col.cell) visitNode(col.cell);
+          if (col.static_cells) {
+            for (const c of col.static_cells) visitNode(c);
+          }
+        }
+      } else if (val.kind === "pane_grid_spec") {
+        for (const pane of val.panes) visitNode(pane.body);
+      }
+    }
+    if (n.data_styles) {
+      for (const rule of n.data_styles) {
+        if (rule.cond.kind === "expr") visitExpr(rule.cond.expr);
+      }
+    }
+    for (const child of n.children) {
+      if (child.kind === "expr") visitExpr(child.expr);
+      else if (child.kind === "node") visitNode(child.node);
+    }
+  }
+
+  visitNode(root);
+
+  const eligible = new Set<string>();
+  for (const [key, count] of counts.entries()) {
+    if (count >= 2) eligible.add(key);
+  }
+  return new ViewHoistPool(eligible);
+}

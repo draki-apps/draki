@@ -1,9 +1,31 @@
-//! Target-agnostic, zero-dependency core runtime primitives shared across all Draki targets.
+//! Target-agnostic core runtime primitives shared across all Draki engines (Iced, GPUI, WASM).
 
+pub mod anim_debug;
+pub mod chart_debug;
 pub mod clock;
+pub mod lifecycle;
+pub mod plugin;
 pub mod router;
+pub mod target;
 pub mod theme;
 
+pub use anim_debug::{
+    AnimDebugSnapshot, anim_debug_snapshot, anim_replay_epoch, anim_scrub_secs, anim_time_scale,
+    is_anim_paused, reset_anim_debug, set_anim_paused, set_anim_scrub_secs, set_anim_time_scale,
+    trigger_anim_replay,
+};
+pub use chart_debug::{
+    ChartOverride, LiveChartSeries, LiveChartSnapshot, all_chart_overrides, clear_chart_override,
+    clear_live_charts, get_chart_override, live_charts, report_live_chart, set_chart_override,
+};
 pub use clock::AnimClock;
-pub use router::{Location, RouteEvent, Router, RouterMessage, DrakiRoute};
+pub use lifecycle::{AppHandle, AppLifecycle, DEFAULT_COMMAND_CAPACITY, HostWindowConfig};
+pub use plugin::{
+    AppCommand, BootContext, DrakiPlugin, DummySystemEventListener, PluginBundleMetadata,
+    PluginError, PluginEvent, SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef,
+};
+pub use router::{DrakiRoute, Location, RouteEvent, Router, RouterMessage};
+pub use target::{
+    ALL_TARGETS, BundleFormat, DESKTOP_TARGETS, EngineCapabilities, EngineKind, TargetPlatform,
+};
 pub use theme::{ThemeContext, ThemeMessage, ThemeMode, ThemePreference};

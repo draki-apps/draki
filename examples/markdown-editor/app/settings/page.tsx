@@ -34,24 +34,24 @@ import {
   UiSwitch,
 } from "@draki/ui";
 import {
-  FiCode,
-  FiMonitor,
-  FiMoon,
-  FiRefreshCw,
-  FiSliders,
-  FiSun,
-  FiType,
-} from "react-icons/fi";
-import { inter, mono, serif } from "@/app/fonts";
+  PiArrowCounterClockwise,
+  PiCode,
+  PiMonitor,
+  PiMoon,
+  PiSlidersHorizontal,
+  PiSun,
+  PiTextAa,
+} from "react-icons/pi";
+import { geist, geistMono, serif } from "@/app/fonts";
 import { actions, model } from "./.draki/page.gen";
 
 const checkSuccessLottie = localLottie("../../assets/check-success.json");
 const pulseLoaderLottie = localLottie("../../assets/pulse-loader.json");
 
 const FONT_FAMILIES = [
-  "Inter",
+  "Geist",
   "Playfair Display",
-  "JetBrains Mono",
+  "Geist Mono",
 ] as const;
 
 const HIGHLIGHT_THEMES = [
@@ -76,11 +76,11 @@ impl DocumentBuffer {
 }`;
 
 const THEME_OPTION_BTN_CLS =
-  "data-[active]:bg-zinc-900 data-[active]:hover:bg-zinc-800 data-[active]:border-zinc-900 dark:data-[active]:bg-zinc-100 dark:data-[active]:hover:bg-zinc-200 dark:data-[active]:border-zinc-100";
+  "rounded-full data-[active]:bg-[#006cec] data-[active]:hover:bg-[#005cd4] data-[active]:border-[#006cec] dark:data-[active]:bg-[#1e89fd] dark:data-[active]:hover:bg-[#419cff] dark:data-[active]:border-[#1e89fd]";
 const THEME_OPTION_ICON_CLS =
-  "size-3.5 text-zinc-700 dark:text-zinc-300 data-[active]:text-zinc-50 dark:data-[active]:text-zinc-900";
+  "size-3.5 text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#fbfcfd]";
 const THEME_OPTION_TEXT_CLS =
-  "text-xs font-medium text-zinc-800 dark:text-zinc-200 data-[active]:text-zinc-50 dark:data-[active]:text-zinc-900";
+  "text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5] data-[active]:text-[#fbfcfd]";
 
 export default function SettingsPage() {
   useWindowTitle("DrakiMark · Settings");
@@ -105,8 +105,8 @@ export default function SettingsPage() {
                 <BreadcrumbItem current>Settings</BreadcrumbItem>
               </Breadcrumb>
               <Text
-                font={inter}
-                class="text-2xl font-bold text-zinc-950 dark:text-zinc-50"
+                font={geist}
+                class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
               >
                 Studio Configuration
               </Text>
@@ -119,11 +119,12 @@ export default function SettingsPage() {
               <Button
                 variant="outline"
                 size="sm"
+                className="rounded-full"
                 onClick={actions.resetDefaults()}
               >
                 <Row class="gap-1.5 items-center">
-                  <FiRefreshCw className="size-3.5 text-zinc-700 dark:text-zinc-300" />
-                  <Text class="text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                  <PiArrowCounterClockwise className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />
+                  <Text font={geist} class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]">
                     Reset Defaults
                   </Text>
                 </Row>
@@ -157,11 +158,12 @@ export default function SettingsPage() {
                   onClick={theme.set("light")}
                 >
                   <Row class="gap-1.5 items-center">
-                    <FiSun
+                    <PiSun
                       data-active={theme.isLight}
                       className={THEME_OPTION_ICON_CLS}
                     />
                     <Text
+                      font={geist}
                       data-active={theme.isLight}
                       class={THEME_OPTION_TEXT_CLS}
                     >
@@ -178,11 +180,12 @@ export default function SettingsPage() {
                   onClick={theme.set("dark")}
                 >
                   <Row class="gap-1.5 items-center">
-                    <FiMoon
+                    <PiMoon
                       data-active={theme.isDark}
                       className={THEME_OPTION_ICON_CLS}
                     />
                     <Text
+                      font={geist}
                       data-active={theme.isDark}
                       class={THEME_OPTION_TEXT_CLS}
                     >
@@ -199,11 +202,12 @@ export default function SettingsPage() {
                   onClick={theme.set("system")}
                 >
                   <Row class="gap-1.5 items-center">
-                    <FiMonitor
+                    <PiMonitor
                       data-active={theme.isSystem}
                       className={THEME_OPTION_ICON_CLS}
                     />
                     <Text
+                      font={geist}
                       data-active={theme.isSystem}
                       class={THEME_OPTION_TEXT_CLS}
                     >
@@ -215,8 +219,8 @@ export default function SettingsPage() {
                 <Spacer />
 
                 <Text
-                  font={mono}
-                  class="text-xs text-zinc-500 dark:text-zinc-400"
+                  font={geistMono}
+                  class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                 >
                   theme.current = {theme.current}
                 </Text>
@@ -230,7 +234,7 @@ export default function SettingsPage() {
               <Row class="w-full items-center">
                 <Column class="gap-1">
                   <Row class="gap-2 items-center">
-                    <FiType className="size-4 text-indigo-600 dark:text-indigo-400" />
+                    <PiTextAa className="size-4 text-[#005cd4] dark:text-[#66b1ff]" />
                     <CardTitle>Typography &amp; Fonts (Fontsource)</CardTitle>
                   </Row>
                   <CardDescription>
@@ -291,14 +295,14 @@ export default function SettingsPage() {
                   <Container class="w-full p-3 rounded-lg bg-zinc-50 border border-zinc-200 dark:bg-zinc-950 dark:border-zinc-800">
                     <Column class="w-full gap-1">
                       <Text
-                        font={inter}
-                        class="text-xs font-semibold text-indigo-600 dark:text-indigo-400"
+                        font={geist}
+                        class="text-xs font-semibold text-[#005cd4] dark:text-[#66b1ff]"
                       >
-                        Inter · UI Sans
+                        Geist · UI Sans
                       </Text>
                       <Text
-                        font={inter}
-                        class="text-sm text-zinc-800 dark:text-zinc-200"
+                        font={geist}
+                        class="text-sm text-[#0d0e10] dark:text-[#f2f3f5]"
                       >
                         Zero-copy Markdown editing with crisp native UI
                         legibility.
@@ -326,14 +330,14 @@ export default function SettingsPage() {
                   <Container class="w-full p-3 rounded-lg bg-zinc-50 border border-zinc-200 dark:bg-zinc-950 dark:border-zinc-800">
                     <Column class="w-full gap-1">
                       <Text
-                        font={mono}
-                        class="text-xs font-bold text-emerald-700 dark:text-emerald-400"
+                        font={geistMono}
+                        class="text-xs font-bold text-[#27a453] dark:text-[#45b164]"
                       >
-                        JetBrains Mono · Code Buffer
+                        Geist Mono · Code Buffer
                       </Text>
                       <Text
-                        font={mono}
-                        class="text-xs text-zinc-800 dark:text-zinc-200"
+                        font={geistMono}
+                        class="text-xs text-[#0d0e10] dark:text-[#f2f3f5]"
                       >
                         fn parse(md: &amp;str) -&gt; Vec&lt;Item&gt;
                       </Text>
@@ -350,7 +354,7 @@ export default function SettingsPage() {
               <Row class="w-full items-center">
                 <Column class="gap-1">
                   <Row class="gap-2 items-center">
-                    <FiCode className="size-4 text-emerald-600 dark:text-emerald-400" />
+                    <PiCode className="size-4 text-[#27a453] dark:text-[#45b164]" />
                     <CardTitle>
                       Native Syntax Highlighting (Syntect TextMate)
                     </CardTitle>
@@ -382,6 +386,7 @@ export default function SettingsPage() {
                 <Button
                   variant="default"
                   size="sm"
+                  className="rounded-full bg-[#006cec] hover:bg-[#005cd4] dark:bg-[#1e89fd] text-[#fbfcfd]"
                   onClick={actions.syncHighlightTheme()}
                 >
                   Sync to Editor
@@ -393,18 +398,18 @@ export default function SettingsPage() {
                   <Label>Live Interactive Rust Preview (document_buffer.rs)</Label>
                   <Spacer />
                   <Text
-                    font={mono}
-                    class="text-xs text-zinc-500 dark:text-zinc-400"
+                    font={geistMono}
+                    class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                   >
                     syntect · {model.hl_theme}
                   </Text>
                 </Row>
-                <Container class="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+                <Container class="w-full rounded-xl border border-[#151618]/8 dark:border-white/9 overflow-hidden">
                   <TextEditor
                     initialValue={SAMPLE_CODE}
                     highlight="rs"
                     highlightTheme={model.hl_theme}
-                    font={mono}
+                    font={geistMono}
                     size={13}
                     height={150}
                     padding={12}
@@ -420,7 +425,7 @@ export default function SettingsPage() {
               <Row class="w-full items-center">
                 <Column class="gap-1">
                   <Row class="gap-2 items-center">
-                    <FiSliders className="size-4 text-blue-600 dark:text-blue-400" />
+                    <PiSlidersHorizontal className="size-4 text-[#005cd4] dark:text-[#66b1ff]" />
                     <CardTitle>Editor Behavior</CardTitle>
                   </Row>
                   <CardDescription>
@@ -546,8 +551,8 @@ export default function SettingsPage() {
                         check-success.json
                       </Text>
                       <Text
-                        font={mono}
-                        class="text-xs text-zinc-500 dark:text-zinc-400"
+                        font={geistMono}
+                        class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                       >
                         Scale easing + Trim Paths stroke draw + halo pulse
                       </Text>
@@ -555,7 +560,7 @@ export default function SettingsPage() {
                   </Row>
                 </Container>
 
-                <Container class="w-full p-4 rounded-lg bg-zinc-50 border border-zinc-200 dark:bg-zinc-950 dark:border-zinc-800">
+                <Container class="w-full p-4 rounded-xl bg-[#f5f6f8] border border-[#151618]/7 dark:bg-[#191a1d] dark:border-white/8">
                   <Row class="gap-4 items-center">
                     <Lottie
                       src={pulseLoaderLottie}
@@ -566,12 +571,12 @@ export default function SettingsPage() {
                       playing={lottiePlaying}
                     />
                     <Column class="gap-1">
-                      <Text class="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      <Text class="text-sm font-semibold text-[#0d0e10] dark:text-[#f2f3f5]">
                         pulse-loader.json
                       </Text>
                       <Text
-                        font={mono}
-                        class="text-xs text-zinc-500 dark:text-zinc-400"
+                        font={geistMono}
+                        class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                       >
                         Rotating orbit arc + animated Trim Paths + pulse dot
                       </Text>

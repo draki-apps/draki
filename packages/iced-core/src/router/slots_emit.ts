@@ -1,5 +1,6 @@
 import type { AppIrTree, ParallelSlotEntry } from "@draki/core";
 import {
+  emitPluginDispatchUpdateArm,
   emitSegmentMatchCondition,
   formatDynamicStatePattern,
   formatUpdateCallArgs,
@@ -73,6 +74,8 @@ export function emitParallelSlotCode(
       variants.push(`    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`);
       keyArms.push(`            Self::${page.variantName}(_) => ${JSON.stringify(page.variantName)}.to_string(),`);
       if (unit.hasMsg) {
+        const pluginArm = emitPluginDispatchUpdateArm(page.appMsgVariant, unit);
+        if (pluginArm) col.updateArms.push(pluginArm);
         const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
         col.updateArms.push(
           [
@@ -103,6 +106,8 @@ export function emitParallelSlotCode(
         )}, ${bindings}),`,
       );
       if (unit.hasMsg) {
+        const pluginArm = emitPluginDispatchUpdateArm(page.appMsgVariant, unit);
+        if (pluginArm) col.updateArms.push(pluginArm);
         const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
         const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
         col.updateArms.push(

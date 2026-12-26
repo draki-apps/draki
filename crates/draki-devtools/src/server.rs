@@ -1,0 +1,724 @@
+//! Pure `std::net::TcpListener` HTTP/1.1 + RFC 6455 WebSocket server with RAII cleanup.
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::hub::DevToolsHub;
+use crate::protocol::DevToolsCommand;
+use crate::ws::{self, WsFrame};
+
+const UI_HTML: &str = include_str!("ui.html");
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const IO_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Local HTTP + WebSocket DevTools server. Dropping shuts down the listener and joins threads.
+pub struct DevToolsServer {
+    port: u16,
+    hub: Arc<DevToolsHub>,
+    shutdown: Arc<AtomicBool>,
+    listener_thread: Option<JoinHandle<()>>,
+}
+
+impl DevToolsServer {
+    pub fn start(port: u16, hub: Arc<DevToolsHub>) -> io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let actual_port = listener.local_addr()?.port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let thread_shutdown = Arc::clone(&shutdown);
+        let thread_hub = Arc::clone(&hub);
+        let listener_thread = thread::Builder::new()
+            .name(format!("draki-devtools-{actual_port}"))
+            .spawn(move || accept_loop(listener, actual_port, thread_hub, thread_shutdown))?;
+
+        Ok(Self {
+            port: actual_port,
+            hub,
+            shutdown,
+            listener_thread: Some(listener_thread),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn hub(&self) -> &Arc<DevToolsHub> {
+        &self.hub
+    }
+}
+
+impl Drop for DevToolsServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.hub.close_subscribers();
+        // Wake blocking `accept()` on the listener thread.
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        if let Some(handle) = self.listener_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    port: u16,
+    hub: Arc<DevToolsHub>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+
+    for incoming in listener.incoming() {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        workers.retain(|handle| !handle.is_finished());
+
+        let stream = match incoming {
+            Ok(s) => s,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let conn_hub = Arc::clone(&hub);
+        let conn_shutdown = Arc::clone(&shutdown);
+        if let Ok(handle) = thread::Builder::new()
+            .name("draki-devtools-conn".to_string())
+            .spawn(move || handle_connection(stream, port, conn_hub, conn_shutdown))
+        {
+            workers.push(handle);
+        }
+    }
+
+    for handle in workers {
+        let _ = handle.join();
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+    leftover: Vec<u8>,
+}
+
+struct PrefixedReader<R> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: R,
+}
+
+impl<R: Read> Read for PrefixedReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let count = remaining.len().min(out.len());
+            out[..count].copy_from_slice(&remaining[..count]);
+            self.pos += count;
+            return Ok(count);
+        }
+        self.inner.read(out)
+    }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    port: u16,
+    hub: Arc<DevToolsHub>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(IO_POLL_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let req = match read_http_request(&mut stream, &shutdown) {
+        Ok(Some(r)) => r,
+        Ok(None) | Err(_) => return,
+    };
+
+    if req.method == "OPTIONS" {
+        let _ = write_http_response(&mut stream, 204, "No Content", "text/plain", b"");
+        return;
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            let _ = write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                UI_HTML.as_bytes(),
+            );
+        }
+        ("GET", "/api/health") => {
+            let body = serde_json::json!({
+                "ok": true,
+                "engine": hub.engine(),
+                "port": port,
+            })
+            .to_string();
+            let _ = write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+        }
+        ("GET", "/api/snapshot") => {
+            let body = serde_json::to_string(&hub.snapshot()).unwrap_or_else(|_| "{}".to_string());
+            let _ = write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+        }
+        ("POST", "/api/command") => match serde_json::from_slice::<DevToolsCommand>(&req.body) {
+            Ok(cmd) => {
+                let snap = hub.apply_command(cmd);
+                let body = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+                let _ = write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                );
+            }
+            Err(err) => {
+                let body = serde_json::json!({ "error": err.to_string() }).to_string();
+                let _ = write_http_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                );
+            }
+        },
+        ("GET", "/ws") => {
+            let is_upgrade = req
+                .headers
+                .get("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+            let ws_key = req.headers.get("sec-websocket-key").cloned();
+            match (is_upgrade, ws_key) {
+                (true, Some(key)) => {
+                    if ws::write_handshake_response(&mut stream, &key).is_ok() {
+                        run_websocket_session(stream, req.leftover, hub, shutdown);
+                    }
+                }
+                _ => {
+                    let body = r#"{"error":"invalid websocket upgrade request"}"#;
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                    );
+                }
+            }
+        }
+        _ => {
+            let body = r#"{"error":"not found"}"#;
+            let _ = write_http_response(
+                &mut stream,
+                404,
+                "Not Found",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+        }
+    }
+}
+
+fn run_websocket_session(
+    read_stream: TcpStream,
+    leftover: Vec<u8>,
+    hub: Arc<DevToolsHub>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let write_stream = match read_stream.try_clone() {
+        Ok(s) => Arc::new(Mutex::new(s)),
+        Err(_) => return,
+    };
+
+    // Push initial snapshot immediately upon WebSocket connection.
+    {
+        let initial = serde_json::to_string(&hub.snapshot()).unwrap_or_else(|_| "{}".to_string());
+        let mut writer = write_stream.lock().unwrap_or_else(|e| e.into_inner());
+        if ws::write_text_frame(&mut *writer, &initial).is_err() {
+            return;
+        }
+    }
+
+    let (sub_id, notify_rx) = hub.subscribe();
+    let conn_closed = Arc::new(AtomicBool::new(false));
+
+    let push_hub = Arc::clone(&hub);
+    let push_writer = Arc::clone(&write_stream);
+    let push_shutdown = Arc::clone(&shutdown);
+    let push_closed = Arc::clone(&conn_closed);
+    let push_thread = thread::Builder::new()
+        .name("draki-devtools-ws-push".to_string())
+        .spawn(move || {
+            while !push_shutdown.load(Ordering::Acquire) && !push_closed.load(Ordering::Acquire) {
+                match notify_rx.recv_timeout(IO_POLL_TIMEOUT) {
+                    Ok(()) => {
+                        let json = serde_json::to_string(&push_hub.snapshot())
+                            .unwrap_or_else(|_| "{}".to_string());
+                        let mut writer = push_writer.lock().unwrap_or_else(|e| e.into_inner());
+                        if ws::write_text_frame(&mut *writer, &json).is_err() {
+                            push_closed.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    Err(flume::RecvTimeoutError::Timeout) => continue,
+                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
+    let mut reader = PrefixedReader {
+        prefix: leftover,
+        pos: 0,
+        inner: read_stream,
+    };
+
+    while !shutdown.load(Ordering::Acquire) && !conn_closed.load(Ordering::Acquire) {
+        match ws::read_frame(&mut reader, &shutdown) {
+            Ok(None) => continue,
+            Ok(Some(WsFrame::Text(payload))) => {
+                if let Ok(cmd) = serde_json::from_str::<DevToolsCommand>(&payload) {
+                    hub.apply_command(cmd);
+                }
+            }
+            Ok(Some(WsFrame::Ping(data))) => {
+                let mut writer = write_stream.lock().unwrap_or_else(|e| e.into_inner());
+                if ws::write_pong_frame(&mut *writer, &data).is_err() {
+                    break;
+                }
+            }
+            Ok(Some(WsFrame::Close(_))) => {
+                let mut writer = write_stream.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = ws::write_close_frame(&mut *writer, Some(1000));
+                break;
+            }
+            Ok(Some(WsFrame::Pong(_))) | Ok(Some(WsFrame::Binary(_))) => {}
+            Err(_) => break,
+        }
+    }
+
+    conn_closed.store(true, Ordering::Release);
+    hub.unsubscribe(sub_id);
+    if let Ok(handle) = push_thread {
+        let _ = handle.join();
+    }
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    shutdown: &AtomicBool,
+) -> io::Result<Option<HttpRequest>> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "http headers exceed limit",
+            ));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    let header_str = std::str::from_utf8(&buf[..header_end])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request line"))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing http method"))?
+        .to_string();
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing http path"))?;
+    let path = raw_target
+        .split_once('?')
+        .map_or(raw_target, |(p, _)| p)
+        .to_string();
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "http body exceeds limit",
+        ));
+    }
+
+    let body_start = header_end + 4;
+    let remaining_bytes = &buf[body_start..];
+
+    let (body, leftover) = if content_length > 0 {
+        let mut body = Vec::with_capacity(content_length);
+        let initial_take = remaining_bytes.len().min(content_length);
+        body.extend_from_slice(&remaining_bytes[..initial_take]);
+        let leftover = remaining_bytes[initial_take..].to_vec();
+
+        while body.len() < content_length {
+            let needed = content_length - body.len();
+            let to_read = needed.min(chunk.len());
+            match stream.read(&mut chunk[..to_read]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected eof in http body",
+                    ));
+                }
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                {
+                    if shutdown.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        (body, leftover)
+    } else {
+        (Vec::new(), remaining_bytes.to_vec())
+    };
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+        leftover,
+    }))
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type\r\n\
+         Connection: close\r\n\
+         \r\n",
+        body.len()
+    )?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{DevToolsSnapshot, StyleOverride};
+    use draki_runtime::{ChartOverride, Location, Router};
+
+    fn http_exchange(port: u16, raw_request: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        stream.write_all(raw_request.as_bytes()).expect("write");
+        stream.flush().expect("flush");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read");
+        let split = find_subslice(&raw, b"\r\n\r\n").expect("http separator");
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status: u16 = head
+            .lines()
+            .next()
+            .expect("status line")
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("u16 status");
+        let body = String::from_utf8(raw[split + 4..].to_vec()).expect("utf8 body");
+        (status, body)
+    }
+
+    fn post_command(port: u16, cmd: &DevToolsCommand) -> (u16, String) {
+        let payload = serde_json::to_string(cmd).expect("serialize cmd");
+        let req = format!(
+            "POST /api/command HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {payload}",
+            payload.len()
+        );
+        http_exchange(port, &req)
+    }
+
+    #[test]
+    fn http_endpoints_serve_ui_health_snapshot_and_commands() {
+        let hub = DevToolsHub::new("iced", "Integration App", r#"{"routes":["/","/docs"]}"#);
+        let mut router = Router::new(Location::parse("/"));
+        router.push(Location::parse("/docs?section=intro"));
+        router.push(Location::parse("/settings"));
+        hub.update_router(&router, Some("/settings".into()), vec![], vec![]);
+
+        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
+        let port = server.port();
+        assert_ne!(port, 0);
+
+        // GET /
+        let (status, html) = http_exchange(
+            port,
+            &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        assert!(html.contains("Draki DevTools"));
+
+        // GET /api/health
+        let (status, health_body) = http_exchange(
+            port,
+            &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        let health: serde_json::Value = serde_json::from_str(&health_body).expect("health json");
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["engine"], "iced");
+        assert_eq!(health["port"], port);
+
+        // GET /api/snapshot
+        let (status, snap_body) = http_exchange(
+            port,
+            &format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        let snap: DevToolsSnapshot = serde_json::from_str(&snap_body).expect("snapshot json");
+        assert_eq!(snap.router.cursor, 2);
+        assert_eq!(snap.router.pathname, "/settings");
+
+        // POST /api/command — RouterJump
+        let (status, body) = post_command(port, &DevToolsCommand::RouterJump { index: 1 });
+        assert_eq!(status, 200);
+        let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("jump snap");
+        assert_eq!(snap.router.cursor, 1);
+        assert_eq!(snap.router.pathname, "/docs");
+        assert_eq!(snap.router.query.get("section").map(String::as_str), Some("intro"));
+
+        // POST /api/command — SetStyleOverride
+        let (status, body) = post_command(
+            port,
+            &DevToolsCommand::SetStyleOverride {
+                node_id: "hero-card".into(),
+                patch: StyleOverride {
+                    bg: Some("#1e293b".into()),
+                    radius: Some(14.0),
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(status, 200);
+        let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("style snap");
+        assert_eq!(
+            snap.style_overrides.get("hero-card").and_then(|s| s.bg.as_deref()),
+            Some("#1e293b")
+        );
+
+        // POST /api/command — AnimSetTimeScale
+        let (status, body) = post_command(port, &DevToolsCommand::AnimSetTimeScale { scale: 0.25 });
+        assert_eq!(status, 200);
+        let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("anim snap");
+        assert!((snap.anim_debug.time_scale - 0.25).abs() < 1e-5);
+        let _ = post_command(port, &DevToolsCommand::AnimReset);
+
+        // POST /api/command — ChartSetOverride
+        let (status, body) = post_command(
+            port,
+            &DevToolsCommand::ChartSetOverride {
+                chart_id: "http-test-chart".into(),
+                patch: ChartOverride {
+                    show_grid: Some(false),
+                    smooth: Some(true),
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(status, 200);
+        let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("chart snap");
+        assert_eq!(
+            snap.chart_overrides.get("http-test-chart").and_then(|c| c.show_grid),
+            Some(false)
+        );
+        let _ = post_command(
+            port,
+            &DevToolsCommand::ChartClearOverride {
+                chart_id: Some("http-test-chart".into()),
+            },
+        );
+
+        // Malformed POST /api/command returns 400
+        let bad_req = format!(
+            "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 11\r\n\r\n{{not valid}}"
+        );
+        let (status, _) = http_exchange(port, &bad_req);
+        assert_eq!(status, 400);
+
+        drop(server);
+    }
+
+    #[test]
+    fn websocket_handshake_command_and_live_broadcast() {
+        let hub = DevToolsHub::new("gpui", "WS App", "{}");
+        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
+        let port = server.port();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect ws");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let upgrade = format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {ws_key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n"
+        );
+        stream.write_all(upgrade.as_bytes()).expect("send upgrade");
+        stream.flush().expect("flush upgrade");
+
+        // Read handshake response headers up to \r\n\r\n without losing any pipelined WS frame bytes.
+        let mut resp_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).expect("read handshake byte");
+            resp_buf.push(byte[0]);
+            if resp_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let resp_str = String::from_utf8(resp_buf).expect("handshake utf8");
+        assert!(resp_str.starts_with("HTTP/1.1 101 Switching Protocols"));
+        assert!(resp_str.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+        // 1. Receive initial snapshot frame immediately.
+        let shutdown = AtomicBool::new(false);
+        let initial = ws::read_frame(&mut stream, &shutdown)
+            .expect("read initial frame")
+            .expect("initial frame present");
+        let WsFrame::Text(initial_json) = initial else {
+            panic!("expected text frame, got {initial:?}");
+        };
+        let initial_snap: DevToolsSnapshot =
+            serde_json::from_str(&initial_json).expect("initial snapshot json");
+        assert_eq!(initial_snap.engine, "gpui");
+        assert!(!initial_snap.layout_explain);
+
+        // 2. Send a masked WebSocket command frame and receive the live broadcast snapshot.
+        let cmd_json = serde_json::to_string(&DevToolsCommand::ToggleLayoutExplain {
+            enabled: true,
+        })
+        .expect("serialize ws cmd");
+        let frame = ws::encode_client_text_frame(&cmd_json, [0x11, 0x22, 0x33, 0x44]);
+        stream.write_all(&frame).expect("send ws cmd");
+        stream.flush().expect("flush ws cmd");
+
+        let updated = ws::read_frame(&mut stream, &shutdown)
+            .expect("read broadcast frame")
+            .expect("broadcast frame present");
+        let WsFrame::Text(updated_json) = updated else {
+            panic!("expected broadcast text frame, got {updated:?}");
+        };
+        let updated_snap: DevToolsSnapshot =
+            serde_json::from_str(&updated_json).expect("updated snapshot json");
+        assert!(updated_snap.layout_explain);
+        assert!(hub.layout_explain());
+
+        // 3. Ping -> Pong roundtrip.
+        let ping = ws::encode_client_frame(0x9, b"ping", [0x55, 0x66, 0x77, 0x88]);
+        stream.write_all(&ping).expect("send ping");
+        stream.flush().expect("flush ping");
+        let pong = ws::read_frame(&mut stream, &shutdown)
+            .expect("read pong")
+            .expect("pong present");
+        assert_eq!(pong, WsFrame::Pong(b"ping".to_vec()));
+
+        // Close cleanly and drop server (verifies RAII shutdown joins all threads).
+        let close = ws::encode_client_frame(0x8, &1000u16.to_be_bytes(), [1, 2, 3, 4]);
+        let _ = stream.write_all(&close);
+        drop(stream);
+        drop(server);
+    }
+}

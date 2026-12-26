@@ -93,6 +93,7 @@ export interface GeneratedFile {
 
 export interface EmitContext {
   projectDir: string;
+  devtools?: boolean;
 }
 
 export interface DrakiTarget {
@@ -106,6 +107,7 @@ export interface DrakiTarget {
 export interface DrakiConfig {
   appDir: string;
   target: DrakiTarget | DrakiTarget[];
+  devtools?: boolean;
 }
 
 export interface BuildResult {

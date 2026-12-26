@@ -1,4 +1,4 @@
-import type { IrMotionSpec, PrimitiveTag, RawHNode } from "./base.ts";
+import type { IrDebugMeta, IrMotionSpec, PrimitiveTag, RawHNode } from "./base.ts";
 import type { IrChartSpec } from "./chart.ts";
 import type { ExprBinding, IrExpr, LoopIndexBinding, StateSource } from "./expr.ts";
 import type { IrLottieAssetValue } from "./lottie.ts";
@@ -144,7 +144,14 @@ export type LocalStateOp =
   | { op: "widget_focus"; target_id: string }
   | { op: "widget_focus_next" }
   | { op: "widget_focus_previous" }
-  | { op: "widget_snap_to_end"; target_id: string };
+  | { op: "widget_snap_to_end"; target_id: string }
+  | {
+      op: "plugin_effect";
+      plugin: string;
+      command: string;
+      args: EffectArgExpr[];
+      target_field?: string;
+    };
 
 export interface LocalActionBinding {
   kind: "local_action";
@@ -324,6 +331,7 @@ export interface IrNode {
   dark?: DarkStyleOverrides;
   data_styles?: IrDataStyleRule[];
   children: IrChild[];
+  debug?: IrDebugMeta;
 }
 
 export interface IrDocument {

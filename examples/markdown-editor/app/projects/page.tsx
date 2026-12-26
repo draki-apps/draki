@@ -41,17 +41,18 @@ import {
   UiSelect,
 } from "@draki/ui";
 import {
-  FiArrowRight,
-  FiBarChart2,
-  FiBookmark,
-  FiCheck,
-  FiFileText,
-  FiFolder,
-  FiInfo,
-  FiPlus,
-  FiSearch,
-} from "react-icons/fi";
-import { inter, mono } from "@/app/fonts";
+  PiArrowRight,
+  PiBookmarkSimple,
+  PiChartBar,
+  PiCheck,
+  PiFileText,
+  PiFolder,
+  PiFolderFill,
+  PiInfo,
+  PiMagnifyingGlass,
+  PiPlus,
+} from "react-icons/pi";
+import { geist, geistMono } from "@/app/fonts";
 import { actions, model } from "./.draki/page.gen";
 
 const WEEKLY_ACTIVITY = [
@@ -108,8 +109,8 @@ export default function ProjectsPage() {
               </Breadcrumb>
               <Row class="gap-2 items-center">
                 <Text
-                  font={inter}
-                  class="text-2xl font-bold text-zinc-950 dark:text-zinc-50"
+                  font={geist}
+                  class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
                 >
                   Project Workspaces
                 </Text>
@@ -122,9 +123,9 @@ export default function ProjectsPage() {
             <Spacer />
 
             <Row class="gap-2 items-center flex-wrap">
-              <Container class="px-3 py-1 rounded-md bg-white border border-zinc-200 dark:bg-zinc-950 dark:border-zinc-800">
+              <Container class="px-3 py-1 rounded-full bg-[#f0f1f2]/75 border border-[#151618]/8 dark:bg-[#18191b]/80 dark:border-white/10">
                 <Row class="gap-2 items-center">
-                  <FiSearch className="size-4 text-zinc-400 dark:text-zinc-500" />
+                  <PiMagnifyingGlass className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
                   <UiInput
                     placeholder="Search workspaces..."
                     value={query}
@@ -152,11 +153,12 @@ export default function ProjectsPage() {
               <Button
                 variant="default"
                 size="sm"
+                className="rounded-full bg-[#006cec] hover:bg-[#005cd4] dark:bg-[#1e89fd] dark:hover:bg-[#419cff] text-[#fbfcfd] shadow-sm"
                 onClick={setCreateOpen(true)}
               >
                 <Row class="gap-1.5 items-center">
-                  <FiPlus className="size-3.5 text-zinc-50 dark:text-zinc-900" />
-                  <Text class="text-xs font-medium text-zinc-50 dark:text-zinc-900">
+                  <PiPlus className="size-3.5 text-[#fbfcfd]" />
+                  <Text font={geist} class="text-xs font-semibold text-[#fbfcfd]">
                     New Project
                   </Text>
                 </Row>
@@ -176,28 +178,28 @@ export default function ProjectsPage() {
                   <Row class="w-full items-center">
                     <CardDescription>Active Projects</CardDescription>
                     <Spacer />
-                    <Container class="p-2 rounded-lg bg-indigo-500/10 dark:bg-indigo-500/20">
-                      <FiFolder className="size-4 text-indigo-600 dark:text-indigo-400" />
+                    <Container class="p-2 rounded-xl bg-[#006cec]/12 dark:bg-[#1e89fd]/20">
+                      <PiFolderFill className="size-4 text-[#005cd4] dark:text-[#66b1ff]" />
                     </Container>
                   </Row>
                 </CardHeader>
                 <CardContent className="gap-1">
                   <Text
-                    font={inter}
-                    class="text-2xl font-bold text-zinc-950 dark:text-zinc-50"
+                    font={geist}
+                    class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
                   >
                     {model.projects.len()}
                   </Text>
                   <Text
-                    font={mono}
-                    class="text-xs text-zinc-500 dark:text-zinc-400"
+                    font={geistMono}
+                    class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                   >
                     Synced local vaults
                   </Text>
                   <Sparkline
                     values={[2, 2, 3, 3, 4, 4]}
-                    color="indigo-500"
-                    darkColor="indigo-400"
+                    color="blue-500"
+                    darkColor="blue-400"
                     height={34}
                   />
                 </CardContent>
@@ -208,21 +210,21 @@ export default function ProjectsPage() {
                   <Row class="w-full items-center">
                     <CardDescription>Markdown Notes</CardDescription>
                     <Spacer />
-                    <Container class="p-2 rounded-lg bg-emerald-500/10 dark:bg-emerald-500/20">
-                      <FiFileText className="size-4 text-emerald-600 dark:text-emerald-400" />
+                    <Container class="p-2 rounded-xl bg-[#27a453]/12 dark:bg-[#45b164]/18">
+                      <PiFileText className="size-4 text-[#27a453] dark:text-[#45b164]" />
                     </Container>
                   </Row>
                 </CardHeader>
                 <CardContent className="gap-1">
                   <Text
-                    font={inter}
-                    class="text-2xl font-bold text-zinc-950 dark:text-zinc-50"
+                    font={geist}
+                    class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
                   >
                     {model.total_notes()}
                   </Text>
                   <Text
-                    font={mono}
-                    class="text-xs text-zinc-500 dark:text-zinc-400"
+                    font={geistMono}
+                    class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                   >
                     CommonMark documents
                   </Text>
@@ -240,21 +242,21 @@ export default function ProjectsPage() {
                   <Row class="w-full items-center">
                     <CardDescription>Total Words</CardDescription>
                     <Spacer />
-                    <Container class="p-2 rounded-lg bg-amber-500/10 dark:bg-amber-500/20">
-                      <FiBarChart2 className="size-4 text-amber-600 dark:text-amber-400" />
+                    <Container class="p-2 rounded-xl bg-[#ed8100]/12 dark:bg-[#f08a2a]/18">
+                      <PiChartBar className="size-4 text-[#ed8100] dark:text-[#f08a2a]" />
                     </Container>
                   </Row>
                 </CardHeader>
                 <CardContent className="gap-1">
                   <Text
-                    font={inter}
-                    class="text-2xl font-bold text-zinc-950 dark:text-zinc-50"
+                    font={geist}
+                    class="text-2xl font-bold text-[#0d0e10] dark:text-[#f2f3f5]"
                   >
                     {model.total_words()}
                   </Text>
                   <Text
-                    font={mono}
-                    class="text-xs text-zinc-500 dark:text-zinc-400"
+                    font={geistMono}
+                    class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                   >
                     Indexed by native Rust
                   </Text>
@@ -284,8 +286,8 @@ export default function ProjectsPage() {
                   {
                     dataKey: "words",
                     label: "Words",
-                    color: "indigo-500",
-                    darkColor: "indigo-400",
+                    color: "blue-500",
+                    darkColor: "blue-400",
                   },
                   {
                     dataKey: "edits",
@@ -313,8 +315,8 @@ export default function ProjectsPage() {
                   {
                     label: "Words",
                     values: model.word_counts(),
-                    color: "indigo-500",
-                    darkColor: "indigo-400",
+                    color: "blue-500",
+                    darkColor: "blue-400",
                   },
                   {
                     label: "Notes",
@@ -343,7 +345,7 @@ export default function ProjectsPage() {
           <Alert
             variant="info"
             icon={
-              <FiInfo className="size-4 text-blue-600 dark:text-blue-400" />
+              <PiInfo className="size-4 text-[#005cd4] dark:text-[#66b1ff]" />
             }
           >
             <Row class="w-full gap-3 items-center flex-wrap">
@@ -364,7 +366,7 @@ export default function ProjectsPage() {
                   <Text class="text-xs font-medium text-zinc-50 dark:text-zinc-900">
                     Open Editor
                   </Text>
-                  <FiArrowRight className="size-3.5 text-zinc-50 dark:text-zinc-900" />
+                  <PiArrowRight className="size-3.5 text-zinc-50 dark:text-zinc-900" />
                 </Row>
               </NavButton>
             </Row>
@@ -377,7 +379,7 @@ export default function ProjectsPage() {
             </Text>
             <Badge variant="outline">{visibleProjects.len()} shown</Badge>
             <Spacer />
-            <Text font={mono} class="text-xs text-zinc-500 dark:text-zinc-400">
+            <Text font={geistMono} class="text-xs text-[#5a5c60] dark:text-[#97989b]">
               Filter: {filterTab}
             </Text>
           </Row>
@@ -387,7 +389,7 @@ export default function ProjectsPage() {
             {visibleProjects.isEmpty().branch(
               <EmptyState
                 icon={
-                  <FiFolder className="size-6 text-zinc-400 dark:text-zinc-500" />
+                  <PiFolder className="size-6 text-[#5a5c60] dark:text-[#97989b]" />
                 }
                 title="No projects match your filter"
                 description="Clear the search query or switch back to All workspaces to view every local project."
@@ -405,8 +407,8 @@ export default function ProjectsPage() {
                 <Card className="w-full">
                   <CardHeader>
                     <Row class="w-full gap-3 items-center flex-wrap">
-                      <Container class="p-2.5 rounded-lg bg-indigo-500/10 dark:bg-indigo-500/20">
-                        <FiFolder className="size-5 text-indigo-600 dark:text-indigo-400" />
+                      <Container class="p-2.5 rounded-xl bg-[#006cec]/12 dark:bg-[#1e89fd]/20">
+                        <PiFolderFill className="size-5 text-[#005cd4] dark:text-[#66b1ff]" />
                       </Container>
                       <Column class="gap-1">
                         <Row class="gap-2 items-center">
@@ -415,10 +417,10 @@ export default function ProjectsPage() {
                             .eq(model.active_project)
                             .branch(<Badge variant="success">Active</Badge>)}
                         </Row>
-                        <Container class="px-2 py-0.5 rounded bg-zinc-100 border border-zinc-200 dark:bg-zinc-800 dark:border-zinc-700">
+                        <Container class="px-2 py-0.5 rounded-md bg-[#f0f1f2] border border-[#151618]/7 dark:bg-[#18191b] dark:border-white/9">
                           <Text
-                            font={mono}
-                            class="text-xs text-zinc-600 dark:text-zinc-300"
+                            font={geistMono}
+                            class="text-xs text-[#5a5c60] dark:text-[#97989b]"
                           >
                             {model.project_path(proj)}
                           </Text>
@@ -443,11 +445,12 @@ export default function ProjectsPage() {
                     <Button
                       variant="default"
                       size="sm"
+                      className="rounded-full bg-[#006cec] hover:bg-[#005cd4] dark:bg-[#1e89fd] text-[#fbfcfd]"
                       onClick={actions.activateProject(proj)}
                     >
                       <Row class="gap-1.5 items-center">
-                        <FiCheck className="size-3.5 text-zinc-50 dark:text-zinc-900" />
-                        <Text class="text-xs font-medium text-zinc-50 dark:text-zinc-900">
+                        <PiCheck className="size-3.5 text-[#fbfcfd]" />
+                        <Text font={geist} class="text-xs font-semibold text-[#fbfcfd]">
                           Set Active
                         </Text>
                       </Row>
@@ -456,11 +459,12 @@ export default function ProjectsPage() {
                     <Button
                       variant="secondary"
                       size="sm"
+                      className="rounded-full"
                       onClick={actions.togglePinProject(proj)}
                     >
                       <Row class="gap-1.5 items-center">
-                        <FiBookmark className="size-3.5 text-zinc-700 dark:text-zinc-200" />
-                        <Text class="text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                        <PiBookmarkSimple className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />
+                        <Text font={geist} class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]">
                           Pin / Unpin
                         </Text>
                       </Row>
@@ -468,12 +472,12 @@ export default function ProjectsPage() {
 
                     <Spacer />
 
-                    <NavButton href="/" variant="outline" size="sm">
+                    <NavButton href="/" variant="outline" size="sm" className="rounded-full">
                       <Row class="gap-1.5 items-center">
-                        <Text class="text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                        <Text font={geist} class="text-xs font-medium text-[#0d0e10] dark:text-[#f2f3f5]">
                           Open in Editor
                         </Text>
-                        <FiArrowRight className="size-3.5 text-zinc-700 dark:text-zinc-300" />
+                        <PiArrowRight className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />
                       </Row>
                     </NavButton>
                   </CardFooter>

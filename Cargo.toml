@@ -1,16 +1,35 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/draki-bundler",
+    "crates/draki-cli",
     "crates/draki-contract",
+    "crates/draki-devtools",
     "crates/draki-ops",
     "crates/draki-runtime",
     "crates/draki-iced-core",
+    "crates/draki-gpui-core",
+    "plugins/draki-plugin-window",
+    "plugins/draki-plugin-clipboard",
+    "plugins/draki-plugin-dialog",
+    "plugins/draki-plugin-opener",
+    "plugins/draki-plugin-screenshot",
+    "plugins/draki-plugin-tray",
+    "plugins/draki-plugin-global-hotkey",
+    "plugins/draki-plugin-notification",
+    "plugins/draki-plugin-updater",
+    "plugins/draki-plugin-single-instance",
+    "plugins/draki-plugin-deep-link",
+    "plugins/draki-plugin-autostart",
+    "plugins/draki-plugin-secret-store",
     "examples/profile-demo",
     "examples/app-router-demo",
     "examples/markdown-editor",
+    "examples/markdown-editor-gpui",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/draki-apps/draki"

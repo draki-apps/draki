@@ -6,6 +6,16 @@
     ".": "./src/index.ts",
     "./primitives": "./src/primitives.ts"
   },
+  "draki": {
+    "engine": "iced",
+    "crates": {
+      "iced": {
+        "version": "0.14",
+        "features": ["svg", "image"]
+      },
+      "draki-iced-core": "0.1"
+    }
+  },
   "dependencies": {
     "@draki/core": "workspace:*"
   }

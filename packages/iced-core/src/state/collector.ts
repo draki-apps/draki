@@ -33,9 +33,11 @@ export class AutoMessageCollector {
   private readonly dedupKeyToVariant = new Map<string, string>();
   private readonly usedNames = new Set<string>();
   private readonly clipReadVariantByField = new Map<string, string>();
+  private readonly pluginResultVariantByField = new Map<string, string>();
   private readonly updateParamSet = new Set<string>();
   public updateNeedsPathname = false;
   public hasAsyncOps = false;
+  public pluginDispatchVariant?: string;
   public readonly cachedTextEditors = new Set<string>();
 
   constructor(
@@ -100,10 +102,35 @@ export class AutoMessageCollector {
     }
   }
 
+  private emitEffectArgAsString(arg: EffectArgExpr): string {
+    switch (arg.kind) {
+      case "string":
+        return `${escapeRustString(arg.value)}.to_string()`;
+      case "number":
+        return `${escapeRustString(String(arg.value))}.to_string()`;
+      case "boolean":
+        return `${escapeRustString(String(arg.value))}.to_string()`;
+      case "state": {
+        const decl = this.getDecl(arg.field);
+        if (decl.kind === "string") return `self.${arg.field}.clone()`;
+        if (decl.kind === "text_editor") return `self.${arg.field}.text()`;
+        if (decl.kind === "string_list") return `self.${arg.field}.join(",")`;
+        return `self.${arg.field}.to_string()`;
+      }
+      case "param":
+        this.updateParamSet.add(arg.name);
+        return `param_${arg.name}.to_string()`;
+      case "route_pathname":
+        this.updateNeedsPathname = true;
+        return `route_pathname.to_string()`;
+    }
+  }
+
   private ensureClipboardReadVariant(targetField: string): string {
     const existing = this.clipReadVariantByField.get(targetField);
     if (existing) return existing;
 
+    this.getDecl(targetField);
     const variantName = this.allocateVariantName(`Clipboard_${targetField}`);
     this.variants.push({
       variantName,
@@ -112,6 +139,35 @@ export class AutoMessageCollector {
       taskExprs: [],
     });
     this.clipReadVariantByField.set(targetField, variantName);
+    return variantName;
+  }
+
+  private ensurePluginResultVariant(targetField: string): string {
+    const existing = this.pluginResultVariantByField.get(targetField);
+    if (existing) return existing;
+
+    this.getDecl(targetField);
+    const variantName = this.allocateVariantName(`Plugin_result_${targetField}`);
+    this.variants.push({
+      variantName,
+      payloadType: "Option<String>",
+      bodyLines: ["if let Some(value) = v {", `    self.${targetField} = value;`, "}"],
+      taskExprs: [],
+    });
+    this.pluginResultVariantByField.set(targetField, variantName);
+    return variantName;
+  }
+
+  private ensurePluginDispatchVariant(): string {
+    if (this.pluginDispatchVariant) return this.pluginDispatchVariant;
+    const variantName = this.allocateVariantName("Emit_plugin_event");
+    this.variants.push({
+      variantName,
+      payloadType: "draki_runtime::PluginEvent",
+      bodyLines: ["let _ = v;"],
+      taskExprs: [],
+    });
+    this.pluginDispatchVariant = variantName;
     return variantName;
   }
 
@@ -127,7 +183,10 @@ export class AutoMessageCollector {
     const cb = {
       getDecl: (f: string) => this.getDecl(f),
       emitEffectArgExpr: (a: EffectArgExpr) => this.emitEffectArgExpr(a),
+      emitEffectArgAsString: (a: EffectArgExpr) => this.emitEffectArgAsString(a),
       ensureClipboardReadVariant: (f: string) => this.ensureClipboardReadVariant(f),
+      ensurePluginResultVariant: (f: string) => this.ensurePluginResultVariant(f),
+      ensurePluginDispatchVariant: () => this.ensurePluginDispatchVariant(),
       messageType: this.messageType,
       markAsync: () => {
         this.hasAsyncOps = true;

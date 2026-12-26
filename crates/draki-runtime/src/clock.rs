@@ -6,6 +6,15 @@ pub struct AnimClock {
 }
 
 impl AnimClock {
+    /// Builds an [`AnimClock`] applying any active global DevTools scrub override or time scale.
+    pub fn effective(raw_elapsed: f32, dark_t: f32) -> Self {
+        let elapsed = match crate::anim_debug::anim_scrub_secs() {
+            Some(scrub) => scrub,
+            None => raw_elapsed * crate::anim_debug::anim_time_scale(),
+        };
+        Self { elapsed, dark_t }
+    }
+
     pub fn pulse(self) -> f32 {
         0.5 + 0.5 * ((self.elapsed * std::f32::consts::PI).cos() * 0.5 + 0.5)
     }
@@ -55,5 +64,30 @@ mod tests {
         };
         assert!((0.0..=6.0).contains(&c_neg.bounce_offset()));
         assert!((0.0..std::f32::consts::TAU).contains(&c_neg.spin_radians()));
+    }
+
+    #[test]
+    fn anim_clock_effective_applies_time_scale_and_scrub() {
+        let _guard = crate::anim_debug::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::anim_debug::reset_anim_debug();
+
+        let normal = AnimClock::effective(2.0, 0.25);
+        assert!((normal.elapsed - 2.0).abs() < 1e-6);
+        assert!((normal.dark_t - 0.25).abs() < 1e-6);
+
+        crate::anim_debug::set_anim_time_scale(0.5);
+        let scaled = AnimClock::effective(2.0, 0.5);
+        assert!((scaled.elapsed - 1.0).abs() < 1e-6);
+        assert!((scaled.dark_t - 0.5).abs() < 1e-6);
+
+        // Scrub overrides scaled elapsed time.
+        crate::anim_debug::set_anim_scrub_secs(Some(3.75));
+        let scrubbed = AnimClock::effective(10.0, 1.0);
+        assert!((scrubbed.elapsed - 3.75).abs() < 1e-6);
+        assert!((scrubbed.dark_t - 1.0).abs() < 1e-6);
+
+        crate::anim_debug::reset_anim_debug();
     }
 }

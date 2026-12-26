@@ -1,0 +1,881 @@
+//! Single-instance lock and IPC argument forwarding plugin for Draki desktop applications.
+
+mod ipc;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use draki_runtime::{
+    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, TargetPlatform,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Canonical plugin name registered in [`draki_runtime::AppLifecycle`].
+pub const PLUGIN_NAME: &str = "single-instance";
+
+/// [`draki_runtime::PluginEvent::kind`] emitted when a secondary instance forwards its launch info.
+pub const EVENT_SECOND_INSTANCE: &str = "second-instance";
+
+/// Errors produced while validating identifiers, acquiring locks, or forwarding payloads.
+#[derive(Debug, Error)]
+pub enum SingleInstanceError {
+    #[error("invalid application identifier `{app_id}`: {reason}")]
+    InvalidAppId { app_id: String, reason: String },
+
+    #[error("another instance is already running (payload forwarded: {forwarded})")]
+    AlreadyRunning { forwarded: bool },
+
+    #[error("failed to acquire single-instance lock at {path}: {source}")]
+    LockFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("single-instance IPC failed: {message}")]
+    IpcFailed { message: String },
+}
+
+/// Launch arguments and working directory forwarded from a secondary instance to the primary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondInstancePayload {
+    pub args: Vec<String>,
+    pub cwd: String,
+}
+
+impl SecondInstancePayload {
+    pub fn new(args: Vec<String>, cwd: impl Into<String>) -> Self {
+        Self {
+            args,
+            cwd: cwd.into(),
+        }
+    }
+
+    pub fn from_current_env() -> Self {
+        let args = std::env::args().collect();
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self { args, cwd }
+    }
+}
+
+/// Outcome status of a single-instance acquisition attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleInstanceStatus {
+    Primary,
+    SecondaryForwarded,
+}
+
+/// Result of [`SingleInstanceGuard::acquire_or_forward`], either holding the primary lock or
+/// confirming that the launch payload was forwarded to the existing primary instance.
+pub enum SingleInstanceOutcome {
+    Primary(SingleInstanceGuard),
+    SecondaryForwarded,
+}
+
+impl SingleInstanceOutcome {
+    pub const fn status(&self) -> SingleInstanceStatus {
+        match self {
+            Self::Primary(_) => SingleInstanceStatus::Primary,
+            Self::SecondaryForwarded => SingleInstanceStatus::SecondaryForwarded,
+        }
+    }
+}
+
+/// Observer notified on the listener thread whenever a secondary instance forwards its payload.
+pub trait SecondInstanceListener: Send + Sync {
+    fn on_second_instance(&self, payload: &SecondInstancePayload);
+}
+
+/// Null Object implementation of [`SecondInstanceListener`] that ignores all notifications.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DummySecondInstanceListener;
+
+impl SecondInstanceListener for DummySecondInstanceListener {
+    fn on_second_instance(&self, _payload: &SecondInstancePayload) {}
+}
+
+/// Configuration for acquiring a single-instance lock.
+#[derive(Debug, Clone)]
+pub struct SingleInstanceConfig {
+    app_id: String,
+    socket_dir: Option<PathBuf>,
+    payload: SecondInstancePayload,
+    focus_on_second_instance: bool,
+}
+
+impl SingleInstanceConfig {
+    pub fn new(app_id: impl Into<String>) -> Result<Self, SingleInstanceError> {
+        let app_id = app_id.into();
+        validate_app_id(&app_id)?;
+        Ok(Self {
+            app_id,
+            socket_dir: None,
+            payload: SecondInstancePayload::from_current_env(),
+            focus_on_second_instance: true,
+        })
+    }
+
+    pub fn with_socket_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.socket_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_payload(mut self, payload: SecondInstancePayload) -> Self {
+        self.payload = payload;
+        self
+    }
+
+    pub fn with_focus_on_second_instance(mut self, focus: bool) -> Self {
+        self.focus_on_second_instance = focus;
+        self
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    pub fn socket_dir(&self) -> Option<&Path> {
+        self.socket_dir.as_deref()
+    }
+
+    pub fn payload(&self) -> &SecondInstancePayload {
+        &self.payload
+    }
+
+    pub fn focus_on_second_instance(&self) -> bool {
+        self.focus_on_second_instance
+    }
+
+    /// Computes the deterministic IPC endpoint path for this configuration.
+    pub fn endpoint_path(&self) -> PathBuf {
+        ipc::resolve_endpoint_path(&self.app_id, self.socket_dir.as_deref())
+    }
+}
+
+/// Validates that `app_id` is a safe, non-empty identifier without path traversal characters.
+pub fn validate_app_id(app_id: &str) -> Result<(), SingleInstanceError> {
+    if app_id.is_empty() || app_id.trim().is_empty() {
+        return Err(SingleInstanceError::InvalidAppId {
+            app_id: app_id.to_string(),
+            reason: "identifier must not be empty".to_string(),
+        });
+    }
+    if app_id != app_id.trim() {
+        return Err(SingleInstanceError::InvalidAppId {
+            app_id: app_id.to_string(),
+            reason: "identifier must not have leading or trailing whitespace".to_string(),
+        });
+    }
+    if app_id == "." || app_id == ".." {
+        return Err(SingleInstanceError::InvalidAppId {
+            app_id: app_id.to_string(),
+            reason: "identifier must not be a relative path segment".to_string(),
+        });
+    }
+    if !app_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(SingleInstanceError::InvalidAppId {
+            app_id: app_id.to_string(),
+            reason: "identifier may only contain ASCII alphanumerics, `.`, `-`, or `_`".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// RAII owner of the single-instance IPC socket/lock and background listener thread.
+///
+/// Dropping this guard immediately wakes the listener thread via self-connect, joins it,
+/// and removes the IPC socket/lock file from disk.
+pub struct SingleInstanceGuard {
+    transport: ipc::ActiveTransport,
+}
+
+impl SingleInstanceGuard {
+    /// Attempts to become the primary instance for `config`.
+    ///
+    /// If another instance is already listening, forwards `config.payload()` over IPC and
+    /// returns [`SingleInstanceError::AlreadyRunning`].
+    pub fn acquire(
+        config: &SingleInstanceConfig,
+        handle: AppHandle,
+        listener: Arc<dyn SecondInstanceListener>,
+    ) -> Result<Self, SingleInstanceError> {
+        validate_app_id(&config.app_id)?;
+        let endpoint_path = config.endpoint_path();
+        let transport = ipc::acquire_transport(
+            endpoint_path,
+            &config.payload,
+            ipc::ListenerContext {
+                handle,
+                listener,
+                focus_on_second_instance: config.focus_on_second_instance,
+            },
+        )?;
+        Ok(Self { transport })
+    }
+
+    /// Attempts to become the primary instance, returning [`SingleInstanceOutcome::SecondaryForwarded`]
+    /// instead of an error when an active primary successfully accepted the forwarded payload.
+    pub fn acquire_or_forward(
+        config: &SingleInstanceConfig,
+        handle: AppHandle,
+        listener: Arc<dyn SecondInstanceListener>,
+    ) -> Result<SingleInstanceOutcome, SingleInstanceError> {
+        match Self::acquire(config, handle, listener) {
+            Ok(guard) => Ok(SingleInstanceOutcome::Primary(guard)),
+            Err(SingleInstanceError::AlreadyRunning { forwarded: true }) => {
+                Ok(SingleInstanceOutcome::SecondaryForwarded)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns the filesystem path of the bound socket or lock file.
+    pub fn endpoint_path(&self) -> &Path {
+        self.transport.endpoint_path()
+    }
+}
+
+/// Desktop plugin enforcing a single running instance per application identifier.
+pub struct SingleInstancePlugin {
+    app_id_override: Option<String>,
+    socket_dir: Option<PathBuf>,
+    payload: Option<SecondInstancePayload>,
+    focus_on_second_instance: bool,
+    listener: Arc<dyn SecondInstanceListener>,
+    guard: Option<SingleInstanceGuard>,
+}
+
+impl Default for SingleInstancePlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SingleInstancePlugin {
+    pub fn new() -> Self {
+        Self {
+            app_id_override: None,
+            socket_dir: None,
+            payload: None,
+            focus_on_second_instance: true,
+            listener: Arc::new(DummySecondInstanceListener),
+            guard: None,
+        }
+    }
+
+    pub fn with_app_id(mut self, app_id: impl Into<String>) -> Self {
+        self.app_id_override = Some(app_id.into());
+        self
+    }
+
+    pub fn with_socket_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.socket_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_payload(mut self, payload: SecondInstancePayload) -> Self {
+        self.payload = Some(payload);
+        self
+    }
+
+    pub fn with_focus_on_second_instance(mut self, focus: bool) -> Self {
+        self.focus_on_second_instance = focus;
+        self
+    }
+
+    pub fn with_listener(mut self, listener: Arc<dyn SecondInstanceListener>) -> Self {
+        self.listener = listener;
+        self
+    }
+}
+
+impl DrakiPlugin for SingleInstancePlugin {
+    fn name(&self) -> &'static str {
+        PLUGIN_NAME
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        let app_id = self
+            .app_id_override
+            .as_deref()
+            .unwrap_or_else(|| ctx.app_id());
+        let mut config = SingleInstanceConfig::new(app_id).map_err(|err| PluginError::InitFailed {
+            plugin: PLUGIN_NAME,
+            message: err.to_string(),
+        })?;
+        if let Some(dir) = &self.socket_dir {
+            config = config.with_socket_dir(dir);
+        }
+        if let Some(payload) = &self.payload {
+            config = config.with_payload(payload.clone());
+        }
+        config = config.with_focus_on_second_instance(self.focus_on_second_instance);
+
+        match SingleInstanceGuard::acquire(&config, ctx.handle().clone(), Arc::clone(&self.listener))
+        {
+            Ok(guard) => {
+                self.guard = Some(guard);
+                Ok(())
+            }
+            Err(err) => Err(PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        self.guard = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent, WindowCommand};
+
+    use super::*;
+
+    struct ChannelListener {
+        tx: flume::Sender<SecondInstancePayload>,
+    }
+
+    impl SecondInstanceListener for ChannelListener {
+        fn on_second_instance(&self, payload: &SecondInstancePayload) {
+            let _ = self.tx.send(payload.clone());
+        }
+    }
+
+    fn test_lifecycle(app_id: &str) -> AppLifecycle {
+        AppLifecycle::with_target_and_capacity(
+            "TestApp",
+            app_id,
+            EngineKind::Iced,
+            TargetPlatform::current(),
+            16,
+        )
+    }
+
+    #[test]
+    fn rejects_invalid_app_ids() {
+        for (bad, expected_reason) in [
+            ("", "must not be empty"),
+            ("   ", "must not be empty"),
+            (" dev.draki.app", "leading or trailing whitespace"),
+            ("dev.draki.app ", "leading or trailing whitespace"),
+            (".", "relative path segment"),
+            ("..", "relative path segment"),
+            ("dev/draki", "ASCII alphanumerics"),
+            ("dev\\draki", "ASCII alphanumerics"),
+            ("dev draki", "ASCII alphanumerics"),
+            ("dev:draki", "ASCII alphanumerics"),
+        ] {
+            let err = SingleInstanceConfig::new(bad).expect_err("invalid app_id must fail");
+            assert!(
+                matches!(
+                    err,
+                    SingleInstanceError::InvalidAppId { ref app_id, ref reason }
+                        if app_id == bad && reason.contains(expected_reason)
+                ),
+                "unexpected error for `{bad}`: {err:?}"
+            );
+        }
+
+        let valid = SingleInstanceConfig::new("dev.draki.mark-1_test")
+            .expect("valid app_id must succeed");
+        assert_eq!(valid.app_id(), "dev.draki.mark-1_test");
+    }
+
+    #[test]
+    fn primary_receives_forwarded_payload_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let primary_host = test_lifecycle("dev.draki.e2e");
+        let cmd_rx = primary_host.command_receiver();
+        let (tx, rx) = flume::bounded(4);
+
+        let primary_cfg = SingleInstanceConfig::new("dev.draki.e2e")
+            .expect("valid config")
+            .with_socket_dir(dir.path());
+        let primary_guard = SingleInstanceGuard::acquire(
+            &primary_cfg,
+            primary_host.handle(),
+            Arc::new(ChannelListener { tx }),
+        )
+        .expect("primary must acquire lock");
+        let endpoint = primary_guard.endpoint_path().to_path_buf();
+        assert!(endpoint.exists(), "IPC endpoint file must exist while primary is active");
+
+        let forwarded_payload = SecondInstancePayload::new(
+            vec![
+                "/usr/bin/draki".to_string(),
+                "draki://notes/42?tab=edit".to_string(),
+            ],
+            "/workspace/project",
+        );
+        let secondary_host = test_lifecycle("dev.draki.e2e");
+        let secondary_cfg = SingleInstanceConfig::new("dev.draki.e2e")
+            .expect("valid config")
+            .with_socket_dir(dir.path())
+            .with_payload(forwarded_payload.clone());
+
+        let err = SingleInstanceGuard::acquire(
+            &secondary_cfg,
+            secondary_host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .err()
+        .expect("secondary must observe primary");
+        assert!(matches!(
+            err,
+            SingleInstanceError::AlreadyRunning { forwarded: true }
+        ));
+
+        let received = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("primary listener must receive forwarded payload");
+        assert_eq!(received, forwarded_payload);
+
+        let first_cmd = cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("AppHandle must receive PluginEvent");
+        match first_cmd {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, EVENT_SECOND_INSTANCE);
+                let decoded: SecondInstancePayload =
+                    serde_json::from_str(&payload).expect("payload must be valid JSON");
+                assert_eq!(decoded, forwarded_payload);
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+
+        let second_cmd = cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("AppHandle must receive WindowCommand::Focus");
+        assert_eq!(second_cmd, AppCommand::Window(WindowCommand::Focus));
+
+        // Second consecutive secondary also succeeds through acquire_or_forward.
+        let second_payload = SecondInstancePayload::new(
+            vec!["draki".to_string(), "--open".to_string()],
+            "/tmp",
+        );
+        let outcome = SingleInstanceGuard::acquire_or_forward(
+            &SingleInstanceConfig::new("dev.draki.e2e")
+                .expect("valid config")
+                .with_socket_dir(dir.path())
+                .with_payload(second_payload.clone()),
+            secondary_host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .expect("acquire_or_forward must report SecondaryForwarded");
+        assert_eq!(outcome.status(), SingleInstanceStatus::SecondaryForwarded);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("primary must receive second payload"),
+            second_payload
+        );
+
+        drop(primary_guard);
+        assert!(
+            !endpoint.exists(),
+            "endpoint file must be removed immediately when guard drops"
+        );
+
+        // A new primary can now acquire cleanly on the same app_id and directory.
+        let replacement = SingleInstanceGuard::acquire(
+            &primary_cfg,
+            primary_host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .expect("new primary must acquire after previous primary dropped");
+        assert!(replacement.endpoint_path().exists());
+        drop(replacement);
+        assert!(!endpoint.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovers_from_stale_unix_socket_and_ignores_corrupt_peer_messages() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let cfg = SingleInstanceConfig::new("dev.draki.stale-test")
+            .expect("valid config")
+            .with_socket_dir(dir.path());
+        let endpoint = cfg.endpoint_path();
+
+        // Create a real stale Unix socket (bound then dropped without unlinking).
+        {
+            let _stale = UnixListener::bind(&endpoint).expect("bind stale socket");
+        }
+        assert!(endpoint.exists(), "stale socket file must exist before recovery");
+
+        let host = test_lifecycle("dev.draki.stale-test");
+        let cmd_rx = host.command_receiver();
+        let (tx, rx) = flume::bounded(2);
+        let guard = SingleInstanceGuard::acquire(
+            &cfg,
+            host.handle(),
+            Arc::new(ChannelListener { tx }),
+        )
+        .expect("primary must remove stale socket and bind cleanly");
+
+        // Send corrupt JSON from a rogue peer; listener must reject it without ACK or events.
+        {
+            let mut rogue = UnixStream::connect(guard.endpoint_path()).expect("connect rogue");
+            rogue
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            rogue
+                .write_all(b"{not-valid-json\n")
+                .expect("write corrupt payload");
+            rogue.shutdown(Shutdown::Write).expect("shutdown write");
+            let mut ack = String::new();
+            let bytes = rogue.read_to_string(&mut ack).expect("read rogue response");
+            assert_eq!(bytes, 0, "corrupt peer must not receive an ACK, got `{ack}`");
+        }
+
+        let valid_payload = SecondInstancePayload::new(
+            vec!["draki".to_string(), "draki://ok".to_string()],
+            "/valid",
+        );
+        let outcome = SingleInstanceGuard::acquire_or_forward(
+            &SingleInstanceConfig::new("dev.draki.stale-test")
+                .expect("valid config")
+                .with_socket_dir(dir.path())
+                .with_payload(valid_payload.clone()),
+            host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .expect("valid secondary must still forward after corrupt message");
+        assert_eq!(outcome.status(), SingleInstanceStatus::SecondaryForwarded);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("listener must receive valid payload"),
+            valid_payload
+        );
+        assert!(rx.try_recv().is_err(), "corrupt message must not notify listener");
+
+        match cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("valid secondary plugin event")
+        {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, EVENT_SECOND_INSTANCE);
+                let decoded: SecondInstancePayload = serde_json::from_str(&payload).unwrap();
+                assert_eq!(decoded, valid_payload);
+            }
+            other => panic!("expected PluginEvent, got {other:?}"),
+        }
+        assert_eq!(
+            cmd_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("valid secondary focus command"),
+            AppCommand::Window(WindowCommand::Focus)
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "corrupt message must not emit any commands"
+        );
+    }
+
+    #[test]
+    fn plugin_integrates_with_app_lifecycle_and_rejects_wasm() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let (tx, rx) = flume::bounded(2);
+
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebApp",
+            "dev.draki.web",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let err = wasm_host
+            .register_plugin(SingleInstancePlugin::new())
+            .err()
+            .expect("desktop-only plugin must fail on wasm");
+        assert!(matches!(
+            err,
+            PluginError::UnsupportedPlatform {
+                plugin: PLUGIN_NAME,
+                target: TargetPlatform::Wasm
+            }
+        ));
+
+        let mut primary = test_lifecycle("dev.draki.lifecycle");
+        primary
+            .register_plugin(
+                SingleInstancePlugin::new()
+                    .with_app_id("dev.draki.custom-override")
+                    .with_socket_dir(dir.path())
+                    .with_focus_on_second_instance(false)
+                    .with_listener(Arc::new(ChannelListener { tx })),
+            )
+            .expect("register primary plugin");
+        primary.boot().expect("primary boot must succeed");
+
+        let expected_payload =
+            SecondInstancePayload::new(vec!["draki".to_string(), "file.md".to_string()], "/docs");
+        let mut secondary = test_lifecycle("dev.draki.other-host-id");
+        secondary
+            .register_plugin(
+                SingleInstancePlugin::new()
+                    .with_app_id("dev.draki.custom-override")
+                    .with_socket_dir(dir.path())
+                    .with_payload(expected_payload.clone()),
+            )
+            .expect("register secondary plugin");
+        let boot_err = secondary
+            .boot()
+            .expect_err("secondary boot must fail after forwarding");
+        assert!(matches!(
+            boot_err,
+            PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                ref message
+            } if message.contains("forwarded: true")
+        ));
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("primary must receive payload"),
+            expected_payload
+        );
+        // Focus command was disabled on primary plugin config.
+        let cmd_rx = primary.command_receiver();
+        match cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("primary must receive plugin event")
+        {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, EVENT_SECOND_INSTANCE);
+                let decoded: SecondInstancePayload =
+                    serde_json::from_str(&payload).expect("payload must be valid JSON");
+                assert_eq!(decoded, expected_payload);
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "WindowCommand::Focus must not be emitted when disabled"
+        );
+
+        primary.shutdown();
+
+        // After shutdown, a fresh lifecycle boots as primary cleanly.
+        let mut third = test_lifecycle("dev.draki.other-host-id");
+        third
+            .register_plugin(
+                SingleInstancePlugin::new()
+                    .with_app_id("dev.draki.custom-override")
+                    .with_socket_dir(dir.path()),
+            )
+            .expect("register third plugin");
+        third
+            .boot()
+            .expect("third instance must acquire lock after primary shutdown");
+    }
+
+    #[test]
+    fn rejects_oversized_payload_lock_failure_and_invalid_plugin_app_id_override() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let host = test_lifecycle("dev.draki.limits");
+
+        // Oversized payload (> 64 KiB) fails before binding or connecting.
+        let huge_payload = SecondInstancePayload::new(vec!["a".repeat(70 * 1024)], "/tmp");
+        let huge_cfg = SingleInstanceConfig::new("dev.draki.limits")
+            .unwrap()
+            .with_socket_dir(dir.path())
+            .with_payload(huge_payload);
+        let ipc_err = SingleInstanceGuard::acquire(
+            &huge_cfg,
+            host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .err()
+        .expect("oversized payload must fail");
+        assert!(matches!(
+            ipc_err,
+            SingleInstanceError::IpcFailed { ref message }
+                if message.contains("exceeds maximum size")
+        ));
+
+        // LockFailed when socket_dir is an existing regular file.
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"file").expect("create blocker file");
+        let lock_cfg = SingleInstanceConfig::new("dev.draki.limits")
+            .unwrap()
+            .with_socket_dir(&blocker);
+        let lock_err = SingleInstanceGuard::acquire(
+            &lock_cfg,
+            host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .err()
+        .expect("file-as-socket-dir must fail with LockFailed");
+        assert!(matches!(lock_err, SingleInstanceError::LockFailed { .. }));
+
+        // Invalid app_id override fails plugin boot with PluginError::InitFailed.
+        let mut bad_host = test_lifecycle("dev.draki.valid");
+        bad_host
+            .register_plugin(
+                SingleInstancePlugin::new()
+                    .with_app_id("bad/override")
+                    .with_socket_dir(dir.path()),
+            )
+            .unwrap();
+        let boot_err = bad_host.boot().expect_err("invalid override must fail boot");
+        assert!(matches!(
+            boot_err,
+            PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                ref message
+            } if message.contains("bad/override")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_unforwarded_when_existing_listener_closes_without_ack() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let cfg = SingleInstanceConfig::new("dev.draki.no-ack")
+            .unwrap()
+            .with_socket_dir(dir.path())
+            .with_payload(SecondInstancePayload::new(vec!["draki".to_string()], "/tmp"));
+        let endpoint = cfg.endpoint_path();
+        let listener = UnixListener::bind(&endpoint).expect("bind silent listener");
+        let (ready_tx, ready_rx) = flume::bounded::<()>(1);
+        let server = std::thread::spawn(move || {
+            let _ = ready_tx.send(());
+            let _ = listener.accept();
+        });
+        ready_rx.recv().expect("server thread started");
+
+        let host = test_lifecycle("dev.draki.no-ack");
+        let err = SingleInstanceGuard::acquire_or_forward(
+            &cfg,
+            host.handle(),
+            Arc::new(DummySecondInstanceListener),
+        )
+        .err()
+        .expect("missing ACK must surface AlreadyRunning { forwarded: false }");
+        assert!(matches!(
+            err,
+            SingleInstanceError::AlreadyRunning { forwarded: false }
+        ));
+        server.join().expect("join server thread");
+    }
+
+    #[test]
+    fn concurrent_acquire_or_forward_elects_exactly_one_primary_and_forwards_all_others() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let workers = 4usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let (tx, rx) = flume::bounded(workers);
+        let (done_tx, done_rx) = flume::bounded::<()>(1);
+        let (primary_ready_tx, primary_ready_rx) = flume::bounded::<()>(1);
+
+        let mut handles = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let socket_dir = dir.path().to_path_buf();
+            let barrier = Arc::clone(&barrier);
+            let tx = tx.clone();
+            let done_rx = done_rx.clone();
+            let primary_ready_tx = primary_ready_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let host = test_lifecycle("dev.draki.race");
+                let cfg = SingleInstanceConfig::new("dev.draki.race")
+                    .unwrap()
+                    .with_socket_dir(socket_dir)
+                    .with_payload(SecondInstancePayload::new(
+                        vec![format!("worker-{idx}")],
+                        "/race",
+                    ));
+                barrier.wait();
+                let outcome = SingleInstanceGuard::acquire_or_forward(
+                    &cfg,
+                    host.handle(),
+                    Arc::new(ChannelListener { tx }),
+                )
+                .expect("acquire_or_forward must elect Primary or SecondaryForwarded");
+                let status = outcome.status();
+                if let SingleInstanceOutcome::Primary(_guard) = outcome {
+                    let _ = primary_ready_tx.send(());
+                    let _ = done_rx.recv();
+                }
+                status
+            }));
+        }
+
+        primary_ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("one worker must become primary");
+
+        let mut received = Vec::with_capacity(workers - 1);
+        for _ in 0..(workers - 1) {
+            received.push(
+                rx.recv_timeout(Duration::from_secs(2))
+                    .expect("primary must receive every secondary payload"),
+            );
+        }
+        let _ = done_tx.send(());
+
+        let statuses: Vec<SingleInstanceStatus> = handles
+            .into_iter()
+            .map(|h| h.join().expect("worker panicked"))
+            .collect();
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|&&s| s == SingleInstanceStatus::Primary)
+                .count(),
+            1
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|&&s| s == SingleInstanceStatus::SecondaryForwarded)
+                .count(),
+            workers - 1
+        );
+        assert_eq!(received.len(), workers - 1);
+
+        // No leftover socket or lock files remain after primary exits.
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read temp dir")
+            .collect();
+        assert!(leftover.is_empty(), "expected clean socket_dir, found {leftover:?}");
+    }
+}

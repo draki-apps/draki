@@ -1,0 +1,13 @@
+[package]
+name = "draki-plugin-deep-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+draki-runtime = { path = "../../crates/draki-runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+url = "2"

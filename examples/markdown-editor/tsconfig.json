@@ -11,5 +11,5 @@
       "@/*": ["./*"]
     }
   },
-  "include": ["app/**/*", "draki.config.ts"]
+  "include": ["app/**/*"]
 }

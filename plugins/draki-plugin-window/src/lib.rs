@@ -1,0 +1,628 @@
+//! Desktop window state persistence, vibrancy effects, and command controller plugin for Draki.
+
+mod controller;
+mod error;
+mod state;
+mod vibrancy;
+
+use std::path::PathBuf;
+
+use draki_runtime::{
+    BootContext, DESKTOP_TARGETS, DrakiPlugin, PluginError, TargetPlatform, WindowHandleRef,
+};
+
+pub use controller::WindowController;
+pub use error::WindowError;
+pub use state::{
+    FileWindowStateStore, InMemoryWindowStateStore, VibrancyEffect, WindowState, WindowStateStore,
+    WindowStateTracker,
+};
+pub use vibrancy::apply_vibrancy_effect;
+
+/// Desktop plugin that restores saved window geometry on boot, applies vibrancy on window ready,
+/// and persists window state on shutdown (with RAII `Drop` fallback).
+pub struct WindowPlugin<S: WindowStateStore = FileWindowStateStore> {
+    store: S,
+    tracker: WindowStateTracker,
+    strict_vibrancy: bool,
+    booted: bool,
+    persisted: bool,
+}
+
+impl WindowPlugin<FileWindowStateStore> {
+    pub fn with_file(path: impl Into<PathBuf>) -> Self {
+        Self::new(FileWindowStateStore::new(path))
+    }
+
+    pub fn for_app(app_id: &str) -> Result<Self, WindowError> {
+        Ok(Self::new(FileWindowStateStore::for_app(app_id)?))
+    }
+}
+
+impl<S: WindowStateStore> WindowPlugin<S> {
+    pub fn new(store: S) -> Self {
+        Self {
+            store,
+            tracker: WindowStateTracker::new(WindowState::default()),
+            strict_vibrancy: false,
+            booted: false,
+            persisted: false,
+        }
+    }
+
+    pub fn with_default_state(self, default_state: WindowState) -> Result<Self, WindowError> {
+        self.tracker.replace(default_state)?;
+        Ok(self)
+    }
+
+    /// When enabled, unsupported or missing native handles fail `on_window_ready` instead of
+    /// emitting a non-fatal diagnostic event.
+    pub fn with_strict_vibrancy(mut self, strict: bool) -> Self {
+        self.strict_vibrancy = strict;
+        self
+    }
+
+    pub fn tracker(&self) -> WindowStateTracker {
+        self.tracker.clone()
+    }
+
+    fn persist_if_needed(&mut self) -> Result<(), WindowError> {
+        if !self.booted || self.persisted {
+            return Ok(());
+        }
+        let snapshot = self.tracker.snapshot();
+        self.persisted = true;
+        self.store.save(&snapshot)
+    }
+}
+
+impl<S: WindowStateStore> Drop for WindowPlugin<S> {
+    fn drop(&mut self) {
+        let _ = self.persist_if_needed();
+    }
+}
+
+impl<S: WindowStateStore + 'static> DrakiPlugin for WindowPlugin<S> {
+    fn name(&self) -> &'static str {
+        "window"
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        let loaded = self.store.load().map_err(|err| PluginError::InitFailed {
+            plugin: self.name(),
+            message: err.to_string(),
+        })?;
+
+        let state = match loaded {
+            Some(persisted) => {
+                self.tracker
+                    .replace(persisted.clone())
+                    .map_err(|err| PluginError::InitFailed {
+                        plugin: self.name(),
+                        message: err.to_string(),
+                    })?;
+                persisted
+            }
+            None => {
+                let fallback = self.tracker.snapshot();
+                fallback.validate().map_err(|err| PluginError::InitFailed {
+                    plugin: self.name(),
+                    message: err.to_string(),
+                })?;
+                fallback
+            }
+        };
+
+        let controller = WindowController::new(ctx.handle().clone());
+        let map_cmd_err = |err: WindowError| PluginError::InitFailed {
+            plugin: "window",
+            message: err.to_string(),
+        };
+
+        controller
+            .set_size(state.width, state.height)
+            .map_err(map_cmd_err)?;
+        if let (Some(x), Some(y)) = (state.x, state.y) {
+            controller.set_position(x, y).map_err(map_cmd_err)?;
+        }
+        controller
+            .set_decorations(state.decorations)
+            .map_err(map_cmd_err)?;
+        controller
+            .set_always_on_top(state.always_on_top)
+            .map_err(map_cmd_err)?;
+        if state.maximized {
+            controller.maximize().map_err(map_cmd_err)?;
+        }
+
+        self.booted = true;
+        self.persisted = false;
+        Ok(())
+    }
+
+    fn on_window_ready(
+        &mut self,
+        ctx: &BootContext,
+        window: &WindowHandleRef<'_>,
+    ) -> Result<(), PluginError> {
+        let effect = self.tracker.snapshot().vibrancy;
+        if effect == VibrancyEffect::None {
+            return Ok(());
+        }
+
+        match apply_vibrancy_effect(window, effect) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if !self.strict_vibrancy
+                    && matches!(
+                        err,
+                        WindowError::MissingWindowHandle { .. }
+                            | WindowError::VibrancyUnsupported { .. }
+                    ) =>
+            {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event("window", "vibrancy_unavailable", err.to_string());
+                Ok(())
+            }
+            Err(err) => Err(PluginError::OperationFailed {
+                plugin: self.name(),
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn on_shutdown(&mut self, ctx: &BootContext) {
+        if let Err(err) = self.persist_if_needed() {
+            let _ = ctx
+                .handle()
+                .emit_plugin_event("window", "persist_error", err.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use draki_runtime::{AppCommand, AppLifecycle, EngineKind, WindowCommand};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct CountingStore {
+        state: Mutex<Option<WindowState>>,
+        saves: AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn new(initial: Option<WindowState>) -> Self {
+            Self {
+                state: Mutex::new(initial),
+                saves: AtomicUsize::new(0),
+            }
+        }
+
+        fn save_count(&self) -> usize {
+            self.saves.load(Ordering::SeqCst)
+        }
+    }
+
+    impl WindowStateStore for CountingStore {
+        fn load(&self) -> Result<Option<WindowState>, WindowError> {
+            let guard = self.state.lock().expect("counting store mutex poisoned");
+            Ok(guard.clone())
+        }
+
+        fn save(&self, state: &WindowState) -> Result<(), WindowError> {
+            state.validate()?;
+            let mut guard = self.state.lock().expect("counting store mutex poisoned");
+            *guard = Some(state.clone());
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn file_store_roundtrips_and_overwrites_atomically_without_leaving_temp_files() {
+        let dir = TempDir::new().expect("create temp dir");
+        let path = dir.path().join("nested").join("window-state.json");
+        let store = FileWindowStateStore::new(&path);
+
+        assert_eq!(store.load().expect("missing file returns None"), None);
+
+        let initial = WindowState::default()
+            .with_size(1440.0, 900.0)
+            .with_position(-120.0, -40.0)
+            .with_maximized(true)
+            .with_always_on_top(true)
+            .with_decorations(false)
+            .with_vibrancy(VibrancyEffect::HudWindow);
+
+        store.save(&initial).expect("save valid window state");
+        assert_eq!(store.load().expect("load saved state"), Some(initial.clone()));
+
+        // Failed save must NOT corrupt or overwrite the previously persisted valid file.
+        let invalid = WindowState::default().with_size(f32::NAN, 600.0);
+        assert!(matches!(
+            store.save(&invalid),
+            Err(WindowError::InvalidDimensions { width, height })
+                if width.is_nan() && height == 600.0
+        ));
+        assert_eq!(
+            store.load().expect("valid state preserved after failed save"),
+            Some(initial)
+        );
+
+        // Second valid save replaces existing file atomically with zero stray temp files.
+        let updated = WindowState::default()
+            .with_size(1920.0, 1080.0)
+            .with_position(0.0, 24.0)
+            .with_vibrancy(VibrancyEffect::Blur);
+        store.save(&updated).expect("atomic overwrite");
+        assert_eq!(store.load().expect("load overwritten state"), Some(updated));
+
+        let entries: Vec<_> = fs::read_dir(path.parent().expect("parent dir"))
+            .expect("read store directory")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(entries, vec!["window-state.json"]);
+    }
+
+    #[test]
+    fn file_store_rejects_corrupted_json_invalid_geometry_and_unsafe_app_ids() {
+        let dir = TempDir::new().expect("create temp dir");
+
+        let corrupt_path = dir.path().join("corrupt.json");
+        fs::write(&corrupt_path, "{ not valid json").expect("write corrupt fixture");
+        let err = FileWindowStateStore::new(&corrupt_path)
+            .load()
+            .expect_err("corrupted JSON must fail");
+        assert!(matches!(err, WindowError::Serialization(_)));
+
+        let zero_path = dir.path().join("zero.json");
+        fs::write(
+            &zero_path,
+            r#"{"width":0.0,"height":800.0,"maximized":false,"alwaysOnTop":false,"decorations":true,"vibrancy":"none"}"#,
+        )
+        .expect("write zero-width fixture");
+        assert!(matches!(
+            FileWindowStateStore::new(&zero_path).load(),
+            Err(WindowError::InvalidDimensions {
+                width,
+                height
+            }) if width == 0.0 && height == 800.0
+        ));
+
+        let neg_path = dir.path().join("negative.json");
+        fs::write(
+            &neg_path,
+            r#"{"width":1024.0,"height":-50.0,"maximized":false,"alwaysOnTop":false,"decorations":true,"vibrancy":"none"}"#,
+        )
+        .expect("write negative-height fixture");
+        assert!(matches!(
+            FileWindowStateStore::new(&neg_path).load(),
+            Err(WindowError::InvalidDimensions {
+                width,
+                height
+            }) if width == 1024.0 && height == -50.0
+        ));
+
+        let nan_store = FileWindowStateStore::new(dir.path().join("nan.json"));
+        assert!(matches!(
+            nan_store.save(&WindowState::default().with_size(1000.0, f32::NAN)),
+            Err(WindowError::InvalidDimensions { width, height })
+                if width == 1000.0 && height.is_nan()
+        ));
+        assert!(matches!(
+            nan_store.save(&WindowState::default().with_size(f32::INFINITY, 600.0)),
+            Err(WindowError::InvalidDimensions { width, height })
+                if width.is_infinite() && height == 600.0
+        ));
+        assert!(!nan_store.path().exists());
+
+        assert!(matches!(
+            nan_store.save(&WindowState::default().with_position(f32::INFINITY, 10.0)),
+            Err(WindowError::InvalidPosition { x, y }) if x.is_infinite() && y == 10.0
+        ));
+        assert!(matches!(
+            (WindowState {
+                x: Some(42.0),
+                y: None,
+                ..WindowState::default()
+            })
+            .validate(),
+            Err(WindowError::IncompletePosition)
+        ));
+        assert!(matches!(
+            (WindowState {
+                x: None,
+                y: Some(42.0),
+                ..WindowState::default()
+            })
+            .validate(),
+            Err(WindowError::IncompletePosition)
+        ));
+
+        for bad_id in ["", "   ", "../escape", "a/b", "a\\b", "bad\0id"] {
+            assert!(matches!(
+                FileWindowStateStore::for_app(bad_id),
+                Err(WindowError::InvalidAppId { ref app_id }) if app_id == bad_id
+            ));
+        }
+    }
+
+    #[test]
+    fn window_plugin_restores_state_in_order_handles_headless_vibrancy_and_persists_once() {
+        let dir = TempDir::new().expect("create temp dir");
+        let state_path = dir.path().join("state.json");
+        let store = FileWindowStateStore::new(&state_path);
+
+        let saved = WindowState::default()
+            .with_size(1100.0, 720.0)
+            .with_position(64.0, 48.0)
+            .with_decorations(false)
+            .with_always_on_top(true)
+            .with_maximized(true)
+            .with_vibrancy(VibrancyEffect::Sidebar);
+        store.save(&saved).expect("seed saved state");
+
+        let plugin = WindowPlugin::with_file(&state_path);
+        let tracker = plugin.tracker();
+
+        {
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "DrakiEditor",
+                "dev.draki.editor",
+                EngineKind::Iced,
+                TargetPlatform::Macos,
+                32,
+            );
+            let rx = host.command_receiver();
+            host.register_plugin(plugin)
+                .expect("window plugin supports desktop");
+
+            host.boot().expect("boot restores saved state");
+
+            let commands: Vec<AppCommand> = rx.try_iter().collect();
+            assert_eq!(
+                commands,
+                vec![
+                    AppCommand::Window(WindowCommand::SetSize {
+                        width: 1100.0,
+                        height: 720.0,
+                    }),
+                    AppCommand::Window(WindowCommand::SetPosition { x: 64.0, y: 48.0 }),
+                    AppCommand::Window(WindowCommand::SetDecorations(false)),
+                    AppCommand::Window(WindowCommand::SetAlwaysOnTop(true)),
+                    AppCommand::Window(WindowCommand::SetMaximized(true)),
+                ]
+            );
+
+            // Headless window degrades gracefully with a descriptive diagnostic event.
+            host.notify_window_ready(&WindowHandleRef::headless("main"))
+                .expect("headless vibrancy degrades gracefully");
+            let ready_events: Vec<AppCommand> = rx.try_iter().collect();
+            assert_eq!(ready_events.len(), 1);
+            assert!(matches!(
+                &ready_events[0],
+                AppCommand::Plugin(ev)
+                    if ev.plugin == "window"
+                        && ev.kind == "vibrancy_unavailable"
+                        && ev.payload.contains("main")
+                        && ev.payload.contains("no native handle")
+            ));
+
+            // Invalid tracker update must roll back and leave previous snapshot untouched.
+            assert!(matches!(
+                tracker.update(|s| s.width = -1.0),
+                Err(WindowError::InvalidDimensions { width, .. }) if width == -1.0
+            ));
+            assert_eq!(tracker.snapshot(), saved);
+
+            tracker
+                .update(|s| {
+                    s.width = 1600.0;
+                    s.height = 960.0;
+                    s.x = Some(200.0);
+                    s.y = Some(150.0);
+                    s.maximized = false;
+                })
+                .expect("update live window state");
+        }
+
+        let reloaded = store
+            .load()
+            .expect("reload persisted state")
+            .expect("state file must exist after shutdown");
+        let expected_reloaded = saved
+            .with_size(1600.0, 960.0)
+            .with_position(200.0, 150.0)
+            .with_maximized(false);
+        assert_eq!(reloaded, expected_reloaded);
+
+        // Verify explicit shutdown + Drop persists exactly once (idempotent persistence).
+        let counting_store = Arc::new(CountingStore::new(None));
+        {
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "OnceApp",
+                "dev.draki.once",
+                EngineKind::Gpui,
+                TargetPlatform::Linux,
+                16,
+            );
+            let rx = host.command_receiver();
+            let plugin = WindowPlugin::new(Arc::clone(&counting_store))
+                .with_default_state(WindowState::default().with_size(900.0, 600.0))
+                .expect("valid default state")
+                .with_strict_vibrancy(true);
+            host.register_plugin(plugin).expect("register plugin");
+            host.boot().expect("empty-store boot succeeds");
+
+            // Empty store omits SetPosition and SetMaximized when defaults have none/false.
+            let boot_cmds: Vec<AppCommand> = rx.try_iter().collect();
+            assert_eq!(
+                boot_cmds,
+                vec![
+                    AppCommand::Window(WindowCommand::SetSize {
+                        width: 900.0,
+                        height: 600.0,
+                    }),
+                    AppCommand::Window(WindowCommand::SetDecorations(true)),
+                    AppCommand::Window(WindowCommand::SetAlwaysOnTop(false)),
+                ]
+            );
+
+            // VibrancyEffect::None succeeds silently even under strict vibrancy mode.
+            host.notify_window_ready(&WindowHandleRef::headless("main"))
+                .expect("VibrancyEffect::None succeeds silently");
+            assert!(rx.is_empty());
+
+            host.shutdown();
+            assert_eq!(counting_store.save_count(), 1);
+        }
+        assert_eq!(counting_store.save_count(), 1);
+    }
+
+    #[test]
+    fn failed_boot_propagates_init_error_without_clobbering_corrupt_state_file() {
+        let dir = TempDir::new().expect("create temp dir");
+        let path = dir.path().join("window-state.json");
+        fs::write(&path, "{corrupt").expect("seed corrupt file");
+
+        {
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "App",
+                "dev.draki.app",
+                EngineKind::Iced,
+                TargetPlatform::Macos,
+                16,
+            );
+            host.register_plugin(WindowPlugin::with_file(&path))
+                .expect("register window plugin");
+            let err = host.boot().expect_err("corrupt file must fail boot");
+            assert!(matches!(
+                err,
+                PluginError::InitFailed {
+                    plugin: "window",
+                    ref message
+                } if message.contains("serialize or deserialize")
+            ));
+        }
+
+        // Drop must NOT overwrite the corrupt state file with defaults when boot failed.
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "{corrupt");
+
+        // Reject invalid default state upfront as well.
+        let store = InMemoryWindowStateStore::new(None).expect("empty store");
+        let err = WindowPlugin::new(store)
+            .with_default_state(WindowState::default().with_size(0.0, 400.0))
+            .err()
+            .expect("invalid default state must be rejected");
+        assert!(matches!(err, WindowError::InvalidDimensions { .. }));
+    }
+
+    #[test]
+    fn window_plugin_rejects_wasm_target_and_strict_vibrancy_errors_when_headless() {
+        let store = InMemoryWindowStateStore::new(None).expect("empty in-memory store");
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebApp",
+            "dev.draki.web",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let err = wasm_host
+            .register_plugin(WindowPlugin::new(store))
+            .err()
+            .expect("window plugin is desktop-only");
+        assert!(matches!(
+            err,
+            PluginError::UnsupportedPlatform {
+                plugin: "window",
+                target: TargetPlatform::Wasm,
+            }
+        ));
+
+        let strict_store = InMemoryWindowStateStore::new(Some(
+            WindowState::default().with_vibrancy(VibrancyEffect::Mica),
+        ))
+        .expect("seed strict store");
+        let mut desktop_host = AppLifecycle::with_target_and_capacity(
+            "DesktopApp",
+            "dev.draki.desktop",
+            EngineKind::Gpui,
+            TargetPlatform::Windows,
+            16,
+        );
+        desktop_host
+            .register_plugin(WindowPlugin::new(strict_store).with_strict_vibrancy(true))
+            .expect("register strict window plugin");
+        desktop_host.boot().expect("boot succeeds");
+        let err = desktop_host
+            .notify_window_ready(&WindowHandleRef::headless("main"))
+            .expect_err("strict vibrancy must error without raw window handle");
+        assert!(matches!(
+            err,
+            PluginError::OperationFailed {
+                plugin: "window",
+                ref message,
+            } if message.contains("main") && message.contains("no native handle")
+        ));
+    }
+
+    #[test]
+    fn window_controller_validates_inputs_dispatches_tray_commands_and_reports_queue_full() {
+        let host = AppLifecycle::with_target_and_capacity(
+            "App",
+            "dev.draki.app",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            7,
+        );
+        let rx = host.command_receiver();
+        let ctrl = WindowController::new(host.handle());
+
+        assert!(matches!(
+            ctrl.set_size(0.0, 500.0),
+            Err(WindowError::InvalidDimensions { width, height })
+                if width == 0.0 && height == 500.0
+        ));
+        assert!(matches!(
+            ctrl.set_position(f32::NAN, 10.0),
+            Err(WindowError::InvalidPosition { x, y }) if x.is_nan() && y == 10.0
+        ));
+
+        ctrl.set_title("Hello").expect("set title");
+        ctrl.minimize().expect("minimize");
+        ctrl.hide_to_tray().expect("hide to tray");
+        ctrl.restore_from_tray().expect("restore from tray");
+        ctrl.close().expect("close");
+
+        // Capacity is 7 and 7 commands were enqueued; the 8th must fail with CommandQueueFull.
+        assert!(matches!(
+            ctrl.focus(),
+            Err(WindowError::CommandDispatch(PluginError::CommandQueueFull))
+        ));
+
+        let commands: Vec<AppCommand> = rx.try_iter().collect();
+        assert_eq!(
+            commands,
+            vec![
+                AppCommand::Window(WindowCommand::SetTitle("Hello".to_string())),
+                AppCommand::Window(WindowCommand::SetMinimized(true)),
+                AppCommand::Window(WindowCommand::SetVisible(false)),
+                AppCommand::Window(WindowCommand::SetVisible(true)),
+                AppCommand::Window(WindowCommand::SetMinimized(false)),
+                AppCommand::Window(WindowCommand::Focus),
+                AppCommand::Window(WindowCommand::Close),
+            ]
+        );
+    }
+}

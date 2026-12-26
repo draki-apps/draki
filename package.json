@@ -3,9 +3,9 @@
   "private": true,
   "packageManager": "pnpm@12.9.0",
   "scripts": {
-    "test:ts": "tsx --test packages/core/test/eval.test.tsx packages/core/test/primitives.test.tsx packages/ui/test/ui.test.tsx packages/iced-core/test/primitives.test.tsx packages/iced-core/test/codegen.test.ts",
-    "eval:demo": "pnpm --filter profile-demo-ui exec tsx ../../packages/core/src/cli.ts eval --entry app/page.tsx --xml",
-    "build:demos": "pnpm --filter profile-demo-ui exec tsx ../../packages/core/src/cli.ts build && pnpm --filter app-router-demo-ui exec tsx ../../packages/core/src/cli.ts build && pnpm --filter markdown-editor-ui exec tsx ../../packages/core/src/cli.ts build"
+    "test:ts": "tsx --test packages/core/test/eval.test.tsx packages/core/test/primitives.test.tsx packages/ui/test/ui.test.tsx packages/iced-core/test/primitives.test.tsx packages/iced-core/test/codegen.test.ts packages/gpui-core/test/primitives.test.tsx packages/gpui-core/test/codegen.test.ts packages/gpui-kit/test/gpui-kit.test.tsx",
+    "eval:demo": "cargo run -p draki-cli --bin draki -- eval --entry examples/profile-demo/app/page.tsx --xml",
+    "build:demos": "cargo run -p draki-cli --bin draki -- build --codegen-only --config examples/profile-demo/draki.json && cargo run -p draki-cli --bin draki -- build --codegen-only --config examples/app-router-demo/draki.json && cargo run -p draki-cli --bin draki -- build --codegen-only --config examples/markdown-editor/draki.json && cargo run -p draki-cli --bin draki -- build --codegen-only --config examples/markdown-editor-gpui/draki.json"
   },
   "devDependencies": {
     "tsx": "^4.19.3"

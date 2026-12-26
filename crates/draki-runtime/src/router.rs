@@ -104,6 +104,7 @@ pub enum RouterMessage {
     Replace(Location),
     Back,
     Forward,
+    Jump(usize),
 }
 
 /// Browser-like linear history stack supporting push, replace, back, and forward navigation.
@@ -149,6 +150,14 @@ impl Router {
         self.cursor + 1
     }
 
+    pub fn history(&self) -> &[Location] {
+        &self.history
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
     pub fn can_go_back(&self) -> bool {
         self.cursor > 0
     }
@@ -187,6 +196,15 @@ impl Router {
     pub fn forward(&mut self) -> bool {
         if self.cursor + 1 < self.history.len() {
             self.cursor += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn jump_to(&mut self, index: usize) -> bool {
+        if index < self.history.len() && index != self.cursor {
+            self.cursor = index;
             true
         } else {
             false
@@ -297,5 +315,41 @@ mod tests {
         assert!(!router.can_go_forward());
         assert_eq!(router.depth(), 2);
         assert_eq!(router.current_route::<SampleRoute>(), None);
+    }
+
+    #[test]
+    fn router_history_cursor_and_jump_to() {
+        let mut router = Router::new(Location::parse("/"));
+        assert_eq!(router.cursor(), 0);
+        assert_eq!(router.history().len(), 1);
+        assert_eq!(router.history()[0].pathname(), "/");
+
+        assert!(router.push(Location::parse("/settings/profile")));
+        assert!(router.push(Location::parse("/settings/billing?plan=pro")));
+        assert_eq!(router.cursor(), 2);
+        assert_eq!(router.history().len(), 3);
+
+        // Jumping to the current index or out-of-bounds returns false.
+        assert!(!router.jump_to(2));
+        assert!(!router.jump_to(3));
+        assert!(!router.jump_to(99));
+        assert_eq!(router.cursor(), 2);
+
+        // Valid backward and forward time-travel jumps.
+        assert!(router.jump_to(0));
+        assert_eq!(router.cursor(), 0);
+        assert_eq!(router.pathname(), "/");
+        assert!(!router.can_go_back());
+        assert!(router.can_go_forward());
+
+        assert!(router.jump_to(2));
+        assert_eq!(router.cursor(), 2);
+        assert_eq!(router.pathname(), "/settings/billing");
+        assert_eq!(router.query("plan"), Some("pro"));
+        assert!(router.can_go_back());
+        assert!(!router.can_go_forward());
+
+        // Jump variant roundtrip check.
+        assert_eq!(RouterMessage::Jump(1), RouterMessage::Jump(1));
     }
 }

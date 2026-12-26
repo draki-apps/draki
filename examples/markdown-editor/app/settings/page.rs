@@ -24,7 +24,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             hl_theme: "base16-ocean".to_string(),
-            font_family: "Inter".to_string(),
+            font_family: "Geist".to_string(),
             font_size: 14.0,
             auto_save: true,
             live_preview: true,
@@ -39,7 +39,7 @@ impl Default for State {
 impl State {
     pub fn reset_defaults(&mut self) {
         self.hl_theme = "base16-ocean".to_string();
-        self.font_family = "Inter".to_string();
+        self.font_family = "Geist".to_string();
         self.font_size = 14.0;
         self.auto_save = true;
         self.live_preview = true;

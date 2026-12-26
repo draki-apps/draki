@@ -1,0 +1,1712 @@
+import { relative } from "node:path";
+import {
+  StaticEvalError,
+  type AppIrTree,
+  type IrDocument,
+  type IrNode,
+  type IrValue,
+  type ParallelSlotEntry,
+  type RouteSegment,
+  type RustContractSpec,
+} from "@draki/core";
+import { buildCombinedViewFields, emitCombinedStateModule } from "./combined_emit.ts";
+import { emitContractRustModule } from "./contract_emit.ts";
+import {
+  ViewIdCounter,
+  collectReferencedFontAssets,
+  createViewHoistPool,
+  emitGpuiNode,
+  emitImagePoolConstants,
+  emitOwnedTextChildren,
+  emitSvgPoolConstants,
+} from "./emit.ts";
+import type { ViewHoistPool } from "./emit/hoist.ts";
+import {
+  AutoMessageCollector,
+  emitAutoStateModule,
+  emitGpuiEffectRuntime,
+} from "./state_emit.ts";
+
+function toPosixPath(p: string): string {
+  return p.replace(/\\/g, "/");
+}
+
+function irValueHasLocalAction(val: IrValue): boolean {
+  if (val.kind === "local_action") return true;
+  if (val.kind === "combined_action") {
+    return val.actions.some((a) => a.kind === "local_action");
+  }
+  if (val.kind === "node") return irHasLocalActions(val.node);
+  if (val.kind === "table_spec") {
+    return val.columns.some(
+      (col) =>
+        (col.header_node ? irHasLocalActions(col.header_node) : false) ||
+        (col.cell ? irHasLocalActions(col.cell) : false) ||
+        (col.static_cells ? col.static_cells.some(irHasLocalActions) : false),
+    );
+  }
+  if (val.kind === "pane_grid_spec") {
+    return val.panes.some((pane) => irHasLocalActions(pane.body));
+  }
+  return false;
+}
+
+function irHasLocalActions(node: IrNode): boolean {
+  for (const val of Object.values(node.props)) {
+    if (irValueHasLocalAction(val)) return true;
+  }
+  for (const child of node.children) {
+    if (child.kind === "node" && irHasLocalActions(child.node)) return true;
+  }
+  return false;
+}
+
+function emitSegmentMatchCondition(segments: RouteSegment[]): {
+  cond: string;
+  extracts: string[];
+} {
+  if (segments.length === 0) return { cond: "segments.is_empty()", extracts: [] };
+  const checks = [`segments.len() == ${segments.length}`];
+  const extracts: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (seg.kind === "static") {
+      checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+    } else {
+      checks.push(`!segments[${i}].is_empty()`);
+      extracts.push(`${seg.name}: segments[${i}].to_string()`);
+    }
+  }
+  return { cond: checks.join(" && "), extracts };
+}
+
+function emitInitialUrl(segments: RouteSegment[]): string {
+  if (segments.length === 0) return "/";
+  return "/" + segments.map((s) => (s.kind === "static" ? s.name : "default")).join("/");
+}
+
+function formatDynamicStatePattern(
+  allParams: readonly string[],
+  neededParams: readonly string[],
+): string {
+  if (neededParams.length === 0) return "{ state, .. }";
+  return neededParams.length >= allParams.length
+    ? `{ state, ${neededParams.join(", ")} }`
+    : `{ state, ${neededParams.join(", ")}, .. }`;
+}
+
+function formatUpdateCallArgs(
+  updateParams: readonly string[],
+  updateNeedsPathname: boolean,
+): string {
+  const args = ["msg", ...updateParams.map((p) => `${p}.as_str()`)];
+  if (updateNeedsPathname) args.push("self.router.pathname()");
+  return args.join(", ");
+}
+
+interface EmittedUnit {
+  body: string;
+  hoistPool: ViewHoistPool;
+  autoMessages?: AutoMessageCollector;
+  isCombined: boolean;
+  stateModName: string;
+  stateType?: string;
+  msgModName: string;
+  messageType?: string;
+  hasState: boolean;
+  hasMsg: boolean;
+  hasOnMount: boolean;
+  hasNewConstructor: boolean;
+  updateParams: string[];
+  updateNeedsPathname: boolean;
+}
+
+interface Collector {
+  outDir: string;
+  modDecls: string[];
+  paramsStructs: string[];
+  routeVariants: string[];
+  routeMatchBlocks: string[];
+  routeToPathArms: string[];
+  appMsgVariants: string[];
+  layoutStateFields: string[];
+  layoutMountExprs: string[];
+  layoutHasState: boolean[];
+  pageStateVariants: string[];
+  fromRouteArms: string[];
+  pageMountArms: string[];
+  updateArms: string[];
+  viewArms: string[];
+  titleArms: string[];
+  defaultTitleExpr?: string;
+  viewFns: string[];
+  svgPool: Map<string, string>;
+  imagePool: Map<string, string>;
+}
+
+function emitUnit(
+  opts: {
+    moduleName: string;
+    rsPath?: string;
+    contract?: RustContractSpec;
+    ir: IrDocument;
+    modeKind: "routed_page" | "routed_layout";
+    appMsgVariant: string;
+    routeParams?: readonly string[];
+    pages: AppIrTree["pages"];
+  },
+  col: Collector,
+): EmittedUnit {
+  const { moduleName, rsPath, contract, ir, modeKind, appMsgVariant, routeParams, pages } = opts;
+  const localStates = ir.local_states ?? [];
+
+  if (rsPath && !contract) {
+    throw new StaticEvalError(
+      `Rust module "${rsPath}" must annotate its state struct with #[draki_model].`,
+    );
+  }
+
+  const needsUiAutoModule = localStates.length > 0 || irHasLocalActions(ir.root);
+  const isCombined = Boolean(contract) && needsUiAutoModule;
+  const isAutoState = !contract && needsUiAutoModule;
+  const autoMessages = isCombined
+    ? new AutoMessageCollector(localStates, "UiMessage")
+    : isAutoState
+      ? new AutoMessageCollector(localStates)
+      : undefined;
+  const contractMod = contract ? emitContractRustModule(moduleName, contract) : undefined;
+  const combinedFields =
+    isCombined && contractMod ? buildCombinedViewFields(moduleName, contractMod) : undefined;
+  const tentativeMsgPath = combinedFields
+    ? `${combinedFields.combinedModName}::Message`
+    : isAutoState
+      ? `${moduleName}::Message`
+      : contractMod?.hasMsg
+        ? `${contractMod.msgModName}::${contractMod.messageType}`
+        : undefined;
+
+  const hoistPool = createViewHoistPool(ir.root);
+  const body = emitGpuiNode(ir.root, {
+    ...(combinedFields ? combinedFields.ctxFields : {}),
+    mode: {
+      kind: modeKind,
+      pages,
+      msgPath: tentativeMsgPath,
+      appMsgVariant: tentativeMsgPath ? appMsgVariant : undefined,
+      ...(contract ? { stateModPath: moduleName } : {}),
+    },
+    svgPool: col.svgPool,
+    imagePool: col.imagePool,
+    hoistPool,
+    autoMessages,
+    idCounter: new ViewIdCounter(),
+  });
+
+  let stateModName = moduleName;
+  let stateType = contract?.structName;
+  let msgModName = contractMod ? contractMod.msgModName : moduleName;
+  let messageType = contractMod?.hasMsg ? contractMod.messageType : undefined;
+  const dataHasOnMount = Boolean(contractMod?.hasOnMount);
+  const dataHasNewConstructor = Boolean(contract?.hasNewConstructor);
+  let hasOnMount = dataHasOnMount;
+  let updateParams: string[] = [];
+  let updateNeedsPathname = false;
+
+  if (isCombined && contract && contractMod && autoMessages && combinedFields) {
+    if (rsPath) {
+      col.modDecls.push(`#[path = ${JSON.stringify(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`);
+    }
+    if (contractMod.code.length > 0) col.modDecls.push(contractMod.code);
+    const autoMod = emitAutoStateModule(
+      combinedFields.uiModName,
+      "UiState",
+      "UiMessage",
+      autoMessages,
+    );
+    col.modDecls.push(autoMod.code);
+    const combinedMod = emitCombinedStateModule({
+      moduleName,
+      contract,
+      contractMod,
+      autoMod,
+      uiHasAsyncOps: autoMessages.hasAsyncOps,
+      dataHasOnMount,
+      dataHasNewConstructor,
+      routeParams,
+    });
+    col.modDecls.push(combinedMod.code);
+    stateModName = combinedMod.combinedModName;
+    msgModName = combinedMod.combinedModName;
+    stateType = "State";
+    messageType = combinedMod.hasMsg ? "Message" : undefined;
+    hasOnMount = combinedMod.hasOnMount;
+    updateParams = autoMod.updateParams;
+    updateNeedsPathname = autoMod.updateNeedsPathname;
+  } else if (contract) {
+    if (rsPath) {
+      col.modDecls.push(`#[path = ${JSON.stringify(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`);
+    }
+    if (contractMod && contractMod.code.length > 0) col.modDecls.push(contractMod.code);
+  } else if (autoMessages) {
+    const autoMod = emitAutoStateModule(moduleName, "State", "Message", autoMessages);
+    col.modDecls.push(autoMod.code);
+    stateType = "State";
+    messageType = autoMod.hasMsg ? "Message" : undefined;
+    hasOnMount = false;
+    updateParams = autoMod.updateParams;
+    updateNeedsPathname = autoMod.updateNeedsPathname;
+  }
+
+  return {
+    body,
+    hoistPool,
+    autoMessages,
+    isCombined,
+    stateModName,
+    stateType,
+    msgModName,
+    messageType,
+    hasState: Boolean(stateType),
+    hasMsg: Boolean(messageType),
+    hasOnMount,
+    hasNewConstructor: dataHasNewConstructor,
+    updateParams,
+    updateNeedsPathname,
+  };
+}
+
+interface EmittedSlot {
+  fieldName: string;
+  enumName: string;
+  enumDef: string;
+  renderFnName: string;
+  renderFnDef: string;
+}
+
+function emitParallelSlot(
+  slot: ParallelSlotEntry,
+  tree: AppIrTree,
+  col: Collector,
+): EmittedSlot {
+  const enumName = `${slot.pascalId}SlotState`;
+  const renderFnName = `render_slot_${slot.fieldName}`;
+  const variants: string[] = [];
+  const keyArms: string[] = [];
+  const matchBlocks: string[] = [];
+  const viewArms: string[] = [];
+  const mountArms: string[] = [];
+
+  for (const page of slot.pages) {
+    const unit = emitUnit(
+      {
+        moduleName: page.moduleName,
+        rsPath: page.rsPath,
+        contract: page.contract,
+        ir: page.ir,
+        modeKind: "routed_page",
+        appMsgVariant: page.appMsgVariant,
+        routeParams: page.params,
+        pages: tree.pages,
+      },
+      col,
+    );
+
+    const paramsType =
+      page.params.length > 0 ? `${slot.pascalId}${page.variantName}Params` : undefined;
+    if (paramsType) {
+      col.paramsStructs.push(
+        [
+          "#[derive(Debug, Clone, Copy)]",
+          "#[allow(dead_code)]",
+          `pub struct ${paramsType}<'a> {`,
+          ...page.params.map((p) => `    pub ${p}: &'a str,`),
+          "}",
+        ].join("\n"),
+      );
+    }
+    if (unit.hasMsg) {
+      col.appMsgVariants.push(`    ${page.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`);
+    }
+
+    if (!unit.hasState && page.params.length === 0) {
+      variants.push(`    ${page.variantName},`);
+      keyArms.push(`            Self::${page.variantName} => ${JSON.stringify(page.variantName)}.to_string(),`);
+    } else if (!unit.hasState) {
+      const fields = page.params.map((p) => `${p}: String`).join(", ");
+      const bindings = page.params.join(", ");
+      variants.push(`    ${page.variantName} { ${fields} },`);
+      keyArms.push(
+        `            Self::${page.variantName} { ${bindings} } => format!(${JSON.stringify(`${page.variantName}:${page.params.map(() => "{}").join("/")}`)}, ${bindings}),`,
+      );
+    } else if (page.params.length === 0) {
+      variants.push(`    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`);
+      keyArms.push(`            Self::${page.variantName}(_) => ${JSON.stringify(page.variantName)}.to_string(),`);
+      if (unit.hasMsg) {
+        const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
+        col.updateArms.push(
+          [
+            `            AppMessage::${page.appMsgVariant}(msg) => {`,
+            `                if let ${enumName}::${page.variantName}(state) = &mut self.slots.${slot.fieldName} {`,
+            `                    state.update(${uArgs}).into_gpui_effect(AppMessage::${page.appMsgVariant})`,
+            "                } else {",
+            "                    GpuiEffect::None",
+            "                }",
+            "            }",
+          ].join("\n"),
+        );
+        if (unit.hasOnMount) {
+          mountArms.push(
+            `            Self::${page.variantName}(state) => state.on_mount().into_gpui_effect(AppMessage::${page.appMsgVariant}),`,
+          );
+        }
+      }
+    } else {
+      const fields = page.params.map((p) => `${p}: String`).join(", ");
+      const bindings = page.params.join(", ");
+      variants.push(`    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`);
+      keyArms.push(
+        `            Self::${page.variantName} { ${bindings}, .. } => format!(${JSON.stringify(`${page.variantName}:${page.params.map(() => "{}").join("/")}`)}, ${bindings}),`,
+      );
+      if (unit.hasMsg) {
+        const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
+        const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
+        col.updateArms.push(
+          [
+            `            AppMessage::${page.appMsgVariant}(msg) => {`,
+            `                if let ${enumName}::${page.variantName} ${uPat} = &mut self.slots.${slot.fieldName} {`,
+            `                    state.update(${uArgs}).into_gpui_effect(AppMessage::${page.appMsgVariant})`,
+            "                } else {",
+            "                    GpuiEffect::None",
+            "                }",
+            "            }",
+          ].join("\n"),
+        );
+        if (unit.hasOnMount) {
+          const mPat = formatDynamicStatePattern(page.params, []);
+          mountArms.push(
+            `            Self::${page.variantName} ${mPat} => state.on_mount().into_gpui_effect(AppMessage::${page.appMsgVariant}),`,
+          );
+        }
+      }
+    }
+
+    const { cond, extracts } = emitSegmentMatchCondition(page.segments);
+    let constructExpr: string;
+    if (!unit.hasState && page.params.length === 0) {
+      constructExpr = `Self::${page.variantName}`;
+    } else if (!unit.hasState) {
+      constructExpr = `Self::${page.variantName} { ${extracts.join(", ")} }`;
+    } else if (page.params.length === 0) {
+      constructExpr = `Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default())`;
+    } else {
+      const initArgs = page.params.map((p) => `${p}.clone()`).join(", ");
+      const stateInit = unit.hasNewConstructor
+        ? `${unit.stateModName}::${unit.stateType}::new(${initArgs})`
+        : `${unit.stateModName}::${unit.stateType}::default()`;
+      const bindings = page.params
+        .map((p) => {
+          const segIdx = page.segments.findIndex((s) => s.kind === "dynamic" && s.name === p);
+          return `let ${p} = segments[${segIdx}].to_string();`;
+        })
+        .join(" ");
+      constructExpr = `{ ${bindings} Self::${page.variantName} { state: ${stateInit}, ${page.params.join(", ")} } }`;
+    }
+    matchBlocks.push(`        if ${cond} {\n            return ${constructExpr};\n        }`);
+
+    const fnParams: string[] = [];
+    if (unit.hasState) fnParams.push(`    state: &${unit.stateModName}::${unit.stateType},`);
+    if (paramsType) fnParams.push(`    params: ${paramsType}<'_>,`);
+    fnParams.push(
+      "    router: &Router,",
+      "    theme_mode: ThemeContext,",
+      "    inputs: &mut draki_gpui_core::InputHost,",
+      "    window: &mut gpui::Window,",
+      "    cx: &mut gpui::Context<App>,",
+    );
+    col.viewFns.push(
+      [
+        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast)]",
+        `fn ${page.viewFnName}(`,
+        ...fnParams,
+        ") -> gpui::AnyElement {",
+        ...unit.hoistPool.emitLetStatements("    "),
+        `    ${unit.body}`,
+        "}",
+      ].join("\n"),
+    );
+
+    const callArgs: string[] = [];
+    if (unit.hasState) callArgs.push("state");
+    if (paramsType) {
+      callArgs.push(`${paramsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`);
+    }
+    callArgs.push("router", "theme_mode", "inputs", "window", "cx");
+
+    const pat =
+      !unit.hasState && page.params.length === 0
+        ? `${enumName}::${page.variantName}`
+        : !unit.hasState
+          ? `${enumName}::${page.variantName} { ${page.params.join(", ")} }`
+          : page.params.length === 0
+            ? `${enumName}::${page.variantName}(state)`
+            : `${enumName}::${page.variantName} { state, ${page.params.join(", ")} }`;
+    viewArms.push(`        ${pat} => ${page.viewFnName}(${callArgs.join(", ")}),`);
+  }
+
+  let fallbackConstruct = "Self::Default";
+  if (slot.fallback) {
+    const fb = slot.fallback;
+    const unit = emitUnit(
+      {
+        moduleName: fb.moduleName,
+        rsPath: fb.rsPath,
+        contract: fb.contract,
+        ir: fb.ir,
+        modeKind: "routed_page",
+        appMsgVariant: fb.appMsgVariant,
+        pages: tree.pages,
+      },
+      col,
+    );
+    if (unit.hasMsg) {
+      col.appMsgVariants.push(`    ${fb.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`);
+    }
+    if (unit.hasState) {
+      variants.push(`    Default(${unit.stateModName}::${unit.stateType}),`);
+      keyArms.push(`            Self::Default(_) => "Default".to_string(),`);
+      fallbackConstruct = `Self::Default(${unit.stateModName}::${unit.stateType}::default())`;
+      if (unit.hasMsg) {
+        const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
+        col.updateArms.push(
+          [
+            `            AppMessage::${fb.appMsgVariant}(msg) => {`,
+            `                if let ${enumName}::Default(state) = &mut self.slots.${slot.fieldName} {`,
+            `                    state.update(${uArgs}).into_gpui_effect(AppMessage::${fb.appMsgVariant})`,
+            "                } else {",
+            "                    GpuiEffect::None",
+            "                }",
+            "            }",
+          ].join("\n"),
+        );
+      }
+    } else {
+      variants.push("    Default,");
+      keyArms.push(`            Self::Default => "Default".to_string(),`);
+    }
+    const fnParams: string[] = [];
+    if (unit.hasState) fnParams.push(`    state: &${unit.stateModName}::${unit.stateType},`);
+    fnParams.push(
+      "    router: &Router,",
+      "    theme_mode: ThemeContext,",
+      "    inputs: &mut draki_gpui_core::InputHost,",
+      "    window: &mut gpui::Window,",
+      "    cx: &mut gpui::Context<App>,",
+    );
+    col.viewFns.push(
+      [
+        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast)]",
+        `fn ${fb.viewFnName}(`,
+        ...fnParams,
+        ") -> gpui::AnyElement {",
+        ...unit.hoistPool.emitLetStatements("    "),
+        `    ${unit.body}`,
+        "}",
+      ].join("\n"),
+    );
+    const pat = unit.hasState ? `${enumName}::Default(state)` : `${enumName}::Default`;
+    const callArgs = unit.hasState
+      ? "state, router, theme_mode, inputs, window, cx"
+      : "router, theme_mode, inputs, window, cx";
+    viewArms.push(`        ${pat} => ${fb.viewFnName}(${callArgs}),`);
+  } else {
+    variants.push("    Default,");
+    keyArms.push(`            Self::Default => "Default".to_string(),`);
+    viewArms.push(`        ${enumName}::Default => gpui::div().into_any_element(),`);
+  }
+
+  const enumDef = [
+    "#[derive(Debug)]",
+    "#[allow(clippy::large_enum_variant)]",
+    `pub enum ${enumName} {`,
+    ...variants,
+    "}",
+    "",
+    `impl ${enumName} {`,
+    "    fn route_key(&self) -> String {",
+    "        match self {",
+    ...keyArms,
+    "        }",
+    "    }",
+    "",
+    "    pub fn from_pathname(pathname: &str) -> Self {",
+    "        let trimmed = pathname.trim_matches('/');",
+    "        let segments: Vec<&str> = if trimmed.is_empty() { Vec::new() } else { trimmed.split('/').collect() };",
+    ...matchBlocks,
+    `        ${fallbackConstruct}`,
+    "    }",
+    "",
+    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    pub fn on_mount(&mut self, pathname: &str) -> GpuiEffect<AppMessage> {",
+    ...(mountArms.length > 0
+      ? ["        match self {", ...mountArms, "            _ => GpuiEffect::None,", "        }"]
+      : ["        GpuiEffect::None"]),
+    "    }",
+    "",
+    "    pub fn sync_for_pathname(&mut self, pathname: &str) -> GpuiEffect<AppMessage> {",
+    "        let next = Self::from_pathname(pathname);",
+    "        if self.route_key() != next.route_key() {",
+    "            *self = next;",
+    "            self.on_mount(pathname)",
+    "        } else {",
+    "            GpuiEffect::None",
+    "        }",
+    "    }",
+    "}",
+  ].join("\n");
+
+  const renderFnDef = [
+    "#[allow(unused_variables)]",
+    `fn ${renderFnName}(slot: &${enumName}, router: &Router, theme_mode: ThemeContext, inputs: &mut draki_gpui_core::InputHost, window: &mut gpui::Window, cx: &mut gpui::Context<App>) -> gpui::AnyElement {`,
+    "    match slot {",
+    ...viewArms,
+    "    }",
+    "}",
+  ].join("\n");
+
+  return { fieldName: slot.fieldName, enumName, enumDef, renderFnName, renderFnDef };
+}
+
+export interface GpuiEmitConfig {
+  defaultTheme?: "light" | "dark" | "system";
+  windowWidth?: number;
+  windowHeight?: number;
+  transparentTitlebar?: boolean;
+  blurredBackground?: boolean;
+}
+
+/** Generates a complete, compiling GPUI 0.3 + `gpui-component 1.1` Rust application module (`mod.rs`). */
+export function generateGpuiAppRs(
+  tree: AppIrTree,
+  outDir: string,
+  config: GpuiEmitConfig = {},
+): string {
+  const defaultTheme = config.defaultTheme ?? "dark";
+  const windowWidth = config.windowWidth ?? 1280;
+  const windowHeight = config.windowHeight ?? 820;
+  const transparentTitlebar = config.transparentTitlebar ?? true;
+  const blurredBackground = config.blurredBackground ?? true;
+
+  const col: Collector = {
+    outDir,
+    modDecls: [],
+    paramsStructs: [],
+    routeVariants: [],
+    routeMatchBlocks: [],
+    routeToPathArms: [],
+    appMsgVariants: [],
+    layoutStateFields: [],
+    layoutMountExprs: [],
+    layoutHasState: [],
+    pageStateVariants: [],
+    fromRouteArms: [],
+    pageMountArms: [],
+    updateArms: [],
+    viewArms: [],
+    titleArms: [],
+    viewFns: [],
+    svgPool: new Map<string, string>(),
+    imagePool: new Map<string, string>(),
+  };
+
+  // 1. Parallel slots
+  const slotMeta = tree.parallelSlots.map((slot) => emitParallelSlot(slot, tree, col));
+
+  // 2. Layouts
+  for (const layout of tree.layouts) {
+    const unit = emitUnit(
+      {
+        moduleName: layout.moduleName,
+        rsPath: layout.rsPath,
+        contract: layout.contract,
+        ir: layout.ir,
+        modeKind: "routed_layout",
+        appMsgVariant: layout.appMsgVariant,
+        pages: tree.pages,
+      },
+      col,
+    );
+    const layoutParamsType =
+      layout.params.length > 0 ? `${layout.appMsgVariant}Params` : undefined;
+    if (layoutParamsType) {
+      col.paramsStructs.push(
+        [
+          "#[derive(Debug, Clone, Copy)]",
+          "#[allow(dead_code)]",
+          `pub struct ${layoutParamsType}<'a> {`,
+          ...layout.params.map((p) => `    pub ${p}: &'a str,`),
+          "}",
+        ].join("\n"),
+      );
+    }
+    col.layoutHasState.push(unit.hasState);
+    if (unit.hasState) {
+      col.layoutStateFields.push(
+        `    pub ${layout.fieldName}: ${unit.stateModName}::${unit.stateType},`,
+      );
+    }
+
+    if (layout.segments.length === 0 && layout.ir.window_title && layout.ir.window_title.length > 0) {
+      const titleRaw = emitOwnedTextChildren(layout.ir.window_title, "Text", {
+        ...(unit.isCombined ? { dataReceiver: "state.data", uiReceiver: "state.ui" } : {}),
+        mode: { kind: "routed_layout", pages: tree.pages },
+        autoMessages: unit.autoMessages,
+      }).replace(/\bstate\./g, `self.layouts.${layout.fieldName}.`);
+      col.defaultTitleExpr = titleRaw.startsWith("format!(") ? titleRaw : `(${titleRaw}).to_string()`;
+    }
+
+    if (unit.hasMsg) {
+      col.appMsgVariants.push(
+        `    ${layout.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
+      );
+      if (unit.hasState) {
+        const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
+        col.updateArms.push(
+          `            AppMessage::${layout.appMsgVariant}(msg) => self.layouts.${layout.fieldName}.update(${uArgs}).into_gpui_effect(AppMessage::${layout.appMsgVariant}),`,
+        );
+        if (unit.hasOnMount) {
+          col.layoutMountExprs.push(
+            `self.${layout.fieldName}.on_mount().into_gpui_effect(AppMessage::${layout.appMsgVariant})`,
+          );
+        }
+      } else {
+        col.updateArms.push(`            AppMessage::${layout.appMsgVariant}(_) => GpuiEffect::None,`);
+      }
+    }
+
+    const fnParams: string[] = [];
+    if (unit.hasState) fnParams.push(`    state: &${unit.stateModName}::${unit.stateType},`);
+    if (layoutParamsType) fnParams.push(`    params: ${layoutParamsType}<'_>,`);
+    fnParams.push(
+      "    router: &Router,",
+      "    theme_mode: ThemeContext,",
+      "    inputs: &mut draki_gpui_core::InputHost,",
+      "    window: &mut gpui::Window,",
+      "    cx: &mut gpui::Context<App>,",
+      "    children: gpui::AnyElement,",
+      ...layout.slotNames.map((slotName) => `    ${slotName}: gpui::AnyElement,`),
+    );
+
+    col.viewFns.push(
+      [
+        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast)]",
+        `fn ${layout.viewFnName}(`,
+        ...fnParams,
+        ") -> gpui::AnyElement {",
+        ...unit.hoistPool.emitLetStatements("    "),
+        `    ${unit.body}`,
+        "}",
+      ].join("\n"),
+    );
+  }
+
+  // 3. Pages
+  const pagesForMatching = [...tree.pages].sort((a, b) => {
+    const aStatic = a.segments.filter((s) => s.kind === "static").length;
+    const bStatic = b.segments.filter((s) => s.kind === "static").length;
+    return bStatic - aStatic || b.segments.length - a.segments.length;
+  });
+  for (const page of pagesForMatching) {
+    const { cond, extracts } = emitSegmentMatchCondition(page.segments);
+    const ctor =
+      page.params.length === 0
+        ? `Route::${page.variantName}`
+        : `Route::${page.variantName} { ${extracts.join(", ")} }`;
+    col.routeMatchBlocks.push(`        if ${cond} {\n            return Some(${ctor});\n        }`);
+  }
+
+  for (const page of tree.pages) {
+    const unit = emitUnit(
+      {
+        moduleName: page.moduleName,
+        rsPath: page.rsPath,
+        contract: page.contract,
+        ir: page.ir,
+        modeKind: "routed_page",
+        appMsgVariant: page.appMsgVariant,
+        routeParams: page.params,
+        pages: tree.pages,
+      },
+      col,
+    );
+
+    const pageParamsType = page.params.length > 0 ? `${page.variantName}Params` : undefined;
+    if (pageParamsType) {
+      col.paramsStructs.push(
+        [
+          "#[derive(Debug, Clone, Copy)]",
+          "#[allow(dead_code)]",
+          `pub struct ${pageParamsType}<'a> {`,
+          ...page.params.map((p) => `    pub ${p}: &'a str,`),
+          "}",
+        ].join("\n"),
+      );
+    }
+
+    if (page.segments.length === 0) {
+      col.routeToPathArms.push(`            Route::${page.variantName} => "/".to_string(),`);
+    } else if (page.params.length === 0) {
+      const literalPath = "/" + page.segments.map((s) => s.name).join("/");
+      col.routeToPathArms.push(
+        `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`,
+      );
+    } else {
+      const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
+      const bindings = page.params.join(", ");
+      col.routeToPathArms.push(
+        `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`,
+      );
+    }
+
+    if (page.params.length === 0) {
+      col.routeVariants.push(`    ${page.variantName},`);
+      if (unit.hasState) {
+        col.pageStateVariants.push(
+          `    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`,
+        );
+        col.fromRouteArms.push(
+          `            Route::${page.variantName} => Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default()),`,
+        );
+        if (unit.hasMsg) {
+          const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
+          const bodyLines =
+            tree.pages.length === 1
+              ? [
+                  `                let PageState::${page.variantName}(state) = &mut self.page;`,
+                  `                state.update(${uArgs}).into_gpui_effect(AppMessage::${page.appMsgVariant})`,
+                ]
+              : [
+                  `                if let PageState::${page.variantName}(state) = &mut self.page {`,
+                  `                    state.update(${uArgs}).into_gpui_effect(AppMessage::${page.appMsgVariant})`,
+                  "                } else {",
+                  "                    GpuiEffect::None",
+                  "                }",
+                ];
+          col.updateArms.push(
+            [`            AppMessage::${page.appMsgVariant}(msg) => {`, ...bodyLines, "            }"].join(
+              "\n",
+            ),
+          );
+          if (unit.hasOnMount) {
+            col.pageMountArms.push(
+              `            Self::${page.variantName}(state) => state.on_mount().into_gpui_effect(AppMessage::${page.appMsgVariant}),`,
+            );
+          }
+        }
+      } else {
+        col.pageStateVariants.push(`    ${page.variantName},`);
+        col.fromRouteArms.push(`            Route::${page.variantName} => Self::${page.variantName},`);
+      }
+    } else {
+      const fields = page.params.map((p) => `${p}: String`).join(", ");
+      const bindings = page.params.join(", ");
+      const clones = page.params.map((p) => `${p}.clone()`).join(", ");
+      const paramAssigns = page.params.map((p) => `${p}: ${p}.clone()`).join(", ");
+
+      col.routeVariants.push(`    ${page.variantName} { ${fields} },`);
+      if (unit.hasState) {
+        const stateInit = unit.hasNewConstructor
+          ? `${unit.stateModName}::${unit.stateType}::new(${clones})`
+          : `${unit.stateModName}::${unit.stateType}::default()`;
+        col.pageStateVariants.push(
+          `    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`,
+        );
+        col.fromRouteArms.push(
+          `            Route::${page.variantName} { ${bindings} } => Self::${page.variantName} { state: ${stateInit}, ${paramAssigns} },`,
+        );
+        if (unit.hasMsg) {
+          const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
+          const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
+          const bodyLines =
+            tree.pages.length === 1
+              ? [
+                  `                let PageState::${page.variantName} ${uPat} = &mut self.page;`,
+                  `                state.update(${uArgs}).into_gpui_effect(AppMessage::${page.appMsgVariant})`,
+                ]
+              : [
+                  `                if let PageState::${page.variantName} ${uPat} = &mut self.page {`,
+                  `                    state.update(${uArgs}).into_gpui_effect(AppMessage::${page.appMsgVariant})`,
+                  "                } else {",
+                  "                    GpuiEffect::None",
+                  "                }",
+                ];
+          col.updateArms.push(
+            [`            AppMessage::${page.appMsgVariant}(msg) => {`, ...bodyLines, "            }"].join(
+              "\n",
+            ),
+          );
+          if (unit.hasOnMount) {
+            const mPat = formatDynamicStatePattern(page.params, []);
+            col.pageMountArms.push(
+              `            Self::${page.variantName} ${mPat} => state.on_mount().into_gpui_effect(AppMessage::${page.appMsgVariant}),`,
+            );
+          }
+        }
+      } else {
+        col.pageStateVariants.push(`    ${page.variantName} { ${fields} },`);
+        col.fromRouteArms.push(
+          `            Route::${page.variantName} { ${bindings} } => Self::${page.variantName} { ${paramAssigns} },`,
+        );
+      }
+    }
+
+    if (unit.hasMsg) {
+      col.appMsgVariants.push(
+        `    ${page.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
+      );
+    }
+
+    const fnParams: string[] = [];
+    if (unit.hasState) fnParams.push(`    state: &${unit.stateModName}::${unit.stateType},`);
+    if (pageParamsType) fnParams.push(`    params: ${pageParamsType}<'_>,`);
+    fnParams.push(
+      "    router: &Router,",
+      "    theme_mode: ThemeContext,",
+      "    inputs: &mut draki_gpui_core::InputHost,",
+      "    window: &mut gpui::Window,",
+      "    cx: &mut gpui::Context<App>,",
+    );
+
+    col.viewFns.push(
+      [
+        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast)]",
+        `fn ${page.viewFnName}(`,
+        ...fnParams,
+        ") -> gpui::AnyElement {",
+        ...unit.hoistPool.emitLetStatements("    "),
+        `    ${unit.body}`,
+        "}",
+      ].join("\n"),
+    );
+
+    const pageCallArgs: string[] = [];
+    if (unit.hasState) pageCallArgs.push("state");
+    if (pageParamsType) {
+      pageCallArgs.push(
+        `${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
+      );
+    }
+    pageCallArgs.push("router", "theme_ctx", "inputs", "window", "cx");
+    let wrapExpr = `${page.viewFnName}(${pageCallArgs.join(", ")})`;
+
+    if (page.layoutIndices.length > 0) {
+      const stmts: string[] = [`let __el = ${wrapExpr};`];
+      for (let i = page.layoutIndices.length - 1; i >= 0; i--) {
+        const layoutIdx = page.layoutIndices[i]!;
+        const layout = tree.layouts[layoutIdx]!;
+        const slotVars: string[] = [];
+        for (const slotIdx of layout.parallelSlotIndices) {
+          const sm = slotMeta[slotIdx]!;
+          const sv = `__slot_${slotIdx}`;
+          stmts.push(
+            `let ${sv} = ${sm.renderFnName}(&slots.${sm.fieldName}, router, theme_ctx, inputs, window, cx);`,
+          );
+          slotVars.push(sv);
+        }
+        const callArgs: string[] = [];
+        if (col.layoutHasState[layoutIdx]) callArgs.push(`&layouts.${layout.fieldName}`);
+        if (layout.params.length > 0) {
+          callArgs.push(
+            `${layout.appMsgVariant}Params { ${layout.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
+          );
+        }
+        callArgs.push("router", "theme_ctx", "inputs", "window", "cx", "__el", ...slotVars);
+        const callExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
+        if (i === 0) {
+          stmts.push(callExpr);
+        } else {
+          stmts.push(`let __el = ${callExpr};`);
+        }
+      }
+      wrapExpr = `{ ${stmts.join(" ")} }`;
+    }
+
+    const pat =
+      !unit.hasState && page.params.length === 0
+        ? `PageState::${page.variantName}`
+        : !unit.hasState
+          ? `PageState::${page.variantName} { ${page.params.join(", ")} }`
+          : page.params.length === 0
+            ? `PageState::${page.variantName}(state)`
+            : `PageState::${page.variantName} { state, ${page.params.join(", ")} }`;
+    col.viewArms.push(`            ${pat} => ${wrapExpr},`);
+
+    if (page.ir.window_title && page.ir.window_title.length > 0) {
+      const titleRaw = emitOwnedTextChildren(page.ir.window_title, "Text", {
+        ...(unit.isCombined ? { dataReceiver: "state.data", uiReceiver: "state.ui" } : {}),
+        mode: { kind: "routed_page", pages: tree.pages },
+        autoMessages: unit.autoMessages,
+      });
+      const titleStrExpr = titleRaw.startsWith("format!(") ? titleRaw : `(${titleRaw}).to_string()`;
+      const paramBind = pageParamsType
+        ? `let params = ${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }; `
+        : "";
+      col.titleArms.push(`            ${pat} => { ${paramBind}${titleStrExpr} }`);
+    }
+  }
+
+  const initialPage = tree.pages[0]!;
+  const initialUrl = emitInitialUrl(initialPage.segments);
+  const initialFallbackRoute =
+    initialPage.params.length === 0
+      ? `Route::${initialPage.variantName}`
+      : `Route::${initialPage.variantName} { ${initialPage.params.map((p) => `${p}: String::new()`).join(", ")} }`;
+
+  const svgConsts = emitSvgPoolConstants(col.svgPool);
+  const imageConsts = emitImagePoolConstants(col.imagePool);
+  const allIrRoots = [
+    ...tree.layouts.map((l) => l.ir.root),
+    ...tree.pages.map((p) => p.ir.root),
+    ...tree.parallelSlots.flatMap((s) => [
+      ...s.pages.map((p) => p.ir.root),
+      ...(s.fallback ? [s.fallback.ir.root] : []),
+    ]),
+  ];
+  const fontIncludeLines = collectReferencedFontAssets(allIrRoots).map(
+    (asset) =>
+      `            std::borrow::Cow::Borrowed(include_bytes!(${JSON.stringify(`fonts/${asset.fileName}`)}).as_slice()),`,
+  );
+
+  const initThemePref =
+    defaultTheme === "light"
+      ? "ThemePreference::Light"
+      : defaultTheme === "system"
+        ? "ThemePreference::System"
+        : "ThemePreference::Dark";
+  const initThemeMode = defaultTheme === "light" ? "ThemeMode::Light" : "ThemeMode::Dark";
+
+  const hasExhaustiveTitleArms = col.titleArms.length === tree.pages.length;
+  const defaultTitleExpr = col.defaultTitleExpr ?? '"Draki App".to_string()';
+
+  const slotStateFields = slotMeta.map((s) => `    pub ${s.fieldName}: ${s.enumName},`);
+  const slotInitFields = slotMeta.map(
+    (s) => `            ${s.fieldName}: ${s.enumName}::from_pathname(pathname),`,
+  );
+  const slotMountExprs = slotMeta.map((s) => `self.${s.fieldName}.on_mount(pathname)`);
+  const slotSyncExprs = slotMeta.map((s) => `self.${s.fieldName}.sync_for_pathname(pathname)`);
+
+  return [
+    "// @generated by @draki/gpui-core (GPUI 0.3 + gpui-component 1.1) — DO NOT EDIT.",
+    "",
+    "#[allow(unused_imports)]",
+    "use gpui::prelude::*;",
+    "#[allow(unused_imports)]",
+    "use gpui_component::{Disableable as _, Selectable as _, button::ButtonVariants as _};",
+    "",
+    "#[allow(unused_imports)]",
+    "pub use draki_gpui_core::{",
+    "    AnimClock, AppCommand, AppHandle, AppLifecycle, BootContext, DrakiPlugin, DrakiRoute,",
+    "    DummySystemEventListener, EngineKind, HostWindowConfig, Location, PluginError, PluginEvent,",
+    "    RouteEvent, Router, RouterMessage, SystemEvent, SystemEventListener, TargetPlatform,",
+    "    ThemeContext, ThemeMessage, ThemeMode, ThemePreference, WindowCommand, WindowHandleRef,",
+    "};",
+    "",
+    ...svgConsts,
+    ...(svgConsts.length > 0 ? [""] : []),
+    ...imageConsts,
+    ...(imageConsts.length > 0 ? [""] : []),
+    ...emitGpuiEffectRuntime(),
+    "",
+    ...col.modDecls,
+    "",
+    ...col.paramsStructs,
+    "",
+    "#[derive(Debug, Clone, PartialEq, Eq)]",
+    "pub enum Route {",
+    ...col.routeVariants,
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl Route {",
+    "    pub fn match_pathname(pathname: &str) -> Option<Self> {",
+    "        let trimmed = pathname.trim_matches('/');",
+    "        let segments: Vec<&str> = if trimmed.is_empty() { Vec::new() } else { trimmed.split('/').collect() };",
+    ...col.routeMatchBlocks,
+    "        None",
+    "    }",
+    "",
+    "    pub fn to_pathname(&self) -> String {",
+    "        match self {",
+    ...col.routeToPathArms,
+    "        }",
+    "    }",
+    "}",
+    "",
+    "impl DrakiRoute for Route {",
+    "    fn match_pathname(pathname: &str) -> Option<Self> {",
+    "        Self::match_pathname(pathname)",
+    "    }",
+    "    fn to_pathname(&self) -> String {",
+    "        Self::to_pathname(self)",
+    "    }",
+    "}",
+    "",
+    "#[derive(Debug, Clone)]",
+    "#[allow(dead_code, clippy::large_enum_variant)]",
+    "pub enum AppMessage {",
+    "    Router(RouterMessage),",
+    "    Theme(ThemeMessage),",
+    "    HostCommand(AppCommand),",
+    "    Noop,",
+    ...col.appMsgVariants,
+    "}",
+    "",
+    "#[derive(Debug, Default)]",
+    "pub struct LayoutStates {",
+    ...col.layoutStateFields,
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl LayoutStates {",
+    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    pub fn on_mount(&mut self, pathname: &str) -> GpuiEffect<AppMessage> {",
+    ...(col.layoutMountExprs.length > 0
+      ? [`        GpuiEffect::Batch(vec![${col.layoutMountExprs.join(", ")}])`]
+      : ["        GpuiEffect::None"]),
+    "    }",
+    "}",
+    "",
+    ...slotMeta.map((s) => s.enumDef),
+    "",
+    "#[derive(Debug)]",
+    "pub struct ParallelSlotStates {",
+    ...slotStateFields,
+    "}",
+    "",
+    "#[allow(unused_variables, dead_code)]",
+    "impl ParallelSlotStates {",
+    "    pub fn from_pathname(pathname: &str) -> Self {",
+    "        Self {",
+    ...slotInitFields,
+    "        }",
+    "    }",
+    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    pub fn on_mount(&mut self, pathname: &str) -> GpuiEffect<AppMessage> {",
+    ...(slotMountExprs.length > 0
+      ? [`        GpuiEffect::Batch(vec![${slotMountExprs.join(", ")}])`]
+      : ["        GpuiEffect::None"]),
+    "    }",
+    "    pub fn sync_for_pathname(&mut self, pathname: &str) -> GpuiEffect<AppMessage> {",
+    ...(slotSyncExprs.length > 0
+      ? [`        GpuiEffect::Batch(vec![${slotSyncExprs.join(", ")}])`]
+      : ["        GpuiEffect::None"]),
+    "    }",
+    "}",
+    "",
+    "#[derive(Debug)]",
+    "#[allow(clippy::large_enum_variant)]",
+    "pub enum PageState {",
+    ...col.pageStateVariants,
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl PageState {",
+    "    pub fn from_route(route: &Route) -> Self {",
+    "        match route {",
+    ...col.fromRouteArms,
+    "        }",
+    "    }",
+    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    pub fn on_mount(&mut self, pathname: &str) -> GpuiEffect<AppMessage> {",
+    ...(col.pageMountArms.length > 0
+      ? ["        match self {", ...col.pageMountArms, "            _ => GpuiEffect::None,", "        }"]
+      : ["        GpuiEffect::None"]),
+    "    }",
+    "}",
+    "",
+    "/// Headless-testable application state (router, theme, layouts, slots, active page).",
+    "#[derive(Debug)]",
+    "pub struct AppState {",
+    "    pub router: Router,",
+    "    pub theme_pref: ThemePreference,",
+    "    pub theme_mode: ThemeMode,",
+    "    pub layouts: LayoutStates,",
+    "    pub slots: ParallelSlotStates,",
+    "    pub page: PageState,",
+    "}",
+    "",
+    "impl Default for AppState {",
+    "    fn default() -> Self {",
+    "        Self::new().0",
+    "    }",
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl AppState {",
+    "    pub fn new() -> (Self, GpuiEffect<AppMessage>) {",
+    `        let router = Router::new(Location::parse(${JSON.stringify(initialUrl)}));`,
+    `        let initial_route = router.current_route::<Route>().unwrap_or(${initialFallbackRoute});`,
+    "        let pathname = router.pathname().to_string();",
+    "        let mut layouts = LayoutStates::default();",
+    "        let mut slots = ParallelSlotStates::from_pathname(&pathname);",
+    "        let mut page = PageState::from_route(&initial_route);",
+    "        let effect = GpuiEffect::Batch(vec![",
+    "            layouts.on_mount(&pathname),",
+    "            slots.on_mount(&pathname),",
+    "            page.on_mount(&pathname),",
+    "        ]);",
+    "        let state = Self {",
+    "            router,",
+    `            theme_pref: ${initThemePref},`,
+    `            theme_mode: ${initThemeMode},`,
+    "            layouts,",
+    "            slots,",
+    "            page,",
+    "        };",
+    "        (state, effect)",
+    "    }",
+    "",
+    "    pub fn theme_context(&self) -> ThemeContext {",
+    "        ThemeContext {",
+    "            mode: self.theme_mode,",
+    "            preference: self.theme_pref,",
+    "        }",
+    "    }",
+    "",
+    "    #[allow(unused_variables)]",
+    "    pub fn title(&self) -> String {",
+    ...(col.titleArms.length > 0
+      ? [
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          "        match &self.page {",
+          ...col.titleArms,
+          ...(hasExhaustiveTitleArms ? [] : [`            _ => ${defaultTitleExpr},`]),
+          "        }",
+        ]
+      : [`        ${defaultTitleExpr}`]),
+    "    }",
+    "",
+    "    fn sync_route(&mut self) -> GpuiEffect<AppMessage> {",
+    "        let pathname = self.router.pathname().to_string();",
+    "        let slot_fx = self.slots.sync_for_pathname(&pathname);",
+    "        let page_fx = if let Some(route) = self.router.current_route::<Route>() {",
+    "            self.page = PageState::from_route(&route);",
+    "            self.page.on_mount(&pathname)",
+    "        } else {",
+    "            GpuiEffect::None",
+    "        };",
+    "        GpuiEffect::Batch(vec![slot_fx, page_fx])",
+    "    }",
+    "",
+    "    /// Applies a message to pure state and returns any deferred GPUI effect.",
+    "    #[allow(clippy::unit_arg)]",
+    "    pub fn apply(&mut self, msg: AppMessage) -> GpuiEffect<AppMessage> {",
+    "        match msg {",
+    "            AppMessage::Router(router_msg) => {",
+    "                let changed = match router_msg {",
+    "                    RouterMessage::Push(loc) => self.router.push(loc),",
+    "                    RouterMessage::Replace(loc) => self.router.replace(loc),",
+    "                    RouterMessage::Back => self.router.back(),",
+    "                    RouterMessage::Forward => self.router.forward(),",
+    "                    RouterMessage::Jump(index) => self.router.jump_to(index),",
+    "                };",
+    "                if changed { self.sync_route() } else { GpuiEffect::None }",
+    "            }",
+    "            AppMessage::Theme(theme_msg) => {",
+    "                match theme_msg {",
+    "                    ThemeMessage::Toggle => {",
+    "                        self.theme_mode.toggle();",
+    "                        self.theme_pref = if self.theme_mode.is_dark() { ThemePreference::Dark } else { ThemePreference::Light };",
+    "                    }",
+    "                    ThemeMessage::SetLight => {",
+    "                        self.theme_pref = ThemePreference::Light;",
+    "                        self.theme_mode = ThemeMode::Light;",
+    "                    }",
+    "                    ThemeMessage::SetDark => {",
+    "                        self.theme_pref = ThemePreference::Dark;",
+    "                        self.theme_mode = ThemeMode::Dark;",
+    "                    }",
+    "                    ThemeMessage::SetSystem => {",
+    "                        self.theme_pref = ThemePreference::System;",
+    "                    }",
+    "                }",
+    "                GpuiEffect::None",
+    "            }",
+            "            AppMessage::HostCommand(cmd) => match cmd {",
+            "                AppCommand::Navigate(loc) => self.apply(AppMessage::Router(RouterMessage::Push(loc))),",
+            "                AppCommand::Replace(loc) => self.apply(AppMessage::Router(RouterMessage::Replace(loc))),",
+            "                AppCommand::Back => self.apply(AppMessage::Router(RouterMessage::Back)),",
+            "                AppCommand::Forward => self.apply(AppMessage::Router(RouterMessage::Forward)),",
+            "                AppCommand::Theme(theme_msg) => self.apply(AppMessage::Theme(theme_msg)),",
+            "                AppCommand::Plugin(event) => GpuiEffect::PluginEffect { event, on_result: None },",
+            "                AppCommand::Window(_) | AppCommand::Exit => GpuiEffect::None,",
+            "            },",
+            "            AppMessage::Noop => GpuiEffect::None,",
+    ...col.updateArms,
+    "        }",
+    "    }",
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "type __DrakiGpuiLifecycleOp = Box<dyn FnOnce(&mut AppLifecycle) + Send>;",
+    "",
+    "#[allow(dead_code)]",
+    "struct __DrakiGpuiPendingLifecycle {",
+    "    app_name: String,",
+    "    app_id: String,",
+    "    registered_plugins: Vec<&'static str>,",
+    "    ops: Vec<__DrakiGpuiLifecycleOp>,",
+    "    materialized: Option<std::sync::Arc<std::sync::Mutex<AppLifecycle>>>,",
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl __DrakiGpuiPendingLifecycle {",
+    "    fn new() -> Self {",
+    "        Self {",
+    '            app_name: "Draki App".to_string(),',
+    '            app_id: "dev.draki.app".to_string(),',
+    "            registered_plugins: Vec::new(),",
+    "            ops: Vec::new(),",
+    "            materialized: None,",
+    "        }",
+    "    }",
+    "",
+    "    fn materialize(&mut self) -> std::sync::Arc<std::sync::Mutex<AppLifecycle>> {",
+    "        if let Some(existing) = &self.materialized {",
+    "            return std::sync::Arc::clone(existing);",
+    "        }",
+    "        let mut lifecycle = AppLifecycle::new(",
+    "            self.app_name.clone(),",
+    "            self.app_id.clone(),",
+    "            EngineKind::Gpui,",
+    "        );",
+    "        for op in self.ops.drain(..) {",
+    "            op(&mut lifecycle);",
+    "        }",
+    "        let shared = std::sync::Arc::new(std::sync::Mutex::new(lifecycle));",
+    "        self.materialized = Some(std::sync::Arc::clone(&shared));",
+    "        shared",
+    "    }",
+    "}",
+    "",
+    "/// Fluent GPUI host builder configuring lifecycle hooks, plugins, and window settings.",
+    "pub struct AppBuilder {",
+    "    lifecycle: std::sync::Mutex<__DrakiGpuiPendingLifecycle>,",
+    "    window: HostWindowConfig,",
+    "}",
+    "",
+    "impl Default for AppBuilder {",
+    "    fn default() -> Self {",
+    "        Self {",
+    "            lifecycle: std::sync::Mutex::new(__DrakiGpuiPendingLifecycle::new()),",
+    "            window: HostWindowConfig {",
+    `                width: ${windowWidth}.0_f32,`,
+    `                height: ${windowHeight}.0_f32,`,
+    `                transparent_titlebar: ${transparentTitlebar},`,
+    `                blurred_background: ${blurredBackground},`,
+    "                ..HostWindowConfig::default()",
+    "            },",
+    "        }",
+    "    }",
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl AppBuilder {",
+    "    pub fn app_name(self, name: impl Into<String>) -> Self {",
+    '        let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "        pending.app_name = name.into();",
+    "        drop(pending);",
+    "        self",
+    "    }",
+    "",
+    "    pub fn app_id(self, id: impl Into<String>) -> Self {",
+    '        let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "        pending.app_id = id.into();",
+    "        drop(pending);",
+    "        self",
+    "    }",
+    "",
+    "    pub fn window_size(mut self, width: f32, height: f32) -> Self {",
+    "        self.window.width = width;",
+    "        self.window.height = height;",
+    "        self",
+    "    }",
+    "",
+    "    pub fn min_size(mut self, width: f32, height: f32) -> Self {",
+    "        self.window.min_size = Some((width, height));",
+    "        self",
+    "    }",
+    "",
+    "    pub fn title(mut self, title: impl Into<String>) -> Self {",
+    "        self.window.title = Some(title.into());",
+    "        self",
+    "    }",
+    "",
+    "    pub fn decorations(mut self, enabled: bool) -> Self {",
+    "        self.window.decorations = enabled;",
+    "        self",
+    "    }",
+    "",
+    "    pub fn resizable(mut self, enabled: bool) -> Self {",
+    "        self.window.resizable = enabled;",
+    "        self",
+    "    }",
+    "",
+    "    pub fn always_on_top(mut self, enabled: bool) -> Self {",
+    "        self.window.always_on_top = enabled;",
+    "        self",
+    "    }",
+    "",
+    "    pub fn transparent_titlebar(mut self, enabled: bool) -> Self {",
+    "        self.window.transparent_titlebar = enabled;",
+    "        self",
+    "    }",
+    "",
+    "    pub fn blurred_background(mut self, enabled: bool) -> Self {",
+    "        self.window.blurred_background = enabled;",
+    "        self",
+    "    }",
+    "",
+    "    pub fn window_config(&self) -> &HostWindowConfig {",
+    "        &self.window",
+    "    }",
+    "",
+    "    pub fn plugin<P: DrakiPlugin>(self, plugin: P) -> Result<Self, PluginError> {",
+    '        let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "        if let Some(shared) = &pending.materialized {",
+    '            shared.lock().expect("gpui app lifecycle mutex poisoned").register_plugin(plugin)?;',
+    "        } else {",
+    "            let name = plugin.name();",
+    "            if pending.registered_plugins.contains(&name) {",
+    "                return Err(PluginError::DuplicatePlugin { name });",
+    "            }",
+    "            let target = TargetPlatform::current();",
+    "            if !plugin.supported_targets().contains(&target) {",
+    "                return Err(PluginError::UnsupportedPlatform { plugin: name, target });",
+    "            }",
+    "            pending.registered_plugins.push(name);",
+    "            pending.ops.push(Box::new(move |lc| {",
+    "                let _ = lc.register_plugin(plugin);",
+    "            }));",
+    "        }",
+    "        drop(pending);",
+    "        Ok(self)",
+    "    }",
+    "",
+    "    pub fn plugin_if_supported<P: DrakiPlugin>(self, plugin: P) -> Result<Self, PluginError> {",
+    "        if !plugin.supported_targets().contains(&TargetPlatform::current()) {",
+    "            return Ok(self);",
+    "        }",
+    "        self.plugin(plugin)",
+    "    }",
+    "",
+    "    pub fn on_boot<F>(self, hook: F) -> Self",
+    "    where",
+    "        F: FnMut(&BootContext) -> Result<(), PluginError> + Send + 'static,",
+    "    {",
+    '        let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "        if let Some(shared) = &pending.materialized {",
+    '            shared.lock().expect("gpui app lifecycle mutex poisoned").on_boot(hook);',
+    "        } else {",
+    "            pending.ops.push(Box::new(move |lc| {",
+    "                lc.on_boot(hook);",
+    "            }));",
+    "        }",
+    "        drop(pending);",
+    "        self",
+    "    }",
+    "",
+    "    pub fn on_window_ready<F>(self, hook: F) -> Self",
+    "    where",
+    "        F: FnMut(&BootContext, &WindowHandleRef<'_>) -> Result<(), PluginError> + Send + 'static,",
+    "    {",
+    '        let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "        if let Some(shared) = &pending.materialized {",
+    '            shared.lock().expect("gpui app lifecycle mutex poisoned").on_window_ready(hook);',
+    "        } else {",
+    "            pending.ops.push(Box::new(move |lc| {",
+    "                lc.on_window_ready(hook);",
+    "            }));",
+    "        }",
+    "        drop(pending);",
+    "        self",
+    "    }",
+    "",
+    "    pub fn on_event<F>(self, hook: F) -> Self",
+    "    where",
+    "        F: FnMut(&BootContext, &SystemEvent) + Send + 'static,",
+    "    {",
+    '        let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "        if let Some(shared) = &pending.materialized {",
+    '            shared.lock().expect("gpui app lifecycle mutex poisoned").on_event(hook);',
+    "        } else {",
+    "            pending.ops.push(Box::new(move |lc| {",
+    "                lc.on_event(hook);",
+    "            }));",
+    "        }",
+    "        drop(pending);",
+    "        self",
+    "    }",
+    "",
+    "    pub fn on_shutdown<F>(self, hook: F) -> Self",
+    "    where",
+    "        F: FnMut(&BootContext) + Send + 'static,",
+    "    {",
+    '        let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "        if let Some(shared) = &pending.materialized {",
+    '            shared.lock().expect("gpui app lifecycle mutex poisoned").on_shutdown(hook);',
+    "        } else {",
+    "            pending.ops.push(Box::new(move |lc| {",
+    "                lc.on_shutdown(hook);",
+    "            }));",
+    "        }",
+    "        drop(pending);",
+    "        self",
+    "    }",
+    "",
+    "    pub fn add_listener(self, listener: std::sync::Arc<dyn SystemEventListener>) -> Self {",
+    '        let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "        if let Some(shared) = &pending.materialized {",
+    '            shared.lock().expect("gpui app lifecycle mutex poisoned").add_listener(listener);',
+    "        } else {",
+    "            pending.ops.push(Box::new(move |lc| {",
+    "                lc.add_listener(listener);",
+    "            }));",
+    "        }",
+    "        drop(pending);",
+    "        self",
+    "    }",
+    "",
+    "    pub fn handle(&self) -> AppHandle {",
+    "        let shared = {",
+    '            let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "            pending.materialize()",
+    "        };",
+    '        let guard = shared.lock().expect("gpui app lifecycle mutex poisoned");',
+    "        guard.handle()",
+    "    }",
+    "",
+    "    pub fn build_window_config(&self) -> draki_gpui_core::WindowConfig {",
+    "        let initial_state = AppState::default();",
+    '        let app_id = self.lifecycle.lock().expect("gpui app builder mutex poisoned").app_id.clone();',
+    "        draki_gpui_core::WindowConfig::from_host_config(&self.window, initial_state.title())",
+    "            .app_id(app_id)",
+    `            .default_theme(${initThemeMode})`,
+    ...(fontIncludeLines.length > 0
+      ? ["            .embedded_fonts(vec![", ...fontIncludeLines, "            ])"]
+      : []),
+    "    }",
+    "",
+    "    pub fn run(self) {",
+    "        let config = self.build_window_config();",
+    "        let title_override = self.window.title.clone();",
+    "        let shared = {",
+    '            let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
+    "            pending.materialize()",
+    "        };",
+    "        let view_lifecycle = std::sync::Arc::clone(&shared);",
+    "        draki_gpui_core::run_app_with_shared_lifecycle(",
+    "            config,",
+    "            shared,",
+    "            move |window, cx| App::new_with_lifecycle(window, cx, view_lifecycle, title_override),",
+    "            App::handle_host_command,",
+    "        );",
+    "    }",
+    "}",
+    "",
+    "/// GPUI 0.3 root view entity hosting [`AppState`] and persistent `gpui-component` inputs.",
+    "pub struct App {",
+    "    pub state: AppState,",
+    "    inputs: draki_gpui_core::InputHost,",
+    "    last_title: String,",
+    "    title_override: Option<String>,",
+    "    lifecycle: Option<std::sync::Arc<std::sync::Mutex<AppLifecycle>>>,",
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl App {",
+    "    pub fn builder() -> AppBuilder {",
+    "        AppBuilder::default()",
+    "    }",
+    "",
+    "    pub fn new(window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> Self {",
+    "        Self::new_inner(window, cx, None, None)",
+    "    }",
+    "",
+    "    fn new_with_lifecycle(",
+    "        window: &mut gpui::Window,",
+    "        cx: &mut gpui::Context<Self>,",
+    "        lifecycle: std::sync::Arc<std::sync::Mutex<AppLifecycle>>,",
+    "        title_override: Option<String>,",
+    "    ) -> Self {",
+    "        Self::new_inner(window, cx, Some(lifecycle), title_override)",
+    "    }",
+    "",
+    "    fn new_inner(",
+    "        window: &mut gpui::Window,",
+    "        cx: &mut gpui::Context<Self>,",
+    "        lifecycle: Option<std::sync::Arc<std::sync::Mutex<AppLifecycle>>>,",
+    "        title_override: Option<String>,",
+    "    ) -> Self {",
+    "        let (mut state, effect) = AppState::new();",
+    "        if matches!(state.theme_pref, ThemePreference::System) {",
+    "            state.theme_mode = draki_gpui_core::sync_system_theme(Some(window), cx);",
+    "        } else {",
+    "            draki_gpui_core::apply_theme(state.theme_mode, Some(window), cx);",
+    "        }",
+    "        let last_title = title_override.clone().unwrap_or_else(|| state.title());",
+    "        window.set_window_title(&last_title);",
+    "        let mut app = Self {",
+    "            state,",
+    "            inputs: draki_gpui_core::InputHost::new(),",
+    "            last_title,",
+    "            title_override,",
+    "            lifecycle,",
+    "        };",
+    "        app.run_effect(effect, Some(window), cx);",
+    "        app",
+    "    }",
+    "",
+    "    pub fn title(&self) -> String {",
+    "        self.title_override.clone().unwrap_or_else(|| self.state.title())",
+    "    }",
+    "",
+    "    fn notify_lifecycle_event(&self, event: &SystemEvent) {",
+    "        if let Some(lifecycle) = &self.lifecycle {",
+    "            let mut guard = lifecycle",
+    "                .lock()",
+    '                .expect("gpui app lifecycle mutex poisoned");',
+    "            guard.dispatch_event(event);",
+    "        }",
+    "    }",
+    "",
+    "    pub fn handle_host_command(&mut self, cmd: AppCommand, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {",
+    "        match cmd {",
+    "            AppCommand::Window(WindowCommand::SetTitle(title)) => {",
+    "                self.title_override = Some(title.clone());",
+    "                self.last_title = title.clone();",
+    "                window.set_window_title(&title);",
+    "                cx.notify();",
+    "            }",
+    "            AppCommand::Plugin(_) => {}",
+    "            other => self.dispatch(AppMessage::HostCommand(other), window, cx),",
+    "        }",
+    "    }",
+    "",
+    "    pub fn dispatch(&mut self, msg: AppMessage, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {",
+    "        let prev_path = self.state.router.pathname().to_string();",
+    "        let prev_theme = self.state.theme_mode;",
+    "        let is_theme_msg = matches!(msg, AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)));",
+    "        let effect = self.state.apply(msg);",
+    "        if is_theme_msg {",
+    "            if matches!(self.state.theme_pref, ThemePreference::System) {",
+    "                self.state.theme_mode = draki_gpui_core::sync_system_theme(Some(window), cx);",
+    "            } else {",
+    "                draki_gpui_core::apply_theme(self.state.theme_mode, Some(window), cx);",
+    "            }",
+    "        }",
+    "        let next_path = self.state.router.pathname().to_string();",
+    "        if next_path != prev_path {",
+    "            self.notify_lifecycle_event(&SystemEvent::RouteChanged { pathname: next_path });",
+    "        }",
+    "        if self.state.theme_mode != prev_theme {",
+    "            self.notify_lifecycle_event(&SystemEvent::ThemeChanged(self.state.theme_mode));",
+    "        }",
+    "        self.run_effect(effect, Some(window), cx);",
+    "        cx.notify();",
+    "    }",
+    "",
+    "    fn dispatch_async(&mut self, msg: AppMessage, cx: &mut gpui::Context<Self>) {",
+    "        let prev_path = self.state.router.pathname().to_string();",
+    "        let prev_theme = self.state.theme_mode;",
+    "        let is_theme_msg = matches!(msg, AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)));",
+    "        let effect = self.state.apply(msg);",
+    "        if is_theme_msg {",
+    "            draki_gpui_core::apply_theme(self.state.theme_mode, None, cx);",
+    "        }",
+    "        let next_path = self.state.router.pathname().to_string();",
+    "        if next_path != prev_path {",
+    "            self.notify_lifecycle_event(&SystemEvent::RouteChanged { pathname: next_path });",
+    "        }",
+    "        if self.state.theme_mode != prev_theme {",
+    "            self.notify_lifecycle_event(&SystemEvent::ThemeChanged(self.state.theme_mode));",
+    "        }",
+    "        self.run_effect(effect, None, cx);",
+    "        cx.notify();",
+    "    }",
+    "",
+    "    fn run_effect(&mut self, effect: GpuiEffect<AppMessage>, window: Option<&mut gpui::Window>, cx: &mut gpui::Context<Self>) {",
+    "        match effect {",
+    "            GpuiEffect::None => {}",
+    "            GpuiEffect::ClipboardWrite(text) => {",
+    "                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));",
+    "            }",
+    "            GpuiEffect::ClipboardRead(cb) => {",
+    "                let text = cx.read_from_clipboard().and_then(|item| item.text());",
+    "                let next_msg = cb(text);",
+    "                if let Some(w) = window {",
+    "                    self.dispatch(next_msg, w, cx);",
+    "                } else {",
+    "                    self.dispatch_async(next_msg, cx);",
+    "                }",
+    "            }",
+    "            GpuiEffect::PluginEffect { event, on_result } => {",
+    "                self.notify_lifecycle_event(&SystemEvent::Plugin(event));",
+    "                let _ = on_result;",
+    "            }",
+    "            GpuiEffect::Spawn(fut) => {",
+    "                cx.spawn(async move |this, cx| {",
+    "                    let next_msg = fut.await;",
+    "                    let _ = this.update(cx, |app, cx| app.dispatch_async(next_msg, cx));",
+    "                })",
+    "                .detach();",
+    "            }",
+    "            GpuiEffect::Batch(items) => {",
+    "                let mut win = window;",
+    "                for item in items {",
+    "                    self.run_effect(item, win.as_deref_mut(), cx);",
+    "                }",
+    "            }",
+    "        }",
+    "    }",
+    "",
+    "    pub fn run() {",
+    "        let initial_state = AppState::default();",
+    "        let config = draki_gpui_core::WindowConfig::new(initial_state.title())",
+    `            .size(${windowWidth}.0_f32, ${windowHeight}.0_f32)`,
+    `            .default_theme(${initThemeMode})`,
+    `            .transparent_titlebar(${transparentTitlebar})`,
+    `            .blurred_background(${blurredBackground})`,
+    ...(fontIncludeLines.length > 0
+      ? ["            .embedded_fonts(vec![", ...fontIncludeLines, "            ])"]
+      : []),
+    "        ;",
+    "        draki_gpui_core::run_app(config, App::new);",
+    "    }",
+    "}",
+    "",
+    "impl gpui::Render for App {",
+    "    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {",
+    "        let next_title = self.title();",
+    "        if next_title != self.last_title {",
+    "            window.set_window_title(&next_title);",
+    "            self.last_title = next_title;",
+    "        }",
+    "        let theme_ctx = self.state.theme_context();",
+    "        let router = &self.state.router;",
+    "        let layouts = &self.state.layouts;",
+    "        let slots = &self.state.slots;",
+    "        let inputs = &mut self.inputs;",
+    "        let _ = (layouts, slots);",
+    "        match &self.state.page {",
+    ...col.viewArms,
+    "        }",
+    "    }",
+    "}",
+    "",
+    ...slotMeta.map((s) => s.renderFnDef),
+    "",
+    ...col.viewFns,
+    "",
+  ].join("\n");
+}

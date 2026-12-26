@@ -1,0 +1,362 @@
+//! Wire protocol types shared between the DevTools hub, HTTP/WebSocket server, and Web UI.
+
+use std::collections::BTreeMap;
+
+use draki_runtime::{
+    AnimDebugSnapshot, ChartOverride, LiveChartSnapshot, Location, Router, ThemeMode,
+    ThemePreference,
+};
+use serde::{Deserialize, Serialize};
+
+/// Snapshot of the active router state, history stack, and matched layout/slot topology.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterSnapshot {
+    pub current_url: String,
+    pub pathname: String,
+    pub query: BTreeMap<String, String>,
+    pub hash: Option<String>,
+    pub matched_route: Option<String>,
+    pub history: Vec<String>,
+    pub cursor: usize,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub active_layouts: Vec<String>,
+    pub active_slots: Vec<String>,
+}
+
+impl RouterSnapshot {
+    pub fn from_router(
+        router: &Router,
+        matched_route: Option<String>,
+        active_layouts: Vec<String>,
+        active_slots: Vec<String>,
+    ) -> Self {
+        let current = router.current();
+        Self {
+            current_url: current.to_url(),
+            pathname: current.pathname().to_string(),
+            query: current.query.clone(),
+            hash: current.hash.clone(),
+            matched_route,
+            history: router.history().iter().map(Location::to_url).collect(),
+            cursor: router.cursor(),
+            can_go_back: router.can_go_back(),
+            can_go_forward: router.can_go_forward(),
+            active_layouts,
+            active_slots,
+        }
+    }
+
+    pub(crate) fn apply_location(&mut self, location: &Location) {
+        self.current_url = location.to_url();
+        self.pathname = location.pathname.clone();
+        self.query = location.query.clone();
+        self.hash = location.hash.clone();
+        self.can_go_back = self.cursor > 0;
+        self.can_go_forward = self.cursor + 1 < self.history.len();
+    }
+}
+
+/// Snapshot of the resolved theme mode and user preference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeSnapshot {
+    pub mode: String,
+    pub preference: String,
+}
+
+impl Default for ThemeSnapshot {
+    fn default() -> Self {
+        Self {
+            mode: "dark".to_string(),
+            preference: "system".to_string(),
+        }
+    }
+}
+
+impl ThemeSnapshot {
+    pub fn from_runtime(mode: ThemeMode, pref: ThemePreference) -> Self {
+        let preference = match pref {
+            ThemePreference::System => "system",
+            ThemePreference::Light => "light",
+            ThemePreference::Dark => "dark",
+        };
+        Self {
+            mode: mode.as_str().to_string(),
+            preference: preference.to_string(),
+        }
+    }
+}
+
+/// Single entry in the bounded action & navigation ring buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionLogEntry {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub kind: String,
+    pub label: String,
+    pub duration_us: u64,
+    pub route_before: String,
+    pub route_after: String,
+}
+
+/// Aggregate latency metrics across recorded actions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PerfSummary {
+    pub total_actions: u64,
+    pub avg_us: f64,
+    pub p95_us: u64,
+    pub max_us: u64,
+    pub recent_us: Vec<u64>,
+}
+
+/// Live CSS-like style overrides applied to an inspected node from DevTools.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StyleOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+impl StyleOverride {
+    /// Merges non-`None` fields from `patch` into `self`. Empty color strings clear that field.
+    pub fn merge_from(&mut self, patch: StyleOverride) {
+        if let Some(bg) = patch.bg {
+            let trimmed = bg.trim();
+            self.bg = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(color) = patch.color {
+            let trimmed = color.trim();
+            self.color = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(border_color) = patch.border_color {
+            let trimmed = border_color.trim();
+            self.border_color = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(border_width) = patch.border_width
+            && border_width.is_finite()
+        {
+            self.border_width = Some(border_width.max(0.0));
+        }
+        if let Some(padding) = patch.padding
+            && padding.is_finite()
+        {
+            self.padding = Some(padding.max(0.0));
+        }
+        if let Some(radius) = patch.radius
+            && radius.is_finite()
+        {
+            self.radius = Some(radius.max(0.0));
+        }
+        if let Some(opacity) = patch.opacity
+            && opacity.is_finite()
+        {
+            self.opacity = Some(opacity.clamp(0.0, 1.0));
+        }
+        if patch.hidden.is_some() {
+            self.hidden = patch.hidden;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bg.is_none()
+            && self.color.is_none()
+            && self.border_color.is_none()
+            && self.border_width.is_none()
+            && self.padding.is_none()
+            && self.radius.is_none()
+            && self.opacity.is_none()
+            && self.hidden.is_none()
+    }
+}
+
+/// Parses `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` (with optional leading `#`) into `(r, g, b, a)`.
+pub fn parse_hex_rgba(hex: &str) -> Option<(u8, u8, u8, f32)> {
+    let raw = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    let bytes = raw.as_bytes();
+    let hex_nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let hex_byte = |hi: u8, lo: u8| -> Option<u8> { Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?) };
+
+    match bytes.len() {
+        3 => {
+            let r = hex_nibble(bytes[0])? * 17;
+            let g = hex_nibble(bytes[1])? * 17;
+            let b = hex_nibble(bytes[2])? * 17;
+            Some((r, g, b, 1.0))
+        }
+        4 => {
+            let r = hex_nibble(bytes[0])? * 17;
+            let g = hex_nibble(bytes[1])? * 17;
+            let b = hex_nibble(bytes[2])? * 17;
+            let a = (hex_nibble(bytes[3])? * 17) as f32 / 255.0;
+            Some((r, g, b, a))
+        }
+        6 => {
+            let r = hex_byte(bytes[0], bytes[1])?;
+            let g = hex_byte(bytes[2], bytes[3])?;
+            let b = hex_byte(bytes[4], bytes[5])?;
+            Some((r, g, b, 1.0))
+        }
+        8 => {
+            let r = hex_byte(bytes[0], bytes[1])?;
+            let g = hex_byte(bytes[2], bytes[3])?;
+            let b = hex_byte(bytes[4], bytes[5])?;
+            let a = hex_byte(bytes[6], bytes[7])? as f32 / 255.0;
+            Some((r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+/// Complete live DevTools state pushed to WebSocket subscribers and served via `GET /api/snapshot`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DevToolsSnapshot {
+    pub engine: String,
+    pub app_title: String,
+    pub manifest: serde_json::Value,
+    pub router: RouterSnapshot,
+    pub theme: ThemeSnapshot,
+    pub page_state_debug: String,
+    pub layouts_state_debug: String,
+    pub slots_state_debug: String,
+    pub actions: Vec<ActionLogEntry>,
+    pub perf: PerfSummary,
+    pub style_overrides: BTreeMap<String, StyleOverride>,
+    pub selected_node: Option<String>,
+    pub hovered_node: Option<String>,
+    pub layout_explain: bool,
+    pub anim_debug: AnimDebugSnapshot,
+    pub live_charts: Vec<LiveChartSnapshot>,
+    pub chart_overrides: BTreeMap<String, ChartOverride>,
+}
+
+/// Commands accepted over `POST /api/command` or WebSocket text frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DevToolsCommand {
+    RouterPush {
+        url: String,
+    },
+    RouterReplace {
+        url: String,
+    },
+    RouterBack,
+    RouterForward,
+    RouterJump {
+        index: usize,
+    },
+    ThemeSet {
+        mode: String,
+    },
+    SetStyleOverride {
+        node_id: String,
+        patch: StyleOverride,
+    },
+    ClearStyleOverride {
+        #[serde(default)]
+        node_id: Option<String>,
+    },
+    SelectElement {
+        #[serde(default)]
+        node_id: Option<String>,
+    },
+    HoverElement {
+        #[serde(default)]
+        node_id: Option<String>,
+    },
+    ToggleLayoutExplain {
+        enabled: bool,
+    },
+    ClearLogs,
+    AnimSetPaused {
+        paused: bool,
+    },
+    AnimSetTimeScale {
+        scale: f32,
+    },
+    AnimSetScrub {
+        #[serde(default)]
+        secs: Option<f32>,
+    },
+    AnimReplay,
+    AnimReset,
+    ChartSetOverride {
+        chart_id: String,
+        patch: ChartOverride,
+    },
+    ChartClearOverride {
+        #[serde(default)]
+        chart_id: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_rgba_supports_3_4_6_8_digits_and_rejects_invalid() {
+        assert_eq!(parse_hex_rgba("#ff8800"), Some((255, 136, 0, 1.0)));
+        assert_eq!(parse_hex_rgba("00ffaa"), Some((0, 255, 170, 1.0)));
+
+        let (r, g, b, a) = parse_hex_rgba("#12345680").expect("8-digit hex");
+        assert_eq!((r, g, b), (0x12, 0x34, 0x56));
+        assert!((a - (128.0 / 255.0)).abs() < 1e-4);
+
+        assert_eq!(parse_hex_rgba("#0f8"), Some((0, 255, 136, 1.0)));
+        let (r, g, b, a) = parse_hex_rgba("#f0a8").expect("4-digit hex");
+        assert_eq!((r, g, b), (255, 0, 170));
+        assert!((a - (136.0 / 255.0)).abs() < 1e-4);
+
+        assert_eq!(parse_hex_rgba(""), None);
+        assert_eq!(parse_hex_rgba("#12"), None);
+        assert_eq!(parse_hex_rgba("#12345"), None);
+        assert_eq!(parse_hex_rgba("#zzzzzz"), None);
+    }
+
+    #[test]
+    fn devtools_command_serde_tag_roundtrip() {
+        let cmd: DevToolsCommand =
+            serde_json::from_str(r#"{"type":"router_jump","index":2}"#).expect("parse jump");
+        assert_eq!(cmd, DevToolsCommand::RouterJump { index: 2 });
+
+        let clear: DevToolsCommand =
+            serde_json::from_str(r#"{"type":"clear_style_override"}"#).expect("parse clear");
+        assert_eq!(clear, DevToolsCommand::ClearStyleOverride { node_id: None });
+
+        let scrub: DevToolsCommand =
+            serde_json::from_str(r#"{"type":"anim_set_scrub","secs":1.25}"#).expect("parse scrub");
+        assert_eq!(scrub, DevToolsCommand::AnimSetScrub { secs: Some(1.25) });
+    }
+}

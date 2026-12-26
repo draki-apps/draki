@@ -1,15 +1,25 @@
 import {
-  FiCopy,
-  FiFileText,
-  FiHash,
-  FiPlus,
-  FiSave,
-  FiTrash2,
-  } from "react-icons/fi";
-import { Motion,
+  PiArrowsInSimple,
+  PiArrowsOutSimple,
+  PiCopy,
+  PiFileText,
+  PiFileTextFill,
+  PiFolder,
+  PiFolderFill,
+  PiHash,
+  PiListBullets,
+  PiMagnifyingGlass,
+  PiPlus,
+  PiSlidersHorizontal,
+  PiTrash,
+} from "react-icons/pi";
+import {
+  Link,
+  Motion,
   batch,
   useUiState,
-  useWindowTitle } from "@draki/core";
+  useWindowTitle,
+} from "@draki/core";
 import {
   Column,
   Container,
@@ -23,21 +33,16 @@ import {
   TextEditor,
 } from "@draki/core";
 import {
-  Badge,
-  Breadcrumb,
-  BreadcrumbItem,
-  BreadcrumbSeparator,
   Button,
   Dialog,
   EmptyState,
   Label,
   Separator,
-  TabTrigger,
-  Tabs,
   UiInput,
   UiSelect,
+  UiTooltip,
 } from "@draki/ui";
-import { mono } from "./fonts.ts";
+import { geist, geistMono } from "./fonts.ts";
 import { actions, model } from "./.draki/page.gen";
 
 const HIGHLIGHT_THEMES = [
@@ -54,20 +59,47 @@ const WORKSPACE_PROJECTS = [
   "product-specs",
 ] as const;
 
+const GLASS_SIDEBAR_CLS =
+  "w-64 h-full p-3 rounded-2xl bg-[#f6f7f8]/84 dark:bg-[#090a0b]/86 border border-[#151618]/8 dark:border-white/7 shadow-lg dark:shadow-none transition-colors duration-200";
+
+const GLASS_CAPSULE_CLS =
+  "rounded-full bg-[#fdfdfe]/78 dark:bg-[#121314]/72 border border-[#151618]/8 dark:border-white/10 shadow-md dark:shadow-none transition-colors duration-200";
+
+const SEGMENT_TRACK_CLS =
+  "p-0.5 rounded-full bg-[#101213]/7 dark:bg-white/11 border border-[#151618]/6 dark:border-white/10";
+
+const SEGMENT_TAB_CLS =
+  "px-3.5 py-1 rounded-full text-xs font-medium bg-transparent text-[#5a5c60] hover:bg-white/50 dark:text-[#97989b] dark:hover:bg-white/8 data-[active]:bg-white data-[active]:text-[#0d0e10] data-[active]:shadow-sm dark:data-[active]:bg-white/16 dark:data-[active]:text-[#f2f3f5] transition-colors duration-200";
+
+const SIDEBAR_TAB_TRACK_CLS =
+  "w-full p-0.5 rounded-full bg-[#101213]/7 dark:bg-white/11 border border-[#151618]/6 dark:border-white/10";
+
+const SIDEBAR_TAB_BTN_CLS =
+  "w-full px-2.5 py-1.5 rounded-full text-xs font-medium bg-transparent text-[#5a5c60] hover:bg-white/50 dark:text-[#97989b] dark:hover:bg-white/8 data-[active]:bg-white data-[active]:text-[#0d0e10] data-[active]:shadow-sm dark:data-[active]:bg-white/16 dark:data-[active]:text-[#f2f3f5] transition-colors duration-200";
+
 const PROJECT_PILL_CLS =
-  "px-2 py-0.5 rounded-full text-xs data-[active]:bg-zinc-900 data-[active]:hover:bg-zinc-800 data-[active]:text-zinc-50 data-[active]:border-zinc-900 dark:data-[active]:bg-zinc-100 dark:data-[active]:hover:bg-zinc-200 dark:data-[active]:text-zinc-900 dark:data-[active]:border-zinc-100";
+  "px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-white/75 hover:bg-white text-[#5a5c60] border border-[#151618]/7 dark:bg-[#1e1f21]/76 dark:hover:bg-[#2a2b2d]/86 dark:text-[#97989b] dark:border-white/9 data-[active]:bg-[#006cec]/12 data-[active]:text-[#005cd4] data-[active]:border-[#006cec]/20 dark:data-[active]:bg-[#1e89fd]/20 dark:data-[active]:text-[#66b1ff] dark:data-[active]:border-[#1e89fd]/25";
 
 const FILE_ROW_BTN_CLS =
-  "w-full px-2 py-1.5 rounded-md data-[active]:bg-zinc-100 data-[active]:hover:bg-zinc-200 dark:data-[active]:bg-zinc-800 dark:data-[active]:hover:bg-zinc-700";
+  "w-full px-3 py-1.5 rounded-full bg-transparent hover:bg-[#101213]/5 dark:hover:bg-white/8 data-[active]:bg-[#006cec]/12 data-[active]:hover:bg-[#006cec]/16 dark:data-[active]:bg-[#1e89fd]/20 dark:data-[active]:hover:bg-[#1e89fd]/25 transition-colors duration-200";
+
+const TOOLBAR_ICON_BTN_CLS =
+  "p-1.5 rounded-full bg-transparent text-[#5a5c60] hover:bg-[#101213]/6 dark:text-[#97989b] dark:hover:bg-white/10 data-[active]:bg-[#006cec]/12 data-[active]:text-[#005cd4] dark:data-[active]:bg-[#1e89fd]/20 dark:data-[active]:text-[#66b1ff] transition-colors duration-200";
 
 export default function EditorWorkspacePage() {
   useWindowTitle("DrakiMark · ", model.active_file);
 
   const [searchQuery, setSearchQuery] = useUiState("", "searchQuery");
+  const [sidebarTab, setSidebarTab] = useUiState<"files" | "outline">(
+    "files",
+    "sidebarTab",
+  );
   const [viewMode, setViewMode] = useUiState<"editor" | "split" | "preview">(
     "split",
     "viewMode",
   );
+  const [focusMode, setFocusMode] = useUiState(false, "focusMode");
+  const [tuneOpen, setTuneOpen] = useUiState(false, "tuneOpen");
   const [hlTheme, setHlTheme] = useUiState("base16-ocean", "hlTheme");
   const [newFileOpen, setNewFileOpen] = useUiState(false, "newFileOpen");
   const [draftFileName, setDraftFileName] = useUiState("", "draftFileName");
@@ -77,257 +109,487 @@ export default function EditorWorkspacePage() {
     trimmedQuery.isEmpty().or(f.containsCi(trimmedQuery)),
   );
   const dirtyLabel = model.dirty.select("Unsaved", "Saved");
-  const filesHeader = model.files.len().wrapText("FILES (", ")");
   const hasSaveMsg = model.save_has_error
     .not()
     .and(model.save_data.isEmpty().not());
 
   return (
     <Stack class="w-full h-full">
-      <Container class="w-full h-full bg-white dark:bg-zinc-950">
-        <Column class="w-full h-full">
-          {/* Top Toolbar & Breadcrumb Bar */}
-          <Container class="w-full px-4 py-2 bg-zinc-50 dark:bg-zinc-950">
-            <Row class="w-full gap-3 items-center">
-              <Row class="gap-2 items-center">
-                <Breadcrumb>
-                  <BreadcrumbItem href="/projects">
-                    {model.project}
-                  </BreadcrumbItem>
-                  <BreadcrumbSeparator />
-                  <BreadcrumbItem>docs</BreadcrumbItem>
-                  <BreadcrumbSeparator />
-                  <BreadcrumbItem current>{model.active_file}</BreadcrumbItem>
-                </Breadcrumb>
-                <Badge
-                  variant="success"
-                  data-dirty={model.dirty}
-                  className="data-[dirty]:bg-red-500/15 data-[dirty]:border-red-500/30 data-[dirty]:text-red-700 dark:data-[dirty]:bg-red-500/20 dark:data-[dirty]:border-red-500/40 dark:data-[dirty]:text-red-300"
-                >
-                  {dirtyLabel}
-                </Badge>
-              </Row>
+      {/* Layer 1: Pure Opaque Typora Editorial Paper Surface */}
+      <Container class="w-full h-full bg-white dark:bg-[#121315] transition-colors duration-200">
+        <Row class="w-full h-full">
+          {/* Layer 2A: Collapsible Floating iOS 26 Liquid Glass Sidebar (Files / Outline) */}
+          {focusMode.not().branch(
+            <Container class="h-full p-3 bg-white dark:bg-[#121315]">
+              <Container class={GLASS_SIDEBAR_CLS}>
+                <Column class="w-full h-full gap-3">
+                  {/* Two-Tab Recessed Glass Switcher: Files | Outline */}
+                  <Container class={SIDEBAR_TAB_TRACK_CLS}>
+                    <Row class="w-full gap-0.5 items-center">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-active={sidebarTab.eq("files")}
+                        className={SIDEBAR_TAB_BTN_CLS}
+                        onClick={setSidebarTab("files")}
+                      >
+                        <Row class="w-full gap-1.5 items-center">
+                          <Spacer />
+                          {sidebarTab.eq("files").branch(
+                            <PiFolderFill className="size-3.5 text-[#0d0e10] dark:text-[#f2f3f5]" />,
+                            <PiFolder className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />,
+                          )}
+                          <Text
+                            font={geist}
+                            data-active={sidebarTab.eq("files")}
+                            class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
+                          >
+                            Files
+                          </Text>
+                          <Spacer />
+                        </Row>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-active={sidebarTab.eq("outline")}
+                        className={SIDEBAR_TAB_BTN_CLS}
+                        onClick={setSidebarTab("outline")}
+                      >
+                        <Row class="w-full gap-1.5 items-center">
+                          <Spacer />
+                          <PiListBullets
+                            data-active={sidebarTab.eq("outline")}
+                            className="size-3.5 text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
+                          />
+                          <Text
+                            font={geist}
+                            data-active={sidebarTab.eq("outline")}
+                            class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
+                          >
+                            Outline
+                          </Text>
+                          <Spacer />
+                        </Row>
+                      </Button>
+                    </Row>
+                  </Container>
 
-              <Spacer />
+                  {/* Rounded-Full iOS 26 Pill Search Field */}
+                  <Container class="w-full px-3 py-1 rounded-full bg-[#f0f1f2]/70 dark:bg-[#18191b]/75 border border-[#151618]/7 dark:border-white/9">
+                    <Row class="w-full gap-2 items-center">
+                      <PiMagnifyingGlass className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />
+                      <UiInput
+                        placeholder="Search…"
+                        value={searchQuery}
+                        onChange={setSearchQuery}
+                        className="w-full px-0.5 py-0.5 text-[13px] bg-transparent border-0 dark:bg-transparent"
+                      />
+                    </Row>
+                  </Container>
 
-              <Tabs>
-                <TabTrigger
-                  active={viewMode.eq("editor")}
-                  onClick={setViewMode("editor")}
-                >
-                  Editor
-                </TabTrigger>
-                <TabTrigger
-                  active={viewMode.eq("split")}
-                  onClick={setViewMode("split")}
-                >
-                  Split
-                </TabTrigger>
-                <TabTrigger
-                  active={viewMode.eq("preview")}
-                  onClick={setViewMode("preview")}
-                >
-                  Preview
-                </TabTrigger>
-              </Tabs>
+                  {sidebarTab.eq("files").branch(
+                    <Column class="w-full h-full gap-2.5">
+                      {/* Workspace Header + Quick Project Pills */}
+                      <Column class="w-full gap-2 px-1">
+                        <Row class="w-full items-center">
+                          <Column class="gap-0">
+                            <Text
+                              font={geist}
+                              class="text-sm font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
+                            >
+                              {model.project}
+                            </Text>
+                            <Text
+                              font={geist}
+                              class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
+                            >
+                              Workspace · {model.files.len()} docs
+                            </Text>
+                          </Column>
+                          <Spacer />
+                          <UiTooltip content="New document" position="right">
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="p-1.5 rounded-full hover:bg-[#101213]/6 dark:hover:bg-white/10"
+                              onClick={setNewFileOpen(true)}
+                            >
+                              <PiPlus className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
+                            </Button>
+                          </UiTooltip>
+                        </Row>
 
-              <Spacer />
+                        <Row class="w-full gap-1 flex-wrap items-center">
+                          {WORKSPACE_PROJECTS.map((proj) => (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              data-active={model.project.eq(proj)}
+                              className={PROJECT_PILL_CLS}
+                              onClick={actions.switchProject(proj)}
+                            >
+                              <Text
+                                font={geist}
+                                data-active={model.project.eq(proj)}
+                                class="text-[11px] font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#005cd4] dark:data-[active]:text-[#66b1ff]"
+                              >
+                                {proj}
+                              </Text>
+                            </Button>
+                          ))}
+                        </Row>
+                      </Column>
 
-              <Row class="gap-2 items-center">
-                <UiSelect
-                  options={HIGHLIGHT_THEMES}
-                  value={hlTheme}
-                  onChange={setHlTheme}
-                  className="w-40"
-                />
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={actions.copyEditor()}
-                >
-                  <Row class="gap-1.5 items-center">
-                    <FiCopy className="size-3.5" />
-                    <Text class="text-xs font-medium">Copy</Text>
+                      {/* Rounded-Full Document List with Phosphor Fill Active Glyph */}
+                      <ScrollArea class="w-full h-full">
+                        <Column class="w-full gap-0.5 pb-2">
+                          {visibleFiles.isEmpty().branch(
+                            <EmptyState
+                              title="No matching files"
+                              className="p-4 rounded-2xl bg-white/60 dark:bg-white/5 border-[#151618]/7 dark:border-white/8"
+                            />,
+                            visibleFiles.each((file) => (
+                              <Row class="w-full gap-0.5 items-center">
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  data-active={file.eq(model.active_file)}
+                                  className={FILE_ROW_BTN_CLS}
+                                  onClick={actions.openFile(file)}
+                                >
+                                  <Row class="w-full gap-2 items-center">
+                                    {file.eq(model.active_file).branch(
+                                      <PiFileTextFill className="size-4 text-[#005cd4] dark:text-[#66b1ff]" />,
+                                      <PiFileText className="size-4 text-[#5a5c60] dark:text-[#97989b]" />,
+                                    )}
+                                    <Text
+                                      font={geist}
+                                      data-active={file.eq(model.active_file)}
+                                      class="text-[13px] font-medium text-[#101213] dark:text-[#f2f3f5] data-[active]:text-[#005cd4] dark:data-[active]:text-[#66b1ff]"
+                                    >
+                                      {file}
+                                    </Text>
+                                    <Spacer />
+                                  </Row>
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="p-1.5 rounded-full hover:bg-[#e12330]/10 dark:hover:bg-[#f14348]/15"
+                                  onClick={actions.deleteFile(file)}
+                                >
+                                  <PiTrash className="size-3.5 text-[#5a5c60]/70 dark:text-[#97989b]/70" />
+                                </Button>
+                              </Row>
+                            )),
+                          )}
+                        </Column>
+                      </ScrollArea>
+
+                      <Separator className="bg-[#151618]/7 dark:bg-white/8" />
+
+                      {/* Compact Live Outline Quick-Jump */}
+                      <Column class="w-full gap-1.5 px-2 pb-1">
+                        <Row class="w-full gap-1.5 items-center">
+                          <PiHash className="size-3 text-[#5a5c60] dark:text-[#97989b]" />
+                          <Text
+                            font={geist}
+                            class="text-[11px] font-semibold text-[#5a5c60] dark:text-[#97989b]"
+                          >
+                            Outline
+                          </Text>
+                        </Row>
+                        <Column class="w-full gap-1">
+                          {model.outline().each((heading) => (
+                            <Text
+                              font={geist}
+                              class="text-xs text-[#5a5c60] dark:text-[#97989b]"
+                            >
+                              {heading}
+                            </Text>
+                          ))}
+                        </Column>
+                      </Column>
+                    </Column>,
+                    <ScrollArea class="w-full h-full">
+                      <Column class="w-full gap-2 px-1">
+                        <Row class="w-full gap-1.5 items-center px-1">
+                          <PiHash className="size-3.5 text-[#005cd4] dark:text-[#66b1ff]" />
+                          <Text
+                            font={geist}
+                            class="text-xs font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
+                          >
+                            Document Outline
+                          </Text>
+                        </Row>
+                        <Column class="w-full gap-1.5">
+                          {model.outline().each((heading) => (
+                            <Container class="w-full px-3 py-1.5 rounded-xl bg-white/75 dark:bg-white/6 border border-[#151618]/6 dark:border-white/8">
+                              <Text
+                                font={geist}
+                                class="text-[13px] text-[#101213] dark:text-[#f2f3f5]"
+                              >
+                                {heading}
+                              </Text>
+                            </Container>
+                          ))}
+                        </Column>
+                      </Column>
+                    </ScrollArea>,
+                  )}
+                </Column>
+              </Container>
+            </Container>,
+          )}
+
+          {/* Main Editorial Column: Floating Top Capsule + Opaque Typora Canvas + Floating Status Pill */}
+          <Column class="w-full h-full">
+            {/* Layer 2B: Floating Top iOS 26 Liquid Glass Capsule Toolbar */}
+            <Container class="w-full px-6 pt-3 pb-2 justify-center">
+              <Container class={`w-full max-w-4xl px-4 py-1.5 ${GLASS_CAPSULE_CLS}`}>
+                <Row class="w-full gap-3 items-center">
+                  {/* Left: Breadcrumb & Calibrated Save Status Pill */}
+                  <Row class="gap-2.5 items-center">
+                    <Row class="gap-1.5 items-center">
+                      <Link
+                        href="/projects"
+                        class="text-[13px] font-medium text-[#5a5c60] hover:text-[#0d0e10] dark:text-[#97989b] dark:hover:text-[#f2f3f5]"
+                      >
+                        <Text
+                          font={geist}
+                          class="text-[13px] font-medium text-[#5a5c60] dark:text-[#97989b]"
+                        >
+                          {model.project}
+                        </Text>
+                      </Link>
+                      <Text
+                        font={geist}
+                        class="text-[13px] text-[#5a5c60]/45 dark:text-[#97989b]/45"
+                      >
+                        /
+                      </Text>
+                      <Text
+                        font={geist}
+                        class="text-[13px] font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
+                      >
+                        {model.active_file}
+                      </Text>
+                    </Row>
+
+                    <Container class="px-2.5 py-0.5 rounded-full bg-[#f0f1f2]/80 dark:bg-white/8 border border-[#151618]/6 dark:border-white/9">
+                      <Row class="gap-1.5 items-center">
+                        <Container
+                          data-dirty={model.dirty}
+                          class="size-1.5 rounded-full bg-[#27a453] dark:bg-[#45b164] data-[dirty]:bg-[#ed8100] dark:data-[dirty]:bg-[#f08a2a]"
+                        />
+                        <Text
+                          font={geist}
+                          class="text-[11px] font-medium text-[#5a5c60] dark:text-[#97989b]"
+                        >
+                          {dirtyLabel}
+                        </Text>
+                      </Row>
+                    </Container>
                   </Row>
-                </Button>
-                <Button
-                  variant="default"
-                  size="sm"
-                  disabled={model.save_pending}
-                  onClick={actions.save()}
-                >
+
+                  <Spacer />
+
+                  {/* Center: 3-Way Segmented Monochrome Glass Lens (Write | Split | Preview) */}
+                  <Container class={SEGMENT_TRACK_CLS}>
+                    <Row class="gap-0.5 items-center">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-active={viewMode.eq("editor")}
+                        className={SEGMENT_TAB_CLS}
+                        onClick={setViewMode("editor")}
+                      >
+                        <Text
+                          font={geist}
+                          data-active={viewMode.eq("editor")}
+                          class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
+                        >
+                          Write
+                        </Text>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-active={viewMode.eq("split")}
+                        className={SEGMENT_TAB_CLS}
+                        onClick={setViewMode("split")}
+                      >
+                        <Text
+                          font={geist}
+                          data-active={viewMode.eq("split")}
+                          class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
+                        >
+                          Split
+                        </Text>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-active={viewMode.eq("preview")}
+                        className={SEGMENT_TAB_CLS}
+                        onClick={setViewMode("preview")}
+                      >
+                        <Text
+                          font={geist}
+                          data-active={viewMode.eq("preview")}
+                          class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#0d0e10] dark:data-[active]:text-[#f2f3f5]"
+                        >
+                          Preview
+                        </Text>
+                      </Button>
+                    </Row>
+                  </Container>
+
+                  <Spacer />
+
+                  {/* Right: Monochrome Phosphor Controls + Single iOS 26 Blue Save Pill */}
                   <Row class="gap-1.5 items-center">
-                    <FiSave className="size-3.5" />
-                    <Text class="text-xs font-medium">Save</Text>
-                  </Row>
-                </Button>
-              </Row>
-            </Row>
-          </Container>
+                    <UiTooltip content="Focus Mode" position="bottom">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        data-active={focusMode}
+                        className={TOOLBAR_ICON_BTN_CLS}
+                        onClick={setFocusMode.toggle}
+                      >
+                        {focusMode.branch(
+                          <PiArrowsInSimple className="size-4 text-[#005cd4] dark:text-[#66b1ff]" />,
+                          <PiArrowsOutSimple className="size-4 text-[#5a5c60] dark:text-[#97989b]" />,
+                        )}
+                      </Button>
+                    </UiTooltip>
 
-          <Separator />
+                    <UiTooltip content="Copy Markdown" position="bottom">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className={TOOLBAR_ICON_BTN_CLS}
+                        onClick={actions.copyEditor()}
+                      >
+                        <PiCopy className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
+                      </Button>
+                    </UiTooltip>
 
-          {/* Main Body Row */}
-          <Row class="w-full h-full">
-            {/* Left File Explorer & Outline Panel */}
-            <Container class="w-60 h-full bg-zinc-50/70 dark:bg-zinc-900/40">
-              <Column class="w-full h-full">
-                <Column class="w-full px-3 py-3 gap-2">
-                  <Row class="w-full items-center">
-                    <Text class="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-                      {filesHeader}
-                    </Text>
-                    <Spacer />
+                    <UiTooltip content="Syntax Theme" position="bottom">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        data-active={tuneOpen}
+                        className={TOOLBAR_ICON_BTN_CLS}
+                        onClick={setTuneOpen.toggle}
+                      >
+                        <PiSlidersHorizontal
+                          data-active={tuneOpen}
+                          className="size-4 text-[#5a5c60] dark:text-[#97989b] data-[active]:text-[#005cd4] dark:data-[active]:text-[#66b1ff]"
+                        />
+                      </Button>
+                    </UiTooltip>
+
                     <Button
-                      variant="ghost"
-                      size="icon"
-                      className="p-1"
-                      onClick={setNewFileOpen(true)}
+                      variant="default"
+                      size="sm"
+                      disabled={model.save_pending}
+                      className="px-4 py-1.5 rounded-full bg-[#006cec] hover:bg-[#005cd4] active:bg-[#004fb8] dark:bg-[#1e89fd] dark:hover:bg-[#419cff] text-[#fbfcfd] shadow-sm"
+                      onClick={actions.save()}
                     >
-                      <FiPlus className="size-3.5 text-zinc-600 dark:text-zinc-300" />
+                      <Text
+                        font={geist}
+                        class="text-xs font-semibold text-[#fbfcfd]"
+                      >
+                        Save
+                      </Text>
                     </Button>
                   </Row>
-
-                  {/* Project Quick-Switcher */}
-                  <Row class="w-full gap-1 flex-wrap items-center">
-                    {WORKSPACE_PROJECTS.map((proj) => (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        data-active={model.project.eq(proj)}
-                        className={PROJECT_PILL_CLS}
-                        onClick={actions.switchProject(proj)}
-                      >
-                        {proj}
-                      </Button>
-                    ))}
-                  </Row>
-
-                  <UiInput
-                    placeholder="Filter files..."
-                    value={searchQuery}
-                    onChange={setSearchQuery}
-                    className="px-2.5 py-1.5 text-xs"
-                  />
-                </Column>
-
-                {/* Filtered File List */}
-                <ScrollArea class="w-full h-full">
-                  <Column class="w-full px-2 pb-3 gap-1">
-                    {visibleFiles.isEmpty().branch(
-                      <EmptyState title="No matching files" className="p-4" />,
-                      visibleFiles.each((file) => (
-                        <Row class="w-full gap-1 items-center">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            data-active={file.eq(model.active_file)}
-                            className={FILE_ROW_BTN_CLS}
-                            onClick={actions.openFile(file)}
-                          >
-                            <Row class="w-full gap-2 items-center">
-                              <FiFileText
-                                data-active={file.eq(model.active_file)}
-                                className="size-3.5 text-zinc-500 dark:text-zinc-400 data-[active]:text-zinc-900 dark:data-[active]:text-zinc-100"
-                              />
-                              <Text
-                                data-active={file.eq(model.active_file)}
-                                class="text-xs font-medium text-zinc-700 dark:text-zinc-300 data-[active]:text-zinc-900 dark:data-[active]:text-zinc-100"
-                              >
-                                {file}
-                              </Text>
-                              <Spacer />
-                            </Row>
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="p-1.5 hover:text-red-600 dark:hover:text-red-400"
-                            onClick={actions.deleteFile(file)}
-                          >
-                            <FiTrash2 className="size-3.5 text-zinc-400 dark:text-zinc-500" />
-                          </Button>
-                        </Row>
-                      )),
-                    )}
-                  </Column>
-                </ScrollArea>
-
-                <Separator />
-
-                {/* Live Document Outline */}
-                <Column class="w-full px-3 py-3 gap-2">
-                  <Row class="w-full gap-1.5 items-center">
-                    <FiHash className="size-3 text-zinc-500 dark:text-zinc-400" />
-                    <Text class="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-                      OUTLINE
-                    </Text>
-                  </Row>
-                  <Column class="w-full gap-1">
-                    {model.outline().each((heading) => (
-                      <Text class="text-xs text-zinc-600 dark:text-zinc-400">
-                        {heading}
-                      </Text>
-                    ))}
-                  </Column>
-                </Column>
-              </Column>
+                </Row>
+              </Container>
             </Container>
 
-            <Separator orientation="vertical" />
+            {/* Optional Compact Floating Syntax Theme Drawer */}
+            {tuneOpen.branch(
+              <Container class="w-full px-6 pb-2 justify-center">
+                <Container class="w-full max-w-4xl px-4 py-2 rounded-2xl bg-[#f6f7f8]/84 dark:bg-[#18191b]/86 border border-[#151618]/8 dark:border-white/9 shadow-sm">
+                  <Row class="w-full gap-3 items-center">
+                    <Text
+                      font={geist}
+                      class="text-xs font-medium text-[#5a5c60] dark:text-[#97989b]"
+                    >
+                      Syntect Highlight Theme
+                    </Text>
+                    <UiSelect
+                      options={HIGHLIGHT_THEMES}
+                      value={hlTheme}
+                      onChange={setHlTheme}
+                      className="w-44"
+                    />
+                    <Spacer />
+                    <Text
+                      font={geistMono}
+                      class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
+                    >
+                      {model.status_msg}
+                    </Text>
+                  </Row>
+                </Container>
+              </Container>,
+            )}
 
-            {/* Editor / Split / Preview Workspace */}
-            <Container
-              data-mode={viewMode}
-              class="w-full h-full p-3 bg-zinc-50/40 dark:bg-zinc-950 data-[mode=preview]:bg-white dark:data-[mode=preview]:bg-zinc-950"
-            >
+            {/* Layer 1: Expansive Opaque Typora Editorial Writing Canvas */}
+            <Container class="w-full h-full px-6 py-2 bg-white dark:bg-[#121315]">
               <Motion
-                initial={{ y: 6, scale: 0.99 }}
+                initial={{ y: 4, scale: 0.995 }}
                 animate={{ y: 0, scale: 1 }}
-                transition={{ duration: 0.25, ease: "easeOut" }}
+                transition={{ duration: 0.2, ease: "easeOut" }}
               >
                 <Container class="w-full h-full">
                   {viewMode.eq("editor").branch(
-                    <Container class="w-full h-full rounded-lg border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
-                      <TextEditor
-                        content={model.editor}
-                        onAction={actions.onEditorAction}
-                        highlight="md"
-                        highlightTheme={hlTheme}
-                        font={mono}
-                        size={14}
-                        padding={16}
-                        height="fill"
-                        placeholder="Start writing Markdown..."
-                      />
+                    <Container class="w-full h-full justify-center bg-white dark:bg-[#121315]">
+                      <Container class="w-full max-w-3xl h-full pt-4 pb-6 px-4 bg-white dark:bg-[#121315]">
+                        <TextEditor
+                          content={model.editor}
+                          onAction={actions.onEditorAction}
+                          highlight="md"
+                          highlightTheme={hlTheme}
+                          font={geistMono}
+                          size={15}
+                          padding={20}
+                          height="fill"
+                          placeholder="Start writing in distraction-free Markdown..."
+                        />
+                      </Container>
                     </Container>,
                     viewMode.eq("preview").branch(
-                      <Container class="w-full h-full rounded-lg border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
-                        <ScrollArea class="w-full h-full">
-                          <Container class="w-full p-6">
-                            <Markdown items={model.preview} size={15} />
+                      <ScrollArea class="w-full h-full">
+                        <Container class="w-full justify-center bg-white dark:bg-[#121315]">
+                          <Container class="w-full max-w-3xl px-8 pt-6 pb-14 bg-white dark:bg-[#121315]">
+                            <Markdown items={model.preview} size={16} />
                           </Container>
-                        </ScrollArea>
-                      </Container>,
+                        </Container>
+                      </ScrollArea>,
                       <PaneGrid
                         axis="vertical"
                         ratio={0.5}
-                        spacing={8}
+                        spacing={12}
                         width="fill"
                         height="fill"
                         panes={[
                           {
-                            title: "Markdown Source (Syntect)",
+                            title: "Write · Markdown Source",
                             content: (
-                              <Container class="w-full h-full p-2 bg-white dark:bg-zinc-950">
+                              <Container class="w-full h-full p-3 bg-white dark:bg-[#121315]">
                                 <TextEditor
                                   content={model.editor}
                                   onAction={actions.onEditorAction}
                                   highlight="md"
                                   highlightTheme={hlTheme}
-                                  font={mono}
+                                  font={geistMono}
                                   size={14}
-                                  padding={12}
+                                  padding={14}
                                   height="fill"
                                   placeholder="Write Markdown..."
                                 />
@@ -335,9 +597,9 @@ export default function EditorWorkspacePage() {
                             ),
                           },
                           {
-                            title: "Live Rendered Preview",
+                            title: "Typora Live Preview",
                             content: (
-                              <Container class="w-full h-full p-4 bg-white dark:bg-zinc-950">
+                              <Container class="w-full h-full px-6 py-4 bg-white dark:bg-[#121315]">
                                 <ScrollArea class="w-full h-full">
                                   <Markdown items={model.preview} size={15} />
                                 </ScrollArea>
@@ -351,52 +613,89 @@ export default function EditorWorkspacePage() {
                 </Container>
               </Motion>
             </Container>
-          </Row>
 
-          <Separator />
+            {/* Layer 2C: Floating Bottom-Right Liquid Glass Status Pill */}
+            <Container class="w-full px-6 pb-3 pt-1 bg-white dark:bg-[#121315]">
+              <Row class="w-full items-center gap-3">
+                {model.save_has_error.branch(
+                  <Container class="px-3 py-1 rounded-full bg-[#e12330]/10 border border-[#e12330]/25">
+                    <Text
+                      font={geist}
+                      class="text-[11px] font-medium text-[#e12330] dark:text-[#f14348]"
+                    >
+                      {model.save_error}
+                    </Text>
+                  </Container>,
+                )}
+                {hasSaveMsg.branch(
+                  <Container class="px-3 py-1 rounded-full bg-[#27a453]/10 border border-[#27a453]/22">
+                    <Text
+                      font={geist}
+                      class="text-[11px] font-medium text-[#27a453] dark:text-[#45b164]"
+                    >
+                      {model.save_data}
+                    </Text>
+                  </Container>,
+                )}
 
-          {/* Bottom Status Bar */}
-          <Container class="w-full px-4 py-1.5 bg-zinc-50 dark:bg-zinc-950">
-            <Row class="w-full gap-3 items-center">
-              <Text
-                font={mono}
-                class="text-xs text-zinc-500 dark:text-zinc-400"
-              >
-                {model.project}/{model.active_file} · Markdown (Syntect) ·{" "}
-                {model.status_msg}
-              </Text>
-              {model.save_has_error.branch(
-                <Text class="text-xs text-red-500">{model.save_error}</Text>,
-              )}
-              {hasSaveMsg.branch(
-                <Text class="text-xs text-emerald-600 dark:text-emerald-400">
-                  {model.save_data}
-                </Text>,
-              )}
-              <Spacer />
-              <Text
-                font={mono}
-                class="text-xs text-zinc-500 dark:text-zinc-400"
-              >
-                {model.stats_text()} · {hlTheme}
-              </Text>
-            </Row>
-          </Container>
-        </Column>
+                <Spacer />
+
+                <Container class={`px-3.5 py-1.5 ${GLASS_CAPSULE_CLS}`}>
+                  <Row class="gap-2.5 items-center">
+                    <Text
+                      font={geistMono}
+                      class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
+                    >
+                      {model.stats_text()}
+                    </Text>
+                    <Text class="text-[11px] text-[#5a5c60]/40 dark:text-[#97989b]/40">
+                      |
+                    </Text>
+                    <Text
+                      font={geistMono}
+                      class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
+                    >
+                      UTF-8
+                    </Text>
+                    <Text class="text-[11px] text-[#5a5c60]/40 dark:text-[#97989b]/40">
+                      |
+                    </Text>
+                    <UiTooltip content="Toggle Focus Mode" position="top">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        data-active={focusMode}
+                        className="p-1 rounded-full text-[#5a5c60] hover:bg-[#101213]/6 dark:text-[#97989b] dark:hover:bg-white/10"
+                        onClick={setFocusMode.toggle}
+                      >
+                        {focusMode.branch(
+                          <PiArrowsInSimple className="size-3.5 text-[#005cd4] dark:text-[#66b1ff]" />,
+                          <PiArrowsOutSimple className="size-3.5 text-[#5a5c60] dark:text-[#97989b]" />,
+                        )}
+                      </Button>
+                    </UiTooltip>
+                  </Row>
+                </Container>
+              </Row>
+            </Container>
+          </Column>
+        </Row>
       </Container>
 
-      {/* New File Dialog */}
+      {/* New File Liquid Glass Sheet */}
       <Dialog
         open={newFileOpen}
         onClose={setNewFileOpen(false)}
         title="Create Markdown File"
         description="Add a new .md document to the active workspace."
+        className="rounded-2xl bg-white/92 border-[#151618]/8 dark:bg-[#18191b]/92 dark:border-white/10"
         footer={
           <>
             <Spacer />
             <Button
               variant="outline"
               size="sm"
+              className="rounded-full"
               onClick={setNewFileOpen(false)}
             >
               Cancel
@@ -404,6 +703,7 @@ export default function EditorWorkspacePage() {
             <Button
               variant="default"
               size="sm"
+              className="rounded-full bg-[#006cec] hover:bg-[#005cd4] dark:bg-[#1e89fd] text-[#fbfcfd]"
               onClick={batch(
                 actions.createFile(draftFileName),
                 setDraftFileName.clear,
@@ -421,7 +721,7 @@ export default function EditorWorkspacePage() {
             value={draftFileName}
             onChange={setDraftFileName}
             placeholder="notes.md"
-            font={mono}
+            font={geistMono}
           />
         </Column>
       </Dialog>

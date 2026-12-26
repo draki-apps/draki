@@ -1,0 +1,400 @@
+import {
+  StaticEvalError,
+  matchHrefToRoute,
+  type IrChild,
+  type IrNode,
+  type PrimitiveTag,
+} from "@draki/core";
+import { applyGpuiStyles } from "../style_emit.ts";
+import { emitAppMessageExpr, emitGpuiClickClosure } from "./actions.ts";
+import {
+  allocElementIdExpr,
+  type EmitViewContext,
+  type NodeEmitter,
+} from "./context.ts";
+import { emitIrExpr } from "./expr.ts";
+import {
+  emitBoolExpr,
+  emitOwnedTextChildren,
+  emitShowCondition,
+} from "./messages.ts";
+import {
+  assertIdent,
+  escapeRustString,
+  formatFloat,
+  readBool,
+  readLength,
+  readNumber,
+  readString,
+  statePathExpr,
+} from "./primitives.ts";
+
+export function emitChildElement(
+  child: IrChild,
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  if (child.kind === "node") return emitNode(child.node, ctx);
+  if (child.kind === "text") {
+    return `gpui::div().child(${escapeRustString(child.value)}).into_any_element()`;
+  }
+  throw new StaticEvalError(`State binding inside <${parentTag}> must be wrapped in <Text>.`);
+}
+
+export function emitSingleOrColElement(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  if (children.length === 0) return "gpui::div().into_any_element()";
+  if (children.length === 1) {
+    const only = children[0]!;
+    if (only.kind === "node" && only.node.tag === "For") {
+      return `gpui::div().flex().flex_col().children(${emitForVecExpr(only.node, ctx, emitNode)}).into_any_element()`;
+    }
+    return emitChildElement(only, parentTag, ctx, emitNode);
+  }
+  let expr = "gpui::div().flex().flex_col()";
+  expr += appendGpuiChildren(children, parentTag, ctx, emitNode);
+  return `${expr}.into_any_element()`;
+}
+
+export function emitForVecExpr(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const each = node.props.each;
+  if (!each || (each.kind !== "state" && each.kind !== "expr")) {
+    throw new StaticEvalError(`<For> requires each={state.items} or a computed expression.`);
+  }
+  const bodyChild = node.children[0];
+  if (!bodyChild || bodyChild.kind !== "node") {
+    throw new StaticEvalError(`<For> requires a body widget node.`);
+  }
+
+  const isOwned = each.kind === "expr";
+  const exprCode = isOwned ? emitIrExpr(each.expr, ctx) : "";
+  const isHoisted = isOwned && Boolean(ctx.hoistPool?.isHoistedIdent(exprCode));
+  const iterExpr = isOwned
+    ? isHoisted
+      ? `${exprCode}.iter()`
+      : each.expr.kind === "method_call" || each.expr.kind === "op_call"
+        ? `${exprCode}.into_iter()`
+        : `(${exprCode}).into_iter()`
+    : `${statePathExpr(each.path, ctx, each.source)}.iter()`;
+
+  const depth = ctx.loopIndexVars?.length ?? 0;
+  const idxVar = depth === 0 ? "index" : `index_${depth}`;
+  const innerCtx: EmitViewContext = {
+    ...ctx,
+    loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
+    loopItemOwned: isOwned && !isHoisted,
+    loopItemLocalBorrow: isOwned && isHoisted,
+  };
+  const bodyExpr = emitNode(bodyChild.node, innerCtx);
+
+  return `{ let mut __draki_items: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, item) in (${iterExpr}).enumerate() { __draki_items.push((${bodyExpr}).into_any_element()); } __draki_items }`;
+}
+
+export function appendGpuiChildren(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  let out = "";
+  for (const child of children) {
+    if (child.kind === "node" && child.node.tag === "For") {
+      out += `.children(${emitForVecExpr(child.node, ctx, emitNode)})`;
+      continue;
+    }
+    if (child.kind === "node" && child.node.tag === "Show") {
+      const show = child.node;
+      const cond = emitShowCondition(show, ctx);
+      const fallback = show.props.fallback;
+      const thenIsFor =
+        show.children.length === 1 &&
+        show.children[0]?.kind === "node" &&
+        show.children[0].node.tag === "For";
+      const elseIsFor = fallback?.kind === "node" && fallback.node.tag === "For";
+
+      if (thenIsFor || elseIsFor) {
+        const thenVec = thenIsFor
+          ? emitForVecExpr((show.children[0] as { kind: "node"; node: IrNode }).node, ctx, emitNode)
+          : show.children.length === 0
+            ? "Vec::new()"
+            : `vec![${show.children.map((c) => emitChildElement(c, "Show", ctx, emitNode)).join(", ")}]`;
+        const elseVec = elseIsFor
+          ? emitForVecExpr(fallback.node, ctx, emitNode)
+          : fallback?.kind === "node"
+            ? `vec![${emitNode(fallback.node, ctx)}]`
+            : "Vec::new()";
+        out += `.children(if ${cond} { ${thenVec} } else { ${elseVec} })`;
+      } else if (fallback?.kind === "node") {
+        const thenEl = emitSingleOrColElement(show.children, "Show", ctx, emitNode);
+        const elseEl = emitNode(fallback.node, ctx);
+        out += `.child(if ${cond} { ${thenEl} } else { ${elseEl} })`;
+      } else {
+        const thenEl = emitSingleOrColElement(show.children, "Show", ctx, emitNode);
+        out += `.children(if ${cond} { Some(${thenEl}) } else { None })`;
+      }
+      continue;
+    }
+    out += `.child(${emitChildElement(child, parentTag, ctx, emitNode)})`;
+  }
+  return out;
+}
+
+export function emitContainer(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  let base = "gpui::div().flex().flex_col()";
+  base += appendGpuiChildren(node.children, "Container", ctx, emitNode);
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "container" })}.into_any_element()`;
+}
+
+export function emitFlexStack(
+  node: IrNode,
+  direction: "Column" | "Row",
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const dirMethod = direction === "Column" ? ".flex_col()" : ".flex_row()";
+  let base = `gpui::div().flex()${dirMethod}`;
+  base += appendGpuiChildren(node.children, direction, ctx, emitNode);
+  return `${applyGpuiStyles(base, node, ctx, {
+    axisMode: direction === "Column" ? "column" : "row",
+  })}.into_any_element()`;
+}
+
+export function emitStackOverlay(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  let base = "gpui::div().relative().flex().flex_col()";
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i]!;
+    if (i === 0) {
+      base += appendGpuiChildren([child], "Stack", ctx, emitNode);
+    } else if (child.kind === "node" && child.node.tag === "Show") {
+      const cond = emitShowCondition(child.node, ctx);
+      const inner = emitSingleOrColElement(child.node.children, "Show", ctx, emitNode);
+      base += `.children(if ${cond} { Some(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}).into_any_element()) } else { None })`;
+    } else {
+      const inner = emitChildElement(child, "Stack", ctx, emitNode);
+      base += `.child(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}))`;
+    }
+  }
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
+}
+
+export function emitGrid(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const cols = Math.max(1, Math.trunc(readNumber(node.props, "columns", "Grid") ?? 3));
+  let base = `gpui::div().grid().grid_cols(${cols}u16)`;
+  base += appendGpuiChildren(node.children, "Grid", ctx, emitNode);
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
+}
+
+export function emitScrollArea(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const explicitId = readString(node.props, "id", "ScrollArea");
+  const idExpr = allocElementIdExpr("scroll", explicitId, ctx);
+  let base = `gpui::div().id(${idExpr}).overflow_y_scroll().flex().flex_col()`;
+  base += appendGpuiChildren(node.children, "ScrollArea", ctx, emitNode);
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "column" })}.into_any_element()`;
+}
+
+export function emitSpacer(node: IrNode): string {
+  const width = readLength(node.props, "width", "Spacer");
+  const height = readLength(node.props, "height", "Spacer");
+  if (!width && !height) {
+    return "gpui::div().flex_1().into_any_element()";
+  }
+  let expr = "gpui::div()";
+  if (width) {
+    expr +=
+      width.mode === "fixed"
+        ? `.w(gpui::px(${formatFloat(width.value)}))`
+        : width.mode === "fill"
+          ? ".flex_1()"
+          : "";
+  }
+  if (height) {
+    expr +=
+      height.mode === "fixed"
+        ? `.h(gpui::px(${formatFloat(height.value)}))`
+        : height.mode === "fill"
+          ? ".flex_1()"
+          : "";
+  }
+  return `${expr}.into_any_element()`;
+}
+
+export function emitDivider(node: IrNode): string {
+  const orientation = readString(node.props, "orientation", "Divider") ?? "horizontal";
+  const thickness = readNumber(node.props, "thickness", "Divider");
+  if (thickness !== undefined && thickness !== 1) {
+    const dim =
+      orientation === "vertical"
+        ? `.w(gpui::px(${formatFloat(thickness)})).h_full()`
+        : `.h(gpui::px(${formatFloat(thickness)})).w_full()`;
+    return `gpui::div()${dim}.bg(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.12_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.12_f32) }).into_any_element()`;
+  }
+  const ctor =
+    orientation === "vertical"
+      ? "gpui_component::separator::Separator::vertical()"
+      : "gpui_component::separator::Separator::horizontal()";
+  return `${ctor}.into_any_element()`;
+}
+
+export function emitText(node: IrNode, ctx: EmitViewContext): string {
+  const textExpr = emitOwnedTextChildren(node.children, "Text", ctx);
+  const base = `gpui::div().child(${textExpr})`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "text" })}.into_any_element()`;
+}
+
+function emitButtonContent(
+  children: IrChild[],
+  tag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const hasWidget = children.some((c) => c.kind === "node");
+  if (!hasWidget) {
+    return `.child(${emitOwnedTextChildren(children, tag, ctx)})`;
+  }
+  return appendGpuiChildren(children, tag, ctx, emitNode);
+}
+
+export function emitButton(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const idExpr = allocElementIdExpr("btn", undefined, ctx);
+  const disabledVal = node.props.disabled;
+  const disabledExpr = disabledVal ? emitBoolExpr(disabledVal, ctx, "disabled") : undefined;
+  const isStaticDisabled = disabledVal?.kind === "boolean" && disabledVal.value === true;
+
+  let base = `gpui::div().id(${idExpr}).flex().flex_row().items_center().justify_center()`;
+  if (!isStaticDisabled) {
+    base += disabledExpr
+      ? `.when(!(${disabledExpr}), |d| d.cursor_pointer())`
+      : ".cursor_pointer()";
+  }
+  base += emitButtonContent(node.children, "Button", ctx, emitNode);
+
+  const styled = applyGpuiStyles(base, node, ctx, {
+    interactive: !isStaticDisabled,
+    axisMode: "row",
+    disabledExpr,
+  });
+
+  const onPress = node.props.on_press;
+  if (!onPress || isStaticDisabled) {
+    return `${styled}.into_any_element()`;
+  }
+
+  const msgExpr = emitAppMessageExpr(onPress, "Button", "onClick", ctx);
+  const clickClosure = emitGpuiClickClosure(msgExpr);
+  if (disabledExpr) {
+    return `${styled}.when(!(${disabledExpr}), |d| d.on_click(${clickClosure})).into_any_element()`;
+  }
+  return `${styled}.on_click(${clickClosure}).into_any_element()`;
+}
+
+export function emitLink(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const href = readString(node.props, "href", "Link");
+  const replace = readBool(node.props, "replace", "Link") ?? false;
+  const back = readBool(node.props, "back", "Link") ?? false;
+  const forward = readBool(node.props, "forward", "Link") ?? false;
+
+  let routerMsgExpr: string;
+  if (back) {
+    routerMsgExpr = "AppMessage::Router(RouterMessage::Back)";
+  } else if (forward) {
+    routerMsgExpr = "AppMessage::Router(RouterMessage::Forward)";
+  } else if (href) {
+    const matched = matchHrefToRoute(href, ctx.mode.pages);
+    if (!matched) {
+      throw new StaticEvalError(`<Link href="${href}"> does not match any route in app/.`, {
+        tag: "Link",
+        prop: "href",
+      });
+    }
+    const variant = replace ? "Replace" : "Push";
+    routerMsgExpr = `AppMessage::Router(RouterMessage::${variant}(Location::parse(${escapeRustString(href)})))`;
+  } else {
+    throw new StaticEvalError(`<Link> requires href, back, or forward.`);
+  }
+
+  const idExpr = allocElementIdExpr("link", undefined, ctx);
+  let base = `gpui::div().id(${idExpr}).flex().flex_row().items_center().justify_center().cursor_pointer()`;
+  base += emitButtonContent(node.children, "Link", ctx, emitNode);
+  const styled = applyGpuiStyles(base, node, ctx, { interactive: true, axisMode: "row" });
+  return `${styled}.on_click(${emitGpuiClickClosure(routerMsgExpr)}).into_any_element()`;
+}
+
+export function emitShowStandalone(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const cond = emitShowCondition(node, ctx);
+  const thenExpr = emitSingleOrColElement(node.children, "Show", ctx, emitNode);
+  const fallback = node.props.fallback;
+  const elseExpr =
+    fallback?.kind === "node"
+      ? emitNode(fallback.node, ctx)
+      : "gpui::div().into_any_element()";
+  return `if ${cond} { ${thenExpr} } else { ${elseExpr} }`;
+}
+
+export function emitOpaque(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const idExpr = allocElementIdExpr("opaque", undefined, ctx);
+  const inner = emitSingleOrColElement(node.children, "Opaque", ctx, emitNode);
+  return `gpui::div().id(${idExpr}).on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(${inner}).into_any_element()`;
+}
+
+export function emitMotion(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const inner = emitSingleOrColElement(node.children, "Motion", ctx, emitNode);
+  const when = node.props.when;
+  if (when) {
+    const cond = emitBoolExpr(when, ctx, "when");
+    return `if ${cond} { ${inner} } else { gpui::div().into_any_element() }`;
+  }
+  return inner;
+}
+
+export function emitSlot(node: IrNode, ctx: EmitViewContext): string {
+  if (ctx.mode.kind !== "routed_layout") {
+    throw new StaticEvalError(`{children} slot is only supported inside layout.tsx.`);
+  }
+  const slotName = readString(node.props, "name", "Slot") ?? "children";
+  return assertIdent(slotName, "slot name");
+}

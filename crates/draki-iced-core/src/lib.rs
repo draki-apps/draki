@@ -1,7 +1,10 @@
-//! Feature-gated Iced 0.14 companion widgets for Draki (`motion`, `chart`, `lottie`).
+//! Iced 0.14 companion host lifecycle and feature-gated widgets (`motion`, `chart`, `lottie`)
+//! for Draki.
 //!
-//! All modules are opt-in (`default = []`) so apps that only use native Iced widgets
-//! do not compile custom `advanced::Widget` or GPU `canvas::Program` code.
+//! Widget modules (`motion`, `chart`, `lottie`) remain opt-in so apps that only use native
+//! Iced widgets do not compile custom `advanced::Widget` or GPU `canvas::Program` code.
+
+pub mod lifecycle;
 
 #[cfg(feature = "motion")]
 pub mod motion;

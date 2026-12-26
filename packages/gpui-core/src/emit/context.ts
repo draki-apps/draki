@@ -1,0 +1,183 @@
+import {
+  resolveRegisteredFont,
+  resolveRegisteredImage,
+  type FontFileAsset,
+  type ImageFileAsset,
+  type IrNode,
+  type PageIrEntry,
+} from "@draki/core";
+import type { ViewHoistPool } from "./hoist.ts";
+import type { AutoMessageCollector } from "../state_emit.ts";
+
+export type ViewMode =
+  | {
+      kind: "routed_page";
+      pages: Pick<PageIrEntry, "segments" | "variantName">[];
+      msgPath?: string;
+      appMsgVariant?: string;
+      stateModPath?: string;
+    }
+  | {
+      kind: "routed_layout";
+      pages: Pick<PageIrEntry, "segments" | "variantName">[];
+      msgPath?: string;
+      appMsgVariant?: string;
+      stateModPath?: string;
+    };
+
+export class ViewIdCounter {
+  private count = 0;
+
+  public next(prefix: string): string {
+    const id = `draki_${prefix}_${this.count}`;
+    this.count += 1;
+    return id;
+  }
+}
+
+export interface EmitViewContext {
+  dataReceiver?: string;
+  uiReceiver?: string;
+  dataMsgWrap?: (inner: string) => string;
+  uiMsgWrap?: (inner: string) => string;
+  dataMsgPath?: string;
+  uiMsgPath?: string;
+  batchMsgCtor?: string;
+  mode: ViewMode;
+  svgPool?: Map<string, string>;
+  imagePool?: Map<string, string>;
+  hoistPool?: ViewHoistPool;
+  autoMessages?: AutoMessageCollector;
+  idCounter?: ViewIdCounter;
+  /** Active enclosing `<For>` loop index identifiers for disambiguating GPUI ElementIds. */
+  loopIndexVars?: string[];
+  loopItemOwned?: boolean;
+  loopItemLocalBorrow?: boolean;
+}
+
+export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;
+
+/** Allocates a Rust expression implementing `Into<gpui::ElementId>` that is unique across siblings and `<For>` iterations. */
+export function allocElementIdExpr(
+  prefix: string,
+  explicitId: string | undefined,
+  ctx: EmitViewContext,
+): string {
+  const base = explicitId ?? (ctx.idCounter ? ctx.idCounter.next(prefix) : `draki_${prefix}`);
+  const indices = ctx.loopIndexVars ?? [];
+  if (indices.length === 0) {
+    return JSON.stringify(base);
+  }
+  if (indices.length === 1) {
+    return `(${JSON.stringify(base)}, ${indices[0]!})`;
+  }
+  const fmt = `${base}_${indices.map(() => "{}").join("_")}`;
+  return `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${indices.join(", ")}))`;
+}
+
+/** Allocates a Rust `&str` expression for keying `InputHost` entries uniquely. */
+export function allocInputKeyExpr(
+  prefix: string,
+  explicitId: string | undefined,
+  ctx: EmitViewContext,
+): string {
+  const base = explicitId ?? (ctx.idCounter ? ctx.idCounter.next(prefix) : `draki_${prefix}`);
+  const indices = ctx.loopIndexVars ?? [];
+  if (indices.length === 0) {
+    return JSON.stringify(base);
+  }
+  const fmt = `${base}_${indices.map(() => "{}").join("_")}`;
+  return `&format!(${JSON.stringify(fmt)}, ${indices.join(", ")})`;
+}
+
+function visitChildNodes(n: IrNode, visit: (child: IrNode) => void): void {
+  if (n.props.fallback?.kind === "node") visit(n.props.fallback.node);
+  if (n.props.content?.kind === "node") visit(n.props.content.node);
+  if (n.props.table_spec?.kind === "table_spec") {
+    for (const col of n.props.table_spec.columns) {
+      if (col.header_node) visit(col.header_node);
+      if (col.cell) visit(col.cell);
+      if (col.static_cells) {
+        for (const c of col.static_cells) visit(c);
+      }
+    }
+  }
+  if (n.props.pane_grid_spec?.kind === "pane_grid_spec") {
+    for (const pane of n.props.pane_grid_spec.panes) visit(pane.body);
+  }
+  for (const child of n.children) {
+    if (child.kind === "node") visit(child.node);
+  }
+}
+
+export function emitSvgPoolConstants(svgPool: Map<string, string>): string[] {
+  const lines: string[] = [];
+  for (const [xml, constName] of svgPool.entries()) {
+    lines.push(`const ${constName}: &[u8] = ${JSON.stringify(xml)}.as_bytes();`);
+  }
+  return lines;
+}
+
+export function emitImagePoolConstants(imagePool: Map<string, string>): string[] {
+  const lines: string[] = [];
+  for (const [fileName, constName] of imagePool.entries()) {
+    lines.push(
+      `static ${constName}: std::sync::LazyLock<std::sync::Arc<gpui::Image>> = std::sync::LazyLock::new(|| draki_gpui_core::image_from_bytes(${JSON.stringify(fileName)}, include_bytes!(${JSON.stringify(`images/${fileName}`)}).as_slice()));`,
+    );
+  }
+  return lines;
+}
+
+export function collectReferencedImageAssets(
+  roots: readonly IrNode[],
+): ImageFileAsset[] {
+  const assets = new Map<string, ImageFileAsset>();
+  function visit(n: IrNode): void {
+    const src = n.props.src;
+    if (src?.kind === "image_asset" && !assets.has(src.file_name)) {
+      const asset = resolveRegisteredImage(src.file_name);
+      if (asset) assets.set(asset.fileName, asset);
+    }
+    visitChildNodes(n, visit);
+  }
+  for (const root of roots) visit(root);
+  return Array.from(assets.values());
+}
+
+export function collectReferencedFontAssets(roots: readonly IrNode[]): FontFileAsset[] {
+  const seenFamilies = new Set<string>();
+  const assets = new Map<string, FontFileAsset>();
+  function visit(n: IrNode): void {
+    const family = n.props.font_family;
+    if (family?.kind === "string" && !seenFamilies.has(family.value)) {
+      seenFamilies.add(family.value);
+      const ref = resolveRegisteredFont(family.value);
+      if (ref) {
+        for (const file of ref.files) assets.set(file.fileName, file);
+      }
+    }
+    visitChildNodes(n, visit);
+  }
+  for (const root of roots) visit(root);
+  return Array.from(assets.values());
+}
+
+export function internSvg(xml: string, ctx: EmitViewContext): string {
+  if (!ctx.svgPool) return `${JSON.stringify(xml)}.as_bytes()`;
+  const existing = ctx.svgPool.get(xml);
+  if (existing) return existing;
+  const name = `SVG_ICON_${ctx.svgPool.size}`;
+  ctx.svgPool.set(xml, name);
+  return name;
+}
+
+export function internImage(fileName: string, ctx: EmitViewContext): string {
+  if (!ctx.imagePool) {
+    return `draki_gpui_core::image_from_bytes(${JSON.stringify(fileName)}, include_bytes!(${JSON.stringify(`images/${fileName}`)}).as_slice())`;
+  }
+  const existing = ctx.imagePool.get(fileName);
+  if (existing) return `${existing}.clone()`;
+  const name = `IMG_ASSET_${ctx.imagePool.size}`;
+  ctx.imagePool.set(fileName, name);
+  return `${name}.clone()`;
+}

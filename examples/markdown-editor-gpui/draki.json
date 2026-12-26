@@ -1,0 +1,6 @@
+{
+  "engine": "gpui",
+  "appDir": "./app",
+  "outDir": "./src/generated",
+  "defaultTheme": "light"
+}

@@ -5,10 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
-motion = ["dep:iced", "iced/advanced"]
-chart = ["dep:iced", "iced/canvas"]
-lottie = ["dep:iced", "iced/canvas"]
+default = ["host"]
+host = ["dep:iced"]
+motion = ["host", "iced/advanced"]
+chart = ["host", "iced/canvas"]
+lottie = ["host", "iced/canvas"]
 
 [dependencies]
+draki-runtime = { path = "../draki-runtime" }
 iced = { version = "0.14", optional = true }

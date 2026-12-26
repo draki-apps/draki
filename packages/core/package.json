@@ -2,15 +2,19 @@
   "name": "@draki/core",
   "version": "0.1.0",
   "type": "module",
-  "bin": {
-    "draki": "./src/cli.ts"
-  },
   "exports": {
     ".": "./src/index.ts",
     "./jsx-runtime": "./src/jsx-runtime.ts",
     "./jsx-dev-runtime": "./src/jsx-dev-runtime.ts",
     "./eval": "./src/eval.ts",
-    "./cli": "./src/cli.ts"
+    "./runner": "./src/runner.ts"
+  },
+  "draki": {
+    "crates": {
+      "draki-contract": "0.1",
+      "draki-ops": "0.1",
+      "draki-runtime": "0.1"
+    }
   },
   "devDependencies": {
     "class-variance-authority": "^0.7.1",

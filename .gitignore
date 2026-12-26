@@ -14,7 +14,8 @@ node_modules/
 *.ir.json
 *.ir.xml
 
-# OS / Editor
+# OS / Editor / Local Scratch
 .DS_Store
 .idea/
 .vscode/
+.stitch/

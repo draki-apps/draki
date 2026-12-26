@@ -1,5 +1,5 @@
 import type { ContractActionFn } from "../contract.ts";
-import type { StrInput } from "../ops.ts";
+import type { BoolInput, NumInput, StrInput } from "../ops.ts";
 import { extractBinding } from "../proxy.ts";
 import {
   StaticEvalError,
@@ -10,8 +10,10 @@ import {
 } from "../types.ts";
 import { lowerEffectArg, makeAction, type StringSetter } from "./types.ts";
 
+export type EffectArgInput = StrInput | NumInput | BoolInput;
+
 /**
- * Built-in native OS clipboard effects (compiled directly to `iced::clipboard`).
+ * Built-in native OS clipboard effects (compiled directly to `iced::clipboard` / GPUI clipboard).
  */
 export const clipboard = {
   write(value: StrInput): LocalActionBinding {
@@ -35,6 +37,96 @@ export const clipboard = {
     throw new StaticEvalError(
       `clipboard.read(setter) requires a string useUiState("") setter.`,
     );
+  },
+};
+
+/**
+ * Extensible declarative plugin effect primitive for ANY built-in or third-party Draki plugin.
+ * Compiles to a host `draki_runtime::PluginEvent` dispatch with optional string result binding.
+ */
+export function pluginEffect(
+  plugin: string,
+  command: string,
+  args: readonly EffectArgInput[] = [],
+  targetSetter?: StringSetter,
+): LocalActionBinding {
+  const cleanPlugin = typeof plugin === "string" ? plugin.trim() : "";
+  if (!cleanPlugin || !/^[a-zA-Z0-9_-]+$/.test(cleanPlugin)) {
+    throw new StaticEvalError(
+      `pluginEffect(plugin, command) requires a non-empty alphanumeric/hyphen/underscore plugin identifier.`,
+    );
+  }
+  const cleanCommand = typeof command === "string" ? command.trim() : "";
+  if (!cleanCommand || !/^[a-zA-Z0-9_.:-]+$/.test(cleanCommand)) {
+    throw new StaticEvalError(
+      `pluginEffect("${cleanPlugin}", command) requires a non-empty command name.`,
+    );
+  }
+  const loweredArgs = args.map((arg) =>
+    lowerEffectArg(arg, `pluginEffect("${cleanPlugin}", "${cleanCommand}")`),
+  );
+
+  let targetField: string | undefined;
+  if (targetSetter !== undefined) {
+    const binding = extractBinding(targetSetter);
+    if (binding?.kind === "local_setter" && binding.valueKind === "string") {
+      targetField = binding.field;
+    } else {
+      throw new StaticEvalError(
+        `pluginEffect("${cleanPlugin}", "${cleanCommand}") targetSetter requires a string useUiState("") setter.`,
+      );
+    }
+  }
+
+  return makeAction([
+    {
+      op: "plugin_effect",
+      plugin: cleanPlugin,
+      command: cleanCommand,
+      args: loweredArgs,
+      ...(targetField !== undefined ? { target_field: targetField } : {}),
+    },
+  ]);
+}
+
+/**
+ * Declarative OS URL/file opener effects (`draki-plugin-opener`).
+ */
+export const opener = {
+  openUrl(url: StrInput): LocalActionBinding {
+    return pluginEffect("opener", "open_url", [url]);
+  },
+  openPath(path: StrInput): LocalActionBinding {
+    return pluginEffect("opener", "open_path", [path]);
+  },
+};
+
+/**
+ * Declarative native desktop notification effect (`draki-plugin-notification`).
+ */
+export function notify(title: StrInput, body?: StrInput): LocalActionBinding {
+  const args: EffectArgInput[] = body !== undefined ? [title, body] : [title];
+  return pluginEffect("notification", "send", args);
+}
+
+/**
+ * Declarative native OS file dialog effects (`draki-plugin-dialog`).
+ */
+export const dialog = {
+  openFile(targetSetter: StringSetter): LocalActionBinding {
+    return pluginEffect("dialog", "open_file", [], targetSetter);
+  },
+  saveFile(targetSetter: StringSetter): LocalActionBinding {
+    return pluginEffect("dialog", "save_file", [], targetSetter);
+  },
+};
+
+/**
+ * Declarative screen capture effects (`draki-plugin-screenshot`).
+ */
+export const screenshot = {
+  capturePrimary(targetSetter: StringSetter): LocalActionBinding {
+    return pluginEffect("screenshot", "capture_primary", [], targetSetter);
   },
 };
 

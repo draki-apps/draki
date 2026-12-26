@@ -1,6 +1,7 @@
 import type { AppIrTree } from "@draki/core";
 import { emitTextChildren } from "../emit.ts";
 import {
+  emitPluginDispatchUpdateArm,
   formatUpdateCallArgs,
   type RouterEmitCollector,
 } from "./helpers.ts";
@@ -56,6 +57,8 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
         `    ${layout.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
       );
       if (unit.hasState) {
+        const pluginArm = emitPluginDispatchUpdateArm(layout.appMsgVariant, unit);
+        if (pluginArm) col.updateArms.push(pluginArm);
         const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
         col.updateArms.push(
           `            AppMessage::${layout.appMsgVariant}(msg) => self.layouts.${layout.fieldName}.update(${uArgs}).into_app_task(AppMessage::${layout.appMsgVariant}),`,

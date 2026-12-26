@@ -12,6 +12,7 @@ export interface EmittedAutoStateModule {
   hasMsg: boolean;
   updateParams: string[];
   updateNeedsPathname: boolean;
+  pluginDispatchVariant?: string;
 }
 
 export function emitAutoStateModule(
@@ -252,5 +253,6 @@ export function emitAutoStateModule(
     hasMsg,
     updateParams,
     updateNeedsPathname,
+    pluginDispatchVariant: collector.pluginDispatchVariant,
   };
 }

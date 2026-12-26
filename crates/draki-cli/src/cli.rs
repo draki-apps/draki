@@ -1,0 +1,777 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::bundle::{BundleCliArgs, CliBuildRunner, cmd_bundle, cmd_targets};
+use crate::config::{DrakiConfig, Engine};
+use crate::dev::{
+    DEFAULT_DEVTOOLS_PORT, DevOptions, build_cargo_debug_args, build_devtools_env,
+    print_debug_banner, run_dev_loop,
+};
+use crate::manifest::{
+    extract_package_name, is_draki_package_name, plan_packages_sync, plan_project_sync,
+};
+use crate::pm::detect_package_manager;
+use crate::runner::{
+    apply_cargo_actions, invoke_ts_runner, resolve_abs_path, run_cargo, run_cargo_with_env,
+    run_codegen,
+};
+use crate::scaffold::init_project;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "draki",
+    version,
+    about = "Draki compile-time TSX-to-Rust UI toolchain CLI"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Scaffold a new flat Draki application project.
+    Init {
+        /// Directory to initialize.
+        dir: PathBuf,
+        /// Target native UI engine.
+        #[arg(short, long, value_enum, default_value_t = Engine::Iced)]
+        engine: Engine,
+        /// Package/crate name (defaults to directory name).
+        #[arg(short, long)]
+        name: Option<String>,
+    },
+
+    /// Add JS/TS packages and sync required Cargo crates from Draki package manifests.
+    Add {
+        /// Packages to install (e.g. `@draki/ui`, `@acme/draki-webview`).
+        #[arg(required = true)]
+        packages: Vec<String>,
+        /// Install as devDependencies.
+        #[arg(short = 'D', long)]
+        dev: bool,
+        /// Print planned package manager and cargo commands without executing them.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip syncing Rust crates into Cargo.toml.
+        #[arg(long)]
+        no_cargo: bool,
+        /// Project directory containing `draki.json`, `package.json`, and `Cargo.toml`.
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+    },
+
+    /// Sync Cargo.toml dependencies from installed Draki-prefixed npm packages.
+    #[command(visible_alias = "update")]
+    Sync {
+        /// Print planned `cargo add` commands without modifying Cargo.toml.
+        #[arg(long)]
+        dry_run: bool,
+        /// Project directory containing `draki.json`, `package.json`, and `Cargo.toml`.
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+    },
+
+    /// Compile TSX views to Rust and run `cargo build`.
+    Build {
+        /// Path to `draki.json` (or legacy `draki.config.ts`).
+        #[arg(short, long, default_value = "draki.json")]
+        config: PathBuf,
+        /// Only generate Rust UI code without invoking `cargo build`.
+        #[arg(long)]
+        codegen_only: bool,
+        /// Build Cargo artifacts in release mode.
+        #[arg(long)]
+        release: bool,
+        /// Emit DevTools instrumentation & manifest JSON into generated Rust code.
+        #[arg(long)]
+        devtools: bool,
+    },
+
+    /// Compile TSX views to Rust and run `cargo run`.
+    Run {
+        /// Path to `draki.json` (or legacy `draki.config.ts`).
+        #[arg(short, long, default_value = "draki.json")]
+        config: PathBuf,
+        /// Run Cargo binary in release mode.
+        #[arg(long)]
+        release: bool,
+        /// Enable debugging conveniences (enables `--devtools` and prints inspector shortcuts).
+        #[arg(long)]
+        debug: bool,
+        /// Emit DevTools codegen and launch app with `DRAKI_DEVTOOLS=1`.
+        #[arg(long)]
+        devtools: bool,
+        /// Port for the Chrome-like Draki DevTools server (defaults to 9229 when active).
+        #[arg(long)]
+        devtools_port: Option<u16>,
+        /// Enable Iced built-in F12 Comet DevTools (`--features iced/debug`).
+        #[arg(long)]
+        iced_debug: bool,
+        /// Enable Iced time-travel debugging (`--features iced/time-travel`).
+        #[arg(long)]
+        time_travel: bool,
+    },
+
+    /// Start interactive dev mode: watch TSX/Rust sources, auto-regenerate, and launch with DevTools enabled.
+    Dev {
+        /// Path to `draki.json` (or legacy `draki.config.ts`).
+        #[arg(short, long, default_value = "draki.json")]
+        config: PathBuf,
+        /// Port for the Chrome-like Draki DevTools server.
+        #[arg(long, default_value_t = 9229)]
+        devtools_port: u16,
+        /// Enable Iced built-in F12 Comet DevTools (`iced/debug`).
+        #[arg(long)]
+        iced_debug: bool,
+        /// Enable Iced time-travel debugging (`iced/time-travel`).
+        #[arg(long)]
+        time_travel: bool,
+        /// Only watch and run TSX->Rust codegen without launching/restarting the native app.
+        #[arg(long)]
+        codegen_only: bool,
+    },
+
+    /// Show supported target platforms and bundle formats per rendering engine.
+    Targets {
+        /// Filter output to a specific engine.
+        #[arg(short, long, value_enum)]
+        engine: Option<Engine>,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compile and package a Draki application into distributable native or WASM bundles.
+    Bundle {
+        /// Path to `draki.json`.
+        #[arg(short, long, default_value = "draki.json")]
+        config: PathBuf,
+        /// Target Rust triple or short platform name (e.g. `wasm`, `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`).
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Comma-separated bundle formats (e.g. `app,dmg`, `deb,rpm,appimage`, `zip,nsis`, `wasm`).
+        #[arg(short, long, value_delimiter = ',')]
+        bundles: Option<Vec<String>>,
+        /// Compilation runner (`auto`, `cargo`, `cross`, `cargo-xwin`).
+        #[arg(long, value_enum, default_value_t = CliBuildRunner::Auto)]
+        runner: CliBuildRunner,
+        /// Override bundle output directory.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Package an existing compiled binary directly, skipping TSX codegen and Cargo compile.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Skip TSX codegen before compiling.
+        #[arg(long)]
+        skip_codegen: bool,
+        /// Build in debug mode instead of release mode.
+        #[arg(long)]
+        debug: bool,
+        /// Skip platform codesigning (e.g. macOS `codesign`).
+        #[arg(long)]
+        no_sign: bool,
+        /// Emit `update-manifest.json` with SHA-256 digests for all produced artifacts.
+        #[arg(long)]
+        updater: bool,
+        /// Print planned compile and bundle steps without executing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Evaluate a single TSX page or layout file into IR JSON or XML.
+    Eval {
+        /// Path to the TSX entry file.
+        #[arg(long)]
+        entry: PathBuf,
+        /// Component kind to evaluate.
+        #[arg(long, value_enum, default_value_t = EvalKind::Page)]
+        kind: EvalKind,
+        /// Render the evaluated IR tree as XML instead of JSON.
+        #[arg(long)]
+        xml: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EvalKind {
+    Page,
+    Layout,
+}
+
+impl EvalKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Layout => "layout",
+        }
+    }
+}
+
+pub fn dispatch(cli: Cli) -> Result<()> {
+    match cli.command {
+        Commands::Init { dir, engine, name } => cmd_init(&dir, engine, name.as_deref()),
+        Commands::Add {
+            packages,
+            dev,
+            dry_run,
+            no_cargo,
+            project_dir,
+        } => cmd_add(&project_dir, &packages, dev, dry_run, no_cargo),
+        Commands::Sync {
+            dry_run,
+            project_dir,
+        } => cmd_sync(&project_dir, dry_run),
+        Commands::Build {
+            config,
+            codegen_only,
+            release,
+            devtools,
+        } => cmd_build(&config, codegen_only, release, devtools),
+        Commands::Run {
+            config,
+            release,
+            debug,
+            devtools,
+            devtools_port,
+            iced_debug,
+            time_travel,
+        } => cmd_run(&RunOptions {
+            config,
+            release,
+            debug,
+            devtools,
+            devtools_port,
+            iced_debug,
+            time_travel,
+        }),
+        Commands::Dev {
+            config,
+            devtools_port,
+            iced_debug,
+            time_travel,
+            codegen_only,
+        } => run_dev_loop(&DevOptions {
+            config,
+            devtools_port,
+            iced_debug,
+            time_travel,
+            codegen_only,
+        }),
+        Commands::Targets { engine, json } => cmd_targets(engine, json),
+        Commands::Bundle {
+            config,
+            target,
+            bundles,
+            runner,
+            out_dir,
+            binary,
+            skip_codegen,
+            debug,
+            no_sign,
+            updater,
+            dry_run,
+        } => cmd_bundle(&BundleCliArgs {
+            config,
+            target,
+            bundles,
+            runner,
+            out_dir,
+            binary,
+            skip_codegen,
+            debug,
+            no_sign,
+            updater,
+            dry_run,
+        }),
+        Commands::Eval { entry, kind, xml } => cmd_eval(&entry, kind, xml),
+    }
+}
+
+fn cmd_init(dir: &Path, engine: Engine, name: Option<&str>) -> Result<()> {
+    let pkg_name = init_project(dir, engine, name)?;
+    println!(
+        "Initialized Draki project `{pkg_name}` ({engine}) in {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn cmd_add(
+    project_dir: &Path,
+    packages: &[String],
+    dev: bool,
+    dry_run: bool,
+    no_cargo: bool,
+) -> Result<()> {
+    let pm = detect_package_manager(project_dir);
+    let pm_args = pm.add_args(packages, dev);
+
+    if dry_run {
+        println!("[dry-run] {} {}", pm.program(), pm_args.join(" "));
+        if !no_cargo {
+            preview_add_cargo_sync(project_dir, packages)?;
+        }
+        return Ok(());
+    }
+
+    pm.run_add(project_dir, packages, dev)?;
+    if no_cargo {
+        return Ok(());
+    }
+
+    let draki_pkgs: Vec<String> = packages
+        .iter()
+        .map(|spec| extract_package_name(spec).to_string())
+        .filter(|name| is_draki_package_name(name))
+        .collect();
+    if draki_pkgs.is_empty() {
+        return Ok(());
+    }
+
+    let config = DrakiConfig::load(&project_dir.join("draki.json"))?;
+    let plan = plan_packages_sync(project_dir, config.engine, &draki_pkgs)?;
+    for missing in &plan.missing_packages {
+        eprintln!(
+            "warning: Draki package `{missing}` was not found in node_modules; skipping Cargo sync for it"
+        );
+    }
+    apply_cargo_actions(project_dir, &plan.actions, false)
+}
+
+fn preview_add_cargo_sync(project_dir: &Path, packages: &[String]) -> Result<()> {
+    let draki_pkgs: Vec<String> = packages
+        .iter()
+        .map(|spec| extract_package_name(spec).to_string())
+        .filter(|name| is_draki_package_name(name))
+        .collect();
+    if draki_pkgs.is_empty() {
+        return Ok(());
+    }
+
+    let config_path = project_dir.join("draki.json");
+    if !config_path.is_file() || !project_dir.join("Cargo.toml").is_file() {
+        println!(
+            "[dry-run] Cargo crate sync skipped (missing draki.json or Cargo.toml in {})",
+            project_dir.display()
+        );
+        return Ok(());
+    }
+
+    let config = DrakiConfig::load(&config_path)?;
+    let plan = plan_packages_sync(project_dir, config.engine, &draki_pkgs)?;
+    apply_cargo_actions(project_dir, &plan.actions, true)?;
+    for missing in &plan.missing_packages {
+        println!(
+            "[dry-run] `{missing}` is not installed yet; its `draki.crates` will sync after install"
+        );
+    }
+    Ok(())
+}
+
+fn cmd_sync(project_dir: &Path, dry_run: bool) -> Result<()> {
+    let config = DrakiConfig::load(&project_dir.join("draki.json"))?;
+    let plan = plan_project_sync(project_dir, config.engine)?;
+
+    for missing in &plan.missing_packages {
+        eprintln!(
+            "warning: Draki package `{missing}` listed in package.json is not installed in node_modules"
+        );
+    }
+
+    if plan.actions.is_empty() {
+        println!("Cargo.toml is already in sync with Draki packages.");
+        return Ok(());
+    }
+
+    apply_cargo_actions(project_dir, &plan.actions, dry_run)
+}
+
+struct RunOptions {
+    config: PathBuf,
+    release: bool,
+    debug: bool,
+    devtools: bool,
+    devtools_port: Option<u16>,
+    iced_debug: bool,
+    time_travel: bool,
+}
+
+fn cmd_build(config_path: &Path, codegen_only: bool, release: bool, devtools: bool) -> Result<()> {
+    let (project_dir, abs_config, cfg) = prepare_codegen_config(config_path)?;
+    let effective_devtools = devtools || cfg.as_ref().is_some_and(|c| c.devtools);
+    run_codegen(&project_dir, &abs_config, effective_devtools)?;
+
+    if !codegen_only {
+        let mut cargo_args = vec!["build".to_string()];
+        if release {
+            cargo_args.push("--release".to_string());
+        }
+        run_cargo(&project_dir, &cargo_args)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunLaunchPlan {
+    engine: Engine,
+    effective_devtools: bool,
+    cargo_args: Vec<String>,
+    env_vars: Vec<(String, String)>,
+    banner_port: Option<u16>,
+    show_banner: bool,
+}
+
+fn plan_run_launch(opts: &RunOptions, cfg: Option<&DrakiConfig>) -> RunLaunchPlan {
+    let effective_devtools = opts.debug || opts.devtools || cfg.is_some_and(|c| c.devtools);
+    let engine = cfg.map(|c| c.engine).unwrap_or(Engine::Iced);
+    let cargo_args = build_cargo_debug_args(
+        "run",
+        engine,
+        opts.release,
+        opts.iced_debug,
+        opts.time_travel,
+    );
+    let env_vars = build_devtools_env(effective_devtools, opts.devtools_port);
+    let show_banner = effective_devtools || opts.debug || opts.iced_debug || opts.time_travel;
+    let banner_port =
+        effective_devtools.then(|| opts.devtools_port.unwrap_or(DEFAULT_DEVTOOLS_PORT));
+
+    RunLaunchPlan {
+        engine,
+        effective_devtools,
+        cargo_args,
+        env_vars,
+        banner_port,
+        show_banner,
+    }
+}
+
+fn cmd_run(opts: &RunOptions) -> Result<()> {
+    let (project_dir, abs_config, cfg) = prepare_codegen_config(&opts.config)?;
+    let plan = plan_run_launch(opts, cfg.as_ref());
+
+    run_codegen(&project_dir, &abs_config, plan.effective_devtools)?;
+    if plan.show_banner {
+        print_debug_banner(plan.engine, plan.banner_port, opts.iced_debug, opts.time_travel);
+    }
+
+    run_cargo_with_env(&project_dir, &plan.cargo_args, &plan.env_vars)
+}
+
+fn cmd_eval(entry: &Path, kind: EvalKind, xml: bool) -> Result<()> {
+    let abs_entry = resolve_abs_path(entry)?;
+    let project_dir = find_eval_project_dir(&abs_entry);
+
+    let mut args = vec![
+        "eval".to_string(),
+        "--entry".to_string(),
+        abs_entry.to_string_lossy().into_owned(),
+        "--kind".to_string(),
+        kind.as_str().to_string(),
+    ];
+    if xml {
+        args.push("--xml".to_string());
+    }
+    invoke_ts_runner(&project_dir, &args)
+}
+
+fn prepare_codegen_config(config_path: &Path) -> Result<(PathBuf, PathBuf, Option<DrakiConfig>)> {
+    let abs_config = resolve_abs_path(config_path)?;
+    let cfg = if abs_config
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        // Validate draki.json upfront for immediate typed error reporting.
+        Some(DrakiConfig::load(&abs_config)?)
+    } else {
+        None
+    };
+    let project_dir = abs_config
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok((project_dir, abs_config, cfg))
+}
+
+fn find_eval_project_dir(abs_entry: &Path) -> PathBuf {
+    let start = abs_entry.parent().unwrap_or(abs_entry);
+    for ancestor in start.ancestors() {
+        if ancestor.join("draki.json").is_file() || ancestor.join("package.json").is_file() {
+            return ancestor.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| start.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_build_with_devtools_flag() {
+        let cli = Cli::try_parse_from(["draki", "build", "--devtools"])
+            .expect("`draki build --devtools` should parse");
+
+        match cli.command {
+            Commands::Build {
+                config,
+                codegen_only,
+                release,
+                devtools,
+            } => {
+                assert_eq!(config, PathBuf::from("draki.json"));
+                assert!(!codegen_only);
+                assert!(!release);
+                assert!(devtools);
+            }
+            other => panic!("expected Build subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_run_with_debug_and_custom_devtools_port() {
+        let cli = Cli::try_parse_from(["draki", "run", "--debug", "--devtools-port", "9333"])
+            .expect("`draki run --debug --devtools-port 9333` should parse");
+
+        match cli.command {
+            Commands::Run {
+                config,
+                release,
+                debug,
+                devtools,
+                devtools_port,
+                iced_debug,
+                time_travel,
+            } => {
+                assert_eq!(config, PathBuf::from("draki.json"));
+                assert!(!release);
+                assert!(debug);
+                assert!(!devtools);
+                assert_eq!(devtools_port, Some(9333));
+                assert!(!iced_debug);
+                assert!(!time_travel);
+            }
+            other => panic!("expected Run subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_run_with_iced_debug_and_time_travel() {
+        let cli = Cli::try_parse_from(["draki", "run", "--iced-debug", "--time-travel"])
+            .expect("`draki run --iced-debug --time-travel` should parse");
+
+        match cli.command {
+            Commands::Run {
+                iced_debug,
+                time_travel,
+                devtools,
+                debug,
+                devtools_port,
+                ..
+            } => {
+                assert!(iced_debug);
+                assert!(time_travel);
+                assert!(!devtools);
+                assert!(!debug);
+                assert_eq!(devtools_port, None);
+            }
+            other => panic!("expected Run subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_dev_with_config_port_and_codegen_only() {
+        let cli = Cli::try_parse_from([
+            "draki",
+            "dev",
+            "--config",
+            "examples/demo/draki.json",
+            "--devtools-port",
+            "9444",
+            "--codegen-only",
+        ])
+        .expect("`draki dev` with options should parse");
+
+        match cli.command {
+            Commands::Dev {
+                config,
+                devtools_port,
+                iced_debug,
+                time_travel,
+                codegen_only,
+            } => {
+                assert_eq!(config, PathBuf::from("examples/demo/draki.json"));
+                assert_eq!(devtools_port, 9444);
+                assert!(!iced_debug);
+                assert!(!time_travel);
+                assert!(codegen_only);
+            }
+            other => panic!("expected Dev subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_dev_defaults_and_iced_flags() {
+        let cli = Cli::try_parse_from(["draki", "dev", "--iced-debug", "--time-travel"])
+            .expect("`draki dev` defaults should parse");
+
+        match cli.command {
+            Commands::Dev {
+                config,
+                devtools_port,
+                iced_debug,
+                time_travel,
+                codegen_only,
+            } => {
+                assert_eq!(config, PathBuf::from("draki.json"));
+                assert_eq!(devtools_port, 9229);
+                assert!(iced_debug);
+                assert!(time_travel);
+                assert!(!codegen_only);
+            }
+            other => panic!("expected Dev subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_devtools_port_arguments() {
+        let non_numeric = Cli::try_parse_from(["draki", "dev", "--devtools-port", "abc"])
+            .expect_err("non-numeric port must be rejected");
+        assert_eq!(non_numeric.kind(), clap::error::ErrorKind::ValueValidation);
+
+        let overflow = Cli::try_parse_from(["draki", "run", "--devtools-port", "70000"])
+            .expect_err("port > u16::MAX must be rejected");
+        assert_eq!(overflow.kind(), clap::error::ErrorKind::ValueValidation);
+
+        let missing = Cli::try_parse_from(["draki", "dev", "--devtools-port"])
+            .expect_err("missing port value must be rejected");
+        assert_eq!(missing.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    fn base_run_options() -> RunOptions {
+        RunOptions {
+            config: PathBuf::from("draki.json"),
+            release: false,
+            debug: false,
+            devtools: false,
+            devtools_port: None,
+            iced_debug: false,
+            time_travel: false,
+        }
+    }
+
+    #[test]
+    fn plan_run_launch_respects_config_devtools_and_cli_flags() {
+        let mut gpui_cfg = DrakiConfig::for_engine(Engine::Gpui);
+        gpui_cfg.devtools = true;
+
+        assert_eq!(
+            plan_run_launch(&base_run_options(), Some(&gpui_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: true,
+                cargo_args: vec!["run".to_string()],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                ],
+                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                show_banner: true,
+            }
+        );
+
+        let iced_cfg = DrakiConfig::for_engine(Engine::Iced);
+        assert_eq!(
+            plan_run_launch(&base_run_options(), Some(&iced_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: false,
+                cargo_args: vec!["run".to_string()],
+                env_vars: Vec::new(),
+                banner_port: None,
+                show_banner: false,
+            }
+        );
+
+        let legacy_devtools = RunOptions {
+            devtools: true,
+            devtools_port: Some(9666),
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&legacy_devtools, None),
+            RunLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: true,
+                cargo_args: vec!["run".to_string()],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    ("DRAKI_DEVTOOLS_PORT".to_string(), "9666".to_string()),
+                ],
+                banner_port: Some(9666),
+                show_banner: true,
+            }
+        );
+
+        let iced_debug_only = RunOptions {
+            iced_debug: true,
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&iced_debug_only, Some(&iced_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: false,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "iced/debug".to_string(),
+                ],
+                env_vars: Vec::new(),
+                banner_port: None,
+                show_banner: true,
+            }
+        );
+
+        let gpui_ignores_iced_flags = RunOptions {
+            iced_debug: true,
+            time_travel: true,
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&gpui_ignores_iced_flags, Some(&gpui_cfg)).cargo_args,
+            vec!["run"]
+        );
+
+        let debug_iced = RunOptions {
+            debug: true,
+            devtools_port: Some(9555),
+            iced_debug: true,
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&debug_iced, Some(&iced_cfg)),
+            RunLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "iced/debug".to_string(),
+                ],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    ("DRAKI_DEVTOOLS_PORT".to_string(), "9555".to_string()),
+                ],
+                banner_port: Some(9555),
+                show_banner: true,
+            }
+        );
+    }
+}

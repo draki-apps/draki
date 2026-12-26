@@ -1,0 +1,333 @@
+#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildProject, loadDrakiConfig } from "./config.ts";
+import { evaluatePageFile } from "./eval.ts";
+import { StaticEvalError, type DrakiConfig, type DrakiTarget } from "./types.ts";
+import { renderIrToXml } from "./xml.ts";
+
+type DrakiEngine = "iced" | "gpui";
+type ThemeMode = "light" | "dark" | "system";
+
+export interface ResolvedDrakiJson {
+  engine: DrakiEngine;
+  appDir: string;
+  outDir: string;
+  defaultTheme: ThemeMode;
+  fileName: string;
+  format: boolean;
+  devtools: boolean;
+}
+
+export interface EngineTargetOptions {
+  outDir: string;
+  defaultTheme: ThemeMode;
+  fileName: string;
+  format: boolean;
+  devtools: boolean;
+}
+
+type TargetFactory = (options: EngineTargetOptions) => DrakiTarget;
+
+const ENGINE_META: Record<
+  DrakiEngine,
+  { packageName: string; factoryName: string }
+> = {
+  iced: { packageName: "@draki/iced-core", factoryName: "iced" },
+  gpui: { packageName: "@draki/gpui-core", factoryName: "gpui" },
+};
+
+function isEngine(value: unknown): value is DrakiEngine {
+  return value === "iced" || value === "gpui";
+}
+
+function isThemeMode(value: unknown): value is ThemeMode {
+  return value === "light" || value === "dark" || value === "system";
+}
+
+export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJson> {
+  let raw: string;
+  try {
+    raw = await readFile(absConfig, "utf8");
+  } catch (err) {
+    throw new StaticEvalError(
+      `Failed to read config "${absConfig}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new StaticEvalError(
+      `Invalid JSON in "${absConfig}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new StaticEvalError(`Config "${absConfig}" must be a JSON object.`);
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (!isEngine(obj.engine)) {
+    throw new StaticEvalError(
+      `Config "${absConfig}" must specify "engine" as "iced" or "gpui".`,
+    );
+  }
+
+  const appDir = obj.appDir ?? "./app";
+  const outDir = obj.outDir ?? "./src/generated";
+  const defaultTheme = obj.defaultTheme ?? "dark";
+  const fileName = obj.fileName ?? "mod.rs";
+  const format = obj.format ?? true;
+  const devtools = obj.devtools ?? false;
+
+  if (typeof appDir !== "string" || appDir.length === 0) {
+    throw new StaticEvalError(`Config "${absConfig}" has invalid "appDir".`);
+  }
+  if (typeof outDir !== "string" || outDir.length === 0) {
+    throw new StaticEvalError(`Config "${absConfig}" has invalid "outDir".`);
+  }
+  if (!isThemeMode(defaultTheme)) {
+    throw new StaticEvalError(
+      `Config "${absConfig}" has invalid "defaultTheme"; expected "light", "dark", or "system".`,
+    );
+  }
+  if (typeof fileName !== "string" || fileName.length === 0) {
+    throw new StaticEvalError(`Config "${absConfig}" has invalid "fileName".`);
+  }
+  if (typeof format !== "boolean") {
+    throw new StaticEvalError(`Config "${absConfig}" has invalid "format"; expected boolean.`);
+  }
+  if (typeof devtools !== "boolean") {
+    throw new StaticEvalError(`Config "${absConfig}" has invalid "devtools"; expected boolean.`);
+  }
+
+  return { engine: obj.engine, appDir, outDir, defaultTheme, fileName, format, devtools };
+}
+
+async function readPackageEntry(pkgDir: string): Promise<string | undefined> {
+  const pkgJsonPath = join(pkgDir, "package.json");
+  try {
+    const raw = await readFile(pkgJsonPath, "utf8");
+    const pkg = JSON.parse(raw) as {
+      exports?: unknown;
+      main?: string;
+    };
+    const entry = extractRootExport(pkg.exports) ?? pkg.main ?? "index.js";
+    return resolve(pkgDir, entry);
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolvePackageEntryFromNodeModules(
+  packageName: string,
+  startDir: string,
+): Promise<string | undefined> {
+  let current = resolve(startDir);
+  while (true) {
+    const pkgDir = join(current, "node_modules", ...packageName.split("/"));
+    const entry = await readPackageEntry(pkgDir);
+    if (entry) return entry;
+
+    if (packageName.startsWith("@draki/")) {
+      const workspaceDir = join(
+        current,
+        "packages",
+        packageName.slice("@draki/".length),
+      );
+      const workspaceEntry = await readPackageEntry(workspaceDir);
+      if (workspaceEntry) return workspaceEntry;
+    }
+
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+function extractRootExport(exportsField: unknown): string | undefined {
+  if (typeof exportsField === "string") return exportsField;
+  if (!exportsField || typeof exportsField !== "object") return undefined;
+  const record = exportsField as Record<string, unknown>;
+  const root = record["."];
+  if (typeof root === "string") return root;
+  if (root && typeof root === "object") {
+    const cond = root as Record<string, unknown>;
+    if (typeof cond.import === "string") return cond.import;
+    if (typeof cond.default === "string") return cond.default;
+  }
+  return undefined;
+}
+
+async function importEngineModule(
+  packageName: string,
+  projectDir: string,
+): Promise<Record<string, unknown>> {
+  try {
+    const req = createRequire(join(projectDir, "package.json"));
+    const resolved = req.resolve(packageName);
+    return (await import(pathToFileURL(resolved).href)) as Record<string, unknown>;
+  } catch {
+    // Fall through to manual node_modules export resolution for ESM-only packages.
+  }
+
+  const entryPath = await resolvePackageEntryFromNodeModules(packageName, projectDir);
+  if (entryPath) {
+    return (await import(pathToFileURL(entryPath).href)) as Record<string, unknown>;
+  }
+
+  try {
+    return (await import(packageName)) as Record<string, unknown>;
+  } catch (err) {
+    throw new StaticEvalError(
+      `Failed to import engine package "${packageName}" from "${projectDir}": ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+}
+
+async function loadJsonConfig(
+  absConfig: string,
+  projectDir: string,
+  forceDevtools: boolean,
+): Promise<DrakiConfig> {
+  const jsonCfg = await parseDrakiJson(absConfig);
+  const devtools = forceDevtools || jsonCfg.devtools;
+  const meta = ENGINE_META[jsonCfg.engine];
+  const mod = await importEngineModule(meta.packageName, projectDir);
+  const factory = mod[meta.factoryName];
+
+  if (typeof factory !== "function") {
+    throw new StaticEvalError(
+      `Engine package "${meta.packageName}" does not export factory "${meta.factoryName}()".`,
+    );
+  }
+
+  const target = (factory as TargetFactory)({
+    outDir: jsonCfg.outDir,
+    defaultTheme: jsonCfg.defaultTheme,
+    fileName: jsonCfg.fileName,
+    format: jsonCfg.format,
+    devtools,
+  });
+
+  return {
+    appDir: jsonCfg.appDir,
+    target,
+    ...(devtools ? { devtools: true } : {}),
+  };
+}
+
+async function runBuild(rest: string[]): Promise<void> {
+  let configArg = "draki.json";
+  let forceDevtools = false;
+  for (let i = 0; i < rest.length; i++) {
+    if ((rest[i] === "--config" || rest[i] === "-c") && rest[i + 1]) {
+      configArg = rest[++i]!;
+    } else if (rest[i] === "--devtools") {
+      forceDevtools = true;
+    }
+  }
+
+  const absConfig = resolve(configArg);
+  const projectDir = dirname(absConfig);
+  let config = absConfig.endsWith(".json")
+    ? await loadJsonConfig(absConfig, projectDir, forceDevtools)
+    : await loadDrakiConfig(absConfig);
+
+  if (forceDevtools && !config.devtools) {
+    config = { ...config, devtools: true };
+  }
+
+  const result = await buildProject(config, projectDir);
+  for (const file of result.files) {
+    const rel = relative(projectDir, file.path) || file.path;
+    console.log(`[draki:${result.targets.join(",")}] generated ${rel}`);
+  }
+}
+
+async function runEval(rest: string[]): Promise<void> {
+  let entry: string | undefined;
+  let kind: "page" | "layout" = "page";
+  let xml = false;
+
+  for (let i = 0; i < rest.length; i++) {
+    const flag = rest[i];
+    if (flag === "--entry" && rest[i + 1]) {
+      entry = rest[++i];
+    } else if (flag === "--kind" && rest[i + 1]) {
+      const k = rest[++i];
+      if (k !== "page" && k !== "layout") {
+        throw new StaticEvalError(
+          `Invalid --kind "${k}"; expected "page" or "layout".`,
+        );
+      }
+      kind = k;
+    } else if (flag === "--xml") {
+      xml = true;
+    }
+  }
+
+  if (!entry) {
+    throw new StaticEvalError(`runner eval requires --entry <path.tsx>.`);
+  }
+
+  const doc = await evaluatePageFile({ entry, kind });
+  console.log(xml ? renderIrToXml(doc.root) : JSON.stringify(doc, null, 2));
+}
+
+export async function runRunner(argv: string[]): Promise<void> {
+  const [command, ...rest] = argv;
+
+  if (!command || command === "--help" || command === "-h") {
+    console.log(
+      [
+        "draki runner — internal TSX build/eval runner for draki-cli",
+        "",
+        "Usage:",
+        "  runner build --config <draki.json|draki.config.ts> [--devtools]",
+        "  runner eval --entry <page.tsx> [--kind page|layout] [--xml]",
+      ].join("\n"),
+    );
+    return;
+  }
+
+  if (command === "build") {
+    await runBuild(rest);
+    return;
+  }
+
+  if (command === "eval") {
+    await runEval(rest);
+    return;
+  }
+
+  throw new StaticEvalError(`Unknown runner command "${command}".`);
+}
+
+function isExecutedDirectly(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(entry) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isExecutedDirectly()) {
+  runRunner(process.argv.slice(2)).catch((err) => {
+    if (err instanceof StaticEvalError) {
+      console.error(`[StaticEvalError] ${err.message}`);
+    } else {
+      console.error(err);
+    }
+    process.exit(1);
+  });
+}

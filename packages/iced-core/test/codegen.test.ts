@@ -2071,4 +2071,209 @@ describe("@draki/iced-core codegen", () => {
         err instanceof StaticEvalError && err.message.includes("#[draki_model]"),
     );
   });
+
+  test("emits App::builder(), AppBuilder, AppMessage::HostCommand, WindowCommand tasks, and lifecycle subscription bridge", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      local_states: [{ id: "count", kind: "int", initial: 0 }],
+      root: {
+        tag: "Text",
+        props: {},
+        children: [{ kind: "state", path: ["count"] }],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+
+    // AppBuilder fluent API
+    assert.match(code, /pub struct AppBuilder/);
+    assert.match(code, /pub fn builder\(\) -> AppBuilder/);
+    assert.match(code, /pub fn app_name\(self, name: impl Into<String>\) -> Self/);
+    assert.match(code, /pub fn app_id\(self, id: impl Into<String>\) -> Self/);
+    assert.match(code, /pub fn window_size\(mut self, width: f32, height: f32\) -> Self/);
+    assert.match(code, /pub fn title\(mut self, title: impl Into<String>\) -> Self/);
+    assert.match(code, /pub fn decorations\(mut self, enabled: bool\) -> Self/);
+    assert.match(code, /pub fn resizable\(mut self, enabled: bool\) -> Self/);
+    assert.match(code, /pub fn always_on_top\(mut self, enabled: bool\) -> Self/);
+    assert.match(code, /pub fn plugin<P: DrakiPlugin>\(self, plugin: P\) -> Result<Self, PluginError>/);
+    assert.match(code, /pub fn plugin_if_supported<P: DrakiPlugin>\(self, plugin: P\) -> Result<Self, PluginError>/);
+    assert.match(code, /pub fn on_boot<F>\(self, hook: F\) -> Self/);
+    assert.match(code, /pub fn on_window_ready<F>\(self, hook: F\) -> Self/);
+    assert.match(code, /pub fn on_event<F>\(self, hook: F\) -> Self/);
+    assert.match(code, /pub fn on_shutdown<F>\(self, hook: F\) -> Self/);
+    assert.match(code, /pub fn handle\(&self\) -> AppHandle/);
+    assert.match(code, /pub fn run\(self\) -> iced::Result/);
+
+    // AppMessage::HostCommand & lifecycle wiring
+    assert.match(code, /HostCommand\(AppCommand\)/);
+    assert.match(code, /AppCommand::Navigate\(loc\)/);
+    assert.match(code, /AppCommand::Window\(win_cmd\)/);
+    assert.match(code, /AppCommand::Plugin\(event\)/);
+    assert.match(code, /AppCommand::Exit/);
+    assert.match(code, /iced::exit\(\)/);
+    assert.match(code, /iced::Subscription::run_with\(key, __draki_command_stream\)/);
+    assert.match(code, /SystemEvent::RouteChanged/);
+    assert.match(code, /SystemEvent::ThemeChanged/);
+    assert.match(code, /impl Drop for App/);
+
+    // Backwards-compatible surface preserved
+    assert.match(code, /pub fn boot\(\) -> \(Self, iced::Task<AppMessage>\)/);
+    assert.match(code, /pub fn settings\(\) -> iced::Settings/);
+    assert.match(code, /pub fn fonts\(\) -> Vec<std::borrow::Cow<'static, \[u8\]>>/);
+  });
+
+  test("emits plugin_effect host PluginEvent dispatches for stateful, combined, and stateless pages", () => {
+    const statefulDoc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/effects/page.tsx",
+      local_states: [
+        { id: "picked", kind: "string", initial: "" },
+        { id: "shot", kind: "string", initial: "" },
+        { id: "count", kind: "int", initial: 3 },
+      ],
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "opener",
+                      command: "open_url",
+                      args: [{ kind: "string", value: "https://draki.dev" }],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Docs" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "notification",
+                      command: "send",
+                      args: [
+                        { kind: "string", value: "Done" },
+                        { kind: "state", field: "count" },
+                      ],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Notify" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "dialog",
+                      command: "open_file",
+                      args: [],
+                      target_field: "picked",
+                    },
+                    {
+                      op: "plugin_effect",
+                      plugin: "screenshot",
+                      command: "capture_primary",
+                      args: [],
+                      target_field: "shot",
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Dialog & Capture" }],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(statefulDoc);
+    assert.match(code, /EmitPluginEvent\(draki_runtime::PluginEvent\)/);
+    assert.match(code, /PluginResultPicked\(Option<String>\)/);
+    assert.match(code, /PluginResultShot\(Option<String>\)/);
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"opener",\s*"open_url",\s*"https:\/\/draki\.dev"\.to_string\(\),?\s*\)/,
+    );
+    assert.match(
+      code,
+      /draki_runtime::PluginEvent::new\(\s*"notification",\s*"send",\s*format!\("\{\}\\n\{\}", "Done"\.to_string\(\), self\.count\.to_string\(\)\),?\s*\)/,
+    );
+    assert.match(
+      code,
+      /AppMessage::PageHome\(page_home::Message::EmitPluginEvent\(event\)\)/,
+    );
+    assert.match(code, /self\.notify_lifecycle_event\(&SystemEvent::Plugin\(event\)\)/);
+
+    // Stateless page (no local_states) with a plugin_effect still synthesizes an auto-state module!
+    const statelessTree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/page.tsx",
+            root: {
+              tag: "Button",
+              props: {
+                on_press: {
+                  kind: "local_action",
+                  ops: [
+                    {
+                      op: "plugin_effect",
+                      plugin: "opener",
+                      command: "open_url",
+                      args: [{ kind: "string", value: "https://draki.dev" }],
+                    },
+                  ],
+                },
+              },
+              children: [{ kind: "text", value: "Open" }],
+            },
+          },
+        },
+      ],
+    };
+    const statelessCode = formatRustCode(generateAppRouterRs(statelessTree, "/tmp/out"));
+    assert.match(statelessCode, /pub struct State \{\}/);
+    assert.match(statelessCode, /PluginOpenerOpenUrl/);
+    assert.match(statelessCode, /EmitPluginEvent\(draki_runtime::PluginEvent\)/);
+  });
 });

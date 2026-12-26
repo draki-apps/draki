@@ -1,4 +1,5 @@
 import { isRawFragment, isRawHNode } from "./guard/source_guard.ts";
+import { getComponentStackSnapshot } from "./jsx-runtime.ts";
 import { extractBinding } from "./proxy.ts";
 import { isReactElementLike, tryLowerReactIconElement } from "./svg.ts";
 import {
@@ -139,7 +140,15 @@ function makeRawNode(
   rawProps: Record<string, unknown>,
   rawChildren: unknown[],
 ): RawHNode {
-  return { [DRAKI_HNODE_SYMBOL]: true, tag, spec, rawProps, rawChildren };
+  const stack = getComponentStackSnapshot();
+  return {
+    [DRAKI_HNODE_SYMBOL]: true,
+    tag,
+    spec,
+    rawProps,
+    rawChildren,
+    ...(stack.length > 0 ? { debug: { componentStack: stack } } : {}),
+  };
 }
 
 function toSingleFallbackNode(val: unknown): RawHNode {

@@ -1,0 +1,226 @@
+import {
+  StaticEvalError,
+  matchHrefToRoute,
+  parseHrefUrl,
+  type IrChild,
+  type IrNode,
+  type IrValue,
+  type PrimitiveTag,
+} from "@draki/core";
+import { STRING_RETURN_OPS } from "../ops_emit.ts";
+import type { EmitViewContext } from "./context.ts";
+import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
+import {
+  assertIdent,
+  escapeRustString,
+  formatFloat,
+  loopItemExpr,
+  statePathExpr,
+} from "./primitives.ts";
+
+export function emitRouteTextExpr(
+  child: Extract<
+    IrChild,
+    { kind: "route_pathname" | "route_hash" | "route_query" | "theme_name" }
+  >,
+): string {
+  switch (child.kind) {
+    case "route_pathname":
+      return "router.pathname()";
+    case "route_hash":
+      return `router.hash().unwrap_or("")`;
+    case "route_query":
+      return `router.query(${escapeRustString(child.key)}).unwrap_or("")`;
+    case "theme_name":
+      return "theme_mode.as_str()";
+  }
+}
+
+/**
+ * Emits an owned `String` or `&'static str` expression suitable for GPUI `.child(...)`
+ * or `SharedString::from(...)` (never a borrowed non-`'static` `&str`).
+ */
+export function emitOwnedTextChildren(
+  children: IrChild[],
+  tag: PrimitiveTag,
+  ctx: EmitViewContext,
+): string {
+  if (children.length === 0) return `""`;
+  if (children.length === 1) {
+    const only = children[0]!;
+    if (only.kind === "text") return escapeRustString(only.value);
+    if (only.kind === "state") return `${statePathExpr(only.path, ctx, only.source)}.to_string()`;
+    if (only.kind === "loop_item") {
+      return `${loopItemExpr(only.var_name, only.path)}.to_string()`;
+    }
+    if (only.kind === "loop_index") {
+      return `${assertIdent(only.var_name, "loop index")}.to_string()`;
+    }
+    if (only.kind === "expr") {
+      const code = emitIrExpr(only.expr, ctx);
+      if (
+        only.expr.kind === "op_call" &&
+        STRING_RETURN_OPS.has(only.expr.op) &&
+        !ctx.hoistPool?.isHoistedIdent(code)
+      ) {
+        return code;
+      }
+      return `${code}.to_string()`;
+    }
+    if (only.kind === "param") {
+      return `params.${assertIdent(only.name, "route param")}.to_string()`;
+    }
+    if (
+      only.kind === "route_pathname" ||
+      only.kind === "route_hash" ||
+      only.kind === "route_query" ||
+      only.kind === "theme_name"
+    ) {
+      return `${emitRouteTextExpr(only)}.to_string()`;
+    }
+    throw new StaticEvalError(`<${tag}> cannot contain nested widget node.`);
+  }
+
+  let fmtStr = "";
+  const args: string[] = [];
+  for (const child of children) {
+    if (child.kind === "text") {
+      fmtStr += child.value.replace(/\{/g, "{{").replace(/\}/g, "}}");
+    } else if (child.kind === "state") {
+      fmtStr += "{}";
+      args.push(statePathExpr(child.path, ctx, child.source));
+    } else if (child.kind === "loop_item") {
+      fmtStr += "{}";
+      args.push(loopItemExpr(child.var_name, child.path));
+    } else if (child.kind === "loop_index") {
+      fmtStr += "{}";
+      args.push(assertIdent(child.var_name, "loop index"));
+    } else if (child.kind === "expr") {
+      fmtStr += "{}";
+      args.push(emitIrExpr(child.expr, ctx));
+    } else if (child.kind === "param") {
+      fmtStr += "{}";
+      args.push(`params.${assertIdent(child.name, "route param")}`);
+    } else if (
+      child.kind === "route_pathname" ||
+      child.kind === "route_hash" ||
+      child.kind === "route_query" ||
+      child.kind === "theme_name"
+    ) {
+      fmtStr += "{}";
+      args.push(emitRouteTextExpr(child));
+    } else {
+      throw new StaticEvalError(`<${tag}> cannot contain nested widget node.`);
+    }
+  }
+  return `format!(${escapeRustString(fmtStr)}, ${args.join(", ")})`;
+}
+
+export function emitBoolExpr(
+  val: IrValue,
+  ctx: EmitViewContext,
+  propName: string,
+): string {
+  if (val.kind === "expr") return emitIrBoolExpr(val.expr, ctx);
+  if (val.kind === "state") {
+    return emitIrBoolExpr({ kind: "state", path: val.path, source: val.source }, ctx);
+  }
+  if (val.kind === "loop_item") return loopItemExpr(val.var_name, val.path);
+  if (val.kind === "boolean") return String(val.value);
+
+  switch (val.kind) {
+    case "route_can_go_back":
+      return "router.can_go_back()";
+    case "route_can_go_forward":
+      return "router.can_go_forward()";
+    case "route_query_has":
+      return `router.query(${escapeRustString(val.key)}).is_some()`;
+    case "route_starts_with":
+      return `router.starts_with(${escapeRustString(val.prefix)})`;
+    case "theme_is_dark":
+      return "theme_mode.is_dark()";
+    case "theme_is_light":
+      return "theme_mode.is_light()";
+    case "theme_is_system":
+      return "theme_mode.is_system()";
+    case "route_is": {
+      const matched = matchHrefToRoute(val.href, ctx.mode.pages);
+      if (!matched) {
+        throw new StaticEvalError(`route.is("${val.href}") does not match any route in app/.`);
+      }
+      const { pathname } = parseHrefUrl(val.href);
+      return `router.pathname() == ${escapeRustString(pathname)}`;
+    }
+    default:
+      throw new StaticEvalError(
+        `Prop "${propName}" expected boolean, state binding, or route predicate.`,
+      );
+  }
+}
+
+export function emitShowCondition(node: IrNode, ctx: EmitViewContext): string {
+  const when = node.props.when;
+  if (!when) throw new StaticEvalError(`<Show> requires a "when" prop.`);
+  return emitBoolExpr(when, ctx, "when");
+}
+
+/** Emits a `&str` expression for props like `value`, `placeholder`, `source`. */
+export function emitAsStrExpr(
+  val: IrValue | undefined,
+  ctx: EmitViewContext,
+  fallback = `""`,
+): string {
+  if (!val) return fallback;
+  if (val.kind === "string") return escapeRustString(val.value);
+  if (val.kind === "state") {
+    const code = statePathExpr(val.path, ctx, val.source);
+    const decl =
+      val.source !== "data" && val.path.length === 1 && ctx.autoMessages
+        ? ctx.autoMessages.decls.find((d) => d.id === val.path[0])
+        : undefined;
+    if (decl?.kind === "text_editor") return `${code}.text()`;
+    return `AsRef::<str>::as_ref(&${code})`;
+  }
+  if (val.kind === "loop_item") {
+    return `AsRef::<str>::as_ref(&${loopItemExpr(val.var_name, val.path)})`;
+  }
+  if (val.kind === "expr") {
+    return `AsRef::<str>::as_ref(&${emitIrExpr(val.expr, ctx)})`;
+  }
+  if (val.kind === "param") {
+    return `params.${assertIdent(val.name, "route param")}`;
+  }
+  if (
+    val.kind === "route_pathname" ||
+    val.kind === "route_hash" ||
+    val.kind === "route_query" ||
+    val.kind === "theme_name"
+  ) {
+    return emitRouteTextExpr(val);
+  }
+  throw new StaticEvalError(`Expected string or state/expr binding, got "${val.kind}".`);
+}
+
+/** Emits an owned `String` (or `&'static str`) expression for props like `label`, `source`, `tooltip`. */
+export function emitOwnedStringExpr(
+  val: IrValue | undefined,
+  ctx: EmitViewContext,
+  fallback = `""`,
+): string {
+  if (!val) return fallback;
+  if (val.kind === "string") return escapeRustString(val.value);
+  return `${emitAsStrExpr(val, ctx, fallback)}.to_string()`;
+}
+
+export function emitFloatValueExpr(
+  val: IrValue | undefined,
+  ctx: EmitViewContext,
+  fallback = "0.0_f32",
+): string {
+  if (!val) return fallback;
+  if (val.kind === "number") return formatFloat(val.value);
+  if (val.kind === "state") return `(${statePathExpr(val.path, ctx, val.source)}) as f32`;
+  if (val.kind === "loop_item") return `(${loopItemExpr(val.var_name, val.path)}) as f32`;
+  if (val.kind === "expr") return `(${emitIrExpr(val.expr, ctx)}) as f32`;
+  throw new StaticEvalError(`Expected numeric value or state binding, got "${val.kind}".`);
+}

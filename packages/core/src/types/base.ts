@@ -170,12 +170,27 @@ export class StaticEvalError extends Error {
   }
 }
 
+export interface IrSourceLocation {
+  file: string;
+  line: number;
+  col?: number;
+}
+
+export interface IrDebugMeta {
+  id?: string;
+  componentStack?: string[];
+  source?: IrSourceLocation;
+  className?: string;
+  dataAttrs?: string[];
+}
+
 export interface RawHNode {
   [DRAKI_HNODE_SYMBOL]: true;
   tag: PrimitiveTag;
   spec: PrimitiveSpec;
   rawProps: Record<string, unknown>;
   rawChildren: unknown[];
+  debug?: IrDebugMeta;
 }
 
 export interface RawFragment {

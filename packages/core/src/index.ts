@@ -22,10 +22,12 @@ export {
   type IrChartSpec,
   type IrChild,
   type IrDataStyleRule,
+  type IrDebugMeta,
   type IrDocument,
   type IrExpr,
   type IrLottieShape,
   type IrNode,
+  type IrSourceLocation,
   type IrValue,
   type LayoutIrEntry,
   type LayoutProps,
@@ -57,7 +59,25 @@ export {
   type DrakiTarget,
 } from "./types.ts";
 
-export { defineConfig } from "./config.ts";
+export { buildProject, defineConfig, loadDrakiConfig } from "./config.ts";
+export {
+  assignDebugNodeIds,
+  collectDevToolsManifest,
+  type CollectDevToolsManifestOptions,
+  type DevToolsChartSeriesSpec,
+  type DevToolsChartSpec,
+  type DevToolsCssAnimationSpec,
+  type DevToolsElementNode,
+  type DevToolsEngine,
+  type DevToolsLayoutEntry,
+  type DevToolsLottieSpec,
+  type DevToolsManifest,
+  type DevToolsMotionSpec,
+  type DevToolsParallelSlotEntry,
+  type DevToolsRouteEntry,
+  type DevToolsSourceLocation,
+} from "./devtools.ts";
+export { evaluatePageFile } from "./eval.ts";
 export {
   createContractAction,
   createContractModelProxy,
@@ -204,12 +224,18 @@ export {
 export {
   batch,
   clipboard,
+  dialog,
   focus,
   focusNext,
   focusPrevious,
+  notify,
+  opener,
+  pluginEffect,
+  screenshot,
   snapToEnd,
   type BatchableAction,
   type BoolSetter,
+  type EffectArgInput,
   type NumberSetter,
   type StateSetter,
   type StringListSetter,

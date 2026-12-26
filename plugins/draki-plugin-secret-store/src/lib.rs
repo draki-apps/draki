@@ -1,0 +1,714 @@
+//! OS credential / secret store plugin with redacted secret handling for Draki desktop apps.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use draki_runtime::{
+    DESKTOP_TARGETS, DrakiPlugin, PluginBundleMetadata, TargetPlatform,
+};
+use thiserror::Error;
+
+/// Canonical plugin name registered in [`draki_runtime::AppLifecycle`].
+pub const PLUGIN_NAME: &str = "secret-store";
+
+const REDACTED_TEXT: &str = "[REDACTED]";
+
+/// Errors produced when validating secret identifiers or interacting with a credential backend.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SecretStoreError {
+    #[error("invalid secret store service name: {reason}")]
+    InvalidService { reason: String },
+
+    #[error("invalid secret key: {reason}")]
+    InvalidKey { reason: String },
+
+    #[error("secret `{key}` was not found in service `{service}`")]
+    NotFound { service: String, key: String },
+
+    #[error("secret backend failed during `{operation}`: {message}")]
+    BackendFailed {
+        operation: &'static str,
+        message: String,
+    },
+}
+
+/// Wrapper around a sensitive string value that always redacts itself in `Debug` and `Display`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretValue {
+    inner: String,
+}
+
+impl SecretValue {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self {
+            inner: value.into(),
+        }
+    }
+
+    /// Explicitly exposes the underlying secret string for authorized use.
+    pub fn expose(&self) -> &str {
+        &self.inner
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl From<String> for SecretValue {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for SecretValue {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretValue(\"[REDACTED]\")")
+    }
+}
+
+impl fmt::Display for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_TEXT)
+    }
+}
+
+/// Low-level key/value credential backend interface.
+pub trait SecretBackend: Send + Sync {
+    fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError>;
+    fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError>;
+    fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError>;
+}
+
+impl<B: SecretBackend + ?Sized> SecretBackend for Arc<B> {
+    fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        (**self).get(service, key)
+    }
+
+    fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+        (**self).set(service, key, value)
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        (**self).delete(service, key)
+    }
+}
+
+/// Native OS credential store backend powered by `keyring` (macOS Keychain, Windows Credential
+/// Manager, Linux Secret Service).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsKeyringBackend;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn map_keyring_error(
+    operation: &'static str,
+    service: &str,
+    key: &str,
+    err: keyring::Error,
+) -> SecretStoreError {
+    match err {
+        keyring::Error::NoEntry => SecretStoreError::NotFound {
+            service: service.to_string(),
+            key: key.to_string(),
+        },
+        other => SecretStoreError::BackendFailed {
+            operation,
+            message: other.to_string(),
+        },
+    }
+}
+
+impl SecretBackend for OsKeyringBackend {
+    fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let entry = keyring::Entry::new(service, key)
+                .map_err(|err| map_keyring_error("get", service, key, err))?;
+            entry
+                .get_password()
+                .map(SecretValue::new)
+                .map_err(|err| map_keyring_error("get", service, key, err))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (service, key);
+            Err(SecretStoreError::BackendFailed {
+                operation: "get",
+                message: "OS keyring is unsupported on wasm32".to_string(),
+            })
+        }
+    }
+
+    fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let entry = keyring::Entry::new(service, key)
+                .map_err(|err| map_keyring_error("set", service, key, err))?;
+            entry
+                .set_password(value.expose())
+                .map_err(|err| map_keyring_error("set", service, key, err))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (service, key, value);
+            Err(SecretStoreError::BackendFailed {
+                operation: "set",
+                message: "OS keyring is unsupported on wasm32".to_string(),
+            })
+        }
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let entry = keyring::Entry::new(service, key)
+                .map_err(|err| map_keyring_error("delete", service, key, err))?;
+            entry
+                .delete_credential()
+                .map_err(|err| map_keyring_error("delete", service, key, err))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (service, key);
+            Err(SecretStoreError::BackendFailed {
+                operation: "delete",
+                message: "OS keyring is unsupported on wasm32".to_string(),
+            })
+        }
+    }
+}
+
+/// Hermetic in-memory [`SecretBackend`] for testing without accessing real OS credential stores.
+#[derive(Default)]
+pub struct InMemorySecretBackend {
+    entries: Mutex<BTreeMap<(String, String), String>>,
+}
+
+impl InMemorySecretBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for InMemorySecretBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = {
+            let guard = self
+                .entries
+                .lock()
+                .expect("in-memory secret backend mutex poisoned");
+            guard.len()
+        };
+        f.debug_struct("InMemorySecretBackend")
+            .field("entry_count", &count)
+            .finish()
+    }
+}
+
+impl SecretBackend for InMemorySecretBackend {
+    fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        let found = {
+            let guard = self
+                .entries
+                .lock()
+                .expect("in-memory secret backend mutex poisoned");
+            guard.get(&(service.to_string(), key.to_string())).cloned()
+        };
+        found
+            .map(SecretValue::new)
+            .ok_or_else(|| SecretStoreError::NotFound {
+                service: service.to_string(),
+                key: key.to_string(),
+            })
+    }
+
+    fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+        let entry_key = (service.to_string(), key.to_string());
+        let secret = value.expose().to_string();
+        {
+            let mut guard = self
+                .entries
+                .lock()
+                .expect("in-memory secret backend mutex poisoned");
+            guard.insert(entry_key, secret);
+        }
+        Ok(())
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        let removed = {
+            let mut guard = self
+                .entries
+                .lock()
+                .expect("in-memory secret backend mutex poisoned");
+            guard.remove(&(service.to_string(), key.to_string()))
+        };
+        if removed.is_some() {
+            Ok(())
+        } else {
+            Err(SecretStoreError::NotFound {
+                service: service.to_string(),
+                key: key.to_string(),
+            })
+        }
+    }
+}
+
+fn validate_identifier(
+    raw: &str,
+    build_err: impl FnOnce(&'static str) -> SecretStoreError,
+) -> Result<(), SecretStoreError> {
+    if raw.trim().is_empty() {
+        return Err(build_err("must not be empty or whitespace-only"));
+    }
+    if raw != raw.trim() {
+        return Err(build_err("must not have leading or trailing whitespace"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(build_err("must not contain control characters"));
+    }
+    Ok(())
+}
+
+fn validate_service(service: &str) -> Result<(), SecretStoreError> {
+    validate_identifier(service, |reason| SecretStoreError::InvalidService {
+        reason: reason.to_string(),
+    })
+}
+
+fn validate_key(key: &str) -> Result<(), SecretStoreError> {
+    validate_identifier(key, |reason| SecretStoreError::InvalidKey {
+        reason: reason.to_string(),
+    })
+}
+
+/// Service-namespaced secret store facade enforcing identifier validation and secret redaction.
+pub struct SecretStore<B: SecretBackend = OsKeyringBackend> {
+    service: String,
+    backend: B,
+}
+
+impl SecretStore<OsKeyringBackend> {
+    pub fn new(service: impl Into<String>) -> Result<Self, SecretStoreError> {
+        Self::with_backend(service, OsKeyringBackend)
+    }
+}
+
+impl<B: SecretBackend> SecretStore<B> {
+    pub fn with_backend(service: impl Into<String>, backend: B) -> Result<Self, SecretStoreError> {
+        let service = service.into();
+        validate_service(&service)?;
+        Ok(Self { service, backend })
+    }
+
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    pub fn set(&self, key: &str, value: impl Into<SecretValue>) -> Result<(), SecretStoreError> {
+        validate_key(key)?;
+        let secret = value.into();
+        self.backend.set(&self.service, key, &secret)
+    }
+
+    pub fn get(&self, key: &str) -> Result<SecretValue, SecretStoreError> {
+        validate_key(key)?;
+        self.backend.get(&self.service, key)
+    }
+
+    pub fn delete(&self, key: &str) -> Result<(), SecretStoreError> {
+        validate_key(key)?;
+        self.backend.delete(&self.service, key)
+    }
+
+    pub fn exists(&self, key: &str) -> Result<bool, SecretStoreError> {
+        match self.get(key) {
+            Ok(_) => Ok(true),
+            Err(SecretStoreError::NotFound { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Replaces the stored secret for `key` with `new_value`, returning the previous secret if one
+    /// existed.
+    pub fn rotate(
+        &self,
+        key: &str,
+        new_value: impl Into<SecretValue>,
+    ) -> Result<Option<SecretValue>, SecretStoreError> {
+        validate_key(key)?;
+        let previous = match self.backend.get(&self.service, key) {
+            Ok(existing) => Some(existing),
+            Err(SecretStoreError::NotFound { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        let next = new_value.into();
+        self.backend.set(&self.service, key, &next)?;
+        Ok(previous)
+    }
+}
+
+/// Desktop plugin integrating [`SecretStore`] and optional macOS Keychain access group metadata.
+pub struct SecretStorePlugin<B: SecretBackend = OsKeyringBackend> {
+    store: SecretStore<B>,
+    keychain_access_group: Option<String>,
+}
+
+impl SecretStorePlugin<OsKeyringBackend> {
+    pub fn new(service: impl Into<String>) -> Result<Self, SecretStoreError> {
+        Ok(Self::from_store(SecretStore::new(service)?))
+    }
+}
+
+impl<B: SecretBackend> SecretStorePlugin<B> {
+    pub fn with_backend(service: impl Into<String>, backend: B) -> Result<Self, SecretStoreError> {
+        Ok(Self::from_store(SecretStore::with_backend(service, backend)?))
+    }
+
+    pub fn from_store(store: SecretStore<B>) -> Self {
+        Self {
+            store,
+            keychain_access_group: None,
+        }
+    }
+
+    /// Configures a macOS Keychain access group entitlement contributed via [`PluginBundleMetadata`].
+    pub fn with_keychain_access_group(
+        mut self,
+        group: impl Into<String>,
+    ) -> Result<Self, SecretStoreError> {
+        let group = group.into();
+        validate_identifier(&group, |reason| SecretStoreError::InvalidService {
+            reason: format!("invalid keychain access group: {reason}"),
+        })?;
+        self.keychain_access_group = Some(group);
+        Ok(self)
+    }
+
+    pub fn store(&self) -> &SecretStore<B> {
+        &self.store
+    }
+}
+
+impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
+    fn name(&self) -> &'static str {
+        PLUGIN_NAME
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    fn bundle_metadata(&self) -> PluginBundleMetadata {
+        let mut meta = PluginBundleMetadata::default();
+        if let Some(group) = &self.keychain_access_group {
+            meta.entitlements
+                .push(format!("keychain-access-groups:{group}"));
+        }
+        meta
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use draki_runtime::{AppLifecycle, EngineKind, PluginError};
+
+    use super::*;
+
+    struct SetOnlyFailingBackend {
+        existing: InMemorySecretBackend,
+    }
+
+    impl SecretBackend for SetOnlyFailingBackend {
+        fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+            self.existing.get(service, key)
+        }
+
+        fn set(
+            &self,
+            _service: &str,
+            _key: &str,
+            _value: &SecretValue,
+        ) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::BackendFailed {
+                operation: "set",
+                message: "storage quota exceeded".to_string(),
+            })
+        }
+
+        fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+            self.existing.delete(service, key)
+        }
+    }
+
+    struct FailingBackend;
+
+    impl SecretBackend for FailingBackend {
+        fn get(&self, _service: &str, _key: &str) -> Result<SecretValue, SecretStoreError> {
+            Err(SecretStoreError::BackendFailed {
+                operation: "get",
+                message: "keychain locked".to_string(),
+            })
+        }
+
+        fn set(
+            &self,
+            _service: &str,
+            _key: &str,
+            _value: &SecretValue,
+        ) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::BackendFailed {
+                operation: "set",
+                message: "keychain locked".to_string(),
+            })
+        }
+
+        fn delete(&self, _service: &str, _key: &str) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::BackendFailed {
+                operation: "delete",
+                message: "keychain locked".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn secret_value_and_in_memory_backend_always_redact_secrets() {
+        let raw = "super-secret-api-token-98765";
+        let secret = SecretValue::new(raw);
+
+        let debug_repr = format!("{secret:?}");
+        let display_repr = format!("{secret}");
+        assert_eq!(debug_repr, "SecretValue(\"[REDACTED]\")");
+        assert_eq!(display_repr, "[REDACTED]");
+        assert!(!debug_repr.contains(raw));
+        assert!(!display_repr.contains(raw));
+        assert_eq!(secret.expose(), raw);
+        assert_eq!(secret.len(), raw.len());
+        assert!(!secret.is_empty());
+
+        let backend = InMemorySecretBackend::new();
+        backend.set("dev.draki.app", "token", &secret).unwrap();
+        let backend_debug = format!("{backend:?}");
+        assert!(!backend_debug.contains(raw));
+        assert!(backend_debug.contains("entry_count: 1"));
+    }
+
+    #[test]
+    fn rejects_empty_whitespace_and_control_char_services_and_keys() {
+        let backend = Arc::new(InMemorySecretBackend::new());
+
+        for bad_service in ["", "   ", " dev.draki", "dev.draki ", "bad\nservice", "bad\0svc"] {
+            let err = SecretStore::with_backend(bad_service, Arc::clone(&backend))
+                .err()
+                .expect("invalid service must fail");
+            assert!(matches!(err, SecretStoreError::InvalidService { .. }));
+        }
+
+        let store = SecretStore::with_backend("dev.draki.app", Arc::clone(&backend)).unwrap();
+        for bad_key in ["", "   ", " key", "key ", "bad\rkey", "bad\0key"] {
+            assert!(matches!(
+                store.set(bad_key, "val"),
+                Err(SecretStoreError::InvalidKey { .. })
+            ));
+            assert!(matches!(
+                store.get(bad_key),
+                Err(SecretStoreError::InvalidKey { .. })
+            ));
+            assert!(matches!(
+                store.delete(bad_key),
+                Err(SecretStoreError::InvalidKey { .. })
+            ));
+            assert!(matches!(
+                store.exists(bad_key),
+                Err(SecretStoreError::InvalidKey { .. })
+            ));
+            assert!(matches!(
+                store.rotate(bad_key, "next"),
+                Err(SecretStoreError::InvalidKey { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn supports_set_get_exists_rotate_delete_and_service_isolation() {
+        let backend = Arc::new(InMemorySecretBackend::new());
+        let alpha = SecretStore::with_backend("dev.draki.alpha", Arc::clone(&backend)).unwrap();
+        let beta = SecretStore::with_backend("dev.draki.beta", Arc::clone(&backend)).unwrap();
+
+        assert!(!alpha.exists("api_key").unwrap());
+        assert_eq!(
+            alpha.get("api_key").unwrap_err(),
+            SecretStoreError::NotFound {
+                service: "dev.draki.alpha".to_string(),
+                key: "api_key".to_string(),
+            }
+        );
+
+        // Rotate on absent key inserts new secret and returns None.
+        let prev = alpha.rotate("api_key", "v1-secret").unwrap();
+        assert_eq!(prev, None);
+        assert!(alpha.exists("api_key").unwrap());
+        assert_eq!(alpha.get("api_key").unwrap().expose(), "v1-secret");
+
+        // Rotate on existing key returns old secret and stores new secret.
+        let rotated = alpha.rotate("api_key", "v2-secret").unwrap();
+        assert_eq!(rotated.as_ref().map(SecretValue::expose), Some("v1-secret"));
+        assert_eq!(alpha.get("api_key").unwrap().expose(), "v2-secret");
+
+        // Namespace isolation: beta cannot see alpha's secret and writes independently.
+        assert!(!beta.exists("api_key").unwrap());
+        beta.set("api_key", "beta-secret").unwrap();
+        assert_eq!(alpha.get("api_key").unwrap().expose(), "v2-secret");
+        assert_eq!(beta.get("api_key").unwrap().expose(), "beta-secret");
+
+        // Deleting from alpha leaves beta untouched and makes subsequent delete return NotFound.
+        alpha.delete("api_key").unwrap();
+        assert!(!alpha.exists("api_key").unwrap());
+        assert_eq!(beta.get("api_key").unwrap().expose(), "beta-secret");
+        assert_eq!(
+            alpha.delete("api_key").unwrap_err(),
+            SecretStoreError::NotFound {
+                service: "dev.draki.alpha".to_string(),
+                key: "api_key".to_string(),
+            }
+        );
+
+        // Direct set() overwrite and intra-service multi-key isolation.
+        alpha.set("sibling_key", "stay-intact").unwrap();
+        alpha.set("overwrite_key", "initial").unwrap();
+        alpha.set("overwrite_key", "updated").unwrap();
+        assert_eq!(alpha.get("overwrite_key").unwrap().expose(), "updated");
+        alpha.delete("overwrite_key").unwrap();
+        assert!(!alpha.exists("overwrite_key").unwrap());
+        assert_eq!(alpha.get("sibling_key").unwrap().expose(), "stay-intact");
+
+        // Empty string secrets are valid and still redacted.
+        alpha.set("empty_secret", "").unwrap();
+        let empty = alpha.get("empty_secret").unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.expose(), "");
+        assert_eq!(format!("{empty:?}"), "SecretValue(\"[REDACTED]\")");
+
+        // Backend failures preserve exact operation and message across every store method.
+        let failing = SecretStore::with_backend("dev.draki.fail", FailingBackend).unwrap();
+        let expected_err = |operation: &'static str| SecretStoreError::BackendFailed {
+            operation,
+            message: "keychain locked".to_string(),
+        };
+        assert_eq!(failing.set("token", "val").unwrap_err(), expected_err("set"));
+        assert_eq!(failing.get("token").unwrap_err(), expected_err("get"));
+        assert_eq!(
+            failing.delete("token").unwrap_err(),
+            expected_err("delete")
+        );
+        assert_eq!(failing.exists("token").unwrap_err(), expected_err("get"));
+        assert_eq!(
+            failing.rotate("token", "next").unwrap_err(),
+            expected_err("get")
+        );
+
+        // Rotate propagates write errors even when reading the previous value succeeded.
+        let partial_backend = SetOnlyFailingBackend {
+            existing: InMemorySecretBackend::new(),
+        };
+        partial_backend
+            .existing
+            .set("dev.draki.partial", "token", &SecretValue::new("old-val"))
+            .unwrap();
+        let partial_store =
+            SecretStore::with_backend("dev.draki.partial", partial_backend).unwrap();
+        assert!(matches!(
+            partial_store.rotate("token", "new-val"),
+            Err(SecretStoreError::BackendFailed {
+                operation: "set",
+                ..
+            })
+        ));
+        assert_eq!(partial_store.get("token").unwrap().expose(), "old-val");
+    }
+
+    #[test]
+    fn plugin_registers_in_lifecycle_contributes_keychain_metadata_and_rejects_wasm() {
+        let backend = Arc::new(InMemorySecretBackend::new());
+
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WebApp",
+            "dev.draki.web",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let wasm_plugin =
+            SecretStorePlugin::with_backend("dev.draki.web", Arc::clone(&backend)).unwrap();
+        let err = wasm_host
+            .register_plugin(wasm_plugin)
+            .err()
+            .expect("secret-store plugin must be rejected on wasm");
+        assert!(matches!(
+            err,
+            PluginError::UnsupportedPlatform {
+                plugin: PLUGIN_NAME,
+                target: TargetPlatform::Wasm
+            }
+        ));
+
+        for bad_group in ["", "   ", " TEAM123", "TEAM123 ", "TEAM\n123"] {
+            let invalid_group =
+                SecretStorePlugin::with_backend("dev.draki.app", Arc::clone(&backend))
+                    .unwrap()
+                    .with_keychain_access_group(bad_group);
+            assert!(matches!(
+                invalid_group,
+                Err(SecretStoreError::InvalidService { ref reason })
+                    if reason.contains("invalid keychain access group")
+            ));
+        }
+
+        // Default plugin without keychain access group emits empty bundle metadata.
+        let default_plugin =
+            SecretStorePlugin::with_backend("dev.draki.default", Arc::clone(&backend)).unwrap();
+        assert_eq!(
+            default_plugin.bundle_metadata(),
+            PluginBundleMetadata::default()
+        );
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "Draki",
+            "dev.draki.app",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            8,
+        );
+        let plugin = SecretStorePlugin::with_backend("dev.draki.app", Arc::clone(&backend))
+            .unwrap()
+            .with_keychain_access_group("TEAM123.dev.draki.app")
+            .unwrap();
+        plugin.store().set("refresh_token", "tok-abc").unwrap();
+
+        host.register_plugin(plugin)
+            .expect("register secret-store plugin");
+        host.boot().expect("boot lifecycle");
+
+        assert_eq!(host.plugin_names(), vec![PLUGIN_NAME]);
+        let meta = host.merged_bundle_metadata();
+        assert_eq!(
+            meta.entitlements,
+            vec!["keychain-access-groups:TEAM123.dev.draki.app"]
+        );
+        assert_eq!(
+            backend.get("dev.draki.app", "refresh_token").unwrap().expose(),
+            "tok-abc"
+        );
+    }
+}
