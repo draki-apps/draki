@@ -160,6 +160,14 @@ export function emitNode(node: IrNode, ctx: EmitViewContext): string {
   return expr;
 }
 
+function toTrackedTextStringExpr(inner: string): string {
+  const trimmed = inner.trim();
+  if (/^&[A-Za-z_][A-Za-z0-9_.]*$/.test(trimmed)) {
+    return `${trimmed.slice(1)}.to_string()`;
+  }
+  return `(${trimmed}).to_string()`;
+}
+
 function emitTrackedNodeTextExpr(node: IrNode, ctx: EmitViewContext): string {
   if (
     (node.tag === "Text" || node.tag === "Button" || node.tag === "Link") &&
@@ -167,10 +175,10 @@ function emitTrackedNodeTextExpr(node: IrNode, ctx: EmitViewContext): string {
     !node.children.some((c) => c.kind === "node")
   ) {
     const inner = emitTextChildren(node.children, node.tag, ctx);
-    return `Some((${inner}).to_string())`;
+    return `Some(${toTrackedTextStringExpr(inner)})`;
   }
   if (node.tag === "Input" && node.props.value) {
-    return `Some((${emitAsStrExpr(node.props.value, ctx)}).to_string())`;
+    return `Some(${toTrackedTextStringExpr(emitAsStrExpr(node.props.value, ctx))})`;
   }
   return "None";
 }

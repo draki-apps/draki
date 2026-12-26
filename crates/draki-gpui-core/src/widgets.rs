@@ -82,6 +82,7 @@ struct InputEntry {
     entity: Entity<InputState>,
     sync: Rc<RefCell<SyncTracker>>,
     last_seen_frame: u64,
+    on_submit_slot: Box<dyn std::any::Any>,
     _subscription: Subscription,
 }
 
@@ -149,6 +150,12 @@ impl InputHost {
     ) -> Entity<InputState> {
         if let Some(entry) = self.inputs.get_mut(key) {
             entry.last_seen_frame = self.frame_seq;
+            if let Some(slot) = entry
+                .on_submit_slot
+                .downcast_ref::<Rc<RefCell<Option<InputSubmitCallback<A>>>>>()
+            {
+                *slot.borrow_mut() = on_submit;
+            }
             let needs_sync = { entry.sync.borrow_mut().take_programmatic_sync(value) };
             if needs_sync {
                 let next_val = value.to_string();
@@ -169,6 +176,9 @@ impl InputHost {
         });
         let sync = Rc::new(RefCell::new(SyncTracker::new(value)));
         let synced_cb = Rc::clone(&sync);
+        let on_submit_rc: Rc<RefCell<Option<InputSubmitCallback<A>>>> =
+            Rc::new(RefCell::new(on_submit));
+        let on_submit_cb = Rc::clone(&on_submit_rc);
         let subscription = cx.subscribe_in(
             &entity,
             window,
@@ -183,7 +193,7 @@ impl InputHost {
                     }
                 }
                 InputEvent::PressEnter { .. } => {
-                    if let Some(cb) = on_submit.as_ref() {
+                    if let Some(cb) = on_submit_cb.borrow().as_ref() {
                         cb(app, window, cx);
                     }
                 }
@@ -196,6 +206,7 @@ impl InputHost {
                 entity: entity.clone(),
                 sync,
                 last_seen_frame: self.frame_seq,
+                on_submit_slot: Box::new(on_submit_rc),
                 _subscription: subscription,
             },
         );

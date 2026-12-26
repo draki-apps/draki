@@ -9,5 +9,5 @@ iced = { version = "0.14", features = ["svg", "image", "markdown", "highlighter"
 draki-contract = { path = "../../crates/draki-contract" }
 draki-ops = { path = "../../crates/draki-ops" }
 draki-runtime = { path = "../../crates/draki-runtime" }
-draki-iced-core = { path = "../../crates/draki-iced-core", features = ["motion", "chart", "lottie"] }
+draki-iced-core = { path = "../../crates/draki-iced-core", features = ["motion", "chart", "lottie", "devtools"] }
 draki-plugin-notification = { path = "../../plugins/draki-plugin-notification" }

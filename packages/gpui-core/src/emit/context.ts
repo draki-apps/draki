@@ -27,9 +27,14 @@ export type ViewMode =
 
 export class ViewIdCounter {
   private count = 0;
+  private readonly scopePrefix: string;
+
+  constructor(scope?: string) {
+    this.scopePrefix = scope ? `${scope}_` : "";
+  }
 
   public next(prefix: string): string {
-    const id = `draki_${prefix}_${this.count}`;
+    const id = `draki_${this.scopePrefix}${prefix}_${this.count}`;
     this.count += 1;
     return id;
   }

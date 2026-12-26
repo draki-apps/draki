@@ -434,8 +434,8 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
 
 export function emitQrCode(node: IrNode, ctx: EmitViewContext): string {
   const payload = node.props.data
-    ? emitOwnedStringExpr(node.props.data, ctx)
-    : emitOwnedStringExpr(node.props.value, ctx);
+    ? emitAsStrExpr(node.props.data, ctx)
+    : emitAsStrExpr(node.props.value, ctx);
   const base = `${emitDevToolsDivExpr(node, ctx)}.p(gpui::px(12.0_f32)).rounded(gpui::px(8.0_f32)).border(gpui::px(1.0_f32)).border_color(draki_gpui_core::rgba_f32(161, 161, 170, 0.35_f32)).child(format!("QR: {}", ${payload}))`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
 }

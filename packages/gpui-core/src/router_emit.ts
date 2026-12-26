@@ -386,7 +386,7 @@ function emitUnit(
     motionTracks: col.motionTracks,
     hoistPool,
     autoMessages,
-    idCounter: new ViewIdCounter(),
+    idCounter: new ViewIdCounter(moduleName),
     devtools: col.devtools,
   };
   const body = emitGpuiNode(ir.root, viewCtx);
