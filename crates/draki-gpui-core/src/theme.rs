@@ -32,8 +32,37 @@ pub fn from_window_appearance(appearance: WindowAppearance) -> ThemeMode {
 }
 
 /// Applies the given Draki [`ThemeMode`] to `gpui-component`'s global [`Theme`].
+///
+/// On `wasm32`, `gpui_platform_web` begins with an empty font database and has no OS
+/// `.SystemUIFont`, so any embedded fonts loaded into `cx.text_system()` are also bound as
+/// the active theme's `font_family` and `mono_font_family`.
 pub fn apply_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
     Theme::change(to_gpui_theme_mode(mode), window, cx);
+    #[cfg(target_family = "wasm")]
+    apply_wasm_embedded_fonts(cx);
+}
+
+#[cfg(target_family = "wasm")]
+fn apply_wasm_embedded_fonts(cx: &mut App) {
+    let loaded = cx.text_system().all_font_names();
+    if loaded.is_empty() {
+        return;
+    }
+    let sans = loaded
+        .iter()
+        .find(|name| !name.to_ascii_lowercase().contains("mono"))
+        .or_else(|| loaded.first())
+        .cloned();
+    let mono = loaded
+        .iter()
+        .find(|name| name.to_ascii_lowercase().contains("mono"))
+        .cloned()
+        .or_else(|| sans.clone());
+    if let (Some(sans_family), Some(mono_family)) = (sans, mono) {
+        let theme = Theme::global_mut(cx);
+        theme.font_family = sans_family.into();
+        theme.mono_font_family = mono_family.into();
+    }
 }
 
 /// Synchronizes `gpui-component`'s theme with the OS window appearance and returns the resolved [`ThemeMode`].

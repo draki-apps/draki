@@ -3,16 +3,21 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+use web_time::Instant;
 
 use draki_devtools::{
     ClickRipple, DevToolsHub, DevToolsInputEvent, KEY_BADGE_LIFETIME_MS, LivePointerTrailState,
     PointerButton, RIPPLE_LIFETIME_MS, TRAIL_LIFETIME_MS,
 };
-use draki_plugin_screenshot::{
-    CaptureBackend, ScreenshotClient, ScreenshotError, WindowCaptureInfo, XcapBackend,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use draki_plugin_screenshot::{ScreenshotClient, ScreenshotError, XcapBackend};
+#[cfg(target_arch = "wasm32")]
+use draki_plugin_screenshot::WebCanvasCaptureBackend;
+use draki_plugin_screenshot::{CaptureBackend, WindowCaptureInfo};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, FontWeight,
     InteractiveElement as _, IntoElement as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
@@ -28,6 +33,7 @@ const LEFT_RIPPLE_COLOR: (u8, u8, u8) = (56, 189, 248); // #38bdf8 cyan
 const RIGHT_RIPPLE_COLOR: (u8, u8, u8) = (245, 158, 11); // #f59e0b amber
 const MIDDLE_RIPPLE_COLOR: (u8, u8, u8) = (167, 139, 250); // #a78bfa violet
 const OTHER_RIPPLE_COLOR: (u8, u8, u8) = (52, 211, 153); // #34d399 emerald
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 5;
 
 /// Maps a GPUI [`MouseButton`] into a [`draki_devtools::PointerButton`].
@@ -543,6 +549,7 @@ struct StopSignal {
 }
 
 impl StopSignal {
+    #[cfg(not(target_arch = "wasm32"))]
     fn new() -> Self {
         Self {
             stopped: AtomicBool::new(false),
@@ -558,10 +565,12 @@ impl StopSignal {
         self.cvar.notify_all();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn wait_timeout(&self, duration: Duration) -> bool {
         if self.is_stopped() {
             return true;
@@ -578,10 +587,17 @@ impl StopSignal {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct CapturerWorker {
     session_id: u64,
     stop_signal: Arc<StopSignal>,
     join_handle: JoinHandle<()>,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct CapturerWorker {
+    session_id: u64,
+    stop_signal: Arc<StopSignal>,
 }
 
 #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
@@ -676,7 +692,6 @@ pub fn inject_input(window: &Window, event: DevToolsInputEvent) {
 /// No-op input injector on non-macOS targets (Linux uses X11 xdotool; Windows uses Win32 SendInput).
 #[cfg(not(target_os = "macos"))]
 pub fn inject_input(_window: &Window, _event: DevToolsInputEvent) {}
-
 /// Lazy, RAII cross-platform background window capturer feeding RGBA frames into [`DevToolsHub`].
 ///
 /// Spawns zero background threads until recording starts, stops cleanly when recording stops, and
@@ -694,9 +709,14 @@ pub struct GpuiFrameCapturer {
 
 impl GpuiFrameCapturer {
     /// Creates a frame capturer backed by in-process GPU capture (when `devtools-capture` is
-    /// enabled on macOS/Windows) or the native desktop [`XcapBackend`] otherwise.
+    /// enabled on macOS/Windows), native desktop `XcapBackend`, or `WebCanvasCaptureBackend`
+    /// on `wasm32`.
     pub fn new(hub: Arc<DevToolsHub>, initial_title: impl Into<String>) -> Self {
-        let mut capturer = Self::with_backend(hub, initial_title, Arc::new(XcapBackend::new()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let backend: Arc<dyn CaptureBackend> = Arc::new(XcapBackend::new());
+        #[cfg(target_arch = "wasm32")]
+        let backend: Arc<dyn CaptureBackend> = Arc::new(WebCanvasCaptureBackend::new());
+        let mut capturer = Self::with_backend(hub, initial_title, backend);
         capturer.use_gpu_capture = cfg!(all(
             feature = "devtools-capture",
             any(target_os = "macos", target_os = "windows")
@@ -847,6 +867,7 @@ impl GpuiFrameCapturer {
 
         if let Some(worker) = stale_worker {
             worker.stop_signal.request_stop();
+            #[cfg(not(target_arch = "wasm32"))]
             let _ = worker.join_handle.join();
         }
 
@@ -868,6 +889,7 @@ impl GpuiFrameCapturer {
         };
         if let Some(worker) = worker {
             worker.stop_signal.request_stop();
+            #[cfg(not(target_arch = "wasm32"))]
             let _ = worker.join_handle.join();
         }
         #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
@@ -893,13 +915,21 @@ impl GpuiFrameCapturer {
 
     /// Returns `true` when a capture worker thread is actively running.
     pub fn is_worker_running(&self) -> bool {
-        self.worker
-            .lock()
-            .expect("capturer worker lock poisoned")
-            .as_ref()
-            .is_some_and(|worker| !worker.join_handle.is_finished())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.worker
+                .lock()
+                .expect("capturer worker lock poisoned")
+                .as_ref()
+                .is_some_and(|worker| !worker.join_handle.is_finished())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_worker(&self, session_id: u64) -> Option<CapturerWorker> {
         let stop_signal = Arc::new(StopSignal::new());
         let worker_stop = Arc::clone(&stop_signal);
@@ -920,6 +950,12 @@ impl GpuiFrameCapturer {
             join_handle,
         })
     }
+
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_worker(&self, _session_id: u64) -> Option<CapturerWorker> {
+        let _ = (&self.backend, &self.target_title);
+        None
+    }
 }
 
 impl Drop for GpuiFrameCapturer {
@@ -928,6 +964,7 @@ impl Drop for GpuiFrameCapturer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_capture_loop(
     hub: Arc<DevToolsHub>,
     backend: Arc<dyn CaptureBackend>,

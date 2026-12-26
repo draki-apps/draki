@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -965,6 +966,7 @@ impl RecorderStore {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve_auto_export_target(path: &Path) -> (&'static str, PathBuf) {
     let ext = path
         .extension()

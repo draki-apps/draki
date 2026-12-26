@@ -1,0 +1,14 @@
+{
+  "engine": "gpui",
+  "appDir": "./app",
+  "outDir": "./src/generated",
+  "defaultTheme": "dark",
+  "window": {
+    "title": "Draki GPUI · Reactive State Workbench",
+    "width": 980,
+    "height": 620,
+    "decorations": true,
+    "transparentTitlebar": false,
+    "blurredBackground": false
+  }
+}

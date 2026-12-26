@@ -9,10 +9,12 @@ use draki_runtime::{
     AppCommand, AppLifecycle, HostWindowConfig, PRIMARY_WINDOW_LABEL, SystemEvent, ThemeMessage,
     ThemeMode, WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
+#[cfg(not(target_family = "wasm"))]
+use gpui::WindowBounds;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Pixels, Render,
-    TaskExt as _, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowId,
-    WindowKind, WindowOptions, point, px, size,
+    TaskExt as _, TitlebarOptions, Window, WindowBackgroundAppearance, WindowId, WindowKind,
+    WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -174,6 +176,23 @@ impl WindowConfig {
     }
 }
 
+/// Builds the platform-appropriate GPUI [`gpui::Application`].
+///
+/// On WebAssembly (`wasm32`), installs panic/logging hooks via `gpui_platform::web_init()` and
+/// boots the single-threaded browser platform so apps work on static hosts (including GitHub
+/// Pages) without requiring `SharedArrayBuffer` / COOP+COEP headers.
+fn create_gpui_application() -> gpui::Application {
+    #[cfg(target_family = "wasm")]
+    {
+        gpui_platform::web_init();
+        gpui_platform::single_threaded_web()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        gpui_platform::application()
+    }
+}
+
 /// Builds GPUI [`WindowOptions`] from a [`WindowConfig`] using precomputed window bounds.
 fn build_window_options_with_bounds(
     config: &WindowConfig,
@@ -187,8 +206,23 @@ fn build_window_options_with_bounds(
         None
     };
 
+    #[cfg(target_family = "wasm")]
+    let (window_bounds, kind) = {
+        let _ = bounds;
+        (None, WindowKind::Normal)
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let (window_bounds, kind) = (
+        Some(WindowBounds::Windowed(bounds)),
+        if config.always_on_top {
+            WindowKind::PopUp
+        } else {
+            WindowKind::Normal
+        },
+    );
+
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds,
         titlebar: if config.decorations {
             Some(TitlebarOptions {
                 title: if config.transparent_titlebar {
@@ -202,11 +236,7 @@ fn build_window_options_with_bounds(
         } else {
             None
         },
-        kind: if config.always_on_top {
-            WindowKind::PopUp
-        } else {
-            WindowKind::Normal
-        },
+        kind,
         is_resizable: config.resizable,
         app_id: config.app_id.clone(),
         window_min_size: config.min_size.map(|(w, h)| size(px(w), px(h))),
@@ -410,7 +440,7 @@ where
     V: Render + 'static,
     F: FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 {
-    gpui_platform::application().run(move |cx: &mut App| {
+    create_gpui_application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         crate::inspector::init(cx);
 
@@ -484,7 +514,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
     F: FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
     H: FnMut(&mut V, AppCommand, &mut Window, &mut Context<V>) + 'static,
 {
-    gpui_platform::application().run(move |cx: &mut App| {
+    create_gpui_application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         crate::inspector::init(cx);
 
@@ -887,7 +917,7 @@ pub fn run_multi_window_app<V, F, H>(
 {
     let build_view = Arc::new(build_view);
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    create_gpui_application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         crate::inspector::init(cx);
 

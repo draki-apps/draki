@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -92,6 +92,7 @@ struct LiveNodesStore {
 }
 
 struct Subscriber {
+    #[cfg(not(target_arch = "wasm32"))]
     id: u64,
     tx: flume::Sender<()>,
 }
@@ -106,6 +107,7 @@ pub struct DevToolsHub {
     recording_session_id: AtomicU64,
     cmd_tx: flume::Sender<DevToolsCommand>,
     cmd_rx: flume::Receiver<DevToolsCommand>,
+    #[cfg(not(target_arch = "wasm32"))]
     next_sub_id: AtomicU64,
     subscribers: Mutex<Vec<Subscriber>>,
 }
@@ -154,6 +156,7 @@ impl DevToolsHub {
             recording_session_id: AtomicU64::new(0),
             cmd_tx,
             cmd_rx,
+            #[cfg(not(target_arch = "wasm32"))]
             next_sub_id: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
         })
@@ -855,6 +858,7 @@ impl DevToolsHub {
         self.read_state().manifest.clone()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn subscribe(&self) -> (u64, flume::Receiver<()>) {
         // Capacity 1 coalesces rapid bursts so subscribers always pull the latest snapshot.
         let (tx, rx) = flume::bounded(1);
@@ -863,10 +867,12 @@ impl DevToolsHub {
         (id, rx)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn unsubscribe(&self, id: u64) {
         self.lock_subscribers().retain(|sub| sub.id != id);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn close_subscribers(&self) {
         self.lock_subscribers().clear();
     }

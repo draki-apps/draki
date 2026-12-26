@@ -5,10 +5,13 @@ pub mod hub;
 pub mod macos_input;
 pub mod protocol;
 pub mod recorder;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod server;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ws;
 
 use std::io;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,17 +30,59 @@ pub use recorder::{
     RecordedInputKind, RecorderConfig, RecorderStatusSnapshot, RetainPolicy, TRAIL_LIFETIME_MS,
     TestRecordOptions, TestRecorderGuard, TrailPoint, build_overlay_at_time,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use server::DevToolsServer;
 
+#[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_DEVTOOLS_PORT: u16 = 9229;
+#[cfg(not(target_arch = "wasm32"))]
 const PORT_FALLBACK_SPAN: u16 = 10;
 
 /// Active DevTools server session owned by the running Draki application shell.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct DevToolsSession {
     server: DevToolsServer,
     auto_export_path: Option<PathBuf>,
 }
 
+/// WebAssembly stub session (no embedded TCP/WebSocket server on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub struct DevToolsSession {
+    hub: Arc<DevToolsHub>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl DevToolsSession {
+    pub fn start_from_env(_engine: &str, _app_title: &str, _manifest_json: &str) -> Option<Self> {
+        None
+    }
+
+    pub fn start_on_port(
+        _port: u16,
+        _engine: &str,
+        _app_title: &str,
+        _manifest_json: &str,
+    ) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "embedded DevTools TCP server is unavailable on wasm32",
+        ))
+    }
+
+    pub fn hub(&self) -> &Arc<DevToolsHub> {
+        &self.hub
+    }
+
+    pub fn port(&self) -> u16 {
+        0
+    }
+
+    pub fn url(&self) -> String {
+        String::new()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl DevToolsSession {
     /// Starts a DevTools session when `DRAKI_DEVTOOLS` is truthy (`1`/`true`/`yes`),
     /// `DRAKI_DEVTOOLS_PORT` is set, or any recording/overlay environment toggle
@@ -113,6 +158,7 @@ impl DevToolsSession {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for DevToolsSession {
     fn drop(&mut self) {
         let Some(ref raw_path) = self.auto_export_path else {
@@ -136,6 +182,7 @@ impl Drop for DevToolsSession {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn bind_with_fallback(preferred_port: u16, hub: Arc<DevToolsHub>) -> io::Result<DevToolsServer> {
     if preferred_port == 0 {
         return DevToolsServer::start(0, hub);

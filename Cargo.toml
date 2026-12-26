@@ -40,6 +40,9 @@ members = [
     "examples/multi-window-gpui",
     "examples/showcase-iced",
     "examples/showcase-gpui",
+    "examples/gpui-wasm-counter",
+    "examples/gpui-wasm-charts",
+    "examples/gpui-wasm-studio",
 ]
 
 [workspace.package]
@@ -47,3 +50,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/draki-apps/draki"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+debug = false
