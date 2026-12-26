@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hub::DevToolsHub;
 use crate::protocol::DevToolsCommand;
@@ -15,7 +15,9 @@ use crate::ws::{self, WsFrame};
 const UI_HTML: &str = include_str!("ui.html");
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-const IO_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const IO_POLL_TIMEOUT: Duration = Duration::from_millis(25);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Local HTTP + WebSocket DevTools server. Dropping shuts down the listener and joins threads.
 pub struct DevToolsServer {
@@ -96,6 +98,11 @@ fn accept_loop(
             }
         };
 
+        if workers.len() >= MAX_CONCURRENT_CONNECTIONS {
+            drop(stream);
+            continue;
+        }
+
         let conn_hub = Arc::clone(&hub);
         let conn_shutdown = Arc::clone(&shutdown);
         if let Ok(handle) = thread::Builder::new()
@@ -125,6 +132,12 @@ struct PrefixedReader<R> {
     inner: R,
 }
 
+impl<R> PrefixedReader<R> {
+    fn inner_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+}
+
 impl<R: Read> Read for PrefixedReader<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.pos < self.prefix.len() {
@@ -135,6 +148,17 @@ impl<R: Read> Read for PrefixedReader<R> {
             return Ok(count);
         }
         self.inner.read(out)
+    }
+}
+
+struct SubscriptionGuard<'a> {
+    hub: &'a DevToolsHub,
+    sub_id: u64,
+}
+
+impl Drop for SubscriptionGuard<'_> {
+    fn drop(&mut self) {
+        self.hub.unsubscribe(self.sub_id);
     }
 }
 
@@ -254,59 +278,39 @@ fn handle_connection(
 }
 
 fn run_websocket_session(
-    read_stream: TcpStream,
+    mut stream: TcpStream,
     leftover: Vec<u8>,
     hub: Arc<DevToolsHub>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let write_stream = match read_stream.try_clone() {
-        Ok(s) => Arc::new(Mutex::new(s)),
-        Err(_) => return,
-    };
-
     // Push initial snapshot immediately upon WebSocket connection.
-    {
-        let initial = serde_json::to_string(&hub.snapshot()).unwrap_or_else(|_| "{}".to_string());
-        let mut writer = write_stream.lock().unwrap_or_else(|e| e.into_inner());
-        if ws::write_text_frame(&mut *writer, &initial).is_err() {
-            return;
-        }
+    let initial = serde_json::to_string(&hub.snapshot()).unwrap_or_else(|_| "{}".to_string());
+    if ws::write_text_frame(&mut stream, &initial).is_err() {
+        return;
     }
 
     let (sub_id, notify_rx) = hub.subscribe();
-    let conn_closed = Arc::new(AtomicBool::new(false));
-
-    let push_hub = Arc::clone(&hub);
-    let push_writer = Arc::clone(&write_stream);
-    let push_shutdown = Arc::clone(&shutdown);
-    let push_closed = Arc::clone(&conn_closed);
-    let push_thread = thread::Builder::new()
-        .name("draki-devtools-ws-push".to_string())
-        .spawn(move || {
-            while !push_shutdown.load(Ordering::Acquire) && !push_closed.load(Ordering::Acquire) {
-                match notify_rx.recv_timeout(IO_POLL_TIMEOUT) {
-                    Ok(()) => {
-                        let json = serde_json::to_string(&push_hub.snapshot())
-                            .unwrap_or_else(|_| "{}".to_string());
-                        let mut writer = push_writer.lock().unwrap_or_else(|e| e.into_inner());
-                        if ws::write_text_frame(&mut *writer, &json).is_err() {
-                            push_closed.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
-                    Err(flume::RecvTimeoutError::Timeout) => continue,
-                    Err(flume::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        });
+    let _sub_guard = SubscriptionGuard { hub: &hub, sub_id };
 
     let mut reader = PrefixedReader {
         prefix: leftover,
         pos: 0,
-        inner: read_stream,
+        inner: stream,
     };
 
-    while !shutdown.load(Ordering::Acquire) && !conn_closed.load(Ordering::Acquire) {
+    while !shutdown.load(Ordering::Acquire) {
+        match notify_rx.try_recv() {
+            Ok(()) => {
+                let json =
+                    serde_json::to_string(&hub.snapshot()).unwrap_or_else(|_| "{}".to_string());
+                if ws::write_text_frame(reader.inner_mut(), &json).is_err() {
+                    break;
+                }
+            }
+            Err(flume::TryRecvError::Empty) => {}
+            Err(flume::TryRecvError::Disconnected) => break,
+        }
+
         match ws::read_frame(&mut reader, &shutdown) {
             Ok(None) => continue,
             Ok(Some(WsFrame::Text(payload))) => {
@@ -315,25 +319,17 @@ fn run_websocket_session(
                 }
             }
             Ok(Some(WsFrame::Ping(data))) => {
-                let mut writer = write_stream.lock().unwrap_or_else(|e| e.into_inner());
-                if ws::write_pong_frame(&mut *writer, &data).is_err() {
+                if ws::write_pong_frame(reader.inner_mut(), &data).is_err() {
                     break;
                 }
             }
             Ok(Some(WsFrame::Close(_))) => {
-                let mut writer = write_stream.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = ws::write_close_frame(&mut *writer, Some(1000));
+                let _ = ws::write_close_frame(reader.inner_mut(), Some(1000));
                 break;
             }
             Ok(Some(WsFrame::Pong(_))) | Ok(Some(WsFrame::Binary(_))) => {}
             Err(_) => break,
         }
-    }
-
-    conn_closed.store(true, Ordering::Release);
-    hub.unsubscribe(sub_id);
-    if let Ok(handle) = push_thread {
-        let _ = handle.join();
     }
 }
 
@@ -341,6 +337,7 @@ fn read_http_request(
     stream: &mut TcpStream,
     shutdown: &AtomicBool,
 ) -> io::Result<Option<HttpRequest>> {
+    let deadline = Instant::now() + HTTP_REQUEST_TIMEOUT;
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let header_end = loop {
@@ -357,7 +354,7 @@ fn read_http_request(
             Ok(0) => return Ok(None),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                if shutdown.load(Ordering::Acquire) {
+                if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
                     return Ok(None);
                 }
             }
@@ -426,7 +423,7 @@ fn read_http_request(
                 Err(e)
                     if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
                 {
-                    if shutdown.load(Ordering::Acquire) {
+                    if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
                         return Ok(None);
                     }
                 }
@@ -527,6 +524,7 @@ mod tests {
 
     #[test]
     fn http_endpoints_serve_ui_health_snapshot_and_commands() {
+        let _debug_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Integration App", r#"{"routes":["/","/docs"]}"#);
         let mut router = Router::new(Location::parse("/"));
         router.push(Location::parse("/docs?section=intro"));
@@ -625,12 +623,19 @@ mod tests {
             },
         );
 
-        // Malformed POST /api/command returns 400
+        // Malformed POST /api/command returns 400 with structured error JSON.
         let bad_req = format!(
             "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 11\r\n\r\n{{not valid}}"
         );
-        let (status, _) = http_exchange(port, &bad_req);
+        let (status, err_body) = http_exchange(port, &bad_req);
         assert_eq!(status, 400);
+        let err_json: serde_json::Value = serde_json::from_str(&err_body).expect("400 json body");
+        assert!(
+            err_json["error"]
+                .as_str()
+                .is_some_and(|msg| !msg.is_empty()),
+            "expected non-empty error field, got: {err_json}"
+        );
 
         drop(server);
     }

@@ -328,6 +328,7 @@ where
 {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        crate::inspector::init(cx);
 
         if !config.embedded_fonts.is_empty() {
             let _ = cx.text_system().add_fonts(config.embedded_fonts.clone());
@@ -401,6 +402,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
 {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        crate::inspector::init(cx);
 
         if !config.embedded_fonts.is_empty() {
             let _ = cx.text_system().add_fonts(config.embedded_fonts.clone());

@@ -4,11 +4,13 @@ import {
   type IrChild,
   type IrNode,
   type PrimitiveTag,
+  type ResolvedMotionPose,
 } from "@draki/core";
 import { applyGpuiStyles } from "../style_emit.ts";
 import { emitAppMessageExpr, emitGpuiClickClosure } from "./actions.ts";
 import {
   allocElementIdExpr,
+  emitDevToolsDivExpr,
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
@@ -153,7 +155,7 @@ export function emitContainer(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let base = "gpui::div().flex().flex_col()";
+  let base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col()`;
   base += appendGpuiChildren(node.children, "Container", ctx, emitNode);
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "container" })}.into_any_element()`;
 }
@@ -165,7 +167,7 @@ export function emitFlexStack(
   emitNode: NodeEmitter,
 ): string {
   const dirMethod = direction === "Column" ? ".flex_col()" : ".flex_row()";
-  let base = `gpui::div().flex()${dirMethod}`;
+  let base = `${emitDevToolsDivExpr(node, ctx)}.flex()${dirMethod}`;
   base += appendGpuiChildren(node.children, direction, ctx, emitNode);
   return `${applyGpuiStyles(base, node, ctx, {
     axisMode: direction === "Column" ? "column" : "row",
@@ -177,7 +179,7 @@ export function emitStackOverlay(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let base = "gpui::div().relative().flex().flex_col()";
+  let base = `${emitDevToolsDivExpr(node, ctx)}.relative().flex().flex_col()`;
   for (let i = 0; i < node.children.length; i++) {
     const child = node.children[i]!;
     if (i === 0) {
@@ -200,7 +202,7 @@ export function emitGrid(
   emitNode: NodeEmitter,
 ): string {
   const cols = Math.max(1, Math.trunc(readNumber(node.props, "columns", "Grid") ?? 3));
-  let base = `gpui::div().grid().grid_cols(${cols}u16)`;
+  let base = `${emitDevToolsDivExpr(node, ctx)}.grid().grid_cols(${cols}u16)`;
   base += appendGpuiChildren(node.children, "Grid", ctx, emitNode);
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
 }
@@ -211,7 +213,7 @@ export function emitScrollArea(
   emitNode: NodeEmitter,
 ): string {
   const explicitId = readString(node.props, "id", "ScrollArea");
-  const idExpr = allocElementIdExpr("scroll", explicitId, ctx);
+  const idExpr = allocElementIdExpr("scroll", explicitId, ctx, node.debug?.id);
   let base = `gpui::div().id(${idExpr}).overflow_y_scroll().flex().flex_col()`;
   base += appendGpuiChildren(node.children, "ScrollArea", ctx, emitNode);
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "column" })}.into_any_element()`;
@@ -262,7 +264,7 @@ export function emitDivider(node: IrNode): string {
 
 export function emitText(node: IrNode, ctx: EmitViewContext): string {
   const textExpr = emitOwnedTextChildren(node.children, "Text", ctx);
-  const base = `gpui::div().child(${textExpr})`;
+  const base = `${emitDevToolsDivExpr(node, ctx)}.child(${textExpr})`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "text" })}.into_any_element()`;
 }
 
@@ -284,7 +286,7 @@ export function emitButton(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("btn", undefined, ctx);
+  const idExpr = allocElementIdExpr("btn", undefined, ctx, node.debug?.id);
   const disabledVal = node.props.disabled;
   const disabledExpr = disabledVal ? emitBoolExpr(disabledVal, ctx, "disabled") : undefined;
   const isStaticDisabled = disabledVal?.kind === "boolean" && disabledVal.value === true;
@@ -345,7 +347,7 @@ export function emitLink(
     throw new StaticEvalError(`<Link> requires href, back, or forward.`);
   }
 
-  const idExpr = allocElementIdExpr("link", undefined, ctx);
+  const idExpr = allocElementIdExpr("link", undefined, ctx, node.debug?.id);
   let base = `gpui::div().id(${idExpr}).flex().flex_row().items_center().justify_center().cursor_pointer()`;
   base += emitButtonContent(node.children, "Link", ctx, emitNode);
   const styled = applyGpuiStyles(base, node, ctx, { interactive: true, axisMode: "row" });
@@ -372,9 +374,41 @@ export function emitOpaque(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("opaque", undefined, ctx);
+  const idExpr = allocElementIdExpr("opaque", undefined, ctx, node.debug?.id);
   const inner = emitSingleOrColElement(node.children, "Opaque", ctx, emitNode);
   return `gpui::div().id(${idExpr}).on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(${inner}).into_any_element()`;
+}
+
+function emitGpuiOptFloat(v: number | undefined): string {
+  return v !== undefined ? `Some(${formatFloat(v)})` : "None";
+}
+
+function internGpuiMotionCurve(samples: number[], ctx: EmitViewContext): string {
+  const key = samples.map((n) => formatFloat(n)).join(", ");
+  if (!ctx.motionCurves) return `&[${key}]`;
+  const existing = ctx.motionCurves.get(key);
+  if (existing) return `&${existing}`;
+  const name = `MOTION_CURVE_${ctx.motionCurves.size}`;
+  ctx.motionCurves.set(key, name);
+  return `&${name}`;
+}
+
+function emitGpuiMotionPose(pose: ResolvedMotionPose): string {
+  const sx = pose.scale_x ?? pose.scale;
+  const sy = pose.scale_y ?? pose.scale;
+  const rot = pose.rotate ?? 0;
+  const op = pose.opacity ?? 1;
+  return `draki_gpui_core::motion::DrakiMotionPose { x: ${formatFloat(pose.x)}, y: ${formatFloat(pose.y)}, scale_x: ${formatFloat(sx)}, scale_y: ${formatFloat(sy)}, rotate: ${formatFloat(rot)}, opacity: ${formatFloat(op)}, width: ${emitGpuiOptFloat(pose.width)}, height: ${emitGpuiOptFloat(pose.height)} }`;
+}
+
+function internGpuiMotionTrack(poses: ResolvedMotionPose[], ctx: EmitViewContext): string {
+  const key = poses.map((p) => emitGpuiMotionPose(p)).join(", ");
+  if (!ctx.motionTracks) return `&[${key}]`;
+  const existing = ctx.motionTracks.get(key);
+  if (existing) return `&${existing}`;
+  const name = `MOTION_TRACK_${ctx.motionTracks.size}`;
+  ctx.motionTracks.set(key, name);
+  return `&${name}`;
 }
 
 export function emitMotion(
@@ -382,13 +416,57 @@ export function emitMotion(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
+  const spec = node.props.motion;
   const inner = emitSingleOrColElement(node.children, "Motion", ctx, emitNode);
-  const when = node.props.when;
-  if (when) {
-    const cond = emitBoolExpr(when, ctx, "when");
-    return `if ${cond} { ${inner} } else { gpui::div().into_any_element() }`;
+  if (!spec || spec.kind !== "motion") {
+    const when = node.props.when;
+    if (when) {
+      const cond = emitBoolExpr(when, ctx, "when");
+      return `if ${cond} { ${inner} } else { gpui::div().into_any_element() }`;
+    }
+    return inner;
   }
-  return inner;
+  if (spec.orchestrator_only) return inner;
+
+  const idExpr = allocElementIdExpr("motion", undefined, ctx, node.debug?.id);
+  const keyframesExpr = spec.keyframes ? `Some(${internGpuiMotionTrack(spec.keyframes, ctx)})` : "None";
+  const exitExpr = spec.exit ? `Some(${emitGpuiMotionPose(spec.exit)})` : "None";
+  const whileHoverExpr = spec.while_hover ? `Some(${emitGpuiMotionPose(spec.while_hover)})` : "None";
+  const whileTapExpr = spec.while_tap ? `Some(${emitGpuiMotionPose(spec.while_tap)})` : "None";
+  const activeWhenExpr = node.props.when ? emitBoolExpr(node.props.when, ctx, "when") : "true";
+  const driverExpr =
+    spec.spring && !spec.keyframes
+      ? `draki_gpui_core::motion::TransitionDriver::Spring(draki_gpui_core::motion::SpringParams::new(${formatFloat(spec.spring.stiffness)}, ${formatFloat(spec.spring.damping)}, ${formatFloat(spec.spring.mass)}))`
+      : `draki_gpui_core::motion::TransitionDriver::Tween { duration: ${formatFloat(spec.duration)}, curve: ${internGpuiMotionCurve(spec.curve, ctx)} }`;
+  const layoutIdExpr = spec.layout_id ? `Some(${JSON.stringify(spec.layout_id)})` : "None";
+
+  const configExpr = `draki_gpui_core::motion::DrakiMotionConfig { initial: ${emitGpuiMotionPose(spec.initial)}, animate: ${emitGpuiMotionPose(spec.animate)}, exit: ${exitExpr}, while_hover: ${whileHoverExpr}, while_tap: ${whileTapExpr}, driver: ${driverExpr}, delay: ${formatFloat(spec.delay)}, repeat: ${spec.repeat}, reverse: ${spec.repeat_type === "reverse"}, clip: ${Boolean(spec.clip)}, unmount_on_exit: ${Boolean(spec.unmount_on_exit)}, keyframes: ${keyframesExpr}, layout: ${Boolean(spec.layout)}, layout_id: ${layoutIdExpr} }`;
+
+  // Preserve flex fill sizing on axes not explicitly driven by animated pixel width/height.
+  const onlyChild = node.children.length === 1 && node.children[0]?.kind === "node"
+    ? node.children[0].node
+    : undefined;
+  const animatesW =
+    spec.initial.width !== undefined ||
+    spec.animate.width !== undefined ||
+    spec.exit?.width !== undefined;
+  const animatesH =
+    spec.initial.height !== undefined ||
+    spec.animate.height !== undefined ||
+    spec.exit?.height !== undefined;
+  const childFillW =
+    !animatesW &&
+    onlyChild?.props.width?.kind === "length" &&
+    onlyChild.props.width.mode === "fill";
+  const childFillH =
+    !animatesH &&
+    onlyChild?.props.height?.kind === "length" &&
+    onlyChild.props.height.mode === "fill";
+
+  let expr = `draki_gpui_core::motion::DrakiMotion::new(${idExpr}, ${inner}, ${configExpr}, ${activeWhenExpr})`;
+  if (childFillW) expr += ".fill_width(true)";
+  if (childFillH) expr += ".fill_height(true)";
+  return `${expr}.into_any_element()`;
 }
 
 export function emitSlot(node: IrNode, ctx: EmitViewContext): string {

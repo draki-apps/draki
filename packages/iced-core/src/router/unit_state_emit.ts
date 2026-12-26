@@ -117,6 +117,7 @@ export function emitRoutedUnitViewAndState(
     lottiePool: col.lottiePool,
     hoistPool,
     autoMessages,
+    devtools: col.devtools,
   });
 
   let stateModName = moduleName;

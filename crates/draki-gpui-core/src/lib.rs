@@ -2,6 +2,8 @@
 
 pub mod boot;
 pub mod color;
+pub mod devtools;
+pub mod inspector;
 pub mod markdown;
 pub mod theme;
 pub mod widgets;
@@ -11,6 +13,7 @@ pub use boot::{
     run_app_with_command_handler, run_app_with_lifecycle, run_app_with_shared_lifecycle,
 };
 pub use color::{draki_lerp_color, image_from_bytes, rgb_u8, rgba_f32, rgba_u32};
+pub use draki_devtools;
 pub use draki_runtime::{
     AnimClock, AppCommand, AppHandle, AppLifecycle, BootContext, DrakiPlugin, DrakiRoute,
     DummySystemEventListener, EngineKind, HostWindowConfig, Location, PluginError, PluginEvent,

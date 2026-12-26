@@ -13,8 +13,10 @@ import {
 import {
   allocElementIdExpr,
   allocInputKeyExpr,
+  emitDevToolsDivExpr,
   internImage,
   internSvg,
+  wrapDevToolsStyleExpr,
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
@@ -66,7 +68,7 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
   if (disabledExpr) inputChain += `.disabled(${disabledExpr})`;
 
   const wrapped = applyGpuiStyles(
-    `gpui::div().flex().flex_col().child(${inputChain})`,
+    `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().child(${inputChain})`,
     node,
     ctx,
     { axisMode: "none" },
@@ -91,7 +93,7 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
   const textareaExpr =
     "gpui_component::input::Textarea::new(&__draki_textarea_state).h(gpui::relative(1.0_f32)).appearance(false).bordered(false)";
   const wrapped = applyGpuiStyles(
-    `gpui::div().flex().flex_col().flex_1().child(${textareaExpr})`,
+    `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().flex_1().child(${textareaExpr})`,
     node,
     ctx,
     { axisMode: "none" },
@@ -102,7 +104,7 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
 
 export function emitSwitch(node: IrNode, ctx: EmitViewContext): string {
   const explicitId = readString(node.props, "id", node.tag);
-  const idExpr = allocElementIdExpr("switch", explicitId, ctx);
+  const idExpr = allocElementIdExpr("switch", explicitId, ctx, node.debug?.id);
   const checkedExpr = node.props.checked
     ? emitBoolExpr(node.props.checked, ctx, "checked")
     : "false";
@@ -119,11 +121,11 @@ export function emitSwitch(node: IrNode, ctx: EmitViewContext): string {
     const msgExpr = emitPayloadAppMessageExpr(onToggle, node.tag, "onToggle", ctx, "*checked");
     expr += `.on_change({ let __draki_app = cx.entity(); move |checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
   }
-  return `${expr}.into_any_element()`;
+  return `${wrapDevToolsStyleExpr(expr, node, ctx)}.into_any_element()`;
 }
 
 export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
-  const idExpr = allocElementIdExpr("checkbox", undefined, ctx);
+  const idExpr = allocElementIdExpr("checkbox", undefined, ctx, node.debug?.id);
   const checkedExpr = node.props.checked
     ? emitBoolExpr(node.props.checked, ctx, "checked")
     : "false";
@@ -140,11 +142,11 @@ export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
     const msgExpr = emitPayloadAppMessageExpr(onToggle, "Checkbox", "onToggle", ctx, "*checked");
     expr += `.on_change({ let __draki_app = cx.entity(); move |checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
   }
-  return `${expr}.into_any_element()`;
+  return `${wrapDevToolsStyleExpr(expr, node, ctx)}.into_any_element()`;
 }
 
 export function emitProgress(node: IrNode, ctx: EmitViewContext): string {
-  const idExpr = allocElementIdExpr("progress", undefined, ctx);
+  const idExpr = allocElementIdExpr("progress", undefined, ctx, node.debug?.id);
   const min = readNumber(node.props, "min", "Progress") ?? 0;
   const max = readNumber(node.props, "max", "Progress") ?? 100;
   const span = Math.max(0.0001, max - min);
@@ -172,12 +174,12 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
     ? `.on_click({ let __draki_app = cx.entity(); let __next = ((${valExpr}) + ${formatFloat(step)}).clamp(${formatFloat(min)}, ${formatFloat(max)}); move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${emitPayloadAppMessageExpr(onChange, "Slider", "onChange", ctx, "__next")}, window, cx)); } })`
     : "";
 
-  const base = `gpui::div().flex().flex_row().items_center().gap(gpui::px(8.0_f32)).w_full().child(gpui::div().id(${decId}).px(gpui::px(6.0_f32)).py(gpui::px(2.0_f32)).rounded(gpui::px(6.0_f32)).cursor_pointer().child("-")${decClick}).child(gpui::div().flex_1().h(gpui::px(6.0_f32)).rounded_full().bg(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.14_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.12_f32) }).overflow_hidden().child(gpui::div().h_full().w(gpui::relative(${ratioExpr})).rounded_full().bg(draki_gpui_core::rgb_u8(59, 130, 246)))).child(gpui::div().id(${incId}).px(gpui::px(6.0_f32)).py(gpui::px(2.0_f32)).rounded(gpui::px(6.0_f32)).cursor_pointer().child("+")${incClick})`;
+  const base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_row().items_center().gap(gpui::px(8.0_f32)).w_full().child(gpui::div().id(${decId}).px(gpui::px(6.0_f32)).py(gpui::px(2.0_f32)).rounded(gpui::px(6.0_f32)).cursor_pointer().child("-")${decClick}).child(gpui::div().flex_1().h(gpui::px(6.0_f32)).rounded_full().bg(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.14_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.12_f32) }).overflow_hidden().child(gpui::div().h_full().w(gpui::relative(${ratioExpr})).rounded_full().bg(draki_gpui_core::rgb_u8(59, 130, 246)))).child(gpui::div().id(${incId}).px(gpui::px(6.0_f32)).py(gpui::px(2.0_f32)).rounded(gpui::px(6.0_f32)).cursor_pointer().child("+")${incClick})`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "row" })}.into_any_element()`;
 }
 
 export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
-  const idExpr = allocElementIdExpr("radio", undefined, ctx);
+  const idExpr = allocElementIdExpr("radio", undefined, ctx, node.debug?.id);
   const labelExpr = emitOwnedStringExpr(node.props.label, ctx);
   const valueExpr = emitOwnedStringExpr(node.props.value, ctx);
   const selectedCond = node.props.selected
@@ -213,7 +215,7 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
     : "";
 
   const itemsExpr = `{ let mut __opts: Vec<gpui::AnyElement> = Vec::new(); let __selected = ${selectedExpr}; for (__opt_idx, __opt) in (${optionsIter}).enumerate() { let __active = __opt.as_str() == __selected; __opts.push(gpui::div().id((${baseId}, __opt_idx)).px(gpui::px(10.0_f32)).py(gpui::px(4.0_f32)).rounded(gpui::px(6.0_f32)).cursor_pointer().bg(if __active { draki_gpui_core::rgb_u8(59, 130, 246) } else if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.06_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.06_f32) }).text_color(if __active { draki_gpui_core::rgb_u8(255, 255, 255) } else if theme_mode.is_dark() { draki_gpui_core::rgb_u8(228, 228, 231) } else { draki_gpui_core::rgb_u8(24, 24, 27) }).child(__opt.clone())${clickArm}.into_any_element()); } __opts }`;
-  const base = `gpui::div().flex().flex_row().flex_wrap().gap(gpui::px(4.0_f32)).children(${itemsExpr})`;
+  const base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_row().flex_wrap().gap(gpui::px(4.0_f32)).children(${itemsExpr})`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "row" })}.into_any_element()`;
 }
 
@@ -222,7 +224,7 @@ export function emitTooltip(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("tooltip", undefined, ctx);
+  const idExpr = allocElementIdExpr("tooltip", undefined, ctx, node.debug?.id);
   const content = node.props.content;
   const child = emitSingleOrColElement(node.children, "Tooltip", ctx, emitNode);
   if (!content || content.kind === "node") {
@@ -270,7 +272,7 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
 
 export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
   const explicitId = readString(node.props, "id", node.tag);
-  const idExpr = allocElementIdExpr("md", explicitId, ctx);
+  const idExpr = allocElementIdExpr("md", explicitId, ctx, node.debug?.id);
   let sourceExpr: string;
   if (node.props.source) {
     sourceExpr = emitOwnedStringExpr(node.props.source, ctx);
@@ -295,7 +297,7 @@ export function emitMouseArea(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("mouse", undefined, ctx);
+  const idExpr = allocElementIdExpr("mouse", undefined, ctx, node.debug?.id);
   let base = `gpui::div().id(${idExpr}).flex().flex_col()`;
 
   const cursor = readString(node.props, "cursor", "MouseArea");
@@ -389,7 +391,7 @@ export function emitTable(
     rowsExpr = `vec![${rows.join(", ")}]`;
   }
 
-  const base = `gpui::div().flex().flex_col().w_full().child(${headerRow}).children(${rowsExpr})`;
+  const base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().w_full().child(${headerRow}).children(${rowsExpr})`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "column" })}.into_any_element()`;
 }
 
@@ -414,7 +416,7 @@ export function emitPaneGrid(
     return `.child(gpui_component::resizable_panel().child(${body}))`;
   });
 
-  const base = `gpui::div().flex().flex_col().size_full().child(${groupFn}${panels.join("")})`;
+  const base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().size_full().child(${groupFn}${panels.join("")})`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
 }
 
@@ -434,6 +436,6 @@ export function emitQrCode(node: IrNode, ctx: EmitViewContext): string {
   const payload = node.props.data
     ? emitOwnedStringExpr(node.props.data, ctx)
     : emitOwnedStringExpr(node.props.value, ctx);
-  const base = `gpui::div().p(gpui::px(12.0_f32)).rounded(gpui::px(8.0_f32)).border(gpui::px(1.0_f32)).border_color(draki_gpui_core::rgba_f32(161, 161, 170, 0.35_f32)).child(format!("QR: {}", ${payload}))`;
+  const base = `${emitDevToolsDivExpr(node, ctx)}.p(gpui::px(12.0_f32)).rounded(gpui::px(8.0_f32)).border(gpui::px(1.0_f32)).border_color(draki_gpui_core::rgba_f32(161, 161, 170, 0.35_f32)).child(format!("QR: {}", ${payload}))`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
 }

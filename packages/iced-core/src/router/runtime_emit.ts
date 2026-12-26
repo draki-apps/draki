@@ -7,6 +7,7 @@ export function emitRouterAndThemeRuntime(
   routeMatchBlocks: string[],
   routeToPathArms: string[],
   appMsgVariants: string[],
+  devtools = false,
 ): string[] {
   return [
     "#[allow(unused_imports)]",
@@ -71,6 +72,7 @@ export function emitRouterAndThemeRuntime(
     "    WindowOpened(iced::window::Id),",
     "    WindowCloseRequested(iced::window::Id),",
     "    Noop,",
+    ...(devtools ? ["    DevToolsPoll,"] : []),
     ...appMsgVariants,
     "}",
   ];

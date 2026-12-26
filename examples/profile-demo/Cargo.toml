@@ -9,3 +9,4 @@ iced = "0.14"
 draki-contract = { path = "../../crates/draki-contract" }
 draki-ops = { path = "../../crates/draki-ops" }
 draki-runtime = { path = "../../crates/draki-runtime" }
+draki-iced-core = { path = "../../crates/draki-iced-core", optional = true }

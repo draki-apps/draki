@@ -1,0 +1,731 @@
+//! Iced 0.14 bridge to the embedded [`draki_devtools`] server, live element overrides,
+//! layout explain overlay, and command subscription polling.
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use draki_devtools::{DevToolsCommand, DevToolsHub, DevToolsSession, parse_hex_rgba};
+use draki_runtime::{Location, RouterMessage, ThemeMessage};
+
+const DEVTOOLS_POLL_INTERVAL: Duration = Duration::from_millis(60);
+
+/// High-level Iced DevTools handle owning an optional live HTTP/WS [`DevToolsSession`]
+/// and an always-available shared [`DevToolsHub`].
+pub struct IcedDevTools {
+    session: Option<DevToolsSession>,
+    hub: Arc<DevToolsHub>,
+}
+
+impl std::fmt::Debug for IcedDevTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcedDevTools")
+            .field("server_active", &self.session.is_some())
+            .field("url", &self.url())
+            .finish()
+    }
+}
+
+impl IcedDevTools {
+    /// Starts a live DevTools session when `DRAKI_DEVTOOLS` or `DRAKI_DEVTOOLS_PORT` is set
+    /// in the environment; otherwise keeps a lightweight in-process [`DevToolsHub`] with zero
+    /// sockets or background threads.
+    pub fn new(app_title: &str, manifest_json: &str) -> Self {
+        if let Some(session) = DevToolsSession::start_from_env("iced", app_title, manifest_json) {
+            let hub = Arc::clone(session.hub());
+            Self {
+                session: Some(session),
+                hub,
+            }
+        } else {
+            let hub = DevToolsHub::new("iced", app_title, manifest_json);
+            Self { session: None, hub }
+        }
+    }
+
+    /// Explicitly starts a live DevTools server on `port` (pass `0` for an ephemeral port).
+    pub fn start_on_port(port: u16, app_title: &str, manifest_json: &str) -> io::Result<Self> {
+        let session = DevToolsSession::start_on_port(port, "iced", app_title, manifest_json)?;
+        let hub = Arc::clone(session.hub());
+        Ok(Self {
+            session: Some(session),
+            hub,
+        })
+    }
+
+    pub fn is_server_active(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.session.as_ref().map(DevToolsSession::port)
+    }
+
+    pub fn url(&self) -> Option<String> {
+        self.session.as_ref().map(DevToolsSession::url)
+    }
+
+    pub fn hub(&self) -> &Arc<DevToolsHub> {
+        &self.hub
+    }
+
+    /// Returns a 60ms polling [`iced::Subscription`] that triggers `make()` while the embedded
+    /// DevTools server is active, or [`iced::Subscription::none()`] when inactive.
+    ///
+    /// Uses a bounded single-slot channel without requiring `iced/tokio` or `iced/smol`, and
+    /// terminates its background ticker immediately when the subscription drops.
+    pub fn poll_subscription<M: Send + 'static>(&self, make: fn() -> M) -> iced::Subscription<M> {
+        if !self.is_server_active() {
+            return iced::Subscription::none();
+        }
+        let key = TickSubKey {
+            id: Arc::as_ptr(&self.hub) as usize,
+            make,
+        };
+        iced::Subscription::run_with(key, tick_poll_stream)
+    }
+}
+
+/// Translated action produced from a [`DevToolsCommand`] for an Iced application's `update` loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IcedDevToolsPoll {
+    Router(RouterMessage),
+    Theme(ThemeMessage),
+    Refresh,
+}
+
+/// Maps a raw [`DevToolsCommand`] into an [`IcedDevToolsPoll`] action.
+///
+/// Commands whose state is already mutated inside [`DevToolsHub`], `anim_debug`, or `chart_debug`
+/// map to [`IcedDevToolsPoll::Refresh`] so the Iced UI re-renders with the updated state.
+pub fn map_command(cmd: DevToolsCommand) -> IcedDevToolsPoll {
+    match cmd {
+        DevToolsCommand::RouterPush { url } => {
+            IcedDevToolsPoll::Router(RouterMessage::Push(Location::parse(&url)))
+        }
+        DevToolsCommand::RouterReplace { url } => {
+            IcedDevToolsPoll::Router(RouterMessage::Replace(Location::parse(&url)))
+        }
+        DevToolsCommand::RouterBack => IcedDevToolsPoll::Router(RouterMessage::Back),
+        DevToolsCommand::RouterForward => IcedDevToolsPoll::Router(RouterMessage::Forward),
+        DevToolsCommand::RouterJump { index } => IcedDevToolsPoll::Router(RouterMessage::Jump(index)),
+        DevToolsCommand::ThemeSet { mode } => match mode.trim().to_ascii_lowercase().as_str() {
+            "light" => IcedDevToolsPoll::Theme(ThemeMessage::SetLight),
+            "dark" => IcedDevToolsPoll::Theme(ThemeMessage::SetDark),
+            "system" => IcedDevToolsPoll::Theme(ThemeMessage::SetSystem),
+            "toggle" => IcedDevToolsPoll::Theme(ThemeMessage::Toggle),
+            _ => IcedDevToolsPoll::Refresh,
+        },
+        DevToolsCommand::SetStyleOverride { .. }
+        | DevToolsCommand::ClearStyleOverride { .. }
+        | DevToolsCommand::SelectElement { .. }
+        | DevToolsCommand::HoverElement { .. }
+        | DevToolsCommand::ToggleLayoutExplain { .. }
+        | DevToolsCommand::ClearLogs
+        | DevToolsCommand::AnimSetPaused { .. }
+        | DevToolsCommand::AnimSetTimeScale { .. }
+        | DevToolsCommand::AnimSetScrub { .. }
+        | DevToolsCommand::AnimReplay
+        | DevToolsCommand::AnimReset
+        | DevToolsCommand::ChartSetOverride { .. }
+        | DevToolsCommand::ChartClearOverride { .. } => IcedDevToolsPoll::Refresh,
+    }
+}
+
+struct HubSubKey<M: 'static> {
+    id: usize,
+    hub: Arc<DevToolsHub>,
+    map: fn(IcedDevToolsPoll) -> M,
+}
+
+impl<M: 'static> std::hash::Hash for HubSubKey<M> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        (self.map as usize).hash(state);
+    }
+}
+
+fn enqueue_coalesced(pending: &mut VecDeque<IcedDevToolsPoll>, item: IcedDevToolsPoll) {
+    if matches!(item, IcedDevToolsPoll::Refresh)
+        && matches!(pending.back(), Some(IcedDevToolsPoll::Refresh))
+    {
+        return;
+    }
+    pending.push_back(item);
+}
+
+fn hub_poll_stream<M: Send + 'static>(
+    key: &HubSubKey<M>,
+) -> impl iced::futures::Stream<Item = M> + Send + use<M> {
+    let weak_hub = Arc::downgrade(&key.hub);
+    let map = key.map;
+    let (mut tx, rx) = iced::futures::channel::mpsc::channel::<M>(64);
+    let _ = std::thread::Builder::new()
+        .name("draki-iced-devtools-hub".to_string())
+        .spawn(move || {
+            let mut pending: VecDeque<IcedDevToolsPoll> = VecDeque::new();
+            loop {
+                std::thread::sleep(DEVTOOLS_POLL_INTERVAL);
+                if tx.is_closed() {
+                    break;
+                }
+                let hub_alive = if let Some(hub) = weak_hub.upgrade() {
+                    for cmd in hub.drain_commands() {
+                        enqueue_coalesced(&mut pending, map_command(cmd));
+                    }
+                    true
+                } else {
+                    false
+                };
+                while let Some(item) = pending.pop_front() {
+                    match tx.try_send(map(item.clone())) {
+                        Ok(()) => {}
+                        Err(err) if err.is_disconnected() => return,
+                        Err(_) => {
+                            pending.push_front(item);
+                            break;
+                        }
+                    }
+                }
+                if !hub_alive && pending.is_empty() {
+                    break;
+                }
+            }
+        });
+    rx
+}
+
+/// Streams mapped [`IcedDevToolsPoll`] messages drained from `hub` into an Iced subscription.
+pub fn subscription<M: Send + 'static>(
+    hub: &Arc<DevToolsHub>,
+    map: fn(IcedDevToolsPoll) -> M,
+) -> iced::Subscription<M> {
+    let key = HubSubKey {
+        id: Arc::as_ptr(hub) as usize,
+        hub: Arc::clone(hub),
+        map,
+    };
+    iced::Subscription::run_with(key, hub_poll_stream)
+}
+
+struct TickSubKey<M: 'static> {
+    id: usize,
+    make: fn() -> M,
+}
+
+impl<M: 'static> std::hash::Hash for TickSubKey<M> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        (self.make as usize).hash(state);
+    }
+}
+
+fn tick_poll_stream<M: Send + 'static>(
+    key: &TickSubKey<M>,
+) -> impl iced::futures::Stream<Item = M> + Send + use<M> {
+    let make = key.make;
+    let (mut tx, rx) = iced::futures::channel::mpsc::channel::<M>(1);
+    let _ = std::thread::Builder::new()
+        .name("draki-iced-devtools-tick".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(DEVTOOLS_POLL_INTERVAL);
+            if tx.is_closed() {
+                break;
+            }
+            match tx.try_send(make()) {
+                Ok(()) => {}
+                Err(err) if err.is_full() => {}
+                Err(_) => break,
+            }
+        });
+    rx
+}
+
+fn hex_to_iced_color(hex: &str) -> Option<iced::Color> {
+    let (r, g, b, a) = parse_hex_rgba(hex)?;
+    Some(iced::Color::from_rgba8(r, g, b, a))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResolvedWrapStyle {
+    pub padding: Option<f32>,
+    pub text_color: Option<iced::Color>,
+    pub background: Option<iced::Color>,
+    pub border: iced::Border,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ResolvedWrapAction {
+    Passthrough,
+    Hidden,
+    Wrap(ResolvedWrapStyle),
+}
+
+pub(crate) fn resolve_wrap_style(node_id: &str, hub: &DevToolsHub) -> ResolvedWrapAction {
+    let ov = hub.style_override(node_id);
+    let highlighted = hub.is_highlighted(node_id);
+
+    if let Some(ref style_ov) = ov
+        && style_ov.hidden == Some(true)
+    {
+        return ResolvedWrapAction::Hidden;
+    }
+
+    let bg_color = ov
+        .as_ref()
+        .and_then(|s| s.bg.as_deref())
+        .and_then(hex_to_iced_color);
+    let text_color = ov
+        .as_ref()
+        .and_then(|s| s.color.as_deref())
+        .and_then(hex_to_iced_color);
+    let border_color = ov
+        .as_ref()
+        .and_then(|s| s.border_color.as_deref())
+        .and_then(hex_to_iced_color);
+    let border_width = ov.as_ref().and_then(|s| s.border_width);
+    let padding = ov.as_ref().and_then(|s| s.padding);
+    let radius = ov.as_ref().and_then(|s| s.radius);
+    let opacity = ov.as_ref().and_then(|s| s.opacity);
+
+    let has_visual_override = bg_color.is_some()
+        || text_color.is_some()
+        || border_color.is_some()
+        || border_width.is_some()
+        || padding.is_some()
+        || radius.is_some()
+        || opacity.is_some();
+
+    if !has_visual_override && !highlighted {
+        return ResolvedWrapAction::Passthrough;
+    }
+
+    let alpha = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+    let background = bg_color.map(|c| c.scale_alpha(alpha));
+    let text_color = text_color.map(|c| c.scale_alpha(alpha));
+    let highlight_color = iced::Color::from_rgb8(56, 189, 248);
+
+    let border = if highlighted {
+        iced::Border {
+            color: border_color.unwrap_or(highlight_color).scale_alpha(alpha),
+            width: border_width.unwrap_or(2.0).max(2.0),
+            radius: radius.unwrap_or(4.0).into(),
+        }
+    } else if border_color.is_some() || border_width.is_some() || radius.is_some() {
+        iced::Border {
+            color: border_color
+                .unwrap_or(iced::Color::TRANSPARENT)
+                .scale_alpha(alpha),
+            width: border_width.unwrap_or(if border_color.is_some() { 1.0 } else { 0.0 }),
+            radius: radius.unwrap_or(0.0).into(),
+        }
+    } else {
+        iced::Border::default()
+    };
+
+    ResolvedWrapAction::Wrap(ResolvedWrapStyle {
+        padding,
+        text_color,
+        background,
+        border,
+    })
+}
+
+/// Wraps `element` with live DevTools style overrides, hiding (`hidden: true`), or a crisp 2px
+/// cyan (`#38bdf8`) selection/hover highlight border. Returns `element` untouched when no
+/// override or highlight is active for `node_id`.
+pub fn wrap_element<'a, M: 'a>(
+    element: iced::Element<'a, M>,
+    node_id: &str,
+    hub: &DevToolsHub,
+) -> iced::Element<'a, M> {
+    match resolve_wrap_style(node_id, hub) {
+        ResolvedWrapAction::Passthrough => element,
+        ResolvedWrapAction::Hidden => iced::widget::Space::new().width(0).height(0).into(),
+        ResolvedWrapAction::Wrap(resolved) => {
+            let mut container = iced::widget::container(element);
+            if let Some(pad) = resolved.padding {
+                container = container.padding(pad);
+            }
+            container
+                .style(move |_theme: &iced::Theme| iced::widget::container::Style {
+                    text_color: resolved.text_color,
+                    background: resolved.background.map(iced::Background::Color),
+                    border: resolved.border,
+                    ..Default::default()
+                })
+                .into()
+        }
+    }
+}
+
+/// Applies Iced's built-in layout wireframe overlay when DevTools layout explain is enabled.
+pub fn maybe_explain<'a, M: 'a>(
+    element: iced::Element<'a, M>,
+    hub: &DevToolsHub,
+) -> iced::Element<'a, M> {
+    if hub.layout_explain() {
+        element.explain(iced::Color::from_rgb8(56, 189, 248))
+    } else {
+        element
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use draki_devtools::StyleOverride;
+
+    #[test]
+    fn iced_devtools_starts_on_ephemeral_port_and_exposes_hub() {
+        let dt = IcedDevTools::start_on_port(0, "Iced Demo", r#"{"version":1}"#)
+            .expect("start devtools");
+        assert!(dt.is_server_active());
+        let port = dt.port().expect("ephemeral port");
+        assert_ne!(port, 0);
+        assert_eq!(dt.url().as_deref(), Some(format!("http://127.0.0.1:{port}").as_str()));
+        assert_eq!(dt.hub().engine(), "iced");
+        assert_eq!(dt.hub().snapshot().app_title, "Iced Demo");
+    }
+
+    #[test]
+    fn map_command_translates_router_theme_and_refresh_variants() {
+        assert_eq!(
+            map_command(DevToolsCommand::RouterPush {
+                url: "/settings?tab=audio".into()
+            }),
+            IcedDevToolsPoll::Router(RouterMessage::Push(Location::parse("/settings?tab=audio")))
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RouterReplace {
+                url: "/home".into()
+            }),
+            IcedDevToolsPoll::Router(RouterMessage::Replace(Location::parse("/home")))
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RouterBack),
+            IcedDevToolsPoll::Router(RouterMessage::Back)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RouterForward),
+            IcedDevToolsPoll::Router(RouterMessage::Forward)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RouterJump { index: 3 }),
+            IcedDevToolsPoll::Router(RouterMessage::Jump(3))
+        );
+
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "Light".into()
+            }),
+            IcedDevToolsPoll::Theme(ThemeMessage::SetLight)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "DARK".into()
+            }),
+            IcedDevToolsPoll::Theme(ThemeMessage::SetDark)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "system".into()
+            }),
+            IcedDevToolsPoll::Theme(ThemeMessage::SetSystem)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "toggle".into()
+            }),
+            IcedDevToolsPoll::Theme(ThemeMessage::Toggle)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "unknown".into()
+            }),
+            IcedDevToolsPoll::Refresh
+        );
+
+        assert_eq!(
+            map_command(DevToolsCommand::ToggleLayoutExplain { enabled: true }),
+            IcedDevToolsPoll::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::AnimReplay),
+            IcedDevToolsPoll::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ChartClearOverride { chart_id: None }),
+            IcedDevToolsPoll::Refresh
+        );
+    }
+
+    #[test]
+    fn resolve_wrap_style_computes_overrides_alpha_scaling_and_highlight_precedence() {
+        let hub = DevToolsHub::new("iced", "Style Resolve Test", "{}");
+        assert_eq!(
+            resolve_wrap_style("page:Home#0", &hub),
+            ResolvedWrapAction::Passthrough
+        );
+
+        // Highlight alone applies 2px cyan (#38bdf8) border and 4px radius.
+        hub.apply_command(DevToolsCommand::SelectElement {
+            node_id: Some("page:Home#0".into()),
+        });
+        assert_eq!(
+            resolve_wrap_style("page:Home#0", &hub),
+            ResolvedWrapAction::Wrap(ResolvedWrapStyle {
+                padding: None,
+                text_color: None,
+                background: None,
+                border: iced::Border {
+                    color: iced::Color::from_rgb8(56, 189, 248),
+                    width: 2.0,
+                    radius: 4.0.into(),
+                },
+            })
+        );
+
+        // Override + opacity scales bg, color, and border color; highlight floors border width to 2.0
+        // while respecting explicit border_color and radius.
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#0".into(),
+            patch: StyleOverride {
+                bg: Some("#1e293b".into()),
+                color: Some("#f8fafc".into()),
+                border_color: Some("#f43f5e".into()),
+                border_width: Some(1.0),
+                padding: Some(10.0),
+                radius: Some(8.0),
+                opacity: Some(0.5),
+                ..Default::default()
+            },
+        });
+        let ResolvedWrapAction::Wrap(styled) = resolve_wrap_style("page:Home#0", &hub) else {
+            panic!("expected wrapped style");
+        };
+        assert_eq!(styled.padding, Some(10.0));
+        assert_eq!(
+            styled.background,
+            Some(iced::Color::from_rgb8(0x1e, 0x29, 0x3b).scale_alpha(0.5))
+        );
+        assert_eq!(
+            styled.text_color,
+            Some(iced::Color::from_rgb8(0xf8, 0xfa, 0xfc).scale_alpha(0.5))
+        );
+        assert_eq!(
+            styled.border.color,
+            iced::Color::from_rgb8(0xf4, 0x3f, 0x5e).scale_alpha(0.5)
+        );
+        assert_eq!(styled.border.width, 2.0);
+        assert_eq!(styled.border.radius, 8.0.into());
+
+        // Clearing highlight uses explicit border width (or 1.0 default when border_color is set).
+        hub.apply_command(DevToolsCommand::SelectElement { node_id: None });
+        let ResolvedWrapAction::Wrap(unhighlighted) = resolve_wrap_style("page:Home#0", &hub)
+        else {
+            panic!("expected wrapped style");
+        };
+        assert_eq!(unhighlighted.border.width, 1.0);
+
+        // Hidden takes precedence over both highlight and visual overrides.
+        hub.apply_command(DevToolsCommand::SelectElement {
+            node_id: Some("page:Home#0".into()),
+        });
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#0".into(),
+            patch: StyleOverride {
+                hidden: Some(true),
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            resolve_wrap_style("page:Home#0", &hub),
+            ResolvedWrapAction::Hidden
+        );
+    }
+
+    #[test]
+    fn wrap_element_handles_passthrough_hidden_override_and_highlight() {
+        let hub = DevToolsHub::new("iced", "Wrap Test", "{}");
+
+        // Untouched passthrough preserves exact boxed widget pointer and Fixed sizing.
+        let fixed_el: iced::Element<'_, ()> = iced::widget::Space::new()
+            .width(iced::Length::Fixed(120.0))
+            .height(iced::Length::Fixed(40.0))
+            .into();
+        let orig_ptr = fixed_el.as_widget() as *const _ as *const ();
+        let passthrough = wrap_element(fixed_el, "page:Home#0", &hub);
+        assert_eq!(passthrough.as_widget() as *const _ as *const (), orig_ptr);
+        assert_eq!(
+            passthrough.as_widget().size(),
+            iced::Size::new(iced::Length::Fixed(120.0), iced::Length::Fixed(40.0))
+        );
+
+        // Hidden node collapses to 0x0 Space.
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#0".into(),
+            patch: StyleOverride {
+                hidden: Some(true),
+                ..Default::default()
+            },
+        });
+        let el: iced::Element<'_, ()> = iced::widget::Space::new()
+            .width(iced::Length::Fixed(120.0))
+            .height(iced::Length::Fixed(40.0))
+            .into();
+        let hidden = wrap_element(el, "page:Home#0", &hub);
+        assert_eq!(
+            hidden.as_widget().size(),
+            iced::Size::new(iced::Length::Fixed(0.0), iced::Length::Fixed(0.0))
+        );
+
+        // Visual override + highlight wraps in a new Container (distinct pointer, fluid Fixed->Shrink
+        // and preserved Fill->Fill sizing).
+        hub.apply_command(DevToolsCommand::ClearStyleOverride {
+            node_id: Some("page:Home#0".into()),
+        });
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#0".into(),
+            patch: StyleOverride {
+                bg: Some("#1e293b".into()),
+                border_color: Some("#38bdf8".into()),
+                border_width: Some(2.0),
+                padding: Some(8.0),
+                radius: Some(6.0),
+                ..Default::default()
+            },
+        });
+        hub.apply_command(DevToolsCommand::SelectElement {
+            node_id: Some("page:Home#0".into()),
+        });
+
+        let fixed_child: iced::Element<'_, ()> = iced::widget::Space::new()
+            .width(iced::Length::Fixed(120.0))
+            .height(iced::Length::Fixed(40.0))
+            .into();
+        let fixed_ptr = fixed_child.as_widget() as *const _ as *const ();
+        let wrapped_fixed = wrap_element(fixed_child, "page:Home#0", &hub);
+        assert_ne!(wrapped_fixed.as_widget() as *const _ as *const (), fixed_ptr);
+        assert_eq!(
+            wrapped_fixed.as_widget().size(),
+            iced::Size::new(iced::Length::Shrink, iced::Length::Shrink)
+        );
+
+        let fill_el: iced::Element<'_, ()> = iced::widget::Space::new()
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .into();
+        let fill_ptr = fill_el.as_widget() as *const _ as *const ();
+        let wrapped_fill = wrap_element(fill_el, "page:Home#0", &hub);
+        assert_ne!(wrapped_fill.as_widget() as *const _ as *const (), fill_ptr);
+        assert_eq!(
+            wrapped_fill.as_widget().size(),
+            iced::Size::new(iced::Length::Fill, iced::Length::Fill)
+        );
+    }
+
+    #[test]
+    fn maybe_explain_toggles_layout_explain_overlay() {
+        let hub = DevToolsHub::new("iced", "Explain Test", "{}");
+        assert!(!hub.layout_explain());
+
+        // When disabled, maybe_explain returns the original Element untouched.
+        let el: iced::Element<'_, ()> = iced::widget::text("box").into();
+        let ptr_before = el.as_widget() as *const _ as *const ();
+        let normal = maybe_explain(el, &hub);
+        assert_eq!(normal.as_widget() as *const _ as *const (), ptr_before);
+
+        // When enabled, hub.layout_explain() flips true and maybe_explain wraps with Explain.
+        hub.apply_command(DevToolsCommand::ToggleLayoutExplain { enabled: true });
+        assert!(hub.layout_explain());
+        let el2: iced::Element<'_, ()> = iced::widget::text("box").into();
+        let ptr_before2 = el2.as_widget() as *const _ as *const ();
+        let explained = maybe_explain(el2, &hub);
+        assert_ne!(explained.as_widget() as *const _ as *const (), ptr_before2);
+
+        // Toggling back off restores direct passthrough.
+        hub.apply_command(DevToolsCommand::ToggleLayoutExplain { enabled: false });
+        assert!(!hub.layout_explain());
+        let el3: iced::Element<'_, ()> = iced::widget::text("box").into();
+        let ptr_before3 = el3.as_widget() as *const _ as *const ();
+        let restored = maybe_explain(el3, &hub);
+        assert_eq!(restored.as_widget() as *const _ as *const (), ptr_before3);
+    }
+
+    #[test]
+    fn hub_poll_stream_yields_coalesces_preserves_backpressure_and_terminates_on_drop() {
+        use iced::futures::StreamExt as _;
+        use std::sync::mpsc;
+
+        let hub = DevToolsHub::new("iced", "Stream Test", "{}");
+        hub.apply_command(DevToolsCommand::RouterPush {
+            url: "/docs".into(),
+        });
+        hub.apply_command(DevToolsCommand::SelectElement {
+            node_id: Some("page:Home#1".into()),
+        });
+        hub.apply_command(DevToolsCommand::HoverElement {
+            node_id: Some("page:Home#2".into()),
+        });
+        hub.apply_command(DevToolsCommand::ThemeSet {
+            mode: "light".into(),
+        });
+        // Enqueue 80 additional distinct commands to exceed the 64-slot channel capacity and
+        // verify zero commands are lost under backpressure.
+        for index in 0..80 {
+            hub.apply_command(DevToolsCommand::RouterJump { index });
+        }
+
+        let key = HubSubKey {
+            id: Arc::as_ptr(&hub) as usize,
+            hub: Arc::clone(&hub),
+            map: |poll| poll,
+        };
+        let stream = hub_poll_stream(&key);
+
+        let (item_tx, item_rx) = mpsc::channel::<Option<IcedDevToolsPoll>>();
+        let reader = std::thread::spawn(move || {
+            iced::futures::executor::block_on(async move {
+                iced::futures::pin_mut!(stream);
+                loop {
+                    let next = stream.next().await;
+                    let done = next.is_none();
+                    if item_tx.send(next).is_err() || done {
+                        break;
+                    }
+                }
+            });
+        });
+
+        let timeout = Duration::from_secs(2);
+        let mut received = Vec::with_capacity(83);
+        for _ in 0..83 {
+            let item = item_rx
+                .recv_timeout(timeout)
+                .expect("timed out waiting for hub_poll_stream item")
+                .expect("stream terminated prematurely");
+            received.push(item);
+        }
+
+        assert_eq!(
+            received[0],
+            IcedDevToolsPoll::Router(RouterMessage::Push(Location::parse("/docs")))
+        );
+        assert_eq!(received[1], IcedDevToolsPoll::Refresh);
+        assert_eq!(received[2], IcedDevToolsPoll::Theme(ThemeMessage::SetLight));
+        for (i, item) in received[3..].iter().enumerate() {
+            assert_eq!(*item, IcedDevToolsPoll::Router(RouterMessage::Jump(i)));
+        }
+
+        // Dropping key and hub must cause the background poller to close the stream cleanly.
+        drop(key);
+        drop(hub);
+        let end = item_rx
+            .recv_timeout(timeout)
+            .expect("timed out waiting for hub_poll_stream termination");
+        assert_eq!(end, None);
+        reader.join().expect("reader thread panicked");
+    }
+}

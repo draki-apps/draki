@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::bundle::{BundleCliArgs, CliBuildRunner, cmd_bundle, cmd_targets};
 use crate::config::{DrakiConfig, Engine};
 use crate::dev::{
-    DEFAULT_DEVTOOLS_PORT, DevOptions, build_cargo_debug_args, build_devtools_env,
+    CargoDebugArgs, DEFAULT_DEVTOOLS_PORT, DevOptions, build_cargo_debug_args, build_devtools_env,
     print_debug_banner, run_dev_loop,
 };
 use crate::manifest::{
@@ -402,13 +402,18 @@ struct RunOptions {
 fn cmd_build(config_path: &Path, codegen_only: bool, release: bool, devtools: bool) -> Result<()> {
     let (project_dir, abs_config, cfg) = prepare_codegen_config(config_path)?;
     let effective_devtools = devtools || cfg.as_ref().is_some_and(|c| c.devtools);
+    let engine = cfg.as_ref().map(|c| c.engine).unwrap_or(Engine::Iced);
     run_codegen(&project_dir, &abs_config, effective_devtools)?;
 
     if !codegen_only {
-        let mut cargo_args = vec!["build".to_string()];
-        if release {
-            cargo_args.push("--release".to_string());
-        }
+        let cargo_args = build_cargo_debug_args(&CargoDebugArgs {
+            subcommand: "build",
+            engine,
+            release,
+            devtools: effective_devtools,
+            iced_debug: false,
+            time_travel: false,
+        });
         run_cargo(&project_dir, &cargo_args)?;
     }
     Ok(())
@@ -427,13 +432,14 @@ struct RunLaunchPlan {
 fn plan_run_launch(opts: &RunOptions, cfg: Option<&DrakiConfig>) -> RunLaunchPlan {
     let effective_devtools = opts.debug || opts.devtools || cfg.is_some_and(|c| c.devtools);
     let engine = cfg.map(|c| c.engine).unwrap_or(Engine::Iced);
-    let cargo_args = build_cargo_debug_args(
-        "run",
+    let cargo_args = build_cargo_debug_args(&CargoDebugArgs {
+        subcommand: "run",
         engine,
-        opts.release,
-        opts.iced_debug,
-        opts.time_travel,
-    );
+        release: opts.release,
+        devtools: effective_devtools,
+        iced_debug: opts.iced_debug,
+        time_travel: opts.time_travel,
+    });
     let env_vars = build_devtools_env(effective_devtools, opts.devtools_port);
     let show_banner = effective_devtools || opts.debug || opts.iced_debug || opts.time_travel;
     let banner_port =
@@ -709,7 +715,11 @@ mod tests {
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: true,
-                cargo_args: vec!["run".to_string()],
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "draki-iced-core/devtools".to_string(),
+                ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
                     ("DRAKI_DEVTOOLS_PORT".to_string(), "9666".to_string()),
@@ -763,7 +773,7 @@ mod tests {
                 cargo_args: vec![
                     "run".to_string(),
                     "--features".to_string(),
-                    "iced/debug".to_string(),
+                    "draki-iced-core/devtools,iced/debug".to_string(),
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),

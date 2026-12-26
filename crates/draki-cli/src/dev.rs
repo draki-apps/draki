@@ -63,27 +63,38 @@ pub fn is_watched_source_path(path: &Path) -> bool {
     true
 }
 
+/// Parameters for [`build_cargo_debug_args`].
+#[derive(Debug, Clone, Copy)]
+pub struct CargoDebugArgs<'a> {
+    pub subcommand: &'a str,
+    pub engine: Engine,
+    pub release: bool,
+    pub devtools: bool,
+    pub iced_debug: bool,
+    pub time_travel: bool,
+}
+
 /// Builds Cargo CLI arguments for building or running an app with engine-specific debug flags.
-pub fn build_cargo_debug_args(
-    subcommand: &str,
-    engine: Engine,
-    release: bool,
-    iced_debug: bool,
-    time_travel: bool,
-) -> Vec<String> {
-    let mut args = vec![subcommand.to_string()];
-    if release {
+pub fn build_cargo_debug_args(spec: &CargoDebugArgs<'_>) -> Vec<String> {
+    let mut args = vec![spec.subcommand.to_string()];
+    if spec.release {
         args.push("--release".to_string());
     }
 
-    if engine == Engine::Iced {
-        if time_travel {
+    if spec.engine == Engine::Iced {
+        let mut features = Vec::new();
+        if spec.devtools {
+            features.push("draki-iced-core/devtools");
+        }
+        if spec.time_travel {
             // `iced/time-travel` already enables `iced/debug` in iced 0.14.
+            features.push("iced/time-travel");
+        } else if spec.iced_debug {
+            features.push("iced/debug");
+        }
+        if !features.is_empty() {
             args.push("--features".to_string());
-            args.push("iced/time-travel".to_string());
-        } else if iced_debug {
-            args.push("--features".to_string());
-            args.push("iced/debug".to_string());
+            args.push(features.join(","));
         }
     }
 
@@ -178,8 +189,14 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         .unwrap_or("./src/generated");
 
     let app_dir = canonicalize_or_keep(project_dir.join(app_rel));
-    let mut cargo_args =
-        build_cargo_debug_args("run", engine, false, opts.iced_debug, opts.time_travel);
+    let mut cargo_args = build_cargo_debug_args(&CargoDebugArgs {
+        subcommand: "run",
+        engine,
+        release: false,
+        devtools: true,
+        iced_debug: opts.iced_debug,
+        time_travel: opts.time_travel,
+    });
     let env_vars = build_devtools_env(true, Some(opts.devtools_port));
 
     print_debug_banner(
@@ -216,8 +233,14 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
             && updated_engine != engine
         {
             engine = updated_engine;
-            cargo_args =
-                build_cargo_debug_args("run", engine, false, opts.iced_debug, opts.time_travel);
+            cargo_args = build_cargo_debug_args(&CargoDebugArgs {
+                subcommand: "run",
+                engine,
+                release: false,
+                devtools: true,
+                iced_debug: opts.iced_debug,
+                time_travel: opts.time_travel,
+            });
         }
 
         if let Err(err) = run_codegen(&project_dir, &abs_config, true) {
@@ -438,36 +461,92 @@ mod tests {
 
     #[test]
     fn build_cargo_debug_args_handles_iced_and_gpui_flag_combinations() {
+        let base_iced = CargoDebugArgs {
+            subcommand: "run",
+            engine: Engine::Iced,
+            release: false,
+            devtools: false,
+            iced_debug: false,
+            time_travel: false,
+        };
+
+        assert_eq!(build_cargo_debug_args(&base_iced), vec!["run"]);
         assert_eq!(
-            build_cargo_debug_args("run", Engine::Iced, false, false, false),
-            vec!["run"]
-        );
-        assert_eq!(
-            build_cargo_debug_args("run", Engine::Iced, true, false, false),
+            build_cargo_debug_args(&CargoDebugArgs {
+                release: true,
+                ..base_iced
+            }),
             vec!["run", "--release"]
         );
         assert_eq!(
-            build_cargo_debug_args("run", Engine::Iced, false, true, false),
+            build_cargo_debug_args(&CargoDebugArgs {
+                devtools: true,
+                ..base_iced
+            }),
+            vec!["run", "--features", "draki-iced-core/devtools"]
+        );
+        assert_eq!(
+            build_cargo_debug_args(&CargoDebugArgs {
+                iced_debug: true,
+                ..base_iced
+            }),
             vec!["run", "--features", "iced/debug"]
         );
         assert_eq!(
-            build_cargo_debug_args("run", Engine::Iced, false, false, true),
+            build_cargo_debug_args(&CargoDebugArgs {
+                devtools: true,
+                iced_debug: true,
+                ..base_iced
+            }),
+            vec!["run", "--features", "draki-iced-core/devtools,iced/debug"]
+        );
+        assert_eq!(
+            build_cargo_debug_args(&CargoDebugArgs {
+                time_travel: true,
+                ..base_iced
+            }),
             vec!["run", "--features", "iced/time-travel"]
         );
         assert_eq!(
-            build_cargo_debug_args("run", Engine::Iced, false, true, true),
-            vec!["run", "--features", "iced/time-travel"]
+            build_cargo_debug_args(&CargoDebugArgs {
+                devtools: true,
+                iced_debug: true,
+                time_travel: true,
+                ..base_iced
+            }),
+            vec![
+                "run",
+                "--features",
+                "draki-iced-core/devtools,iced/time-travel"
+            ]
         );
         assert_eq!(
-            build_cargo_debug_args("build", Engine::Iced, true, true, false),
+            build_cargo_debug_args(&CargoDebugArgs {
+                subcommand: "build",
+                release: true,
+                iced_debug: true,
+                ..base_iced
+            }),
             vec!["build", "--release", "--features", "iced/debug"]
         );
         assert_eq!(
-            build_cargo_debug_args("run", Engine::Gpui, false, true, true),
+            build_cargo_debug_args(&CargoDebugArgs {
+                engine: Engine::Gpui,
+                devtools: true,
+                iced_debug: true,
+                time_travel: true,
+                ..base_iced
+            }),
             vec!["run"]
         );
         assert_eq!(
-            build_cargo_debug_args("run", Engine::Gpui, true, true, false),
+            build_cargo_debug_args(&CargoDebugArgs {
+                engine: Engine::Gpui,
+                release: true,
+                devtools: true,
+                iced_debug: true,
+                ..base_iced
+            }),
             vec!["run", "--release"]
         );
     }

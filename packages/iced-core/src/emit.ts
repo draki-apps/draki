@@ -127,7 +127,18 @@ export function emitNode(node: IrNode, ctx: EmitViewContext): string {
   }
 
   if (node.props.animate?.kind === "string" && node.props.animate.value === "bounce") {
-    return `iced::widget::container(${expr}).padding(iced::Padding { top: 6.0 - anim.bounce_offset(), bottom: anim.bounce_offset(), left: 0.0, right: 0.0 })`;
+    expr = `iced::widget::container(${expr}).padding(iced::Padding { top: 6.0 - anim.bounce_offset(), bottom: anim.bounce_offset(), left: 0.0, right: 0.0 })`;
   }
+
+  if (
+    ctx.devtools &&
+    node.debug?.id &&
+    node.tag !== "Slot" &&
+    node.tag !== "Show" &&
+    node.tag !== "For"
+  ) {
+    return `draki_iced_core::devtools::wrap_element(iced::Element::from(${expr}), ${JSON.stringify(node.debug.id)}, devtools_hub)`;
+  }
+
   return expr;
 }

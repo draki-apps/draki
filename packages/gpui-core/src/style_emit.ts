@@ -166,10 +166,17 @@ export function emitLayoutAndTextMethods(
   if (weight) methods.push(`.font_weight(${emitGpuiFontWeight(weight, tag)})`);
 
   const family = readString(props, "font_family", tag);
-  if (family) methods.push(`.font_family(${escapeRustString(family)})`);
+  if (family === "__monospace__") {
+    methods.push(".font_family(gpui_component::ActiveTheme::theme(&**cx).mono_font_family.clone())");
+  } else if (family) {
+    methods.push(`.font_family(${escapeRustString(family)})`);
+  }
 
   const fontStyle = readString(props, "font_style", tag);
   if (fontStyle === "italic") methods.push(".italic()");
+
+  if (readBool(props, "underline", tag) === true) methods.push(".underline()");
+  if (readBool(props, "strikethrough", tag) === true) methods.push(".line_through()");
 
   const wrapping = readString(props, "wrapping", tag);
   if (wrapping === "none") methods.push(".whitespace_nowrap()");
@@ -199,6 +206,22 @@ export function emitVisualMethods(
   const borderWidth = readNumber(props, "border_width", tag);
   if (borderWidth !== undefined && borderWidth > 0) {
     methods.push(`.border(gpui::px(${formatFloat(borderWidth)}))`);
+  }
+  const borderLeft = readNumber(props, "border_left", tag);
+  if (borderLeft !== undefined && borderLeft > 0) {
+    methods.push(`.border_l(gpui::px(${formatFloat(borderLeft)}))`);
+  }
+  const borderRight = readNumber(props, "border_right", tag);
+  if (borderRight !== undefined && borderRight > 0) {
+    methods.push(`.border_r(gpui::px(${formatFloat(borderRight)}))`);
+  }
+  const borderTop = readNumber(props, "border_top", tag);
+  if (borderTop !== undefined && borderTop > 0) {
+    methods.push(`.border_t(gpui::px(${formatFloat(borderTop)}))`);
+  }
+  const borderBottom = readNumber(props, "border_bottom", tag);
+  if (borderBottom !== undefined && borderBottom > 0) {
+    methods.push(`.border_b(gpui::px(${formatFloat(borderBottom)}))`);
   }
   const borderColor = readColor(props, "border_color", tag);
   if (borderColor) methods.push(`.border_color(${emitGpuiColor(borderColor)})`);
@@ -350,11 +373,16 @@ export function applyGpuiStyles(
     needsDarkVar = true;
   }
 
+  const debugNodeId = ctx.devtools ? node.debug?.id : undefined;
+
   // Fast path: no dynamic dark, data-styles, or disabled blocks needed.
   if (!needsDarkVar && dataLets.length === 0 && !hasDisabledStyles) {
     let out = `${baseExpr}${layoutChain}${lightVisual}`;
     if (hoverClosure) out += `.hover(${hoverClosure})`;
     if (activeClosure) out += `.active(${activeClosure})`;
+    if (debugNodeId) {
+      out = `draki_gpui_core::devtools::apply_devtools_style(${out}, ${escapeRustString(debugNodeId)}, devtools_hub)`;
+    }
     return out;
   }
 
@@ -379,6 +407,11 @@ export function applyGpuiStyles(
       dParts.push(`if __draki_dark { __el = __el${disabledDark.join("")}; }`);
     }
     stmts.push(`if ${opts.disabledExpr} { ${dParts.join(" ")} }`);
+  }
+  if (debugNodeId) {
+    stmts.push(
+      `__el = draki_gpui_core::devtools::apply_devtools_style(__el, ${escapeRustString(debugNodeId)}, devtools_hub);`,
+    );
   }
   stmts.push("__el");
   return `{\n${stmts.join("\n")}\n}`;

@@ -96,11 +96,16 @@ export function emitSlotFallback(
   const fnParams: string[] = [];
   if (unit.hasState) fnParams.push(`    state: &'a ${unit.stateModName}::${unit.stateType},`);
   fnParams.push("    router: &'a Router,", "    theme_mode: ThemeContext,", "    anim: AnimClock,");
+  if (col.devtools) {
+    fnParams.push("    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,");
+  }
 
   col.viewFns.push(
     [
       "#[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
-      "#[allow(clippy::unnecessary_cast)]",
+      col.devtools
+        ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]"
+        : "#[allow(clippy::unnecessary_cast)]",
       `fn ${fb.viewFnName}<'a>(`,
       ...fnParams,
       `) -> iced::Element<'a, RouteEvent<${msgType}>> {`,
@@ -114,10 +119,13 @@ export function emitSlotFallback(
     ? `|event| match event { RouteEvent::Local(msg) => AppMessage::${fb.appMsgVariant}(msg), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`
     : `|event| match event { RouteEvent::Local(()) => unreachable!(), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`;
 
+  const fbCallTail = col.devtools
+    ? "router, theme_mode, anim, devtools_hub"
+    : "router, theme_mode, anim";
   viewArms.push(
     unit.hasState
-      ? `        ${enumName}::Default(state) => ${fb.viewFnName}(state, router, theme_mode, anim).map(${mapClosure}),`
-      : `        ${enumName}::Default => ${fb.viewFnName}(router, theme_mode, anim).map(${mapClosure}),`,
+      ? `        ${enumName}::Default(state) => ${fb.viewFnName}(state, ${fbCallTail}).map(${mapClosure}),`
+      : `        ${enumName}::Default => ${fb.viewFnName}(${fbCallTail}).map(${mapClosure}),`,
   );
 
   return {

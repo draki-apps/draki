@@ -748,4 +748,235 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(statelessRaw, /pub struct State \{\s*\}/);
     assert.ok(statelessRaw.includes("PluginOpenerOpenUrl"));
   });
+
+  test("default devtools: false emits RouterMessage::Jump with zero DevTools overhead", () => {
+    const pageRoot = validateAndLowerNode(
+      jsxs(Column, {
+        class: "w-full h-full p-4 gap-2",
+        children: [
+          jsx(Text, { children: "Clean build" }),
+          jsx(Link, { href: "/about", children: "About" }),
+        ],
+      }),
+    );
+    const aboutRoot = validateAndLowerNode(jsx(Text, { children: "About" }));
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-clean/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-clean/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: { version: 1, kind: "page", source: "app/page.tsx", root: pageRoot },
+          },
+          {
+            segments: [{ kind: "static", name: "about" }],
+            tsxPath: "/tmp/draki-gpui-clean/app/about/page.tsx",
+            variantName: "About",
+            moduleName: "page_about",
+            appMsgVariant: "PageAbout",
+            viewFnName: "view_page_about",
+            params: [],
+            layoutIndices: [],
+            ir: { version: 1, kind: "page", source: "app/about/page.tsx", root: aboutRoot },
+          },
+        ],
+      },
+      "/tmp/draki-gpui-clean/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    assert.ok(code.includes("RouterMessage::Jump(index) => self.router.jump_to(index)"));
+    assert.ok(!code.includes("DRAKI_DEVTOOLS_MANIFEST_JSON"));
+    assert.ok(!code.includes("GpuiDevTools"));
+    assert.ok(!code.includes("apply_devtools_style"));
+    assert.ok(!code.includes("devtools_hub"));
+    assert.ok(!code.includes("start_devtools_poller"));
+  });
+
+  test("devtools: true instruments manifest, GpuiDevTools bridge, command poller, action log, and loop-safe node IDs", () => {
+    const layoutRoot = validateAndLowerNode(
+      jsxs(Row, {
+        class: "w-full h-full",
+        children: [
+          jsx(Container, {
+            class: "w-56",
+            children: {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "sidebar" },
+              rawChildren: [],
+            },
+          }),
+          jsx(Container, {
+            class: "w-full h-full",
+            children: {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "children" },
+              rawChildren: [],
+            },
+          }),
+        ],
+      }),
+      { allowSlot: true, expectedSlots: ["children", "sidebar"] },
+    );
+
+    const homeEval = runWithEvalContext({}, (ctx) => {
+      const [items, setItems] = useUiState(["alpha", "beta"], "items");
+      const raw = jsx(Container, {
+        class: "w-full h-full p-6 bg-white dark:bg-zinc-950",
+        children: jsxs(Column, {
+          class: "w-full h-full gap-3",
+          children: [
+            jsx(Text, { class: "text-lg font-bold", children: "DevTools Demo" }),
+            jsx(ScrollArea, {
+              class: "w-full h-full",
+              children: jsx(For, {
+                each: items,
+                children: (item, idx) =>
+                  jsxs(Row, {
+                    class: "w-full items-center gap-2",
+                    children: [
+                      jsx(Text, { children: item }),
+                      jsx(Button, {
+                        onClick: setItems.removeAt(idx),
+                        class: "px-2 py-1 rounded bg-red-600 text-white",
+                        children: "Delete",
+                      }),
+                    ],
+                  }),
+              }),
+            }),
+          ],
+        }),
+      });
+      const root = validateAndLowerNode(raw);
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const slotFallbackRoot = validateAndLowerNode(jsx(Text, { children: "Sidebar" }));
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/draki-gpui-dt/app",
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "/tmp/draki-gpui-dt/app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: ["sidebar"],
+          parallelSlotIndices: [0],
+          ir: { version: 1, kind: "layout", source: "app/layout.tsx", root: layoutRoot },
+        },
+      ],
+      parallelSlots: [
+        {
+          name: "sidebar",
+          layoutIndex: 0,
+          baseSegments: [],
+          pascalId: "RootSidebar",
+          fieldName: "root_sidebar",
+          pages: [],
+          fallback: {
+            tsxPath: "/tmp/draki-gpui-dt/app/@sidebar/default.tsx",
+            moduleName: "slot_root_sidebar_default",
+            appMsgVariant: "SlotRootSidebarDefault",
+            viewFnName: "view_slot_root_sidebar_default",
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/@sidebar/default.tsx",
+              root: slotFallbackRoot,
+            },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/tmp/draki-gpui-dt/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [0],
+          ir: homeEval,
+        },
+      ],
+    };
+
+    const target = gpui({ outDir: "./src/generated", format: false });
+    const files = target.emitAppRouter(tree, {
+      projectDir: "/tmp/draki-gpui-dt",
+      devtools: true,
+    });
+    assert.equal(files.length, 1);
+    const code = String(files[0]!.content);
+    assertValidRustSyntax(code);
+
+    // Manifest constant + JSON payload check (raw string auto-bumps # delimiters for hex colors like "#ffffff")
+    assert.ok(code.includes("const DRAKI_DEVTOOLS_MANIFEST_JSON: &str = r#"));
+    const manifestMatch = code.match(/const DRAKI_DEVTOOLS_MANIFEST_JSON: &str = r(#+)"(.*)"\1;/);
+    assert.ok(manifestMatch, "expected raw string manifest JSON");
+    const parsedManifest = JSON.parse(manifestMatch[2]!);
+    assert.equal(parsedManifest.engine, "gpui");
+    assert.equal(parsedManifest.routes.length, 1);
+    assert.equal(parsedManifest.routes[0].source, "app/page.tsx");
+    assert.deepEqual(parsedManifest.routes[0].layoutIds, ["Root"]);
+    assert.ok(parsedManifest.elements.some((el: { id: string }) => el.id === "page:Home#0"));
+    assert.ok(parsedManifest.elements.some((el: { id: string }) => el.id === "layout:Root#0"));
+
+    // Runtime bridge, poller, sync, and action recording
+    assert.ok(code.includes("devtools: draki_gpui_core::devtools::GpuiDevTools,"));
+    assert.ok(
+      code.includes(
+        "draki_gpui_core::devtools::GpuiDevTools::new(&last_title, DRAKI_DEVTOOLS_MANIFEST_JSON)",
+      ),
+    );
+    assert.ok(code.includes("fn sync_devtools(&self)"));
+    assert.ok(code.includes("fn start_devtools_poller("));
+    assert.ok(code.includes("std::time::Duration::from_millis(50)"));
+    assert.ok(code.includes("app.devtools.hub().drain_commands()"));
+    assert.ok(code.includes("draki_gpui_core::devtools::map_command(cmd)"));
+    assert.ok(code.includes("std::time::Instant::now()"));
+    assert.ok(code.includes("self.devtools.hub().record_action("));
+    assert.ok(code.includes("self.devtools.hub().update_router("));
+    assert.ok(code.includes("self.devtools.hub().update_theme("));
+    assert.ok(code.includes("self.devtools.hub().update_state("));
+    assert.ok(code.includes("RouterMessage::Jump(index) => self.router.jump_to(index)"));
+
+    // View instrumentation: devtools_hub param, apply_devtools_style, and loop-safe IDs
+    assert.ok(
+      code.includes("devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub"),
+    );
+    assert.ok(code.includes("draki_gpui_core::devtools::apply_devtools_style("));
+    assert.ok(code.includes('gpui::SharedString::from("page:Home#0")'));
+    // Inside <For>, sibling Row and Button IDs include the loop index tuple (nodeId, index)
+    assert.match(code, /\.id\(\("page:Home#\d+", index\)\)/);
+    // Never double-calls .id(...).id(...) on any single element
+    assert.ok(!/\.id\([^)]*\)\.id\(/.test(code));
+  });
+
 });

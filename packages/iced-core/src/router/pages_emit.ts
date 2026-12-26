@@ -184,11 +184,16 @@ export function emitPagesCode(
     if (unit.hasState) fnParams.push(`    state: &'a ${unit.stateModName}::${unit.stateType},`);
     if (pageParamsType) fnParams.push(`    params: ${pageParamsType}<'a>,`);
     fnParams.push("    router: &'a Router,", "    theme_mode: ThemeContext,", "    anim: AnimClock,");
+    if (col.devtools) {
+      fnParams.push("    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,");
+    }
 
     col.viewFns.push(
       [
         "#[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
-        "#[allow(clippy::unnecessary_cast)]",
+        col.devtools
+          ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]"
+          : "#[allow(clippy::unnecessary_cast)]",
         `fn ${page.viewFnName}<'a>(`,
         ...fnParams,
         `) -> iced::Element<'a, RouteEvent<${msgType}>> {`,
@@ -210,6 +215,7 @@ export function emitPagesCode(
       );
     }
     pageCallArgs.push("&self.router", "theme_ctx", "anim");
+    if (col.devtools) pageCallArgs.push("devtools_hub");
 
     let wrapExpr = `${page.viewFnName}(${pageCallArgs.join(", ")}).map(${mapClosure})`;
 
@@ -225,12 +231,15 @@ export function emitPagesCode(
           `${layout.appMsgVariant}Params { ${layout.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
         );
       }
-      callArgs.push("&self.router", "theme_ctx", "anim", wrapExpr);
+      callArgs.push("&self.router", "theme_ctx", "anim");
+      if (col.devtools) callArgs.push("devtools_hub");
+      callArgs.push(wrapExpr);
       for (const slotIdx of layout.parallelSlotIndices) {
         const sm = slotMeta[slotIdx]!;
-        callArgs.push(
-          `${sm.renderFnName}(&self.slots.${sm.fieldName}, &self.router, theme_ctx, anim)`,
-        );
+        const slotRenderArgs = col.devtools
+          ? `&self.slots.${sm.fieldName}, &self.router, theme_ctx, anim, devtools_hub`
+          : `&self.slots.${sm.fieldName}, &self.router, theme_ctx, anim`;
+        callArgs.push(`${sm.renderFnName}(${slotRenderArgs})`);
       }
       wrapExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
     }
@@ -253,6 +262,27 @@ export function emitPagesCode(
 
     if (pageTreeHasContinuousAnim) col.animatedPagePatterns.push(animPat);
     col.viewArms.push(`            ${pat} => ${wrapExpr},`);
+
+    if (col.devtools) {
+      const routeEntry = col.devtoolsRoutes?.get(page.variantName);
+      const pattern =
+        routeEntry?.pattern ??
+        (page.segments.length === 0
+          ? "/"
+          : "/" +
+            page.segments
+              .map((s) => (s.kind === "dynamic" ? `[${s.name}]` : s.name))
+              .join("/"));
+      const layoutIds = routeEntry?.layoutIds ?? [];
+      const slots = routeEntry?.slots ?? [];
+      const emitStrVec = (items: readonly string[]): string =>
+        items.length === 0
+          ? "Vec::new()"
+          : `vec![${items.map((s) => `${JSON.stringify(s)}.to_string()`).join(", ")}]`;
+      col.devtoolsRouteMetaArms.push(
+        `            ${animPat} => (Some(${JSON.stringify(pattern)}.to_string()), ${emitStrVec(layoutIds)}, ${emitStrVec(slots)}),`,
+      );
+    }
 
     if (page.ir.window_title && page.ir.window_title.length > 0) {
       const titleRaw = emitTextChildren(page.ir.window_title, "Text", {

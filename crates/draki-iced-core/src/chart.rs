@@ -34,11 +34,230 @@ pub struct DrakiChartProgram {
     pub bar_radius: f32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DrakiChartState {
-    started_at: Option<iced::time::Instant>,
+    last_tick: Option<iced::time::Instant>,
     elapsed: f32,
+    last_replay_epoch: u64,
     was_hovered: bool,
+    last_reported_snapshot: Option<draki_runtime::chart_debug::LiveChartSnapshot>,
+}
+
+impl Default for DrakiChartState {
+    fn default() -> Self {
+        Self {
+            last_tick: None,
+            elapsed: 0.0,
+            last_replay_epoch: draki_runtime::anim_debug::anim_replay_epoch(),
+            was_hovered: false,
+            last_reported_snapshot: None,
+        }
+    }
+}
+
+const CHART_ENTRANCE_DURATION_SECS: f32 = 0.65;
+
+fn chart_kind_str(kind: DrakiChartKind) -> &'static str {
+    match kind {
+        DrakiChartKind::Line => "line",
+        DrakiChartKind::Area => "area",
+        DrakiChartKind::Bar => "bar",
+        DrakiChartKind::Donut => "donut",
+        DrakiChartKind::Sparkline => "sparkline",
+    }
+}
+
+fn color_to_hex(c: iced::Color) -> String {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if c.a < 0.999 {
+        let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+/// Applies a single [`draki_runtime::chart_debug::ChartOverride`] patch onto `program`.
+pub fn apply_chart_override(
+    program: &DrakiChartProgram,
+    ov: &draki_runtime::chart_debug::ChartOverride,
+) -> DrakiChartProgram {
+    let mut out = program.clone();
+    if let Some(v) = ov.show_grid {
+        out.show_grid = v;
+    }
+    if let Some(v) = ov.show_axes {
+        out.show_axes = v;
+    }
+    if let Some(v) = ov.show_legend {
+        out.show_legend = v;
+    }
+    if let Some(v) = ov.show_tooltip {
+        out.show_tooltip = v;
+    }
+    if let Some(v) = ov.smooth {
+        out.smooth = v;
+    }
+    if let Some(v) = ov.animate {
+        out.animate = v;
+    }
+    out
+}
+
+/// Resolves the effective chart program after applying any `"__global__"` and per-chart overrides.
+pub fn effective_chart_program(
+    program: &DrakiChartProgram,
+    chart_id: Option<&str>,
+) -> DrakiChartProgram {
+    let mut out = match draki_runtime::chart_debug::get_chart_override("__global__") {
+        Some(global_ov) => apply_chart_override(program, &global_ov),
+        None => program.clone(),
+    };
+    if let Some(id) = chart_id
+        && let Some(specific_ov) = draki_runtime::chart_debug::get_chart_override(id)
+    {
+        out = apply_chart_override(&out, &specific_ov);
+    }
+    out
+}
+
+fn effective_chart_program_cow<'a>(
+    program: &'a DrakiChartProgram,
+    chart_id: Option<&str>,
+) -> std::borrow::Cow<'a, DrakiChartProgram> {
+    let global_ov = draki_runtime::chart_debug::get_chart_override("__global__");
+    let specific_ov = chart_id.and_then(draki_runtime::chart_debug::get_chart_override);
+    if global_ov.is_none() && specific_ov.is_none() {
+        return std::borrow::Cow::Borrowed(program);
+    }
+    let mut out = program.clone();
+    if let Some(ov) = global_ov {
+        out = apply_chart_override(&out, &ov);
+    }
+    if let Some(ov) = specific_ov {
+        out = apply_chart_override(&out, &ov);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Computes a serializable [`draki_runtime::chart_debug::LiveChartSnapshot`] with aggregate
+/// series statistics (`min`, `max`, `avg`, `sum`) and hex color strings for DevTools inspection.
+pub fn build_live_chart_snapshot(
+    chart_id: &str,
+    program: &DrakiChartProgram,
+    is_dark: bool,
+) -> draki_runtime::chart_debug::LiveChartSnapshot {
+    let series = program
+        .series
+        .iter()
+        .map(|s| {
+            let mut min = f32::INFINITY;
+            let mut max = f32::NEG_INFINITY;
+            let mut sum = 0.0_f32;
+            let mut count = 0usize;
+            for &v in &s.values {
+                if v.is_finite() {
+                    if v < min {
+                        min = v;
+                    }
+                    if v > max {
+                        max = v;
+                    }
+                    sum += v;
+                    count += 1;
+                }
+            }
+            let (min, max, avg, sum) = if count == 0 {
+                (0.0, 0.0, 0.0, 0.0)
+            } else {
+                (min, max, sum / count as f32, sum)
+            };
+            let color = if is_dark { s.dark_color } else { s.color };
+            draki_runtime::chart_debug::LiveChartSeries {
+                label: s.label.clone(),
+                color: color_to_hex(color),
+                values: s.values.clone(),
+                min,
+                max,
+                avg,
+                sum,
+            }
+        })
+        .collect();
+
+    draki_runtime::chart_debug::LiveChartSnapshot {
+        chart_id: chart_id.to_string(),
+        chart_type: chart_kind_str(program.kind).to_string(),
+        labels: program.labels.clone(),
+        series,
+        smooth: program.smooth,
+        show_grid: program.show_grid,
+        show_axes: program.show_axes,
+        show_legend: program.show_legend,
+        show_tooltip: program.show_tooltip,
+        animate: program.animate,
+    }
+}
+
+fn tick_entrance(animate: bool, state: &mut DrakiChartState, now: iced::time::Instant) -> bool {
+    let replay_epoch = draki_runtime::anim_debug::anim_replay_epoch();
+    if replay_epoch != state.last_replay_epoch {
+        state.last_replay_epoch = replay_epoch;
+        state.elapsed = 0.0;
+        let scrubbed = draki_runtime::anim_debug::anim_scrub_secs();
+        let paused = draki_runtime::anim_debug::is_anim_paused();
+        state.last_tick = if animate && !paused && scrubbed.is_none() {
+            Some(now)
+        } else {
+            None
+        };
+        return animate && !paused && scrubbed.is_none();
+    }
+
+    if draki_runtime::anim_debug::anim_scrub_secs().is_some() {
+        state.last_tick = None;
+        return false;
+    }
+
+    if !animate || draki_runtime::anim_debug::is_anim_paused() {
+        state.last_tick = None;
+        return false;
+    }
+
+    let scale = draki_runtime::anim_debug::anim_time_scale();
+    if let Some(prev) = state.last_tick {
+        state.elapsed += now.saturating_duration_since(prev).as_secs_f32() * scale;
+    }
+    state.last_tick = Some(now);
+    state.elapsed < CHART_ENTRANCE_DURATION_SECS
+}
+
+fn entrance_progress(animate: bool, state: &DrakiChartState) -> f32 {
+    if !animate {
+        return 1.0;
+    }
+    let elapsed = draki_runtime::anim_debug::anim_scrub_secs().unwrap_or(state.elapsed);
+    let t = (elapsed / CHART_ENTRANCE_DURATION_SECS).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// DevTools-instrumented wrapper around [`DrakiChartProgram`] that applies per-chart overrides
+/// and reports live series telemetry to `draki_runtime::chart_debug`.
+#[derive(Debug, Clone)]
+pub struct DrakiDebugChartProgram {
+    pub debug_id: String,
+    pub inner: DrakiChartProgram,
+}
+
+impl DrakiDebugChartProgram {
+    pub fn new(debug_id: impl Into<String>, inner: DrakiChartProgram) -> Self {
+        Self {
+            debug_id: debug_id.into(),
+            inner,
+        }
+    }
 }
 
 fn nice_max(raw: f32) -> f32 {
@@ -660,30 +879,33 @@ impl DrakiChartProgram {
     }
 }
 
-impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram {
-    type State = DrakiChartState;
-
-    fn update(
+impl DrakiChartProgram {
+    fn update_with_id<Message>(
         &self,
-        state: &mut Self::State,
+        chart_id: Option<&str>,
+        state: &mut DrakiChartState,
         event: &iced::widget::canvas::Event,
         bounds: iced::Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> Option<iced::widget::canvas::Action<Message>> {
+        let effective = effective_chart_program_cow(self, chart_id);
         match event {
             iced::widget::canvas::Event::Window(iced::window::Event::RedrawRequested(now)) => {
-                if self.animate {
-                    let started = *state.started_at.get_or_insert(*now);
-                    state.elapsed = now.saturating_duration_since(started).as_secs_f32();
-                    if state.elapsed < 0.65_f32 {
-                        return Some(iced::widget::canvas::Action::request_redraw());
+                if let Some(id) = chart_id {
+                    let snapshot = build_live_chart_snapshot(id, &effective, false);
+                    if state.last_reported_snapshot.as_ref() != Some(&snapshot) {
+                        draki_runtime::chart_debug::report_live_chart(snapshot.clone());
+                        state.last_reported_snapshot = Some(snapshot);
                     }
+                }
+                if tick_entrance(effective.animate, state, *now) {
+                    return Some(iced::widget::canvas::Action::request_redraw());
                 }
                 None
             }
             iced::widget::canvas::Event::Mouse(
                 iced::mouse::Event::CursorMoved { .. } | iced::mouse::Event::CursorLeft,
-            ) if self.show_tooltip => {
+            ) if effective.show_tooltip => {
                 let is_over = cursor.is_over(bounds);
                 if is_over || state.was_hovered {
                     state.was_hovered = is_over;
@@ -695,6 +917,43 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram {
         }
     }
 
+    fn draw_with_id(
+        &self,
+        chart_id: Option<&str>,
+        state: &DrakiChartState,
+        renderer: &iced::Renderer,
+        theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        let effective = effective_chart_program_cow(self, chart_id);
+        let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
+        let is_dark = theme.extended_palette().is_dark;
+        let progress = entrance_progress(effective.animate, state);
+        let rel_cursor = cursor.position_in(bounds);
+        match effective.kind {
+            DrakiChartKind::Donut => {
+                effective.draw_donut(&mut frame, bounds.size(), rel_cursor, is_dark, progress)
+            }
+            _ => effective.draw_cartesian(&mut frame, bounds.size(), rel_cursor, is_dark, progress),
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram {
+    type State = DrakiChartState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &iced::widget::canvas::Event,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<iced::widget::canvas::Action<Message>> {
+        self.update_with_id(None, state, event, bounds, cursor)
+    }
+
     fn draw(
         &self,
         state: &Self::State,
@@ -703,28 +962,74 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram {
         bounds: iced::Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> Vec<iced::widget::canvas::Geometry> {
-        let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
-        let is_dark = theme.extended_palette().is_dark;
-        let progress = if self.animate {
-            let t = (state.elapsed / 0.65).clamp(0.0, 1.0);
-            1.0 - (1.0 - t).powi(3)
-        } else {
-            1.0
-        };
-        let rel_cursor = cursor.position_in(bounds);
-        match self.kind {
-            DrakiChartKind::Donut => {
-                self.draw_donut(&mut frame, bounds.size(), rel_cursor, is_dark, progress)
-            }
-            _ => self.draw_cartesian(&mut frame, bounds.size(), rel_cursor, is_dark, progress),
-        }
-        vec![frame.into_geometry()]
+        self.draw_with_id(None, state, renderer, theme, bounds, cursor)
+    }
+}
+
+impl<Message> iced::widget::canvas::Program<Message> for DrakiDebugChartProgram {
+    type State = DrakiChartState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &iced::widget::canvas::Event,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<iced::widget::canvas::Action<Message>> {
+        self.inner
+            .update_with_id(Some(&self.debug_id), state, event, bounds, cursor)
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &iced::Renderer,
+        theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        self.inner
+            .draw_with_id(Some(&self.debug_id), state, renderer, theme, bounds, cursor)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn sample_program() -> DrakiChartProgram {
+        DrakiChartProgram {
+            kind: DrakiChartKind::Line,
+            labels: vec!["Mon".into(), "Tue".into(), "Wed".into()],
+            series: vec![
+                DrakiChartSeries {
+                    label: "Revenue".into(),
+                    values: vec![10.0, 20.0, 30.0],
+                    color: iced::Color::from_rgb8(56, 189, 248),
+                    dark_color: iced::Color::from_rgb8(125, 211, 252),
+                    fill_area: false,
+                    stroke_width: 2.0,
+                },
+                DrakiChartSeries {
+                    label: "Empty".into(),
+                    values: vec![],
+                    color: iced::Color::from_rgba8(244, 63, 94, 0.5),
+                    dark_color: iced::Color::from_rgba8(251, 113, 133, 0.5),
+                    fill_area: true,
+                    stroke_width: 1.5,
+                },
+            ],
+            smooth: true,
+            show_grid: true,
+            show_axes: true,
+            show_legend: false,
+            show_tooltip: true,
+            animate: true,
+            donut_ratio: 0.62,
+            bar_radius: 4.0,
+        }
+    }
 
     #[test]
     fn nice_max_and_number_formatting() {
@@ -745,5 +1050,123 @@ mod tests {
         assert_eq!(fmt_num(1_500.0), "1.5k");
         assert_eq!(fmt_num(-1_500.0), "-1.5k");
         assert_eq!(fmt_num(2_400_000.0), "2.4M");
+    }
+
+    #[test]
+    fn effective_chart_program_applies_global_and_per_chart_overrides() {
+        let _guard = crate::test_support::ChartDebugGuard::lock();
+        let base = sample_program();
+
+        draki_runtime::chart_debug::set_chart_override(
+            "__global__".into(),
+            draki_runtime::chart_debug::ChartOverride {
+                show_grid: Some(false),
+                show_legend: Some(true),
+                ..Default::default()
+            },
+        );
+        draki_runtime::chart_debug::set_chart_override(
+            "page:Home#5".into(),
+            draki_runtime::chart_debug::ChartOverride {
+                show_grid: Some(true),
+                smooth: Some(false),
+                animate: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let global_only = effective_chart_program(&base, None);
+        assert!(!global_only.show_grid);
+        assert!(global_only.show_legend);
+        assert!(global_only.smooth);
+        assert!(global_only.animate);
+
+        // Per-chart override wins over global override on conflicting fields.
+        let specific = effective_chart_program(&base, Some("page:Home#5"));
+        assert!(specific.show_grid);
+        assert!(specific.show_legend);
+        assert!(!specific.smooth);
+        assert!(!specific.animate);
+    }
+
+    #[test]
+    fn build_live_chart_snapshot_computes_stats_and_hex_colors() {
+        let prog = sample_program();
+        let light = build_live_chart_snapshot("page:Home#5", &prog, false);
+        assert_eq!(light.chart_id, "page:Home#5");
+        assert_eq!(light.chart_type, "line");
+        assert_eq!(light.labels, vec!["Mon", "Tue", "Wed"]);
+        assert_eq!(light.series.len(), 2);
+
+        let rev = &light.series[0];
+        assert_eq!(rev.label, "Revenue");
+        assert_eq!(rev.color, "#38bdf8");
+        assert!((rev.min - 10.0).abs() < 1e-5);
+        assert!((rev.max - 30.0).abs() < 1e-5);
+        assert!((rev.avg - 20.0).abs() < 1e-5);
+        assert!((rev.sum - 60.0).abs() < 1e-5);
+
+        let empty = &light.series[1];
+        assert_eq!(empty.color, "#f43f5e80");
+        assert_eq!((empty.min, empty.max, empty.avg, empty.sum), (0.0, 0.0, 0.0, 0.0));
+
+        let dark = build_live_chart_snapshot("page:Home#5", &prog, true);
+        assert_eq!(dark.series[0].color, "#7dd3fc");
+    }
+
+    #[test]
+    fn chart_entrance_and_debug_wrapper_respect_anim_debug_and_report_live_snapshot() {
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+
+        let t0 = iced::time::Instant::now();
+        let mut state = DrakiChartState::default();
+
+        // 0.5x time scale halves entrance progression rate.
+        draki_runtime::anim_debug::set_anim_time_scale(0.5);
+        assert!(tick_entrance(true, &mut state, t0));
+        assert!(tick_entrance(true, &mut state, t0 + Duration::from_millis(650)));
+        assert!((state.elapsed - 0.325).abs() < 1e-4);
+        let mid_progress = entrance_progress(true, &state);
+        assert!((mid_progress - 0.875).abs() < 1e-3);
+
+        // Pause freezes elapsed progress.
+        draki_runtime::anim_debug::set_anim_paused(true);
+        assert!(!tick_entrance(true, &mut state, t0 + Duration::from_millis(1650)));
+        assert!((state.elapsed - 0.325).abs() < 1e-4);
+
+        // Scrub deterministically overrides progress.
+        draki_runtime::anim_debug::set_anim_scrub_secs(Some(0.0));
+        assert!((entrance_progress(true, &state) - 0.0).abs() < 1e-5);
+        draki_runtime::anim_debug::set_anim_scrub_secs(Some(0.65));
+        assert!((entrance_progress(true, &state) - 1.0).abs() < 1e-5);
+
+        // Clear scrub, unpause, replay resets elapsed to 0.
+        draki_runtime::anim_debug::set_anim_scrub_secs(None);
+        draki_runtime::anim_debug::set_anim_paused(false);
+        draki_runtime::anim_debug::set_anim_time_scale(1.0);
+        draki_runtime::anim_debug::trigger_anim_replay();
+        assert!(tick_entrance(true, &mut state, t0 + Duration::from_millis(2000)));
+        assert!((state.elapsed - 0.0).abs() < 1e-5);
+        assert!(!tick_entrance(true, &mut state, t0 + Duration::from_millis(2700)));
+        assert!((entrance_progress(true, &state) - 1.0).abs() < 1e-5);
+
+        // DrakiDebugChartProgram reports live snapshot on RedrawRequested.
+        let debug_prog = DrakiDebugChartProgram::new("page:Dash#3", sample_program());
+        let mut dbg_state = DrakiChartState::default();
+        let ev = iced::widget::canvas::Event::Window(iced::window::Event::RedrawRequested(t0));
+        let action: Option<iced::widget::canvas::Action<()>> =
+            iced::widget::canvas::Program::update(
+                &debug_prog,
+                &mut dbg_state,
+                &ev,
+                iced::Rectangle::with_size(iced::Size::new(300.0, 200.0)),
+                iced::mouse::Cursor::Unavailable,
+            );
+        assert!(action.is_some());
+        let live = draki_runtime::chart_debug::live_charts();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].chart_id, "page:Dash#3");
+        assert_eq!(live[0].series[0].sum, 60.0);
     }
 }

@@ -97,6 +97,41 @@ fn bind_with_fallback(preferred_port: u16, hub: Arc<DevToolsHub>) -> io::Result<
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::{Mutex, MutexGuard};
+
+    static GLOBAL_RUNTIME_DEBUG_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes tests mutating global `draki_runtime::{anim_debug, chart_debug}` state
+    /// and resets both registries on lock acquisition and drop.
+    pub(crate) struct RuntimeDebugGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl RuntimeDebugGuard {
+        pub(crate) fn lock() -> Self {
+            let lock = GLOBAL_RUNTIME_DEBUG_LOCK
+                .lock()
+                .expect("runtime debug test lock poisoned");
+            reset_all();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for RuntimeDebugGuard {
+        fn drop(&mut self) {
+            reset_all();
+        }
+    }
+
+    fn reset_all() {
+        draki_runtime::anim_debug::reset_anim_debug();
+        draki_runtime::chart_debug::clear_chart_override(None);
+        draki_runtime::chart_debug::clear_live_charts();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

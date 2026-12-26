@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use draki_runtime::anim_debug;
@@ -133,9 +133,22 @@ impl DevToolsHub {
         })
     }
 
+    fn read_state(&self) -> RwLockReadGuard<'_, HubState> {
+        self.state.read().expect("devtools hub state lock poisoned")
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, HubState> {
+        self.state.write().expect("devtools hub state lock poisoned")
+    }
+
+    fn lock_subscribers(&self) -> MutexGuard<'_, Vec<Subscriber>> {
+        self.subscribers
+            .lock()
+            .expect("devtools hub subscribers lock poisoned")
+    }
+
     pub fn engine(&self) -> String {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        state.engine.clone()
+        self.read_state().engine.clone()
     }
 
     pub fn update_router(
@@ -147,7 +160,7 @@ impl DevToolsHub {
     ) {
         let next = RouterSnapshot::from_router(router, matched_route, active_layouts, active_slots);
         let changed = {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.write_state();
             if state.router == next {
                 false
             } else {
@@ -163,7 +176,7 @@ impl DevToolsHub {
     pub fn update_theme(&self, mode: ThemeMode, pref: ThemePreference) {
         let next = ThemeSnapshot::from_runtime(mode, pref);
         let changed = {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.write_state();
             if state.theme == next {
                 false
             } else {
@@ -183,7 +196,7 @@ impl DevToolsHub {
         slots_debug: String,
     ) {
         let changed = {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.write_state();
             if state.page_state_debug == page_debug
                 && state.layouts_state_debug == layouts_debug
                 && state.slots_state_debug == slots_debug
@@ -214,7 +227,7 @@ impl DevToolsHub {
             .unwrap_or_default()
             .as_millis() as u64;
         {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.write_state();
             let seq = state.next_action_seq;
             state.next_action_seq = state.next_action_seq.saturating_add(1);
             if state.actions.len() >= MAX_ACTION_LOG_ENTRIES {
@@ -243,7 +256,7 @@ impl DevToolsHub {
             DevToolsCommand::RouterPush { url } => {
                 let loc = Location::parse(url);
                 let normalized = loc.to_url();
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.write_state();
                 if state.router.history.is_empty() {
                     state.router.history.push(normalized);
                     state.router.cursor = 0;
@@ -259,7 +272,7 @@ impl DevToolsHub {
             DevToolsCommand::RouterReplace { url } => {
                 let loc = Location::parse(url);
                 let normalized = loc.to_url();
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.write_state();
                 if state.router.history.is_empty() {
                     state.router.history.push(normalized);
                     state.router.cursor = 0;
@@ -270,7 +283,7 @@ impl DevToolsHub {
                 state.router.apply_location(&loc);
             }
             DevToolsCommand::RouterBack => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.write_state();
                 if state.router.cursor > 0 {
                     state.router.cursor -= 1;
                     let target = state.router.history[state.router.cursor].clone();
@@ -278,7 +291,7 @@ impl DevToolsHub {
                 }
             }
             DevToolsCommand::RouterForward => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.write_state();
                 if state.router.cursor + 1 < state.router.history.len() {
                     state.router.cursor += 1;
                     let target = state.router.history[state.router.cursor].clone();
@@ -286,7 +299,7 @@ impl DevToolsHub {
                 }
             }
             DevToolsCommand::RouterJump { index } => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.write_state();
                 if *index < state.router.history.len() {
                     state.router.cursor = *index;
                     let target = state.router.history[*index].clone();
@@ -294,7 +307,7 @@ impl DevToolsHub {
                 }
             }
             DevToolsCommand::ThemeSet { mode } => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.write_state();
                 match mode.trim().to_ascii_lowercase().as_str() {
                     "light" => {
                         state.theme.mode = "light".to_string();
@@ -320,7 +333,7 @@ impl DevToolsHub {
                 }
             }
             DevToolsCommand::SetStyleOverride { node_id, patch } => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.write_state();
                 let entry = state.style_overrides.entry(node_id.clone()).or_default();
                 entry.merge_from(patch.clone());
                 if entry.is_empty() {
@@ -328,7 +341,7 @@ impl DevToolsHub {
                 }
             }
             DevToolsCommand::ClearStyleOverride { node_id } => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.write_state();
                 match node_id {
                     Some(id) => {
                         state.style_overrides.remove(id);
@@ -339,19 +352,16 @@ impl DevToolsHub {
                 }
             }
             DevToolsCommand::SelectElement { node_id } => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-                state.selected_node = node_id.clone();
+                self.write_state().selected_node = node_id.clone();
             }
             DevToolsCommand::HoverElement { node_id } => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-                state.hovered_node = node_id.clone();
+                self.write_state().hovered_node = node_id.clone();
             }
             DevToolsCommand::ToggleLayoutExplain { enabled } => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-                state.layout_explain = *enabled;
+                self.write_state().layout_explain = *enabled;
             }
             DevToolsCommand::ClearLogs => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.write_state();
                 state.actions.clear();
                 state.total_actions = 0;
                 state.total_duration_us = 0;
@@ -391,48 +401,79 @@ impl DevToolsHub {
     }
 
     pub fn style_override(&self, node_id: &str) -> Option<StyleOverride> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        state.style_overrides.get(node_id).cloned()
+        self.read_state().style_overrides.get(node_id).cloned()
     }
 
     pub fn is_highlighted(&self, node_id: &str) -> bool {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let state = self.read_state();
         state.selected_node.as_deref() == Some(node_id)
             || state.hovered_node.as_deref() == Some(node_id)
     }
 
     pub fn selected_node(&self) -> Option<String> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        state.selected_node.clone()
+        self.read_state().selected_node.clone()
     }
 
     pub fn hovered_node(&self) -> Option<String> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        state.hovered_node.clone()
+        self.read_state().hovered_node.clone()
     }
 
     pub fn layout_explain(&self) -> bool {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        state.layout_explain
+        self.read_state().layout_explain
     }
 
     pub fn snapshot(&self) -> DevToolsSnapshot {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        // Clone hub fields under a narrow read lock before reading global runtime registries.
+        let (
+            engine,
+            app_title,
+            manifest,
+            router,
+            theme,
+            page_state_debug,
+            layouts_state_debug,
+            slots_state_debug,
+            actions,
+            perf,
+            style_overrides,
+            selected_node,
+            hovered_node,
+            layout_explain,
+        ) = {
+            let state = self.read_state();
+            (
+                state.engine.clone(),
+                state.app_title.clone(),
+                state.manifest.clone(),
+                state.router.clone(),
+                state.theme.clone(),
+                state.page_state_debug.clone(),
+                state.layouts_state_debug.clone(),
+                state.slots_state_debug.clone(),
+                state.actions.iter().cloned().collect(),
+                state.perf_summary(),
+                state.style_overrides.clone(),
+                state.selected_node.clone(),
+                state.hovered_node.clone(),
+                state.layout_explain,
+            )
+        };
+
         DevToolsSnapshot {
-            engine: state.engine.clone(),
-            app_title: state.app_title.clone(),
-            manifest: state.manifest.clone(),
-            router: state.router.clone(),
-            theme: state.theme.clone(),
-            page_state_debug: state.page_state_debug.clone(),
-            layouts_state_debug: state.layouts_state_debug.clone(),
-            slots_state_debug: state.slots_state_debug.clone(),
-            actions: state.actions.iter().cloned().collect(),
-            perf: state.perf_summary(),
-            style_overrides: state.style_overrides.clone(),
-            selected_node: state.selected_node.clone(),
-            hovered_node: state.hovered_node.clone(),
-            layout_explain: state.layout_explain,
+            engine,
+            app_title,
+            manifest,
+            router,
+            theme,
+            page_state_debug,
+            layouts_state_debug,
+            slots_state_debug,
+            actions,
+            perf,
+            style_overrides,
+            selected_node,
+            hovered_node,
+            layout_explain,
             anim_debug: anim_debug::anim_debug_snapshot(),
             live_charts: chart_debug::live_charts(),
             chart_overrides: chart_debug::all_chart_overrides(),
@@ -440,38 +481,33 @@ impl DevToolsHub {
     }
 
     pub fn recent_actions(&self, limit: usize) -> Vec<ActionLogEntry> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let state = self.read_state();
         let skip = state.actions.len().saturating_sub(limit);
         state.actions.iter().skip(skip).cloned().collect()
     }
 
     pub fn manifest(&self) -> serde_json::Value {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        state.manifest.clone()
+        self.read_state().manifest.clone()
     }
 
     pub(crate) fn subscribe(&self) -> (u64, flume::Receiver<()>) {
         // Capacity 1 coalesces rapid bursts so subscribers always pull the latest snapshot.
         let (tx, rx) = flume::bounded(1);
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
-        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        subs.push(Subscriber { id, tx });
+        self.lock_subscribers().push(Subscriber { id, tx });
         (id, rx)
     }
 
     pub(crate) fn unsubscribe(&self, id: u64) {
-        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|sub| sub.id != id);
+        self.lock_subscribers().retain(|sub| sub.id != id);
     }
 
     pub(crate) fn close_subscribers(&self) {
-        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        subs.clear();
+        self.lock_subscribers().clear();
     }
 
     fn notify_subscribers(&self) {
-        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|sub| match sub.tx.try_send(()) {
+        self.lock_subscribers().retain(|sub| match sub.tx.try_send(()) {
             Ok(()) | Err(flume::TrySendError::Full(())) => true,
             Err(flume::TrySendError::Disconnected(())) => false,
         });
@@ -573,6 +609,7 @@ mod tests {
 
     #[test]
     fn hub_applies_chart_and_anim_commands_and_notifies_subscribers() {
+        let _debug_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::new("gpui", "Studio", "{}");
         let (sub_id, rx) = hub.subscribe();
 
@@ -588,14 +625,19 @@ mod tests {
             snap.chart_overrides.get("hub-test-chart").and_then(|c| c.smooth),
             Some(false)
         );
-        assert!(rx.try_recv().is_ok());
+        assert_eq!(rx.try_recv(), Ok(()));
 
         let snap = hub.apply_command(DevToolsCommand::ChartClearOverride {
             chart_id: Some("hub-test-chart".into()),
         });
         assert!(!snap.chart_overrides.contains_key("hub-test-chart"));
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        let snap = hub.apply_command(DevToolsCommand::AnimSetPaused { paused: true });
+        assert!(snap.anim_debug.paused);
+        assert_eq!(rx.try_recv(), Ok(()));
 
         hub.unsubscribe(sub_id);
-        assert!(rx.try_recv().is_ok() || rx.is_disconnected());
+        assert_eq!(rx.try_recv(), Err(flume::TryRecvError::Disconnected));
     }
 }

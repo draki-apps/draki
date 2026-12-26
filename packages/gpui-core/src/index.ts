@@ -59,12 +59,16 @@ export function gpui(options: GpuiTargetOptions): DrakiTarget {
     emitAppRouter(tree: AppIrTree, ctx: EmitContext): GeneratedFile[] {
       const absOutDir = resolve(ctx.projectDir, options.outDir);
       const fileName = options.fileName ?? "mod.rs";
+      const devtools = options.devtools ?? ctx.devtools ?? false;
       const raw = generateGpuiAppRs(tree, absOutDir, {
         defaultTheme: options.defaultTheme ?? "dark",
+        window: options.window,
         windowWidth: options.windowWidth,
         windowHeight: options.windowHeight,
         transparentTitlebar: options.transparentTitlebar,
         blurredBackground: options.blurredBackground,
+        devtools,
+        projectDir: options.projectDir ?? ctx.projectDir,
       });
       const content = shouldFormat ? formatRustCode(raw) : raw;
 

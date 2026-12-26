@@ -159,11 +159,16 @@ export function emitParallelSlotCode(
     if (unit.hasState) fnParams.push(`    state: &'a ${unit.stateModName}::${unit.stateType},`);
     if (paramsType) fnParams.push(`    params: ${paramsType}<'a>,`);
     fnParams.push("    router: &'a Router,", "    theme_mode: ThemeContext,", "    anim: AnimClock,");
+    if (col.devtools) {
+      fnParams.push("    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,");
+    }
 
     col.viewFns.push(
       [
         "#[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
-        "#[allow(clippy::unnecessary_cast)]",
+        col.devtools
+          ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]"
+          : "#[allow(clippy::unnecessary_cast)]",
         `fn ${page.viewFnName}<'a>(`,
         ...fnParams,
         `) -> iced::Element<'a, RouteEvent<${msgType}>> {`,
@@ -183,6 +188,7 @@ export function emitParallelSlotCode(
       callArgs.push(`${paramsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`);
     }
     callArgs.push("router", "theme_mode", "anim");
+    if (col.devtools) callArgs.push("devtools_hub");
 
     let pat: string;
     let animPat: string;
@@ -256,9 +262,12 @@ export function emitParallelSlotCode(
     "}",
   ].join("\n");
 
+  const renderFnSig = col.devtools
+    ? `fn ${renderFnName}<'a>(slot: &'a ${enumName}, router: &'a Router, theme_mode: ThemeContext, anim: AnimClock, devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub) -> iced::Element<'a, AppMessage> {`
+    : `fn ${renderFnName}<'a>(slot: &'a ${enumName}, router: &'a Router, theme_mode: ThemeContext, anim: AnimClock) -> iced::Element<'a, AppMessage> {`;
   const renderFnDef = [
     "#[allow(unused_variables)]",
-    `fn ${renderFnName}<'a>(slot: &'a ${enumName}, router: &'a Router, theme_mode: ThemeContext, anim: AnimClock) -> iced::Element<'a, AppMessage> {`,
+    renderFnSig,
     "    match slot {",
     ...viewArms,
     "    }",

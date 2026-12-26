@@ -3,6 +3,8 @@ import { applyGpuiStyles } from "../style_emit.ts";
 import { emitAppMessageExpr, emitGpuiClickClosure } from "./actions.ts";
 import {
   allocElementIdExpr,
+  emitDevToolsDivExpr,
+  wrapDevToolsStyleExpr,
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
@@ -25,7 +27,7 @@ export function emitGpuiGlass(
   const hasExplicitBg = Boolean(node.props.bg || node.props.gradient);
   const hasExplicitBorder = Boolean(node.props.border_color || node.props.border_width);
 
-  let base = "gpui::div().flex().flex_col()";
+  let base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col()`;
   if (!hasExplicitBg) {
     const bgExpr =
       variant === "capsule"
@@ -53,7 +55,7 @@ export function emitGpuiSurface(
   emitNode: NodeEmitter,
 ): string {
   const variant = readString(node.props, "variant", "GpuiSurface") ?? "canvas";
-  let base = "gpui::div().flex().flex_col()";
+  let base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col()`;
   if (!node.props.bg && !node.props.gradient) {
     const bgExpr =
       variant === "elevated"
@@ -75,7 +77,7 @@ export function emitGpuiSidebar(
 ): string {
   const side = readString(node.props, "side", "GpuiSidebar") ?? "left";
   const borderMethod = side === "right" ? ".border_l(gpui::px(1.0_f32))" : ".border_r(gpui::px(1.0_f32))";
-  let base = "gpui::div().flex().flex_col().h_full()";
+  let base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().h_full()`;
   if (!node.props.bg) {
     base +=
       ".bg(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(24, 25, 31, 0.78_f32) } else { draki_gpui_core::rgba_f32(246, 247, 250, 0.80_f32) })";
@@ -99,7 +101,7 @@ export function emitGpuiTabBar(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let base = "gpui::div().flex().flex_row().items_center()";
+  let base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_row().items_center()`;
   base += appendGpuiChildren(node.children, "GpuiTabBar", ctx, emitNode);
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "row" })}.into_any_element()`;
 }
@@ -110,7 +112,7 @@ export function emitGpuiTab(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("tab", undefined, ctx);
+  const idExpr = allocElementIdExpr("tab", undefined, ctx, node.debug?.id);
   const disabledVal = node.props.disabled;
   const disabledExpr = disabledVal ? emitBoolExpr(disabledVal, ctx, "disabled") : undefined;
 
@@ -157,7 +159,7 @@ export function emitGpuiResizable(
     return `.child(gpui_component::resizable_panel().child(${inner}))`;
   });
 
-  const base = `gpui::div().flex().flex_col().size_full().child(${groupFn}${panels.join("")})`;
+  const base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().size_full().child(${groupFn}${panels.join("")})`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
 }
 
@@ -168,7 +170,7 @@ export function emitGpuiButton(
   emitNode: NodeEmitter,
 ): string {
   const explicitId = readString(node.props, "id", "GpuiButton");
-  const idExpr = allocElementIdExpr("gbtn", explicitId, ctx);
+  const idExpr = allocElementIdExpr("gbtn", explicitId, ctx, node.debug?.id);
   const variant = readString(node.props, "variant", "GpuiButton");
   const disabledVal = node.props.disabled;
   const disabledExpr = disabledVal ? emitBoolExpr(disabledVal, ctx, "disabled") : undefined;
@@ -200,7 +202,7 @@ export function emitGpuiButton(
       const msgExpr = emitAppMessageExpr(node.props.on_press, "GpuiButton", "onClick", ctx);
       btn += `.on_click(${emitGpuiClickClosure(msgExpr)})`;
     }
-    return `${btn}.into_any_element()`;
+    return `${wrapDevToolsStyleExpr(btn, node, ctx)}.into_any_element()`;
   }
 
   let base = `gpui::div().id(${idExpr}).flex().flex_row().items_center().justify_center()`;
@@ -239,7 +241,7 @@ export function emitGpuiBadge(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let base = "gpui::div().flex().flex_row().items_center().justify_center()";
+  let base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_row().items_center().justify_center()`;
   if (!node.props.radius) base += ".rounded_full()";
   if (node.children.some((c) => c.kind === "node")) {
     base += appendGpuiChildren(node.children, "GpuiBadge", ctx, emitNode);

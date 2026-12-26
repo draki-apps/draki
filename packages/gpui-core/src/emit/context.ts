@@ -46,6 +46,8 @@ export interface EmitViewContext {
   mode: ViewMode;
   svgPool?: Map<string, string>;
   imagePool?: Map<string, string>;
+  motionCurves?: Map<string, string>;
+  motionTracks?: Map<string, string>;
   hoistPool?: ViewHoistPool;
   autoMessages?: AutoMessageCollector;
   idCounter?: ViewIdCounter;
@@ -53,17 +55,60 @@ export interface EmitViewContext {
   loopIndexVars?: string[];
   loopItemOwned?: boolean;
   loopItemLocalBorrow?: boolean;
+  /** Whether DevTools debug IDs and live style override hooks are emitted into views. */
+  devtools?: boolean;
 }
 
 export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;
+
+/** Formats a Draki debug node ID into a loop-safe `Into<gpui::ElementId>` expression. */
+export function emitDebugElementIdExpr(nodeId: string, ctx: EmitViewContext): string {
+  const indices = ctx.loopIndexVars ?? [];
+  if (indices.length === 0) {
+    return `gpui::SharedString::from(${JSON.stringify(nodeId)})`;
+  }
+  if (indices.length === 1) {
+    return `(${JSON.stringify(nodeId)}, ${indices[0]!})`;
+  }
+  const fmt = `${nodeId}[${indices.map(() => "{}").join(",")}]`;
+  return `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${indices.join(", ")}))`;
+}
+
+/** Emits a `gpui::div()` with a unique debug `ElementId` attached when `ctx.devtools` is enabled. */
+export function emitDevToolsDivExpr(node: IrNode, ctx: EmitViewContext): string {
+  if (ctx.devtools && node.debug?.id) {
+    return `gpui::div().id(${emitDebugElementIdExpr(node.debug.id, ctx)})`;
+  }
+  return "gpui::div()";
+}
+
+/** Wraps a GPUI `Styled` element expression with `apply_devtools_style` when `ctx.devtools` is enabled. */
+export function wrapDevToolsStyleExpr(
+  expr: string,
+  node: IrNode,
+  ctx: EmitViewContext,
+): string {
+  if (ctx.devtools && node.debug?.id) {
+    return `draki_gpui_core::devtools::apply_devtools_style(${expr}, ${JSON.stringify(node.debug.id)}, devtools_hub)`;
+  }
+  return expr;
+}
 
 /** Allocates a Rust expression implementing `Into<gpui::ElementId>` that is unique across siblings and `<For>` iterations. */
 export function allocElementIdExpr(
   prefix: string,
   explicitId: string | undefined,
   ctx: EmitViewContext,
+  debugNodeId?: string,
 ): string {
-  const base = explicitId ?? (ctx.idCounter ? ctx.idCounter.next(prefix) : `draki_${prefix}`);
+  const useDebugId = !explicitId && Boolean(ctx.devtools && debugNodeId);
+  const base =
+    explicitId ??
+    (useDebugId
+      ? debugNodeId!
+      : ctx.idCounter
+        ? ctx.idCounter.next(prefix)
+        : `draki_${prefix}`);
   const indices = ctx.loopIndexVars ?? [];
   if (indices.length === 0) {
     return JSON.stringify(base);
@@ -71,7 +116,9 @@ export function allocElementIdExpr(
   if (indices.length === 1) {
     return `(${JSON.stringify(base)}, ${indices[0]!})`;
   }
-  const fmt = `${base}_${indices.map(() => "{}").join("_")}`;
+  const fmt = useDebugId
+    ? `${base}[${indices.map(() => "{}").join(",")}]`
+    : `${base}_${indices.map(() => "{}").join("_")}`;
   return `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${indices.join(", ")}))`;
 }
 

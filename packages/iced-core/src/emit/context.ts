@@ -43,6 +43,8 @@ export interface EmitViewContext {
   loopItemOwned?: boolean;
   /** True when loop `item` borrows a function-local hoisted Vec (`let __draki_cN`) so text widgets must clone it. */
   loopItemLocalBorrow?: boolean;
+  /** Enable embedded DevTools element wrappers and live chart instrumentation. */
+  devtools?: boolean;
 }
 
 export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;

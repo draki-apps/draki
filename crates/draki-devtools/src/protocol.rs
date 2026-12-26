@@ -359,4 +359,77 @@ mod tests {
             serde_json::from_str(r#"{"type":"anim_set_scrub","secs":1.25}"#).expect("parse scrub");
         assert_eq!(scrub, DevToolsCommand::AnimSetScrub { secs: Some(1.25) });
     }
+
+    #[test]
+    fn style_override_merge_clears_clamps_and_rejects_non_finite() {
+        let mut ov = StyleOverride::default();
+        assert!(ov.is_empty());
+
+        ov.merge_from(StyleOverride {
+            bg: Some(" #112233 ".into()),
+            color: Some("#ffffff".into()),
+            border_color: Some("#38bdf8".into()),
+            border_width: Some(2.0),
+            padding: Some(8.0),
+            radius: Some(6.0),
+            opacity: Some(0.75),
+            hidden: Some(true),
+        });
+        assert!(!ov.is_empty());
+        assert_eq!(ov.bg.as_deref(), Some("#112233"));
+        assert_eq!(ov.opacity, Some(0.75));
+        assert_eq!(ov.hidden, Some(true));
+
+        // Non-finite numeric inputs are ignored (existing values preserved).
+        ov.merge_from(StyleOverride {
+            border_width: Some(f32::NAN),
+            padding: Some(f32::INFINITY),
+            radius: Some(f32::NEG_INFINITY),
+            opacity: Some(f32::NAN),
+            ..Default::default()
+        });
+        assert_eq!(ov.border_width, Some(2.0));
+        assert_eq!(ov.padding, Some(8.0));
+        assert_eq!(ov.radius, Some(6.0));
+        assert_eq!(ov.opacity, Some(0.75));
+
+        // Negative geometry clamps to 0.0; opacity clamps to [0.0, 1.0].
+        ov.merge_from(StyleOverride {
+            border_width: Some(-3.0),
+            padding: Some(-10.0),
+            radius: Some(-1.0),
+            opacity: Some(2.5),
+            ..Default::default()
+        });
+        assert_eq!(ov.border_width, Some(0.0));
+        assert_eq!(ov.padding, Some(0.0));
+        assert_eq!(ov.radius, Some(0.0));
+        assert_eq!(ov.opacity, Some(1.0));
+
+        ov.merge_from(StyleOverride {
+            opacity: Some(-0.5),
+            ..Default::default()
+        });
+        assert_eq!(ov.opacity, Some(0.0));
+
+        // Empty / whitespace strings clear color fields.
+        ov.merge_from(StyleOverride {
+            bg: Some("".into()),
+            color: Some("   ".into()),
+            border_color: Some("\t".into()),
+            ..Default::default()
+        });
+        assert_eq!(ov.bg, None);
+        assert_eq!(ov.color, None);
+        assert_eq!(ov.border_color, None);
+        assert!(!ov.is_empty());
+
+        // Zeroing out remaining options yields an empty override again.
+        ov.border_width = None;
+        ov.padding = None;
+        ov.radius = None;
+        ov.opacity = None;
+        ov.hidden = None;
+        assert!(ov.is_empty());
+    }
 }

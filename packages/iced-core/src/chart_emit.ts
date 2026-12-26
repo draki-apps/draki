@@ -72,7 +72,12 @@ export function emitChart(node: IrNode, ctx: EmitViewContext): string {
 
   const program = `draki_iced_core::chart::DrakiChartProgram { kind: ${emitChartKind(spec.chart_type)}, labels: ${labelsRust}, series: vec![${seriesExprs.join(", ")}], smooth: ${Boolean(spec.smooth)}, show_grid: ${Boolean(spec.show_grid)}, show_axes: ${Boolean(spec.show_axes)}, show_legend: ${Boolean(spec.show_legend)}, show_tooltip: ${Boolean(spec.show_tooltip)}, animate: ${Boolean(spec.animate)}, donut_ratio: ${formatFloat(spec.donut_ratio ?? 0.62)}, bar_radius: ${formatFloat(spec.bar_radius ?? 4)} }`;
 
-  let expr = `iced::widget::canvas(${program})`;
+  const chartProgramExpr =
+    ctx.devtools && node.debug?.id
+      ? `draki_iced_core::chart::DrakiDebugChartProgram::new(${escapeRustString(node.debug.id)}, ${program})`
+      : program;
+
+  let expr = `iced::widget::canvas(${chartProgramExpr})`;
   const width = readLength(node.props, "width", "Chart");
   expr += `.width(${width ? emitLength(width) : "iced::Length::Fill"})`;
   const height = readLength(node.props, "height", "Chart");

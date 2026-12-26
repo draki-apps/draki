@@ -1,4 +1,4 @@
-import type { IrNode, IrValue, RouteSegment } from "@draki/core";
+import type { DevToolsRouteEntry, IrNode, IrValue, RouteSegment } from "@draki/core";
 import type { TreeAnimAnalysis } from "../emit.ts";
 
 function irValueHasLocalAction(val: IrValue): boolean {
@@ -121,6 +121,9 @@ export interface EmittedSlotMeta {
 
 export interface RouterEmitCollector {
   outDir: string;
+  devtools: boolean;
+  devtoolsRoutes?: Map<string, DevToolsRouteEntry>;
+  devtoolsRouteMetaArms: string[];
   modDecls: string[];
   paramsStructs: string[];
   routeVariants: string[];

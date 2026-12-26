@@ -3,8 +3,8 @@
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use base64::Engine as _;
-use sha1::{Digest, Sha1};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -26,13 +26,15 @@ pub enum WsFrame {
     Close(Vec<u8>),
 }
 
-/// Computes the RFC 6455 `Sec-WebSocket-Accept` header value for a client `Sec-WebSocket-Key`.
+/// Computes the RFC 6455 §1.3 `Sec-WebSocket-Accept` header value for a client `Sec-WebSocket-Key`.
+///
+/// RFC 6455 §1.3 mandates SHA-1 strictly for the WebSocket upgrade handshake token.
 pub fn compute_accept_key(sec_websocket_key: &str) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(sec_websocket_key.trim().as_bytes());
-    hasher.update(WS_GUID.as_bytes());
-    let digest = hasher.finalize();
-    base64::engine::general_purpose::STANDARD.encode(digest)
+    let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(sec_websocket_key.trim().as_bytes());
+    ctx.update(WS_GUID.as_bytes());
+    let digest = ctx.finish();
+    base64::engine::general_purpose::STANDARD.encode(digest.as_ref())
 }
 
 /// Writes the HTTP `101 Switching Protocols` WebSocket handshake response.
@@ -49,21 +51,27 @@ pub fn write_handshake_response(writer: &mut impl Write, sec_websocket_key: &str
     writer.flush()
 }
 
+enum FragmentKind {
+    Text,
+    Binary,
+}
+
+struct FragmentBuffer {
+    kind: FragmentKind,
+    data: Vec<u8>,
+}
+
 /// Reads the next WebSocket frame.
 ///
 /// Returns `Ok(None)` when the read times out on a frame boundary so callers can poll `shutdown`.
 pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<Option<WsFrame>> {
-    let mut text_buf: Option<Vec<u8>> = None;
-    let mut binary_buf: Option<Vec<u8>> = None;
+    let mut fragment: Option<FragmentBuffer> = None;
 
     loop {
         let first_byte = match read_first_byte(reader)? {
             Some(b) => b,
             None => {
-                if text_buf.is_none() && binary_buf.is_none() {
-                    return Ok(None);
-                }
-                if shutdown.load(Ordering::Acquire) {
+                if fragment.is_none() || shutdown.load(Ordering::Acquire) {
                     return Ok(None);
                 }
                 continue;
@@ -78,7 +86,6 @@ pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<O
         let len_code = second[0] & 0x7F;
 
         let payload_len: usize = match len_code {
-            0..=125 => len_code as usize,
             126 => {
                 let mut ext = [0u8; 2];
                 read_exact_retry(reader, &mut ext, shutdown)?;
@@ -92,7 +99,7 @@ pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<O
                     io::Error::new(io::ErrorKind::InvalidData, "websocket frame length overflow")
                 })?
             }
-            _ => unreachable!(),
+            len => len as usize,
         };
 
         if payload_len > MAX_FRAME_BYTES {
@@ -125,54 +132,66 @@ pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<O
             OPCODE_PONG => return Ok(Some(WsFrame::Pong(payload))),
             OPCODE_CLOSE => return Ok(Some(WsFrame::Close(payload))),
             OPCODE_TEXT => {
+                if fragment.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected text frame during fragmented message",
+                    ));
+                }
                 if fin {
                     let text = String::from_utf8(payload).map_err(|e| {
                         io::Error::new(io::ErrorKind::InvalidData, format!("invalid utf8: {e}"))
                     })?;
                     return Ok(Some(WsFrame::Text(text)));
                 }
-                text_buf = Some(payload);
+                fragment = Some(FragmentBuffer {
+                    kind: FragmentKind::Text,
+                    data: payload,
+                });
             }
             OPCODE_BINARY => {
+                if fragment.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected binary frame during fragmented message",
+                    ));
+                }
                 if fin {
                     return Ok(Some(WsFrame::Binary(payload)));
                 }
-                binary_buf = Some(payload);
+                fragment = Some(FragmentBuffer {
+                    kind: FragmentKind::Binary,
+                    data: payload,
+                });
             }
             OPCODE_CONTINUATION => {
-                if let Some(buf) = text_buf.as_mut() {
-                    if buf.len() + payload.len() > MAX_FRAME_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "fragmented websocket message exceeds maximum size",
-                        ));
-                    }
-                    buf.extend_from_slice(&payload);
-                    if fin {
-                        let full = text_buf.take().unwrap_or_default();
-                        let text = String::from_utf8(full).map_err(|e| {
-                            io::Error::new(io::ErrorKind::InvalidData, format!("invalid utf8: {e}"))
-                        })?;
-                        return Ok(Some(WsFrame::Text(text)));
-                    }
-                } else if let Some(buf) = binary_buf.as_mut() {
-                    if buf.len() + payload.len() > MAX_FRAME_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "fragmented websocket message exceeds maximum size",
-                        ));
-                    }
-                    buf.extend_from_slice(&payload);
-                    if fin {
-                        return Ok(Some(WsFrame::Binary(
-                            binary_buf.take().unwrap_or_default(),
-                        )));
-                    }
-                } else {
+                let Some(buf) = fragment.as_mut() else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unexpected continuation frame",
                     ));
+                };
+                if buf.data.len() + payload.len() > MAX_FRAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "fragmented websocket message exceeds maximum size",
+                    ));
+                }
+                buf.data.extend_from_slice(&payload);
+                if fin {
+                    let finished = fragment.take().expect("fragment buffer just mutated");
+                    return match finished.kind {
+                        FragmentKind::Text => {
+                            let text = String::from_utf8(finished.data).map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("invalid utf8: {e}"),
+                                )
+                            })?;
+                            Ok(Some(WsFrame::Text(text)))
+                        }
+                        FragmentKind::Binary => Ok(Some(WsFrame::Binary(finished.data))),
+                    };
                 }
             }
             other => {
@@ -252,16 +271,21 @@ fn write_server_frame(writer: &mut impl Write, opcode: u8, payload: &[u8]) -> io
 
 fn read_first_byte(reader: &mut impl Read) -> io::Result<Option<u8>> {
     let mut byte = [0u8; 1];
-    match reader.read(&mut byte) {
-        Ok(0) => Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "websocket stream closed",
-        )),
-        Ok(_) => Ok(Some(byte[0])),
-        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-            Ok(None)
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "websocket stream closed",
+                ));
+            }
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Ok(None);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -364,5 +388,26 @@ mod tests {
             read_frame(&mut cursor, &shutdown).expect("read close"),
             Some(WsFrame::Close(1000u16.to_be_bytes().to_vec()))
         );
+    }
+
+    #[test]
+    fn rfc6455_section_5_7_masked_hello_vector_decodes_cleanly() {
+        let shutdown = AtomicBool::new(false);
+        // RFC 6455 §5.7: A single-frame masked text message containing "Hello".
+        let raw = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+        let mut cursor = Cursor::new(raw);
+        assert_eq!(
+            read_frame(&mut cursor, &shutdown).expect("decode rfc vector"),
+            Some(WsFrame::Text("Hello".into()))
+        );
+    }
+
+    #[test]
+    fn orphan_continuation_frame_is_rejected_as_invalid_data() {
+        let shutdown = AtomicBool::new(false);
+        let orphan = encode_client_frame(OPCODE_CONTINUATION, b"orphan", [1, 2, 3, 4]);
+        let mut cursor = Cursor::new(orphan);
+        let err = read_frame(&mut cursor, &shutdown).expect_err("orphan continuation should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

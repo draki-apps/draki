@@ -8,7 +8,7 @@ import {
   type RustContractSpec,
 } from "@draki/core";
 import { emitContractRustModule } from "../src/contract_emit.ts";
-import { formatRustCode, generateAppRouterRs } from "../src/index.ts";
+import { formatRustCode, generateAppRouterRs, iced } from "../src/index.ts";
 
 function emitSinglePageApp(
   doc: IrDocument,
@@ -2276,4 +2276,303 @@ describe("@draki/iced-core codegen", () => {
     assert.match(statelessCode, /PluginOpenerOpenUrl/);
     assert.match(statelessCode, /EmitPluginEvent\(draki_runtime::PluginEvent\)/);
   });
+
+  test("default devtools: false emits zero DevTools overhead while supporting RouterMessage::Jump and AnimClock::effective", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Container",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Chart",
+              props: {
+                chart_spec: {
+                  kind: "chart_spec",
+                  chart_type: "line",
+                  labels: ["Jan", "Feb"],
+                  series: [
+                    {
+                      label: "Sales",
+                      color: { r: 56, g: 189, b: 248 },
+                      values: [10, 25],
+                    },
+                  ],
+                  smooth: true,
+                  show_grid: true,
+                  show_axes: true,
+                  show_legend: true,
+                  show_tooltip: true,
+                  animate: true,
+                },
+              },
+              children: [],
+            },
+          },
+        ],
+      },
+    };
+
+    const code = emitSinglePageApp(doc);
+    // Unconditional runtime upgrades
+    assert.match(code, /RouterMessage::Jump\(index\) => self\.router\.jump_to\(index\)/);
+    assert.match(code, /AnimClock::effective\(elapsed,\s*dark_t\)/);
+    assert.match(code, /draki_runtime::anim_debug::is_anim_paused\(\)/);
+
+    // Zero DevTools overhead when disabled
+    assert.doesNotMatch(code, /DRAKI_DEVTOOLS_MANIFEST_JSON/);
+    assert.doesNotMatch(code, /IcedDevTools/);
+    assert.doesNotMatch(code, /DevToolsPoll/);
+    assert.doesNotMatch(code, /DrakiDebugChartProgram/);
+    assert.doesNotMatch(code, /wrap_element/);
+    assert.doesNotMatch(code, /maybe_explain/);
+  });
+
+  test("devtools: true emits manifest, IcedDevTools bridge, DrakiDebugChartProgram, wrap_element, maybe_explain, and DevToolsPoll across layouts and slots", () => {
+    const linearCurve = Array.from({ length: 65 }, (_, i) => i / 64);
+    const makeTree = (): AppIrTree => ({
+      appDir: "/tmp/demo/app",
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "/tmp/demo/app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: ["inspector"],
+          parallelSlotIndices: [0],
+          ir: {
+            version: 1,
+            kind: "layout",
+            source: "/tmp/demo/app/layout.tsx",
+            window_title: [{ kind: "text", value: "DevTools Studio" }],
+            root: {
+              tag: "Row",
+              props: {},
+              children: [
+                { kind: "node", node: { tag: "Slot", props: { name: { kind: "string", value: "children" } }, children: [] } },
+                { kind: "node", node: { tag: "Slot", props: { name: { kind: "string", value: "inspector" } }, children: [] } },
+              ],
+            },
+          },
+        },
+      ],
+      parallelSlots: [
+        {
+          name: "inspector",
+          fieldName: "inspector",
+          pascalId: "Inspector",
+          ownerLayoutIndex: 0,
+          pages: [
+            {
+              segments: [],
+              tsxPath: "/tmp/demo/app/@inspector/page.tsx",
+              variantName: "Home",
+              moduleName: "slot_inspector_home",
+              appMsgVariant: "SlotInspectorHome",
+              viewFnName: "view_slot_inspector_home",
+              params: [],
+              ir: {
+                version: 1,
+                kind: "page",
+                source: "/tmp/demo/app/@inspector/page.tsx",
+                root: {
+                  tag: "Text",
+                  props: {},
+                  children: [{ kind: "text", value: "Inspector" }],
+                },
+              },
+            },
+          ],
+          fallback: {
+            tsxPath: "/tmp/demo/app/@inspector/default.tsx",
+            moduleName: "slot_inspector_default",
+            appMsgVariant: "SlotInspectorDefault",
+            viewFnName: "view_slot_inspector_default",
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "/tmp/demo/app/@inspector/default.tsx",
+              root: {
+                tag: "Text",
+                props: {},
+                children: [{ kind: "text", value: "Fallback" }],
+              },
+            },
+          },
+        },
+      ],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/tmp/demo/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "/tmp/demo/app/page.tsx",
+            local_states: [
+              { id: "visible", kind: "bool", initial: true },
+              { id: "items", kind: "string_list", initial: ["Alpha", "Beta"] },
+            ],
+            root: {
+              tag: "Column",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Show",
+                    props: { when: { kind: "state", path: ["visible"], source: "ui" } },
+                    children: [
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Motion",
+                          props: {
+                            motion: {
+                              kind: "motion",
+                              initial: { x: 0, y: 12, scale: 0.95 },
+                              animate: { x: 0, y: 0, scale: 1 },
+                              duration: 0.4,
+                              delay: 0,
+                              repeat: 0,
+                              repeat_type: "loop",
+                              curve: linearCurve,
+                            },
+                          },
+                          children: [
+                            {
+                              kind: "node",
+                              node: {
+                                tag: "Chart",
+                                props: {
+                                  chart_spec: {
+                                    kind: "chart_spec",
+                                    chart_type: "bar",
+                                    labels: ["Q1", "Q2"],
+                                    series: [
+                                      {
+                                        label: "ARR",
+                                        color: { r: 99, g: 102, b: 241 },
+                                        values: [120, 180],
+                                      },
+                                    ],
+                                    smooth: false,
+                                    show_grid: true,
+                                    show_axes: true,
+                                    show_legend: true,
+                                    show_tooltip: true,
+                                    animate: true,
+                                  },
+                                },
+                                children: [],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  kind: "node",
+                  node: {
+                    tag: "For",
+                    props: { each: { kind: "state", path: ["items"], source: "ui" } },
+                    children: [
+                      {
+                        kind: "node",
+                        node: {
+                          tag: "Text",
+                          props: {},
+                          children: [{ kind: "loop_item", var_name: "item", path: [] }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+
+    const code = formatRustCode(
+      generateAppRouterRs(makeTree(), "/tmp/demo/src/generated", "dark", {
+        devtools: true,
+        projectDir: "/tmp/demo",
+      }),
+    );
+
+    assert.match(code, /const DRAKI_DEVTOOLS_MANIFEST_JSON: &str =/);
+    assert.match(code, /devtools: draki_iced_core::devtools::IcedDevTools/);
+    assert.match(code, /draki_iced_core::devtools::IcedDevTools::new\(\s*&initial_title,\s*DRAKI_DEVTOOLS_MANIFEST_JSON,?\s*\)/);
+    assert.match(code, /AppMessage::DevToolsPoll/);
+    assert.match(code, /self\.devtools\.poll_subscription\(\|\| AppMessage::DevToolsPoll\)/);
+    assert.match(code, /draki_runtime::anim_debug::anim_scrub_secs\(\)\.is_some\(\)/);
+    assert.match(code, /self\.devtools\.hub\(\)\.drain_commands\(\)/);
+    assert.match(code, /draki_iced_core::devtools::map_command\(cmd\)/);
+    assert.match(code, /self\.devtools\.hub\(\)\.record_action\(/);
+    assert.match(code, /self\.sync_devtools\(\)/);
+    assert.match(code, /draki_iced_core::devtools::maybe_explain\(root_el,\s*devtools_hub\)/);
+    assert.match(code, /draki_iced_core::chart::DrakiDebugChartProgram::new\(\s*"page:Home#3"/);
+    assert.match(code, /draki_iced_core::devtools::wrap_element\(/);
+    assert.match(code, /devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub/);
+
+    // Verify Slot / Show / For structural wrappers are NOT passed to wrap_element.
+    assert.doesNotMatch(code, /wrap_element\(\s*iced::Element::from\(children\)/);
+    assert.doesNotMatch(code, /wrap_element\(\s*iced::Element::from\(inspector\)/);
+    assert.doesNotMatch(code, /wrap_element\([^)]*"page:Home#1"/); // Show node
+    assert.doesNotMatch(code, /wrap_element\([^)]*"page:Home#4"/); // For node
+
+    // Verify manifest JSON embedded in constant is valid and reflects engine/routes/charts/motions.
+    const manifestMatch = code.match(/const DRAKI_DEVTOOLS_MANIFEST_JSON: &str =\s*("[\s\S]*?");/);
+    assert.ok(manifestMatch, "DRAKI_DEVTOOLS_MANIFEST_JSON string literal must exist");
+    const manifest = JSON.parse(JSON.parse(manifestMatch[1]!)) as {
+      version: number;
+      engine: string;
+      routes: Array<{ pattern: string; layoutIds: string[]; slots: string[] }>;
+      motions: Array<{ nodeId: string }>;
+      charts: Array<{ nodeId: string; chartType: string }>;
+    };
+    assert.equal(manifest.version, 1);
+    assert.equal(manifest.engine, "iced");
+    assert.equal(manifest.routes[0]?.pattern, "/");
+    assert.deepEqual(manifest.routes[0]?.layoutIds, ["Root"]);
+    assert.deepEqual(manifest.routes[0]?.slots, ["inspector"]);
+    assert.equal(manifest.motions[0]?.nodeId, "page:Home#2");
+    assert.equal(manifest.charts[0]?.nodeId, "page:Home#3");
+    assert.equal(manifest.charts[0]?.chartType, "bar");
+
+    // Verify `iced()` target respects both `ctx.devtools` and `options.devtools`.
+    const viaCtx = iced({ outDir: "./src/generated", format: false }).emitAppRouter(makeTree(), {
+      projectDir: "/tmp/demo",
+      devtools: true,
+    });
+    assert.match(String(viaCtx[0]!.content), /DRAKI_DEVTOOLS_MANIFEST_JSON/);
+
+    const viaOptOverride = iced({
+      outDir: "./src/generated",
+      format: false,
+      devtools: false,
+    }).emitAppRouter(makeTree(), {
+      projectDir: "/tmp/demo",
+      devtools: true,
+    });
+    assert.doesNotMatch(String(viaOptOverride[0]!.content), /DRAKI_DEVTOOLS_MANIFEST_JSON/);
+  });
+
 });

@@ -10,10 +10,10 @@ import {
   collectReferencedImageAssets,
 } from "./emit.ts";
 import { formatRustCode } from "./format.ts";
-import { generateAppRouterRs } from "./router_emit.ts";
+import { generateAppRouterRs, type GenerateAppRouterOptions } from "./router_emit.ts";
 
 export { emitNode } from "./emit.ts";
-export { generateAppRouterRs } from "./router_emit.ts";
+export { generateAppRouterRs, type GenerateAppRouterOptions } from "./router_emit.ts";
 export { formatRustCode } from "./format.ts";
 export {
   Float,
@@ -33,6 +33,8 @@ export interface IcedTargetOptions {
   defaultTheme?: "light" | "dark" | "system";
   /** Run `rustfmt --edition 2024` on generated output when available (default: true). */
   format?: boolean;
+  /** Emit Draki DevTools instrumentation and manifest JSON (default: false). */
+  devtools?: boolean;
 }
 
 export function iced(options: IcedTargetOptions): DrakiTarget {
@@ -44,7 +46,12 @@ export function iced(options: IcedTargetOptions): DrakiTarget {
     emitAppRouter(tree: AppIrTree, ctx: EmitContext): GeneratedFile[] {
       const absOutDir = resolve(ctx.projectDir, options.outDir);
       const fileName = options.fileName ?? "mod.rs";
-      const raw = generateAppRouterRs(tree, absOutDir, options.defaultTheme ?? "dark");
+      const devtools = options.devtools ?? ctx.devtools ?? false;
+      const raw = generateAppRouterRs(tree, absOutDir, {
+        defaultTheme: options.defaultTheme ?? "dark",
+        devtools,
+        projectDir: ctx.projectDir,
+      });
       const content = shouldFormat ? formatRustCode(raw) : raw;
 
       const allRoots = [

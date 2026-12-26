@@ -1,0 +1,830 @@
+//! GPUI DevTools bridge: live HTTP/WebSocket session, in-memory hub for the native GPUI
+//! inspector, O(1) TSX node metadata lookup, live style overrides, and command mapping.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use draki_devtools::{DevToolsCommand, DevToolsHub, DevToolsSession, parse_hex_rgba};
+use draki_runtime::{Location, RouterMessage, ThemeMessage};
+use gpui::{Div, ElementId, GlobalElementId, Stateful, Styled, px};
+
+use crate::color::{rgb_u8, rgba_f32};
+
+/// Highlight border color (`#38bdf8` sky-400) applied when a node is selected or hovered in DevTools.
+const HIGHLIGHT_BORDER_RGB: (u8, u8, u8) = (56, 189, 248);
+/// Highlight border width in logical pixels.
+const HIGHLIGHT_BORDER_WIDTH: f32 = 2.0;
+/// Translucent layout-explain outline alpha (`rgba(56, 189, 248, 0.35)`).
+const LAYOUT_EXPLAIN_ALPHA: f32 = 0.35;
+
+/// Static TSX/IR debug metadata for an emitted GPUI element, indexed by its deterministic node ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeDebugMeta {
+    pub id: String,
+    pub scope: String,
+    pub tag: String,
+    pub component_stack: Vec<String>,
+    pub source_file: Option<String>,
+    pub source_abs_file: Option<String>,
+    pub source_line: Option<u32>,
+    pub source_col: Option<u32>,
+    pub class_name: Option<String>,
+}
+
+impl NodeDebugMeta {
+    /// Formats the TSX source location as `file:line` or `file:line:col` when available.
+    pub fn source_display(&self) -> Option<String> {
+        let file = self.source_file.as_deref()?;
+        match (self.source_line, self.source_col) {
+            (Some(line), Some(col)) => Some(format!("{file}:{line}:{col}")),
+            (Some(line), None) => Some(format!("{file}:{line}")),
+            (None, _) => Some(file.to_string()),
+        }
+    }
+
+    /// Returns a clickable `file://` URL pointing to the absolute (or relative) TSX file.
+    pub fn source_href(&self) -> Option<String> {
+        let path = self
+            .source_abs_file
+            .as_deref()
+            .or(self.source_file.as_deref())?;
+        match self.source_line {
+            Some(line) => Some(format!("file://{path}:{line}")),
+            None => Some(format!("file://{path}")),
+        }
+    }
+
+    /// Formats the component breadcrumb stack (e.g. `Page > GlassSidebar > KitButton`).
+    pub fn component_stack_display(&self) -> String {
+        if self.component_stack.is_empty() {
+            format!("{} > <{}>", self.scope, self.tag)
+        } else {
+            self.component_stack.join(" > ")
+        }
+    }
+}
+
+/// Registered route entry parsed from the embedded DevTools manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestRouteInfo {
+    pub variant: String,
+    pub pattern: String,
+    pub params: Vec<String>,
+    pub source: String,
+}
+
+impl ManifestRouteInfo {
+    /// Converts a route pattern (e.g. `/docs/[slug]`) into a concrete navigable URL (`/docs/default`).
+    pub fn navigable_url(&self) -> String {
+        if self.pattern == "/" || !self.pattern.contains('[') {
+            return self.pattern.clone();
+        }
+        let segments: Vec<&str> = self
+            .pattern
+            .trim_matches('/')
+            .split('/')
+            .map(|seg| {
+                if seg.starts_with('[') && seg.ends_with(']') {
+                    "default"
+                } else {
+                    seg
+                }
+            })
+            .collect();
+        format!("/{}", segments.join("/"))
+    }
+}
+
+struct ActiveDevToolsSlot {
+    hub: Arc<DevToolsHub>,
+    node_index: Arc<HashMap<String, NodeDebugMeta>>,
+}
+
+static ACTIVE_DEVTOOLS: OnceLock<RwLock<Option<ActiveDevToolsSlot>>> = OnceLock::new();
+
+fn active_slot() -> &'static RwLock<Option<ActiveDevToolsSlot>> {
+    ACTIVE_DEVTOOLS.get_or_init(|| RwLock::new(None))
+}
+
+/// Registers an active [`DevToolsHub`] in the process-wide slot used by the native GPUI Inspector.
+pub fn register_active_hub(hub: Arc<DevToolsHub>) {
+    let node_index = Arc::new(parse_node_debug_index(&hub.manifest()));
+    register_active_hub_with_index(hub, node_index);
+}
+
+fn register_active_hub_with_index(
+    hub: Arc<DevToolsHub>,
+    node_index: Arc<HashMap<String, NodeDebugMeta>>,
+) {
+    let mut guard = active_slot()
+        .write()
+        .expect("ACTIVE_DEVTOOLS lock poisoned");
+    *guard = Some(ActiveDevToolsSlot { hub, node_index });
+}
+
+/// Clears the globally registered active [`DevToolsHub`].
+pub fn clear_active_hub() {
+    if let Some(slot) = ACTIVE_DEVTOOLS.get() {
+        let mut guard = slot.write().expect("ACTIVE_DEVTOOLS lock poisoned");
+        *guard = None;
+    }
+}
+
+/// Returns the currently registered [`DevToolsHub`], if any GPUI DevTools instance is active.
+pub fn active_hub() -> Option<Arc<DevToolsHub>> {
+    let slot = ACTIVE_DEVTOOLS.get()?;
+    let guard = slot.read().expect("ACTIVE_DEVTOOLS lock poisoned");
+    guard.as_ref().map(|entry| Arc::clone(&entry.hub))
+}
+
+/// Returns the O(1) [`NodeDebugMeta`] lookup table for the active DevTools manifest.
+pub fn active_node_index() -> Option<Arc<HashMap<String, NodeDebugMeta>>> {
+    let slot = ACTIVE_DEVTOOLS.get()?;
+    let guard = slot.read().expect("ACTIVE_DEVTOOLS lock poisoned");
+    guard.as_ref().map(|entry| Arc::clone(&entry.node_index))
+}
+
+/// Recursively parses the `elements` tree of a Draki DevTools manifest JSON into an O(1) map
+/// indexed by `node.id` (e.g. `"page:Home#0"`).
+pub fn parse_node_debug_index(manifest: &serde_json::Value) -> HashMap<String, NodeDebugMeta> {
+    let mut out = HashMap::new();
+    if let Some(elements) = manifest.get("elements").and_then(|v| v.as_array()) {
+        for el in elements {
+            collect_node_meta(el, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_node_meta(node: &serde_json::Value, out: &mut HashMap<String, NodeDebugMeta>) {
+    if let Some(id) = node.get("id").and_then(|v| v.as_str()) {
+        let scope = node
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let tag = node
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Element")
+            .to_string();
+        let component_stack = node
+            .get("componentStack")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let source = node.get("source");
+        let source_file = source
+            .and_then(|s| s.get("file"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let source_abs_file = source
+            .and_then(|s| s.get("absFile"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let source_line = source
+            .and_then(|s| s.get("line"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+        let source_col = source
+            .and_then(|s| s.get("col"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+        let class_name = node
+            .get("className")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        out.insert(
+            id.to_string(),
+            NodeDebugMeta {
+                id: id.to_string(),
+                scope,
+                tag,
+                component_stack,
+                source_file,
+                source_abs_file,
+                source_line,
+                source_col,
+                class_name,
+            },
+        );
+    }
+
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for child in children {
+            collect_node_meta(child, out);
+        }
+    }
+}
+
+/// Extracts registered route definitions from a DevTools manifest JSON.
+pub fn extract_manifest_routes(manifest: &serde_json::Value) -> Vec<ManifestRouteInfo> {
+    let Some(routes) = manifest.get("routes").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    routes
+        .iter()
+        .filter_map(|entry| {
+            let pattern = entry.get("pattern")?.as_str()?.to_string();
+            let variant = entry
+                .get("variant")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&pattern)
+                .to_string();
+            let source = entry
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let params = entry
+                .get("params")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ManifestRouteInfo {
+                variant,
+                pattern,
+                params,
+                source,
+            })
+        })
+        .collect()
+}
+
+/// Strips loop-disambiguation suffixes (`[0]`, `[0,1]`, `-0`, `_0_1`) after a Draki node ID
+/// (`<scope>#<digits>`) so iterated elements resolve back to their manifest metadata entry.
+pub fn normalize_debug_node_id(candidate: &str) -> &str {
+    let without_brackets = candidate.split('[').next().unwrap_or(candidate);
+    if let Some(hash_idx) = without_brackets.find('#') {
+        let after_hash = &without_brackets[hash_idx + 1..];
+        let digits_len = after_hash
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len > 0 {
+            let end = hash_idx + 1 + digits_len;
+            let tail = &without_brackets[end..];
+            if tail.is_empty()
+                || tail.starts_with('-')
+                || tail.starts_with('_')
+                || tail.starts_with('[')
+            {
+                return &without_brackets[..end];
+            }
+        }
+    }
+    without_brackets
+}
+
+fn lookup_element_id<'a>(
+    element_id: &ElementId,
+    index: &'a HashMap<String, NodeDebugMeta>,
+) -> Option<&'a NodeDebugMeta> {
+    match element_id {
+        ElementId::Name(name) | ElementId::NamedInteger(name, _) => {
+            let raw = name.as_ref();
+            index
+                .get(raw)
+                .or_else(|| index.get(normalize_debug_node_id(raw)))
+        }
+        ElementId::NamedChild(parent, child_name) => {
+            let child_raw = child_name.as_ref();
+            index
+                .get(child_raw)
+                .or_else(|| index.get(normalize_debug_node_id(child_raw)))
+                .or_else(|| lookup_element_id(parent, index))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves the innermost Draki [`NodeDebugMeta`] along a GPUI [`GlobalElementId`] ancestor path.
+pub fn resolve_node_meta_from_global_id<'a>(
+    global_id: &GlobalElementId,
+    index: &'a HashMap<String, NodeDebugMeta>,
+) -> Option<&'a NodeDebugMeta> {
+    for element_id in global_id.iter().rev() {
+        if let Some(meta) = lookup_element_id(element_id, index) {
+            return Some(meta);
+        }
+    }
+    None
+}
+
+/// Resolves the innermost Draki [`NodeDebugMeta`] from a dot-separated formatted `GlobalElementId`
+/// string (e.g. `"view-1.layout:Root#0.page:Home#5-2"`).
+pub fn resolve_node_meta_from_id_path<'a>(
+    global_id_path: &str,
+    index: &'a HashMap<String, NodeDebugMeta>,
+) -> Option<&'a NodeDebugMeta> {
+    for segment in global_id_path.rsplit('.') {
+        if let Some(meta) = index
+            .get(segment)
+            .or_else(|| index.get(normalize_debug_node_id(segment)))
+        {
+            return Some(meta);
+        }
+    }
+    None
+}
+
+/// GPUI application DevTools controller owning an optional live HTTP+WebSocket [`DevToolsSession`]
+/// and always keeping an in-memory [`DevToolsHub`] registered for the native GPUI Inspector.
+pub struct GpuiDevTools {
+    session: Option<DevToolsSession>,
+    active_hub: Arc<DevToolsHub>,
+    node_index: Arc<HashMap<String, NodeDebugMeta>>,
+}
+
+impl GpuiDevTools {
+    /// Initializes GPUI DevTools. Starts the embedded HTTP+WebSocket server only when
+    /// `DRAKI_DEVTOOLS` or `DRAKI_DEVTOOLS_PORT` is set, while always populating the in-memory
+    /// hub and global inspector registry.
+    pub fn new(app_title: &str, manifest_json: &str) -> Self {
+        let session = DevToolsSession::start_from_env("gpui", app_title, manifest_json);
+        let active_hub = match &session {
+            Some(sess) => Arc::clone(sess.hub()),
+            None => DevToolsHub::new("gpui", app_title, manifest_json),
+        };
+        let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
+        register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
+        Self {
+            session,
+            active_hub,
+            node_index,
+        }
+    }
+
+    /// Initializes GPUI DevTools with an explicit HTTP+WebSocket server bound to `port`
+    /// (`0` selects an ephemeral port).
+    pub fn start_on_port(port: u16, app_title: &str, manifest_json: &str) -> io::Result<Self> {
+        let session = DevToolsSession::start_on_port(port, "gpui", app_title, manifest_json)?;
+        let active_hub = Arc::clone(session.hub());
+        let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
+        register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
+        Ok(Self {
+            session: Some(session),
+            active_hub,
+            node_index,
+        })
+    }
+
+    /// Returns the shared [`DevToolsHub`] used by both Web DevTools and the native GPUI Inspector.
+    #[inline]
+    pub fn hub(&self) -> &Arc<DevToolsHub> {
+        &self.active_hub
+    }
+
+    /// Returns the running HTTP+WebSocket [`DevToolsSession`] if Web DevTools is active.
+    #[inline]
+    pub fn session(&self) -> Option<&DevToolsSession> {
+        self.session.as_ref()
+    }
+
+    /// Returns the local HTTP URL of the embedded Web DevTools server, if started.
+    pub fn url(&self) -> Option<String> {
+        self.session.as_ref().map(DevToolsSession::url)
+    }
+
+    /// Looks up static TSX debug metadata by Draki node ID in O(1).
+    pub fn node_meta(&self, node_id: &str) -> Option<&NodeDebugMeta> {
+        self.node_index
+            .get(node_id)
+            .or_else(|| self.node_index.get(normalize_debug_node_id(node_id)))
+    }
+
+    /// Returns the full O(1) node debug metadata map.
+    #[inline]
+    pub fn node_index(&self) -> &Arc<HashMap<String, NodeDebugMeta>> {
+        &self.node_index
+    }
+}
+
+impl Drop for GpuiDevTools {
+    fn drop(&mut self) {
+        if let Some(slot) = ACTIVE_DEVTOOLS.get() {
+            let mut guard = slot.write().expect("ACTIVE_DEVTOOLS lock poisoned");
+            if guard
+                .as_ref()
+                .is_some_and(|entry| Arc::ptr_eq(&entry.hub, &self.active_hub))
+            {
+                *guard = None;
+            }
+        }
+    }
+}
+
+/// Applies live DevTools style overrides, selection/hover highlight ring, and layout-explain
+/// outline to any GPUI [`Styled`] element (`Div`, `Stateful<Div>`, `Img`, `Svg`, `Button`, etc.).
+pub fn apply_devtools_style<E: Styled>(mut el: E, node_id: &str, hub: &DevToolsHub) -> E {
+    if let Some(ov) = hub.style_override(node_id) {
+        if let Some(hex) = ov.bg.as_deref()
+            && let Some((r, g, b, a)) = parse_hex_rgba(hex)
+        {
+            el = el.bg(rgba_f32(r, g, b, a));
+        }
+        if let Some(hex) = ov.color.as_deref()
+            && let Some((r, g, b, a)) = parse_hex_rgba(hex)
+        {
+            el = el.text_color(rgba_f32(r, g, b, a));
+        }
+        if let Some(hex) = ov.border_color.as_deref()
+            && let Some((r, g, b, a)) = parse_hex_rgba(hex)
+        {
+            el = el.border_color(rgba_f32(r, g, b, a));
+            if ov.border_width.is_none() && el.style().border_widths.top.is_none() {
+                el = el.border(px(1.0));
+            }
+        }
+        if let Some(w) = ov.border_width {
+            el = el.border(px(w));
+        }
+        if let Some(p) = ov.padding {
+            el = el.p(px(p));
+        }
+        if let Some(r) = ov.radius {
+            el = el.rounded(px(r));
+        }
+        if let Some(op) = ov.opacity {
+            el = el.opacity(op.clamp(0.0, 1.0));
+        }
+        if ov.hidden == Some(true) {
+            el = el.invisible();
+        }
+    }
+
+    if hub.is_highlighted(node_id) {
+        let (r, g, b) = HIGHLIGHT_BORDER_RGB;
+        el = el
+            .border(px(HIGHLIGHT_BORDER_WIDTH))
+            .border_color(rgb_u8(r, g, b));
+    } else if hub.layout_explain() {
+        let (r, g, b) = HIGHLIGHT_BORDER_RGB;
+        el = el
+            .border(px(1.0))
+            .border_color(rgba_f32(r, g, b, LAYOUT_EXPLAIN_ALPHA));
+    }
+
+    el
+}
+
+/// Applies DevTools style overrides and highlight borders directly to a plain GPUI [`Div`].
+#[inline]
+pub fn apply_node_devtools_style(div: Div, node_id: &str, hub: &DevToolsHub) -> Div {
+    apply_devtools_style(div, node_id, hub)
+}
+
+/// Applies DevTools style overrides and highlight borders directly to a [`Stateful<Div>`].
+#[inline]
+pub fn apply_stateful_devtools_style(
+    div: Stateful<Div>,
+    node_id: &str,
+    hub: &DevToolsHub,
+) -> Stateful<Div> {
+    apply_devtools_style(div, node_id, hub)
+}
+
+/// Translated action dispatched by a generated GPUI `App` in response to a [`DevToolsCommand`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuiDevToolsAction {
+    Router(RouterMessage),
+    Theme(ThemeMessage),
+    Refresh,
+}
+
+/// Maps a wire [`DevToolsCommand`] into a GPUI runtime action.
+pub fn map_command(cmd: DevToolsCommand) -> GpuiDevToolsAction {
+    match cmd {
+        DevToolsCommand::RouterPush { url } => {
+            GpuiDevToolsAction::Router(RouterMessage::Push(Location::parse(&url)))
+        }
+        DevToolsCommand::RouterReplace { url } => {
+            GpuiDevToolsAction::Router(RouterMessage::Replace(Location::parse(&url)))
+        }
+        DevToolsCommand::RouterBack => GpuiDevToolsAction::Router(RouterMessage::Back),
+        DevToolsCommand::RouterForward => GpuiDevToolsAction::Router(RouterMessage::Forward),
+        DevToolsCommand::RouterJump { index } => {
+            GpuiDevToolsAction::Router(RouterMessage::Jump(index))
+        }
+        DevToolsCommand::ThemeSet { mode } => match mode.trim().to_ascii_lowercase().as_str() {
+            "light" => GpuiDevToolsAction::Theme(ThemeMessage::SetLight),
+            "dark" => GpuiDevToolsAction::Theme(ThemeMessage::SetDark),
+            "system" => GpuiDevToolsAction::Theme(ThemeMessage::SetSystem),
+            "toggle" => GpuiDevToolsAction::Theme(ThemeMessage::Toggle),
+            _ => GpuiDevToolsAction::Refresh,
+        },
+        DevToolsCommand::SetStyleOverride { .. }
+        | DevToolsCommand::ClearStyleOverride { .. }
+        | DevToolsCommand::SelectElement { .. }
+        | DevToolsCommand::HoverElement { .. }
+        | DevToolsCommand::ToggleLayoutExplain { .. }
+        | DevToolsCommand::ClearLogs
+        | DevToolsCommand::AnimSetPaused { .. }
+        | DevToolsCommand::AnimSetTimeScale { .. }
+        | DevToolsCommand::AnimSetScrub { .. }
+        | DevToolsCommand::AnimReplay
+        | DevToolsCommand::AnimReset
+        | DevToolsCommand::ChartSetOverride { .. }
+        | DevToolsCommand::ChartClearOverride { .. } => GpuiDevToolsAction::Refresh,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use draki_devtools::StyleOverride;
+    use gpui::{AbsoluteLength, DefiniteLength, InteractiveElement as _, Rgba, Visibility, div};
+
+    static GLOBAL_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ActiveHubGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl ActiveHubGuard {
+        fn acquire() -> Self {
+            let guard = GLOBAL_SLOT_LOCK
+                .lock()
+                .expect("GLOBAL_SLOT_LOCK mutex poisoned");
+            clear_active_hub();
+            Self(guard)
+        }
+    }
+
+    impl Drop for ActiveHubGuard {
+        fn drop(&mut self) {
+            clear_active_hub();
+        }
+    }
+
+    fn assert_rgba_eq(actual: Rgba, r: u8, g: u8, b: u8, a: f32) {
+        assert!((actual.r - f32::from(r) / 255.0).abs() < 0.01);
+        assert!((actual.g - f32::from(g) / 255.0).abs() < 0.01);
+        assert!((actual.b - f32::from(b) / 255.0).abs() < 0.01);
+        assert!((actual.a - a).abs() < 0.01);
+    }
+
+    const SAMPLE_MANIFEST: &str = r#"{
+        "version": 1,
+        "engine": "gpui",
+        "routes": [
+            { "variant": "Home", "pattern": "/", "params": [], "source": "app/page.tsx", "layoutIds": ["Root"], "slots": [] },
+            { "variant": "DocsSlug", "pattern": "/docs/[slug]", "params": ["slug"], "source": "app/docs/[slug]/page.tsx", "layoutIds": ["Root"], "slots": [] }
+        ],
+        "elements": [
+            {
+                "id": "page:Home#0",
+                "scope": "page:Home",
+                "tag": "Container",
+                "componentStack": ["HomePage"],
+                "source": { "file": "app/page.tsx", "absFile": "/repo/app/page.tsx", "line": 10, "col": 4 },
+                "className": "w-full h-full p-6",
+                "children": [
+                    {
+                        "id": "page:Home#1",
+                        "scope": "page:Home",
+                        "tag": "Button",
+                        "componentStack": ["HomePage", "GlassSidebar", "KitButton"],
+                        "source": { "file": "app/page.tsx", "line": 22, "col": 8 },
+                        "className": "px-4 py-2 rounded-lg bg-blue-600",
+                        "children": []
+                    }
+                ]
+            }
+        ]
+    }"#;
+
+    #[test]
+    fn parses_manifest_node_index_and_resolves_nested_and_loop_ids() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(SAMPLE_MANIFEST).expect("valid sample manifest");
+        let index = parse_node_debug_index(&manifest);
+        assert_eq!(index.len(), 2);
+
+        let root = index.get("page:Home#0").expect("root meta");
+        assert_eq!(root.tag, "Container");
+        assert_eq!(root.source_display().as_deref(), Some("app/page.tsx:10:4"));
+        assert_eq!(
+            root.source_href().as_deref(),
+            Some("file:///repo/app/page.tsx:10")
+        );
+
+        let btn = index.get("page:Home#1").expect("btn meta");
+        assert_eq!(
+            btn.component_stack_display(),
+            "HomePage > GlassSidebar > KitButton"
+        );
+        assert_eq!(
+            btn.class_name.as_deref(),
+            Some("px-4 py-2 rounded-lg bg-blue-600")
+        );
+
+        // Loop suffixes normalize back to canonical node IDs.
+        assert_eq!(normalize_debug_node_id("page:Home#1[0]"), "page:Home#1");
+        assert_eq!(normalize_debug_node_id("page:Home#1[2,3]"), "page:Home#1");
+        assert_eq!(normalize_debug_node_id("page:Home#1-4"), "page:Home#1");
+        assert_eq!(normalize_debug_node_id("page:Home#1_0_1"), "page:Home#1");
+
+        // Dot-separated GPUI GlobalElementId path resolves innermost matching Draki node.
+        let resolved =
+            resolve_node_meta_from_id_path("view-1.page:Home#0.page:Home#1-3.internal-label", &index)
+                .expect("resolved inner button");
+        assert_eq!(resolved.id, "page:Home#1");
+
+        // Falls back to ancestor when leaf is not a Draki node.
+        let fallback = resolve_node_meta_from_id_path("view-1.page:Home#0.anonymous", &index)
+            .expect("resolved ancestor container");
+        assert_eq!(fallback.id, "page:Home#0");
+
+        // Routes extraction + navigable URL substitution for dynamic params.
+        let routes = extract_manifest_routes(&manifest);
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].navigable_url(), "/");
+        assert_eq!(routes[1].navigable_url(), "/docs/default");
+    }
+
+    #[test]
+    fn gpui_devtools_starts_on_ephemeral_port_and_registers_active_hub() {
+        let _guard = ActiveHubGuard::acquire();
+        assert!(active_hub().is_none());
+
+        let dt = GpuiDevTools::start_on_port(0, "GPUI Studio", SAMPLE_MANIFEST)
+            .expect("start devtools session");
+        assert!(dt.session().is_some());
+        assert!(dt.url().is_some_and(|u| u.starts_with("http://127.0.0.1:")));
+        assert_eq!(dt.hub().snapshot().engine, "gpui");
+        assert_eq!(
+            dt.node_meta("page:Home#1").map(|m| m.tag.as_str()),
+            Some("Button")
+        );
+        assert_eq!(
+            dt.node_meta("page:Home#1[7]").map(|m| m.tag.as_str()),
+            Some("Button")
+        );
+
+        let global_hub = active_hub().expect("active hub registered");
+        assert!(Arc::ptr_eq(&global_hub, dt.hub()));
+        let global_index = active_node_index().expect("active node index registered");
+        assert!(global_index.contains_key("page:Home#0"));
+
+        // Dropping the owning GpuiDevTools clears ACTIVE_DEVTOOLS when it is still the active hub.
+        drop(global_hub);
+        drop(dt);
+        assert!(active_hub().is_none());
+        assert!(active_node_index().is_none());
+
+        // Dropping a superseded GpuiDevTools leaves the newer registered hub intact.
+        let dt_old = GpuiDevTools::start_on_port(0, "Old Studio", SAMPLE_MANIFEST)
+            .expect("start old devtools session");
+        let standalone = DevToolsHub::new("gpui", "Standalone", SAMPLE_MANIFEST);
+        register_active_hub(Arc::clone(&standalone));
+        drop(dt_old);
+        assert!(Arc::ptr_eq(&active_hub().expect("standalone hub"), &standalone));
+        assert_eq!(
+            active_node_index()
+                .expect("standalone index")
+                .get("page:Home#0")
+                .map(|m| m.tag.as_str()),
+            Some("Container")
+        );
+    }
+
+    #[test]
+    fn map_command_translates_router_theme_and_refresh_commands() {
+        assert_eq!(
+            map_command(DevToolsCommand::RouterPush {
+                url: "/docs/intro?tab=api#top".into()
+            }),
+            GpuiDevToolsAction::Router(RouterMessage::Push(Location::parse(
+                "/docs/intro?tab=api#top"
+            )))
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RouterReplace {
+                url: "/settings".into()
+            }),
+            GpuiDevToolsAction::Router(RouterMessage::Replace(Location::parse("/settings")))
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RouterBack),
+            GpuiDevToolsAction::Router(RouterMessage::Back)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RouterForward),
+            GpuiDevToolsAction::Router(RouterMessage::Forward)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::RouterJump { index: 3 }),
+            GpuiDevToolsAction::Router(RouterMessage::Jump(3))
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "Light".into()
+            }),
+            GpuiDevToolsAction::Theme(ThemeMessage::SetLight)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "dark".into()
+            }),
+            GpuiDevToolsAction::Theme(ThemeMessage::SetDark)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "system".into()
+            }),
+            GpuiDevToolsAction::Theme(ThemeMessage::SetSystem)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "toggle".into()
+            }),
+            GpuiDevToolsAction::Theme(ThemeMessage::Toggle)
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ThemeSet {
+                mode: "unknown".into()
+            }),
+            GpuiDevToolsAction::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::AnimReplay),
+            GpuiDevToolsAction::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ToggleLayoutExplain { enabled: true }),
+            GpuiDevToolsAction::Refresh
+        );
+    }
+
+    #[test]
+    fn apply_devtools_style_applies_overrides_highlight_and_layout_explain_to_div_and_stateful() {
+        let hub = DevToolsHub::new("gpui", "Style Test", SAMPLE_MANIFEST);
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#1".into(),
+            patch: StyleOverride {
+                bg: Some("#112233".into()),
+                color: Some("#abcdef".into()),
+                border_color: Some("#ff00aa".into()),
+                border_width: Some(3.0),
+                padding: Some(12.0),
+                radius: Some(8.0),
+                opacity: Some(0.65),
+                hidden: Some(true),
+            },
+        });
+
+        let mut styled_div = apply_node_devtools_style(div(), "page:Home#1", &hub);
+        let st = styled_div.style();
+        let bg = Rgba::from(
+            st.background
+                .as_ref()
+                .and_then(|fill| fill.color())
+                .and_then(|color| color.as_solid())
+                .expect("solid bg override"),
+        );
+        assert_rgba_eq(bg, 0x11, 0x22, 0x33, 1.0);
+        let tc = Rgba::from(st.text.color.expect("text color override"));
+        assert_rgba_eq(tc, 0xab, 0xcd, 0xef, 1.0);
+        let bc = Rgba::from(st.border_color.expect("border color override"));
+        assert_rgba_eq(bc, 0xff, 0x00, 0xaa, 1.0);
+        assert_eq!(st.opacity, Some(0.65));
+        assert_eq!(st.visibility, Some(Visibility::Hidden));
+        assert_eq!(
+            st.padding.top,
+            Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(12.0))))
+        );
+        assert_eq!(st.corner_radii.top_left, Some(AbsoluteLength::Pixels(px(8.0))));
+        assert_eq!(st.border_widths.top, Some(AbsoluteLength::Pixels(px(3.0))));
+
+        // Highlight overrides border with crisp 2px #38bdf8 on Stateful<Div>.
+        hub.apply_command(DevToolsCommand::SelectElement {
+            node_id: Some("page:Home#1".into()),
+        });
+        let mut highlighted =
+            apply_stateful_devtools_style(div().id("page:Home#1"), "page:Home#1", &hub);
+        let hst = highlighted.style();
+        assert_eq!(hst.border_widths.top, Some(AbsoluteLength::Pixels(px(2.0))));
+        let bc = Rgba::from(hst.border_color.expect("highlight border color"));
+        assert!((bc.r - 56.0 / 255.0).abs() < 0.01);
+        assert!((bc.g - 189.0 / 255.0).abs() < 0.01);
+        assert!((bc.b - 248.0 / 255.0).abs() < 0.01);
+
+        // Layout explain adds 1px translucent cyan outline to non-highlighted elements.
+        hub.apply_command(DevToolsCommand::ToggleLayoutExplain { enabled: true });
+        let mut explained = apply_devtools_style(div(), "page:Home#0", &hub);
+        let est = explained.style();
+        assert_eq!(est.border_widths.top, Some(AbsoluteLength::Pixels(px(1.0))));
+        let ebc = Rgba::from(est.border_color.expect("layout explain border color"));
+        assert!((ebc.a - LAYOUT_EXPLAIN_ALPHA).abs() < 0.01);
+    }
+}

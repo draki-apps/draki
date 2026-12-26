@@ -4,11 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+inspector = ["gpui/inspector", "gpui-component/inspector"]
+
 [dependencies]
+draki-devtools = { path = "../draki-devtools" }
 draki-runtime = { path = "../draki-runtime" }
 gpui = "=0.3.0"
 gpui-component = "1.1"
 raw-window-handle = "0.6"
+serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
