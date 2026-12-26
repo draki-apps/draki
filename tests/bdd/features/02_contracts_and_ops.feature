@@ -1,4 +1,4 @@
-@iced @gpui
+@showcase @iced @gpui
 Feature: Rust Contracts, Async Actions, Typed Enums, and draki_ops
 
   Scenario: Rust contract counter, typed enum cycling, and async future action update UI

@@ -28,7 +28,11 @@ def parse_existing_statuses(path: Path) -> dict[tuple[str, str], dict[str, str]]
     return out
 
 
-def discover_scenarios(features_dir: Path) -> list[tuple[str, str, set[str]]]:
+def discover_scenarios(
+    features_dir: Path,
+    *,
+    required_tag: str | None = None,
+) -> list[tuple[str, str, set[str]]]:
     """Discover every scenario and its effective tags across all .feature files."""
     found: list[tuple[str, str, set[str]]] = []
     for feat_file in sorted(features_dir.glob("*.feature")):
@@ -53,7 +57,8 @@ def discover_scenarios(features_dir: Path) -> list[tuple[str, str, set[str]]]:
             if line.startswith("Scenario:") or line.startswith("Scenario Outline:"):
                 name = line.split(":", 1)[1].strip()
                 effective = feature_tags | pending_tags
-                found.append((rel, name, effective))
+                if required_tag is None or required_tag in effective:
+                    found.append((rel, name, effective))
                 pending_tags = set()
     return found
 
@@ -69,7 +74,9 @@ def update_status_file(
     """Refresh BDD_STATUS.md after any full or targeted BDD run."""
     features_dir = features_dir or (config.BDD_ROOT / "features")
     existing = parse_existing_statuses(status_path)
-    discovered = discover_scenarios(features_dir)
+    all_discovered = discover_scenarios(features_dir)
+    showcase_only = [item for item in all_discovered if "showcase" in item[2]]
+    discovered = showcase_only if showcase_only else all_discovered
 
     today = datetime.date.today().isoformat()
     iced_active = 0

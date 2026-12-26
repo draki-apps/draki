@@ -1,4 +1,4 @@
-@iced @gpui
+@showcase @iced @gpui
 Feature: Motion Springs, Collapsible Accordion, Gestures, and Stagger Choreography
 
   Scenario: Spring transition, gesture tap, collapsible accordion, and stagger toggle work

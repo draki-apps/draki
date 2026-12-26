@@ -1,4 +1,4 @@
-@iced @gpui
+@showcase @iced @gpui
 Feature: Compile-Time MDX, Shiki Dual-Theme Code Blocks, and Embedded TSX Components
 
   Scenario: Compile-time MDX renders Shiki code, embedded reactive counter, and internal links

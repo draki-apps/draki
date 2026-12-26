@@ -1,4 +1,4 @@
-@iced @gpui
+@showcase @iced @gpui
 Feature: Native OS Plugins (Clipboard and Desktop Notifications)
 
   Scenario: Native clipboard write/read and desktop notification plugin work end-to-end

@@ -1,4 +1,4 @@
-@iced @gpui
+@showcase @iced @gpui
 Feature: Interactive Form Controls, useUiState, data-active, and batch()
 
   Scenario: Interactive form controls update state, data-active pill, and batch preset

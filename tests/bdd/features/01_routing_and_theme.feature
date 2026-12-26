@@ -1,4 +1,4 @@
-@iced @gpui
+@showcase @iced @gpui
 Feature: App Router, Collapsible Sidebar, Parallel Slot, and Theme Switching
 
   Scenario: App boots on Overview with parallel inspector slot and toggles theme

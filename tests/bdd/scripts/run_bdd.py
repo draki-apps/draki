@@ -65,6 +65,7 @@ def run_native(
         sys.executable,
         "-m",
         "behave",
+        "--tags=showcase",
         f"--tags={engine}",
         f"--tags=-skip-{engine}",
         "--tags=-skip",
@@ -98,6 +99,7 @@ def run_in_docker(
 
     full_behave = [
         "behave",
+        "--tags=showcase",
         f"--tags={engine}",
         f"--tags=-skip-{engine}",
         "--tags=-skip",

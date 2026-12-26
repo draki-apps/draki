@@ -1,4 +1,4 @@
-@iced @gpui
+@showcase @iced @gpui
 Feature: Overlays, Segmented Tabs, Modal Dialog, Tooltip, RichText, and ScrollArea
 
   Scenario: Segmented tabs switch panels and native modal dialog confirms and closes

@@ -1,3 +1,4 @@
+@showcase
 Feature: DevTools Live Inspection, Recording, and Engine-Specific Capabilities
 
   @iced @gpui
