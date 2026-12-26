@@ -72,6 +72,16 @@ jobs:
         run: pnpm build:demos
       - name: Run Rust workspace tests
         run: cargo test --workspace
+      - name: Verify companion crate feature matrix
+        shell: bash
+        run: |
+          cargo check -p draki-iced-core --no-default-features
+          cargo test -p draki-iced-core --all-features
+          cargo check -p draki-gpui-core --no-default-features
+          cargo test -p draki-gpui-core --all-features
+          cargo check -p draki-gpui-core --release --features devtools
+          cargo check -p draki-gpui-core --release --features inspector
+          cargo clippy -p draki-iced-core -p draki-gpui-core --all-features --all-targets -- -D warnings
       - name: Run Rust clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

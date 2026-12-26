@@ -7,7 +7,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::config::Engine;
-use crate::runner::resolve_abs_dir;
+use crate::runner::{canonicalize_clean, resolve_abs_dir};
 
 /// Returns `true` if an npm package name follows Draki's prefix convention:
 /// - Official packages: `@draki/<name>`
@@ -277,6 +277,13 @@ impl CargoAddAction {
 pub struct PackageManifestEntry {
     pub package_name: String,
     pub manifest: DrakiPackageManifest,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiscoveredDrakiPackages {
+    pub entries: Vec<PackageManifestEntry>,
+    pub inspected_packages: Vec<String>,
+    pub missing_packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -620,14 +627,9 @@ fn find_sibling_workspace_crate(abs_project_dir: &Path, crate_name: &str) -> Opt
     None
 }
 
-/// Scans only prefix-matched Draki dependencies from `<project_dir>/package.json`
-/// and plans Cargo sync actions against `<project_dir>/Cargo.toml`.
-pub fn plan_project_sync(
-    project_dir: &Path,
-    project_engine: Engine,
-) -> Result<SyncPlan, ManifestError> {
+fn read_project_draki_package_names(project_dir: &Path) -> Result<Vec<String>, ManifestError> {
     let pkg_json = read_package_json(&project_dir.join("package.json"))?;
-    let draki_packages: Vec<String> = pkg_json
+    Ok(pkg_json
         .dependencies
         .keys()
         .chain(pkg_json.dev_dependencies.keys())
@@ -635,20 +637,26 @@ pub fn plan_project_sync(
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect();
+        .collect())
+}
 
+/// Scans only prefix-matched Draki dependencies from `<project_dir>/package.json`
+/// and plans Cargo sync actions against `<project_dir>/Cargo.toml`.
+pub fn plan_project_sync(
+    project_dir: &Path,
+    project_engine: Engine,
+) -> Result<SyncPlan, ManifestError> {
+    let draki_packages = read_project_draki_package_names(project_dir)?;
     plan_packages_sync(project_dir, project_engine, &draki_packages)
 }
 
-/// Plans Cargo sync actions for a specific list of npm package names (ignoring non-Draki packages),
-/// recursively traversing transitive Draki-prefixed dependencies with a cycle guard.
-pub fn plan_packages_sync(
+/// Recursively discovers installed Draki-prefixed npm packages starting from `package_names`,
+/// traversing transitive Draki-prefixed `dependencies` with cycle protection.
+pub fn discover_draki_packages(
     project_dir: &Path,
-    project_engine: Engine,
     package_names: &[String],
-) -> Result<SyncPlan, ManifestError> {
+) -> Result<DiscoveredDrakiPackages, ManifestError> {
     let abs_project_dir = resolve_abs_dir(project_dir);
-    let existing_deps = read_cargo_dependencies(&abs_project_dir.join("Cargo.toml"))?;
 
     let mut entries = Vec::new();
     let mut inspected_set = BTreeSet::new();
@@ -673,7 +681,7 @@ pub fn plan_packages_sync(
     while let Some((pkg_name, search_dir)) = queue.pop_front() {
         match resolve_installed_package_json(&search_dir, &abs_project_dir, &pkg_name) {
             Some(path) => {
-                let canonical_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let canonical_path = canonicalize_clean(&path).unwrap_or_else(|_| path.clone());
                 if !visited_paths.insert(canonical_path) {
                     inspected_set.insert(pkg_name);
                     continue;
@@ -707,11 +715,43 @@ pub fn plan_packages_sync(
 
     missing_set.retain(|name| !inspected_set.contains(name));
 
-    let actions = plan_crate_sync(project_engine, &entries, &existing_deps, &abs_project_dir)?;
-    Ok(SyncPlan {
-        actions,
+    Ok(DiscoveredDrakiPackages {
+        entries,
         inspected_packages: inspected_set.into_iter().collect(),
         missing_packages: missing_set.into_iter().collect(),
+    })
+}
+
+/// Discovers all direct and transitive installed Draki-prefixed npm packages declared in
+/// `<project_dir>/package.json` (`dependencies` and `devDependencies`).
+pub fn discover_project_draki_packages(
+    project_dir: &Path,
+) -> Result<DiscoveredDrakiPackages, ManifestError> {
+    let draki_packages = read_project_draki_package_names(project_dir)?;
+    discover_draki_packages(project_dir, &draki_packages)
+}
+
+/// Plans Cargo sync actions for a specific list of npm package names (ignoring non-Draki packages),
+/// recursively traversing transitive Draki-prefixed dependencies with a cycle guard.
+pub fn plan_packages_sync(
+    project_dir: &Path,
+    project_engine: Engine,
+    package_names: &[String],
+) -> Result<SyncPlan, ManifestError> {
+    let abs_project_dir = resolve_abs_dir(project_dir);
+    let existing_deps = read_cargo_dependencies(&abs_project_dir.join("Cargo.toml"))?;
+    let discovered = discover_draki_packages(&abs_project_dir, package_names)?;
+
+    let actions = plan_crate_sync(
+        project_engine,
+        &discovered.entries,
+        &existing_deps,
+        &abs_project_dir,
+    )?;
+    Ok(SyncPlan {
+        actions,
+        inspected_packages: discovered.inspected_packages,
+        missing_packages: discovered.missing_packages,
     })
 }
 
@@ -734,7 +774,7 @@ fn resolve_installed_package_json(
     if let Some(found) = find_installed_package_json(search_dir, package_name) {
         return Some(found);
     }
-    if let Ok(canonical_search) = fs::canonicalize(search_dir)
+    if let Ok(canonical_search) = canonicalize_clean(search_dir)
         && canonical_search != search_dir
         && let Some(found) = find_installed_package_json(&canonical_search, package_name)
     {

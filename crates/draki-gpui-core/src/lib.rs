@@ -4,11 +4,13 @@ pub mod boot;
 #[cfg(feature = "chart")]
 pub mod chart;
 pub mod color;
+#[cfg(feature = "devtools")]
 pub mod devtools;
 pub mod inspector;
 pub mod markdown;
 #[cfg(feature = "motion")]
 pub mod motion;
+#[cfg(feature = "devtools")]
 pub mod recorder;
 pub mod shortcut;
 pub mod theme;
@@ -20,6 +22,7 @@ pub use boot::{
     run_multi_window_app,
 };
 pub use color::{draki_lerp_color, image_from_bytes, rgb_u8, rgba_f32, rgba_u32};
+#[cfg(feature = "devtools")]
 pub use draki_devtools;
 pub use draki_runtime::{
     AnimClock, AppCommand, AppHandle, AppLifecycle, BootContext, DEFAULT_MAX_REDIRECT_HOPS,

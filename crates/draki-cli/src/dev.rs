@@ -1,7 +1,7 @@
 //! Interactive live-watch development workflow (`draki dev`) and debug launch helpers.
 
 use std::path::{Component, Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -11,8 +11,8 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::config::{DrakiConfig, Engine};
 use crate::runner::{
-    AmbientRustflags, build_engine_cfg_env, canonicalize_clean, resolve_abs_path, run_codegen,
-    spawn_cargo_with_env, strip_windows_verbatim_prefix,
+    AmbientRustflags, build_cargo_command, build_engine_cfg_env, canonicalize_clean,
+    resolve_abs_path, run_codegen, spawn_in_process_group, strip_windows_verbatim_prefix,
 };
 
 /// Default port for the Draki Chrome-like DevTools server.
@@ -25,6 +25,7 @@ pub const MAX_RECORD_FPS: u32 = 60;
 pub const DEFAULT_RECORD_FPS: u32 = 15;
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const WATCH_CHANNEL_CAPACITY: usize = 64;
 
 /// Optional DevTools session recording settings forwarded via environment variables.
@@ -123,21 +124,36 @@ pub fn build_cargo_debug_args(spec: &CargoDebugArgs<'_>) -> Vec<String> {
         args.push("--release".to_string());
     }
 
-    if spec.engine == Engine::Iced {
-        let mut features = Vec::new();
-        if spec.devtools {
-            features.push("draki-iced-core/devtools");
+    let mut features = Vec::new();
+    match spec.engine {
+        Engine::Iced => {
+            if spec.devtools {
+                features.push("draki-iced-core/devtools");
+            }
+            if spec.time_travel {
+                // `iced/time-travel` already enables `iced/debug` in iced 0.14.
+                features.push("iced/time-travel");
+            } else if spec.iced_debug {
+                features.push("iced/debug");
+            }
         }
-        if spec.time_travel {
-            // `iced/time-travel` already enables `iced/debug` in iced 0.14.
-            features.push("iced/time-travel");
-        } else if spec.iced_debug {
-            features.push("iced/debug");
+        Engine::Gpui => {
+            if spec.devtools {
+                if spec.release {
+                    // Release builds need `inspector` (which implies `devtools` + `gpui/inspector`)
+                    // so the native GPUI Inspector remains enabled alongside DevTools.
+                    features.push("draki-gpui-core/inspector");
+                } else {
+                    features.push("draki-gpui-core/devtools");
+                }
+            }
         }
-        if !features.is_empty() {
-            args.push("--features".to_string());
-            args.push(features.join(","));
-        }
+        Engine::Tui | Engine::Web => {}
+    }
+
+    if !features.is_empty() {
+        args.push("--features".to_string());
+        args.push(features.join(","));
     }
 
     args
@@ -365,10 +381,17 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         &opts.record,
     );
 
-    run_codegen(&project_dir, &abs_config, true)?;
+    // Install shutdown signal guard before spawning `ManagedChild` so LIFO drop
+    // terminates the child process group first while SIGINT/SIGTERM is still caught.
+    let _signal_guard = shutdown_signal::Guard::install();
 
-    // Canonicalize `out_dir` after initial codegen so the directory exists on disk.
-    let resolved_out_dir = canonicalize_or_keep(project_dir.join(out_rel));
+    run_codegen(&project_dir, &abs_config, true)?;
+    if shutdown_signal::requested() {
+        return Ok(());
+    }
+
+    // Resolve both uncanonicalized and canonicalized forms of `out_dir` after initial codegen.
+    let ignored_out_dirs = resolve_ignored_out_dirs(&project_dir.join(out_rel));
 
     let mut child = ManagedChild::empty();
     if !opts.codegen_only {
@@ -376,12 +399,14 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
     }
 
     let (tx, rx) = mpsc::sync_channel::<PathBuf>(WATCH_CHANNEL_CAPACITY);
-    let _watcher = create_source_watcher(tx, &project_dir, &app_dir, resolved_out_dir)?;
+    let _watcher = create_source_watcher(tx, &project_dir, &app_dir, ignored_out_dirs)?;
     let display_root = canonicalize_or_keep(project_dir.clone());
 
     println!("[draki dev] Watching for changes... (Press Ctrl+C to stop)");
 
-    while let Some(changed_path) = wait_for_debounced_change(&rx, DEBOUNCE_WINDOW) {
+    while let Some(changed_path) =
+        wait_for_debounced_change_or_shutdown(&rx, DEBOUNCE_WINDOW, shutdown_signal::requested)
+    {
         let display_path = changed_path
             .strip_prefix(&display_root)
             .or_else(|_| changed_path.strip_prefix(&project_dir))
@@ -409,8 +434,15 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         }
 
         if let Err(err) = run_codegen(&project_dir, &abs_config, true) {
+            if shutdown_signal::requested() {
+                break;
+            }
             eprintln!("[draki dev] Codegen failed (waiting for next save): {err:#}");
             continue;
+        }
+
+        if shutdown_signal::requested() {
+            break;
         }
 
         if !opts.codegen_only {
@@ -424,6 +456,95 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+mod shutdown_signal {
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+        // Async-signal-safe: lock-free atomic store only.
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn requested() -> bool {
+        SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+    }
+
+    pub(super) struct Guard {
+        prev_int: Option<libc::sigaction>,
+        prev_term: Option<libc::sigaction>,
+    }
+
+    impl Guard {
+        pub(super) fn install() -> Self {
+            SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+            let prev_int = install_handler(libc::SIGINT);
+            let prev_term = install_handler(libc::SIGTERM);
+            Self {
+                prev_int,
+                prev_term,
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.prev_int {
+                restore_handler(libc::SIGINT, &prev);
+            }
+            if let Some(prev) = self.prev_term {
+                restore_handler(libc::SIGTERM, &prev);
+            }
+        }
+    }
+
+    fn install_handler(signal: libc::c_int) -> Option<libc::sigaction> {
+        // SAFETY: `libc::sigaction` is a plain C struct safe to zero-initialize before
+        // setting `sa_sigaction`, `sa_flags`, and `sa_mask`.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
+        action.sa_flags = 0;
+        // SAFETY: `action.sa_mask` points to valid memory owned by `action`.
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+
+        let mut prev = MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: `action` is valid and `prev` is a properly aligned output buffer.
+        let rc = unsafe { libc::sigaction(signal, &action, prev.as_mut_ptr()) };
+        if rc == 0 {
+            // SAFETY: `sigaction` returned 0, so `prev` was initialized by the kernel.
+            Some(unsafe { prev.assume_init() })
+        } else {
+            None
+        }
+    }
+
+    fn restore_handler(signal: libc::c_int, prev: &libc::sigaction) {
+        // SAFETY: `prev` came from a prior successful `libc::sigaction` call.
+        unsafe {
+            libc::sigaction(signal, prev, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod shutdown_signal {
+    pub(super) fn requested() -> bool {
+        false
+    }
+
+    pub(super) struct Guard;
+
+    impl Guard {
+        pub(super) fn install() -> Self {
+            Self
+        }
+    }
+}
+
 struct ManagedChild {
     child: Option<Child>,
 }
@@ -433,16 +554,25 @@ impl ManagedChild {
         Self { child: None }
     }
 
+    fn spawn_command(&mut self, cmd: &mut Command, description: &str) -> Result<()> {
+        self.stop();
+        let child = spawn_in_process_group(cmd)
+            .with_context(|| format!("failed to spawn {description}"))?;
+        self.child = Some(child);
+        Ok(())
+    }
+
     fn spawn(
         &mut self,
         project_dir: &Path,
         args: &[String],
         envs: &[(String, String)],
     ) -> Result<()> {
-        self.stop();
-        let child = spawn_cargo_with_env(project_dir, args, envs)?;
-        self.child = Some(child);
-        Ok(())
+        let mut cmd = build_cargo_command(project_dir, args, envs);
+        self.spawn_command(
+            &mut cmd,
+            &format!("`cargo {}` in {}", args.join(" "), project_dir.display()),
+        )
     }
 
     fn stop(&mut self) {
@@ -458,6 +588,100 @@ impl Drop for ManagedChild {
     }
 }
 
+#[cfg(unix)]
+fn positive_pgid(pid: u32) -> Option<libc::pid_t> {
+    let pgid = libc::pid_t::try_from(pid).ok()?;
+    // Guard against 0 (caller's process group) and 1 (-1 signals every user process).
+    (pgid > 1).then_some(pgid)
+}
+
+#[cfg(unix)]
+fn process_group_has_members(pgid: libc::pid_t) -> bool {
+    // SAFETY: `positive_pgid` guarantees `pgid > 1`, so `-pgid <= -2` targets only
+    // that process group with signal 0 (existence check).
+    unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: libc::pid_t, signal: libc::c_int) {
+    // SAFETY: `positive_pgid` guarantees `pgid > 1`, so `-pgid <= -2` never equals
+    // 0 (caller's process group) or -1 (all user processes).
+    unsafe {
+        libc::kill(-pgid, signal);
+    }
+}
+
+#[cfg(unix)]
+fn terminate_child(child: &mut Child) {
+    const TERM_GRACE_PERIOD: Duration = Duration::from_millis(250);
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    let Some(pgid) = positive_pgid(child.id()) else {
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return;
+    };
+
+    // Send SIGTERM BEFORE reaping `child`: while the direct child is unreaped,
+    // POSIX guarantees `pgid` stays kernel-pinned and cannot have been recycled.
+    signal_process_group(pgid, libc::SIGTERM);
+
+    let mut reaped = matches!(child.try_wait(), Ok(Some(_)));
+    if reaped && !process_group_has_members(pgid) {
+        return;
+    }
+
+    let deadline = Instant::now() + TERM_GRACE_PERIOD;
+    loop {
+        if !reaped && matches!(child.try_wait(), Ok(Some(_))) {
+            reaped = true;
+        }
+        if reaped && !process_group_has_members(pgid) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(POLL_INTERVAL));
+    }
+
+    signal_process_group(pgid, libc::SIGKILL);
+    if !reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let kill_deadline = Instant::now() + TERM_GRACE_PERIOD;
+    while process_group_has_members(pgid) {
+        let remaining = kill_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(POLL_INTERVAL));
+    }
+}
+
+#[cfg(windows)]
+fn terminate_child(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let pid = child.id();
+    if pid > 0 {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(any(unix, windows)))]
 fn terminate_child(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
@@ -470,11 +694,11 @@ fn create_source_watcher(
     tx: mpsc::SyncSender<PathBuf>,
     project_dir: &Path,
     app_dir: &Path,
-    ignored_out_dir: PathBuf,
+    ignored_out_dirs: Vec<PathBuf>,
 ) -> Result<RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
         Ok(event) => {
-            if let Some(path) = extract_relevant_changed_path(&event, &ignored_out_dir) {
+            if let Some(path) = extract_relevant_changed_path(&event, &ignored_out_dirs) {
                 let _ = tx.try_send(path);
             }
         }
@@ -484,14 +708,15 @@ fn create_source_watcher(
     })
     .context("failed to initialize filesystem watcher")?;
 
-    if app_dir.exists() {
+    let canon_app_dir = canonicalize_or_keep(app_dir.to_path_buf());
+    if canon_app_dir.is_dir() {
         watcher
-            .watch(app_dir, RecursiveMode::Recursive)
-            .with_context(|| format!("failed to watch app directory {}", app_dir.display()))?;
+            .watch(&canon_app_dir, RecursiveMode::Recursive)
+            .with_context(|| format!("failed to watch app directory {}", canon_app_dir.display()))?;
     }
 
     let src_dir = canonicalize_or_keep(project_dir.join("src"));
-    if src_dir.is_dir() && !src_dir.starts_with(app_dir) {
+    if src_dir.is_dir() && !(canon_app_dir.is_dir() && src_dir.starts_with(&canon_app_dir)) {
         watcher
             .watch(&src_dir, RecursiveMode::Recursive)
             .with_context(|| format!("failed to watch src directory {}", src_dir.display()))?;
@@ -500,7 +725,9 @@ fn create_source_watcher(
     // Watch the project root non-recursively so atomic-rename saves to `draki.json`
     // remain observable across backends (such as Linux inotify).
     let canon_project = canonicalize_or_keep(project_dir.to_path_buf());
-    if canon_project.is_dir() && !canon_project.starts_with(app_dir) {
+    let project_already_watched = (canon_app_dir.is_dir() && canon_project.starts_with(&canon_app_dir))
+        || (src_dir.is_dir() && canon_project.starts_with(&src_dir));
+    if canon_project.is_dir() && !project_already_watched {
         watcher
             .watch(&canon_project, RecursiveMode::NonRecursive)
             .with_context(|| {
@@ -522,29 +749,154 @@ fn is_mutating_event_kind(kind: EventKind) -> bool {
     }
 }
 
-fn extract_relevant_changed_path(event: &Event, ignored_out_dir: &Path) -> Option<PathBuf> {
+fn resolve_ignored_out_dirs(raw_out_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(2);
+    let canonical = canonicalize_best_effort(raw_out_dir);
+    dirs.push(canonical);
+    let lexical =
+        normalize_lexical_path(&strip_windows_verbatim_prefix(raw_out_dir.to_path_buf()));
+    if !dirs.contains(&lexical) {
+        dirs.push(lexical);
+    }
+    dirs
+}
+
+fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path_has_prefix_case_insensitive(path, prefix)
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn path_has_prefix_case_insensitive(path: &Path, prefix: &Path) -> bool {
+    let mut path_components = path.components();
+    for prefix_comp in prefix.components() {
+        let Some(path_comp) = path_components.next() else {
+            return false;
+        };
+        let matched = match (path_comp, prefix_comp) {
+            (Component::Normal(a), Component::Normal(b)) => a.eq_ignore_ascii_case(b),
+            (Component::Prefix(a), Component::Prefix(b)) => {
+                a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+            }
+            (a, b) => a == b,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_under_ignored_dir(path: &Path, ignored_out_dirs: &[PathBuf]) -> bool {
+    let clean = normalize_lexical_path(&strip_windows_verbatim_prefix(path.to_path_buf()));
+    if ignored_out_dirs
+        .iter()
+        .any(|dir| path_has_prefix(&clean, dir))
+    {
+        return true;
+    }
+    let canonical = canonicalize_best_effort(path);
+    canonical != clean
+        && ignored_out_dirs
+            .iter()
+            .any(|dir| path_has_prefix(&canonical, dir))
+}
+
+fn extract_relevant_changed_path(event: &Event, ignored_out_dirs: &[PathBuf]) -> Option<PathBuf> {
     if !is_mutating_event_kind(event.kind) {
         return None;
     }
     event
         .paths
         .iter()
-        .find(|path| !path.starts_with(ignored_out_dir) && is_watched_source_path(path))
+        .find(|path| !is_under_ignored_dir(path, ignored_out_dirs) && is_watched_source_path(path))
         .cloned()
 }
 
-fn wait_for_debounced_change(rx: &Receiver<PathBuf>, window: Duration) -> Option<PathBuf> {
-    let mut latest = rx.recv().ok()?;
-    let deadline = Instant::now() + window;
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = canonicalize_clean(path) {
+        return canon;
+    }
+    let lexical = normalize_lexical_path(&strip_windows_verbatim_prefix(path.to_path_buf()));
+    if let Ok(canon) = canonicalize_clean(&lexical) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = lexical.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(mut canon_parent) = canonicalize_clean(parent) {
+            for segment in suffix.into_iter().rev() {
+                canon_parent.push(segment);
+            }
+            return canon_parent;
+        }
+        cursor = parent;
+    }
+    lexical
+}
+
+fn wait_for_debounced_change_or_shutdown(
+    rx: &Receiver<PathBuf>,
+    window: Duration,
+    mut is_shutdown: impl FnMut() -> bool,
+) -> Option<PathBuf> {
+    let mut latest = loop {
+        if is_shutdown() {
+            return None;
+        }
+        match rx.recv_timeout(SHUTDOWN_POLL_INTERVAL) {
+            Ok(path) => break path,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    };
+
+    let deadline = Instant::now() + window;
     loop {
+        if is_shutdown() {
+            return None;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Some(latest);
         }
-        match rx.recv_timeout(remaining) {
+        match rx.recv_timeout(remaining.min(SHUTDOWN_POLL_INTERVAL)) {
             Ok(next) => latest = next,
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return Some(latest),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return if is_shutdown() { None } else { Some(latest) };
+            }
         }
     }
 }
@@ -699,7 +1051,7 @@ mod tests {
         assert_eq!(
             build_cargo_debug_args(&CargoDebugArgs {
                 engine: Engine::Gpui,
-                devtools: true,
+                devtools: false,
                 iced_debug: true,
                 time_travel: true,
                 ..base_iced
@@ -710,11 +1062,50 @@ mod tests {
             build_cargo_debug_args(&CargoDebugArgs {
                 engine: Engine::Gpui,
                 release: true,
+                devtools: false,
+                ..base_iced
+            }),
+            vec!["run", "--release"]
+        );
+        assert_eq!(
+            build_cargo_debug_args(&CargoDebugArgs {
+                engine: Engine::Gpui,
+                devtools: true,
+                iced_debug: true,
+                time_travel: true,
+                ..base_iced
+            }),
+            vec!["run", "--features", "draki-gpui-core/devtools"]
+        );
+        assert_eq!(
+            build_cargo_debug_args(&CargoDebugArgs {
+                engine: Engine::Gpui,
+                release: true,
                 devtools: true,
                 iced_debug: true,
                 ..base_iced
             }),
-            vec!["run", "--release"]
+            vec![
+                "run",
+                "--release",
+                "--features",
+                "draki-gpui-core/inspector"
+            ]
+        );
+        assert_eq!(
+            build_cargo_debug_args(&CargoDebugArgs {
+                subcommand: "build",
+                engine: Engine::Gpui,
+                release: true,
+                devtools: true,
+                ..base_iced
+            }),
+            vec![
+                "build",
+                "--release",
+                "--features",
+                "draki-gpui-core/inspector"
+            ]
         );
     }
 
@@ -980,14 +1371,14 @@ mod tests {
 
     #[test]
     fn extract_relevant_changed_path_filters_event_kinds_and_custom_out_dir() {
-        let custom_out = Path::new("/proj/src/ui_gen");
+        let custom_out = resolve_ignored_out_dirs(Path::new("/proj/./src/ui_gen"));
 
         let read_event = Event {
             kind: EventKind::Access(AccessKind::Read),
             paths: vec![PathBuf::from("/proj/app/page.tsx")],
             attrs: Default::default(),
         };
-        assert_eq!(extract_relevant_changed_path(&read_event, custom_out), None);
+        assert_eq!(extract_relevant_changed_path(&read_event, &custom_out), None);
 
         let metadata_event = Event {
             kind: EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime)),
@@ -995,7 +1386,7 @@ mod tests {
             attrs: Default::default(),
         };
         assert_eq!(
-            extract_relevant_changed_path(&metadata_event, custom_out),
+            extract_relevant_changed_path(&metadata_event, &custom_out),
             None
         );
 
@@ -1005,7 +1396,7 @@ mod tests {
             attrs: Default::default(),
         };
         assert_eq!(
-            extract_relevant_changed_path(&other_event, custom_out),
+            extract_relevant_changed_path(&other_event, &custom_out),
             None
         );
 
@@ -1014,7 +1405,7 @@ mod tests {
             paths: Vec::new(),
             attrs: Default::default(),
         };
-        assert_eq!(extract_relevant_changed_path(&empty_paths, custom_out), None);
+        assert_eq!(extract_relevant_changed_path(&empty_paths, &custom_out), None);
 
         let generated_event = Event {
             kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
@@ -1022,7 +1413,17 @@ mod tests {
             attrs: Default::default(),
         };
         assert_eq!(
-            extract_relevant_changed_path(&generated_event, custom_out),
+            extract_relevant_changed_path(&generated_event, &custom_out),
+            None
+        );
+
+        let relative_dot_generated = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![PathBuf::from("/proj/./src/ui_gen/mod.rs")],
+            attrs: Default::default(),
+        };
+        assert_eq!(
+            extract_relevant_changed_path(&relative_dot_generated, &custom_out),
             None
         );
 
@@ -1032,7 +1433,7 @@ mod tests {
             attrs: Default::default(),
         };
         assert_eq!(
-            extract_relevant_changed_path(&modified_source, custom_out),
+            extract_relevant_changed_path(&modified_source, &custom_out),
             Some(PathBuf::from("/proj/app/page.tsx"))
         );
 
@@ -1042,7 +1443,7 @@ mod tests {
             attrs: Default::default(),
         };
         assert_eq!(
-            extract_relevant_changed_path(&renamed_config, custom_out),
+            extract_relevant_changed_path(&renamed_config, &custom_out),
             Some(PathBuf::from("/proj/draki.json"))
         );
 
@@ -1052,7 +1453,7 @@ mod tests {
             attrs: Default::default(),
         };
         assert_eq!(
-            extract_relevant_changed_path(&removed_source, custom_out),
+            extract_relevant_changed_path(&removed_source, &custom_out),
             Some(PathBuf::from("/proj/app/old.tsx"))
         );
 
@@ -1062,7 +1463,7 @@ mod tests {
             attrs: Default::default(),
         };
         assert_eq!(
-            extract_relevant_changed_path(&sibling_dir_event, custom_out),
+            extract_relevant_changed_path(&sibling_dir_event, &custom_out),
             Some(PathBuf::from("/proj/src/ui_gen_extra/mod.rs"))
         );
 
@@ -1075,9 +1476,496 @@ mod tests {
             attrs: Default::default(),
         };
         assert_eq!(
-            extract_relevant_changed_path(&source_event, custom_out),
+            extract_relevant_changed_path(&source_event, &custom_out),
             Some(PathBuf::from("/proj/app/page.tsx"))
         );
+    }
+
+    #[test]
+    fn path_has_prefix_case_insensitive_matches_ascii_case_and_rejects_siblings() {
+        assert!(path_has_prefix_case_insensitive(
+            Path::new("/Proj/Src/UI_Gen/mod.rs"),
+            Path::new("/proj/src/ui_gen")
+        ));
+        assert!(path_has_prefix_case_insensitive(
+            Path::new("C:/Work/Gen/Routes.rs"),
+            Path::new("c:/work/gen")
+        ));
+        assert!(!path_has_prefix_case_insensitive(
+            Path::new("/proj/src/ui_gen_extra/mod.rs"),
+            Path::new("/proj/src/ui_gen")
+        ));
+        assert!(!path_has_prefix_case_insensitive(
+            Path::new("/proj/src"),
+            Path::new("/proj/src/ui_gen")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignored_out_dir_matches_both_canonicalized_and_uncanonicalized_symlink_paths() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let real_project = tmp.path().join("real_proj");
+        let link_project = tmp.path().join("link_proj");
+        fs::create_dir_all(real_project.join("gen")).unwrap();
+        fs::create_dir_all(real_project.join("app")).unwrap();
+        std::os::unix::fs::symlink(&real_project, &link_project).unwrap();
+
+        let ignored = resolve_ignored_out_dirs(&link_project.join("./gen"));
+        let canon_real = canonicalize_clean(&real_project).unwrap();
+
+        let uncanon_gen_event = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![link_project.join("gen/mod.rs")],
+            attrs: Default::default(),
+        };
+        assert_eq!(
+            extract_relevant_changed_path(&uncanon_gen_event, &ignored),
+            None
+        );
+
+        let canon_gen_event = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![canon_real.join("gen/nested/routes.rs")],
+            attrs: Default::default(),
+        };
+        assert_eq!(
+            extract_relevant_changed_path(&canon_gen_event, &ignored),
+            None
+        );
+
+        // Canonicalization fallback in `is_under_ignored_dir`: ignored dir is canonicalized
+        // under real_project while the event arrives via the symlink for a not-yet-written file.
+        let ignored_real = resolve_ignored_out_dirs(&real_project.join("gen"));
+        let symlink_nested_unwritten = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![link_project.join("gen/nested/not_yet_written.rs")],
+            attrs: Default::default(),
+        };
+        assert_eq!(
+            extract_relevant_changed_path(&symlink_nested_unwritten, &ignored_real),
+            None
+        );
+
+        // `canonicalize_best_effort` ancestor walk on a not-yet-created custom `outDir` under a symlink.
+        let ignored_future = resolve_ignored_out_dirs(&link_project.join("./future/out"));
+        let future_canon_event = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![canon_real.join("future/out/mod.rs")],
+            attrs: Default::default(),
+        };
+        assert_eq!(
+            extract_relevant_changed_path(&future_canon_event, &ignored_future),
+            None
+        );
+        let future_link_event = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![link_project.join("future/out/mod.rs")],
+            attrs: Default::default(),
+        };
+        assert_eq!(
+            extract_relevant_changed_path(&future_link_event, &ignored_future),
+            None
+        );
+
+        // `ParentDir` (`..`) normalization resolves `app/../gen` to `gen`.
+        let ignored_parent_dir = resolve_ignored_out_dirs(&link_project.join("app/../gen"));
+        assert_eq!(
+            extract_relevant_changed_path(&canon_gen_event, &ignored_parent_dir),
+            None
+        );
+
+        // Watched source events arriving via either canonical path or symlink are accepted.
+        let app_canon_event = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![canon_real.join("app/page.tsx")],
+            attrs: Default::default(),
+        };
+        assert_eq!(
+            extract_relevant_changed_path(&app_canon_event, &ignored),
+            Some(canon_real.join("app/page.tsx"))
+        );
+
+        let app_link_event = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![link_project.join("app/page.tsx")],
+            attrs: Default::default(),
+        };
+        assert_eq!(
+            extract_relevant_changed_path(&app_link_event, &ignored),
+            Some(link_project.join("app/page.tsx"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_child_terminates_entire_process_group_including_grandchildren() {
+        use std::process::Stdio;
+
+        assert_eq!(positive_pgid(0), None);
+        assert_eq!(positive_pgid(1), None);
+        assert_eq!(positive_pgid(2), Some(2));
+        assert_eq!(positive_pgid(i32::MAX as u32), Some(i32::MAX));
+        assert_eq!(positive_pgid((i32::MAX as u32) + 1), None);
+        assert_eq!(positive_pgid(u32::MAX), None);
+
+        struct ProcessCleanupGuard {
+            pgid: Option<libc::pid_t>,
+            grandchild: Option<libc::pid_t>,
+            armed: bool,
+        }
+
+        impl ProcessCleanupGuard {
+            fn new(pgid: libc::pid_t) -> Self {
+                Self {
+                    pgid: Some(pgid),
+                    grandchild: None,
+                    armed: true,
+                }
+            }
+
+            fn set_grandchild(&mut self, pid: libc::pid_t) {
+                self.grandchild = Some(pid);
+            }
+
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+
+        impl Drop for ProcessCleanupGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Some(pgid) = self.pgid
+                    && pgid > 1
+                {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                if let Some(pid) = self.grandchild
+                    && pid > 1
+                {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let is_pid_present = |pid: libc::pid_t| -> bool {
+            // SAFETY: signal 0 only checks process existence.
+            unsafe { libc::kill(pid, 0) == 0 }
+        };
+
+        let wait_for_grandchild_pid = |managed: &mut ManagedChild,
+                                       pid_file: &Path,
+                                       fail_on_early_exit: bool,
+                                       case_name: &str|
+         -> libc::pid_t {
+            let wait_deadline = Instant::now() + Duration::from_secs(3);
+            while !pid_file.is_file() {
+                if fail_on_early_exit {
+                    let exited = managed
+                        .child
+                        .as_mut()
+                        .expect("child present")
+                        .try_wait()
+                        .expect("try_wait child");
+                    assert!(
+                        exited.is_none(),
+                        "{case_name}: child exited prematurely with {exited:?} before writing PID file"
+                    );
+                }
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "{case_name}: timed out waiting for grandchild PID file"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fs::read_to_string(pid_file)
+                .expect("read grandchild pid")
+                .trim()
+                .parse()
+                .expect("parse grandchild pid")
+        };
+
+        let assert_process_group_reaped =
+            |parent_pid: libc::pid_t,
+             grandchild_pid: libc::pid_t,
+             cleanup: &mut ProcessCleanupGuard,
+             case_name: &str| {
+                // Direct child must already be synchronously reaped before stop/drop returns.
+                assert!(
+                    !is_pid_present(parent_pid),
+                    "{case_name}: parent {parent_pid} must be reaped synchronously before stop/drop returns"
+                );
+
+                // Allow PID 1 a brief window to reap the reparented grandchild zombie.
+                let reap_deadline = Instant::now() + Duration::from_secs(1);
+                while (process_group_has_members(parent_pid) || is_pid_present(grandchild_pid))
+                    && Instant::now() < reap_deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                assert!(
+                    !process_group_has_members(parent_pid),
+                    "{case_name}: process group {parent_pid} still has live members"
+                );
+                assert!(
+                    !is_pid_present(grandchild_pid),
+                    "{case_name}: grandchild {grandchild_pid} must not be orphaned"
+                );
+                cleanup.disarm();
+            };
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+
+        // 1. Graceful SIGTERM path: shell traps TERM, records marker, and exits cleanly while grandchild dies on SIGTERM.
+        {
+            let pid_tmp = tmp.path().join("graceful.pid.tmp");
+            let pid_file = tmp.path().join("graceful.pid");
+            let marker_tmp = tmp.path().join("graceful.marker.tmp");
+            let marker_file = tmp.path().join("graceful.marker");
+            let mut cmd = Command::new("sh");
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .args([
+                    "-c",
+                    r#"trap 'printf term > "$3" && mv "$3" "$4"; exit 0' TERM; sleep 30 & gpid=$!; echo "$gpid" > "$1" && mv "$1" "$2"; wait "$gpid"; sleep 30"#,
+                    "sh",
+                ])
+                .arg(&pid_tmp)
+                .arg(&pid_file)
+                .arg(&marker_tmp)
+                .arg(&marker_file);
+
+            let mut managed = ManagedChild::empty();
+            managed
+                .spawn_command(&mut cmd, "graceful sigterm")
+                .expect("spawn graceful sigterm shell");
+            let parent_pid =
+                libc::pid_t::try_from(managed.child.as_ref().expect("child").id())
+                    .expect("valid parent pid");
+            let mut cleanup = ProcessCleanupGuard::new(parent_pid);
+
+            let grandchild_pid =
+                wait_for_grandchild_pid(&mut managed, &pid_file, true, "graceful sigterm");
+            cleanup.set_grandchild(grandchild_pid);
+            assert!(grandchild_pid > 1 && grandchild_pid != parent_pid);
+            assert!(is_pid_present(parent_pid));
+            assert!(is_pid_present(grandchild_pid));
+
+            drop(managed);
+
+            assert_eq!(
+                fs::read_to_string(&marker_file).expect("TERM trap marker must be written"),
+                "term"
+            );
+            assert_process_group_reaped(parent_pid, grandchild_pid, &mut cleanup, "graceful sigterm");
+        }
+
+        // 2. SIGTERM-ignoring process group: waits full grace period (>= 250ms), escalates to SIGKILL, and reaps both.
+        {
+            let pid_tmp = tmp.path().join("sigkill.pid.tmp");
+            let pid_file = tmp.path().join("sigkill.pid");
+            let mut cmd = Command::new("sh");
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .args([
+                    "-c",
+                    r#"trap '' TERM; sleep 30 & echo $! > "$1" && mv "$1" "$2"; wait"#,
+                    "sh",
+                ])
+                .arg(&pid_tmp)
+                .arg(&pid_file);
+
+            let mut managed = ManagedChild::empty();
+            managed
+                .spawn_command(&mut cmd, "sigkill escalation")
+                .expect("spawn sigkill escalation shell");
+            let parent_pid =
+                libc::pid_t::try_from(managed.child.as_ref().expect("child").id())
+                    .expect("valid parent pid");
+            let mut cleanup = ProcessCleanupGuard::new(parent_pid);
+
+            let grandchild_pid =
+                wait_for_grandchild_pid(&mut managed, &pid_file, true, "sigkill escalation");
+            cleanup.set_grandchild(grandchild_pid);
+            assert!(grandchild_pid > 1 && grandchild_pid != parent_pid);
+            assert!(is_pid_present(parent_pid));
+            assert!(is_pid_present(grandchild_pid));
+
+            let started = Instant::now();
+            drop(managed);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(250),
+                "sigkill escalation must wait the full 250ms grace period before SIGKILL, elapsed={elapsed:?}"
+            );
+
+            assert_process_group_reaped(
+                parent_pid,
+                grandchild_pid,
+                &mut cleanup,
+                "sigkill escalation",
+            );
+        }
+
+        // 3. Already-exited direct child with surviving background grandchild.
+        {
+            let pid_tmp = tmp.path().join("exited_parent.pid.tmp");
+            let pid_file = tmp.path().join("exited_parent.pid");
+            let mut cmd = Command::new("sh");
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .args([
+                    "-c",
+                    r#"sleep 30 & echo $! > "$1" && mv "$1" "$2""#,
+                    "sh",
+                ])
+                .arg(&pid_tmp)
+                .arg(&pid_file);
+
+            let mut managed = ManagedChild::empty();
+            managed
+                .spawn_command(&mut cmd, "exited parent with surviving grandchild")
+                .expect("spawn exited-parent shell");
+            let parent_pid =
+                libc::pid_t::try_from(managed.child.as_ref().expect("child").id())
+                    .expect("valid parent pid");
+            let mut cleanup = ProcessCleanupGuard::new(parent_pid);
+
+            let grandchild_pid = wait_for_grandchild_pid(
+                &mut managed,
+                &pid_file,
+                false,
+                "exited parent with surviving grandchild",
+            );
+            cleanup.set_grandchild(grandchild_pid);
+
+            let exit_deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if managed
+                    .child
+                    .as_mut()
+                    .expect("child present")
+                    .try_wait()
+                    .expect("try_wait exited parent")
+                    .is_some()
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < exit_deadline,
+                    "exited parent with surviving grandchild: timed out waiting for direct child {parent_pid} to exit"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            assert!(
+                !is_pid_present(parent_pid),
+                "direct child {parent_pid} should be reaped after exiting"
+            );
+            assert!(
+                process_group_has_members(parent_pid),
+                "process group {parent_pid} should remain active while grandchild {grandchild_pid} is alive"
+            );
+            assert!(
+                is_pid_present(grandchild_pid),
+                "grandchild {grandchild_pid} should still be alive before ManagedChild drop"
+            );
+
+            drop(managed);
+
+            assert_process_group_reaped(
+                parent_pid,
+                grandchild_pid,
+                &mut cleanup,
+                "exited parent with surviving grandchild",
+            );
+        }
+
+        // 4. Respawn path: second `spawn_command` on active `ManagedChild` terminates first process group first.
+        {
+            let pid_tmp_1 = tmp.path().join("respawn1.pid.tmp");
+            let pid_file_1 = tmp.path().join("respawn1.pid");
+            let pid_tmp_2 = tmp.path().join("respawn2.pid.tmp");
+            let pid_file_2 = tmp.path().join("respawn2.pid");
+
+            let mut cmd1 = Command::new("sh");
+            cmd1.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .args([
+                    "-c",
+                    r#"sleep 30 & echo $! > "$1" && mv "$1" "$2"; wait"#,
+                    "sh",
+                ])
+                .arg(&pid_tmp_1)
+                .arg(&pid_file_1);
+
+            let mut managed = ManagedChild::empty();
+            managed
+                .spawn_command(&mut cmd1, "respawn first")
+                .expect("spawn first process group");
+            let parent_pid_1 =
+                libc::pid_t::try_from(managed.child.as_ref().expect("child 1").id())
+                    .expect("valid parent 1 pid");
+            let mut cleanup1 = ProcessCleanupGuard::new(parent_pid_1);
+            let grandchild_pid_1 =
+                wait_for_grandchild_pid(&mut managed, &pid_file_1, true, "respawn first");
+            cleanup1.set_grandchild(grandchild_pid_1);
+            assert!(is_pid_present(parent_pid_1));
+            assert!(is_pid_present(grandchild_pid_1));
+
+            let mut cmd2 = Command::new("sh");
+            cmd2.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .args([
+                    "-c",
+                    r#"sleep 30 & echo $! > "$1" && mv "$1" "$2"; wait"#,
+                    "sh",
+                ])
+                .arg(&pid_tmp_2)
+                .arg(&pid_file_2);
+
+            managed
+                .spawn_command(&mut cmd2, "respawn second")
+                .expect("spawn replacement process group");
+            let parent_pid_2 =
+                libc::pid_t::try_from(managed.child.as_ref().expect("child 2").id())
+                    .expect("valid parent 2 pid");
+            let mut cleanup2 = ProcessCleanupGuard::new(parent_pid_2);
+
+            assert_process_group_reaped(
+                parent_pid_1,
+                grandchild_pid_1,
+                &mut cleanup1,
+                "respawn first",
+            );
+
+            let grandchild_pid_2 =
+                wait_for_grandchild_pid(&mut managed, &pid_file_2, true, "respawn second");
+            cleanup2.set_grandchild(grandchild_pid_2);
+            assert!(is_pid_present(parent_pid_2));
+            assert!(is_pid_present(grandchild_pid_2));
+
+            drop(managed);
+            assert_process_group_reaped(
+                parent_pid_2,
+                grandchild_pid_2,
+                &mut cleanup2,
+                "respawn second",
+            );
+        }
     }
 
     #[test]
@@ -1088,7 +1976,8 @@ mod tests {
         tx.send(PathBuf::from("app/c.tsx")).unwrap();
         drop(tx);
 
-        let coalesced = wait_for_debounced_change(&rx, Duration::from_secs(5));
+        let coalesced =
+            wait_for_debounced_change_or_shutdown(&rx, Duration::from_secs(5), || false);
         assert_eq!(coalesced, Some(PathBuf::from("app/c.tsx")));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
@@ -1097,7 +1986,10 @@ mod tests {
     fn wait_for_debounced_change_returns_none_when_closed_empty() {
         let (tx, rx) = mpsc::sync_channel::<PathBuf>(1);
         drop(tx);
-        assert_eq!(wait_for_debounced_change(&rx, Duration::from_secs(5)), None);
+        assert_eq!(
+            wait_for_debounced_change_or_shutdown(&rx, Duration::from_secs(5), || false),
+            None
+        );
     }
 
     #[test]
@@ -1106,7 +1998,7 @@ mod tests {
         tx.send(PathBuf::from("app/a.tsx")).unwrap();
 
         assert_eq!(
-            wait_for_debounced_change(&rx, Duration::from_millis(5)),
+            wait_for_debounced_change_or_shutdown(&rx, Duration::from_millis(5), || false),
             Some(PathBuf::from("app/a.tsx"))
         );
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
@@ -1114,7 +2006,7 @@ mod tests {
         tx.send(PathBuf::from("app/b.tsx")).unwrap();
         drop(tx);
         assert_eq!(
-            wait_for_debounced_change(&rx, Duration::from_secs(5)),
+            wait_for_debounced_change_or_shutdown(&rx, Duration::from_secs(5), || false),
             Some(PathBuf::from("app/b.tsx"))
         );
     }
@@ -1126,10 +2018,49 @@ mod tests {
         tx.send(PathBuf::from("app/b.tsx")).unwrap();
 
         assert_eq!(
-            wait_for_debounced_change(&rx, Duration::ZERO),
+            wait_for_debounced_change_or_shutdown(&rx, Duration::ZERO, || false),
             Some(PathBuf::from("app/a.tsx"))
         );
         assert_eq!(rx.try_recv(), Ok(PathBuf::from("app/b.tsx")));
+    }
+
+    #[test]
+    fn wait_for_debounced_change_exits_promptly_on_shutdown_while_idle_or_debouncing() {
+        use std::cell::Cell;
+
+        // 1. Shutdown while idle exits after the second poll without waiting for events.
+        let (_tx_idle, rx_idle) = mpsc::sync_channel::<PathBuf>(4);
+        let idle_polls = Cell::new(0usize);
+        let res_idle = wait_for_debounced_change_or_shutdown(&rx_idle, Duration::from_secs(5), || {
+            idle_polls.set(idle_polls.get() + 1);
+            idle_polls.get() >= 2
+        });
+        assert_eq!(res_idle, None);
+        assert_eq!(idle_polls.get(), 2);
+
+        // 2. Shutdown during the debounce window aborts the pending event instead of waiting out the window.
+        let (tx_busy, rx_busy) = mpsc::sync_channel::<PathBuf>(4);
+        tx_busy.send(PathBuf::from("app/page.tsx")).unwrap();
+        let busy_polls = Cell::new(0usize);
+        let res_busy = wait_for_debounced_change_or_shutdown(&rx_busy, Duration::from_secs(5), || {
+            busy_polls.set(busy_polls.get() + 1);
+            busy_polls.get() >= 3
+        });
+        assert_eq!(res_busy, None);
+        assert_eq!(busy_polls.get(), 3);
+        assert_eq!(rx_busy.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        // 3. Shutdown coinciding with channel disconnect during debounce returns None rather than emitting stale work.
+        let (tx_disc, rx_disc) = mpsc::sync_channel::<PathBuf>(4);
+        tx_disc.send(PathBuf::from("app/page.tsx")).unwrap();
+        drop(tx_disc);
+        let disc_polls = Cell::new(0usize);
+        let res_disc = wait_for_debounced_change_or_shutdown(&rx_disc, Duration::from_secs(5), || {
+            disc_polls.set(disc_polls.get() + 1);
+            disc_polls.get() >= 3
+        });
+        assert_eq!(res_disc, None);
+        assert_eq!(disc_polls.get(), 3);
     }
 
     #[test]
@@ -1151,7 +2082,11 @@ mod tests {
         assert_eq!(reload_engine_if_json(&json_cfg), Some(Engine::Gpui));
 
         fs::write(&json_cfg, "{ broken").unwrap();
-        assert!(load_optional_json_config(&json_cfg).is_err());
+        let err = load_optional_json_config(&json_cfg).expect_err("malformed json must fail");
+        assert!(matches!(
+            err.downcast_ref::<crate::config::ConfigError>(),
+            Some(crate::config::ConfigError::ParseFailed { path, .. }) if path == &json_cfg
+        ));
         assert_eq!(reload_engine_if_json(&json_cfg), None);
     }
 

@@ -180,6 +180,17 @@ pub fn run_cargo_with_env(
     Ok(())
 }
 
+/// Spawns `cmd` in its own process group (on Unix) so the full process tree can be
+/// terminated cleanly without leaving orphaned grandchildren behind.
+pub fn spawn_in_process_group(cmd: &mut Command) -> std::io::Result<Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
+}
+
 /// Spawns a `cargo` child process inside `project_dir` with extra environment variables.
 pub fn spawn_cargo_with_env(
     project_dir: &Path,
@@ -197,7 +208,24 @@ pub fn spawn_cargo_with_env(
         })
 }
 
-fn build_cargo_command(
+/// Spawns a `cargo` child process inside `project_dir` in its own process group
+/// with extra environment variables.
+pub fn spawn_cargo_in_process_group_with_env(
+    project_dir: &Path,
+    args: &[String],
+    envs: &[(String, String)],
+) -> Result<Child> {
+    let mut cmd = build_cargo_command(project_dir, args, envs);
+    spawn_in_process_group(&mut cmd).with_context(|| {
+        format!(
+            "failed to spawn `cargo {}` in {}",
+            args.join(" "),
+            project_dir.display()
+        )
+    })
+}
+
+pub(crate) fn build_cargo_command(
     project_dir: &Path,
     args: &[String],
     envs: &[(String, String)],

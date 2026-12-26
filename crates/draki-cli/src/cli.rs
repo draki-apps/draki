@@ -991,7 +991,10 @@ mod tests {
         );
         assert_eq!(gpui_from_rustflags.engine, Engine::Gpui);
         assert!(gpui_from_rustflags.effective_devtools);
-        assert_eq!(gpui_from_rustflags.cargo_args, vec!["build"]);
+        assert_eq!(
+            gpui_from_rustflags.cargo_args,
+            vec!["build", "--features", "draki-gpui-core/devtools"]
+        );
         assert_eq!(gpui_from_rustflags.env_vars.len(), 1);
         assert_eq!(gpui_from_rustflags.env_vars[0].0, "CARGO_ENCODED_RUSTFLAGS");
         assert_eq!(
@@ -1079,6 +1082,52 @@ mod tests {
             ]
         );
 
+        let gpui_plain_cfg = DrakiConfig::for_engine(Engine::Gpui);
+        let gpui_cfg_env = build_engine_cfg_env(Engine::Gpui, &empty);
+        assert!(gpui_cfg_env.1.contains("engine=\"gpui\""));
+
+        assert_eq!(
+            plan_build_launch(Some(&gpui_cfg), true, false, &empty),
+            BuildLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "build".to_string(),
+                    "--release".to_string(),
+                    "--features".to_string(),
+                    "draki-gpui-core/inspector".to_string(),
+                ],
+                env_vars: vec![gpui_cfg_env.clone()],
+            }
+        );
+
+        // Negative control: GPUI release without devtools omits `draki-gpui-core/inspector`.
+        assert_eq!(
+            plan_build_launch(Some(&gpui_plain_cfg), true, false, &empty),
+            BuildLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: false,
+                cargo_args: vec!["build".to_string(), "--release".to_string()],
+                env_vars: vec![gpui_cfg_env.clone()],
+            }
+        );
+
+        // CLI `--devtools` on GPUI release enables `draki-gpui-core/inspector` even when `draki.json` has `devtools: false`.
+        assert_eq!(
+            plan_build_launch(Some(&gpui_plain_cfg), true, true, &empty),
+            BuildLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "build".to_string(),
+                    "--release".to_string(),
+                    "--features".to_string(),
+                    "draki-gpui-core/inspector".to_string(),
+                ],
+                env_vars: vec![gpui_cfg_env],
+            }
+        );
+
         assert_eq!(
             plan_build_launch(None, false, true, &empty),
             BuildLaunchPlan {
@@ -1107,7 +1156,85 @@ mod tests {
             RunLaunchPlan {
                 engine: Engine::Gpui,
                 effective_devtools: true,
-                cargo_args: vec!["run".to_string()],
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "draki-gpui-core/devtools".to_string(),
+                ],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                    gpui_cfg_env.clone(),
+                ],
+                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                show_banner: true,
+            }
+        );
+
+        let gpui_plain_cfg = DrakiConfig::for_engine(Engine::Gpui);
+        assert!(gpui_cfg_env.1.contains("engine=\"gpui\""));
+
+        let gpui_release_devtools = RunOptions {
+            release: true,
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&gpui_release_devtools, Some(&gpui_cfg), &empty),
+            RunLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--release".to_string(),
+                    "--features".to_string(),
+                    "draki-gpui-core/inspector".to_string(),
+                ],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                    gpui_cfg_env.clone(),
+                ],
+                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                show_banner: true,
+            }
+        );
+
+        // Negative control: GPUI release with devtools disabled must not enable inspector/devtools.
+        assert_eq!(
+            plan_run_launch(&gpui_release_devtools, Some(&gpui_plain_cfg), &empty),
+            RunLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: false,
+                cargo_args: vec!["run".to_string(), "--release".to_string()],
+                env_vars: vec![gpui_cfg_env.clone()],
+                banner_port: None,
+                show_banner: false,
+            }
+        );
+
+        // CLI `--devtools` on GPUI release enables `draki-gpui-core/inspector`.
+        let gpui_cli_devtools_release = RunOptions {
+            release: true,
+            devtools: true,
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&gpui_cli_devtools_release, Some(&gpui_plain_cfg), &empty),
+            RunLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--release".to_string(),
+                    "--features".to_string(),
+                    "draki-gpui-core/inspector".to_string(),
+                ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
                     (
@@ -1185,8 +1312,37 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&gpui_ignores_iced_flags, Some(&gpui_cfg), &empty).cargo_args,
-            vec!["run"]
+            plan_run_launch(&gpui_ignores_iced_flags, Some(&gpui_cfg), &empty),
+            RunLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "draki-gpui-core/devtools".to_string(),
+                ],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                    gpui_cfg_env.clone(),
+                ],
+                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                show_banner: true,
+            }
+        );
+        assert_eq!(
+            plan_run_launch(&gpui_ignores_iced_flags, Some(&gpui_plain_cfg), &empty),
+            RunLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: false,
+                cargo_args: vec!["run".to_string()],
+                env_vars: vec![gpui_cfg_env],
+                banner_port: None,
+                show_banner: true,
+            }
         );
 
         let debug_iced = RunOptions {
@@ -1255,6 +1411,10 @@ mod tests {
         let gpui_cfg = DrakiConfig::for_engine(Engine::Gpui);
         let iced_cfg_env = build_engine_cfg_env(Engine::Iced, &empty);
         let gpui_cfg_env = build_engine_cfg_env(Engine::Gpui, &empty);
+        assert_eq!(iced_cfg_env.0, "CARGO_ENCODED_RUSTFLAGS");
+        assert!(iced_cfg_env.1.split('\x1f').any(|f| f == "engine=\"iced\""));
+        assert_eq!(gpui_cfg_env.0, "CARGO_ENCODED_RUSTFLAGS");
+        assert!(gpui_cfg_env.1.split('\x1f').any(|f| f == "engine=\"gpui\""));
 
         let record_iced = RunOptions {
             record: RecordEnvConfig {
@@ -1424,7 +1584,46 @@ mod tests {
             RunLaunchPlan {
                 engine: Engine::Gpui,
                 effective_devtools: true,
-                cargo_args: vec!["run".to_string()],
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--features".to_string(),
+                    "draki-gpui-core/devtools".to_string(),
+                ],
+                env_vars: vec![
+                    ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_PORT".to_string(),
+                        DEFAULT_DEVTOOLS_PORT.to_string(),
+                    ),
+                    ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
+                    ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
+                    gpui_cfg_env.clone(),
+                ],
+                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                show_banner: true,
+            }
+        );
+
+        // `--record` on GPUI release auto-enables devtools and forwards `draki-gpui-core/inspector`.
+        let record_gpui_release = RunOptions {
+            release: true,
+            record: RecordEnvConfig {
+                record: true,
+                ..Default::default()
+            },
+            ..base_run_options()
+        };
+        assert_eq!(
+            plan_run_launch(&record_gpui_release, Some(&gpui_cfg), &empty),
+            RunLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "run".to_string(),
+                    "--release".to_string(),
+                    "--features".to_string(),
+                    "draki-gpui-core/inspector".to_string(),
+                ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
                     (

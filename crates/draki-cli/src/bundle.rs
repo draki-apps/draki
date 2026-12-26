@@ -13,7 +13,7 @@ use draki_runtime::{BundleFormat, PluginBundleMetadata, TargetPlatform};
 use serde::Serialize;
 
 use crate::config::{DrakiConfig, Engine};
-use crate::manifest::{is_draki_package_name, read_package_json};
+use crate::manifest::discover_project_draki_packages;
 use crate::runner::{AmbientRustflags, build_engine_cfg_env, resolve_abs_path, run_codegen};
 
 /// CLI-facing wrapper around [`draki_bundler::BuildRunner`] implementing [`clap::ValueEnum`].
@@ -263,10 +263,16 @@ fn resolve_bundle_execution_with_target_dir(
 
     if args.debug
         && config.devtools
-        && config.engine == Engine::Iced
         && let Some(build_cmd) = plan.build_command.as_mut()
     {
-        append_cargo_feature(&mut build_cmd.args, "draki-iced-core/devtools");
+        let devtools_feature = match config.engine {
+            Engine::Iced => Some("draki-iced-core/devtools"),
+            Engine::Gpui => Some("draki-gpui-core/devtools"),
+            Engine::Tui | Engine::Web => None,
+        };
+        if let Some(feature) = devtools_feature {
+            append_cargo_feature(&mut build_cmd.args, feature);
+        }
     }
 
     let mut plugin_metadata = config.resolve_plugin_bundle_metadata(&binary_name);
@@ -566,33 +572,16 @@ fn merge_installed_package_metadata(
     target_platform: TargetPlatform,
     out_meta: &mut PluginBundleMetadata,
 ) -> Result<()> {
-    let pkg_json_path = project_dir.join("package.json");
-    if !pkg_json_path.is_file() {
+    if !project_dir.join("package.json").is_file() {
         return Ok(());
     }
-    let pkg_json = read_package_json(&pkg_json_path)?;
-    for pkg_name in pkg_json
-        .dependencies
-        .keys()
-        .chain(pkg_json.dev_dependencies.keys())
-        .filter(|name| is_draki_package_name(name))
-    {
-        for ancestor in project_dir.ancestors() {
-            let mut candidate = ancestor.join("node_modules");
-            for seg in pkg_name.split('/') {
-                candidate.push(seg);
-            }
-            candidate.push("package.json");
-            if candidate.is_file() {
-                let installed = read_package_json(&candidate)?;
-                if let Some(manifest) = installed.draki {
-                    manifest.check_target_compatibility(pkg_name, target_platform)?;
-                    if let Some(bundle_meta) = manifest.bundle_metadata {
-                        out_meta.merge_from(bundle_meta);
-                    }
-                }
-                break;
-            }
+    let discovered = discover_project_draki_packages(project_dir)?;
+    for entry in discovered.entries {
+        entry
+            .manifest
+            .check_target_compatibility(&entry.package_name, target_platform)?;
+        if let Some(bundle_meta) = entry.manifest.bundle_metadata {
+            out_meta.merge_from(bundle_meta);
         }
     }
     Ok(())
@@ -606,21 +595,85 @@ mod tests {
 
     #[test]
     fn targets_output_renders_both_engines_in_text_and_json() {
-        let text = format_targets_output(None, false).expect("render targets table");
-        assert!(text.contains("Engine: iced"));
-        assert!(text.contains("Engine: gpui"));
-        assert!(text.contains("Engine: tui"));
-        assert!(text.contains("Engine: web"));
-        assert!(text.contains("wasm32-unknown-unknown"));
-        assert!(text.contains("dmg"));
-        assert!(text.contains("deb"));
+        let all_text = format_targets_output(None, false).expect("render all targets table");
+        let iced_text =
+            format_targets_output(Some(Engine::Iced), false).expect("render iced targets table");
+        let gpui_text =
+            format_targets_output(Some(Engine::Gpui), false).expect("render gpui targets table");
+        let tui_text =
+            format_targets_output(Some(Engine::Tui), false).expect("render tui targets table");
+        let web_text =
+            format_targets_output(Some(Engine::Web), false).expect("render web targets table");
+        assert_eq!(
+            all_text,
+            format!("{iced_text}\n{gpui_text}\n{tui_text}\n{web_text}")
+        );
 
-        let json_str = format_targets_output(Some(Engine::Gpui), true).expect("render json");
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        let arr = parsed.as_array().expect("json array");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["engine"], "gpui");
-        assert_eq!(arr[0]["supportsWasmBundle"], true);
+        assert!(iced_text.contains("Engine: iced"));
+        assert!(iced_text.contains("wasm-bundle=true"));
+        assert!(iced_text.contains("wasm32-unknown-unknown"));
+        assert!(iced_text.contains("- wasm"));
+        assert!(iced_text.contains("dmg"));
+        assert!(iced_text.contains("deb"));
+
+        assert!(gpui_text.contains("Engine: gpui"));
+        assert!(gpui_text.contains("wasm-bundle=true"));
+        assert!(gpui_text.contains("wasm32-unknown-unknown"));
+        assert!(gpui_text.contains("- wasm"));
+        assert!(gpui_text.contains("dmg"));
+        assert!(gpui_text.contains("deb"));
+
+        assert!(tui_text.contains("Engine: tui"));
+        assert!(tui_text.contains("wasm-bundle=false"));
+        assert!(
+            !tui_text.contains("wasm32-unknown-unknown") && !tui_text.contains("- wasm"),
+            "tui text report must not advertise WASM targets:\n{tui_text}"
+        );
+
+        assert!(web_text.contains("Engine: web"));
+        assert!(web_text.contains("wasm-bundle=true"));
+        assert!(web_text.contains("wasm32-unknown-unknown"));
+
+        let all_json_str = format_targets_output(None, true).expect("render all json");
+        let all_parsed: serde_json::Value = serde_json::from_str(&all_json_str).unwrap();
+        let all_arr = all_parsed.as_array().expect("all json array");
+        assert_eq!(all_arr.len(), 4);
+        assert_eq!(all_arr[0]["engine"], "iced");
+        assert_eq!(all_arr[0]["supportsWasmBundle"], true);
+        assert_eq!(all_arr[1]["engine"], "gpui");
+        assert_eq!(all_arr[1]["supportsWasmBundle"], true);
+        assert_eq!(all_arr[2]["engine"], "tui");
+        assert_eq!(all_arr[2]["supportsWasmBundle"], false);
+        assert_eq!(all_arr[3]["engine"], "web");
+        assert_eq!(all_arr[3]["supportsWasmBundle"], true);
+
+        let gpui_json_str = format_targets_output(Some(Engine::Gpui), true).expect("render json");
+        let gpui_parsed: serde_json::Value = serde_json::from_str(&gpui_json_str).unwrap();
+        let gpui_arr = gpui_parsed.as_array().expect("json array");
+        assert_eq!(gpui_arr.len(), 1);
+        assert_eq!(gpui_arr[0]["engine"], "gpui");
+        assert_eq!(gpui_arr[0]["supportsWasmBundle"], true);
+        let gpui_platforms: Vec<&str> = gpui_arr[0]["targets"]
+            .as_array()
+            .expect("gpui targets array")
+            .iter()
+            .filter_map(|t| t["platform"].as_str())
+            .collect();
+        assert_eq!(gpui_platforms, vec!["macos", "linux", "windows", "wasm"]);
+
+        let iced_json_str = format_targets_output(Some(Engine::Iced), true).expect("render json");
+        let iced_parsed: serde_json::Value = serde_json::from_str(&iced_json_str).unwrap();
+        let iced_arr = iced_parsed.as_array().expect("json array");
+        assert_eq!(iced_arr.len(), 1);
+        assert_eq!(iced_arr[0]["engine"], "iced");
+        assert_eq!(iced_arr[0]["supportsWasmBundle"], true);
+        let iced_platforms: Vec<&str> = iced_arr[0]["targets"]
+            .as_array()
+            .expect("iced targets array")
+            .iter()
+            .filter_map(|t| t["platform"].as_str())
+            .collect();
+        assert_eq!(iced_platforms, vec!["macos", "linux", "windows", "wasm"]);
 
         let web_json = format_targets_output(Some(Engine::Web), true).expect("render web json");
         let web_parsed: serde_json::Value = serde_json::from_str(&web_json).unwrap();
@@ -1178,7 +1231,139 @@ fn main() {
     }
 
     #[test]
-    fn forwards_iced_devtools_feature_only_for_debug_iced_bundles_with_devtools_enabled() {
+    fn validates_targets_and_merges_bundle_metadata_for_transitive_draki_packages() {
+        let tmp = TempDir::new().expect("temp dir");
+        let project = tmp.path().join("app");
+        let suite_dir = project.join("node_modules/@acme/draki-suite");
+        let camera_dir = suite_dir.join("node_modules/@draki/plugin-camera");
+        fs::create_dir_all(&camera_dir).unwrap();
+
+        fs::write(
+            project.join("draki.json"),
+            r#"{
+                "engine": "iced",
+                "plugins": ["screenshot", "deep-link:acmecam"],
+                "bundle": { "productName": "Acme Studio" }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            project.join("package.json"),
+            r#"{"name": "app-ui", "dependencies": {"@acme/draki-suite": "0.1.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            suite_dir.join("package.json"),
+            r#"{
+                "name": "@acme/draki-suite",
+                "dependencies": {
+                    "@draki/plugin-camera": "0.1.0",
+                    "lodash": "4.17.21"
+                },
+                "draki": {
+                    "bundleMetadata": {
+                        "macosInfoPlist": [["NSLocationWhenInUseUsageDescription", "Suite location"]]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            camera_dir.join("package.json"),
+            r#"{
+                "name": "@draki/plugin-camera",
+                "draki": {
+                    "targets": ["macos", "linux", "windows"],
+                    "bundleMetadata": {
+                        "macosInfoPlist": [["NSCameraUsageDescription", "Capture photos"]],
+                        "macosUrlSchemes": ["acmecam"],
+                        "linuxMimeTypes": ["x-scheme-handler/acmecam"],
+                        "windowsUrlSchemes": ["acmecam"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Desktop bundle merges and deduplicates metadata across draki.json plugins, direct, and transitive Draki packages.
+        let macos_resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("desktop bundle with transitive plugin should resolve");
+
+        assert_eq!(macos_resolved.plugin_metadata.macos_info_plist.len(), 3);
+        assert!(
+            macos_resolved
+                .plugin_metadata
+                .macos_info_plist
+                .iter()
+                .any(|(k, v)| k == "NSScreenCaptureUsageDescription" && v.contains("Acme Studio"))
+        );
+        assert!(
+            macos_resolved
+                .plugin_metadata
+                .macos_info_plist
+                .iter()
+                .any(|(k, v)| k == "NSLocationWhenInUseUsageDescription" && v == "Suite location")
+        );
+        assert!(
+            macos_resolved
+                .plugin_metadata
+                .macos_info_plist
+                .iter()
+                .any(|(k, v)| k == "NSCameraUsageDescription" && v == "Capture photos")
+        );
+        assert_eq!(
+            macos_resolved.plugin_metadata.macos_url_schemes,
+            vec!["acmecam"]
+        );
+        assert_eq!(
+            macos_resolved.plugin_metadata.linux_mime_types,
+            vec!["x-scheme-handler/acmecam"]
+        );
+        assert_eq!(
+            macos_resolved.plugin_metadata.windows_url_schemes,
+            vec!["acmecam"]
+        );
+
+        // WASM bundle rejects the transitive desktop-only Draki package upfront.
+        let wasm_err = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("wasm".to_string()),
+            bundles: Some(vec![BundleFormat::Wasm]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect_err("transitive desktop-only package must block wasm bundle");
+
+        assert!(matches!(
+            wasm_err.downcast_ref::<crate::manifest::ManifestError>(),
+            Some(crate::manifest::ManifestError::IncompatibleTarget {
+                package,
+                target: TargetPlatform::Wasm,
+                ..
+            }) if package == "@draki/plugin-camera"
+        ));
+    }
+
+    #[test]
+    fn forwards_devtools_feature_only_for_debug_bundles_with_devtools_enabled() {
         let tmp = TempDir::new().expect("temp dir");
 
         // 1. Iced + --debug + devtools: true => adds `--features draki-iced-core/devtools` and omits `--release`.
@@ -1224,7 +1409,7 @@ fn main() {
             iced_cmd.args
         );
 
-        // 2. GPUI + --debug + devtools: true => succeeds without `draki-iced-core/devtools`.
+        // 2. GPUI + --debug + devtools: true => adds `--features draki-gpui-core/devtools` and omits `--release`.
         let gpui_dev = tmp.path().join("gpui-devtools");
         fs::create_dir_all(&gpui_dev).unwrap();
         fs::write(
@@ -1254,24 +1439,95 @@ fn main() {
             .expect("build command planned");
         assert!(!gpui_cmd.args.iter().any(|a| a == "--release"));
         assert!(
-            !gpui_cmd.args.iter().any(|a| a == "--features"),
-            "gpui debug bundle must not pass iced devtools feature: {:?}",
+            gpui_cmd
+                .args
+                .windows(2)
+                .any(|w| w == ["--features", "draki-gpui-core/devtools"]),
+            "expected `--features draki-gpui-core/devtools` in {:?}",
             gpui_cmd.args
         );
 
-        // 3. Iced + --debug + devtools: false => does NOT pass `draki-iced-core/devtools`.
-        let iced_plain = tmp.path().join("iced-no-devtools");
-        fs::create_dir_all(&iced_plain).unwrap();
+        // 3. Iced & GPUI + devtools: false (both debug and release) => never adds `--features`.
+        for engine in ["iced", "gpui"] {
+            let plain_dir = tmp.path().join(format!("{engine}-no-devtools"));
+            fs::create_dir_all(&plain_dir).unwrap();
+            fs::write(
+                plain_dir.join("draki.json"),
+                format!(r#"{{"engine": "{engine}", "devtools": false}}"#),
+            )
+            .unwrap();
+
+            for debug in [true, false] {
+                let plain_resolved = resolve_bundle_execution(&BundleCliArgs {
+                    config: plain_dir.join("draki.json"),
+                    target: Some("aarch64-apple-darwin".to_string()),
+                    bundles: Some(vec![BundleFormat::App]),
+                    runner: CliBuildRunner::Auto,
+                    out_dir: None,
+                    binary: None,
+                    skip_codegen: false,
+                    debug,
+                    no_sign: true,
+                    updater: false,
+                    dry_run: true,
+                })
+                .expect("bundle without devtools should resolve");
+
+                let plain_cmd = plain_resolved
+                    .plan
+                    .build_command
+                    .expect("build command planned");
+                assert_eq!(
+                    plain_cmd.args.iter().any(|a| a == "--release"),
+                    !debug,
+                    "{engine} (debug={debug}) release flag mismatch: {:?}",
+                    plain_cmd.args
+                );
+                assert!(
+                    !plain_cmd.args.iter().any(|a| a == "--features"),
+                    "{engine} (debug={debug}) without devtools must not add devtools feature: {:?}",
+                    plain_cmd.args
+                );
+            }
+        }
+
+        // 4. Explicit `--binary` + --debug + devtools: true => skips compile (`build_command` is None).
+        let explicit_bin = gpui_dev.join("prebuilt-gpui");
+        fs::write(&explicit_bin, b"#!/bin/sh\n").unwrap();
+        let prebuilt_resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: gpui_dev.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: Some(explicit_bin),
+            skip_codegen: false,
+            debug: true,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("explicit binary debug bundle with devtools: true should resolve");
+        assert!(prebuilt_resolved.plan.build_command.is_none());
+    }
+
+    #[test]
+    fn rejects_wasm_bundle_with_devtools_enabled_even_in_debug_mode() {
+        let tmp = TempDir::new().expect("temp dir");
+
+        // Iced supports WASM in general, so `devtools: true` fails with the WASM devtools guard.
+        let iced_project = tmp.path().join("wasm-devtools-iced");
+        fs::create_dir_all(&iced_project).unwrap();
         fs::write(
-            iced_plain.join("draki.json"),
-            r#"{"engine": "iced", "devtools": false}"#,
+            iced_project.join("draki.json"),
+            r#"{"engine": "iced", "devtools": true}"#,
         )
         .unwrap();
 
-        let plain_resolved = resolve_bundle_execution(&BundleCliArgs {
-            config: iced_plain.join("draki.json"),
-            target: Some("aarch64-apple-darwin".to_string()),
-            bundles: Some(vec![BundleFormat::App]),
+        let iced_err = resolve_bundle_execution(&BundleCliArgs {
+            config: iced_project.join("draki.json"),
+            target: Some("wasm".to_string()),
+            bundles: Some(vec![BundleFormat::Wasm]),
             runner: CliBuildRunner::Auto,
             out_dir: None,
             binary: None,
@@ -1281,52 +1537,75 @@ fn main() {
             updater: false,
             dry_run: true,
         })
-        .expect("debug iced bundle without devtools should resolve");
+        .expect_err("debug Iced WASM bundle with devtools: true must fail fast");
 
-        let plain_cmd = plain_resolved
-            .plan
-            .build_command
-            .expect("build command planned");
+        let iced_msg = iced_err.to_string();
         assert!(
-            !plain_cmd.args.iter().any(|a| a == "--features"),
-            "iced debug bundle without devtools must not add devtools feature: {:?}",
-            plain_cmd.args
+            iced_msg.contains("WebAssembly") && iced_msg.contains("\"devtools\": true"),
+            "unexpected wasm devtools error for iced: {iced_msg}"
         );
-    }
 
-    #[test]
-    fn rejects_wasm_bundle_with_devtools_enabled_even_in_debug_mode() {
-        let tmp = TempDir::new().expect("temp dir");
-        for engine in ["iced", "gpui"] {
-            let project = tmp.path().join(format!("wasm-devtools-{engine}"));
-            fs::create_dir_all(&project).unwrap();
-            fs::write(
-                project.join("draki.json"),
-                format!(r#"{{"engine": "{engine}", "devtools": true}}"#),
-            )
-            .unwrap();
+        // GPUI also supports WASM, so `devtools: true` fails with the WASM devtools guard.
+        let gpui_project = tmp.path().join("wasm-devtools-gpui");
+        fs::create_dir_all(&gpui_project).unwrap();
+        fs::write(
+            gpui_project.join("draki.json"),
+            r#"{"engine": "gpui", "devtools": true}"#,
+        )
+        .unwrap();
 
-            let err = resolve_bundle_execution(&BundleCliArgs {
-                config: project.join("draki.json"),
-                target: Some("wasm".to_string()),
-                bundles: Some(vec![BundleFormat::Wasm]),
-                runner: CliBuildRunner::Auto,
-                out_dir: None,
-                binary: None,
-                skip_codegen: false,
-                debug: true,
-                no_sign: true,
-                updater: false,
-                dry_run: true,
+        let gpui_err = resolve_bundle_execution(&BundleCliArgs {
+            config: gpui_project.join("draki.json"),
+            target: Some("wasm".to_string()),
+            bundles: Some(vec![BundleFormat::Wasm]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: true,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect_err("debug GPUI WASM bundle with devtools: true must fail fast");
+
+        let gpui_msg = gpui_err.to_string();
+        assert!(
+            gpui_msg.contains("WebAssembly") && gpui_msg.contains("\"devtools\": true"),
+            "unexpected wasm devtools error for gpui: {gpui_msg}"
+        );
+
+        // TUI is desktop-only, so WASM fails upfront with `EngineUnsupportedTarget`.
+        let tui_project = tmp.path().join("wasm-devtools-tui");
+        fs::create_dir_all(&tui_project).unwrap();
+        fs::write(
+            tui_project.join("draki.json"),
+            r#"{"engine": "tui", "devtools": true}"#,
+        )
+        .unwrap();
+
+        let tui_err = resolve_bundle_execution(&BundleCliArgs {
+            config: tui_project.join("draki.json"),
+            target: Some("wasm".to_string()),
+            bundles: Some(vec![BundleFormat::Wasm]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: true,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect_err("TUI WASM bundle must fail fast with EngineUnsupportedTarget");
+
+        assert!(matches!(
+            tui_err.downcast_ref::<BundlerError>(),
+            Some(BundlerError::EngineUnsupportedTarget {
+                engine: draki_runtime::EngineKind::Tui,
+                target: TargetPlatform::Wasm,
             })
-            .expect_err("debug WASM bundle with devtools: true must fail fast");
-
-            let msg = err.to_string();
-            assert!(
-                msg.contains("WebAssembly") && msg.contains("\"devtools\": true"),
-                "unexpected wasm devtools error for {engine}: {msg}"
-            );
-        }
+        ));
     }
 
     #[test]
@@ -1361,7 +1640,7 @@ fn main() {
             vec!["build", "--features", "alpha,draki-iced-core/devtools"]
         );
 
-        // Merges into `-F` and `--features=`.
+        // Merges into `-F`, `-F=`, `--features=`, and empty feature values; deduplicates space-delimited lists.
         let mut with_short = vec!["build".to_string(), "-F".to_string(), "beta".to_string()];
         append_cargo_feature(&mut with_short, "draki-iced-core/devtools");
         assert_eq!(
@@ -1369,11 +1648,47 @@ fn main() {
             vec!["build", "-F", "beta,draki-iced-core/devtools"]
         );
 
+        let mut with_short_eq = vec!["build".to_string(), "-F=delta".to_string()];
+        append_cargo_feature(&mut with_short_eq, "draki-iced-core/devtools");
+        assert_eq!(
+            with_short_eq,
+            vec!["build", "-F=delta,draki-iced-core/devtools"]
+        );
+
         let mut with_eq = vec!["build".to_string(), "--features=gamma".to_string()];
         append_cargo_feature(&mut with_eq, "draki-iced-core/devtools");
         assert_eq!(
             with_eq,
             vec!["build", "--features=gamma,draki-iced-core/devtools"]
+        );
+
+        let mut with_empty_eq = vec!["build".to_string(), "--features=".to_string()];
+        append_cargo_feature(&mut with_empty_eq, "draki-iced-core/devtools");
+        assert_eq!(
+            with_empty_eq,
+            vec!["build", "--features=draki-iced-core/devtools"]
+        );
+
+        let mut with_empty_separate = vec![
+            "build".to_string(),
+            "--features".to_string(),
+            String::new(),
+        ];
+        append_cargo_feature(&mut with_empty_separate, "draki-iced-core/devtools");
+        assert_eq!(
+            with_empty_separate,
+            vec!["build", "--features", "draki-iced-core/devtools"]
+        );
+
+        let mut with_space_dup = vec![
+            "build".to_string(),
+            "--features".to_string(),
+            "alpha draki-iced-core/devtools".to_string(),
+        ];
+        append_cargo_feature(&mut with_space_dup, "draki-iced-core/devtools");
+        assert_eq!(
+            with_space_dup,
+            vec!["build", "--features", "alpha draki-iced-core/devtools"]
         );
 
         // Inserts before `--` and ignores `--features` appearing after `--`.

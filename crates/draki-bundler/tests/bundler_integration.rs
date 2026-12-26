@@ -1722,6 +1722,102 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         }
     ));
 
+    // 2b. Engine-unsupported target platform (TUI is desktop-only and does not support WASM),
+    // including explicit format requests and prebuilt `--binary` inputs.
+    let fake_wasm = create_dummy_binary(tmp.path(), "demo.wasm", b"\0asm\x01\x00\x00\x00");
+    for (wasm_target, requested_formats, explicit_binary) in [
+        ("wasm", None, None),
+        ("wasm32-unknown-unknown", None, None),
+        ("wasm", Some(vec![BundleFormat::Wasm]), None),
+        ("wasm", Some(vec![BundleFormat::Wasm]), Some(fake_wasm)),
+    ] {
+        let tui_wasm_err = plan_bundle(&BundlePlanRequest {
+            engine: EngineKind::Tui,
+            target_dir: tmp.path().join("target"),
+            binary_name: "demo".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            target: Some(wasm_target.to_string()),
+            requested_formats,
+            configured_formats: Vec::new(),
+            runner: BuildRunner::Auto,
+            out_dir: None,
+            explicit_binary,
+            release: true,
+            emit_updater_manifest: false,
+        })
+        .expect_err("TUI must fail fast for WASM target in plan_bundle");
+        assert!(matches!(
+            tui_wasm_err,
+            BundlerError::EngineUnsupportedTarget {
+                engine: EngineKind::Tui,
+                target: TargetPlatform::Wasm,
+            }
+        ));
+    }
+
+    // 2c. Positive plan_bundle controls: GPUI succeeds for desktop and WASM, Iced succeeds for WASM.
+    let gpui_desktop_plan = plan_bundle(&BundlePlanRequest {
+        engine: EngineKind::Gpui,
+        target_dir: tmp.path().join("target"),
+        binary_name: "demo".to_string(),
+        host_triple: "aarch64-apple-darwin".to_string(),
+        target: Some("aarch64-apple-darwin".to_string()),
+        requested_formats: None,
+        configured_formats: Vec::new(),
+        runner: BuildRunner::Auto,
+        out_dir: None,
+        explicit_binary: None,
+        release: true,
+        emit_updater_manifest: false,
+    })
+    .expect("GPUI desktop bundle plan should succeed");
+    assert_eq!(gpui_desktop_plan.engine, EngineKind::Gpui);
+    assert_eq!(gpui_desktop_plan.target_platform, TargetPlatform::Macos);
+    assert_eq!(
+        gpui_desktop_plan.formats,
+        vec![BundleFormat::App, BundleFormat::Dmg]
+    );
+
+    let gpui_wasm_plan = plan_bundle(&BundlePlanRequest {
+        engine: EngineKind::Gpui,
+        target_dir: tmp.path().join("target"),
+        binary_name: "demo".to_string(),
+        host_triple: "aarch64-apple-darwin".to_string(),
+        target: Some("wasm".to_string()),
+        requested_formats: None,
+        configured_formats: Vec::new(),
+        runner: BuildRunner::Auto,
+        out_dir: None,
+        explicit_binary: None,
+        release: true,
+        emit_updater_manifest: false,
+    })
+    .expect("GPUI WASM bundle plan should succeed");
+    assert_eq!(gpui_wasm_plan.engine, EngineKind::Gpui);
+    assert_eq!(gpui_wasm_plan.target_triple, "wasm32-unknown-unknown");
+    assert_eq!(gpui_wasm_plan.target_platform, TargetPlatform::Wasm);
+    assert_eq!(gpui_wasm_plan.formats, vec![BundleFormat::Wasm]);
+
+    let iced_wasm_plan = plan_bundle(&BundlePlanRequest {
+        engine: EngineKind::Iced,
+        target_dir: tmp.path().join("target"),
+        binary_name: "demo".to_string(),
+        host_triple: "aarch64-apple-darwin".to_string(),
+        target: Some("wasm".to_string()),
+        requested_formats: None,
+        configured_formats: Vec::new(),
+        runner: BuildRunner::Auto,
+        out_dir: None,
+        explicit_binary: None,
+        release: true,
+        emit_updater_manifest: false,
+    })
+    .expect("Iced WASM bundle plan should succeed");
+    assert_eq!(iced_wasm_plan.engine, EngineKind::Iced);
+    assert_eq!(iced_wasm_plan.target_triple, "wasm32-unknown-unknown");
+    assert_eq!(iced_wasm_plan.target_platform, TargetPlatform::Wasm);
+    assert_eq!(iced_wasm_plan.formats, vec![BundleFormat::Wasm]);
+
     // 3. Missing binary file during bundle execution.
     let missing_err = bundle_project(&BundleOptions {
         project_dir: tmp.path().to_path_buf(),

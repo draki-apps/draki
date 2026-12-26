@@ -452,8 +452,18 @@ mod tests {
                 TargetPlatform::Windows,
             ]
         );
+        assert!(!Engine::Tui.capabilities().supports_wasm_bundle);
         assert!(!Engine::Tui.supports_target(TargetPlatform::Wasm));
-        assert!(Engine::Tui.supported_bundles(TargetPlatform::Wasm).is_empty());
+        assert!(
+            Engine::Tui
+                .supported_bundles(TargetPlatform::Wasm)
+                .is_empty()
+        );
+        assert!(
+            Engine::Tui
+                .default_bundles(TargetPlatform::Wasm)
+                .is_empty()
+        );
 
         assert_eq!(Engine::Web.as_str(), "web");
         assert_eq!(Engine::Web.to_string(), "web");
@@ -471,20 +481,50 @@ mod tests {
             &[BundleFormat::Wasm]
         );
 
+        assert_eq!(
+            Engine::Iced.supported_targets(),
+            &[
+                TargetPlatform::Macos,
+                TargetPlatform::Linux,
+                TargetPlatform::Windows,
+                TargetPlatform::Wasm,
+            ]
+        );
+        assert!(Engine::Iced.capabilities().supports_wasm_bundle);
+        assert!(Engine::Iced.supports_target(TargetPlatform::Wasm));
+        assert_eq!(
+            Engine::Iced.supported_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
+        assert_eq!(
+            Engine::Iced.default_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
+
+        assert_eq!(
+            Engine::Gpui.supported_targets(),
+            &[
+                TargetPlatform::Macos,
+                TargetPlatform::Linux,
+                TargetPlatform::Windows,
+                TargetPlatform::Wasm,
+            ]
+        );
+        assert!(Engine::Gpui.capabilities().supports_wasm_bundle);
+        assert!(Engine::Gpui.supports_target(TargetPlatform::Wasm));
+        assert_eq!(
+            Engine::Gpui.supported_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
+        assert_eq!(
+            Engine::Gpui.default_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
+
         for engine in [Engine::Iced, Engine::Gpui] {
-            assert_eq!(
-                engine.supported_targets(),
-                &[
-                    TargetPlatform::Macos,
-                    TargetPlatform::Linux,
-                    TargetPlatform::Windows,
-                    TargetPlatform::Wasm,
-                ]
-            );
             assert!(engine.supports_target(TargetPlatform::Macos));
             assert!(engine.supports_target(TargetPlatform::Linux));
             assert!(engine.supports_target(TargetPlatform::Windows));
-            assert!(engine.supports_target(TargetPlatform::Wasm));
 
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Macos),
@@ -513,14 +553,6 @@ mod tests {
             assert_eq!(
                 engine.default_bundles(TargetPlatform::Windows),
                 &[BundleFormat::PortableZip, BundleFormat::Nsis]
-            );
-            assert_eq!(
-                engine.supported_bundles(TargetPlatform::Wasm),
-                &[BundleFormat::Wasm]
-            );
-            assert_eq!(
-                engine.default_bundles(TargetPlatform::Wasm),
-                &[BundleFormat::Wasm]
             );
         }
     }
@@ -570,7 +602,17 @@ mod tests {
         ] {
             let err = DrakiConfig::parse_str(raw, Path::new("draki.json"))
                 .expect_err("non-boolean devtools must be rejected");
-            assert!(matches!(err, ConfigError::ParseFailed { .. }));
+            match err {
+                ConfigError::ParseFailed { path, source } => {
+                    assert_eq!(path, Path::new("draki.json"));
+                    let msg = source.to_string();
+                    assert!(
+                        msg.contains("boolean"),
+                        "expected boolean type error for `{raw}`, got: {msg}"
+                    );
+                }
+                other => panic!("expected ParseFailed, got {other:?}"),
+            }
         }
     }
 
@@ -600,6 +642,12 @@ mod tests {
             .expect("full gpui config with bundle & plugins should parse");
 
         assert_eq!(cfg.engine, Engine::Gpui);
+        assert_eq!(cfg.app_dir, "./ui");
+        assert_eq!(cfg.out_dir, "./src/ui_gen");
+        assert_eq!(cfg.default_theme, ThemeMode::Light);
+        assert_eq!(cfg.file_name, "router.rs");
+        assert!(!cfg.format);
+        assert!(!cfg.devtools);
         assert_eq!(cfg.plugins, vec!["screenshot", "deep-link"]);
 
         let bundle = cfg.bundle.as_ref().expect("bundle section present");
@@ -608,6 +656,7 @@ mod tests {
         assert_eq!(bundle.version.as_deref(), Some("1.2.3"));
         assert_eq!(bundle.targets, vec![BundleFormat::App, BundleFormat::Dmg]);
         assert!(bundle.updater.enabled);
+        assert_eq!(bundle.updater.channel.as_deref(), Some("stable"));
 
         let meta = cfg.resolve_plugin_bundle_metadata("acme-notes");
         assert!(
@@ -707,16 +756,35 @@ mod tests {
 
     #[test]
     fn rejects_invalid_mdx_config_field_types() {
-        for raw in [
-            r#"{"engine": "iced", "mdx": "enabled"}"#,
-            r#"{"engine": "iced", "mdx": [1]}"#,
-            r#"{"engine": "iced", "mdx": {"prose": {"copyableCode": "true"}}}"#,
-            r#"{"engine": "iced", "mdx": {"prose": {"showLineNumbers": 1}}}"#,
-            r#"{"engine": "iced", "mdx": {"shiki": "github-dark"}}"#,
+        for (raw, expected_substr) in [
+            (r#"{"engine": "iced", "mdx": "enabled"}"#, "struct MdxConfig"),
+            (r#"{"engine": "iced", "mdx": [1]}"#, "struct MdxProseConfig"),
+            (
+                r#"{"engine": "iced", "mdx": {"prose": {"copyableCode": "true"}}}"#,
+                "boolean",
+            ),
+            (
+                r#"{"engine": "iced", "mdx": {"prose": {"showLineNumbers": 1}}}"#,
+                "boolean",
+            ),
+            (
+                r#"{"engine": "iced", "mdx": {"shiki": "github-dark"}}"#,
+                "struct MdxShikiConfig",
+            ),
         ] {
             let err = DrakiConfig::parse_str(raw, Path::new("draki.json"))
                 .expect_err("malformed mdx config must be rejected");
-            assert!(matches!(err, ConfigError::ParseFailed { .. }));
+            match err {
+                ConfigError::ParseFailed { path, source } => {
+                    assert_eq!(path, Path::new("draki.json"));
+                    let msg = source.to_string();
+                    assert!(
+                        msg.contains(expected_substr),
+                        "expected `{expected_substr}` in error for `{raw}`, got: {msg}"
+                    );
+                }
+                other => panic!("expected ParseFailed, got {other:?}"),
+            }
         }
     }
 
@@ -782,13 +850,33 @@ mod tests {
     fn rejects_invalid_engine() {
         let err = DrakiConfig::parse_str(r#"{"engine": "gtk"}"#, Path::new("draki.json"))
             .expect_err("unknown engine must be rejected");
-        assert!(matches!(err, ConfigError::ParseFailed { .. }));
+        match err {
+            ConfigError::ParseFailed { path, source } => {
+                assert_eq!(path, Path::new("draki.json"));
+                let msg = source.to_string();
+                assert!(
+                    msg.contains("unknown variant"),
+                    "expected `unknown variant` error, got: {msg}"
+                );
+            }
+            other => panic!("expected ParseFailed, got {other:?}"),
+        }
     }
 
     #[test]
     fn rejects_missing_engine() {
         let err = DrakiConfig::parse_str(r#"{"appDir": "./app"}"#, Path::new("draki.json"))
             .expect_err("missing engine must be rejected");
-        assert!(matches!(err, ConfigError::ParseFailed { .. }));
+        match err {
+            ConfigError::ParseFailed { path, source } => {
+                assert_eq!(path, Path::new("draki.json"));
+                let msg = source.to_string();
+                assert!(
+                    msg.contains("missing field"),
+                    "expected `missing field` error, got: {msg}"
+                );
+            }
+            other => panic!("expected ParseFailed, got {other:?}"),
+        }
     }
 }

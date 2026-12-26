@@ -3,23 +3,24 @@
 //! Preserves GPUI's element picker and `gpui-component`'s live `DivInspector` (Origin / Size /
 //! Content Size / live Rust & JSON style editors) while adding TSX Source Map, Component Stack,
 //! Tailwind `className`, live Router history & route jumps, Animation & Theme controls, and
-//! Recent Actions + `PageState` inspection powered by the shared [`draki_devtools::DevToolsHub`].
+//! Recent Actions + `PageState` inspection powered by the shared `draki_devtools::DevToolsHub`.
 
 use gpui::App;
 
 /// Registers the Draki-enhanced GPUI Inspector renderer right after `gpui_component::init(cx)`.
 ///
-/// Compiles to a zero-overhead no-op in release builds when the `inspector` feature is disabled.
-#[cfg(any(feature = "inspector", debug_assertions))]
+/// Compiles to a zero-overhead no-op when the `devtools` feature is disabled, or in release
+/// builds when the `inspector` feature is disabled.
+#[cfg(all(feature = "devtools", any(feature = "inspector", debug_assertions)))]
 pub fn init(cx: &mut App) {
     cx.set_inspector_renderer(Box::new(detail::render_draki_inspector));
 }
 
-/// No-op stub when GPUI inspector support is disabled in release builds.
-#[cfg(not(any(feature = "inspector", debug_assertions)))]
+/// No-op stub when DevTools or GPUI inspector support is disabled.
+#[cfg(not(all(feature = "devtools", any(feature = "inspector", debug_assertions))))]
 pub fn init(_cx: &mut App) {}
 
-#[cfg(any(feature = "inspector", debug_assertions))]
+#[cfg(all(feature = "devtools", any(feature = "inspector", debug_assertions)))]
 mod detail {
     use std::sync::Arc;
 
@@ -71,20 +72,20 @@ mod detail {
         });
         let snapshot = hub.as_ref().map(|h| h.snapshot());
 
-        let panel = v_flex().id("draki-inspector-panel");
-        #[cfg(debug_assertions)]
-        let panel = panel.on_key_down(|event, window, cx| {
-            let key = &event.keystroke;
-            if key.key != "tab" || !key.modifiers.is_subset_of(&gpui::Modifiers::shift()) {
-                return;
-            }
-            if key.modifiers.shift {
-                window.focus_prev(cx);
-            } else {
-                window.focus_next(cx);
-            }
-            cx.stop_propagation();
-        });
+        let panel = v_flex()
+            .id("draki-inspector-panel")
+            .on_key_down(|event, window, cx| {
+                let key = &event.keystroke;
+                if key.key != "tab" || !key.modifiers.is_subset_of(&gpui::Modifiers::shift()) {
+                    return;
+                }
+                if key.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            });
 
         let header = render_header(inspector, snapshot.as_ref(), cx);
         let div_states = inspector.render_inspector_states(window, cx);
@@ -907,7 +908,7 @@ mod detail {
             .into_any_element()
     }
 
-    fn truncate_preview(input: &str, max_chars: usize) -> String {
+    pub(super) fn truncate_preview(input: &str, max_chars: usize) -> String {
         let trimmed = input.trim();
         if trimmed.chars().count() <= max_chars {
             return trimmed.to_string();
@@ -915,5 +916,28 @@ mod detail {
         let mut out: String = trimmed.chars().take(max_chars).collect();
         out.push_str("...");
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_has_stable_signature_across_feature_and_profile_combinations() {
+        let _init_fn: fn(&mut gpui::App) = init;
+    }
+
+    #[cfg(all(feature = "devtools", any(feature = "inspector", debug_assertions)))]
+    #[test]
+    fn truncate_preview_trims_and_truncates_on_utf8_char_boundaries() {
+        assert_eq!(detail::truncate_preview("  hello world  ", 20), "hello world");
+        assert_eq!(detail::truncate_preview("abcdef", 6), "abcdef");
+        assert_eq!(detail::truncate_preview("abcdefg", 6), "abcdef...");
+        assert_eq!(detail::truncate_preview("", 0), "");
+        assert_eq!(detail::truncate_preview("   \t\n ", 0), "");
+        assert_eq!(detail::truncate_preview("abc", 0), "...");
+        assert_eq!(detail::truncate_preview("  你好世界🚀✨  ", 6), "你好世界🚀✨");
+        assert_eq!(detail::truncate_preview("  你好世界🚀✨  ", 5), "你好世界🚀...");
     }
 }

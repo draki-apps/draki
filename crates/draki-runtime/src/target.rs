@@ -452,18 +452,83 @@ mod tests {
     }
 
     #[test]
-    fn engines_declare_desktop_and_wasm_targets_and_bundles() {
+    fn engines_declare_honest_targets_and_bundles() {
+        let iced_caps = EngineKind::Iced.capabilities();
+        assert_eq!(
+            iced_caps.supported_targets,
+            &[
+                TargetPlatform::Macos,
+                TargetPlatform::Linux,
+                TargetPlatform::Windows,
+                TargetPlatform::Wasm,
+            ]
+        );
+        assert!(iced_caps.supports_raw_window_handle);
+        assert!(iced_caps.supports_wasm_bundle);
+        assert!(EngineKind::Iced.supports_target(TargetPlatform::Wasm));
+        assert_eq!(
+            EngineKind::Iced.supported_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
+        assert_eq!(
+            EngineKind::Iced.default_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
+
+        let gpui_caps = EngineKind::Gpui.capabilities();
+        assert_eq!(
+            gpui_caps.supported_targets,
+            &[
+                TargetPlatform::Macos,
+                TargetPlatform::Linux,
+                TargetPlatform::Windows,
+                TargetPlatform::Wasm,
+            ]
+        );
+        assert!(gpui_caps.supports_raw_window_handle);
+        assert!(gpui_caps.supports_wasm_bundle);
+        assert!(EngineKind::Gpui.supports_target(TargetPlatform::Wasm));
+        assert_eq!(
+            EngineKind::Gpui.supported_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
+        assert_eq!(
+            EngineKind::Gpui.default_bundles(TargetPlatform::Wasm),
+            &[BundleFormat::Wasm]
+        );
+
         for engine in [EngineKind::Iced, EngineKind::Gpui] {
             assert!(engine.supports_target(TargetPlatform::Macos));
             assert!(engine.supports_target(TargetPlatform::Linux));
             assert!(engine.supports_target(TargetPlatform::Windows));
-            assert!(engine.supports_target(TargetPlatform::Wasm));
             assert_eq!(
-                engine.supported_bundles(TargetPlatform::Wasm),
-                &[BundleFormat::Wasm]
+                engine.supported_bundles(TargetPlatform::Macos),
+                &[BundleFormat::App, BundleFormat::Dmg]
             );
-            assert!(engine.supported_bundles(TargetPlatform::Macos).contains(&BundleFormat::Dmg));
-            assert!(engine.supported_bundles(TargetPlatform::Linux).contains(&BundleFormat::Deb));
+            assert_eq!(
+                engine.default_bundles(TargetPlatform::Macos),
+                &[BundleFormat::App, BundleFormat::Dmg]
+            );
+            assert_eq!(
+                engine.supported_bundles(TargetPlatform::Linux),
+                &[BundleFormat::Deb, BundleFormat::Rpm, BundleFormat::AppImage]
+            );
+            assert_eq!(
+                engine.default_bundles(TargetPlatform::Linux),
+                &[BundleFormat::Deb, BundleFormat::AppImage]
+            );
+            assert_eq!(
+                engine.supported_bundles(TargetPlatform::Windows),
+                &[
+                    BundleFormat::PortableZip,
+                    BundleFormat::Nsis,
+                    BundleFormat::Msi,
+                ]
+            );
+            assert_eq!(
+                engine.default_bundles(TargetPlatform::Windows),
+                &[BundleFormat::PortableZip, BundleFormat::Nsis]
+            );
         }
         assert!(EngineKind::Tui.supports_target(TargetPlatform::Macos));
         assert!(EngineKind::Tui.supports_target(TargetPlatform::Linux));
