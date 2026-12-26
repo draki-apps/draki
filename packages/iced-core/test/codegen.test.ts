@@ -4334,7 +4334,7 @@ describe("@draki/iced-core codegen", () => {
     );
     assert.match(
       code,
-      /wrap_tracked_element\([\s\S]*?Some\("name-input"\),\s*"Input",\s*Some\(\(state\.name\.as_str\(\)\)\.to_string\(\)\),\s*devtools_hub\)/,
+      /wrap_tracked_element\([\s\S]*?Some\("name-input"\),\s*"Input",\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\),\s*devtools_hub\)/,
     );
     assert.match(
       code,

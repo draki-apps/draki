@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import {
   Column,
   Container,
   Opaque,
+  Progress,
+  Slider,
   Stack,
   StaticEvalError,
+  Table,
   Text,
   createContractAction,
   createStateProxy,
@@ -15,7 +21,68 @@ import {
   validateAndLowerNode,
 } from "@draki/core";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
-import { Float, Pin, VerticalSlider } from "../src/index.ts";
+import { Float, Pin, VerticalSlider, emitNode, formatRustCode } from "../src/index.ts";
+import { emitUnitMessageExpr } from "../src/emit/actions.ts";
+import { emitIrBoolExpr } from "../src/emit/expr.ts";
+import { emitAsStrExpr, emitFloatValueExpr } from "../src/emit/messages.ts";
+import { assertIdent, escapeRustString } from "../src/emit/primitives.ts";
+import { escapeRustString as opsEscapeRustString } from "../src/state/ops_emit.ts";
+import { AutoMessageCollector, emitAutoStateModule } from "../src/state_emit.ts";
+
+const RUST_2024_KEYWORDS = [
+  "as",
+  "async",
+  "await",
+  "break",
+  "const",
+  "continue",
+  "crate",
+  "dyn",
+  "else",
+  "enum",
+  "extern",
+  "false",
+  "fn",
+  "for",
+  "gen",
+  "if",
+  "impl",
+  "in",
+  "let",
+  "loop",
+  "match",
+  "mod",
+  "move",
+  "mut",
+  "pub",
+  "ref",
+  "return",
+  "self",
+  "Self",
+  "static",
+  "struct",
+  "super",
+  "trait",
+  "true",
+  "type",
+  "unsafe",
+  "use",
+  "where",
+  "while",
+  "abstract",
+  "become",
+  "box",
+  "do",
+  "final",
+  "macro",
+  "override",
+  "priv",
+  "try",
+  "typeof",
+  "unsized",
+  "virtual",
+  "yield",
+] as const;
 
 describe("@draki/iced-core Iced-specific primitives", () => {
   before(async () => {
@@ -139,5 +206,462 @@ describe("@draki/iced-core Iced-specific primitives", () => {
       return ctx.localStates.decls;
     });
     assert.deepEqual(decls, [{ id: "level", kind: "float", initial: 50 }]);
+  });
+
+  test("escapeRustString emits valid Rust escapes for control chars, lone surrogates, BiDi overrides, and preserves UTF-8", () => {
+    assert.equal(escapeRustString(""), '""');
+    assert.equal(escapeRustString(" ~"), '" ~"');
+    assert.equal(escapeRustString("\u0080"), '"\u0080"');
+
+    const controls = 'a\\x"c\n\r\t\0\x01\b\x0b\f\x1b\x1f\x7f—中文🚀';
+    const expectedControls =
+      '"a\\\\x\\"c\\n\\r\\t\\0\\u{01}\\u{08}\\u{0b}\\u{0c}\\u{1b}\\u{1f}\\u{7f}—中文🚀"';
+    assert.equal(escapeRustString(controls), expectedControls);
+    assert.equal(opsEscapeRustString(controls), expectedControls);
+
+    assert.equal(escapeRustString("\uD800"), '"\\u{fffd}"');
+    assert.equal(escapeRustString("\uD800a"), '"\\u{fffd}a"');
+    assert.equal(escapeRustString("\uDC00"), '"\\u{fffd}"');
+    assert.equal(escapeRustString("🚀"), '"🚀"');
+    assert.equal(escapeRustString("\uD800🚀"), '"\\u{fffd}🚀"');
+
+    const bidi = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
+    assert.equal(
+      escapeRustString(bidi),
+      '"\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}"',
+    );
+  });
+
+  test("assertIdent rejects Rust 2024 keywords, wildcard _, invalid syntax, and validates auto-state decl/op/setter/widget fields", () => {
+    for (const kw of RUST_2024_KEYWORDS) {
+      assert.throws(
+        () => assertIdent(kw, "field"),
+        (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+        `expected keyword "${kw}" to be rejected`,
+      );
+    }
+    for (const bad of ["_", "", "1abc", "a-b", "a; drop()"]) {
+      assert.throws(
+        () => assertIdent(bad, "field"),
+        (err) => err instanceof StaticEvalError && err.message.includes("Invalid Rust field"),
+        `expected invalid identifier "${bad}" to be rejected`,
+      );
+    }
+    for (const ok of ["match_count", "Match", "_leading", "valid_name_2"]) {
+      assert.equal(assertIdent(ok, "field"), ok);
+    }
+
+    const badDeclCollector = new AutoMessageCollector([
+      { id: "gen", kind: "bool", initial: false },
+    ]);
+    assert.throws(
+      () => emitAutoStateModule("page_test", "State", "Message", badDeclCollector),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+
+    const opCollector = new AutoMessageCollector([{ id: "ok", kind: "bool", initial: false }]);
+    assert.throws(
+      () => opCollector.registerAction([{ op: "toggle", field: "match" }]),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+    assert.throws(
+      () =>
+        opCollector.registerAction([
+          { op: "push_from", field: "ok", source_field: "type", trim: true, skip_empty: true },
+        ]),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+    assert.throws(
+      () => opCollector.registerSetter("_"),
+      (err) => err instanceof StaticEvalError && err.message.includes("Invalid Rust state field"),
+    );
+    assert.throws(
+      () => opCollector.registerWidgetAction("async", "text_editor"),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+    assert.throws(
+      () => opCollector.registerWidgetAction("ok", "text_editor", "gen"),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+    assert.throws(
+      () => opCollector.registerWidgetAction("ok", "text_editor", undefined, "box"),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+  });
+
+  test("registerSetter distinguishes empty template from raw setter, escapes braces, and rejects unsupported kinds", () => {
+    const collector = new AutoMessageCollector([
+      { id: "msg", kind: "string", initial: "" },
+      { id: "lit_msg", kind: "string", initial: "" },
+      { id: "json_msg", kind: "string", initial: "" },
+      { id: "multi_msg", kind: "string", initial: "" },
+      { id: "wrapped_msg", kind: "string", initial: "" },
+      { id: "nested_msg", kind: "string", initial: "" },
+      { id: "tags", kind: "string_list", initial: [] },
+    ]);
+
+    const rawVariant = collector.registerSetter("msg");
+    const emptyTplVariant = collector.registerSetter("msg", "");
+    assert.notEqual(rawVariant, emptyTplVariant);
+    assert.equal(rawVariant, "SetMsg");
+    assert.equal(emptyTplVariant, "FormatMsg");
+
+    collector.registerSetter("lit_msg", "{v}");
+    collector.registerSetter("json_msg", '{"value": "{}"}');
+    collector.registerSetter("multi_msg", "first={} second={}");
+    collector.registerSetter("wrapped_msg", "{item: {}}");
+    collector.registerSetter("nested_msg", "{{}}");
+
+    assert.throws(
+      () => collector.registerSetter("tags"),
+      (err) => err instanceof StaticEvalError && err.message.includes("string_list"),
+    );
+
+    const mod = emitAutoStateModule("page_fmt", "State", "Message", collector);
+    assert.ok(mod.code.includes("self.msg = v;"));
+    assert.ok(mod.code.includes('let _ = v;\n                    self.msg = "".to_string();'));
+    assert.ok(
+      mod.code.includes('let _ = v;\n                    self.lit_msg = "{v}".to_string();'),
+    );
+    assert.ok(!mod.code.includes('self.lit_msg = format!('));
+    assert.ok(mod.code.includes('self.json_msg = format!("{{\\"value\\": \\"{v}\\"}}");'));
+    assert.ok(mod.code.includes('self.multi_msg = format!("first={v} second={v}");'));
+    assert.ok(mod.code.includes('self.wrapped_msg = format!("{{item: {v}}}");'));
+    assert.ok(mod.code.includes('self.nested_msg = format!("{{{v}}}");'));
+  });
+
+  test("emits dynamic <Table> via real lowering for default, data, and ui sources, and rejects missing table_spec", () => {
+    const defaultState = createStateProxy<{ rows: Array<{ name: string }> }>();
+    const dataState = createStateProxy<{ entries: Array<{ name: string }> }>([], {
+      source: "data",
+    });
+    const uiState = createStateProxy<{ entries: Array<{ name: string }> }>([], { source: "ui" });
+
+    const defaultIr = validateAndLowerNode(
+      <Table
+        rows={defaultState.rows}
+        columns={[{ header: "Name", render: (row) => <Text>{row.name}</Text> }]}
+      />,
+    );
+    const dataIr = validateAndLowerNode(
+      <Table
+        rows={dataState.entries}
+        columns={[{ header: "Name", render: (row) => <Text>{row.name}</Text> }]}
+      />,
+    );
+    const uiIr = validateAndLowerNode(
+      <Table
+        rows={uiState.entries}
+        columns={[{ header: "Name", render: (row) => <Text>{row.name}</Text> }]}
+      />,
+    );
+
+    const ctx = {
+      mode: { kind: "routed_page" as const, pages: [] },
+      dataReceiver: "state.data",
+      uiReceiver: "state.ui",
+    };
+
+    const defaultRust = emitNode(defaultIr, ctx);
+    assert.ok(defaultRust.includes("state.rows.iter()"));
+    assert.ok(defaultRust.includes("|row| iced::Element::from(iced::widget::text(&row.name))"));
+
+    const dataRust = emitNode(dataIr, ctx);
+    assert.ok(dataRust.includes("state.data.entries.iter()"));
+
+    const uiRust = emitNode(uiIr, ctx);
+    assert.ok(uiRust.includes("state.ui.entries.iter()"));
+
+    assert.throws(
+      () => emitNode({ tag: "Table", props: {}, children: [] }, ctx),
+      (err) => err instanceof StaticEvalError && err.message.includes("table_spec"),
+    );
+  });
+
+  test("handles text_editor independently across emitIrBoolExpr, emitContractActionArg, emitAsStrExpr, and emits safe float casts", () => {
+    const makeCtx = (collector: AutoMessageCollector) => ({
+      mode: {
+        kind: "routed_page" as const,
+        pages: [{ segments: [], variantName: "Home" }],
+        msgPath: "page_home::Message",
+      },
+      dataReceiver: "state.data",
+      uiReceiver: "state.ui",
+      dataMsgPath: "page_home_data::Message",
+      uiMsgPath: "page_home_ui::UiMessage",
+      autoMessages: collector,
+    });
+
+    // 1. emitIrBoolExpr: data name-collision does not cache UI editor; ui source caches and checks emptiness.
+    const boolCollector = new AutoMessageCollector([
+      { id: "notes", kind: "text_editor", initial: "draft" },
+    ]);
+    const boolCtx = makeCtx(boolCollector);
+    assert.equal(
+      emitIrBoolExpr({ kind: "state", path: ["notes"], source: "data" }, boolCtx),
+      "state.data.notes",
+    );
+    assert.equal(boolCollector.cachedTextEditors.has("notes"), false);
+    assert.equal(
+      emitIrBoolExpr({ kind: "state", path: ["notes"], source: "ui" }, boolCtx),
+      "!state.ui.__draki_text_notes.is_empty()",
+    );
+    assert.equal(boolCollector.cachedTextEditors.has("notes"), true);
+
+    // 2. emitContractActionArg: fresh collector proves caching and data name-collision isolation.
+    const actionCollector = new AutoMessageCollector([
+      { id: "notes", kind: "text_editor", initial: "draft" },
+    ]);
+    const actionCtx = makeCtx(actionCollector);
+    assert.equal(
+      emitUnitMessageExpr(
+        {
+          kind: "contract_action",
+          variant: "SaveNotes",
+          args: [{ kind: "state", path: ["notes"], source: "data" }],
+        },
+        "Button",
+        "onClick",
+        actionCtx,
+      ),
+      "RouteEvent::Local(page_home_data::Message::SaveNotes(state.data.notes.clone()))",
+    );
+    assert.equal(actionCollector.cachedTextEditors.has("notes"), false);
+    assert.equal(
+      emitUnitMessageExpr(
+        {
+          kind: "contract_action",
+          variant: "SaveNotes",
+          args: [{ kind: "state", path: ["notes"], source: "ui" }],
+        },
+        "Button",
+        "onClick",
+        actionCtx,
+      ),
+      "RouteEvent::Local(page_home_data::Message::SaveNotes(state.ui.__draki_text_notes.clone()))",
+    );
+    assert.equal(actionCollector.cachedTextEditors.has("notes"), true);
+
+    // 3. emitAsStrExpr: fresh collectors for state and expr(state) text_editor + lifetime safety checks.
+    const strStateCollector = new AutoMessageCollector([
+      { id: "notes", kind: "text_editor", initial: "draft" },
+    ]);
+    const strStateCtx = makeCtx(strStateCollector);
+    assert.equal(
+      emitAsStrExpr({ kind: "state", path: ["notes"], source: "ui" }, strStateCtx),
+      "state.ui.__draki_text_notes.as_str()",
+    );
+    assert.equal(strStateCollector.cachedTextEditors.has("notes"), true);
+
+    const strExprCollector = new AutoMessageCollector([
+      { id: "notes", kind: "text_editor", initial: "draft" },
+    ]);
+    const strExprCtx = makeCtx(strExprCollector);
+    assert.equal(
+      emitAsStrExpr(
+        { kind: "expr", expr: { kind: "state", path: ["notes"], source: "ui" } },
+        strExprCtx,
+      ),
+      "state.ui.__draki_text_notes.as_str()",
+    );
+    assert.equal(strExprCollector.cachedTextEditors.has("notes"), true);
+
+    assert.equal(
+      emitAsStrExpr({ kind: "state", path: ["title"], source: "data" }, strExprCtx),
+      "AsRef::<str>::as_ref(&state.data.title)",
+    );
+    assert.equal(emitAsStrExpr({ kind: "param", name: "slug" }, strExprCtx), "params.slug");
+    assert.equal(emitAsStrExpr({ kind: "route_pathname" }, strExprCtx), "router.pathname()");
+    assert.equal(
+      emitAsStrExpr({ kind: "route_query", key: "tab" }, strExprCtx),
+      'router.query("tab").unwrap_or("")',
+    );
+    assert.equal(emitAsStrExpr({ kind: "theme_name" }, strExprCtx), "theme_mode.as_str()");
+    assert.equal(
+      emitAsStrExpr({ kind: "expr", expr: { kind: "literal_string", value: "ok" } }, strExprCtx),
+      '"ok"',
+    );
+    assert.equal(
+      emitAsStrExpr({ kind: "expr", expr: { kind: "param", name: "slug" } }, strExprCtx),
+      "params.slug",
+    );
+    assert.equal(
+      emitAsStrExpr({ kind: "expr", expr: { kind: "route_pathname" } }, strExprCtx),
+      "router.pathname()",
+    );
+    assert.equal(
+      emitAsStrExpr({ kind: "expr", expr: { kind: "theme_name" } }, strExprCtx),
+      "theme_mode.as_str()",
+    );
+    assert.equal(
+      emitAsStrExpr({ kind: "loop_item", var_name: "row", path: ["label"] }, strExprCtx),
+      "AsRef::<str>::as_ref(&row.label)",
+    );
+
+    const computedExpr = {
+      kind: "expr" as const,
+      expr: { kind: "method_call" as const, method: "active_label", args: [] },
+    };
+    assert.throws(
+      () => emitAsStrExpr(computedExpr, strExprCtx),
+      (err) => err instanceof StaticEvalError && err.message.includes("computed expression"),
+    );
+    assert.equal(
+      emitAsStrExpr(computedExpr, strExprCtx, '""', true),
+      "AsRef::<str>::as_ref(&state.data.active_label())",
+    );
+
+    const ownedLoopCtx = { ...strExprCtx, loopItemOwned: true };
+    const localBorrowLoopCtx = { ...strExprCtx, loopItemLocalBorrow: true };
+    assert.throws(
+      () => emitAsStrExpr({ kind: "loop_item", var_name: "item", path: [] }, ownedLoopCtx),
+      (err) => err instanceof StaticEvalError && err.message.includes("owned or locally hoisted"),
+    );
+    assert.throws(
+      () =>
+        emitAsStrExpr(
+          { kind: "expr", expr: { kind: "loop_item", var_name: "item", path: [] } },
+          ownedLoopCtx,
+        ),
+      (err) => err instanceof StaticEvalError && err.message.includes("owned or locally hoisted"),
+    );
+    assert.throws(
+      () => emitAsStrExpr({ kind: "loop_item", var_name: "item", path: [] }, localBorrowLoopCtx),
+      (err) => err instanceof StaticEvalError && err.message.includes("owned or locally hoisted"),
+    );
+    assert.equal(
+      emitAsStrExpr({ kind: "loop_item", var_name: "item", path: [] }, ownedLoopCtx, '""', true),
+      "AsRef::<str>::as_ref(&item)",
+    );
+
+    // 4. emitAutoStateModule emits cached __draki_text_notes field, Default init, and edit-time refresh.
+    boolCollector.registerWidgetAction("notes", "text_editor");
+    const emittedUi = emitAutoStateModule("page_home_ui", "UiState", "UiMessage", boolCollector);
+    assert.ok(emittedUi.code.includes("pub __draki_text_notes: String,"));
+    assert.ok(emittedUi.code.includes('__draki_text_notes: "draft".to_string(),'));
+    assert.ok(emittedUi.code.includes("self.__draki_text_notes = self.notes.text();"));
+
+    // 5. emitFloatValueExpr: state, field loop_item, borrowed/owned scalar loop_item, op_var, method_call, Slider/Progress.
+    assert.equal(
+      emitFloatValueExpr({ kind: "state", path: ["total"], source: "data" }, strExprCtx),
+      "(state.data.total) as f32",
+    );
+    assert.equal(
+      emitFloatValueExpr({ kind: "loop_item", var_name: "row", path: ["score"] }, strExprCtx),
+      "(row.score) as f32",
+    );
+    assert.equal(
+      emitFloatValueExpr({ kind: "loop_item", var_name: "item", path: [] }, strExprCtx),
+      "(*item) as f32",
+    );
+    assert.equal(
+      emitFloatValueExpr({ kind: "loop_item", var_name: "item", path: [] }, ownedLoopCtx),
+      "(item) as f32",
+    );
+    assert.equal(
+      emitFloatValueExpr(
+        { kind: "expr", expr: { kind: "op_var", name: "x" } },
+        strExprCtx,
+      ),
+      "(*x) as f32",
+    );
+    assert.equal(
+      emitFloatValueExpr(
+        { kind: "expr", expr: { kind: "loop_item", var_name: "item", path: [] } },
+        strExprCtx,
+      ),
+      "(*item) as f32",
+    );
+    assert.equal(
+      emitFloatValueExpr(
+        { kind: "expr", expr: { kind: "method_call", method: "pct", args: [] } },
+        strExprCtx,
+      ),
+      "(state.data.pct()) as f32",
+    );
+
+    const state = createStateProxy<{ level: number }>();
+    const onLevel = createContractAction<[number]>("SetLevel", { payload: true });
+    const sliderIr = validateAndLowerNode(
+      <Column>
+        <Slider min={0} max={100} value={state.level} onChange={onLevel} />
+        <Progress min={0} max={100} value={state.level} />
+      </Column>,
+    );
+    const widgetRust = emitNode(sliderIr, strExprCtx);
+    assert.ok(widgetRust.includes("iced::widget::slider(0.0_f32..=100.0_f32, (state.level) as f32,"));
+    assert.ok(
+      widgetRust.includes("iced::widget::progress_bar(0.0_f32..=100.0_f32, (state.level) as f32)"),
+    );
+  });
+
+  test("formatRustCode handles ENOENT, exit 0 stdout/empty, non-zero stderr, EACCES, and EPIPE deterministically via PATH shims", (t) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "draki-iced-rustfmt-"));
+    const shimPath = join(tmpDir, "rustfmt");
+    const origPath = process.env.PATH;
+    const raw = "fn  demo(  ) { let x=1; }\n";
+    const captured: string[] = [];
+    const stderrMock = t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
+      captured.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    });
+
+    const installShim = (script: string, mode = 0o755) => {
+      writeFileSync(shimPath, script, "utf8");
+      chmodSync(shimPath, mode);
+    };
+
+    try {
+      // (a) ENOENT: empty PATH dir -> silent fallback
+      process.env.PATH = tmpDir;
+      assert.equal(formatRustCode(raw), raw);
+      assert.equal(stderrMock.mock.callCount(), 0);
+
+      // (b) Exit 0 with formatted stdout
+      installShim("#!/bin/sh\nprintf 'fn demo() {\\n    let x = 1;\\n}\\n'\n");
+      assert.equal(formatRustCode(raw), "fn demo() {\n    let x = 1;\n}\n");
+      assert.equal(stderrMock.mock.callCount(), 0);
+
+      // (c) Exit 0 with empty stdout -> silent fallback to raw
+      installShim("#!/bin/sh\nexit 0\n");
+      assert.equal(formatRustCode(raw), raw);
+      assert.equal(stderrMock.mock.callCount(), 0);
+
+      // (d) Non-zero exit with stderr diagnostic forwarded
+      captured.length = 0;
+      installShim("#!/bin/sh\necho 'error: expected item' >&2\nexit 1\n");
+      assert.equal(formatRustCode(raw), raw);
+      assert.ok(
+        captured.join("").includes("[draki] rustfmt failed (exit code 1): error: expected item"),
+        `unexpected stderr: ${captured.join("")}`,
+      );
+
+      // (e) Non-ENOENT spawn error (EACCES)
+      captured.length = 0;
+      installShim("#!/bin/sh\nexit 0\n", 0o644);
+      assert.equal(formatRustCode(raw), raw);
+      assert.ok(
+        captured.join("").includes("[draki] rustfmt failed (EACCES)"),
+        `unexpected EACCES stderr: ${captured.join("")}`,
+      );
+
+      // (f) Early-exit EPIPE on large stdin still forwards rustfmt stderr diagnostic
+      captured.length = 0;
+      installShim("#!/bin/sh\nexec <&-\necho 'error: syntax boom' >&2\nexit 1\n", 0o755);
+      const largeInput = "fn x() {}\n".repeat(20_000);
+      assert.equal(formatRustCode(largeInput), largeInput);
+      const epipeMsg = captured.join("");
+      assert.ok(
+        epipeMsg.includes("[draki] rustfmt failed") && epipeMsg.includes("error: syntax boom"),
+        `expected stderr diagnostic on early-exit/EPIPE, got: ${epipeMsg}`,
+      );
+    } finally {
+      if (origPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = origPath;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

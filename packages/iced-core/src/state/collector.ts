@@ -6,6 +6,7 @@ import {
   type LocalStateOp,
   type LocalWidgetActionBinding,
 } from "@draki/core";
+import { assertIdent } from "../emit/primitives.ts";
 import {
   emitSingleLocalOp,
   escapeRustString,
@@ -15,6 +16,13 @@ import {
 } from "./ops_emit.ts";
 
 export { escapeRustString, formatFloat };
+
+function formatSetterTemplate(template: string): string {
+  return template
+    .split("{}")
+    .map((part) => part.replace(/\{/g, "{{").replace(/\}/g, "}}"))
+    .join("{v}");
+}
 
 export interface EmittedMsgVariant {
   variantName: string;
@@ -54,8 +62,9 @@ export class AutoMessageCollector {
   }
 
   public markTextEditorCached(field: string): string {
-    this.cachedTextEditors.add(field);
-    return `__draki_text_${field}`;
+    const ident = assertIdent(field, "state field");
+    this.cachedTextEditors.add(ident);
+    return `__draki_text_${ident}`;
   }
 
   private allocateVariantName(preferred: string): string {
@@ -76,9 +85,10 @@ export class AutoMessageCollector {
   }
 
   private getDecl(field: string): LocalStateDecl {
-    const decl = this.declMap.get(field);
+    const ident = assertIdent(field, "state field");
+    const decl = this.declMap.get(ident);
     if (!decl) {
-      throw new StaticEvalError(`Action references unknown useUiState field "${field}".`);
+      throw new StaticEvalError(`Action references unknown useUiState field "${ident}".`);
     }
     return decl;
   }
@@ -92,16 +102,19 @@ export class AutoMessageCollector {
       case "boolean":
         return String(arg.value);
       case "state": {
-        const decl = this.getDecl(arg.field);
+        const field = assertIdent(arg.field, "state field");
+        const decl = this.getDecl(field);
         if (decl.kind === "string" || decl.kind === "string_list") {
-          return `self.${arg.field}.clone()`;
+          return `self.${field}.clone()`;
         }
-        if (decl.kind === "text_editor") return `self.${arg.field}.text()`;
-        return `self.${arg.field}`;
+        if (decl.kind === "text_editor") return `self.${field}.text()`;
+        return `self.${field}`;
       }
-      case "param":
-        this.updateParamSet.add(arg.name);
-        return `param_${arg.name}.to_string()`;
+      case "param": {
+        const name = assertIdent(arg.name, "route param");
+        this.updateParamSet.add(name);
+        return `param_${name}.to_string()`;
+      }
       case "route_pathname":
         this.updateNeedsPathname = true;
         return `route_pathname.to_string()`;
@@ -117,24 +130,25 @@ export class AutoMessageCollector {
       case "boolean":
         return `${escapeRustString(String(arg.value))}.to_string()`;
       case "state": {
-        const decl = this.getDecl(arg.field);
+        const field = assertIdent(arg.field, "state field");
+        const decl = this.getDecl(field);
         switch (decl.kind) {
           case "string":
-            return `self.${arg.field}.clone()`;
+            return `self.${field}.clone()`;
           case "text_editor":
-            return `self.${arg.field}.text()`;
+            return `self.${field}.text()`;
           case "string_list":
-            return `self.${arg.field}.join(",")`;
+            return `self.${field}.join(",")`;
           case "bool":
           case "int":
           case "float":
-            return `self.${arg.field}.to_string()`;
+            return `self.${field}.to_string()`;
           case "markdown_items":
           case "qr_data":
           case "combo_box":
           case "pane_grid":
             throw new StaticEvalError(
-              `State field "${arg.field}" (${decl.kind}) cannot be converted to a string effect argument in Iced.`,
+              `State field "${field}" (${decl.kind}) cannot be converted to a string effect argument in Iced.`,
             );
           default: {
             const _exhaustive: never = decl;
@@ -142,9 +156,11 @@ export class AutoMessageCollector {
           }
         }
       }
-      case "param":
-        this.updateParamSet.add(arg.name);
-        return `param_${arg.name}.to_string()`;
+      case "param": {
+        const name = assertIdent(arg.name, "route param");
+        this.updateParamSet.add(name);
+        return `param_${name}.to_string()`;
+      }
       case "route_pathname":
         this.updateNeedsPathname = true;
         return `route_pathname.to_string()`;
@@ -231,35 +247,47 @@ export class AutoMessageCollector {
   }
 
   public registerSetter(field: string, formatTemplate?: string): string {
-    const key = `setter:${field}:${formatTemplate ?? ""}`;
+    const fieldIdent = assertIdent(field, "state field");
+    const hasTemplate = formatTemplate !== undefined;
+    const key = hasTemplate
+      ? `setter:${fieldIdent}:fmt:${formatTemplate}`
+      : `setter:${fieldIdent}:raw`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
-    const decl = this.getDecl(field);
+    const decl = this.getDecl(fieldIdent);
     let payloadType: string;
     let bodyLines: string[];
 
     if (decl.kind === "bool") {
       payloadType = "bool";
-      bodyLines = [`self.${field} = v;`];
+      bodyLines = [`self.${fieldIdent} = v;`];
     } else if (decl.kind === "float") {
       payloadType = "f32";
-      bodyLines = [`self.${field} = v;`];
+      bodyLines = [`self.${fieldIdent} = v;`];
     } else if (decl.kind === "int") {
       payloadType = "i32";
-      bodyLines = [`self.${field} = v;`];
+      bodyLines = [`self.${fieldIdent} = v;`];
     } else if (decl.kind === "string") {
       payloadType = "String";
-      bodyLines = formatTemplate
-        ? [`self.${field} = format!(${escapeRustString(formatTemplate.replace("{}", "{v}"))});`]
-        : [`self.${field} = v;`];
+      if (hasTemplate) {
+        bodyLines = formatTemplate.includes("{}")
+          ? [
+              `self.${fieldIdent} = format!(${escapeRustString(formatSetterTemplate(formatTemplate))});`,
+            ]
+          : ["let _ = v;", `self.${fieldIdent} = ${escapeRustString(formatTemplate)}.to_string();`];
+      } else {
+        bodyLines = [`self.${fieldIdent} = v;`];
+      }
     } else {
       throw new StaticEvalError(
-        `State field "${field}" (${decl.kind}) cannot be used directly as a payload setter.`,
+        `State field "${fieldIdent}" (${decl.kind}) cannot be used directly as a payload setter.`,
       );
     }
 
-    const variantName = this.allocateVariantName(formatTemplate ? `Format_${field}` : `Set_${field}`);
+    const variantName = this.allocateVariantName(
+      hasTemplate ? `Format_${fieldIdent}` : `Set_${fieldIdent}`,
+    );
     this.variants.push({ variantName, payloadType, bodyLines, taskExprs: [] });
     this.dedupKeyToVariant.set(key, variantName);
     return variantName;
@@ -271,7 +299,12 @@ export class AutoMessageCollector {
     syncMarkdownField?: string,
     dirtyField?: string,
   ): string {
-    const key = `widget:${widgetKind}:${field}:${syncMarkdownField ?? ""}:${dirtyField ?? ""}`;
+    const fieldIdent = assertIdent(field, "state field");
+    const syncMdIdent = syncMarkdownField
+      ? assertIdent(syncMarkdownField, "state field")
+      : undefined;
+    const dirtyIdent = dirtyField ? assertIdent(dirtyField, "state field") : undefined;
+    const key = `widget:${widgetKind}:${fieldIdent}:${syncMdIdent ?? ""}:${dirtyIdent ?? ""}`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
@@ -280,28 +313,32 @@ export class AutoMessageCollector {
     let bodyLines: string[];
 
     if (widgetKind === "pane_grid_resize") {
-      preferred = `Resize_${field}`;
+      preferred = `Resize_${fieldIdent}`;
       payloadType = "iced::widget::pane_grid::ResizeEvent";
-      bodyLines = [`self.${field}.resize(v.split, v.ratio);`];
+      bodyLines = [`self.${fieldIdent}.resize(v.split, v.ratio);`];
     } else if (widgetKind === "pane_grid_drag") {
-      preferred = `Drag_${field}`;
+      preferred = `Drag_${fieldIdent}`;
       payloadType = "iced::widget::pane_grid::DragEvent";
       bodyLines = [
         "if let iced::widget::pane_grid::DragEvent::Dropped { pane, target } = v {",
-        `    self.${field}.drop(pane, target);`,
+        `    self.${fieldIdent}.drop(pane, target);`,
         "}",
       ];
     } else {
-      preferred = `Edit_${field}`;
+      preferred = `Edit_${fieldIdent}`;
       payloadType = "iced::widget::text_editor::Action";
-      bodyLines = [`self.${field}.perform(v);`];
+      bodyLines = [`self.${fieldIdent}.perform(v);`];
       const variantName = this.allocateVariantName(preferred);
       this.variants.push({
         variantName,
         payloadType,
         bodyLines,
         taskExprs: [],
-        textEditorEdit: { field, syncMarkdownField, dirtyField },
+        textEditorEdit: {
+          field: fieldIdent,
+          syncMarkdownField: syncMdIdent,
+          dirtyField: dirtyIdent,
+        },
       });
       this.dedupKeyToVariant.set(key, variantName);
       return variantName;
@@ -314,18 +351,19 @@ export class AutoMessageCollector {
   }
 
   public registerIndexedRemove(field: string): string {
-    const key = `remove_at_idx:${field}`;
+    const fieldIdent = assertIdent(field, "state field");
+    const key = `remove_at_idx:${fieldIdent}`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
-    this.getDecl(field);
-    const variantName = this.allocateVariantName(`Remove_${field}`);
+    this.getDecl(fieldIdent);
+    const variantName = this.allocateVariantName(`Remove_${fieldIdent}`);
     this.variants.push({
       variantName,
       payloadType: "usize",
       bodyLines: [
-        `if v < self.${field}.len() {`,
-        `    self.${field}.remove(v);`,
+        `if v < self.${fieldIdent}.len() {`,
+        `    self.${fieldIdent}.remove(v);`,
         "}",
       ],
       taskExprs: [],

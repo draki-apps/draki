@@ -3,6 +3,7 @@ import {
   matchHrefToRoute,
   parseHrefUrl,
   type IrChild,
+  type IrExpr,
   type IrNode,
   type IrValue,
   type PrimitiveTag,
@@ -20,6 +21,7 @@ import {
   formatFloat,
   loopItemExpr,
   statePathExpr,
+  type StateSource,
 } from "./primitives.ts";
 
 export { emitPayloadMessageClosure, emitUnitMessageExpr };
@@ -223,11 +225,98 @@ export function emitStringRefExpr(
   throw new StaticEvalError(`Expected string or state binding, got "${val.kind}".`);
 }
 
-export function emitAsStrExpr(val: IrValue, ctx: EmitViewContext): string {
+function emitStateAsStrExpr(
+  path: string[],
+  source: StateSource | undefined,
+  ctx: EmitViewContext,
+): string {
+  const code = statePathExpr(path, ctx, source);
+  const decl =
+    source !== "data" && path.length === 1 && ctx.autoMessages
+      ? ctx.autoMessages.decls.find((d) => d.id === path[0])
+      : undefined;
+  if (decl?.kind === "text_editor" && ctx.autoMessages) {
+    const cacheField = ctx.autoMessages.markTextEditorCached(decl.id);
+    return `${ctx.uiReceiver ?? "state"}.${cacheField}.as_str()`;
+  }
+  return `AsRef::<str>::as_ref(&${code})`;
+}
+
+function emitLoopItemAsStrExpr(
+  varName: string,
+  path: string[],
+  ctx: EmitViewContext,
+  allowTempBorrow: boolean,
+): string {
+  if (!allowTempBorrow && (ctx.loopItemOwned || ctx.loopItemLocalBorrow)) {
+    throw new StaticEvalError(
+      `Cannot borrow owned or locally hoisted loop item "${varName}" as &str in an Iced widget with 'a lifetime.`,
+    );
+  }
+  return `AsRef::<str>::as_ref(&${loopItemExpr(varName, path)})`;
+}
+
+function emitIrExprAsStrExpr(
+  expr: IrExpr,
+  ctx: EmitViewContext,
+  allowTempBorrow: boolean,
+): string {
+  switch (expr.kind) {
+    case "literal_string":
+      return escapeRustString(expr.value);
+    case "state":
+      return emitStateAsStrExpr(expr.path, expr.source, ctx);
+    case "loop_item":
+      return emitLoopItemAsStrExpr(expr.var_name, expr.path, ctx, allowTempBorrow);
+    case "param":
+      return `params.${assertIdent(expr.name, "route param")}`;
+    case "route_pathname":
+    case "route_hash":
+    case "route_query":
+    case "theme_name":
+      return emitRouteTextExpr(expr);
+    default:
+      if (!allowTempBorrow) {
+        throw new StaticEvalError(
+          `Cannot borrow computed expression (${expr.kind}) as &str in an Iced widget with 'a lifetime.`,
+        );
+      }
+      return `AsRef::<str>::as_ref(&${emitIrExpr(expr, ctx)})`;
+  }
+}
+
+export function emitAsStrExpr(
+  val: IrValue | undefined,
+  ctx: EmitViewContext,
+  fallback = `""`,
+  allowTempBorrow = false,
+): string {
+  if (!val) return fallback;
   if (val.kind === "string") return escapeRustString(val.value);
-  if (val.kind === "state") return `${statePathExpr(val.path, ctx, val.source)}.as_str()`;
-  if (val.kind === "loop_item") return `${loopItemExpr(val.var_name, val.path)}.as_str()`;
-  throw new StaticEvalError(`Expected string or state binding, got "${val.kind}".`);
+  if (val.kind === "state") return emitStateAsStrExpr(val.path, val.source, ctx);
+  if (val.kind === "loop_item") {
+    return emitLoopItemAsStrExpr(val.var_name, val.path, ctx, allowTempBorrow);
+  }
+  if (val.kind === "expr") return emitIrExprAsStrExpr(val.expr, ctx, allowTempBorrow);
+  if (val.kind === "param") {
+    return `params.${assertIdent(val.name, "route param")}`;
+  }
+  if (
+    val.kind === "route_pathname" ||
+    val.kind === "route_hash" ||
+    val.kind === "route_query" ||
+    val.kind === "theme_name"
+  ) {
+    return emitRouteTextExpr(val);
+  }
+  throw new StaticEvalError(`Expected string or state/expr binding, got "${val.kind}".`);
+}
+
+function isBorrowedScalarExpr(expr: IrExpr, ctx: EmitViewContext): boolean {
+  return (
+    (expr.kind === "op_var" && (!expr.path || expr.path.length === 0)) ||
+    (expr.kind === "loop_item" && !ctx.loopItemOwned && expr.path.length === 0)
+  );
 }
 
 export function emitFloatValueExpr(
@@ -237,7 +326,14 @@ export function emitFloatValueExpr(
 ): string {
   if (!val) return fallback;
   if (val.kind === "number") return formatFloat(val.value);
-  if (val.kind === "state") return statePathExpr(val.path, ctx, val.source);
-  if (val.kind === "loop_item") return loopItemExpr(val.var_name, val.path);
+  if (val.kind === "state") return `(${statePathExpr(val.path, ctx, val.source)}) as f32`;
+  if (val.kind === "loop_item") {
+    const code = loopItemExpr(val.var_name, val.path);
+    return !ctx.loopItemOwned && val.path.length === 0 ? `(*${code}) as f32` : `(${code}) as f32`;
+  }
+  if (val.kind === "expr") {
+    const code = emitIrExpr(val.expr, ctx);
+    return isBorrowedScalarExpr(val.expr, ctx) ? `(*${code}) as f32` : `(${code}) as f32`;
+  }
   throw new StaticEvalError(`Expected numeric value or state binding, got "${val.kind}".`);
 }

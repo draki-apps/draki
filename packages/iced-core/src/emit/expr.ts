@@ -186,6 +186,10 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
       if (decl?.kind === "string" || decl?.kind === "string_list") {
         return `!${code}.is_empty()`;
       }
+      if (decl?.kind === "text_editor") {
+        const cacheField = ctx.autoMessages!.markTextEditorCached(decl.id);
+        return `!${ctx.uiReceiver ?? "state"}.${cacheField}.is_empty()`;
+      }
       if (decl?.kind === "int") return `${code} != 0`;
       if (decl?.kind === "float") return `${code} != 0.0_f32`;
       return code;

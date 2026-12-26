@@ -6,7 +6,14 @@ import {
   type LocalStateOp,
   type LocalWidgetActionBinding,
 } from "@draki/core";
-import { escapeRustString, formatFloat } from "./emit/primitives.ts";
+import { assertIdent, escapeRustString, formatFloat } from "./emit/primitives.ts";
+
+function formatSetterTemplate(template: string): string {
+  return template
+    .split("{}")
+    .map((part) => part.replace(/\{/g, "{{").replace(/\}/g, "}}"))
+    .join("{v}");
+}
 
 export interface EmittedMsgVariant {
   variantName: string;
@@ -101,9 +108,10 @@ export class AutoMessageCollector {
   }
 
   private getDecl(field: string): LocalStateDecl {
-    const decl = this.declMap.get(field);
+    const ident = assertIdent(field, "state field");
+    const decl = this.declMap.get(ident);
     if (!decl) {
-      throw new StaticEvalError(`Action references unknown useUiState field "${field}".`);
+      throw new StaticEvalError(`Action references unknown useUiState field "${ident}".`);
     }
     return decl;
   }
@@ -117,16 +125,19 @@ export class AutoMessageCollector {
       case "boolean":
         return String(arg.value);
       case "state": {
-        const decl = this.getDecl(arg.field);
+        const field = assertIdent(arg.field, "state field");
+        const decl = this.getDecl(field);
         if (decl.kind === "string" || decl.kind === "string_list") {
-          return `self.${arg.field}.clone()`;
+          return `self.${field}.clone()`;
         }
-        if (decl.kind === "text_editor") return `self.${arg.field}.text().to_string()`;
-        return `self.${arg.field}.to_string()`;
+        if (decl.kind === "text_editor") return `self.${field}.text().to_string()`;
+        return `self.${field}.to_string()`;
       }
-      case "param":
-        this.updateParamSet.add(arg.name);
-        return `param_${arg.name}.to_string()`;
+      case "param": {
+        const name = assertIdent(arg.name, "route param");
+        this.updateParamSet.add(name);
+        return `param_${name}.to_string()`;
+      }
       case "route_pathname":
         this.updateNeedsPathname = true;
         return `route_pathname.to_string()`;
@@ -142,31 +153,34 @@ export class AutoMessageCollector {
       case "boolean":
         return `${escapeRustString(String(arg.value))}.to_string()`;
       case "state": {
-        const decl = this.getDecl(arg.field);
+        const field = assertIdent(arg.field, "state field");
+        const decl = this.getDecl(field);
         switch (decl.kind) {
           case "string":
           case "markdown_items":
           case "qr_data":
-            return `self.${arg.field}.clone()`;
+            return `self.${field}.clone()`;
           case "text_editor":
-            return `self.${arg.field}.text().to_string()`;
+            return `self.${field}.text().to_string()`;
           case "string_list":
           case "combo_box":
-            return `self.${arg.field}.join(",")`;
+            return `self.${field}.join(",")`;
           case "bool":
           case "int":
           case "float":
           case "pane_grid":
-            return `self.${arg.field}.to_string()`;
+            return `self.${field}.to_string()`;
           default: {
             const _exhaustive: never = decl;
             throw new StaticEvalError(`Unsupported state kind: ${String(_exhaustive)}`);
           }
         }
       }
-      case "param":
-        this.updateParamSet.add(arg.name);
-        return `param_${arg.name}.to_string()`;
+      case "param": {
+        const name = assertIdent(arg.name, "route param");
+        this.updateParamSet.add(name);
+        return `param_${name}.to_string()`;
+      }
       case "route_pathname":
         this.updateNeedsPathname = true;
         return `route_pathname.to_string()`;
@@ -260,74 +274,93 @@ export class AutoMessageCollector {
 
   private emitSingleOp(op: LocalStateOp): { bodyLines: string[]; effectExpr?: string } {
     switch (op.op) {
-      case "set_bool":
-        return { bodyLines: [`self.${op.field} = ${op.value};`] };
-      case "toggle":
-        return { bodyLines: [`self.${op.field} = !self.${op.field};`] };
+      case "set_bool": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field} = ${op.value};`] };
+      }
+      case "toggle": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field} = !self.${field};`] };
+      }
       case "set_number": {
-        const decl = this.getDecl(op.field);
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
         const lit = decl.kind === "float" ? formatFloat(op.value) : `${Math.round(op.value)}`;
-        return { bodyLines: [`self.${op.field} = ${lit};`] };
+        return { bodyLines: [`self.${field} = ${lit};`] };
       }
       case "inc": {
-        const decl = this.getDecl(op.field);
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
         const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
-        return { bodyLines: [`self.${op.field} += ${lit};`] };
+        return { bodyLines: [`self.${field} += ${lit};`] };
       }
       case "dec": {
-        const decl = this.getDecl(op.field);
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
         const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
-        return { bodyLines: [`self.${op.field} -= ${lit};`] };
+        return { bodyLines: [`self.${field} -= ${lit};`] };
       }
-      case "set_string":
-        return { bodyLines: [`self.${op.field} = ${escapeRustString(op.value)}.to_string();`] };
-      case "clear_string":
-        return { bodyLines: [`self.${op.field}.clear();`] };
+      case "set_string": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field} = ${escapeRustString(op.value)}.to_string();`] };
+      }
+      case "clear_string": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field}.clear();`] };
+      }
       case "cycle_string": {
+        const field = assertIdent(op.field, "state field");
         const list = op.options.map(escapeRustString).join(", ");
         return {
           bodyLines: [
             `let options: &[&str] = &[${list}];`,
-            `let next_idx = options.iter().position(|&s| s == self.${op.field}.as_str()).map_or(0, |i| (i + 1) % options.len());`,
-            `self.${op.field} = options[next_idx].to_string();`,
+            `let next_idx = options.iter().position(|&s| s == self.${field}.as_str()).map_or(0, |i| (i + 1) % options.len());`,
+            `self.${field} = options[next_idx].to_string();`,
           ],
         };
       }
-      case "push_literal":
+      case "push_literal": {
+        const field = assertIdent(op.field, "state field");
         return {
-          bodyLines: [`self.${op.field}.push(${escapeRustString(op.value)}.to_string());`],
+          bodyLines: [`self.${field}.push(${escapeRustString(op.value)}.to_string());`],
         };
+      }
       case "push_from": {
+        const field = assertIdent(op.field, "state field");
+        const sourceField = assertIdent(op.source_field, "state field");
         const lines: string[] = [];
         if (op.trim) {
-          lines.push(`let trimmed = self.${op.source_field}.trim();`);
+          lines.push(`let trimmed = self.${sourceField}.trim();`);
           if (op.skip_empty) {
             lines.push("if !trimmed.is_empty() {");
-            lines.push(`    self.${op.field}.push(trimmed.to_string());`);
+            lines.push(`    self.${field}.push(trimmed.to_string());`);
             lines.push("}");
           } else {
-            lines.push(`self.${op.field}.push(trimmed.to_string());`);
+            lines.push(`self.${field}.push(trimmed.to_string());`);
           }
         } else {
-          lines.push(`self.${op.field}.push(self.${op.source_field}.clone());`);
+          lines.push(`self.${field}.push(self.${sourceField}.clone());`);
         }
         return { bodyLines: lines };
       }
-      case "clear_list":
-        return { bodyLines: [`self.${op.field}.clear();`] };
+      case "clear_list": {
+        const field = assertIdent(op.field, "state field");
+        return { bodyLines: [`self.${field}.clear();`] };
+      }
       case "remove_at": {
+        const field = assertIdent(op.field, "state field");
         if (op.index_literal !== undefined) {
           const idx = Math.max(0, Math.trunc(op.index_literal));
           return {
             bodyLines: [
-              `if ${idx} < self.${op.field}.len() {`,
-              `    self.${op.field}.remove(${idx});`,
+              `if ${idx} < self.${field}.len() {`,
+              `    self.${field}.remove(${idx});`,
               "}",
             ],
           };
         }
         throw new StaticEvalError(
-          `Indexed removeAt(idx) on "${op.field}" cannot be batched inside a unit action.`,
+          `Indexed removeAt(idx) on "${field}" cannot be batched inside a unit action.`,
         );
       }
       case "clipboard_write": {
@@ -339,7 +372,9 @@ export class AutoMessageCollector {
       }
       case "clipboard_read": {
         this.hasAsyncOps = true;
-        const variant = this.ensureClipboardReadVariant(op.target_field);
+        const variant = this.ensureClipboardReadVariant(
+          assertIdent(op.target_field, "state field"),
+        );
         return {
           bodyLines: [],
           effectExpr: `super::GpuiEffect::ClipboardRead(Box::new(${this.messageType}::${variant}))`,
@@ -354,7 +389,7 @@ export class AutoMessageCollector {
         this.hasAsyncOps = true;
         const payloadExpr = this.emitPluginPayloadExpr(op);
         const onResultExpr = op.target_field
-          ? `Some(Box::new(${this.messageType}::${this.ensurePluginResultVariant(op.target_field)}))`
+          ? `Some(Box::new(${this.messageType}::${this.ensurePluginResultVariant(assertIdent(op.target_field, "state field"))}))`
           : "None";
         return {
           bodyLines: [],
@@ -385,39 +420,49 @@ export class AutoMessageCollector {
   }
 
   public registerSetter(field: string, formatTemplate?: string): string {
-    const key = `setter:${field}:${formatTemplate ?? ""}`;
+    const fieldIdent = assertIdent(field, "state field");
+    const hasTemplate = formatTemplate !== undefined;
+    const key = hasTemplate
+      ? `setter:${fieldIdent}:fmt:${formatTemplate}`
+      : `setter:${fieldIdent}:raw`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
-    const decl = this.getDecl(field);
+    const decl = this.getDecl(fieldIdent);
     let payloadType: string;
     let bodyLines: string[];
 
     if (decl.kind === "bool") {
       payloadType = "bool";
-      bodyLines = [`self.${field} = v;`];
+      bodyLines = [`self.${fieldIdent} = v;`];
     } else if (decl.kind === "float") {
       payloadType = "f32";
-      bodyLines = [`self.${field} = v;`];
+      bodyLines = [`self.${fieldIdent} = v;`];
     } else if (decl.kind === "int") {
       payloadType = "i32";
-      bodyLines = [`self.${field} = v;`];
+      bodyLines = [`self.${fieldIdent} = v;`];
     } else if (decl.kind === "string") {
       payloadType = "String";
-      bodyLines = formatTemplate
-        ? [`self.${field} = format!(${escapeRustString(formatTemplate.replace("{}", "{v}"))});`]
-        : [`self.${field} = v;`];
+      if (hasTemplate) {
+        bodyLines = formatTemplate.includes("{}")
+          ? [
+              `self.${fieldIdent} = format!(${escapeRustString(formatSetterTemplate(formatTemplate))});`,
+            ]
+          : ["let _ = v;", `self.${fieldIdent} = ${escapeRustString(formatTemplate)}.to_string();`];
+      } else {
+        bodyLines = [`self.${fieldIdent} = v;`];
+      }
     } else if (decl.kind === "text_editor") {
       payloadType = "String";
-      bodyLines = [`self.${field}.set_text(v);`];
+      bodyLines = [`self.${fieldIdent}.set_text(v);`];
     } else {
       throw new StaticEvalError(
-        `State field "${field}" (${decl.kind}) cannot be used directly as a payload setter.`,
+        `State field "${fieldIdent}" (${decl.kind}) cannot be used directly as a payload setter.`,
       );
     }
 
     const variantName = this.allocateVariantName(
-      formatTemplate ? `Format_${field}` : `Set_${field}`,
+      hasTemplate ? `Format_${fieldIdent}` : `Set_${fieldIdent}`,
     );
     this.variants.push({ variantName, payloadType, bodyLines, effectExprs: [] });
     this.dedupKeyToVariant.set(key, variantName);
@@ -430,16 +475,21 @@ export class AutoMessageCollector {
     syncMarkdownField?: string,
     dirtyField?: string,
   ): string {
-    const key = `widget:${widgetKind}:${field}:${syncMarkdownField ?? ""}:${dirtyField ?? ""}`;
+    const fieldIdent = assertIdent(field, "state field");
+    const syncMdIdent = syncMarkdownField
+      ? assertIdent(syncMarkdownField, "state field")
+      : undefined;
+    const dirtyIdent = dirtyField ? assertIdent(dirtyField, "state field") : undefined;
+    const key = `widget:${widgetKind}:${fieldIdent}:${syncMdIdent ?? ""}:${dirtyIdent ?? ""}`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
     if (widgetKind === "pane_grid_resize") {
-      const variantName = this.allocateVariantName(`Resize_${field}`);
+      const variantName = this.allocateVariantName(`Resize_${fieldIdent}`);
       this.variants.push({
         variantName,
         payloadType: "f32",
-        bodyLines: [`self.${field} = v.clamp(0.1, 0.9);`],
+        bodyLines: [`self.${fieldIdent} = v.clamp(0.1, 0.9);`],
         effectExprs: [],
       });
       this.dedupKeyToVariant.set(key, variantName);
@@ -447,7 +497,7 @@ export class AutoMessageCollector {
     }
 
     if (widgetKind === "pane_grid_drag") {
-      const variantName = this.allocateVariantName(`Drag_${field}`);
+      const variantName = this.allocateVariantName(`Drag_${fieldIdent}`);
       this.variants.push({
         variantName,
         payloadType: "()",
@@ -458,13 +508,13 @@ export class AutoMessageCollector {
       return variantName;
     }
 
-    const variantName = this.allocateVariantName(`Edit_${field}`);
+    const variantName = this.allocateVariantName(`Edit_${fieldIdent}`);
     const bodyLines = [
-      `self.${field}.set_text(v);`,
-      ...(syncMarkdownField
-        ? [`self.${syncMarkdownField} = self.${field}.text().to_string();`]
+      `self.${fieldIdent}.set_text(v);`,
+      ...(syncMdIdent
+        ? [`self.${syncMdIdent} = self.${fieldIdent}.text().to_string();`]
         : []),
-      ...(dirtyField ? [`self.${dirtyField} = true;`] : []),
+      ...(dirtyIdent ? [`self.${dirtyIdent} = true;`] : []),
     ];
     this.variants.push({
       variantName,
@@ -477,16 +527,17 @@ export class AutoMessageCollector {
   }
 
   public registerIndexedRemove(field: string): string {
-    const key = `remove_at_idx:${field}`;
+    const fieldIdent = assertIdent(field, "state field");
+    const key = `remove_at_idx:${fieldIdent}`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
-    this.getDecl(field);
-    const variantName = this.allocateVariantName(`Remove_${field}`);
+    this.getDecl(fieldIdent);
+    const variantName = this.allocateVariantName(`Remove_${fieldIdent}`);
     this.variants.push({
       variantName,
       payloadType: "usize",
-      bodyLines: [`if v < self.${field}.len() {`, `    self.${field}.remove(v);`, "}"],
+      bodyLines: [`if v < self.${fieldIdent}.len() {`, `    self.${fieldIdent}.remove(v);`, "}"],
       effectExprs: [],
     });
     this.dedupKeyToVariant.set(key, variantName);
@@ -560,56 +611,60 @@ export function emitAutoStateModule(
   messageType: string,
   collector: AutoMessageCollector,
 ): EmittedAutoStateModule {
+  const modIdent = assertIdent(moduleName, "state module");
+  const stateIdent = assertIdent(stateType, "state struct");
+  const messageIdent = assertIdent(messageType, "state message");
   const fields: string[] = [];
   const defaults: string[] = [];
 
   for (const decl of collector.decls) {
+    const field = assertIdent(decl.id, "state field");
     switch (decl.kind) {
       case "bool":
-        fields.push(`    pub ${decl.id}: bool,`);
-        defaults.push(`            ${decl.id}: ${decl.initial},`);
+        fields.push(`    pub ${field}: bool,`);
+        defaults.push(`            ${field}: ${decl.initial},`);
         break;
       case "int":
-        fields.push(`    pub ${decl.id}: i32,`);
-        defaults.push(`            ${decl.id}: ${Math.round(decl.initial)},`);
+        fields.push(`    pub ${field}: i32,`);
+        defaults.push(`            ${field}: ${Math.round(decl.initial)},`);
         break;
       case "float":
-        fields.push(`    pub ${decl.id}: f32,`);
-        defaults.push(`            ${decl.id}: ${formatFloat(decl.initial)},`);
+        fields.push(`    pub ${field}: f32,`);
+        defaults.push(`            ${field}: ${formatFloat(decl.initial)},`);
         break;
       case "string":
-        fields.push(`    pub ${decl.id}: String,`);
-        defaults.push(`            ${decl.id}: ${escapeRustString(decl.initial)}.to_string(),`);
+        fields.push(`    pub ${field}: String,`);
+        defaults.push(`            ${field}: ${escapeRustString(decl.initial)}.to_string(),`);
         break;
       case "string_list": {
-        fields.push(`    pub ${decl.id}: Vec<String>,`);
+        fields.push(`    pub ${field}: Vec<String>,`);
         const items = decl.initial.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
-        defaults.push(`            ${decl.id}: vec![${items}],`);
+        defaults.push(`            ${field}: vec![${items}],`);
         break;
       }
       case "markdown_items":
-        fields.push(`    pub ${decl.id}: String,`);
-        defaults.push(`            ${decl.id}: ${escapeRustString(decl.source)}.to_string(),`);
+        fields.push(`    pub ${field}: String,`);
+        defaults.push(`            ${field}: ${escapeRustString(decl.source)}.to_string(),`);
         break;
       case "qr_data":
-        fields.push(`    pub ${decl.id}: String,`);
-        defaults.push(`            ${decl.id}: ${escapeRustString(decl.payload)}.to_string(),`);
+        fields.push(`    pub ${field}: String,`);
+        defaults.push(`            ${field}: ${escapeRustString(decl.payload)}.to_string(),`);
         break;
       case "text_editor":
-        fields.push(`    pub ${decl.id}: draki_gpui_core::TextBuffer,`);
+        fields.push(`    pub ${field}: draki_gpui_core::TextBuffer,`);
         defaults.push(
-          `            ${decl.id}: draki_gpui_core::TextBuffer::with_text(${escapeRustString(decl.initial)}),`,
+          `            ${field}: draki_gpui_core::TextBuffer::with_text(${escapeRustString(decl.initial)}),`,
         );
         break;
       case "combo_box": {
-        fields.push(`    pub ${decl.id}: Vec<String>,`);
+        fields.push(`    pub ${field}: Vec<String>,`);
         const items = decl.options.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
-        defaults.push(`            ${decl.id}: vec![${items}],`);
+        defaults.push(`            ${field}: vec![${items}],`);
         break;
       }
       case "pane_grid":
-        fields.push(`    pub ${decl.id}: f32,`);
-        defaults.push(`            ${decl.id}: ${formatFloat(decl.ratio)},`);
+        fields.push(`    pub ${field}: f32,`);
+        defaults.push(`            ${field}: ${formatFloat(decl.ratio)},`);
         break;
     }
   }
@@ -625,7 +680,7 @@ export function emitAutoStateModule(
     msgEnumLines.push(
       "    #[derive(Debug, Clone)]",
       "    #[allow(dead_code, clippy::enum_variant_names)]",
-      `    pub enum ${messageType} {`,
+      `    pub enum ${messageIdent} {`,
       ...collector.variants.map((v) =>
         v.payloadType ? `        ${v.variantName}(${v.payloadType}),` : `        ${v.variantName},`,
       ),
@@ -635,8 +690,8 @@ export function emitAutoStateModule(
     const arms: string[] = [];
     for (const v of collector.variants) {
       const pat = v.payloadType
-        ? `${messageType}::${v.variantName}(v)`
-        : `${messageType}::${v.variantName}`;
+        ? `${messageIdent}::${v.variantName}(v)`
+        : `${messageIdent}::${v.variantName}`;
       if (collector.hasAsyncOps) {
         const retExpr =
           v.effectExprs.length === 0
@@ -661,12 +716,12 @@ export function emitAutoStateModule(
 
     const updateArgs = [
       "&mut self",
-      `msg: ${messageType}`,
-      ...updateParams.map((p) => `param_${p}: &str`),
+      `msg: ${messageIdent}`,
+      ...updateParams.map((p) => `param_${assertIdent(p, "route param")}: &str`),
       ...(updateNeedsPathname ? ["route_pathname: &str"] : []),
     ];
     const updateSig = collector.hasAsyncOps
-      ? `        pub fn update(${updateArgs.join(", ")}) -> super::GpuiEffect<${messageType}> {`
+      ? `        pub fn update(${updateArgs.join(", ")}) -> super::GpuiEffect<${messageIdent}> {`
       : `        pub fn update(${updateArgs.join(", ")}) {`;
     implMethods.push(updateSig, "            match msg {", ...arms, "            }", "        }");
   }
@@ -691,16 +746,16 @@ export function emitAutoStateModule(
 
   const modLines = [
     "#[allow(dead_code)]",
-    `pub mod ${moduleName} {`,
+    `pub mod ${modIdent} {`,
     `    #[derive(Debug${canDeriveDefault ? ", Default" : ""})]`,
-    `    pub struct ${stateType} {`,
+    `    pub struct ${stateIdent} {`,
     ...fields.map((f) => `    ${f}`),
     "    }",
     ...(canDeriveDefault
       ? []
       : [
           "",
-          `    impl Default for ${stateType} {`,
+          `    impl Default for ${stateIdent} {`,
           "        fn default() -> Self {",
           "            Self {",
           ...defaults.map((d) => `    ${d}`),
@@ -709,7 +764,7 @@ export function emitAutoStateModule(
           "    }",
         ]),
     ...(hasMsg
-      ? ["", ...msgEnumLines, "", `    impl ${stateType} {`, ...implMethods, "    }"]
+      ? ["", ...msgEnumLines, "", `    impl ${stateIdent} {`, ...implMethods, "    }"]
       : []),
     "}",
   ];

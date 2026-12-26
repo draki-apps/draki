@@ -79,7 +79,7 @@ export function emitTable(
   });
 
   const rowsExpr = spec.rows_state
-    ? `${statePathExpr(spec.rows_state, ctx)}.iter()`
+    ? `${statePathExpr(spec.rows_state, ctx, spec.rows_state_source)}.iter()`
     : `0usize..${spec.static_row_count ?? 0}`;
 
   let expr = `iced::widget::table([${colExprs.join(", ")}], ${rowsExpr})`;

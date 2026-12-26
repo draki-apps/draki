@@ -1,10 +1,14 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
 import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import {
   Column,
   StaticEvalError,
+  Table,
   Text,
   createContractAction,
   createStateProxy,
@@ -27,9 +31,67 @@ import {
   GpuiTab,
   GpuiTabBar,
   emitGpuiNode,
+  formatRustCode,
   generateGpuiAppRs,
 } from "../src/index.ts";
 import { ViewIdCounter } from "../src/emit.ts";
+import { assertIdent, escapeRustString } from "../src/emit/primitives.ts";
+import { AutoMessageCollector, emitAutoStateModule } from "../src/state_emit.ts";
+
+const RUST_2024_KEYWORDS = [
+  "as",
+  "async",
+  "await",
+  "break",
+  "const",
+  "continue",
+  "crate",
+  "dyn",
+  "else",
+  "enum",
+  "extern",
+  "false",
+  "fn",
+  "for",
+  "gen",
+  "if",
+  "impl",
+  "in",
+  "let",
+  "loop",
+  "match",
+  "mod",
+  "move",
+  "mut",
+  "pub",
+  "ref",
+  "return",
+  "self",
+  "Self",
+  "static",
+  "struct",
+  "super",
+  "trait",
+  "true",
+  "type",
+  "unsafe",
+  "use",
+  "where",
+  "while",
+  "abstract",
+  "become",
+  "box",
+  "do",
+  "final",
+  "macro",
+  "override",
+  "priv",
+  "try",
+  "typeof",
+  "unsized",
+  "virtual",
+  "yield",
+] as const;
 
 describe("@draki/gpui-core GPUI-specific primitives", () => {
   before(async () => {
@@ -265,5 +327,262 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
         ),
       (err) => err instanceof StaticEvalError && err.tag === "UnknownWidget",
     );
+  });
+
+  test("escapeRustString emits valid Rust escapes for control chars, lone surrogates, BiDi overrides, and preserves UTF-8", () => {
+    assert.equal(escapeRustString(""), '""');
+    assert.equal(escapeRustString(" ~"), '" ~"');
+    assert.equal(escapeRustString("\u0080"), '"\u0080"');
+
+    const controls = 'a\\x"c\n\r\t\0\x01\b\x0b\f\x1b\x1f\x7f—中文🚀';
+    assert.equal(
+      escapeRustString(controls),
+      '"a\\\\x\\"c\\n\\r\\t\\0\\u{01}\\u{08}\\u{0b}\\u{0c}\\u{1b}\\u{1f}\\u{7f}—中文🚀"',
+    );
+
+    assert.equal(escapeRustString("\uD800"), '"\\u{fffd}"');
+    assert.equal(escapeRustString("\uD800a"), '"\\u{fffd}a"');
+    assert.equal(escapeRustString("\uDC00"), '"\\u{fffd}"');
+    assert.equal(escapeRustString("🚀"), '"🚀"');
+    assert.equal(escapeRustString("\uD800🚀"), '"\\u{fffd}🚀"');
+
+    const bidi = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
+    assert.equal(
+      escapeRustString(bidi),
+      '"\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}"',
+    );
+  });
+
+  test("assertIdent rejects all 52 Rust 2024 keywords, wildcard _, invalid syntax, and validates GPUI decl/op/setter/widget fields", () => {
+    for (const kw of RUST_2024_KEYWORDS) {
+      assert.throws(
+        () => assertIdent(kw, "field"),
+        (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+        `expected keyword "${kw}" to be rejected`,
+      );
+    }
+    for (const bad of ["_", "", "1abc", "a-b", "a; drop()"]) {
+      assert.throws(
+        () => assertIdent(bad, "field"),
+        (err) => err instanceof StaticEvalError && err.message.includes("Invalid Rust field"),
+        `expected invalid identifier "${bad}" to be rejected`,
+      );
+    }
+    for (const ok of ["match_count", "Match", "_leading", "valid_name_2"]) {
+      assert.equal(assertIdent(ok, "field"), ok);
+    }
+
+    const badDeclCollector = new AutoMessageCollector([
+      { id: "gen", kind: "string", initial: "" },
+    ]);
+    assert.throws(
+      () => emitAutoStateModule("page_gpui", "State", "Message", badDeclCollector),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+
+    const opCollector = new AutoMessageCollector([{ id: "ok", kind: "bool", initial: false }]);
+    assert.throws(
+      () => opCollector.registerAction([{ op: "toggle", field: "async" }]),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+    assert.throws(
+      () =>
+        opCollector.registerAction([
+          { op: "push_from", field: "ok", source_field: "type", trim: true, skip_empty: true },
+        ]),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+    assert.throws(
+      () => opCollector.registerSetter("try"),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+    assert.throws(
+      () => opCollector.registerWidgetAction("match", "text_editor"),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+    assert.throws(
+      () => opCollector.registerWidgetAction("ok", "text_editor", "gen"),
+      (err) => err instanceof StaticEvalError && err.message.includes("Rust 2024 keyword"),
+    );
+    assert.throws(
+      () => opCollector.registerWidgetAction("ok", "text_editor", undefined, "_"),
+      (err) => err instanceof StaticEvalError && err.message.includes("Invalid Rust state field"),
+    );
+  });
+
+  test("GPUI registerSetter distinguishes empty template from raw setter, escapes braces, and rejects unsupported kinds", () => {
+    const collector = new AutoMessageCollector([
+      { id: "msg", kind: "string", initial: "" },
+      { id: "lit_msg", kind: "string", initial: "" },
+      { id: "json_msg", kind: "string", initial: "" },
+      { id: "multi_msg", kind: "string", initial: "" },
+      { id: "wrapped_msg", kind: "string", initial: "" },
+      { id: "nested_msg", kind: "string", initial: "" },
+      { id: "tags", kind: "string_list", initial: [] },
+    ]);
+
+    const rawVariant = collector.registerSetter("msg");
+    const emptyTplVariant = collector.registerSetter("msg", "");
+    assert.notEqual(rawVariant, emptyTplVariant);
+    assert.equal(rawVariant, "SetMsg");
+    assert.equal(emptyTplVariant, "FormatMsg");
+
+    collector.registerSetter("lit_msg", "{v}");
+    collector.registerSetter("json_msg", '{"value": "{}"}');
+    collector.registerSetter("multi_msg", "first={} second={}");
+    collector.registerSetter("wrapped_msg", "{item: {}}");
+    collector.registerSetter("nested_msg", "{{}}");
+
+    assert.throws(
+      () => collector.registerSetter("tags"),
+      (err) => err instanceof StaticEvalError && err.message.includes("string_list"),
+    );
+
+    const mod = emitAutoStateModule("page_fmt", "State", "Message", collector);
+    assert.ok(mod.code.includes("self.msg = v;"));
+    assert.ok(mod.code.includes('let _ = v;\n                    self.msg = "".to_string();'));
+    assert.ok(
+      mod.code.includes('let _ = v;\n                    self.lit_msg = "{v}".to_string();'),
+    );
+    assert.ok(!mod.code.includes('self.lit_msg = format!('));
+    assert.ok(mod.code.includes('self.json_msg = format!("{{\\"value\\": \\"{v}\\"}}");'));
+    assert.ok(mod.code.includes('self.multi_msg = format!("first={v} second={v}");'));
+    assert.ok(mod.code.includes('self.wrapped_msg = format!("{{item: {v}}}");'));
+    assert.ok(mod.code.includes('self.nested_msg = format!("{{{v}}}");'));
+  });
+
+  test("GPUI dynamic <Table> binds row (not item), honors rows_state_source via real lowering, supports nested loop index_1, and rejects missing table_spec", () => {
+    const state = createStateProxy<{ rows: Array<{ name: string; status: string }> }>();
+    const defaultIr = validateAndLowerNode(
+      <Table
+        rows={state.rows}
+        columns={[
+          { header: "Name", render: (row) => <Text>{row.name}</Text> },
+          { header: "Status", render: (row) => <Text>{row.status}</Text> },
+        ]}
+      />,
+    );
+
+    const rust = emitGpuiNode(defaultIr, {
+      mode: { kind: "routed_page", pages: [] },
+      idCounter: new ViewIdCounter(),
+    });
+    assert.ok(rust.includes("for (index, row) in (state.rows.iter()).enumerate()"));
+    assert.ok(!rust.includes("for (index, item)"));
+    assert.ok(rust.includes("row.name.to_string()"));
+    assert.ok(rust.includes("row.status.to_string()"));
+
+    const dataState = createStateProxy<{ entries: Array<{ title: string }> }>([], {
+      source: "data",
+    });
+    const uiState = createStateProxy<{ entries: Array<{ title: string }> }>([], { source: "ui" });
+
+    const dataIr = validateAndLowerNode(
+      <Table
+        rows={dataState.entries}
+        columns={[{ header: "Title", render: (row) => <Text>{row.title}</Text> }]}
+      />,
+    );
+    const uiIr = validateAndLowerNode(
+      <Table
+        rows={uiState.entries}
+        columns={[{ header: "Title", render: (row) => <Text>{row.title}</Text> }]}
+      />,
+    );
+
+    const combinedCtx = {
+      mode: { kind: "routed_page" as const, pages: [] },
+      dataReceiver: "state.data",
+      uiReceiver: "state.ui",
+      idCounter: new ViewIdCounter(),
+    };
+
+    const dataRust = emitGpuiNode(dataIr, combinedCtx);
+    assert.ok(dataRust.includes("for (index, row) in (state.data.entries.iter()).enumerate()"));
+    assert.ok(dataRust.includes("row.title.to_string()"));
+
+    const uiRust = emitGpuiNode(uiIr, combinedCtx);
+    assert.ok(uiRust.includes("for (index, row) in (state.ui.entries.iter()).enumerate()"));
+
+    const nestedRust = emitGpuiNode(dataIr, {
+      ...combinedCtx,
+      loopIndexVars: ["index"],
+    });
+    assert.ok(nestedRust.includes("for (index_1, row) in (state.data.entries.iter()).enumerate()"));
+
+    assert.throws(
+      () => emitGpuiNode({ tag: "Table", props: {}, children: [] }, combinedCtx),
+      (err) => err instanceof StaticEvalError && err.message.includes("table_spec"),
+    );
+  });
+
+  test("GPUI formatRustCode handles ENOENT, exit 0 stdout/empty, non-zero stderr, EACCES, and EPIPE deterministically via PATH shims", (t) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "draki-gpui-rustfmt-"));
+    const shimPath = join(tmpDir, "rustfmt");
+    const origPath = process.env.PATH;
+    const raw = "fn  demo(  ) { let x=1; }\n";
+    const captured: string[] = [];
+    const stderrMock = t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
+      captured.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    });
+
+    const installShim = (script: string, mode = 0o755) => {
+      writeFileSync(shimPath, script, "utf8");
+      chmodSync(shimPath, mode);
+    };
+
+    try {
+      // (a) ENOENT: empty PATH dir -> silent fallback
+      process.env.PATH = tmpDir;
+      assert.equal(formatRustCode(raw), raw);
+      assert.equal(stderrMock.mock.callCount(), 0);
+
+      // (b) Exit 0 with formatted stdout
+      installShim("#!/bin/sh\nprintf 'fn demo() {\\n    let x = 1;\\n}\\n'\n");
+      assert.equal(formatRustCode(raw), "fn demo() {\n    let x = 1;\n}\n");
+      assert.equal(stderrMock.mock.callCount(), 0);
+
+      // (c) Exit 0 with empty stdout -> silent fallback to raw
+      installShim("#!/bin/sh\nexit 0\n");
+      assert.equal(formatRustCode(raw), raw);
+      assert.equal(stderrMock.mock.callCount(), 0);
+
+      // (d) Non-zero exit with stderr diagnostic forwarded
+      captured.length = 0;
+      installShim("#!/bin/sh\necho 'error: expected item' >&2\nexit 1\n");
+      assert.equal(formatRustCode(raw), raw);
+      assert.ok(
+        captured.join("").includes("[draki] rustfmt failed (exit code 1): error: expected item"),
+        `unexpected stderr: ${captured.join("")}`,
+      );
+
+      // (e) Non-ENOENT spawn error (EACCES)
+      captured.length = 0;
+      installShim("#!/bin/sh\nexit 0\n", 0o644);
+      assert.equal(formatRustCode(raw), raw);
+      assert.ok(
+        captured.join("").includes("[draki] rustfmt failed (EACCES)"),
+        `unexpected EACCES stderr: ${captured.join("")}`,
+      );
+
+      // (f) Early-exit EPIPE on large stdin still forwards rustfmt stderr diagnostic
+      captured.length = 0;
+      installShim("#!/bin/sh\nexec <&-\necho 'error: syntax boom' >&2\nexit 1\n", 0o755);
+      const largeInput = "fn x() {}\n".repeat(20_000);
+      assert.equal(formatRustCode(largeInput), largeInput);
+      const epipeMsg = captured.join("");
+      assert.ok(
+        epipeMsg.includes("[draki] rustfmt failed") && epipeMsg.includes("error: syntax boom"),
+        `expected stderr diagnostic on early-exit/EPIPE, got: ${epipeMsg}`,
+      );
+    } finally {
+      if (origPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = origPath;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

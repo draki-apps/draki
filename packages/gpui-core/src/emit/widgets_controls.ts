@@ -373,8 +373,8 @@ export function emitTable(
       const cellEl = col.cell ? emitNode(col.cell, innerCtx) : "gpui::div().into_any_element()";
       return `gpui::div().flex_1().px(gpui::px(${formatFloat(padX)})).py(gpui::px(${formatFloat(padY)})).child(${cellEl})`;
     });
-    const iter = `${statePathExpr(spec.rows_state, ctx)}.iter()`;
-    rowsExpr = `{ let mut __rows: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, item) in (${iter}).enumerate() { __rows.push(gpui::div().flex().flex_row().w_full().border_b(gpui::px(1.0_f32)).border_color(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.06_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.06_f32) })${cells.map((c) => `.child(${c})`).join("")}.into_any_element()); } __rows }`;
+    const iter = `${statePathExpr(spec.rows_state, ctx, spec.rows_state_source)}.iter()`;
+    rowsExpr = `{ let mut __rows: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, row) in (${iter}).enumerate() { __rows.push(gpui::div().flex().flex_row().w_full().border_b(gpui::px(1.0_f32)).border_color(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.06_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.06_f32) })${cells.map((c) => `.child(${c})`).join("")}.into_any_element()); } __rows }`;
   } else {
     const count = spec.static_row_count ?? 0;
     const rows: string[] = [];

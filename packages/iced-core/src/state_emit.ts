@@ -1,3 +1,4 @@
+import { assertIdent } from "./emit/primitives.ts";
 import {
   AutoMessageCollector,
   escapeRustString,
@@ -21,80 +22,84 @@ export function emitAutoStateModule(
   messageType: string,
   collector: AutoMessageCollector,
 ): EmittedAutoStateModule {
+  const modIdent = assertIdent(moduleName, "state module");
+  const stateIdent = assertIdent(stateType, "state struct");
+  const messageIdent = assertIdent(messageType, "state message");
   const fields: string[] = [];
   const defaults: string[] = [];
   const debugFields: string[] = [];
 
   for (const decl of collector.decls) {
+    const field = assertIdent(decl.id, "state field");
     switch (decl.kind) {
       case "bool":
-        fields.push(`    pub ${decl.id}: bool,`);
-        defaults.push(`            ${decl.id}: ${decl.initial},`);
-        debugFields.push(`            .field(${escapeRustString(decl.id)}, &self.${decl.id})`);
+        fields.push(`    pub ${field}: bool,`);
+        defaults.push(`            ${field}: ${decl.initial},`);
+        debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "int":
-        fields.push(`    pub ${decl.id}: i32,`);
-        defaults.push(`            ${decl.id}: ${Math.round(decl.initial)},`);
-        debugFields.push(`            .field(${escapeRustString(decl.id)}, &self.${decl.id})`);
+        fields.push(`    pub ${field}: i32,`);
+        defaults.push(`            ${field}: ${Math.round(decl.initial)},`);
+        debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "float":
-        fields.push(`    pub ${decl.id}: f32,`);
-        defaults.push(`            ${decl.id}: ${formatFloat(decl.initial)},`);
-        debugFields.push(`            .field(${escapeRustString(decl.id)}, &self.${decl.id})`);
+        fields.push(`    pub ${field}: f32,`);
+        defaults.push(`            ${field}: ${formatFloat(decl.initial)},`);
+        debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "string":
-        fields.push(`    pub ${decl.id}: String,`);
-        defaults.push(`            ${decl.id}: ${escapeRustString(decl.initial)}.to_string(),`);
-        debugFields.push(`            .field(${escapeRustString(decl.id)}, &self.${decl.id})`);
+        fields.push(`    pub ${field}: String,`);
+        defaults.push(`            ${field}: ${escapeRustString(decl.initial)}.to_string(),`);
+        debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "string_list": {
-        fields.push(`    pub ${decl.id}: Vec<String>,`);
+        fields.push(`    pub ${field}: Vec<String>,`);
         const items = decl.initial
           .map((s) => `${escapeRustString(s)}.to_string()`)
           .join(", ");
-        defaults.push(`            ${decl.id}: vec![${items}],`);
-        debugFields.push(`            .field(${escapeRustString(decl.id)}, &self.${decl.id})`);
+        defaults.push(`            ${field}: vec![${items}],`);
+        debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       }
       case "markdown_items":
-        fields.push(`    pub ${decl.id}: Vec<iced::widget::markdown::Item>,`);
+        fields.push(`    pub ${field}: Vec<iced::widget::markdown::Item>,`);
         defaults.push(
-          `            ${decl.id}: iced::widget::markdown::parse(${escapeRustString(decl.source)}).collect(),`,
+          `            ${field}: iced::widget::markdown::parse(${escapeRustString(decl.source)}).collect(),`,
         );
         debugFields.push(
-          `            .field(${escapeRustString(decl.id)}, &self.${decl.id}.len())`,
+          `            .field(${escapeRustString(field)}, &self.${field}.len())`,
         );
         break;
       case "qr_data":
-        fields.push(`    pub ${decl.id}: iced::widget::qr_code::Data,`);
+        fields.push(`    pub ${field}: iced::widget::qr_code::Data,`);
         defaults.push(
-          `            ${decl.id}: iced::widget::qr_code::Data::new(${escapeRustString(decl.payload)}).expect("valid QR payload"),`,
+          `            ${field}: iced::widget::qr_code::Data::new(${escapeRustString(decl.payload)}).expect("valid QR payload"),`,
         );
         break;
       case "text_editor":
-        fields.push(`    pub ${decl.id}: iced::widget::text_editor::Content,`);
+        fields.push(`    pub ${field}: iced::widget::text_editor::Content,`);
         defaults.push(
-          `            ${decl.id}: iced::widget::text_editor::Content::with_text(${escapeRustString(decl.initial)}),`,
+          `            ${field}: iced::widget::text_editor::Content::with_text(${escapeRustString(decl.initial)}),`,
         );
-        if (collector.cachedTextEditors.has(decl.id)) {
-          fields.push(`    pub __draki_text_${decl.id}: String,`);
+        if (collector.cachedTextEditors.has(field)) {
+          fields.push(`    pub __draki_text_${field}: String,`);
           defaults.push(
-            `            __draki_text_${decl.id}: ${escapeRustString(decl.initial)}.to_string(),`,
+            `            __draki_text_${field}: ${escapeRustString(decl.initial)}.to_string(),`,
           );
         }
         break;
       case "combo_box": {
-        fields.push(`    pub ${decl.id}: iced::widget::combo_box::State<String>,`);
+        fields.push(`    pub ${field}: iced::widget::combo_box::State<String>,`);
         const items = decl.options
           .map((s) => `${escapeRustString(s)}.to_string()`)
           .join(", ");
         defaults.push(
-          `            ${decl.id}: iced::widget::combo_box::State::new(vec![${items}]),`,
+          `            ${field}: iced::widget::combo_box::State::new(vec![${items}]),`,
         );
         break;
       }
       case "pane_grid": {
-        fields.push(`    pub ${decl.id}: iced::widget::pane_grid::State<usize>,`);
+        fields.push(`    pub ${field}: iced::widget::pane_grid::State<usize>,`);
         const axisExpr =
           decl.axis === "horizontal"
             ? "iced::widget::pane_grid::Axis::Horizontal"
@@ -105,7 +110,7 @@ export function emitAutoStateModule(
           return `iced::widget::pane_grid::Configuration::Split { axis: ${axisExpr}, ratio: ${formatFloat(ratio)}, a: Box::new(iced::widget::pane_grid::Configuration::Pane(${start})), b: Box::new(${buildCfg(start + 1, count - 1, nextRatio)}) }`;
         };
         defaults.push(
-          `            ${decl.id}: iced::widget::pane_grid::State::with_configuration(${buildCfg(0, decl.paneCount, decl.ratio)}),`,
+          `            ${field}: iced::widget::pane_grid::State::with_configuration(${buildCfg(0, decl.paneCount, decl.ratio)}),`,
         );
         break;
       }
@@ -123,7 +128,7 @@ export function emitAutoStateModule(
     msgEnumLines.push(
       "    #[derive(Debug, Clone)]",
       "    #[allow(dead_code, clippy::enum_variant_names)]",
-      `    pub enum ${messageType} {`,
+      `    pub enum ${messageIdent} {`,
       ...collector.variants.map((v) =>
         v.payloadTypes
           ? `        ${v.variantName}(${v.payloadTypes.join(", ")}),`
@@ -159,10 +164,10 @@ export function emitAutoStateModule(
         }
       }
       const pat = v.payloadTypes
-        ? `${messageType}::${v.variantName}(${v.payloadTypes.map((_, i) => `v${i}`).join(", ")})`
+        ? `${messageIdent}::${v.variantName}(${v.payloadTypes.map((_, i) => `v${i}`).join(", ")})`
         : v.payloadType
-          ? `${messageType}::${v.variantName}(v)`
-          : `${messageType}::${v.variantName}`;
+          ? `${messageIdent}::${v.variantName}(v)`
+          : `${messageIdent}::${v.variantName}`;
       if (collector.hasAsyncOps) {
         const retExpr =
           v.taskExprs.length === 0
@@ -187,12 +192,12 @@ export function emitAutoStateModule(
 
     const updateArgs = [
       "&mut self",
-      `msg: ${messageType}`,
-      ...updateParams.map((p) => `param_${p}: &str`),
+      `msg: ${messageIdent}`,
+      ...updateParams.map((p) => `param_${assertIdent(p, "route param")}: &str`),
       ...(updateNeedsPathname ? ["route_pathname: &str"] : []),
     ];
     const updateSig = collector.hasAsyncOps
-      ? `        pub fn update(${updateArgs.join(", ")}) -> iced::Task<${messageType}> {`
+      ? `        pub fn update(${updateArgs.join(", ")}) -> iced::Task<${messageIdent}> {`
       : `        pub fn update(${updateArgs.join(", ")}) {`;
     implMethods.push(
       updateSig,
@@ -221,15 +226,15 @@ export function emitAutoStateModule(
 
   const modLines = [
     "#[allow(dead_code)]",
-    `pub mod ${moduleName} {`,
+    `pub mod ${modIdent} {`,
     ...(canDeriveDefault ? ["    #[derive(Default)]"] : []),
-    `    pub struct ${stateType} {`,
+    `    pub struct ${stateIdent} {`,
     ...fields.map((f) => `    ${f}`),
     "    }",
     "",
-    `    impl std::fmt::Debug for ${stateType} {`,
+    `    impl std::fmt::Debug for ${stateIdent} {`,
     "        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {",
-    `            f.debug_struct(${escapeRustString(stateType)})`,
+    `            f.debug_struct(${escapeRustString(stateIdent)})`,
     ...debugFields.map((d) => `    ${d}`),
     "                .finish()",
     "        }",
@@ -238,7 +243,7 @@ export function emitAutoStateModule(
       ? []
       : [
           "",
-          `    impl Default for ${stateType} {`,
+          `    impl Default for ${stateIdent} {`,
           "        fn default() -> Self {",
           "            Self {",
           ...defaults.map((d) => `    ${d}`),
@@ -247,7 +252,7 @@ export function emitAutoStateModule(
           "    }",
         ]),
     ...(hasMsg
-      ? ["", ...msgEnumLines, "", `    impl ${stateType} {`, ...implMethods, "    }"]
+      ? ["", ...msgEnumLines, "", `    impl ${stateIdent} {`, ...implMethods, "    }"]
       : []),
     "}",
   ];

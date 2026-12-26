@@ -73,6 +73,10 @@ function emitContractActionArg(
       if (decl?.kind === "bool" || decl?.kind === "int" || decl?.kind === "float") {
         return code;
       }
+      if (decl?.kind === "text_editor") {
+        const cacheField = ctx.autoMessages.markTextEditorCached(decl.id);
+        return `${ctx.uiReceiver ?? "state"}.${cacheField}.clone()`;
+      }
     }
     return `${code}.clone()`;
   }

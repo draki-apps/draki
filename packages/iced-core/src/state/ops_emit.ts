@@ -4,17 +4,12 @@ import {
   type LocalStateDecl,
   type LocalStateOp,
 } from "@draki/core";
+import { assertIdent, escapeRustString, formatFloat } from "../emit/primitives.ts";
 
-export function escapeRustString(str: string): string {
-  return JSON.stringify(str);
-}
+export { escapeRustString, formatFloat };
 
 export function sanitizeVariantSeed(raw: string): string {
   return raw.replace(/[^A-Za-z0-9]+/g, "_");
-}
-
-export function formatFloat(n: number): string {
-  return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
 }
 
 function emitEffectArgAsStrRef(arg: EffectArgExpr, cb: OpEmitCallbacks): string {
@@ -89,74 +84,93 @@ export function emitSingleLocalOp(
   cb: OpEmitCallbacks,
 ): { bodyLines: string[]; taskExpr?: string } {
   switch (op.op) {
-    case "set_bool":
-      return { bodyLines: [`self.${op.field} = ${op.value};`] };
-    case "toggle":
-      return { bodyLines: [`self.${op.field} = !self.${op.field};`] };
+    case "set_bool": {
+      const field = assertIdent(op.field, "state field");
+      return { bodyLines: [`self.${field} = ${op.value};`] };
+    }
+    case "toggle": {
+      const field = assertIdent(op.field, "state field");
+      return { bodyLines: [`self.${field} = !self.${field};`] };
+    }
     case "set_number": {
-      const decl = cb.getDecl(op.field);
+      const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
       const lit = decl.kind === "float" ? formatFloat(op.value) : `${Math.round(op.value)}`;
-      return { bodyLines: [`self.${op.field} = ${lit};`] };
+      return { bodyLines: [`self.${field} = ${lit};`] };
     }
     case "inc": {
-      const decl = cb.getDecl(op.field);
+      const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
       const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
-      return { bodyLines: [`self.${op.field} += ${lit};`] };
+      return { bodyLines: [`self.${field} += ${lit};`] };
     }
     case "dec": {
-      const decl = cb.getDecl(op.field);
+      const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
       const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
-      return { bodyLines: [`self.${op.field} -= ${lit};`] };
+      return { bodyLines: [`self.${field} -= ${lit};`] };
     }
-    case "set_string":
-      return { bodyLines: [`self.${op.field} = ${escapeRustString(op.value)}.to_string();`] };
-    case "clear_string":
-      return { bodyLines: [`self.${op.field}.clear();`] };
+    case "set_string": {
+      const field = assertIdent(op.field, "state field");
+      return { bodyLines: [`self.${field} = ${escapeRustString(op.value)}.to_string();`] };
+    }
+    case "clear_string": {
+      const field = assertIdent(op.field, "state field");
+      return { bodyLines: [`self.${field}.clear();`] };
+    }
     case "cycle_string": {
+      const field = assertIdent(op.field, "state field");
       const list = op.options.map(escapeRustString).join(", ");
       return {
         bodyLines: [
           `let options: &[&str] = &[${list}];`,
-          `let next_idx = options.iter().position(|&s| s == self.${op.field}.as_str()).map_or(0, |i| (i + 1) % options.len());`,
-          `self.${op.field} = options[next_idx].to_string();`,
+          `let next_idx = options.iter().position(|&s| s == self.${field}.as_str()).map_or(0, |i| (i + 1) % options.len());`,
+          `self.${field} = options[next_idx].to_string();`,
         ],
       };
     }
-    case "push_literal":
+    case "push_literal": {
+      const field = assertIdent(op.field, "state field");
       return {
-        bodyLines: [`self.${op.field}.push(${escapeRustString(op.value)}.to_string());`],
+        bodyLines: [`self.${field}.push(${escapeRustString(op.value)}.to_string());`],
       };
+    }
     case "push_from": {
+      const field = assertIdent(op.field, "state field");
+      const sourceField = assertIdent(op.source_field, "state field");
       const lines: string[] = [];
       if (op.trim) {
-        lines.push(`let trimmed = self.${op.source_field}.trim();`);
+        lines.push(`let trimmed = self.${sourceField}.trim();`);
         if (op.skip_empty) {
           lines.push("if !trimmed.is_empty() {");
-          lines.push(`    self.${op.field}.push(trimmed.to_string());`);
+          lines.push(`    self.${field}.push(trimmed.to_string());`);
           lines.push("}");
         } else {
-          lines.push(`self.${op.field}.push(trimmed.to_string());`);
+          lines.push(`self.${field}.push(trimmed.to_string());`);
         }
       } else {
-        lines.push(`self.${op.field}.push(self.${op.source_field}.clone());`);
+        lines.push(`self.${field}.push(self.${sourceField}.clone());`);
       }
       return { bodyLines: lines };
     }
-    case "clear_list":
-      return { bodyLines: [`self.${op.field}.clear();`] };
+    case "clear_list": {
+      const field = assertIdent(op.field, "state field");
+      return { bodyLines: [`self.${field}.clear();`] };
+    }
     case "remove_at": {
+      const field = assertIdent(op.field, "state field");
       if (op.index_literal !== undefined) {
         const idx = Math.max(0, Math.trunc(op.index_literal));
         return {
           bodyLines: [
-            `if ${idx} < self.${op.field}.len() {`,
-            `    self.${op.field}.remove(${idx});`,
+            `if ${idx} < self.${field}.len() {`,
+            `    self.${field}.remove(${idx});`,
             "}",
           ],
         };
       }
       throw new StaticEvalError(
-        `Indexed removeAt(idx) on "${op.field}" cannot be batched inside a unit action.`,
+        `Indexed removeAt(idx) on "${field}" cannot be batched inside a unit action.`,
       );
     }
     case "clipboard_write": {
@@ -168,7 +182,8 @@ export function emitSingleLocalOp(
     }
     case "clipboard_read": {
       cb.markAsync();
-      const variant = cb.ensureClipboardReadVariant(op.target_field);
+      const targetField = assertIdent(op.target_field, "state field");
+      const variant = cb.ensureClipboardReadVariant(targetField);
       return {
         bodyLines: [],
         taskExpr: `iced::clipboard::read().map(${cb.messageType}::${variant})`,
@@ -206,7 +221,7 @@ export function emitSingleLocalOp(
       cb.markAsync();
       const dispatchVariant = cb.ensurePluginDispatchVariant();
       const onResultExpr = op.target_field
-        ? `Some(${cb.messageType}::${cb.ensurePluginResultVariant(op.target_field)})`
+        ? `Some(${cb.messageType}::${cb.ensurePluginResultVariant(assertIdent(op.target_field, "state field"))})`
         : "None";
       const payloadExpr = emitPluginPayloadExpr(op, cb);
       return {
