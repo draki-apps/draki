@@ -1,0 +1,445 @@
+//! Dynamic runtime and compile-time internationalization (`i18n`) plugin for Draki.
+
+mod engine;
+mod error;
+mod format;
+mod locale;
+mod plural;
+#[cfg(test)]
+mod tests;
+
+use draki_runtime::{
+    ALL_TARGETS, BootContext, DrakiPlugin, PluginError, SystemEvent, TargetPlatform,
+};
+use serde_json::Value;
+
+pub use engine::{
+    DummyI18nEventListener, I18nEngine, I18nEvent, I18nEventListener, MissingKeyPolicy, PLUGIN_NAME,
+};
+pub use error::I18nError;
+pub use format::{
+    FormatValue, extract_placeholders, format_args_vec, format_template, format_template_owned,
+    validate_template,
+};
+pub use locale::{Locale, TextDirection};
+pub use plural::{PluralCategory, plural_category};
+
+const OUTBOUND_EVENT_KINDS: &[&str] = &[
+    "locale_changed",
+    "catalog_loaded",
+    "override_updated",
+    "override_removed",
+    "overrides_cleared",
+    "missing_key",
+    "resolve_result",
+    "error",
+];
+
+/// Cross-engine Draki plugin exposing [`I18nEngine`] to lifecycle hooks and `pluginEffect("i18n", ...)` commands.
+pub struct I18nPlugin {
+    engine: I18nEngine,
+}
+
+impl I18nPlugin {
+    pub fn new(default_locale: &str) -> Result<Self, I18nError> {
+        Ok(Self::with_engine(I18nEngine::new(default_locale)?))
+    }
+
+    pub fn with_engine(engine: I18nEngine) -> Self {
+        Self { engine }
+    }
+
+    pub fn engine(&self) -> &I18nEngine {
+        &self.engine
+    }
+
+    fn dispatch_command(
+        &self,
+        ctx: &BootContext,
+        command: &str,
+        payload: &str,
+    ) -> Result<(), I18nError> {
+        match command {
+            "set_locale" => {
+                let locale = parse_single_field(command, payload, "locale")?;
+                self.engine.set_locale(&locale)?;
+                Ok(())
+            }
+            "load_json" => {
+                let (locale, raw_json) = parse_load_json_payload(payload)?;
+                self.engine.load_catalog_json(&locale, &raw_json)?;
+                Ok(())
+            }
+            "load_file" => {
+                let (locale, path) = parse_pair_payload(command, payload, "locale", "path")?;
+                self.engine.load_catalog_file(&locale, &path)?;
+                Ok(())
+            }
+            "set_override" => {
+                let (locale, key, template) = parse_override_payload(payload)?;
+                self.engine.set_override(&locale, &key, template)?;
+                Ok(())
+            }
+            "remove_override" => {
+                let (locale, key) = parse_pair_payload(command, payload, "locale", "key")?;
+                self.engine.remove_override(&locale, &key)?;
+                Ok(())
+            }
+            "clear_overrides" => {
+                let locale = parse_optional_single_field(command, payload, "locale")?;
+                let _ = self.engine.clear_overrides(locale.as_deref())?;
+                Ok(())
+            }
+            "resolve" => {
+                let (locale, key, args) = parse_resolve_payload(payload)?;
+                let formatted = self.engine.format_owned(locale.as_deref(), &key, &args)?;
+                let json_str = serde_json::to_string(&formatted).unwrap_or(formatted);
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event(PLUGIN_NAME, "resolve_result", json_str);
+                Ok(())
+            }
+            other => Err(I18nError::InvalidEventPayload {
+                command: other.to_string(),
+                message: format!("unknown i18n command `{other}`"),
+            }),
+        }
+    }
+}
+
+impl Drop for I18nPlugin {
+    fn drop(&mut self) {
+        self.engine.detach_handle();
+    }
+}
+
+impl DrakiPlugin for I18nPlugin {
+    fn name(&self) -> &'static str {
+        PLUGIN_NAME
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
+        self.engine.attach_handle(ctx.handle().clone());
+        Ok(())
+    }
+
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let SystemEvent::Plugin(plugin_event) = event else {
+            return;
+        };
+        if plugin_event.plugin != PLUGIN_NAME {
+            return;
+        }
+        if OUTBOUND_EVENT_KINDS.contains(&plugin_event.kind.as_str()) {
+            return;
+        }
+
+        if let Err(err) = self.dispatch_command(ctx, &plugin_event.kind, &plugin_event.payload) {
+            let body = serde_json::json!({
+                "command": plugin_event.kind,
+                "error": err.to_string(),
+            })
+            .to_string();
+            let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", body);
+        }
+    }
+
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        self.engine.detach_handle();
+    }
+}
+
+fn parse_single_field(command: &str, payload: &str, field: &str) -> Result<String, I18nError> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err(I18nError::InvalidEventPayload {
+            command: command.to_string(),
+            message: format!("missing required `{field}` payload"),
+        });
+    }
+    if trimmed.starts_with('{') {
+        let obj = parse_json_object(command, trimmed)?;
+        let val = obj.get(field).and_then(Value::as_str).ok_or_else(|| {
+            I18nError::InvalidEventPayload {
+                command: command.to_string(),
+                message: format!("JSON payload missing string field `{field}`"),
+            }
+        })?;
+        return Ok(val.to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_optional_single_field(
+    command: &str,
+    payload: &str,
+    field: &str,
+) -> Result<Option<String>, I18nError> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('{') {
+        let obj = parse_json_object(command, trimmed)?;
+        return match obj.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            _ => Err(I18nError::InvalidEventPayload {
+                command: command.to_string(),
+                message: format!("JSON field `{field}` must be a string or null"),
+            }),
+        };
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_pair_payload(
+    command: &str,
+    payload: &str,
+    first_field: &str,
+    second_field: &str,
+) -> Result<(String, String), I18nError> {
+    let trimmed = payload.trim_start();
+    if trimmed.starts_with('{') {
+        let obj = parse_json_object(command, trimmed)?;
+        let a = require_json_str(command, &obj, first_field)?;
+        let b = require_json_str(command, &obj, second_field)?;
+        return Ok((a, b));
+    }
+    let (a, b) = payload
+        .split_once('\n')
+        .ok_or_else(|| I18nError::InvalidEventPayload {
+            command: command.to_string(),
+            message: format!("expected `{first_field}\\n{second_field}` or JSON object payload"),
+        })?;
+    Ok((a.trim().to_string(), b.to_string()))
+}
+
+fn parse_load_json_payload(payload: &str) -> Result<(String, String), I18nError> {
+    let trimmed = payload.trim_start();
+    if trimmed.starts_with('{') {
+        let obj = parse_json_object("load_json", trimmed)?;
+        let locale = require_json_str("load_json", &obj, "locale")?;
+        let raw_json = match obj.get("json").or_else(|| obj.get("catalog")) {
+            Some(Value::String(s)) => s.clone(),
+            Some(val @ Value::Object(_)) => val.to_string(),
+            _ => {
+                return Err(I18nError::InvalidEventPayload {
+                    command: "load_json".to_string(),
+                    message: "JSON payload missing `json` (string or object) field".to_string(),
+                });
+            }
+        };
+        return Ok((locale, raw_json));
+    }
+    let (locale, raw_json) =
+        payload
+            .split_once('\n')
+            .ok_or_else(|| I18nError::InvalidEventPayload {
+                command: "load_json".to_string(),
+                message: "expected `<locale>\\n<json>` or JSON object payload".to_string(),
+            })?;
+    Ok((locale.trim().to_string(), raw_json.to_string()))
+}
+
+fn parse_override_payload(payload: &str) -> Result<(String, String, String), I18nError> {
+    let trimmed = payload.trim_start();
+    if trimmed.starts_with('{') {
+        let obj = parse_json_object("set_override", trimmed)?;
+        let locale = require_json_str("set_override", &obj, "locale")?;
+        let key = require_json_str("set_override", &obj, "key")?;
+        let template = require_json_str("set_override", &obj, "template")?;
+        return Ok((locale, key, template));
+    }
+    let (locale, rest) =
+        payload
+            .split_once('\n')
+            .ok_or_else(|| I18nError::InvalidEventPayload {
+                command: "set_override".to_string(),
+                message: "expected `<locale>\\n<key>\\n<template>` or JSON object payload"
+                    .to_string(),
+            })?;
+    let (key, template) = rest
+        .split_once('\n')
+        .ok_or_else(|| I18nError::InvalidEventPayload {
+            command: "set_override".to_string(),
+            message: "expected `<locale>\\n<key>\\n<template>` or JSON object payload".to_string(),
+        })?;
+    Ok((
+        locale.trim().to_string(),
+        key.trim().to_string(),
+        template.to_string(),
+    ))
+}
+
+type ResolvePayload = (Option<String>, String, Vec<(String, FormatValue)>);
+
+fn parse_resolve_payload(payload: &str) -> Result<ResolvePayload, I18nError> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err(I18nError::InvalidEventPayload {
+            command: "resolve".to_string(),
+            message: "missing translation key".to_string(),
+        });
+    }
+    if trimmed.starts_with('{') {
+        let obj = parse_json_object("resolve", trimmed)?;
+        let key = require_json_str("resolve", &obj, "key")?;
+        let locale = match obj.get("locale") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => {
+                return Err(I18nError::InvalidEventPayload {
+                    command: "resolve".to_string(),
+                    message: "JSON field `locale` must be a string".to_string(),
+                });
+            }
+        };
+        let mut args = Vec::new();
+        if let Some(raw_args) = obj.get("args") {
+            let map = raw_args
+                .as_object()
+                .ok_or_else(|| I18nError::InvalidEventPayload {
+                    command: "resolve".to_string(),
+                    message: "JSON field `args` must be an object".to_string(),
+                })?;
+            for (k, v) in map {
+                args.push((k.clone(), json_to_format_value(v)));
+            }
+        }
+        return Ok((locale, key, args));
+    }
+
+    let lines: Vec<&str> = payload.split('\n').collect();
+    let key = lines[0].trim();
+    if key.is_empty() {
+        return Err(I18nError::InvalidEventPayload {
+            command: "resolve".to_string(),
+            message: "translation key must not be empty".to_string(),
+        });
+    }
+    let rest = &lines[1..];
+    if !rest.len().is_multiple_of(2) {
+        return Err(I18nError::InvalidEventPayload {
+            command: "resolve".to_string(),
+            message: "resolve argument lines must come in key/value pairs".to_string(),
+        });
+    }
+    let (pairs, _) = rest.as_chunks::<2>();
+    let mut args = Vec::with_capacity(pairs.len());
+    for [raw_key, raw_val] in pairs {
+        let (name, typed_val) = parse_typed_arg_pair(raw_key, raw_val);
+        args.push((name, typed_val));
+    }
+    Ok((None, key.to_string(), args))
+}
+
+fn parse_typed_arg_pair(raw_key: &str, raw_val: &str) -> (String, FormatValue) {
+    let trimmed = raw_val.trim();
+    if let Some((name, hint)) = raw_key.rsplit_once(':') {
+        match hint {
+            "str" => return (name.to_string(), FormatValue::Str(raw_val.to_string())),
+            "int" => {
+                let val = trimmed
+                    .parse::<i64>()
+                    .map(FormatValue::Int)
+                    .unwrap_or_else(|_| FormatValue::Str(raw_val.to_string()));
+                return (name.to_string(), val);
+            }
+            "num" | "float" => {
+                let val = trimmed
+                    .parse::<i64>()
+                    .map(FormatValue::Int)
+                    .ok()
+                    .or_else(|| {
+                        trimmed
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .map(FormatValue::Float)
+                    })
+                    .unwrap_or_else(|| FormatValue::Str(raw_val.to_string()));
+                return (name.to_string(), val);
+            }
+            "bool" => {
+                let val = match trimmed {
+                    "true" => FormatValue::Bool(true),
+                    "false" => FormatValue::Bool(false),
+                    _ => FormatValue::Str(raw_val.to_string()),
+                };
+                return (name.to_string(), val);
+            }
+            _ => {}
+        }
+    }
+    let inferred = trimmed
+        .parse::<i64>()
+        .map(FormatValue::Int)
+        .ok()
+        .or_else(|| {
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(FormatValue::Float)
+        })
+        .unwrap_or_else(|| match trimmed {
+            "true" => FormatValue::Bool(true),
+            "false" => FormatValue::Bool(false),
+            _ => FormatValue::Str(raw_val.to_string()),
+        });
+    (raw_key.to_string(), inferred)
+}
+
+fn json_to_format_value(v: &Value) -> FormatValue {
+    match v {
+        Value::String(s) => FormatValue::Str(s.clone()),
+        Value::Bool(b) => FormatValue::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                FormatValue::Int(i)
+            } else if let Some(f) = n.as_f64() {
+                FormatValue::Float(f)
+            } else {
+                FormatValue::Str(n.to_string())
+            }
+        }
+        other => FormatValue::Str(other.to_string()),
+    }
+}
+
+fn parse_json_object(
+    command: &str,
+    raw: &str,
+) -> Result<serde_json::Map<String, Value>, I18nError> {
+    let val: Value = serde_json::from_str(raw).map_err(|err| I18nError::InvalidEventPayload {
+        command: command.to_string(),
+        message: err.to_string(),
+    })?;
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(I18nError::InvalidEventPayload {
+            command: command.to_string(),
+            message: "expected JSON object payload".to_string(),
+        }),
+    }
+}
+
+fn require_json_str(
+    command: &str,
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<String, I18nError> {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| I18nError::InvalidEventPayload {
+            command: command.to_string(),
+            message: format!("JSON payload missing string field `{field}`"),
+        })
+}

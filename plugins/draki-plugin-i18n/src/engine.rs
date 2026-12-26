@@ -1,0 +1,723 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+
+use draki_runtime::{AppHandle, PluginEvent};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::I18nError;
+use crate::format::{FormatValue, format_template, format_template_owned};
+use crate::locale::{Locale, TextDirection};
+
+/// Canonical plugin name used for [`PluginEvent`] broadcasts and lifecycle registration.
+pub const PLUGIN_NAME: &str = "i18n";
+
+/// Strategy used when a translation key cannot be found along the active fallback chain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MissingKeyPolicy {
+    #[default]
+    ReturnKey,
+    ReturnEmpty,
+    CustomPlaceholder(String),
+}
+
+impl MissingKeyPolicy {
+    fn resolve(&self, key: &str) -> String {
+        match self {
+            Self::ReturnKey => key.to_string(),
+            Self::ReturnEmpty => String::new(),
+            Self::CustomPlaceholder(placeholder) => placeholder.replace("{key}", key),
+        }
+    }
+}
+
+/// Structured lifecycle events emitted by [`I18nEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum I18nEvent {
+    LocaleChanged {
+        from: Locale,
+        to: Locale,
+        direction: TextDirection,
+    },
+    CatalogLoaded {
+        locale: Locale,
+        key_count: usize,
+    },
+    OverrideUpdated {
+        locale: Locale,
+        key: String,
+    },
+    OverrideRemoved {
+        locale: Locale,
+        key: String,
+    },
+    OverridesCleared {
+        locale: Option<Locale>,
+        cleared: usize,
+    },
+    MissingKey {
+        locale: Locale,
+        key: String,
+    },
+}
+
+impl I18nEvent {
+    /// Converts this event into a host [`PluginEvent`] for [`AppHandle`] broadcast.
+    pub fn to_plugin_event(&self) -> PluginEvent {
+        match self {
+            Self::LocaleChanged {
+                from,
+                to,
+                direction,
+            } => PluginEvent::new(
+                PLUGIN_NAME,
+                "locale_changed",
+                serde_json::json!({
+                    "from": from.as_str(),
+                    "to": to.as_str(),
+                    "direction": direction.as_str(),
+                })
+                .to_string(),
+            ),
+            Self::CatalogLoaded { locale, key_count } => PluginEvent::new(
+                PLUGIN_NAME,
+                "catalog_loaded",
+                serde_json::json!({
+                    "locale": locale.as_str(),
+                    "key_count": key_count,
+                })
+                .to_string(),
+            ),
+            Self::OverrideUpdated { locale, key } => PluginEvent::new(
+                PLUGIN_NAME,
+                "override_updated",
+                serde_json::json!({
+                    "locale": locale.as_str(),
+                    "key": key,
+                })
+                .to_string(),
+            ),
+            Self::OverrideRemoved { locale, key } => PluginEvent::new(
+                PLUGIN_NAME,
+                "override_removed",
+                serde_json::json!({
+                    "locale": locale.as_str(),
+                    "key": key,
+                })
+                .to_string(),
+            ),
+            Self::OverridesCleared { locale, cleared } => PluginEvent::new(
+                PLUGIN_NAME,
+                "overrides_cleared",
+                serde_json::json!({
+                    "locale": locale.as_ref().map(Locale::as_str),
+                    "cleared": cleared,
+                })
+                .to_string(),
+            ),
+            Self::MissingKey { locale, key } => PluginEvent::new(
+                PLUGIN_NAME,
+                "missing_key",
+                serde_json::json!({
+                    "locale": locale.as_str(),
+                    "key": key,
+                })
+                .to_string(),
+            ),
+        }
+    }
+}
+
+/// Observer interface for reacting to dynamic locale, catalog, override, and missing-key events.
+pub trait I18nEventListener: Send + Sync {
+    fn on_i18n_event(&self, event: &I18nEvent);
+}
+
+/// Null Object implementation of [`I18nEventListener`] that discards all events.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DummyI18nEventListener;
+
+impl I18nEventListener for DummyI18nEventListener {
+    fn on_i18n_event(&self, _event: &I18nEvent) {}
+}
+
+struct EngineState {
+    default_locale: Locale,
+    current_locale: Locale,
+    catalogs: BTreeMap<Locale, BTreeMap<String, String>>,
+    overrides: BTreeMap<Locale, BTreeMap<String, String>>,
+    direction_overrides: BTreeMap<Locale, TextDirection>,
+    missing_key_policy: MissingKeyPolicy,
+}
+
+struct EngineInner {
+    state: RwLock<EngineState>,
+    listeners: Mutex<Vec<Arc<dyn I18nEventListener>>>,
+    app_handle: Mutex<Option<AppHandle>>,
+}
+
+/// Thread-safe, cloneable dynamic internationalization engine supporting static startup catalogs,
+/// runtime JSON/file catalog loading, OTA overrides, BCP-47 fallback chains, and ICU formatting.
+#[derive(Clone)]
+pub struct I18nEngine {
+    inner: Arc<EngineInner>,
+}
+
+impl std::fmt::Debug for I18nEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (default_locale, current_locale, catalog_count) = {
+            let guard = self.inner.state.read().expect("i18n state lock poisoned");
+            (
+                guard.default_locale.clone(),
+                guard.current_locale.clone(),
+                guard.catalogs.len(),
+            )
+        };
+        f.debug_struct("I18nEngine")
+            .field("default_locale", &default_locale)
+            .field("current_locale", &current_locale)
+            .field("catalog_count", &catalog_count)
+            .finish()
+    }
+}
+
+impl I18nEngine {
+    pub fn new(default_locale: &str) -> Result<Self, I18nError> {
+        let parsed = Locale::parse(default_locale)?;
+        let state = EngineState {
+            default_locale: parsed.clone(),
+            current_locale: parsed,
+            catalogs: BTreeMap::new(),
+            overrides: BTreeMap::new(),
+            direction_overrides: BTreeMap::new(),
+            missing_key_policy: MissingKeyPolicy::default(),
+        };
+        Ok(Self {
+            inner: Arc::new(EngineInner {
+                state: RwLock::new(state),
+                listeners: Mutex::new(Vec::new()),
+                app_handle: Mutex::new(None),
+            }),
+        })
+    }
+
+    pub(crate) fn attach_handle(&self, handle: AppHandle) {
+        let mut guard = self
+            .inner
+            .app_handle
+            .lock()
+            .expect("i18n app handle lock poisoned");
+        *guard = Some(handle);
+    }
+
+    pub(crate) fn detach_handle(&self) {
+        let mut guard = self
+            .inner
+            .app_handle
+            .lock()
+            .expect("i18n app handle lock poisoned");
+        *guard = None;
+    }
+
+    pub fn add_listener(&self, listener: Arc<dyn I18nEventListener>) {
+        let mut guard = self
+            .inner
+            .listeners
+            .lock()
+            .expect("i18n listeners lock poisoned");
+        guard.push(listener);
+    }
+
+    pub fn set_missing_key_policy(&self, policy: MissingKeyPolicy) {
+        let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+        guard.missing_key_policy = policy;
+    }
+
+    pub fn missing_key_policy(&self) -> MissingKeyPolicy {
+        let guard = self.inner.state.read().expect("i18n state lock poisoned");
+        guard.missing_key_policy.clone()
+    }
+
+    pub fn default_locale(&self) -> Locale {
+        let guard = self.inner.state.read().expect("i18n state lock poisoned");
+        guard.default_locale.clone()
+    }
+
+    pub fn current_locale(&self) -> Locale {
+        let guard = self.inner.state.read().expect("i18n state lock poisoned");
+        guard.current_locale.clone()
+    }
+
+    pub fn direction(&self) -> TextDirection {
+        let guard = self.inner.state.read().expect("i18n state lock poisoned");
+        resolve_direction_locked(&guard, &guard.current_locale)
+    }
+
+    pub fn direction_for(&self, locale: &str) -> Result<TextDirection, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        let dir = {
+            let guard = self.inner.state.read().expect("i18n state lock poisoned");
+            resolve_direction_locked(&guard, &parsed)
+        };
+        Ok(dir)
+    }
+
+    pub fn set_direction_override(
+        &self,
+        locale: &str,
+        direction: TextDirection,
+    ) -> Result<(), I18nError> {
+        let parsed = Locale::parse(locale)?;
+        {
+            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            guard.direction_overrides.insert(parsed, direction);
+        }
+        Ok(())
+    }
+
+    pub fn clear_direction_override(&self, locale: &str) -> Result<bool, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        let removed = {
+            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            guard.direction_overrides.remove(&parsed).is_some()
+        };
+        Ok(removed)
+    }
+
+    pub fn available_locales(&self) -> Vec<Locale> {
+        let guard = self.inner.state.read().expect("i18n state lock poisoned");
+        let mut locales: BTreeSet<Locale> = guard.catalogs.keys().cloned().collect();
+        locales.extend(guard.overrides.keys().cloned());
+        locales.into_iter().collect()
+    }
+
+    /// Switches the active locale and notifies listeners / host when the locale changes.
+    pub fn set_locale(&self, locale: &str) -> Result<Locale, I18nError> {
+        let next = Locale::parse(locale)?;
+        let change_event = {
+            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            if guard.current_locale == next {
+                None
+            } else {
+                let from = std::mem::replace(&mut guard.current_locale, next.clone());
+                let direction = resolve_direction_locked(&guard, &next);
+                Some(I18nEvent::LocaleChanged {
+                    from,
+                    to: next.clone(),
+                    direction,
+                })
+            }
+        };
+        if let Some(event) = change_event {
+            self.emit_event(&event);
+        }
+        Ok(next)
+    }
+
+    /// Loads or merges pre-flattened key/template pairs into `locale`.
+    pub fn load_catalog_map(
+        &self,
+        locale: &str,
+        entries: BTreeMap<String, String>,
+    ) -> Result<usize, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        for key in entries.keys() {
+            validate_key(key)?;
+        }
+        let key_count = entries.len();
+        {
+            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            guard
+                .catalogs
+                .entry(parsed.clone())
+                .or_default()
+                .extend(entries);
+        }
+        self.emit_event(&I18nEvent::CatalogLoaded {
+            locale: parsed,
+            key_count,
+        });
+        Ok(key_count)
+    }
+
+    /// Dynamically loads a JSON catalog (supporting nested object flattening) into `locale`.
+    pub fn load_catalog_json(&self, locale: &str, raw_json: &str) -> Result<usize, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        let value: Value =
+            serde_json::from_str(raw_json).map_err(|err| I18nError::InvalidJson {
+                locale: parsed.as_str().to_string(),
+                message: err.to_string(),
+            })?;
+        let mut flat = BTreeMap::new();
+        flatten_json_catalog(&parsed, &value, "", &mut flat)?;
+        let key_count = flat.len();
+        {
+            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            guard
+                .catalogs
+                .entry(parsed.clone())
+                .or_default()
+                .extend(flat);
+        }
+        self.emit_event(&I18nEvent::CatalogLoaded {
+            locale: parsed,
+            key_count,
+        });
+        Ok(key_count)
+    }
+
+    /// Dynamically loads a JSON catalog file from disk into `locale`.
+    pub fn load_catalog_file(
+        &self,
+        locale: &str,
+        path: impl AsRef<Path>,
+    ) -> Result<usize, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        let path_ref = path.as_ref();
+        let raw = std::fs::read_to_string(path_ref).map_err(|source| I18nError::Io {
+            path: path_ref.to_path_buf(),
+            source,
+        })?;
+        self.load_catalog_json(parsed.as_str(), &raw)
+    }
+
+    /// Removes all loaded catalog entries, overrides, and direction overrides for `locale`.
+    pub fn unload_locale(&self, locale: &str) -> Result<bool, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        let removed = {
+            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            let c = guard.catalogs.remove(&parsed).is_some();
+            let o = guard.overrides.remove(&parsed).is_some();
+            let d = guard.direction_overrides.remove(&parsed).is_some();
+            c || o || d
+        };
+        Ok(removed)
+    }
+
+    /// Installs an OTA runtime translation override taking priority over loaded catalogs.
+    pub fn set_override(
+        &self,
+        locale: &str,
+        key: &str,
+        template: impl Into<String>,
+    ) -> Result<(), I18nError> {
+        let parsed = Locale::parse(locale)?;
+        validate_key(key)?;
+        let template_str = template.into();
+        {
+            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            guard
+                .overrides
+                .entry(parsed.clone())
+                .or_default()
+                .insert(key.to_string(), template_str);
+        }
+        self.emit_event(&I18nEvent::OverrideUpdated {
+            locale: parsed,
+            key: key.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Removes a single runtime override for `(locale, key)`.
+    pub fn remove_override(&self, locale: &str, key: &str) -> Result<bool, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        validate_key(key)?;
+        let removed = {
+            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            let mut did_remove = false;
+            let mut empty = false;
+            if let Some(map) = guard.overrides.get_mut(&parsed) {
+                did_remove = map.remove(key).is_some();
+                empty = map.is_empty();
+            }
+            if empty {
+                guard.overrides.remove(&parsed);
+            }
+            did_remove
+        };
+        if removed {
+            self.emit_event(&I18nEvent::OverrideRemoved {
+                locale: parsed,
+                key: key.to_string(),
+            });
+        }
+        Ok(removed)
+    }
+
+    /// Clears runtime overrides for a single `locale` or across all locales when `None`.
+    pub fn clear_overrides(&self, locale: Option<&str>) -> Result<usize, I18nError> {
+        let target = locale.map(Locale::parse).transpose()?;
+        let cleared = {
+            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            match &target {
+                Some(loc) => guard.overrides.remove(loc).map_or(0, |m| m.len()),
+                None => {
+                    let total: usize = guard.overrides.values().map(BTreeMap::len).sum();
+                    guard.overrides.clear();
+                    total
+                }
+            }
+        };
+        self.emit_event(&I18nEvent::OverridesCleared {
+            locale: target,
+            cleared,
+        });
+        Ok(cleared)
+    }
+
+    /// Returns `true` if `key` resolves in the current locale's fallback chain.
+    pub fn has_key(&self, key: &str) -> bool {
+        let guard = self.inner.state.read().expect("i18n state lock poisoned");
+        lookup_locked(&guard, &guard.current_locale, key).is_some()
+    }
+
+    /// Returns `true` if `key` resolves for `locale` along its fallback chain.
+    pub fn has_key_for(&self, locale: &str, key: &str) -> Result<bool, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        let found = {
+            let guard = self.inner.state.read().expect("i18n state lock poisoned");
+            lookup_locked(&guard, &parsed, key).is_some()
+        };
+        Ok(found)
+    }
+
+    /// Returns the raw template resolved for `key` in the current locale without formatting.
+    pub fn resolve_raw(&self, key: &str) -> Option<String> {
+        let guard = self.inner.state.read().expect("i18n state lock poisoned");
+        lookup_locked(&guard, &guard.current_locale, key).map(|(_, tpl)| tpl)
+    }
+
+    /// Resolves and formats `key` in the current locale with no interpolation arguments.
+    pub fn translate(&self, key: &str) -> String {
+        match self.format(key, &[]) {
+            Ok(rendered) => rendered,
+            Err(_) => self
+                .resolve_raw(key)
+                .unwrap_or_else(|| self.missing_key_policy().resolve(key)),
+        }
+    }
+
+    /// Short alias for [`Self::translate`].
+    pub fn t(&self, key: &str) -> String {
+        self.translate(key)
+    }
+
+    /// Resolves and formats `key` in the current locale using ICU message formatting.
+    pub fn format(&self, key: &str, args: &[(&str, FormatValue)]) -> Result<String, I18nError> {
+        let (target_locale, found, policy) = {
+            let guard = self.inner.state.read().expect("i18n state lock poisoned");
+            let current = guard.current_locale.clone();
+            let hit = lookup_locked(&guard, &current, key);
+            (current, hit, guard.missing_key_policy.clone())
+        };
+        self.finish_format(target_locale, key, found, policy, |loc, tpl| {
+            format_template(loc, tpl, args)
+        })
+    }
+
+    /// Resolves and formats `key` for an explicit `locale` without changing the active locale.
+    pub fn format_for(
+        &self,
+        locale: &str,
+        key: &str,
+        args: &[(&str, FormatValue)],
+    ) -> Result<String, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        let (found, policy) = {
+            let guard = self.inner.state.read().expect("i18n state lock poisoned");
+            let hit = lookup_locked(&guard, &parsed, key);
+            (hit, guard.missing_key_policy.clone())
+        };
+        self.finish_format(parsed, key, found, policy, |loc, tpl| {
+            format_template(loc, tpl, args)
+        })
+    }
+
+    /// Resolves and formats `key` with owned `(String, FormatValue)` arguments.
+    pub fn format_owned(
+        &self,
+        locale: Option<&str>,
+        key: &str,
+        args: &[(String, FormatValue)],
+    ) -> Result<String, I18nError> {
+        let explicit = locale.map(Locale::parse).transpose()?;
+        let (target_locale, found, policy) = {
+            let guard = self.inner.state.read().expect("i18n state lock poisoned");
+            let target = explicit.unwrap_or_else(|| guard.current_locale.clone());
+            let hit = lookup_locked(&guard, &target, key);
+            (target, hit, guard.missing_key_policy.clone())
+        };
+        self.finish_format(target_locale, key, found, policy, |loc, tpl| {
+            format_template_owned(loc, tpl, args)
+        })
+    }
+
+    fn finish_format(
+        &self,
+        requested_locale: Locale,
+        key: &str,
+        found: Option<(Locale, String)>,
+        policy: MissingKeyPolicy,
+        render: impl FnOnce(&Locale, &str) -> Result<String, I18nError>,
+    ) -> Result<String, I18nError> {
+        match found {
+            Some((resolved_locale, template)) => render(&resolved_locale, &template),
+            None => {
+                self.emit_event(&I18nEvent::MissingKey {
+                    locale: requested_locale,
+                    key: key.to_string(),
+                });
+                Ok(policy.resolve(key))
+            }
+        }
+    }
+
+    fn emit_event(&self, event: &I18nEvent) {
+        let listeners: Vec<Arc<dyn I18nEventListener>> = {
+            let guard = self
+                .inner
+                .listeners
+                .lock()
+                .expect("i18n listeners lock poisoned");
+            guard.clone()
+        };
+        for listener in listeners {
+            listener.on_i18n_event(event);
+        }
+
+        let handle = {
+            let guard = self
+                .inner
+                .app_handle
+                .lock()
+                .expect("i18n app handle lock poisoned");
+            guard.clone()
+        };
+        if let Some(app_handle) = handle {
+            let pe = event.to_plugin_event();
+            let _ = app_handle.emit_plugin_event(pe.plugin, pe.kind, pe.payload);
+        }
+    }
+}
+
+fn resolve_direction_locked(state: &EngineState, locale: &Locale) -> TextDirection {
+    let chain = locale.fallback_chain(None);
+    for candidate in &chain {
+        if let Some(&dir) = state.direction_overrides.get(candidate) {
+            return dir;
+        }
+    }
+    locale.default_direction()
+}
+
+fn lookup_locked(state: &EngineState, target: &Locale, key: &str) -> Option<(Locale, String)> {
+    let chain = target.fallback_chain(Some(&state.default_locale));
+    for loc in chain {
+        if let Some(tpl) = state.overrides.get(&loc).and_then(|m| m.get(key)) {
+            return Some((loc, tpl.clone()));
+        }
+        if let Some(tpl) = state.catalogs.get(&loc).and_then(|m| m.get(key)) {
+            return Some((loc, tpl.clone()));
+        }
+    }
+    None
+}
+
+fn validate_key(key: &str) -> Result<(), I18nError> {
+    if key.is_empty() || key.trim().is_empty() {
+        return Err(I18nError::InvalidKey {
+            reason: "translation key must not be empty or whitespace-only".to_string(),
+        });
+    }
+    if key != key.trim() {
+        return Err(I18nError::InvalidKey {
+            reason: "translation key must not have leading or trailing whitespace".to_string(),
+        });
+    }
+    if key.chars().any(char::is_control) {
+        return Err(I18nError::InvalidKey {
+            reason: "translation key must not contain control characters".to_string(),
+        });
+    }
+    if key.starts_with('.') || key.ends_with('.') || key.contains("..") {
+        return Err(I18nError::InvalidKey {
+            reason: "translation key must not have empty dot-separated segments".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn flatten_json_catalog(
+    locale: &Locale,
+    value: &Value,
+    prefix: &str,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), I18nError> {
+    let Value::Object(map) = value else {
+        return Err(I18nError::CatalogFormat {
+            locale: locale.as_str().to_string(),
+            reason: if prefix.is_empty() {
+                "catalog root must be a JSON object".to_string()
+            } else {
+                format!("entry `{prefix}` must be a string or nested object")
+            },
+        });
+    };
+
+    for (seg, child) in map {
+        if seg.trim().is_empty()
+            || seg != seg.trim()
+            || seg.chars().any(char::is_control)
+            || seg.starts_with('.')
+            || seg.ends_with('.')
+            || seg.contains("..")
+        {
+            return Err(I18nError::CatalogFormat {
+                locale: locale.as_str().to_string(),
+                reason: format!("invalid catalog key segment `{seg}`"),
+            });
+        }
+        let full_key = if prefix.is_empty() {
+            seg.clone()
+        } else {
+            format!("{prefix}.{seg}")
+        };
+        match child {
+            Value::String(text) => {
+                if out.contains_key(&full_key) {
+                    return Err(I18nError::CatalogFormat {
+                        locale: locale.as_str().to_string(),
+                        reason: format!("duplicate flattened key `{full_key}`"),
+                    });
+                }
+                out.insert(full_key, text.clone());
+            }
+            Value::Object(_) => {
+                flatten_json_catalog(locale, child, &full_key, out)?;
+            }
+            other => {
+                return Err(I18nError::CatalogFormat {
+                    locale: locale.as_str().to_string(),
+                    reason: format!(
+                        "entry `{full_key}` has unsupported JSON value type `{}` (expected string or object)",
+                        json_type_name(other)
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}

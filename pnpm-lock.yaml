@@ -422,6 +422,12 @@ importers:
         specifier: workspace:*
         version: link:../tailwind
 
+  packages/i18n:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../core
+
   packages/iced-core:
     dependencies:
       '@draki/core':

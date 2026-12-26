@@ -1,0 +1,583 @@
+import {
+  StaticEvalError,
+  Text,
+  batch,
+  pluginEffect,
+  useUiState,
+  type BoolExpr,
+  type EffectArgInput,
+  type IrExpr,
+  type LocalActionBinding,
+  type RawHNode,
+  type StrExpr,
+  type StrInput,
+  type StringSetter,
+  type TextProps,
+} from "@draki/core";
+import { jsx } from "@draki/core/jsx-runtime";
+import {
+  normalizeDirectionOverrides,
+  type CatalogDefinition,
+} from "./catalog.ts";
+import {
+  buildConcatIr,
+  getSymbolicKind,
+  isStaticPrimitive,
+  litNum,
+  litStr,
+  makeBoolExprFromIr,
+  makeStrExprFromIr,
+  opCallExpr,
+  valueToIrExpr,
+  type DynSegment,
+  type I18nParamValue,
+} from "./expr.ts";
+import {
+  parseIcuTemplate,
+  pickStaticPluralBranch,
+  type IcuToken,
+  type PluralBranch,
+} from "./icu.ts";
+import {
+  FRENCH_LIKE_LANGS,
+  INVARIABLE_PLURAL_LANGS,
+  MODULO_PLURAL_LANGS,
+  RTL_LANGUAGES,
+  RTL_SCRIPTS,
+  buildFallbackChain,
+  canonicalizeLocale,
+  parseLocale,
+  type PluralCategory,
+  type TextDirection,
+} from "./locale.ts";
+
+export type I18nParams = Readonly<Record<string, I18nParamValue>>;
+
+export interface UseI18nOptions<TLocale extends string = string> {
+  readonly defaultLocale?: TLocale;
+  readonly stateName?: string;
+  readonly directionOverrides?: Readonly<Partial<Record<string, TextDirection>>>;
+}
+
+export interface I18nHandle<
+  TLocale extends string = string,
+  TKey extends string = string,
+> {
+  readonly locale: StrExpr<TLocale>;
+  readonly locales: readonly TLocale[];
+  readonly defaultLocale: TLocale;
+  readonly isRtl: BoolExpr;
+  readonly dir: StrExpr<"rtl" | "ltr">;
+  readonly catalog: CatalogDefinition<TLocale, TKey>;
+  t(key: TKey, params?: I18nParams): StrExpr;
+  setLocale(nextLocale: TLocale | (string & {})): LocalActionBinding;
+  cycleLocale(locales?: readonly string[]): LocalActionBinding;
+  loadCatalogJson(locale: StrInput, json: StrInput): LocalActionBinding;
+  loadCatalogFile(locale: StrInput, path: StrInput): LocalActionBinding;
+  setOverride(locale: StrInput, key: StrInput, template: StrInput): LocalActionBinding;
+  removeOverride(locale: StrInput, key: StrInput): LocalActionBinding;
+  clearOverrides(locale?: StrInput): LocalActionBinding;
+  tDynamic(
+    key: StrInput,
+    targetSetter: StringSetter,
+    params?: Readonly<Record<string, EffectArgInput>>,
+  ): LocalActionBinding;
+}
+
+export interface TransProps<
+  TLocale extends string = string,
+  TKey extends string = string,
+> extends Omit<TextProps, "children"> {
+  readonly i18n: I18nHandle<TLocale, TKey>;
+  readonly id: TKey;
+  readonly values?: I18nParams;
+}
+
+function normalizeStaticLocaleArg(value: StrInput): StrInput {
+  return typeof value === "string" ? canonicalizeLocale(value) : value;
+}
+
+function buildDynamicPluralCondition(
+  locale: string,
+  category: PluralCategory,
+  countExpr: IrExpr,
+  offset = 0,
+): IrExpr | null {
+  const lang = parseLocale(locale).language;
+  if (category === "zero") {
+    return opCallExpr("num_eq", [countExpr, litNum(offset)]);
+  }
+  if (INVARIABLE_PLURAL_LANGS.has(lang)) {
+    return null;
+  }
+  if (FRENCH_LIKE_LANGS.has(lang)) {
+    if (category === "one") {
+      return opCallExpr("and", [
+        opCallExpr("num_gt", [countExpr, litNum(offset - 2)]),
+        opCallExpr("num_lt", [countExpr, litNum(offset + 2)]),
+      ]);
+    }
+    return null;
+  }
+  if (lang === "ar") {
+    if (category === "one") {
+      return opCallExpr("or", [
+        opCallExpr("num_eq", [countExpr, litNum(1 + offset)]),
+        opCallExpr("num_eq", [countExpr, litNum(-1 + offset)]),
+      ]);
+    }
+    if (category === "two") {
+      return opCallExpr("or", [
+        opCallExpr("num_eq", [countExpr, litNum(2 + offset)]),
+        opCallExpr("num_eq", [countExpr, litNum(-2 + offset)]),
+      ]);
+    }
+    if (category === "few" || category === "many") {
+      throw new StaticEvalError(
+        `Compile-time plural category "${category}" for locale "${locale}" requires modulo CLDR rules not expressible on a dynamic NumExpr in static draki_ops IR. Use i18n.tDynamic(...) for full runtime CLDR pluralization, or pass a static number.`,
+      );
+    }
+    return null;
+  }
+  if (MODULO_PLURAL_LANGS.has(lang)) {
+    if (category === "one" || category === "few" || category === "many") {
+      throw new StaticEvalError(
+        `Compile-time plural category "${category}" for locale "${locale}" requires modulo CLDR rules not expressible on a dynamic NumExpr in static draki_ops IR. Use i18n.tDynamic(...) for full runtime CLDR pluralization, or pass a static number.`,
+      );
+    }
+    return null;
+  }
+
+  if (category === "one") {
+    return opCallExpr("or", [
+      opCallExpr("num_eq", [countExpr, litNum(1 + offset)]),
+      opCallExpr("num_eq", [countExpr, litNum(-1 + offset)]),
+    ]);
+  }
+  return null;
+}
+
+function tokensContainPound(tokens: readonly IcuToken[]): boolean {
+  return tokens.some((tok) => {
+    if (tok.kind === "pound") return true;
+    if (tok.kind === "select") return tok.branches.some((b) => tokensContainPound(b.tokens));
+    return false;
+  });
+}
+
+function compilePluralToken(
+  token: Extract<IcuToken, { kind: "plural" }>,
+  locale: string,
+  params: I18nParams | undefined,
+): IrExpr {
+  const raw = params?.[token.variable];
+  if (typeof raw === "number") {
+    const branch = pickStaticPluralBranch(token.branches, locale, raw, token.offset);
+    return branch
+      ? compileTokensToIr(branch.tokens, locale, params, String(raw - token.offset))
+      : litStr("");
+  }
+  if (raw === undefined) {
+    const other = findOtherPluralBranch(token.branches);
+    return other ? compileTokensToIr(other.tokens, locale, params, "#") : litStr("");
+  }
+  if (typeof raw === "string" || typeof raw === "boolean") {
+    const num = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+    const branch = Number.isFinite(num)
+      ? pickStaticPluralBranch(token.branches, locale, num, token.offset)
+      : findOtherPluralBranch(token.branches);
+    const poundStr = Number.isFinite(num) ? String(num - token.offset) : "#";
+    return branch ? compileTokensToIr(branch.tokens, locale, params, poundStr) : litStr("");
+  }
+
+  const symbolicKind = getSymbolicKind(raw);
+  if (symbolicKind !== "num") {
+    throw new StaticEvalError(
+      `Compile-time plural block on "${token.variable}" requires a numeric parameter (number or NumExpr), got ${symbolicKind}. Pass a NumExpr or use i18n.tDynamic(...) for runtime string/boolean parsing.`,
+    );
+  }
+
+  if (token.offset !== 0 && token.branches.some((b) => tokensContainPound(b.tokens))) {
+    throw new StaticEvalError(
+      `Compile-time plural block on "${token.variable}" combines non-zero offset:${token.offset} with "#" on a dynamic NumExpr. Use i18n.tDynamic(...) for runtime offset "#" subtraction or omit offset.`,
+    );
+  }
+
+  const countIr = valueToIrExpr(raw);
+  const poundSeg: DynSegment = { expr: countIr, guaranteedStr: false };
+  const other = findOtherPluralBranch(token.branches);
+  let acc = other ? compileTokensToIr(other.tokens, locale, params, poundSeg) : litStr("");
+
+  const exactBranches = token.branches.filter((b) => b.selector.kind === "exact");
+  const zeroBranch = token.branches.find(
+    (b) => b.selector.kind === "category" && b.selector.category === "zero",
+  );
+  const nonZeroCategories = token.branches.filter(
+    (b) =>
+      b.selector.kind === "category" &&
+      b.selector.category !== "other" &&
+      b.selector.category !== "zero",
+  );
+
+  for (let i = nonZeroCategories.length - 1; i >= 0; i -= 1) {
+    const branch = nonZeroCategories[i]!;
+    if (branch.selector.kind !== "category") continue;
+    const cond = buildDynamicPluralCondition(
+      locale,
+      branch.selector.category,
+      countIr,
+      token.offset,
+    );
+    if (!cond) continue;
+    const branchIr = compileTokensToIr(branch.tokens, locale, params, poundSeg);
+    acc = opCallExpr("select_str", [cond, branchIr, acc]);
+  }
+
+  if (zeroBranch) {
+    const cond = opCallExpr("num_eq", [countIr, litNum(token.offset)]);
+    const branchIr = compileTokensToIr(zeroBranch.tokens, locale, params, poundSeg);
+    acc = opCallExpr("select_str", [cond, branchIr, acc]);
+  }
+
+  for (let i = exactBranches.length - 1; i >= 0; i -= 1) {
+    const branch = exactBranches[i]!;
+    if (branch.selector.kind !== "exact") continue;
+    const cond = opCallExpr("num_eq", [countIr, litNum(branch.selector.value)]);
+    const branchIr = compileTokensToIr(branch.tokens, locale, params, poundSeg);
+    acc = opCallExpr("select_str", [cond, branchIr, acc]);
+  }
+
+  return acc;
+}
+
+function compileSelectToken(
+  token: Extract<IcuToken, { kind: "select" }>,
+  locale: string,
+  params: I18nParams | undefined,
+  poundReplacement?: string | DynSegment,
+): IrExpr {
+  const raw = params?.[token.variable];
+  if (raw === undefined || isStaticPrimitive(raw)) {
+    const key = raw !== undefined ? String(raw) : undefined;
+    const branch =
+      (key !== undefined ? token.branches.find((b) => b.caseName === key) : undefined) ??
+      token.branches.find((b) => b.caseName === "other");
+    return branch ? compileTokensToIr(branch.tokens, locale, params, poundReplacement) : litStr("");
+  }
+
+  const rawIr = valueToIrExpr(raw);
+  const valIr =
+    getSymbolicKind(raw) === "str"
+      ? rawIr
+      : opCallExpr("str_fmt", [litStr(""), rawIr, litStr("")]);
+  const other = token.branches.find((b) => b.caseName === "other");
+  let acc = other ? compileTokensToIr(other.tokens, locale, params, poundReplacement) : litStr("");
+  const cases = token.branches.filter((b) => b.caseName !== "other");
+  for (let i = cases.length - 1; i >= 0; i -= 1) {
+    const branch = cases[i]!;
+    const cond = opCallExpr("str_eq", [valIr, litStr(branch.caseName)]);
+    const branchIr = compileTokensToIr(branch.tokens, locale, params, poundReplacement);
+    acc = opCallExpr("select_str", [cond, branchIr, acc]);
+  }
+  return acc;
+}
+
+function compileTokensToIr(
+  tokens: readonly IcuToken[],
+  locale: string,
+  params: I18nParams | undefined,
+  poundReplacement?: string | DynSegment,
+): IrExpr {
+  const parts: Array<string | DynSegment> = [];
+
+  for (const token of tokens) {
+    switch (token.kind) {
+      case "literal":
+        parts.push(token.value);
+        break;
+      case "pound":
+        parts.push(poundReplacement ?? "#");
+        break;
+      case "variable": {
+        const param = params?.[token.name];
+        if (param === undefined) {
+          parts.push(`{${token.name}}`);
+        } else if (isStaticPrimitive(param)) {
+          parts.push(String(param));
+        } else {
+          parts.push({
+            expr: valueToIrExpr(param),
+            guaranteedStr: getSymbolicKind(param) === "str",
+          });
+        }
+        break;
+      }
+      case "plural":
+        pushCompiledExpr(parts, compilePluralToken(token, locale, params));
+        break;
+      case "select":
+        pushCompiledExpr(parts, compileSelectToken(token, locale, params, poundReplacement));
+        break;
+    }
+  }
+
+  return buildConcatIr(parts);
+}
+
+function toStrInput(value: StrExpr | IrExpr): StrInput {
+  if ("kind" in value) {
+    return value.kind === "literal_string" ? value.value : makeStrExprFromIr(value);
+  }
+  return value;
+}
+
+function findOtherPluralBranch(branches: readonly PluralBranch[]): PluralBranch | undefined {
+  return branches.find(
+    (b) => b.selector.kind === "category" && b.selector.category === "other",
+  );
+}
+
+function pushCompiledExpr(parts: Array<string | DynSegment>, expr: IrExpr): void {
+  if (expr.kind === "literal_string") {
+    parts.push(expr.value);
+  } else {
+    parts.push({ expr, guaranteedStr: true });
+  }
+}
+
+function resolveCatalogTemplate<TLocale extends string, TKey extends string>(
+  catalog: CatalogDefinition<TLocale, TKey>,
+  locale: string,
+  key: string,
+): string | undefined {
+  const chain = buildFallbackChain(locale, catalog.defaultLocale);
+  for (const candidate of chain) {
+    const dict = (catalog.messages as Record<string, Readonly<Record<string, string>>>)[candidate];
+    if (dict && Object.prototype.hasOwnProperty.call(dict, key)) {
+      return dict[key];
+    }
+  }
+  return undefined;
+}
+
+function buildRtlCheckExpr(
+  localeExpr: StrExpr,
+  catalog: CatalogDefinition<string, string>,
+  extraOverrides?: Readonly<Partial<Record<string, TextDirection>>>,
+): BoolExpr {
+  const mergedOverrides: Record<string, TextDirection> = {
+    ...catalog.directionOverrides,
+    ...normalizeDirectionOverrides(extraOverrides),
+  };
+
+  const localeIr = valueToIrExpr(localeExpr);
+  // Sentinel-wrapped canonical tag `^<locale>-` lets `str_contains` match exact BCP-47 prefixes
+  // (`^ar-` matches `ar` and `ar-EG`, never `bar` or `en-AR`) and Titlecase scripts (`-Arab-`).
+  const taggedLocaleIr = opCallExpr("str_concat", [
+    litStr("^"),
+    opCallExpr("str_concat", [localeIr, litStr("-")]),
+  ]);
+
+  const baseChecks: IrExpr[] = [
+    ...RTL_LANGUAGES.map((lang) => opCallExpr("str_contains", [taggedLocaleIr, litStr(`^${lang}-`)])),
+    ...RTL_SCRIPTS.map((script) =>
+      opCallExpr("str_contains", [taggedLocaleIr, litStr(`-${script}-`)]),
+    ),
+  ];
+
+  let acc: IrExpr =
+    baseChecks.length === 0
+      ? { kind: "literal_bool", value: false }
+      : baseChecks.reduce((lhs, rhs) => opCallExpr("or", [lhs, rhs]));
+
+  // Apply overrides from least-specific to most-specific so narrower BCP-47 tags win.
+  const sortedOverrides = Object.entries(mergedOverrides).sort(([a], [b]) => {
+    const aDepth = a.split("-").length;
+    const bDepth = b.split("-").length;
+    if (aDepth !== bDepth) return aDepth - bDepth;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+
+  for (const [tag, dir] of sortedOverrides) {
+    const matchesTag = opCallExpr("str_contains", [taggedLocaleIr, litStr(`^${tag}-`)]);
+    acc =
+      dir === "rtl"
+        ? opCallExpr("or", [matchesTag, acc])
+        : opCallExpr("and", [opCallExpr("not", [matchesTag]), acc]);
+  }
+
+  return makeBoolExprFromIr(acc);
+}
+
+/**
+ * Compile-time zero-JS + dynamic runtime i18n hook built purely on `@draki/core` primitives
+ * (`useUiState`, `draki_ops`, `batch`, and `pluginEffect("i18n", ...)`).
+ */
+export function useI18n<TLocale extends string, TKey extends string>(
+  catalog: CatalogDefinition<TLocale, TKey>,
+  options: UseI18nOptions<TLocale> = {},
+): I18nHandle<TLocale, TKey> {
+  const defaultLocale = (
+    options.defaultLocale ? canonicalizeLocale(options.defaultLocale) : catalog.defaultLocale
+  ) as TLocale;
+  const stateName = options.stateName ?? "locale";
+
+  const [localeState, setLocaleUi] = useUiState(defaultLocale, stateName);
+  const locale = localeState as StrExpr<TLocale>;
+  const isRtl = buildRtlCheckExpr(localeState, catalog, options.directionOverrides);
+  const dir = isRtl.select("rtl", "ltr") as StrExpr<"rtl" | "ltr">;
+
+  const t = (key: TKey, params?: I18nParams): StrExpr => {
+    if (typeof key !== "string" || key.length === 0) {
+      throw new StaticEvalError(`i18n.t(key) requires a non-empty static translation key.`);
+    }
+    const defaultTemplate = resolveCatalogTemplate(catalog, defaultLocale, key);
+    if (defaultTemplate === undefined && !catalog.keys.includes(key)) {
+      throw new StaticEvalError(
+        `Unknown compile-time i18n key "${key}". Register it in defineCatalog(...) or use i18n.tDynamic("${key}", setter) for runtime-only keys.`,
+      );
+    }
+
+    const fallbackTemplate = defaultTemplate ?? key;
+    const fallbackIr = compileTokensToIr(
+      parseIcuTemplate(fallbackTemplate),
+      defaultLocale,
+      params,
+    );
+
+    const nonDefaultLocales = catalog.locales.filter((loc) => loc !== defaultLocale);
+    if (nonDefaultLocales.length === 0) {
+      return makeStrExprFromIr(fallbackIr);
+    }
+
+    let current: StrExpr | IrExpr = fallbackIr;
+    for (let i = nonDefaultLocales.length - 1; i >= 0; i -= 1) {
+      const loc = nonDefaultLocales[i]!;
+      const tpl = resolveCatalogTemplate(catalog, loc, key) ?? fallbackTemplate;
+      const branchIr = compileTokensToIr(parseIcuTemplate(tpl), loc, params);
+      current = localeState.eq(loc).select(toStrInput(branchIr), toStrInput(current));
+    }
+
+    return "kind" in current ? makeStrExprFromIr(current) : current;
+  };
+
+  const setLocale = (nextLocale: TLocale | (string & {})): LocalActionBinding => {
+    const canonical = canonicalizeLocale(nextLocale);
+    return batch(
+      setLocaleUi(canonical),
+      pluginEffect("i18n", "set_locale", [canonical]),
+    );
+  };
+
+  const cycleLocale = (locales?: readonly string[]): LocalActionBinding => {
+    const list = (locales ?? catalog.locales).map((loc) => canonicalizeLocale(loc));
+    if (list.length === 0) {
+      throw new StaticEvalError(`i18n.cycleLocale(locales) requires at least one locale.`);
+    }
+    return batch(
+      setLocaleUi.cycle(list),
+      pluginEffect("i18n", "set_locale", [localeState]),
+    );
+  };
+
+  const loadCatalogJson = (targetLocale: StrInput, json: StrInput): LocalActionBinding =>
+    pluginEffect("i18n", "load_json", [normalizeStaticLocaleArg(targetLocale), json]);
+
+  const loadCatalogFile = (targetLocale: StrInput, path: StrInput): LocalActionBinding =>
+    pluginEffect("i18n", "load_file", [normalizeStaticLocaleArg(targetLocale), path]);
+
+  const setOverride = (
+    targetLocale: StrInput,
+    key: StrInput,
+    template: StrInput,
+  ): LocalActionBinding =>
+    pluginEffect("i18n", "set_override", [
+      normalizeStaticLocaleArg(targetLocale),
+      key,
+      template,
+    ]);
+
+  const removeOverride = (targetLocale: StrInput, key: StrInput): LocalActionBinding =>
+    pluginEffect("i18n", "remove_override", [normalizeStaticLocaleArg(targetLocale), key]);
+
+  const clearOverrides = (targetLocale?: StrInput): LocalActionBinding =>
+    pluginEffect(
+      "i18n",
+      "clear_overrides",
+      targetLocale !== undefined ? [normalizeStaticLocaleArg(targetLocale)] : [],
+    );
+
+  const tDynamic = (
+    key: StrInput,
+    targetSetter: StringSetter,
+    params?: Readonly<Record<string, EffectArgInput>>,
+  ): LocalActionBinding => {
+    if (typeof key === "string" && (key.includes("\n") || key.includes("\r"))) {
+      throw new StaticEvalError(
+        `Invalid i18n.tDynamic() key "${key}": newline characters are not permitted in line-delimited resolve payloads.`,
+      );
+    }
+    const args: EffectArgInput[] = [key];
+    if (params) {
+      for (const [paramName, paramVal] of Object.entries(params)) {
+        if (
+          paramName.trim().length === 0 ||
+          paramName.includes(":") ||
+          paramName.includes("\n") ||
+          paramName.includes("\r")
+        ) {
+          throw new StaticEvalError(
+            `Invalid i18n.tDynamic() parameter name "${paramName}".`,
+          );
+        }
+        if (typeof paramVal === "string" && (paramVal.includes("\n") || paramVal.includes("\r"))) {
+          throw new StaticEvalError(
+            `Invalid i18n.tDynamic() parameter "${paramName}": multiline static values are not supported in line-delimited resolve payloads.`,
+          );
+        }
+        const kind = getSymbolicKind(paramVal);
+        const typedKey =
+          kind === "num"
+            ? `${paramName}:num`
+            : kind === "bool"
+              ? `${paramName}:bool`
+              : `${paramName}:str`;
+        args.push(typedKey, paramVal);
+      }
+    }
+    return pluginEffect("i18n", "resolve", args, targetSetter);
+  };
+
+  return Object.freeze({
+    locale,
+    locales: catalog.locales,
+    defaultLocale,
+    isRtl,
+    dir,
+    catalog,
+    t,
+    setLocale,
+    cycleLocale,
+    loadCatalogJson,
+    loadCatalogFile,
+    setOverride,
+    removeOverride,
+    clearOverrides,
+    tDynamic,
+  });
+}
+
+/**
+ * Declarative translated text component built purely on `@draki/core`'s `<Text>`.
+ */
+export function Trans<TLocale extends string, TKey extends string>({
+  i18n,
+  id,
+  values,
+  ...textProps
+}: TransProps<TLocale, TKey>): RawHNode {
+  return jsx(Text, {
+    ...textProps,
+    children: i18n.t(id, values),
+  });
+}
