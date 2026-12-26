@@ -85,6 +85,16 @@ function emitContractActionArg(
   if (arg.kind === "loop_item") {
     return `${loopItemExpr(arg.var_name, arg.path)}.clone()`;
   }
+  if (
+    arg.kind === "param" ||
+    arg.kind === "route_pathname" ||
+    arg.kind === "route_hash" ||
+    arg.kind === "route_query" ||
+    arg.kind === "route_error_message" ||
+    arg.kind === "theme_name"
+  ) {
+    return `${emitIrExpr(arg, ctx)}.to_string()`;
+  }
   const code = emitIrExpr(arg, ctx);
   if (
     ctx.hoistPool?.isHoistedIdent(code) &&

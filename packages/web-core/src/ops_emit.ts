@@ -2,6 +2,7 @@ import { toSnakeCase, type IrExpr, type LocalStateDecl } from "@draki/core";
 import type { EmitViewContext } from "./emit/context.ts";
 import {
   assertIdent,
+  formatF64,
   formatFloat,
   loopItemExpr,
   statePathExpr,
@@ -76,10 +77,6 @@ function isBorrowedScalar(arg: IrExpr, ctx: EmitViewContext): boolean {
     (arg.kind === "op_var" && (!arg.path || arg.path.length === 0)) ||
     (arg.kind === "loop_item" && !ctx.loopItemOwned && arg.path.length === 0)
   );
-}
-
-function formatF64(n: number): string {
-  return Number.isInteger(n) ? `${n}.0_f64` : `${n}_f64`;
 }
 
 function emitRefArg(

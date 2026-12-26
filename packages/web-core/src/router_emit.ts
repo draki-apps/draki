@@ -1,6 +1,8 @@
 import { relative } from "node:path";
 import {
   StaticEvalError,
+  assignDebugNodeIds,
+  collectDevToolsManifest,
   comparePrefixSpecificity,
   compareRouteSpecificity,
   isCatchAllSegment,
@@ -11,6 +13,7 @@ import {
   type DrakiWindowConfig,
   type IrDocument,
   type IrNode,
+  type IrShortcutDecl,
   type IrValue,
   type PageIrEntry,
   type ParallelSlotEntry,
@@ -23,6 +26,7 @@ import { emitContractRustModule } from "./contract_emit.ts";
 import {
   ViewIdCounter,
   createViewHoistPool,
+  emitImagePoolConstants,
   emitMotionCurveConstants,
   emitMotionTrackConstants,
   emitOwnedTextChildren,
@@ -30,6 +34,8 @@ import {
   emitWebNode,
 } from "./emit.ts";
 import type { ViewHoistPool } from "./emit/hoist.ts";
+import { assertIdent, escapeRustString } from "./emit/primitives.ts";
+import { emitWebUnitShortcutChecks } from "./shortcuts_emit.ts";
 import {
   AutoMessageCollector,
   emitAutoStateModule,
@@ -40,15 +46,52 @@ function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
+function escapeFormatLiteral(raw: string): string {
+  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
+}
+
+function paramLocalIdent(param: string): string {
+  return `__draki_param_${assertIdent(param, "route param")}`;
+}
+
+function paramFieldIdent(param: string): string {
+  return `__param_${assertIdent(param, "route param")}`;
+}
+
+function safeParamNames(params: readonly string[]): string[] {
+  return params.map((p) => assertIdent(p, "route param"));
+}
+
+function formatOwnedParamFields(params: readonly string[]): string {
+  return params
+    .map((p) => {
+      const ident = assertIdent(p, "route param");
+      return `${ident}: ${paramLocalIdent(ident)}.as_str()`;
+    })
+    .join(", ");
+}
+
+function formatBorrowedParamFields(params: readonly string[]): string {
+  return params
+    .map((p) => {
+      const ident = assertIdent(p, "route param");
+      return `${ident}: ${paramLocalIdent(ident)}`;
+    })
+    .join(", ");
+}
+
 function irValueHasLocalAction(val: IrValue): boolean {
-  if (val.kind === "local_action" || val.kind === "combined_action") return true;
+  if (val.kind === "local_action") return true;
+  if (val.kind === "combined_action") {
+    return val.actions.length > 1 || val.actions.some((a) => a.kind === "local_action");
+  }
   if (val.kind === "node") return irHasLocalActions(val.node);
   if (val.kind === "table_spec") {
     return val.columns.some(
       (col) =>
         (col.header_node ? irHasLocalActions(col.header_node) : false) ||
         (col.cell ? irHasLocalActions(col.cell) : false) ||
-        (col.static_cells ? col.static_cells.some(irHasLocalActions) : false),
+        (col.static_cells ? col.static_cells.some((c) => irHasLocalActions(c)) : false),
     );
   }
   if (val.kind === "pane_grid_spec") {
@@ -57,7 +100,10 @@ function irValueHasLocalAction(val: IrValue): boolean {
   return false;
 }
 
-function irHasLocalActions(node: IrNode): boolean {
+function irHasLocalActions(node: IrNode, shortcuts?: readonly IrShortcutDecl[]): boolean {
+  if (shortcuts && shortcuts.some((s) => irValueHasLocalAction(s.action))) {
+    return true;
+  }
   for (const val of Object.values(node.props)) {
     if (irValueHasLocalAction(val)) return true;
   }
@@ -70,51 +116,69 @@ function irHasLocalActions(node: IrNode): boolean {
 function emitSegmentMatchCondition(segments: RouteSegment[]): {
   cond: string;
   extracts: string[];
+  paramExprs: Map<string, string>;
 } {
-  if (segments.length === 0) return { cond: "segments.is_empty()", extracts: [] };
+  const paramExprs = new Map<string, string>();
+  if (segments.length === 0) {
+    return { cond: "__draki_segments.is_empty()", extracts: [], paramExprs };
+  }
 
   const last = segments[segments.length - 1]!;
   if (isCatchAllSegment(last)) {
+    const lastIdent = assertIdent(last.name, "route param");
     const prefixLen = segments.length - 1;
     const checks: string[] = [];
     const extracts: string[] = [];
     if (last.kind === "catch_all") {
-      checks.push(prefixLen === 0 ? "!segments.is_empty()" : `segments.len() > ${prefixLen}`);
+      checks.push(
+        prefixLen === 0 ? "!__draki_segments.is_empty()" : `__draki_segments.len() > ${prefixLen}`,
+      );
     } else if (prefixLen === 1) {
-      checks.push("!segments.is_empty()");
+      checks.push("!__draki_segments.is_empty()");
     } else if (prefixLen > 1) {
-      checks.push(`segments.len() >= ${prefixLen}`);
+      checks.push(`__draki_segments.len() >= ${prefixLen}`);
     }
     for (let i = 0; i < prefixLen; i++) {
       const seg = segments[i]!;
       if (seg.kind === "static") {
-        checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+        checks.push(`__draki_segments[${i}] == ${escapeRustString(seg.name)}`);
       } else {
-        checks.push(`!segments[${i}].is_empty()`);
-        extracts.push(`${seg.name}: segments[${i}].to_string()`);
+        const paramIdent = assertIdent(seg.name, "route param");
+        checks.push(`!__draki_segments[${i}].is_empty()`);
+        const expr = `__draki_segments[${i}].to_string()`;
+        extracts.push(`${paramIdent}: ${expr}`);
+        paramExprs.set(paramIdent, expr);
       }
     }
-    const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
+    const tailSlice = prefixLen === 0 ? "__draki_segments" : `__draki_segments[${prefixLen}..]`;
     checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
-    extracts.push(`${last.name}: ${tailSlice}.join("/")`);
-    return { cond: checks.join(" && "), extracts };
+    const tailExpr = `${tailSlice}.join("/")`;
+    extracts.push(`${lastIdent}: ${tailExpr}`);
+    paramExprs.set(lastIdent, tailExpr);
+    return { cond: checks.join(" && "), extracts, paramExprs };
   }
 
-  const checks = [`segments.len() == ${segments.length}`];
+  const checks = [`__draki_segments.len() == ${segments.length}`];
   const extracts: string[] = [];
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     if (seg.kind === "static") {
-      checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+      checks.push(`__draki_segments[${i}] == ${escapeRustString(seg.name)}`);
     } else {
-      checks.push(`!segments[${i}].is_empty()`);
-      extracts.push(`${seg.name}: segments[${i}].to_string()`);
+      const paramIdent = assertIdent(seg.name, "route param");
+      checks.push(`!__draki_segments[${i}].is_empty()`);
+      const expr = `__draki_segments[${i}].to_string()`;
+      extracts.push(`${paramIdent}: ${expr}`);
+      paramExprs.set(paramIdent, expr);
     }
   }
-  return { cond: checks.join(" && "), extracts };
+  return { cond: checks.join(" && "), extracts, paramExprs };
 }
 
-function emitPrefixMatchCondition(segments: RouteSegment[]): {
+function emitPrefixMatchCondition(
+  segments: RouteSegment[],
+  neededParams?: ReadonlySet<string>,
+): {
   cond: string | null;
   paramBindings: string[];
 } {
@@ -124,40 +188,56 @@ function emitPrefixMatchCondition(segments: RouteSegment[]): {
   const paramBindings: string[] = [];
 
   if (isCatchAllSegment(last)) {
+    const lastIdent = assertIdent(last.name, "route param");
+    const lastLocal = paramLocalIdent(lastIdent);
     const prefixLen = segments.length - 1;
     if (last.kind === "catch_all") {
-      checks.push(prefixLen === 0 ? "!segments.is_empty()" : `segments.len() > ${prefixLen}`);
+      checks.push(
+        prefixLen === 0 ? "!__draki_segments.is_empty()" : `__draki_segments.len() > ${prefixLen}`,
+      );
     } else if (prefixLen === 1) {
-      checks.push("!segments.is_empty()");
+      checks.push("!__draki_segments.is_empty()");
     } else if (prefixLen > 1) {
-      checks.push(`segments.len() >= ${prefixLen}`);
+      checks.push(`__draki_segments.len() >= ${prefixLen}`);
     }
     for (let i = 0; i < prefixLen; i++) {
       const seg = segments[i]!;
       if (seg.kind === "static") {
-        checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+        checks.push(`__draki_segments[${i}] == ${escapeRustString(seg.name)}`);
       } else {
-        checks.push(`!segments[${i}].is_empty()`);
-        paramBindings.push(`let ${seg.name} = segments[${i}];`);
+        const pIdent = assertIdent(seg.name, "route param");
+        checks.push(`!__draki_segments[${i}].is_empty()`);
+        if (!neededParams || neededParams.has(pIdent)) {
+          paramBindings.push(`let ${paramLocalIdent(pIdent)} = __draki_segments[${i}];`);
+        }
       }
     }
-    const tailSlice = prefixLen === 0 ? "segments" : `segments[${prefixLen}..]`;
+    const tailSlice = prefixLen === 0 ? "__draki_segments" : `__draki_segments[${prefixLen}..]`;
     checks.push(`${tailSlice}.iter().all(|s| !s.is_empty())`);
-    paramBindings.push(
-      `let __draki_${last.name}_owned = ${tailSlice}.join("/");`,
-      `let ${last.name} = __draki_${last.name}_owned.as_str();`,
-    );
+    if (!neededParams || neededParams.has(lastIdent)) {
+      paramBindings.push(
+        `let __draki_owned_${lastIdent} = ${tailSlice}.join("/");`,
+        `let ${lastLocal} = __draki_owned_${lastIdent}.as_str();`,
+      );
+    }
     return { cond: checks.join(" && "), paramBindings };
   }
 
-  checks.push(segments.length === 1 ? "!segments.is_empty()" : `segments.len() >= ${segments.length}`);
+  checks.push(
+    segments.length === 1
+      ? "!__draki_segments.is_empty()"
+      : `__draki_segments.len() >= ${segments.length}`,
+  );
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     if (seg.kind === "static") {
-      checks.push(`segments[${i}] == ${JSON.stringify(seg.name)}`);
+      checks.push(`__draki_segments[${i}] == ${escapeRustString(seg.name)}`);
     } else {
-      checks.push(`!segments[${i}].is_empty()`);
-      paramBindings.push(`let ${seg.name} = segments[${i}];`);
+      const pIdent = assertIdent(seg.name, "route param");
+      checks.push(`!__draki_segments[${i}].is_empty()`);
+      if (!neededParams || neededParams.has(pIdent)) {
+        paramBindings.push(`let ${paramLocalIdent(pIdent)} = __draki_segments[${i}];`);
+      }
     }
   }
   return { cond: checks.join(" && "), paramBindings };
@@ -166,31 +246,44 @@ function emitPrefixMatchCondition(segments: RouteSegment[]): {
 function emitRouteToPathnameArm(
   page: Pick<PageIrEntry, "segments" | "variantName" | "params">,
 ): string {
+  const variantIdent = assertIdent(page.variantName, "route variant");
   if (page.segments.length === 0) {
-    return `            Route::${page.variantName} => "/".to_string(),`;
+    return `            Route::${variantIdent} => "/".to_string(),`;
   }
-  if (page.params.length === 0) {
+  const safeParams = safeParamNames(page.params);
+  if (safeParams.length === 0) {
     const literalPath = "/" + page.segments.map((s) => s.name).join("/");
-    return `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`;
+    return `            Route::${variantIdent} => ${escapeRustString(literalPath)}.to_string(),`;
   }
   const last = page.segments[page.segments.length - 1]!;
-  const bindings = page.params.join(", ");
+  const bindings = safeParams.map((p) => `${p}: ${paramLocalIdent(p)}`).join(", ");
   if (isCatchAllSegment(last)) {
+    const lastLocal = paramLocalIdent(last.name);
     const prefix = page.segments.slice(0, -1);
-    const prefixParams = prefix.filter(isParamSegment).map((s) => s.name);
+    const prefixParams = prefix.filter(isParamSegment).map((s) => paramLocalIdent(s.name));
     if (prefix.length === 0) {
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
+      return `            Route::${variantIdent} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
     }
     if (prefixParams.length === 0) {
       const prefixLiteral = "/" + prefix.map((s) => s.name).join("/");
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixLiteral}/{}`)}, __draki_rest) } }`;
+      const prefixFmt = escapeFormatLiteral(prefixLiteral);
+      return `            Route::${variantIdent} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { ${escapeRustString(prefixLiteral)}.to_string() } else { format!(${escapeRustString(`${prefixFmt}/{}`)}, __draki_rest) } }`;
     }
-    const prefixFmt = "/" + prefix.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
+    const prefixFmt =
+      "/" +
+      prefix
+        .map((s) => (s.kind === "static" ? escapeFormatLiteral(s.name) : "{}"))
+        .join("/");
     const prefixArgs = prefixParams.join(", ");
-    return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
+    return `            Route::${variantIdent} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { format!(${escapeRustString(prefixFmt)}, ${prefixArgs}) } else { format!(${escapeRustString(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
   }
-  const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
-  return `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`;
+  const fmt =
+    "/" +
+    page.segments
+      .map((s) => (s.kind === "static" ? escapeFormatLiteral(s.name) : "{}"))
+      .join("/");
+  const fmtArgs = safeParams.map(paramLocalIdent).join(", ");
+  return `            Route::${variantIdent} { ${bindings} } => format!(${escapeRustString(fmt)}, ${fmtArgs}),`;
 }
 
 function emitInitialUrl(segments: RouteSegment[]): string {
@@ -228,18 +321,28 @@ function formatDynamicStatePattern(
   neededParams: readonly string[],
 ): string {
   if (neededParams.length === 0) return "{ state, .. }";
+  const bindings = neededParams
+    .map((p) => `${paramFieldIdent(p)}: ${paramLocalIdent(p)}`)
+    .join(", ");
   return neededParams.length >= allParams.length
-    ? `{ state, ${neededParams.join(", ")} }`
-    : `{ state, ${neededParams.join(", ")}, .. }`;
+    ? `{ state, ${bindings} }`
+    : `{ state, ${bindings}, .. }`;
 }
 
 function formatUpdateCallArgs(
   updateParams: readonly string[],
   updateNeedsPathname: boolean,
 ): string {
-  const args = ["msg", ...updateParams.map((p) => `${p}.as_str()`)];
+  const args = ["__draki_msg", ...updateParams.map((p) => `${paramLocalIdent(p)}.as_str()`)];
   if (updateNeedsPathname) args.push("self.router.pathname()");
   return args.join(", ");
+}
+
+function reindentShortcutLines(lines: readonly string[], indent: string): string[] {
+  return lines.map((line) => {
+    const stripped = line.startsWith("                ") ? line.slice(16) : line.trimStart();
+    return `${indent}${stripped}`;
+  });
 }
 
 interface EmittedUnit {
@@ -257,12 +360,15 @@ interface EmittedUnit {
   hasNewConstructor: boolean;
   updateParams: string[];
   updateNeedsPathname: boolean;
+  shortcutCheckLines: string[];
 }
 
 interface Collector {
   outDir: string;
   devtools: boolean;
+  hasAnyShortcuts: boolean;
   svgPool: Map<string, string>;
+  imagePool: Map<string, string>;
   motionCurves: Map<string, string>;
   motionTracks: Map<string, string>;
   modDecls: string[];
@@ -274,11 +380,14 @@ interface Collector {
   layoutStateFields: string[];
   layoutMountExprs: string[];
   layoutHasState: boolean[];
+  layoutShortcutHelpers: Array<string | undefined>;
+  layoutShortcutHelperDefs: string[];
   boundaryStateFields: string[];
   boundaryMountExprs: string[];
   pageStateVariants: string[];
   fromRouteArms: string[];
   pageMountArms: string[];
+  shortcutMatchArms: string[];
   updateArms: string[];
   viewArms: string[];
   titleArms: string[];
@@ -299,7 +408,9 @@ function emitUnit(
   },
   col: Collector,
 ): EmittedUnit {
-  const { moduleName, rsPath, contract, ir, modeKind, appMsgVariant, routeParams, pages } = opts;
+  const { rsPath, contract, ir, modeKind, routeParams, pages } = opts;
+  const moduleName = assertIdent(opts.moduleName, "module");
+  const appMsgVariant = assertIdent(opts.appMsgVariant, "AppMessage variant");
   const localStates = ir.local_states ?? [];
 
   if (rsPath && !contract) {
@@ -308,7 +419,7 @@ function emitUnit(
     );
   }
 
-  const needsUiAutoModule = localStates.length > 0 || irHasLocalActions(ir.root);
+  const needsUiAutoModule = localStates.length > 0 || irHasLocalActions(ir.root, ir.shortcuts);
   const isCombined = Boolean(contract) && needsUiAutoModule;
   const isAutoState = !contract && needsUiAutoModule;
   const autoMessages = isCombined
@@ -328,7 +439,7 @@ function emitUnit(
         : undefined;
 
   const hoistPool = createViewHoistPool(ir.root);
-  const body = emitWebNode(ir.root, {
+  const viewCtx = {
     ...(combinedFields ? combinedFields.ctxFields : {}),
     mode: {
       kind: modeKind,
@@ -338,16 +449,23 @@ function emitUnit(
       ...(contract ? { stateModPath: moduleName } : {}),
     },
     svgPool: col.svgPool,
+    imagePool: col.imagePool,
     motionCurves: col.motionCurves,
     motionTracks: col.motionTracks,
     hoistPool,
     autoMessages,
     idCounter: new ViewIdCounter(),
     devtools: col.devtools,
-  });
+  };
+  const body = emitWebNode(ir.root, viewCtx);
+  const shortcutCheckLines = emitWebUnitShortcutChecks(
+    ir.shortcuts,
+    { ...viewCtx, hoistPool: undefined },
+    "                ",
+  );
 
   let stateModName = moduleName;
-  let stateType = contract?.structName;
+  let stateType = contract?.structName ? assertIdent(contract.structName, "contract struct") : undefined;
   let msgModName = contractMod ? contractMod.msgModName : moduleName;
   let messageType = contractMod?.hasMsg ? contractMod.messageType : undefined;
   const dataHasOnMount = Boolean(contractMod?.hasOnMount);
@@ -359,7 +477,7 @@ function emitUnit(
   if (isCombined && contract && contractMod && autoMessages && combinedFields) {
     if (rsPath) {
       col.modDecls.push(
-        `#[path = ${JSON.stringify(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`,
+        `#[path = ${escapeRustString(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`,
       );
     }
     if (contractMod.code.length > 0) col.modDecls.push(contractMod.code);
@@ -391,7 +509,7 @@ function emitUnit(
   } else if (contract) {
     if (rsPath) {
       col.modDecls.push(
-        `#[path = ${JSON.stringify(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`,
+        `#[path = ${escapeRustString(toPosixPath(relative(col.outDir, rsPath)))}]\npub mod ${moduleName};`,
       );
     }
     if (contractMod && contractMod.code.length > 0) col.modDecls.push(contractMod.code);
@@ -420,6 +538,7 @@ function emitUnit(
     hasNewConstructor: dataHasNewConstructor,
     updateParams,
     updateNeedsPathname,
+    shortcutCheckLines,
   };
 }
 
@@ -429,6 +548,8 @@ interface EmittedSlot {
   enumDef: string;
   renderFnName: string;
   renderFnDef: string;
+  shortcutMatcherFnName?: string;
+  shortcutMatcherDef?: string;
 }
 
 function emitParallelSlot(
@@ -436,15 +557,26 @@ function emitParallelSlot(
   tree: AppIrTree,
   col: Collector,
 ): EmittedSlot {
-  const enumName = `${slot.pascalId}SlotState`;
-  const renderFnName = `render_slot_${slot.fieldName}`;
+  const slotFieldName = assertIdent(slot.fieldName, "slot field");
+  const enumName = assertIdent(`${slot.pascalId}SlotState`, "slot state enum");
+  const renderFnName = assertIdent(`render_slot_${slotFieldName}`, "slot render fn");
   const variants: string[] = [];
   const keyArms: string[] = [];
   const matchBlocks: string[] = [];
   const viewArms: string[] = [];
   const mountArms: string[] = [];
+  const shortcutArms: string[] = [];
 
-  for (const page of slot.pages) {
+  const sortedSlotPages = [...slot.pages].sort((a, b) =>
+    compareRouteSpecificity(a.segments, b.segments),
+  );
+
+  for (const page of sortedSlotPages) {
+    const safeParams = safeParamNames(page.params);
+    const variantIdent = assertIdent(page.variantName, "slot route variant");
+    const appMsgVariant = assertIdent(page.appMsgVariant, "AppMessage variant");
+    const viewFnName = assertIdent(page.viewFnName, "slot view fn");
+
     const unit = emitUnit(
       {
         moduleName: page.moduleName,
@@ -452,54 +584,57 @@ function emitParallelSlot(
         contract: page.contract,
         ir: page.ir,
         modeKind: "routed_page",
-        appMsgVariant: page.appMsgVariant,
-        routeParams: page.params,
+        appMsgVariant,
+        routeParams: safeParams,
         pages: tree.pages,
       },
       col,
     );
 
     const paramsType =
-      page.params.length > 0 ? `${slot.pascalId}${page.variantName}Params` : undefined;
+      safeParams.length > 0 ? assertIdent(`${slot.pascalId}${variantIdent}Params`, "params struct") : undefined;
     if (paramsType) {
       col.paramsStructs.push(
         [
           "#[derive(Debug, Clone, Copy)]",
           "#[allow(dead_code)]",
           `pub struct ${paramsType}<'a> {`,
-          ...page.params.map((p) => `    pub ${p}: &'a str,`),
+          ...safeParams.map((p) => `    pub ${p}: &'a str,`),
           "}",
         ].join("\n"),
       );
     }
     if (unit.hasMsg) {
-      col.appMsgVariants.push(`    ${page.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`);
+      col.appMsgVariants.push(`    ${appMsgVariant}(${unit.msgModName}::${unit.messageType}),`);
     }
 
-    if (!unit.hasState && page.params.length === 0) {
-      variants.push(`    ${page.variantName},`);
+    if (!unit.hasState && safeParams.length === 0) {
+      variants.push(`    ${variantIdent},`);
       keyArms.push(
-        `            Self::${page.variantName} => ${JSON.stringify(page.variantName)}.to_string(),`,
+        `            Self::${variantIdent} => ${escapeRustString(variantIdent)}.to_string(),`,
       );
     } else if (!unit.hasState) {
-      const fields = page.params.map((p) => `${p}: String`).join(", ");
-      const bindings = page.params.join(", ");
-      variants.push(`    ${page.variantName} { ${fields} },`);
+      const fields = safeParams.map((p) => `${paramFieldIdent(p)}: String`).join(", ");
+      const bindings = safeParams
+        .map((p) => `${paramFieldIdent(p)}: ${paramLocalIdent(p)}`)
+        .join(", ");
+      const fmtArgs = safeParams.map(paramLocalIdent).join(", ");
+      variants.push(`    ${variantIdent} { ${fields} },`);
       keyArms.push(
-        `            Self::${page.variantName} { ${bindings} } => format!(${JSON.stringify(`${page.variantName}:${page.params.map(() => "{}").join("/")}`)}, ${bindings}),`,
+        `            Self::${variantIdent} { ${bindings} } => format!(${escapeRustString(`${escapeFormatLiteral(variantIdent)}:${safeParams.map(() => "{}").join("/")}`)}, ${fmtArgs}),`,
       );
-    } else if (page.params.length === 0) {
-      variants.push(`    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`);
+    } else if (safeParams.length === 0) {
+      variants.push(`    ${variantIdent}(${unit.stateModName}::${unit.stateType}),`);
       keyArms.push(
-        `            Self::${page.variantName}(_) => ${JSON.stringify(page.variantName)}.to_string(),`,
+        `            Self::${variantIdent}(_) => ${escapeRustString(variantIdent)}.to_string(),`,
       );
       if (unit.hasMsg) {
         const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
         col.updateArms.push(
           [
-            `            AppMessage::${page.appMsgVariant}(msg) => {`,
-            `                if let ${enumName}::${page.variantName}(state) = &mut self.slots.${slot.fieldName} {`,
-            `                    state.update(${uArgs}).into_web_effect(AppMessage::${page.appMsgVariant})`,
+            `            AppMessage::${appMsgVariant}(__draki_msg) => {`,
+            `                if let ${enumName}::${variantIdent}(state) = &mut self.slots.${slotFieldName} {`,
+            `                    state.update(${uArgs}).into_web_effect(AppMessage::${appMsgVariant})`,
             "                } else {",
             "                    draki_web_core::WebEffect::None",
             "                }",
@@ -508,27 +643,30 @@ function emitParallelSlot(
         );
         if (unit.hasOnMount) {
           mountArms.push(
-            `            Self::${page.variantName}(state) => state.on_mount().into_web_effect(AppMessage::${page.appMsgVariant}),`,
+            `            Self::${variantIdent}(state) => state.on_mount().into_web_effect(AppMessage::${appMsgVariant}),`,
           );
         }
       }
     } else {
-      const fields = page.params.map((p) => `${p}: String`).join(", ");
-      const bindings = page.params.join(", ");
+      const fields = safeParams.map((p) => `${paramFieldIdent(p)}: String`).join(", ");
+      const bindings = safeParams
+        .map((p) => `${paramFieldIdent(p)}: ${paramLocalIdent(p)}`)
+        .join(", ");
+      const fmtArgs = safeParams.map(paramLocalIdent).join(", ");
       variants.push(
-        `    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`,
+        `    ${variantIdent} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`,
       );
       keyArms.push(
-        `            Self::${page.variantName} { ${bindings}, .. } => format!(${JSON.stringify(`${page.variantName}:${page.params.map(() => "{}").join("/")}`)}, ${bindings}),`,
+        `            Self::${variantIdent} { ${bindings}, .. } => format!(${escapeRustString(`${escapeFormatLiteral(variantIdent)}:${safeParams.map(() => "{}").join("/")}`)}, ${fmtArgs}),`,
       );
       if (unit.hasMsg) {
-        const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
+        const uPat = formatDynamicStatePattern(safeParams, unit.updateParams);
         const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
         col.updateArms.push(
           [
-            `            AppMessage::${page.appMsgVariant}(msg) => {`,
-            `                if let ${enumName}::${page.variantName} ${uPat} = &mut self.slots.${slot.fieldName} {`,
-            `                    state.update(${uArgs}).into_web_effect(AppMessage::${page.appMsgVariant})`,
+            `            AppMessage::${appMsgVariant}(__draki_msg) => {`,
+            `                if let ${enumName}::${variantIdent} ${uPat} = &mut self.slots.${slotFieldName} {`,
+            `                    state.update(${uArgs}).into_web_effect(AppMessage::${appMsgVariant})`,
             "                } else {",
             "                    draki_web_core::WebEffect::None",
             "                }",
@@ -536,34 +674,37 @@ function emitParallelSlot(
           ].join("\n"),
         );
         if (unit.hasOnMount) {
-          const mPat = formatDynamicStatePattern(page.params, []);
+          const mPat = formatDynamicStatePattern(safeParams, []);
           mountArms.push(
-            `            Self::${page.variantName} ${mPat} => state.on_mount().into_web_effect(AppMessage::${page.appMsgVariant}),`,
+            `            Self::${variantIdent} ${mPat} => state.on_mount().into_web_effect(AppMessage::${appMsgVariant}),`,
           );
         }
       }
     }
 
-    const { cond, extracts } = emitSegmentMatchCondition(page.segments);
+    const { cond, paramExprs } = emitSegmentMatchCondition(page.segments);
     let constructExpr: string;
-    if (!unit.hasState && page.params.length === 0) {
-      constructExpr = `Self::${page.variantName}`;
+    if (!unit.hasState && safeParams.length === 0) {
+      constructExpr = `Self::${variantIdent}`;
     } else if (!unit.hasState) {
-      constructExpr = `Self::${page.variantName} { ${extracts.join(", ")} }`;
-    } else if (page.params.length === 0) {
-      constructExpr = `Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default())`;
+      const paramFields = safeParams
+        .map((p) => `${paramFieldIdent(p)}: ${paramExprs.get(p) ?? "String::new()"}`)
+        .join(", ");
+      constructExpr = `Self::${variantIdent} { ${paramFields} }`;
+    } else if (safeParams.length === 0) {
+      constructExpr = `Self::${variantIdent}(${unit.stateModName}::${unit.stateType}::default())`;
     } else {
-      const initArgs = page.params.map((p) => `${p}.clone()`).join(", ");
+      const initArgs = safeParams.map((p) => `${paramLocalIdent(p)}.clone()`).join(", ");
       const stateInit = unit.hasNewConstructor
         ? `${unit.stateModName}::${unit.stateType}::new(${initArgs})`
         : `${unit.stateModName}::${unit.stateType}::default()`;
-      const bindings = extracts
-        .map((ext) => {
-          const colon = ext.indexOf(":");
-          return `let ${ext.slice(0, colon).trim()} = ${ext.slice(colon + 1).trim()};`;
-        })
+      const bindings = safeParams
+        .map((p) => `let ${paramLocalIdent(p)} = ${paramExprs.get(p) ?? "String::new()"};`)
         .join(" ");
-      constructExpr = `{ ${bindings} Self::${page.variantName} { state: ${stateInit}, ${page.params.join(", ")} } }`;
+      const paramAssigns = safeParams
+        .map((p) => `${paramFieldIdent(p)}: ${paramLocalIdent(p)}`)
+        .join(", ");
+      constructExpr = `{ ${bindings} Self::${variantIdent} { state: ${stateInit}, ${paramAssigns} } }`;
     }
     matchBlocks.push(`        if ${cond} {\n            return ${constructExpr};\n        }`);
 
@@ -574,7 +715,7 @@ function emitParallelSlot(
     col.viewFns.push(
       [
         "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast)]",
-        `fn ${page.viewFnName}(`,
+        `fn ${viewFnName}(`,
         ...fnParams,
         ") -> draki_web_core::WebNode<AppMessage> {",
         ...unit.hoistPool.emitLetStatements("    "),
@@ -586,26 +727,39 @@ function emitParallelSlot(
     const callArgs: string[] = [];
     if (unit.hasState) callArgs.push("state");
     if (paramsType) {
-      callArgs.push(
-        `${paramsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
-      );
+      callArgs.push(`${paramsType} { ${formatOwnedParamFields(safeParams)} }`);
     }
     callArgs.push("router", "theme_mode");
 
+    const patBindings = safeParams
+      .map((p) => `${paramFieldIdent(p)}: ${paramLocalIdent(p)}`)
+      .join(", ");
     const pat =
-      !unit.hasState && page.params.length === 0
-        ? `${enumName}::${page.variantName}`
+      !unit.hasState && safeParams.length === 0
+        ? `${enumName}::${variantIdent}`
         : !unit.hasState
-          ? `${enumName}::${page.variantName} { ${page.params.join(", ")} }`
-          : page.params.length === 0
-            ? `${enumName}::${page.variantName}(state)`
-            : `${enumName}::${page.variantName} { state, ${page.params.join(", ")} }`;
-    viewArms.push(`        ${pat} => ${page.viewFnName}(${callArgs.join(", ")}),`);
+          ? `${enumName}::${variantIdent} { ${patBindings} }`
+          : safeParams.length === 0
+            ? `${enumName}::${variantIdent}(state)`
+            : `${enumName}::${variantIdent} { state, ${patBindings} }`;
+    viewArms.push(`        ${pat} => ${viewFnName}(${callArgs.join(", ")}),`);
+
+    if (unit.shortcutCheckLines.length > 0) {
+      const paramBind = paramsType
+        ? [`            let params = ${paramsType} { ${formatOwnedParamFields(safeParams)} };`]
+        : [];
+      const bodyLines = reindentShortcutLines(unit.shortcutCheckLines, "            ");
+      shortcutArms.push(
+        [`        ${pat} => {`, ...paramBind, ...bodyLines, "        }"].join("\n"),
+      );
+    }
   }
 
   let fallbackConstruct = "Self::Default";
   if (slot.fallback) {
     const fb = slot.fallback;
+    const fbMsgVariant = assertIdent(fb.appMsgVariant, "AppMessage variant");
+    const fbViewFnName = assertIdent(fb.viewFnName, "slot fallback view fn");
     const unit = emitUnit(
       {
         moduleName: fb.moduleName,
@@ -613,13 +767,13 @@ function emitParallelSlot(
         contract: fb.contract,
         ir: fb.ir,
         modeKind: "routed_page",
-        appMsgVariant: fb.appMsgVariant,
+        appMsgVariant: fbMsgVariant,
         pages: tree.pages,
       },
       col,
     );
     if (unit.hasMsg) {
-      col.appMsgVariants.push(`    ${fb.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`);
+      col.appMsgVariants.push(`    ${fbMsgVariant}(${unit.msgModName}::${unit.messageType}),`);
     }
     if (unit.hasState) {
       variants.push(`    Default(${unit.stateModName}::${unit.stateType}),`);
@@ -627,20 +781,27 @@ function emitParallelSlot(
       fallbackConstruct = `Self::Default(${unit.stateModName}::${unit.stateType}::default())`;
       if (unit.hasMsg) {
         const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
+        const bodyLines =
+          slot.pages.length === 0
+            ? [
+                `                let ${enumName}::Default(state) = &mut self.slots.${slotFieldName};`,
+                `                state.update(${uArgs}).into_web_effect(AppMessage::${fbMsgVariant})`,
+              ]
+            : [
+                `                if let ${enumName}::Default(state) = &mut self.slots.${slotFieldName} {`,
+                `                    state.update(${uArgs}).into_web_effect(AppMessage::${fbMsgVariant})`,
+                "                } else {",
+                "                    draki_web_core::WebEffect::None",
+                "                }",
+              ];
         col.updateArms.push(
-          [
-            `            AppMessage::${fb.appMsgVariant}(msg) => {`,
-            `                if let ${enumName}::Default(state) = &mut self.slots.${slot.fieldName} {`,
-            `                    state.update(${uArgs}).into_web_effect(AppMessage::${fb.appMsgVariant})`,
-            "                } else {",
-            "                    draki_web_core::WebEffect::None",
-            "                }",
-            "            }",
-          ].join("\n"),
+          [`            AppMessage::${fbMsgVariant}(__draki_msg) => {`, ...bodyLines, "            }"].join(
+            "\n",
+          ),
         );
         if (unit.hasOnMount) {
           mountArms.push(
-            `            Self::Default(state) => state.on_mount().into_web_effect(AppMessage::${fb.appMsgVariant}),`,
+            `            Self::Default(state) => state.on_mount().into_web_effect(AppMessage::${fbMsgVariant}),`,
           );
         }
       }
@@ -654,7 +815,7 @@ function emitParallelSlot(
     col.viewFns.push(
       [
         "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast)]",
-        `fn ${fb.viewFnName}(`,
+        `fn ${fbViewFnName}(`,
         ...fnParams,
         ") -> draki_web_core::WebNode<AppMessage> {",
         ...unit.hoistPool.emitLetStatements("    "),
@@ -664,7 +825,11 @@ function emitParallelSlot(
     );
     const pat = unit.hasState ? `${enumName}::Default(state)` : `${enumName}::Default`;
     const callArgs = [...(unit.hasState ? ["state"] : []), "router", "theme_mode"].join(", ");
-    viewArms.push(`        ${pat} => ${fb.viewFnName}(${callArgs}),`);
+    viewArms.push(`        ${pat} => ${fbViewFnName}(${callArgs}),`);
+    if (unit.shortcutCheckLines.length > 0) {
+      const bodyLines = reindentShortcutLines(unit.shortcutCheckLines, "            ");
+      shortcutArms.push([`        ${pat} => {`, ...bodyLines, "        }"].join("\n"));
+    }
   } else {
     variants.push("    Default,");
     keyArms.push(`            Self::Default => "Default".to_string(),`);
@@ -687,13 +852,13 @@ function emitParallelSlot(
     "",
     "    #[allow(unused_variables)]",
     "    pub fn from_pathname(pathname: &str) -> Self {",
-    "        let trimmed = pathname.trim_matches('/');",
-    "        let segments: Vec<&str> = if trimmed.is_empty() { Vec::new() } else { trimmed.split('/').collect() };",
+    "        let __draki_trimmed = pathname.trim_matches('/');",
+    "        let __draki_segments: Vec<&str> = if __draki_trimmed.is_empty() { Vec::new() } else { __draki_trimmed.split('/').collect() };",
     ...matchBlocks,
     `        ${fallbackConstruct}`,
     "    }",
     "",
-    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    #[allow(unused_variables, unreachable_patterns, clippy::unit_arg)]",
     "    pub fn on_mount(&mut self, pathname: &str) -> draki_web_core::WebEffect<AppMessage> {",
     ...(mountArms.length > 0
       ? ["        match self {", ...mountArms, "            _ => draki_web_core::WebEffect::None,", "        }"]
@@ -721,7 +886,30 @@ function emitParallelSlot(
     "}",
   ].join("\n");
 
-  return { fieldName: slot.fieldName, enumName, enumDef, renderFnName, renderFnDef };
+  let shortcutMatcherFnName: string | undefined;
+  let shortcutMatcherDef: string | undefined;
+  if (shortcutArms.length > 0) {
+    shortcutMatcherFnName = assertIdent(`match_slot_${slotFieldName}_shortcut`, "slot shortcut fn");
+    shortcutMatcherDef = [
+      "#[allow(unused_variables, unreachable_patterns, clippy::single_match, clippy::collapsible_match, clippy::collapsible_if, clippy::needless_borrows_for_generic_args)]",
+      `fn ${shortcutMatcherFnName}(slot: &${enumName}, router: &Router, theme_mode: ThemeContext, event: draki_web_core::draki_runtime::shortcut::ShortcutKeyEvent, focused_in_input: bool) -> Option<AppMessage> {`,
+      "    match slot {",
+      ...shortcutArms,
+      "        _ => {}",
+      "    }",
+      "    None",
+      "}",
+    ].join("\n");
+  }
+
+  return {
+    fieldName: slotFieldName,
+    enumName,
+    enumDef,
+    renderFnName,
+    renderFnDef,
+    ...(shortcutMatcherFnName ? { shortcutMatcherFnName, shortcutMatcherDef } : {}),
+  };
 }
 
 export interface WebEmitConfig {
@@ -732,6 +920,7 @@ export interface WebEmitConfig {
   syncBrowserHistory?: boolean;
   syncSystemTheme?: boolean;
   devtools?: boolean;
+  projectDir?: string;
 }
 
 /** Generates a complete, compiling `draki-web-core` Rust application module (`mod.rs`). */
@@ -746,15 +935,41 @@ export function generateWebAppRs(
   const useHashRouting = config.useHashRouting ?? false;
   const syncBrowserHistory = config.syncBrowserHistory ?? true;
   const syncSystemTheme = config.syncSystemTheme ?? true;
+  const devtools = Boolean(config.devtools);
 
   if (tree.pages.length === 0) {
     throw new StaticEvalError(`Cannot generate Web app from an AppIrTree with no pages.`);
   }
 
+  let devtoolsManifestJson: string | undefined;
+  if (devtools) {
+    assignDebugNodeIds(tree);
+    const manifest = collectDevToolsManifest(tree, {
+      engine: "web",
+      ...(config.projectDir ? { projectDir: config.projectDir } : {}),
+    });
+    devtoolsManifestJson = JSON.stringify(manifest);
+  }
+
+  const allShortcuts = [
+    ...tree.layouts.flatMap((l) => l.ir.shortcuts ?? []),
+    ...tree.pages.flatMap((p) => p.ir.shortcuts ?? []),
+    ...tree.parallelSlots.flatMap((s) => [
+      ...s.pages.flatMap((p) => p.ir.shortcuts ?? []),
+      ...(s.fallback?.ir.shortcuts ?? []),
+    ]),
+    ...(tree.notFoundEntries ?? []).flatMap((b) => b.ir.shortcuts ?? []),
+    ...(tree.loadingEntries ?? []).flatMap((b) => b.ir.shortcuts ?? []),
+    ...(tree.errorEntries ?? []).flatMap((b) => b.ir.shortcuts ?? []),
+  ];
+  const hasAnyShortcuts = allShortcuts.length > 0;
+
   const col: Collector = {
     outDir,
-    devtools: Boolean(config.devtools),
+    devtools,
+    hasAnyShortcuts,
     svgPool: new Map(),
+    imagePool: new Map(),
     motionCurves: new Map(),
     motionTracks: new Map(),
     modDecls: [],
@@ -766,11 +981,14 @@ export function generateWebAppRs(
     layoutStateFields: [],
     layoutMountExprs: [],
     layoutHasState: [],
+    layoutShortcutHelpers: [],
+    layoutShortcutHelperDefs: [],
     boundaryStateFields: [],
     boundaryMountExprs: [],
     pageStateVariants: [],
     fromRouteArms: [],
     pageMountArms: [],
+    shortcutMatchArms: [],
     updateArms: [],
     viewArms: [],
     titleArms: [],
@@ -780,6 +998,11 @@ export function generateWebAppRs(
   const slotMeta = tree.parallelSlots.map((slot) => emitParallelSlot(slot, tree, col));
 
   for (const layout of tree.layouts) {
+    const layoutFieldName = assertIdent(layout.fieldName, "layout field");
+    const layoutMsgVariant = assertIdent(layout.appMsgVariant, "AppMessage variant");
+    const layoutViewFnName = assertIdent(layout.viewFnName, "layout view fn");
+    const layoutParams = safeParamNames(layout.params);
+
     const unit = emitUnit(
       {
         moduleName: layout.moduleName,
@@ -787,20 +1010,20 @@ export function generateWebAppRs(
         contract: layout.contract,
         ir: layout.ir,
         modeKind: "routed_layout",
-        appMsgVariant: layout.appMsgVariant,
+        appMsgVariant: layoutMsgVariant,
         pages: tree.pages,
       },
       col,
     );
     const layoutParamsType =
-      layout.params.length > 0 ? `${layout.appMsgVariant}Params` : undefined;
+      layoutParams.length > 0 ? assertIdent(`${layoutMsgVariant}Params`, "params struct") : undefined;
     if (layoutParamsType) {
       col.paramsStructs.push(
         [
           "#[derive(Debug, Clone, Copy)]",
           "#[allow(dead_code)]",
           `pub struct ${layoutParamsType}<'a> {`,
-          ...layout.params.map((p) => `    pub ${p}: &'a str,`),
+          ...layoutParams.map((p) => `    pub ${p}: &'a str,`),
           "}",
         ].join("\n"),
       );
@@ -808,15 +1031,37 @@ export function generateWebAppRs(
     col.layoutHasState.push(unit.hasState);
     if (unit.hasState) {
       col.layoutStateFields.push(
-        `    pub ${layout.fieldName}: ${unit.stateModName}::${unit.stateType},`,
+        `    pub ${layoutFieldName}: ${unit.stateModName}::${unit.stateType},`,
       );
+    }
+
+    if (unit.shortcutCheckLines.length > 0) {
+      const helperName = assertIdent(`match_layout_${layoutFieldName}_shortcut`, "layout shortcut fn");
+      col.layoutShortcutHelpers.push(helperName);
+      const stateBind = unit.hasState ? [`        let state = &self.layouts.${layoutFieldName};`] : [];
+      const bodyLines = reindentShortcutLines(unit.shortcutCheckLines, "        ");
+      const paramsSig = layoutParamsType ? `params: ${layoutParamsType}<'_>, ` : "";
+      col.layoutShortcutHelperDefs.push(
+        [
+          "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
+          `    fn ${helperName}(&self, ${paramsSig}event: draki_web_core::draki_runtime::shortcut::ShortcutKeyEvent, focused_in_input: bool) -> Option<AppMessage> {`,
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          ...stateBind,
+          ...bodyLines,
+          "        None",
+          "    }",
+        ].join("\n"),
+      );
+    } else {
+      col.layoutShortcutHelpers.push(undefined);
     }
 
     const isTrueRootLayout = layout.fsSegments
       ? layout.fsSegments.length === 0
       : layout.segments.length === 0;
     if (isTrueRootLayout && layout.ir.window_title && layout.ir.window_title.length > 0) {
-      const layoutRecv = `self.layouts.${layout.fieldName}`;
+      const layoutRecv = `self.layouts.${layoutFieldName}`;
       const titleRaw = emitOwnedTextChildren(layout.ir.window_title, "Text", {
         ...(unit.isCombined
           ? { dataReceiver: `${layoutRecv}.data`, uiReceiver: `${layoutRecv}.ui` }
@@ -835,21 +1080,21 @@ export function generateWebAppRs(
 
     if (unit.hasMsg) {
       col.appMsgVariants.push(
-        `    ${layout.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
+        `    ${layoutMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
       );
       if (unit.hasState) {
         const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
         col.updateArms.push(
-          `            AppMessage::${layout.appMsgVariant}(msg) => self.layouts.${layout.fieldName}.update(${uArgs}).into_web_effect(AppMessage::${layout.appMsgVariant}),`,
+          `            AppMessage::${layoutMsgVariant}(__draki_msg) => self.layouts.${layoutFieldName}.update(${uArgs}).into_web_effect(AppMessage::${layoutMsgVariant}),`,
         );
         if (unit.hasOnMount) {
           col.layoutMountExprs.push(
-            `self.${layout.fieldName}.on_mount().into_web_effect(AppMessage::${layout.appMsgVariant})`,
+            `self.${layoutFieldName}.on_mount().into_web_effect(AppMessage::${layoutMsgVariant})`,
           );
         }
       } else {
         col.updateArms.push(
-          `            AppMessage::${layout.appMsgVariant}(_) => draki_web_core::WebEffect::None,`,
+          `            AppMessage::${layoutMsgVariant}(_) => draki_web_core::WebEffect::None,`,
         );
       }
     }
@@ -862,14 +1107,14 @@ export function generateWebAppRs(
       "    theme_mode: ThemeContext,",
       "    children: draki_web_core::WebNode<AppMessage>,",
       ...layout.slotNames.map(
-        (slotName) => `    ${slotName}: draki_web_core::WebNode<AppMessage>,`,
+        (slotName) => `    ${assertIdent(slotName, "slot name")}: draki_web_core::WebNode<AppMessage>,`,
       ),
     );
 
     col.viewFns.push(
       [
         "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast)]",
-        `fn ${layout.viewFnName}(`,
+        `fn ${layoutViewFnName}(`,
         ...fnParams,
         ") -> draki_web_core::WebNode<AppMessage> {",
         ...unit.hoistPool.emitLetStatements("    "),
@@ -881,8 +1126,13 @@ export function generateWebAppRs(
 
   interface EmittedWebBoundaryMeta {
     entry: RouteBoundaryEntry;
+    fieldName: string;
+    appMsgVariant: string;
+    viewFnName: string;
+    params: string[];
     hasState: boolean;
     paramsType?: string;
+    shortcutCheckLines: string[];
   }
 
   const emitWebBoundaryUnit = (entry: RouteBoundaryEntry): EmittedWebBoundaryMeta => {
@@ -891,6 +1141,11 @@ export function generateWebAppRs(
         `Route boundary contract "${entry.rsPath}" cannot define a parameterized constructor new(...); boundary states must implement Default.`,
       );
     }
+    const fieldName = assertIdent(entry.fieldName, "boundary field");
+    const appMsgVariant = assertIdent(entry.appMsgVariant, "AppMessage variant");
+    const viewFnName = assertIdent(entry.viewFnName, "boundary view fn");
+    const safeParams = safeParamNames(entry.params);
+
     const unit = emitUnit(
       {
         moduleName: entry.moduleName,
@@ -898,8 +1153,8 @@ export function generateWebAppRs(
         contract: entry.contract,
         ir: entry.ir,
         modeKind: "routed_page",
-        appMsgVariant: entry.appMsgVariant,
-        routeParams: entry.params,
+        appMsgVariant,
+        routeParams: safeParams,
         pages: tree.pages,
       },
       col,
@@ -909,40 +1164,41 @@ export function generateWebAppRs(
         `Route boundary "${entry.tsxPath}" cannot bind route params (${unit.updateParams.join(", ")}) inside stateful effects; move parameterized stateful effects into page.tsx or read params directly in JSX.`,
       );
     }
-    const paramsType = entry.params.length > 0 ? `${entry.appMsgVariant}Params` : undefined;
+    const paramsType =
+      safeParams.length > 0 ? assertIdent(`${appMsgVariant}Params`, "params struct") : undefined;
     if (paramsType) {
       col.paramsStructs.push(
         [
           "#[derive(Debug, Clone, Copy)]",
           "#[allow(dead_code)]",
           `pub struct ${paramsType}<'a> {`,
-          ...entry.params.map((p) => `    pub ${p}: &'a str,`),
+          ...safeParams.map((p) => `    pub ${p}: &'a str,`),
           "}",
         ].join("\n"),
       );
     }
     if (unit.hasState) {
       col.boundaryStateFields.push(
-        `    pub ${entry.fieldName}: ${unit.stateModName}::${unit.stateType},`,
+        `    pub ${fieldName}: ${unit.stateModName}::${unit.stateType},`,
       );
     }
     if (unit.hasMsg) {
       col.appMsgVariants.push(
-        `    ${entry.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
+        `    ${appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
       );
       if (unit.hasState) {
         const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
         col.updateArms.push(
-          `            AppMessage::${entry.appMsgVariant}(msg) => self.boundaries.${entry.fieldName}.update(${uArgs}).into_web_effect(AppMessage::${entry.appMsgVariant}),`,
+          `            AppMessage::${appMsgVariant}(__draki_msg) => self.boundaries.${fieldName}.update(${uArgs}).into_web_effect(AppMessage::${appMsgVariant}),`,
         );
         if (unit.hasOnMount) {
           col.boundaryMountExprs.push(
-            `self.${entry.fieldName}.on_mount().into_web_effect(AppMessage::${entry.appMsgVariant})`,
+            `self.${fieldName}.on_mount().into_web_effect(AppMessage::${appMsgVariant})`,
           );
         }
       } else {
         col.updateArms.push(
-          `            AppMessage::${entry.appMsgVariant}(_) => draki_web_core::WebEffect::None,`,
+          `            AppMessage::${appMsgVariant}(_) => draki_web_core::WebEffect::None,`,
         );
       }
     }
@@ -953,7 +1209,7 @@ export function generateWebAppRs(
     col.viewFns.push(
       [
         "#[allow(dead_code, unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast)]",
-        `fn ${entry.viewFnName}(`,
+        `fn ${viewFnName}(`,
         ...fnParams,
         ") -> draki_web_core::WebNode<AppMessage> {",
         ...unit.hoistPool.emitLetStatements("    "),
@@ -961,7 +1217,16 @@ export function generateWebAppRs(
         "}",
       ].join("\n"),
     );
-    return { entry, hasState: unit.hasState, paramsType };
+    return {
+      entry,
+      fieldName,
+      appMsgVariant,
+      viewFnName,
+      params: safeParams,
+      hasState: unit.hasState,
+      paramsType,
+      shortcutCheckLines: unit.shortcutCheckLines,
+    };
   };
 
   const emitWebBoundaryCall = (
@@ -969,15 +1234,75 @@ export function generateWebAppRs(
     paramRefMode: "owned" | "borrowed",
   ): string => {
     const args: string[] = [];
-    if (meta.hasState) args.push(`&boundaries.${meta.entry.fieldName}`);
+    if (meta.hasState) args.push(`&boundaries.${meta.fieldName}`);
     if (meta.paramsType) {
-      const fields = meta.entry.params
-        .map((p) => (paramRefMode === "owned" ? `${p}: ${p}.as_str()` : p))
-        .join(", ");
+      const fields =
+        paramRefMode === "owned"
+          ? formatOwnedParamFields(meta.params)
+          : formatBorrowedParamFields(meta.params);
       args.push(`${meta.paramsType} { ${fields} }`);
     }
     args.push("router", "theme_ctx");
-    return `${meta.entry.viewFnName}(${args.join(", ")})`;
+    return `${meta.viewFnName}(${args.join(", ")})`;
+  };
+
+  const emitBoundaryOwnShortcutLines = (
+    meta: EmittedWebBoundaryMeta,
+    paramRefMode: "owned" | "borrowed",
+    indent: string,
+  ): string[] => {
+    if (meta.shortcutCheckLines.length === 0) return [];
+    const lines: string[] = [];
+    if (meta.hasState) {
+      lines.push(`${indent}let state = &self.boundaries.${meta.fieldName};`);
+    }
+    if (meta.paramsType) {
+      const fields =
+        paramRefMode === "owned"
+          ? formatOwnedParamFields(meta.params)
+          : formatBorrowedParamFields(meta.params);
+      lines.push(`${indent}let params = ${meta.paramsType} { ${fields} };`);
+    }
+    lines.push(...reindentShortcutLines(meta.shortcutCheckLines, indent));
+    return lines;
+  };
+
+  const emitLayoutChainShortcutLines = (
+    layoutIndices: readonly number[],
+    paramRefMode: "owned" | "borrowed",
+    indent: string,
+  ): string[] => {
+    const lines: string[] = [];
+    for (let i = layoutIndices.length - 1; i >= 0; i--) {
+      const layoutIdx = layoutIndices[i]!;
+      const layout = tree.layouts[layoutIdx]!;
+      for (const slotIdx of layout.parallelSlotIndices) {
+        const sm = slotMeta[slotIdx]!;
+        if (sm.shortcutMatcherFnName) {
+          lines.push(
+            `${indent}if let Some(msg) = ${sm.shortcutMatcherFnName}(&self.slots.${sm.fieldName}, router, theme_mode, event, focused_in_input) { return Some(msg); }`,
+          );
+        }
+      }
+      const layoutHelper = col.layoutShortcutHelpers[layoutIdx];
+      if (layoutHelper) {
+        if (layout.params.length > 0) {
+          const layoutMsgVariant = assertIdent(layout.appMsgVariant, "AppMessage variant");
+          const fields =
+            paramRefMode === "owned"
+              ? formatOwnedParamFields(layout.params)
+              : formatBorrowedParamFields(layout.params);
+          lines.push(
+            `${indent}if let Some(msg) = self.${layoutHelper}(${layoutMsgVariant}Params { ${fields} }, event, focused_in_input) { return Some(msg); }`,
+          );
+        } else {
+          lines.push(
+            `${indent}if let Some(msg) = self.${layoutHelper}(event, focused_in_input) { return Some(msg); }`,
+          );
+        }
+      }
+    }
+    return lines;
   };
 
   const wrapWebInLayouts = (
@@ -990,6 +1315,9 @@ export function generateWebAppRs(
     for (let i = layoutIndices.length - 1; i >= 0; i--) {
       const layoutIdx = layoutIndices[i]!;
       const layout = tree.layouts[layoutIdx]!;
+      const layoutFieldName = assertIdent(layout.fieldName, "layout field");
+      const layoutMsgVariant = assertIdent(layout.appMsgVariant, "AppMessage variant");
+      const layoutViewFnName = assertIdent(layout.viewFnName, "layout view fn");
       const slotVars: string[] = [];
       for (const slotIdx of layout.parallelSlotIndices) {
         const sm = slotMeta[slotIdx]!;
@@ -998,15 +1326,16 @@ export function generateWebAppRs(
         slotVars.push(sv);
       }
       const callArgs: string[] = [];
-      if (col.layoutHasState[layoutIdx]) callArgs.push(`&layouts.${layout.fieldName}`);
+      if (col.layoutHasState[layoutIdx]) callArgs.push(`&layouts.${layoutFieldName}`);
       if (layout.params.length > 0) {
-        const fields = layout.params
-          .map((p) => (paramRefMode === "owned" ? `${p}: ${p}.as_str()` : p))
-          .join(", ");
-        callArgs.push(`${layout.appMsgVariant}Params { ${fields} }`);
+        const fields =
+          paramRefMode === "owned"
+            ? formatOwnedParamFields(layout.params)
+            : formatBorrowedParamFields(layout.params);
+        callArgs.push(`${layoutMsgVariant}Params { ${fields} }`);
       }
       callArgs.push("router", "theme_ctx", "__el", ...slotVars);
-      const callExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
+      const callExpr = `${layoutViewFnName}(${callArgs.join(", ")})`;
       stmts.push(i === 0 ? callExpr : `let __el = ${callExpr};`);
     }
     return `{ ${stmts.join(" ")} }`;
@@ -1031,12 +1360,15 @@ export function generateWebAppRs(
   });
   const scopedNotFounds = sortedNotFounds.filter((m) => m.entry.segments.length > 0);
   const rootNotFound = sortedNotFounds.find((m) => m.entry.segments.length === 0);
+  const rootLayoutIdx = tree.layouts.findIndex((l) =>
+    l.fsSegments ? l.fsSegments.length === 0 : l.segments.length === 0,
+  );
 
   const notFoundRenderBody: string[] = [];
   if (scopedNotFounds.length > 0) {
     notFoundRenderBody.push(
-      "        let trimmed = router.pathname().trim_matches('/');",
-      "        let segments: Vec<&str> = if trimmed.is_empty() { Vec::new() } else { trimmed.split('/').collect() };",
+      "        let __draki_trimmed = router.pathname().trim_matches('/');",
+      "        let __draki_segments: Vec<&str> = if __draki_trimmed.is_empty() { Vec::new() } else { __draki_trimmed.split('/').collect() };",
     );
     for (const meta of scopedNotFounds) {
       const { cond, paramBindings } = emitPrefixMatchCondition(meta.entry.segments);
@@ -1066,27 +1398,92 @@ export function generateWebAppRs(
   } else {
     const builtIn404 =
       'draki_web_core::container(draki_web_core::column(vec![draki_web_core::text("404 — Page Not Found").style(draki_web_core::WebStyle::new().font_size(24.0_f32).font_weight(700u16)), draki_web_core::text(format!("No route matches \\"{}\\"", router.pathname()))]).style(draki_web_core::WebStyle::new().gap(8.0_f32))).style(draki_web_core::WebStyle::new().padding(draki_web_core::WebSpacing::all(24.0_f32)))';
-    const rootLayoutIdx = tree.layouts.findIndex((l) =>
-      l.fsSegments ? l.fsSegments.length === 0 : l.segments.length === 0,
-    );
     notFoundRenderBody.push(
       `        ${rootLayoutIdx >= 0 ? wrapWebInLayouts(builtIn404, [rootLayoutIdx], "borrowed") : builtIn404}`,
     );
+  }
+
+  const notFoundShortcutBody: string[] = [];
+  if (col.hasAnyShortcuts) {
+    let unconditionalScoped = false;
+    if (scopedNotFounds.length > 0) {
+      notFoundShortcutBody.push(
+        "        let __draki_trimmed = router.pathname().trim_matches('/');",
+        "        let __draki_segments: Vec<&str> = if __draki_trimmed.is_empty() { Vec::new() } else { __draki_trimmed.split('/').collect() };",
+      );
+      for (const meta of scopedNotFounds) {
+        const neededNfParams = new Set<string>();
+        if (meta.paramsType && meta.shortcutCheckLines.length > 0) {
+          for (const p of meta.params) neededNfParams.add(p);
+        }
+        for (const layoutIdx of meta.entry.layoutIndices) {
+          if (col.layoutShortcutHelpers[layoutIdx]) {
+            for (const p of safeParamNames(tree.layouts[layoutIdx]!.params)) {
+              neededNfParams.add(p);
+            }
+          }
+        }
+        const { cond, paramBindings } = emitPrefixMatchCondition(
+          meta.entry.segments,
+          neededNfParams,
+        );
+        const indent = cond ? "            " : "        ";
+        const ownLines = emitBoundaryOwnShortcutLines(meta, "borrowed", indent);
+        const layoutLines = emitLayoutChainShortcutLines(
+          meta.entry.layoutIndices,
+          "borrowed",
+          indent,
+        );
+        if (cond) {
+          notFoundShortcutBody.push(`        if ${cond} {`);
+          for (const b of paramBindings) notFoundShortcutBody.push(`            ${b}`);
+          notFoundShortcutBody.push(...ownLines, ...layoutLines, "            return None;", "        }");
+        } else {
+          for (const b of paramBindings) notFoundShortcutBody.push(`        ${b}`);
+          notFoundShortcutBody.push(...ownLines, ...layoutLines, "        return None;");
+          unconditionalScoped = true;
+          break;
+        }
+      }
+    }
+    if (!unconditionalScoped) {
+      if (rootNotFound) {
+        notFoundShortcutBody.push(
+          ...emitBoundaryOwnShortcutLines(rootNotFound, "borrowed", "        "),
+          ...emitLayoutChainShortcutLines(
+            rootNotFound.entry.layoutIndices,
+            "borrowed",
+            "        ",
+          ),
+        );
+      } else if (rootLayoutIdx >= 0) {
+        notFoundShortcutBody.push(
+          ...emitLayoutChainShortcutLines([rootLayoutIdx], "borrowed", "        "),
+        );
+      }
+      notFoundShortcutBody.push("        None");
+    }
   }
 
   const pagesForMatching = [...tree.pages].sort((a, b) =>
     compareRouteSpecificity(a.segments, b.segments),
   );
   for (const page of pagesForMatching) {
+    const variantIdent = assertIdent(page.variantName, "route variant");
     const { cond, extracts } = emitSegmentMatchCondition(page.segments);
     const ctor =
       page.params.length === 0
-        ? `Route::${page.variantName}`
-        : `Route::${page.variantName} { ${extracts.join(", ")} }`;
+        ? `Route::${variantIdent}`
+        : `Route::${variantIdent} { ${extracts.join(", ")} }`;
     col.routeMatchBlocks.push(`        if ${cond} {\n            return Some(${ctor});\n        }`);
   }
 
   for (const page of tree.pages) {
+    const variantIdent = assertIdent(page.variantName, "route variant");
+    const appMsgVariant = assertIdent(page.appMsgVariant, "AppMessage variant");
+    const viewFnName = assertIdent(page.viewFnName, "page view fn");
+    const safeParams = safeParamNames(page.params);
+
     const unit = emitUnit(
       {
         moduleName: page.moduleName,
@@ -1094,21 +1491,22 @@ export function generateWebAppRs(
         contract: page.contract,
         ir: page.ir,
         modeKind: "routed_page",
-        appMsgVariant: page.appMsgVariant,
-        routeParams: page.params,
+        appMsgVariant,
+        routeParams: safeParams,
         pages: tree.pages,
       },
       col,
     );
 
-    const pageParamsType = page.params.length > 0 ? `${page.variantName}Params` : undefined;
+    const pageParamsType =
+      safeParams.length > 0 ? assertIdent(`${variantIdent}Params`, "params struct") : undefined;
     if (pageParamsType) {
       col.paramsStructs.push(
         [
           "#[derive(Debug, Clone, Copy)]",
           "#[allow(dead_code)]",
           `pub struct ${pageParamsType}<'a> {`,
-          ...page.params.map((p) => `    pub ${p}: &'a str,`),
+          ...safeParams.map((p) => `    pub ${p}: &'a str,`),
           "}",
         ].join("\n"),
       );
@@ -1116,101 +1514,104 @@ export function generateWebAppRs(
 
     col.routeToPathArms.push(emitRouteToPathnameArm(page));
 
-    if (page.params.length === 0) {
-      col.routeVariants.push(`    ${page.variantName},`);
+    if (safeParams.length === 0) {
+      col.routeVariants.push(`    ${variantIdent},`);
       if (unit.hasState) {
         col.pageStateVariants.push(
-          `    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`,
+          `    ${variantIdent}(${unit.stateModName}::${unit.stateType}),`,
         );
         col.fromRouteArms.push(
-          `            Route::${page.variantName} => Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default()),`,
+          `            Route::${variantIdent} => Self::${variantIdent}(${unit.stateModName}::${unit.stateType}::default()),`,
         );
         if (unit.hasMsg) {
           const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
           const bodyLines =
             tree.pages.length === 1
               ? [
-                  `                let PageState::${page.variantName}(state) = &mut self.page;`,
-                  `                state.update(${uArgs}).into_web_effect(AppMessage::${page.appMsgVariant})`,
+                  `                let PageState::${variantIdent}(state) = &mut self.page;`,
+                  `                state.update(${uArgs}).into_web_effect(AppMessage::${appMsgVariant})`,
                 ]
               : [
-                  `                if let PageState::${page.variantName}(state) = &mut self.page {`,
-                  `                    state.update(${uArgs}).into_web_effect(AppMessage::${page.appMsgVariant})`,
+                  `                if let PageState::${variantIdent}(state) = &mut self.page {`,
+                  `                    state.update(${uArgs}).into_web_effect(AppMessage::${appMsgVariant})`,
                   "                } else {",
                   "                    draki_web_core::WebEffect::None",
                   "                }",
                 ];
           col.updateArms.push(
-            [`            AppMessage::${page.appMsgVariant}(msg) => {`, ...bodyLines, "            }"].join(
+            [`            AppMessage::${appMsgVariant}(__draki_msg) => {`, ...bodyLines, "            }"].join(
               "\n",
             ),
           );
           if (unit.hasOnMount) {
             col.pageMountArms.push(
-              `            Self::${page.variantName}(state) => state.on_mount().into_web_effect(AppMessage::${page.appMsgVariant}),`,
+              `            Self::${variantIdent}(state) => state.on_mount().into_web_effect(AppMessage::${appMsgVariant}),`,
             );
           }
         }
       } else {
-        col.pageStateVariants.push(`    ${page.variantName},`);
-        col.fromRouteArms.push(`            Route::${page.variantName} => Self::${page.variantName},`);
+        col.pageStateVariants.push(`    ${variantIdent},`);
+        col.fromRouteArms.push(`            Route::${variantIdent} => Self::${variantIdent},`);
       }
     } else {
-      const fields = page.params.map((p) => `${p}: String`).join(", ");
-      const bindings = page.params.join(", ");
-      const clones = page.params.map((p) => `${p}.clone()`).join(", ");
-      const paramAssigns = page.params.map((p) => `${p}: ${p}.clone()`).join(", ");
+      const routeFields = safeParams.map((p) => `${p}: String`).join(", ");
+      const routeBindings = safeParams.map((p) => `${p}: ${paramLocalIdent(p)}`).join(", ");
+      const stateFields = safeParams.map((p) => `${paramFieldIdent(p)}: String`).join(", ");
+      const clones = safeParams.map((p) => `${paramLocalIdent(p)}.clone()`).join(", ");
+      const paramAssigns = safeParams
+        .map((p) => `${paramFieldIdent(p)}: ${paramLocalIdent(p)}.clone()`)
+        .join(", ");
 
-      col.routeVariants.push(`    ${page.variantName} { ${fields} },`);
+      col.routeVariants.push(`    ${variantIdent} { ${routeFields} },`);
       if (unit.hasState) {
         const stateInit = unit.hasNewConstructor
           ? `${unit.stateModName}::${unit.stateType}::new(${clones})`
           : `${unit.stateModName}::${unit.stateType}::default()`;
         col.pageStateVariants.push(
-          `    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`,
+          `    ${variantIdent} { state: ${unit.stateModName}::${unit.stateType}, ${stateFields} },`,
         );
         col.fromRouteArms.push(
-          `            Route::${page.variantName} { ${bindings} } => Self::${page.variantName} { state: ${stateInit}, ${paramAssigns} },`,
+          `            Route::${variantIdent} { ${routeBindings} } => Self::${variantIdent} { state: ${stateInit}, ${paramAssigns} },`,
         );
         if (unit.hasMsg) {
-          const uPat = formatDynamicStatePattern(page.params, unit.updateParams);
+          const uPat = formatDynamicStatePattern(safeParams, unit.updateParams);
           const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
           const bodyLines =
             tree.pages.length === 1
               ? [
-                  `                let PageState::${page.variantName} ${uPat} = &mut self.page;`,
-                  `                state.update(${uArgs}).into_web_effect(AppMessage::${page.appMsgVariant})`,
+                  `                let PageState::${variantIdent} ${uPat} = &mut self.page;`,
+                  `                state.update(${uArgs}).into_web_effect(AppMessage::${appMsgVariant})`,
                 ]
               : [
-                  `                if let PageState::${page.variantName} ${uPat} = &mut self.page {`,
-                  `                    state.update(${uArgs}).into_web_effect(AppMessage::${page.appMsgVariant})`,
+                  `                if let PageState::${variantIdent} ${uPat} = &mut self.page {`,
+                  `                    state.update(${uArgs}).into_web_effect(AppMessage::${appMsgVariant})`,
                   "                } else {",
                   "                    draki_web_core::WebEffect::None",
                   "                }",
                 ];
           col.updateArms.push(
-            [`            AppMessage::${page.appMsgVariant}(msg) => {`, ...bodyLines, "            }"].join(
+            [`            AppMessage::${appMsgVariant}(__draki_msg) => {`, ...bodyLines, "            }"].join(
               "\n",
             ),
           );
           if (unit.hasOnMount) {
-            const mPat = formatDynamicStatePattern(page.params, []);
+            const mPat = formatDynamicStatePattern(safeParams, []);
             col.pageMountArms.push(
-              `            Self::${page.variantName} ${mPat} => state.on_mount().into_web_effect(AppMessage::${page.appMsgVariant}),`,
+              `            Self::${variantIdent} ${mPat} => state.on_mount().into_web_effect(AppMessage::${appMsgVariant}),`,
             );
           }
         }
       } else {
-        col.pageStateVariants.push(`    ${page.variantName} { ${fields} },`);
+        col.pageStateVariants.push(`    ${variantIdent} { ${stateFields} },`);
         col.fromRouteArms.push(
-          `            Route::${page.variantName} { ${bindings} } => Self::${page.variantName} { ${paramAssigns} },`,
+          `            Route::${variantIdent} { ${routeBindings} } => Self::${variantIdent} { ${paramAssigns} },`,
         );
       }
     }
 
     if (unit.hasMsg) {
       col.appMsgVariants.push(
-        `    ${page.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
+        `    ${appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
       );
     }
 
@@ -1222,7 +1623,7 @@ export function generateWebAppRs(
     col.viewFns.push(
       [
         "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast)]",
-        `fn ${page.viewFnName}(`,
+        `fn ${viewFnName}(`,
         ...fnParams,
         ") -> draki_web_core::WebNode<AppMessage> {",
         ...unit.hoistPool.emitLetStatements("    "),
@@ -1234,12 +1635,10 @@ export function generateWebAppRs(
     const pageCallArgs: string[] = [];
     if (unit.hasState) pageCallArgs.push("state");
     if (pageParamsType) {
-      pageCallArgs.push(
-        `${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }`,
-      );
+      pageCallArgs.push(`${pageParamsType} { ${formatOwnedParamFields(safeParams)} }`);
     }
     pageCallArgs.push("router", "theme_ctx");
-    let innerExpr = `${page.viewFnName}(${pageCallArgs.join(", ")})`;
+    let innerExpr = `${viewFnName}(${pageCallArgs.join(", ")})`;
 
     const nearestError = findNearestBoundary(page, tree.errorEntries ?? []);
     const nearestLoading = findNearestBoundary(page, tree.loadingEntries ?? []);
@@ -1255,15 +1654,110 @@ export function generateWebAppRs(
 
     const wrapExpr = wrapWebInLayouts(innerExpr, page.layoutIndices, "owned");
 
+    const patBindings = safeParams
+      .map((p) => `${paramFieldIdent(p)}: ${paramLocalIdent(p)}`)
+      .join(", ");
     const pat =
-      !unit.hasState && page.params.length === 0
-        ? `PageState::${page.variantName}`
+      !unit.hasState && safeParams.length === 0
+        ? `PageState::${variantIdent}`
         : !unit.hasState
-          ? `PageState::${page.variantName} { ${page.params.join(", ")} }`
-          : page.params.length === 0
-            ? `PageState::${page.variantName}(state)`
-            : `PageState::${page.variantName} { state, ${page.params.join(", ")} }`;
+          ? `PageState::${variantIdent} { ${patBindings} }`
+          : safeParams.length === 0
+            ? `PageState::${variantIdent}(state)`
+            : `PageState::${variantIdent} { state, ${patBindings} }`;
+    const wildcardPat =
+      !unit.hasState && safeParams.length === 0
+        ? `PageState::${variantIdent}`
+        : safeParams.length === 0
+          ? `PageState::${variantIdent}(_)`
+          : `PageState::${variantIdent} { .. }`;
     col.viewArms.push(`            ${pat} => ${wrapExpr},`);
+
+    if (col.hasAnyShortcuts) {
+      const armBody: string[] = [];
+      let needsPageParams = false;
+
+      const emitPageOwnChecks = (indent: string): string[] => {
+        if (unit.shortcutCheckLines.length === 0) return [];
+        const lines: string[] = [];
+        if (pageParamsType) {
+          lines.push(
+            `${indent}let params = ${pageParamsType} { ${formatOwnedParamFields(safeParams)} };`,
+          );
+        }
+        lines.push(...reindentShortcutLines(unit.shortcutCheckLines, indent));
+        return lines;
+      };
+
+      const hasErrorShortcuts = Boolean(errMeta && errMeta.shortcutCheckLines.length > 0);
+      const hasLoadingShortcuts = Boolean(loadMeta && loadMeta.shortcutCheckLines.length > 0);
+      const hasPageShortcuts = unit.shortcutCheckLines.length > 0;
+
+      const guardPrefix =
+        errMeta && !hasErrorShortcuts ? "router.error().is_none()" : undefined;
+      const withGuard = (cond?: string): string | undefined =>
+        guardPrefix && cond ? `${guardPrefix} && ${cond}` : (guardPrefix ?? cond);
+
+      const branches: Array<{ cond?: string; build: (indent: string) => string[] }> = [];
+      if (hasErrorShortcuts && errMeta) {
+        if (errMeta.paramsType) needsPageParams = true;
+        branches.push({
+          cond: "router.error().is_some()",
+          build: (indent) => emitBoundaryOwnShortcutLines(errMeta, "owned", indent),
+        });
+      }
+      if (hasLoadingShortcuts && loadMeta) {
+        if (loadMeta.paramsType) needsPageParams = true;
+        branches.push({
+          cond: withGuard("router.is_loading()"),
+          build: (indent) => emitBoundaryOwnShortcutLines(loadMeta, "owned", indent),
+        });
+      }
+      if (hasPageShortcuts) {
+        const pageCond = loadMeta
+          ? hasLoadingShortcuts
+            ? guardPrefix
+            : withGuard("!router.is_loading()")
+          : guardPrefix;
+        branches.push({
+          cond: pageCond,
+          build: (indent) => emitPageOwnChecks(indent),
+        });
+      }
+
+      if (branches.length === 1 && !branches[0]!.cond) {
+        armBody.push(...branches[0]!.build("                "));
+      } else if (branches.length > 0) {
+        for (let idx = 0; idx < branches.length; idx++) {
+          const branch = branches[idx]!;
+          if (idx === 0) {
+            armBody.push(`                if ${branch.cond} {`);
+          } else if (branch.cond) {
+            armBody.push(`                } else if ${branch.cond} {`);
+          } else {
+            armBody.push("                } else {");
+          }
+          armBody.push(...branch.build("                    "));
+        }
+        armBody.push("                }");
+      }
+
+      for (const layoutIdx of page.layoutIndices) {
+        if (col.layoutShortcutHelpers[layoutIdx] && tree.layouts[layoutIdx]!.params.length > 0) {
+          needsPageParams = true;
+        }
+      }
+      armBody.push(
+        ...emitLayoutChainShortcutLines(page.layoutIndices, "owned", "                "),
+      );
+
+      if (armBody.length > 0) {
+        const matchPat = hasPageShortcuts || needsPageParams ? pat : wildcardPat;
+        col.shortcutMatchArms.push(
+          [`            ${matchPat} => {`, ...armBody, "            }"].join("\n"),
+        );
+      }
+    }
 
     if (page.ir.window_title && page.ir.window_title.length > 0) {
       const titleRaw = emitOwnedTextChildren(page.ir.window_title, "Text", {
@@ -1273,18 +1767,20 @@ export function generateWebAppRs(
       });
       const titleStrExpr = titleRaw.startsWith("format!(") ? titleRaw : `(${titleRaw}).to_string()`;
       const paramBind = pageParamsType
-        ? `let params = ${pageParamsType} { ${page.params.map((p) => `${p}: ${p}.as_str()`).join(", ")} }; `
+        ? `let params = ${pageParamsType} { ${formatOwnedParamFields(safeParams)} }; `
         : "";
       col.titleArms.push(`            ${pat} => { ${paramBind}${titleStrExpr} }`);
     }
   }
 
   const initialPage = tree.pages[0]!;
+  const initialPageVariant = assertIdent(initialPage.variantName, "route variant");
+  const initialPageParams = safeParamNames(initialPage.params);
   const initialUrl = emitInitialUrl(initialPage.segments);
   const initialFallbackRoute =
-    initialPage.params.length === 0
-      ? `Route::${initialPage.variantName}`
-      : `Route::${initialPage.variantName} { ${initialPage.params.map((p) => `${p}: String::new()`).join(", ")} }`;
+    initialPageParams.length === 0
+      ? `Route::${initialPageVariant}`
+      : `Route::${initialPageVariant} { ${initialPageParams.map((p) => `${p}: String::new()`).join(", ")} }`;
 
   const initThemePref =
     defaultTheme === "light"
@@ -1297,7 +1793,7 @@ export function generateWebAppRs(
   const hasExhaustiveTitleArms = col.titleArms.length === tree.pages.length;
   const defaultTitleExpr =
     windowTitle !== undefined
-      ? `${JSON.stringify(windowTitle)}.to_string()`
+      ? `${escapeRustString(windowTitle)}.to_string()`
       : (col.defaultTitleExpr ?? '"Draki Web App".to_string()');
 
   const slotStateFields = slotMeta.map((s) => `    pub ${s.fieldName}: ${s.enumName},`);
@@ -1308,9 +1804,10 @@ export function generateWebAppRs(
   const slotSyncExprs = slotMeta.map((s) => `self.${s.fieldName}.sync_for_pathname(pathname)`);
 
   const svgConsts = emitSvgPoolConstants(col.svgPool);
+  const imageConsts = emitImagePoolConstants(col.imagePool);
   const motionCurveConsts = emitMotionCurveConstants(col.motionCurves);
   const motionTrackConsts = emitMotionTrackConstants(col.motionTracks);
-  const assetConsts = [...svgConsts, ...motionCurveConsts, ...motionTrackConsts];
+  const assetConsts = [...svgConsts, ...imageConsts, ...motionCurveConsts, ...motionTrackConsts];
 
   return [
     "// @generated by @draki/web-core (Web / DOM / WASM) — DO NOT EDIT.",
@@ -1329,6 +1826,13 @@ export function generateWebAppRs(
     "    WebAppConfig, WebApplication, WebController, WebEffect, WebError, WebEvent, WebEventListener,",
     "    WebNode, WebTestDriver,",
     "};",
+    ...(devtools && devtoolsManifestJson !== undefined
+      ? [
+          "",
+          "#[allow(dead_code)]",
+          `pub const DRAKI_DEVTOOLS_MANIFEST_JSON: &str = ${escapeRustString(devtoolsManifestJson)};`,
+        ]
+      : []),
     "",
     ...emitWebEffectRuntime(),
     ...(assetConsts.length > 0 ? ["", ...assetConsts] : []),
@@ -1345,8 +1849,8 @@ export function generateWebAppRs(
     "#[allow(dead_code)]",
     "impl Route {",
     "    pub fn match_pathname(pathname: &str) -> Option<Self> {",
-    "        let trimmed = pathname.trim_matches('/');",
-    "        let segments: Vec<&str> = if trimmed.is_empty() { Vec::new() } else { trimmed.split('/').collect() };",
+    "        let __draki_trimmed = pathname.trim_matches('/');",
+    "        let __draki_segments: Vec<&str> = if __draki_trimmed.is_empty() { Vec::new() } else { __draki_trimmed.split('/').collect() };",
     ...col.routeMatchBlocks,
     "        None",
     "    }",
@@ -1448,11 +1952,45 @@ export function generateWebAppRs(
     ...col.fromRouteArms,
     "        }",
     "    }",
-    "    #[allow(unused_variables, clippy::unit_arg)]",
+    "    #[allow(unused_variables, unreachable_patterns, clippy::unit_arg)]",
     "    pub fn on_mount(&mut self, pathname: &str) -> draki_web_core::WebEffect<AppMessage> {",
     ...(col.pageMountArms.length > 0
       ? ["        match self {", ...col.pageMountArms, "            _ => draki_web_core::WebEffect::None,", "        }"]
       : ["        draki_web_core::WebEffect::None"]),
+    "    }",
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "fn __draki_resolve_initial_location(",
+    "    requested: Location,",
+    "    fallback: Location,",
+    "    guards: &[std::sync::Arc<dyn RouteGuard>],",
+    "    max_redirect_hops: usize,",
+    ") -> Location {",
+    "    if guards.is_empty() {",
+    "        return requested;",
+    "    }",
+    "    let origin = fallback.clone();",
+    "    let mut target = requested;",
+    "    let mut hops: usize = 0;",
+    "    'resolve: loop {",
+    "        for guard in guards {",
+    "            match guard.before_navigate(&origin, &target) {",
+    "                GuardDecision::Allow => {}",
+    "                GuardDecision::Block(_) => {",
+    "                    return fallback;",
+    "                }",
+    "                GuardDecision::Redirect(next) => {",
+    "                    hops += 1;",
+    "                    if hops > max_redirect_hops {",
+    "                        return fallback;",
+    "                    }",
+    "                    target = Location::parse(&next.to_url());",
+    "                    continue 'resolve;",
+    "                }",
+    "            }",
+    "        }",
+    "        return target;",
     "    }",
     "}",
     "",
@@ -1462,6 +2000,7 @@ export function generateWebAppRs(
     "    pub router: Router,",
     "    pub theme_pref: ThemePreference,",
     "    pub theme_mode: ThemeMode,",
+    "    last_system_theme: Option<ThemeMode>,",
     "    pub layouts: LayoutStates,",
     "    pub boundaries: BoundaryStates,",
     "    pub slots: ParallelSlotStates,",
@@ -1477,27 +2016,52 @@ export function generateWebAppRs(
     "#[allow(dead_code)]",
     "impl AppState {",
     "    pub fn new() -> (Self, draki_web_core::WebEffect<AppMessage>) {",
-    `        Self::new_with_url(${JSON.stringify(initialUrl)})`,
+    `        Self::new_with_url(${escapeRustString(initialUrl)})`,
     "    }",
     "",
     "    pub fn new_with_url(url: &str) -> (Self, draki_web_core::WebEffect<AppMessage>) {",
-    "        let router = Router::new(Location::parse(url));",
-    `        let initial_route = router.current_route::<Route>().unwrap_or(${initialFallbackRoute});`,
+    "        Self::new_with_router_config(url, Vec::new(), None)",
+    "    }",
+    "",
+    "    pub fn new_with_router_config(",
+    "        url: &str,",
+    "        guards: Vec<std::sync::Arc<dyn RouteGuard>>,",
+    "        max_redirect_hops: Option<usize>,",
+    "    ) -> (Self, draki_web_core::WebEffect<AppMessage>) {",
+    "        let max_hops = max_redirect_hops.unwrap_or(DEFAULT_MAX_REDIRECT_HOPS);",
+    "        let resolved = __draki_resolve_initial_location(",
+    "            Location::parse(url),",
+    `            Location::parse(${escapeRustString(initialUrl)}),`,
+    "            &guards,",
+    "            max_hops,",
+    "        );",
+    "        let mut router = Router::new(resolved).with_max_redirect_hops(max_hops);",
+    "        for guard in guards {",
+    "            router.add_guard(guard);",
+    "        }",
+    "        let matched_route = router.current_route::<Route>();",
+    `        let initial_route = matched_route.clone().unwrap_or(${initialFallbackRoute});`,
     "        let pathname = router.pathname().to_string();",
     "        let mut layouts = LayoutStates::default();",
     "        let mut boundaries = BoundaryStates::default();",
     "        let mut slots = ParallelSlotStates::from_pathname(&pathname);",
     "        let mut page = PageState::from_route(&initial_route);",
+    "        let page_fx = if matched_route.is_some() {",
+    "            page.on_mount(&pathname)",
+    "        } else {",
+    "            draki_web_core::WebEffect::None",
+    "        };",
     "        let effect = draki_web_core::WebEffect::Batch(vec![",
     "            layouts.on_mount(&pathname),",
     "            boundaries.on_mount(&pathname),",
     "            slots.on_mount(&pathname),",
-    "            page.on_mount(&pathname),",
+    "            page_fx,",
     "        ]);",
     "        let state = Self {",
     "            router,",
     `            theme_pref: ${initThemePref},`,
     `            theme_mode: ${initThemeMode},`,
+    "            last_system_theme: None,",
     "            layouts,",
     "            boundaries,",
     "            slots,",
@@ -1510,12 +2074,64 @@ export function generateWebAppRs(
     "        self.router.add_guard(guard);",
     "    }",
     "",
+    "    pub fn sync_system_theme(&mut self, mode: ThemeMode) {",
+    "        self.last_system_theme = Some(mode);",
+    "        if matches!(self.theme_pref, ThemePreference::System) {",
+    "            self.theme_mode = mode;",
+    "        }",
+    "    }",
+    "",
     "    pub fn theme_context(&self) -> ThemeContext {",
     "        ThemeContext {",
     "            mode: self.theme_mode,",
     "            preference: self.theme_pref,",
     "        }",
     "    }",
+    ...(hasAnyShortcuts
+      ? [
+          "",
+          ...col.layoutShortcutHelperDefs,
+          ...(col.layoutShortcutHelperDefs.length > 0 ? [""] : []),
+          "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
+          "    fn match_not_found_shortcut(",
+          "        &self,",
+          "        event: draki_web_core::draki_runtime::shortcut::ShortcutKeyEvent,",
+          "        focused_in_input: bool,",
+          "    ) -> Option<AppMessage> {",
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          ...notFoundShortcutBody,
+          "    }",
+          "",
+          "    #[allow(unused_variables, unreachable_patterns, clippy::needless_borrows_for_generic_args, clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]",
+          "    pub fn match_shortcut(",
+          "        &self,",
+          "        event: draki_web_core::draki_runtime::shortcut::ShortcutKeyEvent,",
+          "        focused_in_input: bool,",
+          "    ) -> Option<AppMessage> {",
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          "        if router.current_route::<Route>().is_some() {",
+          "            match &self.page {",
+          ...col.shortcutMatchArms,
+          "                _ => {}",
+          "            }",
+          "        } else if let Some(msg) = self.match_not_found_shortcut(event, focused_in_input) {",
+          "            return Some(msg);",
+          "        }",
+          "        None",
+          "    }",
+        ]
+      : [
+          "",
+          "    pub fn match_shortcut(",
+          "        &self,",
+          "        _event: draki_web_core::draki_runtime::shortcut::ShortcutKeyEvent,",
+          "        _focused_in_input: bool,",
+          "    ) -> Option<AppMessage> {",
+          "        None",
+          "    }",
+        ]),
     "",
     "    #[allow(unused_variables)]",
     "    pub fn title(&self) -> String {",
@@ -1589,6 +2205,9 @@ export function generateWebAppRs(
     "                    }",
     "                    ThemeMessage::SetSystem => {",
     "                        self.theme_pref = ThemePreference::System;",
+    "                        if let Some(sys) = self.last_system_theme {",
+    "                            self.theme_mode = sys;",
+    "                        }",
     "                    }",
     "                }",
     "                draki_web_core::WebEffect::None",
@@ -1652,8 +2271,8 @@ export function generateWebAppRs(
     "        Self {",
     "            app_name: None,",
     "            app_id: None,",
-    `            title_override: ${windowTitle !== undefined ? `Some(${JSON.stringify(windowTitle)}.to_string())` : "None"},`,
-    `            mount_selector: ${JSON.stringify(mountSelector)}.to_string(),`,
+    `            title_override: ${windowTitle !== undefined ? `Some(${escapeRustString(windowTitle)}.to_string())` : "None"},`,
+    `            mount_selector: ${escapeRustString(mountSelector)}.to_string(),`,
     `            use_hash_routing: ${useHashRouting},`,
     `            sync_browser_history: ${syncBrowserHistory},`,
     `            sync_system_theme: ${syncSystemTheme},`,
@@ -1794,17 +2413,8 @@ export function generateWebAppRs(
     "    }",
     "",
     "    fn into_web_builder(self, default_target: Option<TargetPlatform>) -> draki_web_core::WebAppBuilder<App> {",
-    "        let mut app = match self.initial_url {",
-    "            Some(ref url) => App::new_with_url(url),",
-    "            None => App::new(),",
-    "        };",
-    "        if let Some(max_hops) = self.max_redirect_hops {",
-    "            let prev = std::mem::replace(&mut app.state.router, Router::new(Location::parse(\"/\")));",
-    "            app.state.router = prev.with_max_redirect_hops(max_hops);",
-    "        }",
-    "        for guard in self.guards {",
-    "            app.state.router.add_guard(guard);",
-    "        }",
+    `        let initial_url = self.initial_url.as_deref().unwrap_or(${escapeRustString(initialUrl)});`,
+    "        let mut app = App::new_with_router_config(initial_url, self.guards, self.max_redirect_hops);",
     "        app.title_override = self.title_override.clone();",
     "        let mut builder = draki_web_core::WebAppBuilder::new(app);",
     "        if self.app_name.is_some() || self.app_id.is_some() {",
@@ -1876,6 +2486,27 @@ export function generateWebAppRs(
     "        }",
     "    }",
     "",
+    "    pub fn new_with_router_config(",
+    "        url: &str,",
+    "        guards: Vec<std::sync::Arc<dyn RouteGuard>>,",
+    "        max_redirect_hops: Option<usize>,",
+    "    ) -> Self {",
+    "        let (state, effect) = AppState::new_with_router_config(url, guards, max_redirect_hops);",
+    "        Self {",
+    "            state,",
+    "            title_override: None,",
+    "            mount_effect: Some(effect),",
+    "        }",
+    "    }",
+    ...(devtools
+      ? [
+          "",
+          "    pub fn devtools_manifest_json() -> &'static str {",
+          "        DRAKI_DEVTOOLS_MANIFEST_JSON",
+          "    }",
+        ]
+      : []),
+    "",
     "    pub fn builder() -> AppBuilder {",
     "        AppBuilder::default()",
     "    }",
@@ -1918,8 +2549,27 @@ export function generateWebAppRs(
     "        self.state.theme_mode",
     "    }",
     "",
+    "    fn sync_system_theme(&mut self, mode: ThemeMode) -> draki_web_core::WebEffect<AppMessage> {",
+    "        self.state.sync_system_theme(mode);",
+    "        draki_web_core::WebEffect::None",
+    "    }",
+    "",
     "    fn pathname(&self) -> Option<&str> {",
     "        Some(self.state.router.pathname())",
+    "    }",
+    "",
+    "    fn current_url(&self) -> Option<String> {",
+    "        Some(self.state.router.current().to_url())",
+    "    }",
+    "",
+    "    fn on_shortcut_key(",
+    "        &mut self,",
+    "        event: draki_web_core::draki_runtime::shortcut::ShortcutKeyEvent,",
+    "        focused_in_input: bool,",
+    "    ) -> Option<draki_web_core::WebEffect<AppMessage>> {",
+    "        self.state",
+    "            .match_shortcut(event, focused_in_input)",
+    "            .map(draki_web_core::WebEffect::Message)",
     "    }",
     "",
     "    fn update(&mut self, msg: AppMessage) -> draki_web_core::WebEffect<AppMessage> {",
@@ -1952,6 +2602,7 @@ export function generateWebAppRs(
     "    }",
     "}",
     "",
+    ...slotMeta.flatMap((s) => (s.shortcutMatcherDef ? [s.shortcutMatcherDef, ""] : [])),
     ...slotMeta.map((s) => s.renderFnDef),
     "",
     ...col.viewFns,

@@ -6,6 +6,7 @@ import {
   type LocalStateDecl,
 } from "@draki/core";
 import {
+  COPY_RETURN_OPS,
   emitOpCall,
   emitOpVarExpr,
   exprUsesLoopIndex,
@@ -163,7 +164,12 @@ function emitCallArg(arg: IrExpr, ctx: EmitViewContext): string {
   }
   if (arg.kind === "op_var") return emitOpVarExpr(arg, true);
   const code = emitIrExpr(arg, ctx);
-  if (ctx.hoistPool?.isHoistedIdent(code)) return `&${code}`;
+  if (
+    ctx.hoistPool?.isHoistedIdent(code) &&
+    !(arg.kind === "op_call" && COPY_RETURN_OPS.has(arg.op))
+  ) {
+    return `&${code}`;
+  }
   return code;
 }
 
@@ -178,15 +184,42 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
     case "state": {
       const code = statePathExpr(expr.path, ctx, expr.source);
       const decl = lookupStateDecl(expr.path, ctx, expr.source);
-      if (decl?.kind === "string" || decl?.kind === "string_list" || decl?.kind === "text_editor") {
+      if (
+        decl?.kind === "string" ||
+        decl?.kind === "string_list" ||
+        decl?.kind === "text_editor" ||
+        decl?.kind === "combo_box" ||
+        decl?.kind === "markdown_items" ||
+        decl?.kind === "qr_data"
+      ) {
         return `!${code}.is_empty()`;
       }
       if (decl?.kind === "int") return `${code} != 0`;
-      if (decl?.kind === "float") return `${code} != 0.0_f32`;
+      if (decl?.kind === "float" || decl?.kind === "pane_grid") return `${code} != 0.0_f32`;
       return code;
     }
     case "loop_index":
       return `${assertIdent(expr.var_name, "loop index")} != 0`;
+    case "op_var": {
+      const code = emitOpVarExpr(expr, false);
+      return !expr.path || expr.path.length === 0 ? `*${code}` : code;
+    }
+    case "loop_item": {
+      const code = loopItemExpr(expr.var_name, expr.path);
+      return !ctx.loopItemOwned && expr.path.length === 0 ? `*${code}` : code;
+    }
+    case "param":
+    case "route_pathname":
+    case "route_hash":
+    case "route_query":
+    case "route_error_message":
+    case "theme_name":
+      return `!${emitIrExpr(expr, ctx)}.is_empty()`;
+    case "op_call":
+    case "method_call": {
+      const code = emitIrExpr(expr, ctx);
+      return expr.is_list ? `!${code}.is_empty()` : code;
+    }
     default:
       return emitIrExpr(expr, ctx);
   }

@@ -16,6 +16,103 @@ const COMMON_WEB_STYLE_PROPS = Array.from(CSS_STYLE_IR_PROPS);
 
 const VALID_HTML_TAG_RE = /^[a-zA-Z][a-zA-Z0-9-]*$/;
 
+const BLOCKED_HTML_TAGS = new Set([
+  "script",
+  "style",
+  "iframe",
+  "object",
+  "embed",
+  "applet",
+  "base",
+  "meta",
+  "link",
+  "template",
+  "noscript",
+  "svg",
+  "math",
+  "foreignobject",
+]);
+
+const ALLOWED_URL_SCHEMES = new Set(["http", "https", "mailto", "tel"]);
+
+/** Validates that a static HTML tag name for `<WebHtml>` is syntactically valid and non-executable. */
+export function assertSafeWebHtmlTag(rawTag: string): string {
+  const trimmed = rawTag.trim();
+  if (!VALID_HTML_TAG_RE.test(trimmed)) {
+    throw new StaticEvalError(
+      `<WebHtml tag={...}> must be a valid HTML tag name (letters, digits, hyphens starting with a letter).`,
+      { tag: "WebHtml", prop: "tag" },
+    );
+  }
+  const normalized = trimmed.toLowerCase();
+  if (BLOCKED_HTML_TAGS.has(normalized)) {
+    throw new StaticEvalError(
+      `<WebHtml tag="${normalized}"> is blocked for XSS safety; executable or embedded document elements cannot be rendered via <WebHtml>.`,
+      { tag: "WebHtml", prop: "tag" },
+    );
+  }
+  return normalized;
+}
+
+/** Validates that a static URL has no dangerous scheme (`javascript:`, `vbscript:`, `data:`, etc.). */
+export function assertSafeWebHref(rawHref: string, tag = "WebAnchor", prop = "href"): void {
+  const normalized = rawHref.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+  if (normalized.length === 0) {
+    throw new StaticEvalError(`<${tag} ${prop}={...}> must be a non-empty string.`, {
+      tag,
+      prop,
+    });
+  }
+  if (
+    normalized.startsWith("//") ||
+    normalized.startsWith("/\\") ||
+    normalized.startsWith("\\")
+  ) {
+    throw new StaticEvalError(
+      `<${tag} ${prop}={...}> uses a disallowed protocol-relative or backslash-prefixed URL.`,
+      { tag, prop },
+    );
+  }
+  const colonIdx = normalized.indexOf(":");
+  if (colonIdx !== -1) {
+    const firstDelim = normalized.search(/[/?#]/);
+    if (firstDelim === -1 || colonIdx < firstDelim) {
+      const scheme = normalized.slice(0, colonIdx).toLowerCase();
+      if (!ALLOWED_URL_SCHEMES.has(scheme)) {
+        throw new StaticEvalError(
+          `<${tag} ${prop}={...}> uses disallowed URL scheme "${scheme}:"; only relative URLs or http:, https:, mailto:, tel: are permitted.`,
+          { tag, prop },
+        );
+      }
+    }
+  }
+}
+
+function rejectUnsafeWebAttrs(
+  rawProps: Record<string, unknown>,
+  tag: string,
+  allowedEventHandlers: ReadonlySet<string>,
+): void {
+  for (const [rawKey, value] of Object.entries(rawProps)) {
+    if (value === undefined) continue;
+    const lower = rawKey.toLowerCase();
+    if (lower === "srcdoc") {
+      throw new StaticEvalError(
+        `<${tag} ${rawKey}={...}> is blocked for XSS safety; "srcdoc" attributes are forbidden.`,
+        { tag, prop: rawKey },
+      );
+    }
+    if (/^on[a-z]/i.test(rawKey)) {
+      if (!allowedEventHandlers.has(rawKey) || typeof value === "string") {
+        throw new StaticEvalError(
+          `<${tag} ${rawKey}={...}> is blocked for XSS safety; raw HTML event attributes are forbidden.`,
+          { tag, prop: rawKey },
+        );
+      }
+    }
+  }
+}
+
 export interface WebCommonAttrsProps extends BaseStyleSugarProps {
   /** Explicit DOM `id` attribute. */
   id?: StrInput;
@@ -38,7 +135,10 @@ function lowerWebCommonAttrs(
   props: Record<string, IrValue>,
   ctx: PrimitiveLowerContext,
   consumed: Set<string>,
+  allowedEventHandlers: ReadonlySet<string> = new Set(),
 ): void {
+  rejectUnsafeWebAttrs(rawProps, ctx.tag, allowedEventHandlers);
+
   if (rawProps.id !== undefined) {
     if (typeof rawProps.id === "string" && rawProps.id.trim().length === 0) {
       throw new StaticEvalError(`<${ctx.tag} id={...}> must be a non-empty string.`, {
@@ -127,16 +227,16 @@ export const WebHtml = definePrimitive<WebHtmlProps>({
   crossAxisProp: "align_x",
   lowerProps(rawProps, props, ctx) {
     const consumed = new Set<string>();
-    lowerWebCommonAttrs(rawProps, props, ctx, consumed);
+    lowerWebCommonAttrs(rawProps, props, ctx, consumed, new Set(["onClick", "onPress"]));
 
     if (rawProps.tag !== undefined) {
-      if (typeof rawProps.tag !== "string" || !VALID_HTML_TAG_RE.test(rawProps.tag.trim())) {
+      if (typeof rawProps.tag !== "string") {
         throw new StaticEvalError(
           `<WebHtml tag={...}> must be a valid HTML tag name (letters, digits, hyphens starting with a letter).`,
           { tag: "WebHtml", prop: "tag" },
         );
       }
-      props.html_tag = { kind: "string", value: rawProps.tag.trim().toLowerCase() };
+      props.html_tag = { kind: "string", value: assertSafeWebHtmlTag(rawProps.tag) };
       consumed.add("tag");
     }
 
@@ -187,7 +287,20 @@ export const WebCanvas = definePrimitive<WebCanvasProps>({
   allowWidgetChild: false,
   lowerProps(rawProps, props, ctx) {
     const consumed = new Set<string>();
-    lowerWebCommonAttrs(rawProps, props, ctx, consumed);
+    lowerWebCommonAttrs(
+      rawProps,
+      props,
+      ctx,
+      consumed,
+      new Set([
+        "onClick",
+        "onPress",
+        "onPointerDown",
+        "onPointerMove",
+        "onPointerUp",
+        "onKeyDown",
+      ]),
+    );
 
     for (const [rawKey, irKey] of [
       ["width", "canvas_width"],
@@ -262,7 +375,7 @@ export const WebAnchor = definePrimitive<WebAnchorProps>({
   allowWidgetChild: true,
   lowerProps(rawProps, props, ctx) {
     const consumed = new Set<string>();
-    lowerWebCommonAttrs(rawProps, props, ctx, consumed);
+    lowerWebCommonAttrs(rawProps, props, ctx, consumed, new Set(["onClick", "onPress"]));
 
     if (rawProps.href === undefined) {
       throw new StaticEvalError(`<WebAnchor> requires an "href" prop.`, {
@@ -270,11 +383,8 @@ export const WebAnchor = definePrimitive<WebAnchorProps>({
         prop: "href",
       });
     }
-    if (typeof rawProps.href === "string" && rawProps.href.trim().length === 0) {
-      throw new StaticEvalError(`<WebAnchor href={...}> must be a non-empty string.`, {
-        tag: "WebAnchor",
-        prop: "href",
-      });
+    if (typeof rawProps.href === "string") {
+      assertSafeWebHref(rawProps.href, "WebAnchor", "href");
     }
     props.href = ctx.lowerValue("href", rawProps.href);
     consumed.add("href");

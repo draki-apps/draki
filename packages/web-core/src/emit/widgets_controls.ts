@@ -1,11 +1,16 @@
+import { extname } from "node:path";
 import {
   StaticEvalError,
+  resolveRegisteredImage,
+  toSnakeCase,
   type IrNode,
   type IrValue,
 } from "@draki/core";
+import { assertSafeWebHref } from "../primitives.ts";
 import { applyWebStyles } from "../style_emit.ts";
 import { emitAppMessageExpr, emitWebValueCallback } from "./actions.ts";
 import {
+  internImageDataUri,
   internSvg,
   type EmitViewContext,
   type NodeEmitter,
@@ -255,17 +260,21 @@ export function emitTable(
     const innerCtx: EmitViewContext = {
       ...ctx,
       loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
+      loopItemOwned: false,
+      loopItemLocalBorrow: false,
     };
     const cellExprs = spec.columns.map((col) =>
       col.cell ? emitNode(col.cell, innerCtx) : "draki_web_core::empty()",
     );
+    const rowsRoot = toSnakeCase(spec.rows_state[0] ?? "");
     const rowsSource =
-      spec.rows_state.length === 1 &&
-      ctx.autoMessages?.decls.some((d) => d.id === spec.rows_state![0])
+      spec.rows_state_source ??
+      (spec.rows_state.length === 1 &&
+      ctx.autoMessages?.decls.some((d) => toSnakeCase(d.id) === rowsRoot)
         ? "ui"
         : ctx.dataReceiver
           ? "data"
-          : undefined;
+          : undefined);
     const iter = `${statePathExpr(spec.rows_state, ctx, rowsSource)}.iter()`;
     rowsExpr = `{ let mut __rows: Vec<Vec<draki_web_core::WebNode<AppMessage>>> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, row) in (${iter}).enumerate() { __rows.push(vec![${cellExprs.join(", ")}]); } __rows }`;
   } else {
@@ -362,6 +371,58 @@ export function emitQrCode(node: IrNode, ctx: EmitViewContext): string {
   return applyWebStyles(`draki_web_core::qr_code(${payload})`, node, ctx);
 }
 
+const SAFE_IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+};
+
+const SAFE_DATA_IMAGE_URI_RE = /^data:image\/(png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i;
+
+function resolveSafeImageMime(fileName: string): string {
+  const ext = extname(fileName).toLowerCase();
+  const mime = SAFE_IMAGE_MIME_BY_EXT[ext];
+  if (!mime) {
+    throw new StaticEvalError(
+      `<Image> local asset "${fileName}" has unsupported or disallowed image MIME extension "${ext || "(none)"}"; only PNG, JPEG, GIF, WebP, and AVIF are supported for embedded Web <Image> (use <Svg> for SVG graphics).`,
+      { tag: "Image", prop: "src" },
+    );
+  }
+  return mime;
+}
+
+function assertSafeStaticImageSrc(rawSrc: string): string {
+  const normalized = rawSrc.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+  if (normalized.length === 0) {
+    throw new StaticEvalError(`<Image src={...}> must be a non-empty URL.`, {
+      tag: "Image",
+      prop: "src",
+    });
+  }
+  if (/^data:/i.test(normalized)) {
+    const commaIdx = normalized.indexOf(",");
+    if (commaIdx < 0) {
+      throw new StaticEvalError(
+        `<Image src={...}> data URI must use an allowed raster MIME type (image/png, image/jpeg, image/gif, image/webp, or image/avif) with base64 encoding.`,
+        { tag: "Image", prop: "src" },
+      );
+    }
+    const compacted = `${normalized.slice(0, commaIdx + 1)}${normalized.slice(commaIdx + 1).replace(/\s+/g, "")}`;
+    if (!SAFE_DATA_IMAGE_URI_RE.test(compacted)) {
+      throw new StaticEvalError(
+        `<Image src={...}> data URI must use an allowed raster MIME type (image/png, image/jpeg, image/gif, image/webp, or image/avif) with base64 encoding.`,
+        { tag: "Image", prop: "src" },
+      );
+    }
+    return compacted;
+  }
+  assertSafeWebHref(rawSrc, "Image", "src");
+  return rawSrc;
+}
+
 export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   const src = node.props.src;
   const handle = node.props.handle;
@@ -369,10 +430,19 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   let altExpr = `""`;
 
   if (src?.kind === "image_asset") {
-    srcExpr = escapeRustString(`images/${src.file_name}`);
+    const mime = resolveSafeImageMime(src.file_name);
+    const asset = resolveRegisteredImage(src.file_name);
+    if (asset) {
+      const b64 = Buffer.from(asset.bytes).toString("base64");
+      const dataUri = `data:${mime};base64,${b64}`;
+      srcExpr = internImageDataUri(dataUri, ctx);
+    } else {
+      srcExpr = escapeRustString(`images/${src.file_name}`);
+    }
     altExpr = escapeRustString(src.file_name);
   } else if (src?.kind === "string") {
-    srcExpr = escapeRustString(src.value);
+    const safeSrc = assertSafeStaticImageSrc(src.value);
+    srcExpr = escapeRustString(safeSrc);
   } else if (handle?.kind === "state") {
     srcExpr = emitOwnedStringExpr(handle, ctx);
   } else {

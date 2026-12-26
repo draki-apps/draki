@@ -211,8 +211,21 @@ fn resolve_bundle_execution_with_target_dir(
         .unwrap_or_else(|| "draki-app".to_string());
 
     let mut bundle_config = config.bundle.clone().unwrap_or_default();
-    if config.engine == Engine::Web && bundle_config.wasm.mount_id.is_none() {
-        bundle_config.wasm.mount_id = Some("draki-app".to_string());
+    if config.engine == Engine::Web {
+        bundle_config.wasm.mount_id = config
+            .web
+            .as_ref()
+            .and_then(extract_web_mount_id)
+            .or_else(|| {
+                bundle_config
+                    .wasm
+                    .mount_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| is_safe_html_id(id))
+                    .map(ToString::to_string)
+            })
+            .or_else(|| Some("draki-app".to_string()));
     }
     if bundle_config.version.is_none() {
         bundle_config.version = cargo_meta.version;
@@ -287,6 +300,29 @@ fn resolve_bundle_execution_with_target_dir(
         plugin_metadata,
         plan,
     })
+}
+
+fn is_safe_html_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn extract_web_mount_id(web: &crate::config::WebJsonConfig) -> Option<String> {
+    if let Some(selector) = web.mount_selector.as_deref().map(str::trim)
+        && let Some(id) = selector.strip_prefix('#')
+        && is_safe_html_id(id)
+    {
+        return Some(id.to_string());
+    }
+    web.mount_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_html_id(s))
+        .map(ToString::to_string)
 }
 
 fn execute_bundle_build_step(
@@ -723,6 +759,123 @@ mod tests {
         assert_eq!(plan.plan.target_triple, "wasm32-unknown-unknown");
         assert_eq!(plan.plan.formats, vec![BundleFormat::Wasm]);
         assert_eq!(plan.bundle_config.wasm.mount_id.as_deref(), Some("draki-app"));
+        let build_cmd = plan
+            .plan
+            .build_command
+            .as_ref()
+            .expect("web bundle should plan cargo build");
+        assert!(
+            build_cmd.args.contains(&"--lib".to_string()),
+            "web WASM build must pass --lib so cdylib is not overwritten by bin: {:?}",
+            build_cmd.args
+        );
+        assert!(
+            !build_cmd.args.contains(&"--bin".to_string()),
+            "web WASM build must not pass --bin: {:?}",
+            build_cmd.args
+        );
+
+        // `web.mountId` and `web.mountSelector` fall back into `bundle.wasm.mount_id`
+        fs::write(
+            project.join("draki.json"),
+            r#"{"engine": "web", "web": {"mountId": "custom-web-id"}}"#,
+        )
+        .unwrap();
+        let web_id_plan = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: None,
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: Some(out_dir.clone()),
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("web.mountId should resolve into bundle.wasm.mount_id");
+        assert_eq!(
+            web_id_plan.bundle_config.wasm.mount_id.as_deref(),
+            Some("custom-web-id")
+        );
+
+        fs::write(
+            project.join("draki.json"),
+            r##"{"engine": "web", "web": {"mountSelector": "#selector-root", "mountId": "ignored-id"}, "bundle": {"wasm": {"mountId": "lower-precedence-id"}}}"##,
+        )
+        .unwrap();
+        let selector_plan = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: None,
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: Some(out_dir.clone()),
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("web.mountSelector (#id) should override web.mountId and bundle.wasm.mountId");
+        assert_eq!(
+            selector_plan.bundle_config.wasm.mount_id.as_deref(),
+            Some("selector-root")
+        );
+
+        // Invalid web.mountSelector / web.mountId fall back to valid bundle.wasm.mountId,
+        // and all-invalid IDs fall back safely to `"draki-app"`.
+        fs::write(
+            project.join("draki.json"),
+            r##"{"engine": "web", "web": {"mountSelector": "#123-bad", "mountId": "app/bad"}, "bundle": {"wasm": {"mountId": "bundle-fallback"}}}"##,
+        )
+        .unwrap();
+        let fallback_plan = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: None,
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: Some(out_dir.clone()),
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("invalid web mount ids should fall back to valid bundle.wasm.mountId");
+        assert_eq!(
+            fallback_plan.bundle_config.wasm.mount_id.as_deref(),
+            Some("bundle-fallback")
+        );
+
+        fs::write(
+            project.join("draki.json"),
+            r##"{"engine": "web", "web": {"mountSelector": ".non-id"}, "bundle": {"wasm": {"mountId": "123-invalid"}}}"##,
+        )
+        .unwrap();
+        let default_fallback_plan = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: None,
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: Some(out_dir.clone()),
+            binary: None,
+            skip_codegen: true,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("all-invalid mount ids should fall back to draki-app");
+        assert_eq!(
+            default_fallback_plan.bundle_config.wasm.mount_id.as_deref(),
+            Some("draki-app")
+        );
+
+        // Restore minimal web draki.json for desktop rejection check
+        fs::write(project.join("draki.json"), r#"{"engine": "web"}"#).unwrap();
 
         let bad_target = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),

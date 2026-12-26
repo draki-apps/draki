@@ -1,4 +1,5 @@
 import { StaticEvalError, type IrNode, type IrValue } from "@draki/core";
+import { assertSafeWebHref, assertSafeWebHtmlTag } from "../primitives.ts";
 import { applyWebStyles } from "../style_emit.ts";
 import { emitAppMessageExpr, emitWebValueCallback, isUnitActionValue } from "./actions.ts";
 import type { EmitViewContext, NodeEmitter } from "./context.ts";
@@ -100,7 +101,8 @@ export function emitWebHtml(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const htmlTag = readString(node.props, "html_tag", "WebHtml") ?? "div";
+  const rawHtmlTag = readString(node.props, "html_tag", "WebHtml") ?? "div";
+  const htmlTag = assertSafeWebHtmlTag(rawHtmlTag);
   const childrenVec = emitWebChildrenOrTextVec(node, ctx, emitNode);
   let base = `draki_web_core::web_html(${escapeRustString(htmlTag)}, ${childrenVec})`;
   if (node.props.on_press) {
@@ -139,6 +141,9 @@ export function emitWebAnchor(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
+  if (node.props.href?.kind === "string") {
+    assertSafeWebHref(node.props.href.value, "WebAnchor", "href");
+  }
   const hrefExpr = emitOwnedStringExpr(node.props.href, ctx, `"#"`);
   const childrenVec = emitWebChildrenOrTextVec(node, ctx, emitNode);
   let base = `draki_web_core::web_anchor(${hrefExpr}, ${childrenVec})`;

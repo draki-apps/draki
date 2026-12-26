@@ -21,6 +21,16 @@ import { renderIrToXml } from "./xml.ts";
 
 type ThemeMode = "light" | "dark" | "system";
 
+const SAFE_MOUNT_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+export interface DrakiWebJsonConfig {
+  mountSelector?: string;
+  mountId?: string;
+  useHashRouting?: boolean;
+  syncBrowserHistory?: boolean;
+  syncSystemTheme?: boolean;
+}
+
 export interface ResolvedDrakiJson {
   engine: DrakiEngine;
   enginePackage?: string;
@@ -31,6 +41,8 @@ export interface ResolvedDrakiJson {
   format: boolean;
   devtools: boolean;
   window?: DrakiWindowConfig;
+  web?: DrakiWebJsonConfig;
+  mountSelector?: string;
   plugins?: string[];
   mdx?: DrakiMdxConfig;
   css?: string;
@@ -44,6 +56,10 @@ export interface EngineTargetOptions {
   format: boolean;
   devtools: boolean;
   window?: DrakiWindowConfig;
+  mountSelector?: string;
+  useHashRouting?: boolean;
+  syncBrowserHistory?: boolean;
+  syncSystemTheme?: boolean;
   plugins?: string[];
   mdx?: DrakiMdxConfig;
   css?: string;
@@ -124,6 +140,65 @@ function parseWindowConfig(raw: unknown, absConfig: string): DrakiWindowConfig |
   return out;
 }
 
+function validateMountId(value: unknown, absConfig: string, fieldPath: string): string {
+  if (typeof value !== "string" || !SAFE_MOUNT_ID_RE.test(value)) {
+    throw new StaticEvalError(
+      `Config "${absConfig}" has invalid "${fieldPath}"; expected a valid HTML id matching /^[A-Za-z_][A-Za-z0-9_-]*$/.`,
+    );
+  }
+  return value;
+}
+
+function parseBundleWasmMountId(rawBundle: unknown, absConfig: string): string | undefined {
+  if (rawBundle === undefined) return undefined;
+  if (!rawBundle || typeof rawBundle !== "object" || Array.isArray(rawBundle)) {
+    return undefined;
+  }
+  const wasm = (rawBundle as Record<string, unknown>).wasm;
+  if (wasm === undefined || !wasm || typeof wasm !== "object" || Array.isArray(wasm)) {
+    return undefined;
+  }
+  const mountId = (wasm as Record<string, unknown>).mountId;
+  if (mountId === undefined) return undefined;
+  return validateMountId(mountId, absConfig, "bundle.wasm.mountId");
+}
+
+function parseWebConfig(raw: unknown, absConfig: string): DrakiWebJsonConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new StaticEvalError(`Config "${absConfig}" has invalid "web"; expected object.`);
+  }
+  const w = raw as Record<string, unknown>;
+  const out: DrakiWebJsonConfig = {};
+
+  if (w.mountSelector !== undefined) {
+    if (typeof w.mountSelector !== "string" || w.mountSelector.trim().length === 0) {
+      throw new StaticEvalError(
+        `Config "${absConfig}" has invalid "web.mountSelector"; expected non-empty string.`,
+      );
+    }
+    out.mountSelector = w.mountSelector.trim();
+  }
+
+  if (w.mountId !== undefined) {
+    out.mountId = validateMountId(w.mountId, absConfig, "web.mountId");
+  }
+
+  for (const key of ["useHashRouting", "syncBrowserHistory", "syncSystemTheme"] as const) {
+    const val = w[key];
+    if (val !== undefined) {
+      if (typeof val !== "boolean") {
+        throw new StaticEvalError(
+          `Config "${absConfig}" has invalid "web.${key}"; expected boolean.`,
+        );
+      }
+      out[key] = val;
+    }
+  }
+
+  return out;
+}
+
 export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJson> {
   let raw: string;
   try {
@@ -187,6 +262,12 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
   }
 
   const window = parseWindowConfig(obj.window, absConfig);
+  const web = parseWebConfig(obj.web, absConfig);
+  const bundleWasmMountId = parseBundleWasmMountId(obj.bundle, absConfig);
+  const mountSelector =
+    web?.mountSelector ??
+    (web?.mountId ? `#${web.mountId}` : undefined) ??
+    (bundleWasmMountId ? `#${bundleWasmMountId}` : undefined);
   const plugins = Array.isArray(obj.plugins)
     ? obj.plugins.filter((p): p is string => typeof p === "string")
     : undefined;
@@ -210,6 +291,8 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
     format,
     devtools,
     ...(window ? { window } : {}),
+    ...(web ? { web } : {}),
+    ...(mountSelector ? { mountSelector } : {}),
     ...(plugins ? { plugins } : {}),
     ...(mdx ? { mdx } : {}),
     ...(css ? { css } : {}),
@@ -325,6 +408,20 @@ async function loadJsonConfig(
     format: jsonCfg.format,
     devtools,
     ...(jsonCfg.window ? { window: jsonCfg.window } : {}),
+    ...(jsonCfg.engine === "web"
+      ? {
+          ...(jsonCfg.mountSelector ? { mountSelector: jsonCfg.mountSelector } : {}),
+          ...(jsonCfg.web?.useHashRouting !== undefined
+            ? { useHashRouting: jsonCfg.web.useHashRouting }
+            : {}),
+          ...(jsonCfg.web?.syncBrowserHistory !== undefined
+            ? { syncBrowserHistory: jsonCfg.web.syncBrowserHistory }
+            : {}),
+          ...(jsonCfg.web?.syncSystemTheme !== undefined
+            ? { syncSystemTheme: jsonCfg.web.syncSystemTheme }
+            : {}),
+        }
+      : {}),
   });
 
   return {

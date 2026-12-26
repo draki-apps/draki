@@ -195,6 +195,22 @@ pub struct WindowConfig {
     pub blurred_background: Option<bool>,
 }
 
+/// Optional declarative Web engine configuration in `draki.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebJsonConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_hash_routing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_browser_history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_system_theme: Option<bool>,
+}
+
 /// Declarative `draki.json` project configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -216,6 +232,8 @@ pub struct DrakiConfig {
     pub devtools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebJsonConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,6 +275,7 @@ impl DrakiConfig {
             format: default_format(),
             devtools: false,
             window: None,
+            web: None,
             plugins: Vec::new(),
             mdx: None,
             css: None,

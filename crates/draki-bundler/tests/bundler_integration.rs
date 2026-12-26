@@ -187,6 +187,7 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         target_platform: TargetPlatform::Windows,
         requested_runner: BuildRunner::Auto,
         release: true,
+        build_lib: false,
     });
     assert_eq!(xwin_spec.program, "cargo");
     assert_eq!(
@@ -214,6 +215,7 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         target_platform: TargetPlatform::Wasm,
         requested_runner: BuildRunner::Auto,
         release: true,
+        build_lib: false,
     });
     assert_eq!(wasm_spec.program, "cargo");
     assert_eq!(
@@ -223,6 +225,55 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
     assert_eq!(
         wasm_spec.expected_binary_path,
         Path::new("/work/target/wasm32-unknown-unknown/release/my_app.wasm")
+    );
+
+    let web_lib_spec = plan_build_command(&BuildPlanInput {
+        target_dir: Path::new("/work/target"),
+        binary_name: "webapp",
+        host_triple: "aarch64-apple-darwin",
+        target_triple: "wasm32-unknown-unknown",
+        target_platform: TargetPlatform::Wasm,
+        requested_runner: BuildRunner::Auto,
+        release: true,
+        build_lib: true,
+    });
+    assert_eq!(
+        web_lib_spec.args,
+        vec![
+            "build",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--lib"
+        ]
+    );
+
+    // plan_bundle passes --lib (never --bin) for EngineKind::Web WASM builds
+    let web_plan = plan_bundle(&BundlePlanRequest {
+        engine: EngineKind::Web,
+        target_dir: PathBuf::from("/work/target"),
+        binary_name: "webapp".to_string(),
+        host_triple: "aarch64-apple-darwin".to_string(),
+        target: None,
+        requested_formats: None,
+        configured_formats: Vec::new(),
+        runner: BuildRunner::Auto,
+        out_dir: None,
+        explicit_binary: None,
+        release: true,
+        emit_updater_manifest: false,
+    })
+    .expect("web wasm bundle plan should succeed");
+    let web_cmd = web_plan.build_command.expect("web build command present");
+    assert_eq!(
+        web_cmd.args,
+        vec![
+            "build",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--lib"
+        ]
     );
 
     // resolve_built_binary_path falls back to hyphenated `<binary_name>.wasm` for WASM bins.
@@ -239,6 +290,7 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         target_platform: TargetPlatform::Wasm,
         requested_runner: BuildRunner::Auto,
         release: true,
+        build_lib: false,
     });
     assert_eq!(resolve_built_binary_path(&spec_in_tmp, "my-app"), hyphen_wasm);
     let underscore_wasm = wasm_rel_dir.join("my_app.wasm");
@@ -1618,7 +1670,64 @@ fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
     let unsafe_out = bundle_project(&unsafe_opts).expect("unsafe mount_id should fall back cleanly");
     let unsafe_html = fs::read_to_string(unsafe_out.artifacts[0].path.join("index.html")).unwrap();
     assert!(!unsafe_html.contains("body{display:none"));
-    assert!(unsafe_html.contains("<canvas id=\"draki-canvas\"></canvas>"));
+    assert!(unsafe_html.contains("<div id=\"draki-app\"></div>"));
+    assert!(!unsafe_html.contains("<canvas"));
+}
+
+#[cfg(unix)]
+#[test]
+fn wasm_bundle_sanitizes_unsafe_binary_stem_in_index_html_script_tag() {
+    let tmp = TempDir::new().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let out_dir = tmp.path().join("out");
+    let mock_tools = tmp.path().join("tools");
+    fs::create_dir_all(&project_dir).unwrap();
+    create_mock_wasm_bindgen(&mock_tools);
+
+    let unsafe_wasm = create_dummy_binary(
+        &project_dir,
+        "app';alert(1) <x>.wasm",
+        b"\0asm\x01\x00\x00\x00",
+    );
+
+    let opts = BundleOptions {
+        project_dir,
+        binary_path: unsafe_wasm,
+        binary_name: "app';alert(1) <x>".to_string(),
+        out_dir,
+        target_triple: "wasm32-unknown-unknown".to_string(),
+        target_platform: TargetPlatform::Wasm,
+        formats: vec![BundleFormat::Wasm],
+        config: BundleConfig {
+            wasm: WasmBundleConfig {
+                mount_id: Some("draki-app".to_string()),
+                optimize: false,
+                ..WasmBundleConfig::default()
+            },
+            ..BundleConfig::default()
+        },
+        plugin_metadata: PluginBundleMetadata::default(),
+        no_sign: true,
+        emit_updater_manifest: false,
+        tool_search_paths: Some(vec![mock_tools]),
+    };
+
+    let out = bundle_project(&opts).expect("unsafe binary stem should sanitize cleanly");
+    let wasm_dir = &out.artifacts[0].path;
+    assert!(wasm_dir.join("app__alert_1___x_.js").is_file());
+    assert!(wasm_dir.join("app__alert_1___x__bg.wasm").is_file());
+    let index_html = fs::read_to_string(wasm_dir.join("index.html")).unwrap();
+    let script_start = index_html
+        .find("<script type=\"module\">")
+        .expect("module script tag present");
+    let script_end = index_html[script_start..]
+        .find("</script>")
+        .expect("closing script tag present");
+    let script_block = &index_html[script_start..script_start + script_end];
+    assert!(script_block.contains("import init from './app__alert_1___x_.js';"));
+    assert!(!script_block.contains("alert(1)"));
+    assert!(!script_block.contains("<x>"));
+    assert!(index_html.contains("<title>app&#39;;alert(1) &lt;x&gt;</title>"));
 }
 
 #[cfg(unix)]

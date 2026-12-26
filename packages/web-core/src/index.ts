@@ -9,7 +9,6 @@ import {
 import {
   ViewIdCounter,
   collectReferencedFontAssets,
-  collectReferencedImageAssets,
   emitWebNode,
 } from "./emit.ts";
 import { formatRustCode } from "./format.ts";
@@ -57,6 +56,7 @@ export function web(options: WebTargetOptions = {}): DrakiTarget {
         syncBrowserHistory: options.syncBrowserHistory,
         syncSystemTheme: options.syncSystemTheme,
         devtools,
+        projectDir: options.projectDir ?? ctx.projectDir,
       });
       const content = shouldFormat ? formatRustCode(raw) : raw;
 
@@ -65,12 +65,8 @@ export function web(options: WebTargetOptions = {}): DrakiTarget {
         path: join(absOutDir, "fonts", asset.fileName),
         content: asset.bytes,
       }));
-      const imageFiles: GeneratedFile[] = collectReferencedImageAssets(allRoots).map((asset) => ({
-        path: join(absOutDir, "images", asset.fileName),
-        content: asset.bytes,
-      }));
 
-      return [{ path: join(absOutDir, fileName), content }, ...fontFiles, ...imageFiles];
+      return [{ path: join(absOutDir, fileName), content }, ...fontFiles];
     },
   };
 }

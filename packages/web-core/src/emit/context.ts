@@ -8,6 +8,7 @@ import {
 } from "@draki/core";
 import type { AutoMessageCollector } from "../state_emit.ts";
 import type { ViewHoistPool } from "./hoist.ts";
+import { assertIdent, escapeRustString } from "./primitives.ts";
 
 export type ViewMode =
   | {
@@ -45,6 +46,7 @@ export interface EmitViewContext {
   batchMsgCtor?: string;
   mode: ViewMode;
   svgPool?: Map<string, string>;
+  imagePool?: Map<string, string>;
   motionCurves?: Map<string, string>;
   motionTracks?: Map<string, string>;
   hoistPool?: ViewHoistPool;
@@ -67,14 +69,16 @@ export function allocWidgetIdExpr(
   const base = explicitId ?? (ctx.idCounter ? ctx.idCounter.next(prefix) : `draki_${prefix}`);
   const indices = ctx.loopIndexVars ?? [];
   if (indices.length === 0) {
-    return JSON.stringify(base);
+    return escapeRustString(base);
   }
-  const fmt = `${base}_${indices.map(() => "{}").join("_")}`;
-  return `format!(${JSON.stringify(fmt)}, ${indices.join(", ")})`;
+  const safeBase = base.replace(/\{/g, "{{").replace(/\}/g, "}}");
+  const fmt = `${safeBase}_${indices.map(() => "{}").join("_")}`;
+  const safeIndices = indices.map((v) => assertIdent(v, "loop index"));
+  return `format!(${escapeRustString(fmt)}, ${safeIndices.join(", ")})`;
 }
 
 export function internSvg(xml: string, ctx: EmitViewContext): string {
-  if (!ctx.svgPool) return JSON.stringify(xml);
+  if (!ctx.svgPool) return escapeRustString(xml);
   const existing = ctx.svgPool.get(xml);
   if (existing) return existing;
   const name = `SVG_ICON_${ctx.svgPool.size}`;
@@ -82,10 +86,27 @@ export function internSvg(xml: string, ctx: EmitViewContext): string {
   return name;
 }
 
+export function internImageDataUri(dataUri: string, ctx: EmitViewContext): string {
+  if (!ctx.imagePool) return escapeRustString(dataUri);
+  const existing = ctx.imagePool.get(dataUri);
+  if (existing) return existing;
+  const name = `IMAGE_DATA_${ctx.imagePool.size}`;
+  ctx.imagePool.set(dataUri, name);
+  return name;
+}
+
 export function emitSvgPoolConstants(svgPool: Map<string, string>): string[] {
   const lines: string[] = [];
   for (const [xml, constName] of svgPool.entries()) {
-    lines.push(`const ${constName}: &str = ${JSON.stringify(xml)};`);
+    lines.push(`const ${constName}: &str = ${escapeRustString(xml)};`);
+  }
+  return lines;
+}
+
+export function emitImagePoolConstants(imagePool: Map<string, string>): string[] {
+  const lines: string[] = [];
+  for (const [dataUri, constName] of imagePool.entries()) {
+    lines.push(`const ${constName}: &str = ${escapeRustString(dataUri)};`);
   }
   return lines;
 }

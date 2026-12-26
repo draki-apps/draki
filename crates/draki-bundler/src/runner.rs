@@ -152,6 +152,7 @@ pub struct BuildPlanInput<'a> {
     pub target_platform: TargetPlatform,
     pub requested_runner: BuildRunner,
     pub release: bool,
+    pub build_lib: bool,
 }
 
 /// Plans the exact compilation command and expected output binary path without executing anything.
@@ -183,7 +184,9 @@ pub fn plan_build_command(input: &BuildPlanInput<'_>) -> BuildCommandSpec {
         args.push(input.target_triple.to_string());
     }
 
-    if input.target_platform != TargetPlatform::Wasm && !input.binary_name.is_empty() {
+    if input.build_lib {
+        args.push("--lib".to_string());
+    } else if input.target_platform != TargetPlatform::Wasm && !input.binary_name.is_empty() {
         args.push("--bin".to_string());
         args.push(input.binary_name.to_string());
     }

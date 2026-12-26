@@ -232,15 +232,13 @@ fn render_index_html(options: &BundleOptions, module_stem: &str) -> String {
             .as_deref()
             .unwrap_or("#0a0a0a"),
     );
-    let boot_script = format!("import init from './{module_stem}.js';\n      await init();");
+    let safe_module_stem = sanitize_module_stem(module_stem);
+    let boot_script = format!("import init from './{safe_module_stem}.js';\n      await init();");
 
-    if let Some(raw_mount_id) = options
-        .config
-        .wasm
-        .mount_id
-        .as_deref()
-        .filter(|id| is_safe_canvas_id(id))
-    {
+    if let Some(configured_mount_id) = options.config.wasm.mount_id.as_deref() {
+        let raw_mount_id = Some(configured_mount_id)
+            .filter(|id| is_safe_canvas_id(id))
+            .unwrap_or("draki-app");
         let mount_id = html_escape(raw_mount_id);
         return format!(
             "<!doctype html>\n\
@@ -436,6 +434,16 @@ mod tests {
         assert_eq!(sanitize_module_stem(""), "draki_app");
         assert_eq!(sanitize_module_stem("---"), "draki_app");
         assert_eq!(sanitize_module_stem("a'b;alert(1)"), "a_b_alert_1_");
+    }
+
+    #[test]
+    fn render_index_html_sanitizes_unsafe_module_stem_for_script_safety() {
+        let tmp = TempDir::new().expect("temp dir");
+        let opts = wasm_options(&tmp, tmp.path().join("demo.wasm"), Some(Vec::new()));
+        let html = render_index_html(&opts, "evil';alert(1)</script><script>\\x");
+        assert!(html.contains("import init from './evil__alert_1___script__script__x.js';"));
+        assert!(!html.contains("alert(1)"));
+        assert!(!html.contains("</script><script>"));
     }
 
     #[cfg(unix)]

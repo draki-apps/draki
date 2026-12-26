@@ -3,11 +3,12 @@ import {
   matchHrefToRoute,
   parseHrefUrl,
   type IrChild,
+  type IrExpr,
   type IrNode,
   type IrValue,
   type PrimitiveTag,
 } from "@draki/core";
-import { COPY_RETURN_OPS, STRING_RETURN_OPS } from "../ops_emit.ts";
+import { STRING_RETURN_OPS } from "../ops_emit.ts";
 import type { EmitViewContext } from "./context.ts";
 import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
 import {
@@ -126,7 +127,9 @@ export function emitBoolExpr(
   if (val.kind === "state") {
     return emitIrBoolExpr({ kind: "state", path: val.path, source: val.source }, ctx);
   }
-  if (val.kind === "loop_item") return loopItemExpr(val.var_name, val.path);
+  if (val.kind === "loop_item") {
+    return emitIrBoolExpr({ kind: "loop_item", var_name: val.var_name, path: val.path }, ctx);
+  }
   if (val.kind === "boolean") return String(val.value);
 
   switch (val.kind) {
@@ -240,39 +243,35 @@ export function emitAttrValueExpr(val: IrValue, ctx: EmitViewContext): string {
     case "theme_is_dark":
     case "theme_is_light":
     case "theme_is_system":
-      return `(${emitBoolExpr(val, ctx, "attr")}).to_string()`;
-    case "state": {
-      const code = statePathExpr(val.path, ctx, val.source);
-      const decl =
-        val.source !== "data" && val.path.length === 1 && ctx.autoMessages
-          ? ctx.autoMessages.decls.find((d) => d.id === val.path[0])
-          : undefined;
-      if (
-        decl?.kind === "bool" ||
-        decl?.kind === "int" ||
-        decl?.kind === "float" ||
-        decl?.kind === "pane_grid"
-      ) {
-        return `${code}.to_string()`;
-      }
-      return `AsRef::<str>::as_ref(&${code})`;
-    }
+      return `format!("{}", ${emitBoolExpr(val, ctx, "attr")})`;
+    case "state":
+      return `${statePathExpr(val.path, ctx, val.source)}.to_string()`;
     case "loop_item":
-      return `AsRef::<str>::as_ref(&${loopItemExpr(val.var_name, val.path)})`;
+      return `${loopItemExpr(val.var_name, val.path)}.to_string()`;
     case "expr": {
+      if (val.expr.kind === "literal_string") {
+        return escapeRustString(val.expr.value);
+      }
       const code = emitIrExpr(val.expr, ctx);
       if (
-        val.expr.kind === "literal_bool" ||
-        val.expr.kind === "literal_number" ||
-        (val.expr.kind === "op_call" && COPY_RETURN_OPS.has(val.expr.op))
+        val.expr.kind === "op_call" &&
+        STRING_RETURN_OPS.has(val.expr.op) &&
+        !ctx.hoistPool?.isHoistedIdent(code)
       ) {
-        return `(${code}).to_string()`;
+        return code;
       }
-      return `AsRef::<str>::as_ref(&${code})`;
+      return `format!("{}", ${code})`;
     }
     default:
       throw new StaticEvalError(`Unsupported DOM attribute binding kind "${val.kind}".`);
   }
+}
+
+function isBorrowedScalarExpr(expr: IrExpr, ctx: EmitViewContext): boolean {
+  return (
+    (expr.kind === "op_var" && (!expr.path || expr.path.length === 0)) ||
+    (expr.kind === "loop_item" && !ctx.loopItemOwned && expr.path.length === 0)
+  );
 }
 
 export function emitFloatValueExpr(
@@ -283,7 +282,13 @@ export function emitFloatValueExpr(
   if (!val) return fallback;
   if (val.kind === "number") return formatFloat(val.value);
   if (val.kind === "state") return `(${statePathExpr(val.path, ctx, val.source)}) as f32`;
-  if (val.kind === "loop_item") return `(${loopItemExpr(val.var_name, val.path)}) as f32`;
-  if (val.kind === "expr") return `(${emitIrExpr(val.expr, ctx)}) as f32`;
+  if (val.kind === "loop_item") {
+    const code = loopItemExpr(val.var_name, val.path);
+    return !ctx.loopItemOwned && val.path.length === 0 ? `(*${code}) as f32` : `(${code}) as f32`;
+  }
+  if (val.kind === "expr") {
+    const code = emitIrExpr(val.expr, ctx);
+    return isBorrowedScalarExpr(val.expr, ctx) ? `(*${code}) as f32` : `(${code}) as f32`;
+  }
   throw new StaticEvalError(`Expected numeric value or state binding, got "${val.kind}".`);
 }

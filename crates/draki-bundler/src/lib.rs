@@ -162,6 +162,7 @@ pub fn plan_bundle(req: &BundlePlanRequest) -> Result<BundlePlan> {
             target_platform,
             requested_runner: req.runner,
             release: req.release,
+            build_lib: req.engine == EngineKind::Web && target_platform == TargetPlatform::Wasm,
         });
         let expected_bin = cmd.expected_binary_path.clone();
         (Some(cmd), expected_bin)

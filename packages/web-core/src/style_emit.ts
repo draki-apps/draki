@@ -348,6 +348,10 @@ export function emitDomAttrChains(node: IrNode, ctx: EmitViewContext): string[] 
   const chains: string[] = [];
   const props = node.props;
 
+  if (ctx.devtools && node.debug?.id) {
+    chains.push(`.data("draki-node-id", ${escapeRustString(node.debug.id)})`);
+  }
+
   if (props.id) {
     chains.push(`.id(${emitAttrValueExpr(props.id, ctx)})`);
   }
