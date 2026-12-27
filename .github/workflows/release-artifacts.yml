@@ -31,7 +31,7 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
             archive_ext: tar.gz
           - os: windows-latest
@@ -39,7 +39,7 @@ jobs:
             archive_ext: zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -82,7 +82,7 @@ jobs:
           fi
           ls -la dist/cli
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: draki-cli-${{ matrix.target }}
           path: dist/cli/*
@@ -105,7 +105,7 @@ jobs:
           - os: ubuntu-24.04
             platform: linux-x86_64
             bundles: deb,rpm,appimage
-          - os: macos-15
+          - os: macos-latest
             platform: macos-aarch64
             bundles: app,dmg
           - os: windows-latest
@@ -113,11 +113,11 @@ jobs:
             bundles: zip,nsis
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -209,7 +209,7 @@ jobs:
           fi
           ls -la "$UPLOAD_DIR"
       - name: Upload markdown-editor bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: markdown-editor-${{ matrix.platform }}
           path: dist/upload-${{ matrix.platform }}/*
