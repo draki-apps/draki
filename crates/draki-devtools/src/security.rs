@@ -436,6 +436,8 @@ pub fn resolve_safe_export_path(
 
     let raw_str = validate_path_syntax(raw, true)?;
     let requested = Path::new(raw_str);
+    let clean_requested = strip_windows_verbatim_prefix(requested);
+    let clean_canonical_base = strip_windows_verbatim_prefix(&canonical_base);
 
     // Perform strict lexical containment BEFORE any filesystem metadata/canonicalize call so
     // out-of-root paths (including Windows UNC shares or non-existent host paths) never issue I/O.
@@ -443,6 +445,7 @@ pub fn resolve_safe_export_path(
         requested
             .strip_prefix(&canonical_base)
             .or_else(|_| requested.strip_prefix(&normalized_allowed))
+            .or_else(|_| clean_requested.strip_prefix(&clean_canonical_base))
             .map_err(|_| "export path resolves outside allowed export directory".to_string())?
     } else {
         if requested
@@ -753,6 +756,27 @@ fn check_missing_ancestor_symlinks(parent: &Path) -> Result<(), String> {
             }
         }
     }
+}
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\X:\...` or `\\?\UNC\...`) so external
+/// tools such as `ffmpeg.exe` and non-verbatim lexical containment checks behave consistently.
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &raw[8..]));
+    }
+    if let Some(drive_rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = drive_rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(drive_rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]

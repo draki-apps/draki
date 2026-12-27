@@ -535,6 +535,7 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
     });
 
     const installShim = (script: string, mode = 0o755) => {
+      rmSync(shimPath, { force: true });
       writeFileSync(shimPath, script, "utf8");
       chmodSync(shimPath, mode);
     };

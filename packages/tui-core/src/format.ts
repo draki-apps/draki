@@ -24,10 +24,12 @@ export function formatRustCode(code: string): string {
     if (err.code === "ENOENT") {
       return code;
     }
-    process.stderr.write(
-      `[draki] rustfmt failed (${err.code ?? "error"}): ${err.message}${detail}; falling back to unformatted Rust output.\n`,
-    );
-    return code;
+    if (err.code !== "EPIPE" || res.status === null) {
+      process.stderr.write(
+        `[draki] rustfmt failed (${err.code ?? "error"}): ${err.message}${detail}; falling back to unformatted Rust output.\n`,
+      );
+      return code;
+    }
   }
 
   if (res.status === 0 && typeof res.stdout === "string" && res.stdout.length > 0) {

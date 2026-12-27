@@ -21,7 +21,9 @@ export function formatRustCode(code: string): string {
     if (err.code === "ENOENT") {
       return code;
     }
-    throw new Error(`rustfmt failed (${err.code ?? "error"}): ${err.message}`);
+    if (err.code !== "EPIPE" || res.status === null) {
+      throw new Error(`rustfmt failed (${err.code ?? "error"}): ${err.message}`);
+    }
   }
 
   if (res.status === 0 && typeof res.stdout === "string") {

@@ -612,6 +612,7 @@ describe("@draki/iced-core Iced-specific primitives", () => {
     });
 
     const installShim = (script: string, mode = 0o755) => {
+      rmSync(shimPath, { force: true });
       writeFileSync(shimPath, script, "utf8");
       chmodSync(shimPath, mode);
     };

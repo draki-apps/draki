@@ -46,7 +46,7 @@ def before_all(context) -> None:
 
     context.engine = config.ENGINE
     context.artifacts_root = config.ARTIFACTS_DIR
-    context.artifacts_root.mkdir(parents=True, exist_ok=True)
+    config.ensure_private_artifacts_dir(context.artifacts_root)
     context.executed: dict[tuple[str, str], bool] = {}
 
 

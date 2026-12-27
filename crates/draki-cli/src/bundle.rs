@@ -344,6 +344,13 @@ fn execute_bundle_build_step(
 /// Runs `draki bundle`: validates engine/target/bundle capabilities, runs optional TSX codegen
 /// and Cargo/cross/cargo-xwin build, then invokes `draki-bundler`.
 pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
+    cmd_bundle_with_tool_paths(args, None)
+}
+
+fn cmd_bundle_with_tool_paths(
+    args: &BundleCliArgs,
+    tool_search_paths: Option<Vec<PathBuf>>,
+) -> Result<()> {
     let resolved = resolve_bundle_execution(args)?;
 
     if args.dry_run {
@@ -377,7 +384,7 @@ pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
         plugin_metadata: resolved.plugin_metadata,
         no_sign: args.no_sign,
         emit_updater_manifest: resolved.plan.emit_updater_manifest,
-        tool_search_paths: None,
+        tool_search_paths,
     };
 
     let output = bundle_project(&options)?;
@@ -899,24 +906,109 @@ mod tests {
             })
         ));
 
-        cmd_bundle(&BundleCliArgs {
-            config: project.join("draki.json"),
-            target: None,
-            bundles: None,
-            runner: CliBuildRunner::Auto,
-            out_dir: Some(out_dir.clone()),
-            binary: Some(fake_wasm),
-            skip_codegen: true,
-            debug: false,
-            no_sign: true,
-            updater: false,
-            dry_run: false,
-        })
+        let mock_tools = tmp.path().join("mock-tools");
+        create_mock_wasm_bindgen(&mock_tools);
+
+        cmd_bundle_with_tool_paths(
+            &BundleCliArgs {
+                config: project.join("draki.json"),
+                target: None,
+                bundles: None,
+                runner: CliBuildRunner::Auto,
+                out_dir: Some(out_dir.clone()),
+                binary: Some(fake_wasm),
+                skip_codegen: true,
+                debug: false,
+                no_sign: true,
+                updater: false,
+                dry_run: false,
+            },
+            Some(vec![mock_tools]),
+        )
         .expect("web engine bundle with explicit wasm binary should succeed");
 
         let html = fs::read_to_string(out_dir.join("wasm/index.html")).expect("read index.html");
         assert!(html.contains("<div id=\"draki-app\"></div>"));
         assert!(!html.contains("<canvas"));
+    }
+
+    fn create_mock_wasm_bindgen(tools_dir: &Path) {
+        fs::create_dir_all(tools_dir).expect("create mock tools dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mock_bindgen = tools_dir.join("wasm-bindgen");
+            fs::write(
+                &mock_bindgen,
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 out_dir=\"\"\n\
+                 out_name=\"\"\n\
+                 input=\"\"\n\
+                 while [ \"$#\" -gt 0 ]; do\n\
+                   case \"$1\" in\n\
+                     --target) shift 2 ;;\n\
+                     --out-dir) out_dir=\"$2\"; shift 2 ;;\n\
+                     --out-name) out_name=\"$2\"; shift 2 ;;\n\
+                     --*) shift ;;\n\
+                     *) input=\"$1\"; shift ;;\n\
+                   esac\n\
+                 done\n\
+                 [ -n \"$out_dir\" ] && [ -n \"$out_name\" ] && [ -n \"$input\" ]\n\
+                 printf 'export default async function init() {}\\n' > \"$out_dir/$out_name.js\"\n\
+                 cp \"$input\" \"$out_dir/${out_name}_bg.wasm\"\n",
+            )
+            .expect("write mock wasm-bindgen");
+            let mut perms = fs::metadata(&mock_bindgen)
+                .expect("stat mock wasm-bindgen")
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_bindgen, perms).expect("chmod mock wasm-bindgen");
+        }
+        #[cfg(windows)]
+        {
+            let mock_bindgen = tools_dir.join("wasm-bindgen.cmd");
+            fs::write(
+                &mock_bindgen,
+                "@echo off\r\n\
+                 setlocal enabledelayedexpansion\r\n\
+                 set \"out_dir=\"\r\n\
+                 set \"out_name=\"\r\n\
+                 set \"input=\"\r\n\
+                 :loop\r\n\
+                 if \"%~1\"==\"\" goto done\r\n\
+                 if \"%~1\"==\"--target\" goto skip2\r\n\
+                 if \"%~1\"==\"--out-dir\" goto set_out_dir\r\n\
+                 if \"%~1\"==\"--out-name\" goto set_out_name\r\n\
+                 set \"arg=%~1\"\r\n\
+                 if \"!arg:~0,2!\"==\"--\" (shift & goto loop)\r\n\
+                 set \"input=%~1\"\r\n\
+                 shift\r\n\
+                 goto loop\r\n\
+                 :skip2\r\n\
+                 shift\r\n\
+                 shift\r\n\
+                 goto loop\r\n\
+                 :set_out_dir\r\n\
+                 set \"out_dir=%~2\"\r\n\
+                 shift\r\n\
+                 shift\r\n\
+                 goto loop\r\n\
+                 :set_out_name\r\n\
+                 set \"out_name=%~2\"\r\n\
+                 shift\r\n\
+                 shift\r\n\
+                 goto loop\r\n\
+                 :done\r\n\
+                 if \"%out_dir%\"==\"\" exit /b 1\r\n\
+                 if \"%out_name%\"==\"\" exit /b 1\r\n\
+                 if \"%input%\"==\"\" exit /b 1\r\n\
+                 >\"%out_dir%\\%out_name%.js\" echo export default async function init() {}\r\n\
+                 copy /Y \"%input%\" \"%out_dir%\\%out_name%_bg.wasm\" >nul\r\n",
+            )
+            .expect("write mock wasm-bindgen.cmd");
+        }
     }
 
     #[test]

@@ -23,6 +23,14 @@ def resolve_artifacts_dir(raw: str | None = None) -> Path:
     return p if p.is_absolute() else (REPO_ROOT / p).resolve()
 
 
+def ensure_private_artifacts_dir(path: Path) -> Path:
+    """Create `path` and enforce owner-only (`0o700`) permissions on POSIX for DevTools export."""
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix" and not path.is_symlink():
+        path.chmod(0o700)
+    return path.resolve()
+
+
 ARTIFACTS_DIR = resolve_artifacts_dir()
 ICED_BACKEND = os.environ.get("DRAKI_BDD_ICED_BACKEND", "wgpu")
 _DEFAULT_NOTIFY_LOG = (

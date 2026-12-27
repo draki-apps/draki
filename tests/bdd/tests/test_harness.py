@@ -225,6 +225,15 @@ class HarnessUnitTests(unittest.TestCase):
             (config.REPO_ROOT / "tests/bdd/ci-artifacts").resolve(),
         )
         self.assertEqual(config.resolve_artifacts_dir(""), config.BDD_ROOT / ".tmp")
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_dir = Path(tmp) / "ci-artifacts"
+            priv_dir.mkdir(mode=0o775)
+            if os.name == "posix":
+                priv_dir.chmod(0o775)
+            resolved_priv = config.ensure_private_artifacts_dir(priv_dir)
+            self.assertEqual(resolved_priv, priv_dir.resolve())
+            if os.name == "posix":
+                self.assertEqual(priv_dir.stat().st_mode & 0o777, 0o700)
 
         with mock.patch.dict(os.environ, {"DRAKI_BDD_BIN": "/opt/custom-bin"}, clear=False):
             self.assertEqual(config.default_binary_path("iced"), Path("/opt/custom-bin"))

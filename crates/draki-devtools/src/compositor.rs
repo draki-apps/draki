@@ -672,7 +672,7 @@ fn build_ffmpeg_command(
         }
     }
 
-    cmd.arg(output_path)
+    cmd.arg(crate::security::strip_windows_verbatim_prefix(output_path))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -1371,6 +1371,21 @@ mod tests {
             gif_args.windows(2).any(|w| w == ["-f", "gif"]),
             "expected explicit -f gif muxer in args: {gif_args:?}"
         );
+
+        let win_cmd = build_ffmpeg_command(
+            64,
+            48,
+            15,
+            Path::new(r"\\?\D:\ci-artifacts\videos\clip.mp4"),
+            VideoFormat::Mp4,
+        );
+        let win_last = win_cmd
+            .get_args()
+            .next_back()
+            .expect("ffmpeg output arg")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(win_last, r"D:\ci-artifacts\videos\clip.mp4");
     }
 
     #[test]

@@ -1660,6 +1660,31 @@ mod tests {
             unsafe { libc::kill(pid, 0) == 0 }
         };
 
+        let is_pid_zombie = |pid: libc::pid_t| -> bool {
+            #[cfg(target_os = "linux")]
+            {
+                let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    return false;
+                };
+                let Some(close_paren) = stat.rfind(')') else {
+                    return false;
+                };
+                stat[close_paren + 1..].trim_start().starts_with('Z')
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Command::new("ps")
+                    .args(["-o", "state=", "-p", &pid.to_string()])
+                    .output()
+                    .is_ok_and(|out| {
+                        out.status.success()
+                            && String::from_utf8_lossy(&out.stdout)
+                                .trim_start()
+                                .starts_with('Z')
+                    })
+            }
+        };
+
         let wait_for_grandchild_pid = |managed: &mut ManagedChild,
                                        pid_file: &Path,
                                        fail_on_early_exit: bool,
@@ -1703,22 +1728,28 @@ mod tests {
                     "{case_name}: parent {parent_pid} must be reaped synchronously before stop/drop returns"
                 );
 
-                // Allow PID 1 a brief window to reap the reparented grandchild zombie.
+                // Allow PID 1 / subreaper a brief window to reap the reparented grandchild zombie.
                 let reap_deadline = Instant::now() + Duration::from_secs(1);
                 while (process_group_has_members(parent_pid) || is_pid_present(grandchild_pid))
+                    && !is_pid_zombie(grandchild_pid)
                     && Instant::now() < reap_deadline
                 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
 
-                assert!(
-                    !process_group_has_members(parent_pid),
-                    "{case_name}: process group {parent_pid} still has live members"
-                );
-                assert!(
-                    !is_pid_present(grandchild_pid),
-                    "{case_name}: grandchild {grandchild_pid} must not be orphaned"
-                );
+                // Under subreapers that defer reaping unknown orphans (e.g. GitHub Actions
+                // Runner.Worker with PR_SET_CHILD_SUBREAPER), a dead grandchild in state `Z`
+                // has already been terminated and keeps the PGID occupied only as a zombie.
+                if !is_pid_zombie(grandchild_pid) {
+                    assert!(
+                        !process_group_has_members(parent_pid),
+                        "{case_name}: process group {parent_pid} still has live members"
+                    );
+                    assert!(
+                        !is_pid_present(grandchild_pid),
+                        "{case_name}: grandchild {grandchild_pid} must not be orphaned"
+                    );
+                }
                 cleanup.disarm();
             };
 

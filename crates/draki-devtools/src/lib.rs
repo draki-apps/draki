@@ -141,6 +141,12 @@ impl DevToolsSession {
             .unwrap_or(DEFAULT_DEVTOOLS_PORT);
 
         let hub = DevToolsHub::new(engine, app_title, manifest_json);
+        if let Some(export_dir) = get("DRAKI_DEVTOOLS_EXPORT_DIR")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            hub.set_allowed_export_dir(PathBuf::from(export_dir));
+        }
         if env_record.auto_start {
             hub.start_recording(RecorderConfig {
                 fps: env_record.fps,
@@ -411,12 +417,21 @@ mod tests {
         assert_eq!(snap.app_title, "Allowed");
         drop(session);
 
-        // Debug build starts without DRAKI_DEVTOOLS_ALLOW_RELEASE.
+        // Debug build starts without DRAKI_DEVTOOLS_ALLOW_RELEASE and wires DRAKI_DEVTOOLS_EXPORT_DIR.
+        let export_dir = test_support::TempDirGuard::new("env-export-dir");
+        release_denied.insert(
+            "DRAKI_DEVTOOLS_EXPORT_DIR",
+            export_dir.path().to_str().expect("utf8 export dir"),
+        );
         let debug_session = DevToolsSession::start_from_lookup(true, "iced", "Debug", "{}", |k| {
             release_denied.get(k).map(|s| (*s).to_string())
         })
         .expect("debug session starts from DRAKI_DEVTOOLS=1");
         assert_ne!(debug_session.port(), 0);
+        assert_eq!(
+            debug_session.hub().allowed_export_dir().as_path(),
+            export_dir.path()
+        );
     }
 
     #[test]

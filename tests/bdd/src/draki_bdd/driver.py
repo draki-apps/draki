@@ -91,12 +91,14 @@ class DrakiAppDriver:
         self.platform.clear_notifications()
         self._title_hint = title_hint
         self.port = _allocate_free_port()
+        export_dir = config.ensure_private_artifacts_dir(config.ARTIFACTS_DIR)
         env = dict(os.environ)
         env["DRAKI_DEVTOOLS"] = "1"
         env["DRAKI_DEVTOOLS_PORT"] = str(self.port)
         env["DRAKI_DEVTOOLS_RECORD"] = "1"
         env["DRAKI_DEVTOOLS_RECORD_FPS"] = str(self.fps)
         env["DRAKI_DEVTOOLS_OVERLAY"] = "1"
+        env["DRAKI_DEVTOOLS_EXPORT_DIR"] = str(export_dir)
         if self.platform.uses_notification_log_env:
             env["DRAKI_NOTIFICATION_LOG"] = str(config.NOTIFICATIONS_LOG)
         if self.engine == "iced" and "ICED_BACKEND" not in env:
