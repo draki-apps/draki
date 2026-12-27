@@ -17,6 +17,9 @@
       "draki-runtime": "0.1"
     }
   },
+  "dependencies": {
+    "esbuild": "^0.28.2"
+  },
   "devDependencies": {
     "class-variance-authority": "^0.7.1",
     "tailwind-merge": "^3.0.1",

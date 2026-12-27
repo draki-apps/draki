@@ -429,14 +429,6 @@ function parseModuleImports(lexed: LexedSource): ParsedModuleImports {
   return { relativeSpecifiers, genModelAliases, genNamespaceAliases };
 }
 
-/**
- * Extracts runtime relative module import/re-export specifiers (`./...`, `../...`)
- * from a TS/TSX file, ignoring comments, string literals, and `import type`/`export type`.
- */
-export function extractRelativeImportSpecifiers(sourceCode: string): string[] {
-  return parseModuleImports(lexSourceForGuard(sourceCode)).relativeSpecifiers;
-}
-
 function collectDynamicHookIdentifiers(
   cleaned: string,
   explicitDynamicIdents: Set<string>,

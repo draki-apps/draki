@@ -111,7 +111,14 @@ export {
   type DevToolsRouteEntry,
   type DevToolsSourceLocation,
 } from "./devtools.ts";
-export { evaluatePageFile } from "./eval.ts";
+export {
+  bundleWithEsbuild,
+  evaluateModuleWithEsbuild,
+  evaluatePageFile,
+  type BundledPageArtifact,
+  type EsbuildBundleOptions,
+  type EvaluatePageOptions,
+} from "./eval.ts";
 export {
   createContractAction,
   createContractModelProxy,

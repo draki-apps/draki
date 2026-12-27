@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { evaluateModuleWithEsbuild } from "./esbuild_eval.ts";
 import { tryPrepareMdxProject } from "./mdx_hook.ts";
 import { prepareCompilerPluginsForProject } from "./plugin_loader.ts";
 import { discoverAndEvaluateAppTree } from "./router.ts";
@@ -23,8 +23,10 @@ function normalizeTargets(target: DrakiTarget | DrakiTarget[]): DrakiTarget[] {
 
 export async function loadDrakiConfig(configPath: string): Promise<DrakiConfig> {
   const absPath = resolve(configPath);
-  const url = `${pathToFileURL(absPath).href}?t=${Date.now()}`;
-  const mod = (await import(url)) as { default?: unknown };
+  const { module: mod } = await evaluateModuleWithEsbuild<{ default?: unknown }>({
+    entry: absPath,
+    guardBranching: false,
+  });
 
   if (!mod.default || typeof mod.default !== "object") {
     throw new StaticEvalError(

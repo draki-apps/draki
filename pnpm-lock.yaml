@@ -557,6 +557,10 @@ importers:
         version: link:../core
 
   packages/core:
+    dependencies:
+      esbuild:
+        specifier: ^0.28.2
+        version: 0.28.2
     devDependencies:
       class-variance-authority:
         specifier: ^0.7.1

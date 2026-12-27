@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { generateContractTs, parseRustContract } from "../src/contract.ts";
-import { createChildrenSlotNode, createSlotNode, evaluatePageFile } from "../src/eval.ts";
+import { bundleWithEsbuild, createChildrenSlotNode, createSlotNode, evaluatePageFile } from "../src/eval.ts";
 import {
   clearRegisteredFonts,
   detectFontCallerDirFromStack,
@@ -2721,6 +2721,181 @@ export default function Page() {
       assert.deepEqual(extractLambdaVars(doc1.root), ["__u0", "__u1"]);
       assert.deepEqual(extractLambdaVars(doc2.root), ["__u0", "__u1"]);
       assert.deepEqual(doc1, doc2);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("esbuild bundler prunes unused exports & define dead branches, tracks dependencies, invalidates transitive module edits, and synthesizes missing .draki/*.gen contracts", async () => {
+    const tmp = await createTempTsxFixture("draki-esbuild-pipeline-");
+    try {
+      const appDir = join(tmp, "app");
+      const compDir = join(tmp, "components");
+      await mkdir(appDir, { recursive: true });
+      await mkdir(compDir, { recursive: true });
+
+      const barrelPath = join(compDir, "kit.tsx");
+      const typesOnlyPath = join(compDir, "types.ts");
+      const childPath = join(compDir, "ChildBadge.tsx");
+      const pagePath = join(appDir, "page.tsx");
+
+      await writeFile(
+        typesOnlyPath,
+        `export interface OnlyTypeMarker { label: string; }\nexport const SHOULD_NEVER_BUNDLE_TYPE_FILE = "TYPE_ONLY_SENTINEL_999";\n`,
+      );
+      await writeFile(
+        barrelPath,
+        `${TSX_PRAGMA}import { Text } from "@draki/core";
+export function UsedChip({ text }: { text: string }) {
+  return <Text>{text}</Text>;
+}
+export function UnusedHeavyWidget() {
+  return <Text>DEAD_EXPORT_SENTINEL_XYZ_8842</Text>;
+}
+`,
+      );
+      await writeFile(
+        childPath,
+        `${TSX_PRAGMA}import { Text } from "@draki/core";
+export function ChildBadge() {
+  return <Text>child-v1</Text>;
+}
+`,
+      );
+      await writeFile(
+        pagePath,
+        `${TSX_PRAGMA}import { Column, Text } from "@draki/core";
+import type { OnlyTypeMarker } from "../components/types.ts";
+import { UsedChip } from "../components/kit.tsx";
+import { ChildBadge } from "../components/ChildBadge.tsx";
+declare const __EXPERIMENTAL_PANEL__: boolean;
+export default function Page() {
+  const item: OnlyTypeMarker = { label: "live-chip" };
+  return (
+    <Column>
+      <UsedChip text={item.label} />
+      <ChildBadge />
+      {__EXPERIMENTAL_PANEL__ ? <Text>DEAD_DEFINE_BRANCH_SENTINEL_777</Text> : null}
+    </Column>
+  );
+}
+`,
+      );
+
+      // 1. Tree-shaking + compile-time define dead-branch pruning + dependency graph extraction
+      const artifact = await bundleWithEsbuild({
+        entry: pagePath,
+        define: { __EXPERIMENTAL_PANEL__: "false" },
+      });
+      assert.ok(artifact.code.includes("live-chip"));
+      assert.ok(
+        !artifact.code.includes("DEAD_EXPORT_SENTINEL_XYZ_8842"),
+        "esbuild tree-shaking must prune unused barrel exports",
+      );
+      assert.ok(
+        !artifact.code.includes("DEAD_DEFINE_BRANCH_SENTINEL_777"),
+        "esbuild define folding must prune dead conditional branches",
+      );
+      assert.ok(
+        !artifact.code.includes("TYPE_ONLY_SENTINEL_999"),
+        "type-only imported module must be elided from bundle",
+      );
+      assert.deepEqual(
+        artifact.dependencies,
+        [pagePath, childPath, barrelPath].sort(),
+      );
+
+      // 2. Transitive module hot-revaluation without stale Node ESM cache
+      const docV1 = await evaluatePageFile({
+        entry: pagePath,
+        define: { __EXPERIMENTAL_PANEL__: "false" },
+      });
+      assert.match(renderIrToXml(docV1.root), /child-v1/);
+
+      await writeFile(
+        childPath,
+        `${TSX_PRAGMA}import { Text } from "@draki/core";
+export function ChildBadge() {
+  return <Text>child-v2-updated</Text>;
+}
+`,
+      );
+      const docV2 = await evaluatePageFile({
+        entry: pagePath,
+        define: { __EXPERIMENTAL_PANEL__: "false" },
+      });
+      assert.match(
+        renderIrToXml(docV2.root),
+        /child-v2-updated/,
+        "editing a transitive child module must take effect immediately without stale ESM cache",
+      );
+
+      // 3. Standalone virtual .draki/page.gen synthesis from sibling page.rs without pre-written .draki/page.gen.ts
+      const standaloneDir = join(tmp, "standalone");
+      await mkdir(standaloneDir, { recursive: true });
+      await writeFile(
+        join(standaloneDir, "page.rs"),
+        `use draki_contract::{draki_actions, draki_model};
+#[draki_model]
+#[derive(Default)]
+pub struct State {
+    pub count: i32,
+}
+#[draki_actions]
+impl State {
+    pub fn bump(&mut self) { self.count += 1; }
+}
+`,
+      );
+      await writeFile(
+        join(standaloneDir, "page.tsx"),
+        `${TSX_PRAGMA}import { Button, Column, Text } from "@draki/core";
+import { actions, model } from "./.draki/page.gen";
+export default function StandalonePage() {
+  return (
+    <Column>
+      <Text>{model.count}</Text>
+      <Button onClick={actions.bump}>Bump</Button>
+    </Column>
+  );
+}
+`,
+      );
+      const standaloneDoc = await evaluatePageFile({ entry: join(standaloneDir, "page.tsx") });
+      const standaloneXml = renderIrToXml(standaloneDoc.root);
+      assert.match(standaloneXml, /self\.count/);
+      assert.match(standaloneXml, /ContractAction\(Bump\)/);
+
+      // 4. Hermetic react-icons barrel tree-shaking check (~7 MB pi barrel pruned down to single icon)
+      const repoReactIcons = resolve(
+        import.meta.dirname,
+        "../../../examples/markdown-editor/node_modules/react-icons",
+      );
+      await symlink(repoReactIcons, join(tmp, "node_modules", "react-icons"), "dir");
+      const iconPage = join(appDir, "icon-page.tsx");
+      await writeFile(
+        iconPage,
+        `${TSX_PRAGMA}import { Column } from "@draki/core";
+import { PiFolder } from "react-icons/pi";
+export default function IconPage() {
+  return (
+    <Column>
+      <PiFolder />
+    </Column>
+  );
+}
+`,
+      );
+      const iconBundle = await bundleWithEsbuild({ entry: iconPage });
+      assert.ok(iconBundle.code.includes("PiFolder"), "used icon PiFolder must remain in bundle");
+      assert.ok(
+        !iconBundle.code.includes("PiAirplane"),
+        "unused icon PiAirplane from react-icons/pi must be tree-shaken out",
+      );
+      assert.ok(
+        iconBundle.bytes < 80_000,
+        `Expected tree-shaken single-icon bundle < 80 KB (from ~7 MB barrel), got ${iconBundle.bytes} bytes`,
+      );
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

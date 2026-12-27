@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { registerHooks } from "node:module";
+import * as nodeModule from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -59,14 +59,28 @@ function stripQueryAndHash(url: string): string {
 
 const SELF_INDEX_URL = new URL("./index.ts", import.meta.url).href;
 
+type RegisterHooksFn = (hooks: {
+  resolve: (
+    specifier: string,
+    context: { parentURL?: string },
+    nextResolve: (specifier: string, context?: unknown) => { url: string; shortCircuit?: boolean },
+  ) => { url: string; shortCircuit?: boolean };
+  load: (
+    url: string,
+    context: unknown,
+    nextLoad: (url: string, context?: unknown) => unknown,
+  ) => unknown;
+}) => void;
+
 /**
- * Registers an in-process Node ESM hook (`module.registerHooks`) that serves precompiled
- * `.mdx` modules under their original `.mdx` file URL — preserving exact relative imports
- * (`.tsx`, `.ts`, images, sibling `.mdx`) inside every `.mdx` file.
+ * Registers an optional in-process Node ESM hook (`module.registerHooks`, when supported)
+ * for direct Node `import("*.mdx")` calls outside the `esbuild` bundle pipeline.
  */
 export function registerMdxLoader(): void {
   const state = getLoaderState();
   if (state.registered) return;
+  const registerHooks = (nodeModule as unknown as { registerHooks?: RegisterHooksFn }).registerHooks;
+  if (typeof registerHooks !== "function") return;
   state.registered = true;
 
   registerHooks({
@@ -86,7 +100,6 @@ export function registerMdxLoader(): void {
       try {
         return nextResolve(specifier, context);
       } catch (err) {
-        // Allow out-of-tree temp projects / standalone evals to resolve `@draki/mdx` and `@draki/core`.
         if (specifier === "@draki/mdx") {
           return { url: SELF_INDEX_URL, shortCircuit: true };
         }
@@ -98,6 +111,9 @@ export function registerMdxLoader(): void {
     },
 
     load(url, context, nextLoad) {
+      if (url.startsWith("node:")) {
+        return { format: "builtin", shortCircuit: true };
+      }
       const cleanUrl = stripQueryAndHash(url);
       if (cleanUrl.startsWith("file://") && cleanUrl.toLowerCase().endsWith(".mdx")) {
         const fsPath = canonicalizePath(fileURLToPath(cleanUrl));
@@ -119,13 +135,12 @@ export function registerMdxLoader(): void {
   });
 }
 
-/** Registers a precompiled MDX module source directly in memory (used by compiler & tests). */
+/** Registers a precompiled MDX module source directly in memory (used by esbuild & tests). */
 export function registerCompiledMdxSource(mdxFilePath: string, compiledJs: string): void {
-  registerMdxLoader();
   getLoaderState().compiledSourceByPath.set(canonicalizePath(mdxFilePath), compiledJs);
 }
 
-/** Looks up the compiled ESM source for an `.mdx` file path (used by `@draki/core` static source guards). */
+/** Looks up the compiled ESM source for an `.mdx` file path (used by `@draki/core` esbuild loader). */
 export function getCompiledMdxSource(mdxFilePath: string): string | undefined {
   return getLoaderState().compiledSourceByPath.get(canonicalizePath(mdxFilePath));
 }
@@ -145,8 +160,8 @@ function applyBuildProseConfig(config?: MdxBuildConfig): void {
 }
 
 /**
- * Compiles a single `.mdx` file with `@mdx-js/mdx` + remark, registers it in the
- * in-process ESM loader, and preloads Shiki grammars for its code blocks.
+ * Compiles a single `.mdx` file with `@mdx-js/mdx` + remark, stores its compiled ESM
+ * in memory for `esbuild` bundling, and preloads Shiki grammars for its code blocks.
  */
 export async function prepareMdxFile(
   mdxFilePath: string,
@@ -165,8 +180,8 @@ export async function prepareMdxFile(
 
 /**
  * Discovers and compiles all `.mdx` files in `projectDir` ahead-of-time using `@mdx-js/mdx`
- * + `remark-gfm` + `remark-frontmatter`, registers the Node ESM `.mdx` loader, applies
- * Prose defaults, and preloads dual-theme Shiki highlighters for all referenced languages.
+ * + `remark-gfm` + `remark-frontmatter`, stores compiled ESM in memory for `esbuild`
+ * bundling, applies Prose defaults, and preloads dual-theme Shiki highlighters.
  */
 export async function prepareMdxProject(
   projectDir: string,
@@ -177,7 +192,6 @@ export async function prepareMdxProject(
     return { files: [], languages: [] };
   }
 
-  registerMdxLoader();
   const state = getLoaderState();
   const langSet = new Set<string>();
 
