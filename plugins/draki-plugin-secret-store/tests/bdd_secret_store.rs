@@ -130,7 +130,11 @@ impl SecretStoreWorld {
                 assert!(!format!("{web:?}").contains(&self.raw_secret));
                 assert_eq!(
                     WebSessionSecretBackend::storage_key("dev.draki.app", "token"),
-                    "draki:secret:dev.draki.app:token"
+                    "draki:secret:13:dev.draki.app:token"
+                );
+                assert_ne!(
+                    WebSessionSecretBackend::storage_key("a:b", "c"),
+                    WebSessionSecretBackend::storage_key("a", "b:c")
                 );
                 return;
             }

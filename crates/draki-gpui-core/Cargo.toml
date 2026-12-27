@@ -39,3 +39,7 @@ gpui_platform = "=0.3.0"
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
 gpui = { version = "=0.3.0", features = ["test-support"] }
+
+[[test]]
+name = "bdd_gpui"
+required-features = ["devtools"]

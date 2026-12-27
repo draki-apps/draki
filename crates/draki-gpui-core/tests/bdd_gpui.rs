@@ -481,14 +481,21 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 vec!["Ctrl", "Alt", "Shift", "Cmd", "Fn"]
             );
         }
-        "select_target_window matches exact, case-insensitive, partial, app-name, and fallback candidates" => {
+        "select_target_window matches exact, case-insensitive, partial, app-name, zero-dimension, and unmatched candidates" => {
             use draki_plugin_screenshot::WindowCaptureInfo;
 
             let windows = vec![
                 WindowCaptureInfo {
                     id: 10,
-                    title: "Hidden Zero".into(),
+                    title: "Exact Match".into(),
                     app_name: "ZeroApp".into(),
+                    width: 0,
+                    height: 0,
+                },
+                WindowCaptureInfo {
+                    id: 11,
+                    title: "Hidden Zero Only".into(),
+                    app_name: "HiddenApp".into(),
                     width: 0,
                     height: 0,
                 },
@@ -512,13 +519,14 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 select_target_window(&windows, "exact match"),
                 select_target_window(&windows, "Draki Notes"),
                 select_target_window(&windows, "draki-notes"),
+                select_target_window(&windows, "Hidden Zero Only"),
                 select_target_window(&windows, "unrelated-title"),
             ];
         }
-        "the highest-priority non-zero-dimension window ID is selected" => {
+        "non-zero matching windows win over zero-dimension duplicates, zero-only matches still resolve, and unmatched titles return None" => {
             assert_eq!(
                 world.selected_windows,
-                vec![Some(30), Some(30), Some(20), Some(20), Some(20)]
+                vec![Some(30), Some(30), Some(20), Some(20), Some(11), None]
             );
         }
         other => panic!("Unrecognized @gpui-rs BDD step (line {}): {other}", step.line),

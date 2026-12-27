@@ -168,7 +168,7 @@ Feature: Multi-Window Lifecycle, Bus Commands, Messaging, and Close Policies
   Scenario: Open popups and post cross-tab messages with WebMultiWindowBridge
     Given a WebMultiWindowBridge configured with channel "draki:multi-window:studio"
     When I open a web popup "inspector" on "/inspector" sized 640x480 at 100,80
-    Then the recorded web popup has url "/inspector" and features "width=640,height=480,resizable=yes,popup=yes,left=100,top=80"
+    Then the recorded web popup has url "/inspector" and features "width=640,height=480,resizable=yes,popup=yes,left=100,top=80,noopener,noreferrer"
     When I post a web cross-window message from "main" to "inspector" on topic "doc.sync" with payload "hello"
     Then the bridge recorded 1 posted message on channel "draki:multi-window:studio"
     When I attempt to open a web popup with reserved label "main"

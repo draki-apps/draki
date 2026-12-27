@@ -282,18 +282,6 @@ function buildSingleShortcutTree(shortcutSpec: string): AppIrTree {
   };
 }
 
-const INVALID_SHORTCUT_PATTERNS: Readonly<Record<string, RegExp>> = {
-  "": /non-empty shortcut string/,
-  "Ctrl+Shift": /non-modifier main key/,
-  "Ctrl+Control+A": /duplicate or conflicting modifier/,
-  "CmdOrCtrl+Cmd+K": /duplicate or conflicting modifier/,
-  "CmdOrCtrl+Ctrl+K": /duplicate or conflicting modifier/,
-  "Ctrl+A+B": /multiple main keys/,
-  "Ctrl+A+Shift": /must appear before the main key/,
-  "Ctrl++A": /empty token/,
-  "Ctrl+UnknownKey": /unrecognized modifier or key/,
-};
-
 function buildShortcutDemoTree(): AppIrTree {
   const layoutIr = runWithEvalContext({}, (ctx) => {
     const [sidebarOpen, setSidebarOpen] = useUiState(true, "sidebarOpen");
@@ -624,16 +612,6 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
             assert.ok(
               err instanceof StaticEvalError && pattern.test(err.message),
               `expected StaticEvalError matching ${pattern} for "${input}", got ${String(err)}`,
-            );
-            const expectedPattern = INVALID_SHORTCUT_PATTERNS[input];
-            assert.ok(
-              expectedPattern,
-              `missing expected diagnostic pattern for invalid shortcut "${input}"`,
-            );
-            assert.match(
-              err.message,
-              expectedPattern,
-              `unexpected StaticEvalError message for "${input}"`,
             );
           }
           continue;

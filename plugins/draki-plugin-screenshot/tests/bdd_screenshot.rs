@@ -1,7 +1,7 @@
 //! Executable BDD runner for `tests/bdd/specs/plugin_screenshot.feature`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -70,10 +70,24 @@ fn synthetic_image(width: u32, height: u32) -> CapturedImage {
 fn unique_temp_png_path(label: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
+    draki_plugin_screenshot::default_output_dir().join(format!(
         "draki-bdd-screenshot-{label}-{}-{id}.png",
         std::process::id()
     ))
+}
+
+fn is_in_default_output_dir(path: &Path) -> bool {
+    let output_dir = draki_plugin_screenshot::default_output_dir();
+    let canonical_output_dir =
+        std::fs::canonicalize(&output_dir).unwrap_or_else(|_| output_dir.clone());
+    path.starts_with(&output_dir) || path.starts_with(&canonical_output_dir)
+}
+
+fn canonical_path_in_output_dir(path: &Path) -> PathBuf {
+    let parent = path.parent().expect("explicit path must have parent");
+    let file_name = path.file_name().expect("explicit path must have file_name");
+    let canonical_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    canonical_parent.join(file_name)
 }
 
 fn decode_base64_std(input: &str) -> Vec<u8> {
@@ -150,7 +164,6 @@ struct ScreenshotWorld {
 impl Drop for ScreenshotWorld {
     fn drop(&mut self) {
         if let Some(rx) = &self.cmd_rx {
-            let temp_dir = std::env::temp_dir();
             while let Ok(cmd) = rx.try_recv() {
                 if let AppCommand::Plugin(PluginEvent {
                     plugin,
@@ -160,7 +173,7 @@ impl Drop for ScreenshotWorld {
                     && plugin == PLUGIN_NAME
                     && kind == "captured"
                     && let Ok(path) = serde_json::from_str::<PathBuf>(&payload)
-                    && path.starts_with(&temp_dir)
+                    && is_in_default_output_dir(&path)
                 {
                     let _ = std::fs::remove_file(&path);
                 }
@@ -379,10 +392,10 @@ impl ScreenshotWorld {
                         kind,
                         payload,
                     }) => {
-                        // Register any temp file path for RAII Drop cleanup before assertions can panic.
+                        // Register any output file path for RAII Drop cleanup before assertions can panic.
                         let parsed_path = serde_json::from_str::<PathBuf>(&payload);
                         if let Ok(ref p) = parsed_path
-                            && p.starts_with(std::env::temp_dir())
+                            && is_in_default_output_dir(p)
                             && !self.temp_files.contains(p)
                         {
                             self.temp_files.push(p.clone());
@@ -392,9 +405,13 @@ impl ScreenshotWorld {
                         let emitted_path =
                             parsed_path.expect("desktop captured payload must be PathBuf JSON");
                         if let Some(expected) = &self.last_explicit_path {
-                            assert_eq!(&emitted_path, expected);
+                            assert_eq!(emitted_path, canonical_path_in_output_dir(expected));
                         } else {
-                            assert!(emitted_path.starts_with(std::env::temp_dir()));
+                            assert!(
+                                is_in_default_output_dir(&emitted_path),
+                                "auto-generated screenshot must stay inside default_output_dir, got {}",
+                                emitted_path.display()
+                            );
                         }
                         let bytes =
                             std::fs::read(&emitted_path).expect("captured PNG must exist on disk");

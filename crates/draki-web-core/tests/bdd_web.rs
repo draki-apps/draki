@@ -475,7 +475,11 @@ fn exec_web_step(world: &mut WebWorld, step: &Step) {
         "render_document_html wraps a tree containing hover/focus styles and malicious XSS payloads in title, text, and mount_id" => {
             let node: WebNode<()> = button(text("<script>alert(1)</script>"))
                 .hover_style(WebStyle::new().bg(WebColor::rgb(59, 130, 246)))
-                .focus_style(WebStyle::new().custom_prop("outline", "2px solid </style><script>x()</script>"));
+                .focus_style(
+                    WebStyle::new()
+                        .border(2.0, WebColor::rgb(96, 165, 250))
+                        .custom_prop("outline", "2px solid </style><script>x()</script>"),
+                );
             let tree = render_tree(&node, None);
             let doc = render_document_html(
                 &tree,
@@ -489,9 +493,12 @@ fn exec_web_step(world: &mut WebWorld, step: &Step) {
             let doc = world.document_html.as_deref().expect("document_html");
             assert!(doc.contains(":hover {"));
             assert!(doc.contains(":focus {"));
+            assert!(doc.contains("border: 2px solid #60a5fa"));
             assert!(!doc.contains("<script>alert(1)</script>"));
             assert!(!doc.contains("<script>evil()</script>"));
             assert!(!doc.contains("</style><script>x()</script>"));
+            assert!(!doc.contains("<script>x()</script>"));
+            assert!(!doc.contains("outline:"));
             assert!(!doc.contains(r#"onclick="alert(1)""#));
             assert!(doc.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         }

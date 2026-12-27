@@ -106,8 +106,8 @@ Feature: Core Rendering Engines (Iced, GPUI, and Web)
   Scenario: Map GPUI recorder mouse buttons, keyboard modifiers, and target window selection
     When map_gpui_mouse_button and format_gpui_modifiers evaluate pointer and modifier inputs
     Then mouse buttons map to Left, Right, Middle, and Other and modifiers format in Ctrl, Alt, Shift, Cmd, Fn order
-    When select_target_window matches exact, case-insensitive, partial, app-name, and fallback candidates
-    Then the highest-priority non-zero-dimension window ID is selected
+    When select_target_window matches exact, case-insensitive, partial, app-name, zero-dimension, and unmatched candidates
+    Then non-zero matching windows win over zero-dimension duplicates, zero-only matches still resolve, and unmatched titles return None
 
   @gpui-rs-motion
   Scenario: Drive GPUI motion controller transitions across enter and exit phases

@@ -341,9 +341,11 @@ fn find_tool_in_dirs<'a>(tool: &str, dirs: impl IntoIterator<Item = &'a Path>) -
         }
         #[cfg(windows)]
         {
-            let exe = dir.join(format!("{tool}.exe"));
-            if exe.is_file() {
-                return Some(exe);
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{tool}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
             }
         }
     }

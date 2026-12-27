@@ -174,7 +174,7 @@ defineFeatureSuite<RouterAdvancedWorld>(
         "pub fn to_pathname(&self) -> String {",
         "impl DrakiRoute for Route",
       );
-      assert.ok(toPathBlock.includes("Route::DocsCatchAllSlug { slug }"));
+      assert.ok(toPathBlock.includes("Route::DocsCatchAllSlug { slug: __draki_param_slug }"));
       assert.ok(toPathBlock.includes('format!("/docs/{}", __draki_rest)'));
       return;
     }
@@ -186,7 +186,7 @@ defineFeatureSuite<RouterAdvancedWorld>(
         "pub fn to_pathname(&self) -> String {",
         "impl DrakiRoute for Route",
       );
-      assert.ok(toPathBlock.includes("Route::DocsOptionalCatchAllSlug { slug }"));
+      assert.ok(toPathBlock.includes("Route::DocsOptionalCatchAllSlug { slug: __draki_param_slug }"));
       assert.ok(toPathBlock.includes('if __draki_rest.is_empty() { "/docs".to_string() }'));
       return;
     }

@@ -667,7 +667,8 @@ impl HotkeyWorld {
                     parse_flag("meta"),
                 )
                 .expect("expected WebHotkeyBackend key match");
-            assert_eq!(web.try_recv_event(), Some(raw));
+            // Inline dispatch delivers immediately without queuing into the undrained channel.
+            assert_eq!(web.try_recv_event(), None);
             self.last_web_raw = Some(raw);
             return;
         }
@@ -677,6 +678,31 @@ impl HotkeyWorld {
         ) && let Some(expected_id) = rest.strip_suffix('"')
         {
             let raw = self.last_web_raw.expect("web raw event");
+            let rx = self.cmd_rx.as_ref().expect("cmd_rx");
+            // First delivery already arrived inline from WebHotkeyBackend::dispatch_key_event.
+            let inline_event = {
+                let recorded = self
+                    .recorded_events
+                    .lock()
+                    .expect("recorded events mutex poisoned");
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0].id, expected_id);
+                recorded[0].clone()
+            };
+            match rx.try_recv().expect("expected inline triggered plugin event") {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, "triggered");
+                    let decoded: HotkeyEvent = serde_json::from_str(&pe.payload).unwrap();
+                    assert_eq!(decoded, inline_event);
+                }
+                other => panic!("expected AppCommand::Plugin, got {other:?}"),
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "inline dispatch must emit exactly one AppCommand"
+            );
+            // Direct dispatch_raw_event also notifies HotkeyListener and AppHandle cleanly.
             let dispatched = self
                 .plugin
                 .as_ref()
@@ -689,10 +715,10 @@ impl HotkeyWorld {
                     .recorded_events
                     .lock()
                     .expect("recorded events mutex poisoned"),
-                vec![dispatched.clone()]
+                vec![inline_event, dispatched.clone()],
+                "direct dispatch_raw_event must append a second listener event"
             );
-            let rx = self.cmd_rx.as_ref().expect("cmd_rx");
-            match rx.try_recv().expect("expected triggered plugin event") {
+            match rx.try_recv().expect("expected direct triggered plugin event") {
                 AppCommand::Plugin(pe) => {
                     assert_eq!(pe.plugin, PLUGIN_NAME);
                     assert_eq!(pe.kind, "triggered");
@@ -701,6 +727,10 @@ impl HotkeyWorld {
                 }
                 other => panic!("expected AppCommand::Plugin, got {other:?}"),
             }
+            assert!(
+                rx.try_recv().is_err(),
+                "direct dispatch_raw_event must emit exactly one AppCommand"
+            );
             return;
         }
 

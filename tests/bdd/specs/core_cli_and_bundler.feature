@@ -32,7 +32,7 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
 
     Examples:
       | engine | pkg           | crate_dep       | npm_pkg          | main_marker        |
-      | iced   | demo-iced-app | draki-iced-core | @draki/iced-core | iced::application  |
+      | iced   | demo-iced-app | draki-iced-core | @draki/iced-core | App::run()         |
       | gpui   | demo-gpui-app | draki-gpui-core | @draki/gpui-core | App::run()         |
       | tui    | demo-tui-app  | draki-tui-core  | @draki/tui-core  | draki_tui_core     |
       | web    | demo-web-app  | draki-web-core  | @draki/web-core  | draki_web_core     |

@@ -50,6 +50,85 @@ struct BundlerWorld {
     wasm_xss_output: Option<BundleOutput>,
 }
 
+fn create_mock_wasm_bindgen(tools_dir: &Path) {
+    fs::create_dir_all(tools_dir).expect("create mock tools dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock_bindgen = tools_dir.join("wasm-bindgen");
+        fs::write(
+            &mock_bindgen,
+            "#!/bin/sh\n\
+             set -eu\n\
+             out_dir=\"\"\n\
+             out_name=\"\"\n\
+             input=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --target) shift 2 ;;\n\
+                 --out-dir) out_dir=\"$2\"; shift 2 ;;\n\
+                 --out-name) out_name=\"$2\"; shift 2 ;;\n\
+                 --*) shift ;;\n\
+                 *) input=\"$1\"; shift ;;\n\
+               esac\n\
+             done\n\
+             [ -n \"$out_dir\" ] && [ -n \"$out_name\" ] && [ -n \"$input\" ]\n\
+             printf 'export default async function init() {}\\n' > \"$out_dir/$out_name.js\"\n\
+             cp \"$input\" \"$out_dir/${out_name}_bg.wasm\"\n",
+        )
+        .expect("write mock wasm-bindgen");
+        let mut perms = fs::metadata(&mock_bindgen)
+            .expect("stat mock wasm-bindgen")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_bindgen, perms).expect("chmod mock wasm-bindgen");
+    }
+    #[cfg(windows)]
+    {
+        let mock_bindgen = tools_dir.join("wasm-bindgen.cmd");
+        fs::write(
+            &mock_bindgen,
+            "@echo off\r\n\
+             setlocal enabledelayedexpansion\r\n\
+             set \"out_dir=\"\r\n\
+             set \"out_name=\"\r\n\
+             set \"input=\"\r\n\
+             :loop\r\n\
+             if \"%~1\"==\"\" goto done\r\n\
+             if \"%~1\"==\"--target\" goto skip2\r\n\
+             if \"%~1\"==\"--out-dir\" goto set_out_dir\r\n\
+             if \"%~1\"==\"--out-name\" goto set_out_name\r\n\
+             set \"arg=%~1\"\r\n\
+             if \"!arg:~0,2!\"==\"--\" (shift & goto loop)\r\n\
+             set \"input=%~1\"\r\n\
+             shift\r\n\
+             goto loop\r\n\
+             :skip2\r\n\
+             shift\r\n\
+             shift\r\n\
+             goto loop\r\n\
+             :set_out_dir\r\n\
+             set \"out_dir=%~2\"\r\n\
+             shift\r\n\
+             shift\r\n\
+             goto loop\r\n\
+             :set_out_name\r\n\
+             set \"out_name=%~2\"\r\n\
+             shift\r\n\
+             shift\r\n\
+             goto loop\r\n\
+             :done\r\n\
+             if \"%out_dir%\"==\"\" exit /b 1\r\n\
+             if \"%out_name%\"==\"\" exit /b 1\r\n\
+             if \"%input%\"==\"\" exit /b 1\r\n\
+             >\"%out_dir%\\%out_name%.js\" echo export default async function init() {}\r\n\
+             copy /Y \"%input%\" \"%out_dir%\\%out_name%_bg.wasm\" >nul\r\n",
+        )
+        .expect("write mock wasm-bindgen.cmd");
+    }
+}
+
 fn deterministic_payload(len: usize, seed: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let mut state = seed;
@@ -341,6 +420,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 target_platform: TargetPlatform::Windows,
                 requested_runner: BuildRunner::Auto,
                 release: true,
+                build_lib: false,
             });
             assert_eq!(xwin.program, "cargo");
             assert_eq!(
@@ -365,6 +445,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 target_platform: TargetPlatform::Wasm,
                 requested_runner: BuildRunner::Auto,
                 release: true,
+                build_lib: false,
             });
             assert!(wasm.expected_binary_path.ends_with("my_app.wasm"));
             let wasm_dir = tmp.path().join("wasm32-unknown-unknown").join("release");
@@ -867,6 +948,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
         }
         r#"bundle_project packages a WASM bundle with mount_id "draki-app""# => {
             let tmp = world.temp_dir.as_ref().expect("temp_dir");
+            let mock_tools = tmp.path().join("mock-tools");
+            create_mock_wasm_bindgen(&mock_tools);
             let mut cfg = sample_bundle_config();
             cfg.wasm.mount_id = Some("draki-app".to_string());
             let opts = BundleOptions {
@@ -881,7 +964,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 plugin_metadata: PluginBundleMetadata::default(),
                 no_sign: true,
                 emit_updater_manifest: false,
-                tool_search_paths: Some(Vec::new()),
+                tool_search_paths: Some(vec![mock_tools]),
             };
             world.wasm_mount_output = Some(bundle_project(&opts).expect("wasm mount_id bundle"));
         }
@@ -906,13 +989,15 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
         }
         "bundle_project packages a WASM bundle with malicious HTML title, styles, and unsafe canvas_id" => {
             let tmp = world.temp_dir.as_ref().expect("temp_dir");
+            let mock_tools = tmp.path().join("mock-tools");
+            create_mock_wasm_bindgen(&mock_tools);
             let cfg = BundleConfig {
                 wasm: WasmBundleConfig {
                     title: Some("<script>alert('xss')</script> & \"Demo\"".to_string()),
                     theme_color: Some("\"><img src=x>".to_string()),
                     background_color: Some("#000</style><script>bad()</script>".to_string()),
                     canvas_id: Some("bad} body{display:none".to_string()),
-                    mount_id: Some("bad} body{display:none".to_string()),
+                    mount_id: None,
                     public_dir: None,
                     optimize: false,
                 },
@@ -930,8 +1015,30 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 plugin_metadata: PluginBundleMetadata::default(),
                 no_sign: true,
                 emit_updater_manifest: false,
-                tool_search_paths: Some(Vec::new()),
+                tool_search_paths: Some(vec![mock_tools]),
             };
+            let missing_tool_opts = BundleOptions {
+                tool_search_paths: Some(Vec::new()),
+                out_dir: tmp.path().join("out-wasm-missing-tool"),
+                ..opts.clone()
+            };
+            assert!(matches!(
+                bundle_project(&missing_tool_opts),
+                Err(BundlerError::MissingExternalTool { ref tool, .. }) if tool == "wasm-bindgen"
+            ));
+
+            let mut unsafe_mount_opts = opts.clone();
+            unsafe_mount_opts.out_dir = tmp.path().join("out-wasm-unsafe-mount");
+            unsafe_mount_opts.config.wasm.mount_id = Some("bad} body{display:none".to_string());
+            let unsafe_mount_out =
+                bundle_project(&unsafe_mount_opts).expect("unsafe mount_id falls back cleanly");
+            let unsafe_mount_html =
+                fs::read_to_string(unsafe_mount_out.artifacts[0].path.join("index.html"))
+                    .expect("unsafe mount html");
+            assert!(!unsafe_mount_html.contains("body{display:none"));
+            assert!(unsafe_mount_html.contains(r#"<div id="draki-app"></div>"#));
+            assert!(!unsafe_mount_html.contains("<canvas"));
+
             world.wasm_xss_output = Some(bundle_project(&opts).expect("wasm xss bundle"));
         }
         r#"index.html escapes all HTML and style-closing payloads and falls back to safe canvas_id "draki-canvas""# => {

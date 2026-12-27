@@ -294,35 +294,57 @@ fn execute_web_step(world: &mut WebDndWorld, step: &Step) {
                 .clone();
             let handlers = rendered.handlers.get(&ctx_id).expect("WebHandlers");
 
-            let start_msg = (handlers.on_pointer_down.as_ref().expect("on_pointer_down"))(
+            let down_msgs = (handlers
+                .on_pointer_down_many
+                .as_ref()
+                .expect("on_pointer_down_many"))(
                 WebPointerEvent {
                     x: 20.0,
                     y: 20.0,
                     button: 0,
                 },
             );
-            let move_msg = (handlers.on_pointer_move.as_ref().expect("on_pointer_move"))(
+            assert_eq!(down_msgs, vec![WebTestMsg::Start("c1".to_string())]);
+
+            let move_msgs = (handlers
+                .on_pointer_move_many
+                .as_ref()
+                .expect("on_pointer_move_many"))(
                 WebPointerEvent {
                     x: 220.0,
                     y: 20.0,
                     button: 0,
                 },
             );
-            let end_msg = (handlers.on_pointer_up.as_ref().expect("on_pointer_up"))(
+            assert_eq!(move_msgs, vec![WebTestMsg::Move(200.0, 0.0)]);
+
+            let up_msgs = (handlers
+                .on_pointer_up_many
+                .as_ref()
+                .expect("on_pointer_up_many"))(
                 WebPointerEvent {
                     x: 220.0,
                     y: 20.0,
                     button: 0,
                 },
             );
-            world.rendered_msgs = vec![start_msg, move_msg, end_msg];
+            assert_eq!(
+                up_msgs,
+                vec![
+                    WebTestMsg::Move(200.0, 0.0),
+                    WebTestMsg::End(Some("col-done".to_string())),
+                ]
+            );
+
+            world.rendered_msgs = [down_msgs, move_msgs, up_msgs].concat();
         }
-        r#"the rendered handlers emit Start("c1"), Move(200, 0), and End("col-done") and clear the active drag"# =>
+        r#"the rendered handlers emit Start("c1"), Move(200, 0), final Move(200, 0), and End("col-done") and clear the active drag"# =>
         {
             assert_eq!(
                 world.rendered_msgs,
                 vec![
                     WebTestMsg::Start("c1".to_string()),
+                    WebTestMsg::Move(200.0, 0.0),
                     WebTestMsg::Move(200.0, 0.0),
                     WebTestMsg::End(Some("col-done".to_string())),
                 ]
@@ -341,13 +363,14 @@ fn execute_web_step(world: &mut WebDndWorld, step: &Step) {
                 .clone();
             let handlers = rendered.handlers.get(&ctx_id).expect("WebHandlers");
 
-            let _ = (handlers.on_pointer_down.as_ref().expect("on_pointer_down"))(
-                WebPointerEvent {
-                    x: 20.0,
-                    y: 20.0,
-                    button: 0,
-                },
-            );
+            let _ = (handlers
+                .on_pointer_down_many
+                .as_ref()
+                .expect("on_pointer_down_many"))(WebPointerEvent {
+                x: 20.0,
+                y: 20.0,
+                button: 0,
+            });
             assert_eq!(
                 world
                     .session
@@ -358,14 +381,18 @@ fn execute_web_step(world: &mut WebDndWorld, step: &Step) {
                     .active_id(),
                 Some("c1")
             );
-            let cancel = (handlers.on_key_down.as_ref().expect("on_key_down"))(WebKeyEvent {
+            let cancels = (handlers
+                .on_key_down_many
+                .as_ref()
+                .expect("on_key_down_many"))(WebKeyEvent {
                 key: "Escape".to_string(),
                 ctrl: false,
                 alt: false,
                 shift: false,
                 meta: false,
             });
-            world.cancel_msg = Some(cancel);
+            assert_eq!(cancels.len(), 1);
+            world.cancel_msg = cancels.into_iter().next();
         }
         "the handler emits Cancel(KeyboardEscape) and clears the active drag" => {
             assert_eq!(

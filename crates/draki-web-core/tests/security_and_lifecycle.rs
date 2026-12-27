@@ -1685,10 +1685,11 @@ fn native_spawn_effect_applies_backpressure_instead_of_dropping_on_full_queue() 
 
     driver.dispatch(BpMsg::LaunchBurst(BURST_SIZE));
 
-    while driver.app().received.len() < BURST_SIZE {
+    // Conservation invariant: BURST_SIZE spawned tasks yield exactly BURST_SIZE true returns.
+    for completed in 0..BURST_SIZE {
         assert!(
             driver.wait_for_async(Duration::from_secs(3)),
-            "timed out waiting for spawned tasks; received only {:?}",
+            "timed out waiting for spawned task #{completed}; received only {:?}",
             driver.app().received
         );
     }
