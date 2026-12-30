@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Dynamic locale negotiation, message catalog, and interpolation plugin for Draki"
+keywords = ["draki", "i18n", "localization", "locale", "gui"]
+categories = ["internationalization", "gui"]
 
 [dependencies]
 derive_more = { version = "2", features = ["display"] }
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

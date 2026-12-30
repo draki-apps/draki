@@ -1,12 +1,40 @@
 {
   "name": "@draki/ui",
   "version": "0.1.0",
+  "description": "Target-agnostic shadcn-style native TSX component library built on @draki/core",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/ui"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "ui",
+    "components",
+    "shadcn",
+    "tsx"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.tsx"
   },
   "draki": {
-    "engines": ["iced", "gpui", "web"],
+    "engines": [
+      "iced",
+      "gpui",
+      "web"
+    ],
     "crates": {}
   },
   "dependencies": {

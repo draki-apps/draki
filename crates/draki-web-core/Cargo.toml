@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Web/DOM and WebAssembly rendering engine runtime for Draki"
+homepage.workspace = true
+readme.workspace = true
+keywords = ["draki", "wasm", "web", "dom", "gui"]
+categories = ["gui", "wasm", "web-programming"]
 
 [features]
 default = ["motion", "chart"]
@@ -12,9 +16,9 @@ motion = ["dep:draki-motion"]
 chart = ["dep:draki-chart"]
 
 [dependencies]
-draki-chart = { path = "../draki-chart", optional = true }
-draki-motion = { path = "../draki-motion", optional = true }
-draki-runtime = { path = "../draki-runtime" }
+draki-chart = { workspace = true, optional = true }
+draki-motion = { workspace = true, optional = true }
+draki-runtime.workspace = true
 flume = { version = "0.12", default-features = false, features = ["async"] }
 thiserror = "2"
 

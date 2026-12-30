@@ -1,12 +1,40 @@
 {
   "name": "@draki/motion",
   "version": "0.1.0",
+  "description": "Declarative spring, decay, FLIP, and keyframe motion primitives for Draki",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/motion"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "motion",
+    "animation",
+    "spring",
+    "tsx"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "web"],
+    "engines": [
+      "iced",
+      "gpui",
+      "web"
+    ],
     "crates": {
       "draki-motion": "0.1"
     },
@@ -14,19 +42,25 @@
       "iced": {
         "draki-iced-core": {
           "version": "0.1",
-          "features": ["motion"]
+          "features": [
+            "motion"
+          ]
         }
       },
       "gpui": {
         "draki-gpui-core": {
           "version": "0.1",
-          "features": ["motion"]
+          "features": [
+            "motion"
+          ]
         }
       },
       "web": {
         "draki-web-core": {
           "version": "0.1",
-          "features": ["motion"]
+          "features": [
+            "motion"
+          ]
         }
       }
     }

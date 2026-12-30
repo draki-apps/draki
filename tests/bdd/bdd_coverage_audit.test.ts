@@ -121,6 +121,7 @@ const PLUGIN_SPECS: Record<string, string[]> = {
 };
 
 const CORE_CRATE_SPECS: Record<string, string[]> = {
+  draki: ["tests/bdd/specs/core_facade.feature"],
   "draki-bundler": ["tests/bdd/specs/core_cli_and_bundler.feature"],
   "draki-chart": ["tests/bdd/specs/core_motion_and_chart.feature"],
   "draki-cli": ["tests/bdd/specs/core_cli_and_bundler.feature"],
@@ -155,6 +156,7 @@ const TS_PACKAGE_SPECS: Record<string, string[]> = {
     "packages/dnd/test/features/dual_engine_codegen.feature",
     "packages/dnd/test/features/web_engine_codegen.feature",
   ],
+  draki: ["tests/bdd/specs/core_facade.feature"],
   "gpui-core": ["tests/bdd/specs/core_engines_iced_gpui_web.feature"],
   "gpui-kit": ["tests/bdd/specs/core_tailwind_mdx_and_kits.feature"],
   i18n: ["tests/bdd/features/11_i18n_dynamic.feature"],
@@ -224,7 +226,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
     }
   });
 
-  test("all 11 core crates in crates/ load every registered Gherkin spec via executable Rust BDD runners", () => {
+  test("all 12 core crates in crates/ load every registered Gherkin spec via executable Rust BDD runners", () => {
     const actualCrates = listSubdirs("crates");
     assert.deepEqual(actualCrates, Object.keys(CORE_CRATE_SPECS).sort());
 
@@ -240,7 +242,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
     }
   });
 
-  test("all 15 TS packages in packages/ load every registered Gherkin spec and are wired into package.json", () => {
+  test("all 16 TS packages in packages/ load every registered Gherkin spec and are wired into package.json", () => {
     const actualPackages = listSubdirs("packages");
     assert.deepEqual(actualPackages, Object.keys(TS_PACKAGE_SPECS).sort());
 

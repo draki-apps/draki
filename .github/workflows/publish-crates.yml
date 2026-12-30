@@ -1,0 +1,53 @@
+name: publish-crates
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish Crates to crates.io (OIDC)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-res0-dev libxcb-xfixes0-dev \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig1-dev libwayland-dev libvulkan-dev libasound2-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: publish-crates
+
+      - name: Dry-run workspace publish
+        run: cargo publish --workspace --dry-run
+
+      - name: Authenticate with crates.io (OIDC)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish workspace crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --workspace

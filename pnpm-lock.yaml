@@ -588,6 +588,12 @@ importers:
         specifier: workspace:*
         version: link:../web-core
 
+  packages/draki:
+    dependencies:
+      '@draki/core':
+        specifier: workspace:*
+        version: link:../core
+
   packages/gpui-core:
     dependencies:
       '@draki/core':

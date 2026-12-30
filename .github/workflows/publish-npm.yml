@@ -1,0 +1,78 @@
+name: publish-npm
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish npm Packages (OIDC)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Check npm version (requires >= 11.5.1 for OIDC Trusted Publishing)
+        run: npm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Publish workspace packages to npm (OIDC + Provenance)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PACK_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$PACK_ROOT"' EXIT
+
+          PACKAGES=(
+            "packages/core"
+            "packages/draki"
+            "packages/tailwind"
+            "packages/motion"
+            "packages/chart"
+            "packages/a11y"
+            "packages/i18n"
+            "packages/menu"
+            "packages/virtual"
+            "packages/mdx"
+            "packages/iced-core"
+            "packages/gpui-core"
+            "packages/web-core"
+            "packages/dnd"
+            "packages/ui"
+            "packages/gpui-kit"
+          )
+
+          for dir in "${PACKAGES[@]}"; do
+            name=$(node -p "require('./${dir}/package.json').name")
+            version=$(node -p "require('./${dir}/package.json').version")
+
+            if npm view "${name}@${version}" version --registry=https://registry.npmjs.org/ >/dev/null 2>&1; then
+              echo "[SKIP] ${name}@${version} is already published on npm."
+              continue
+            fi
+
+            pkg_pack_dir="$(mktemp -d "${PACK_ROOT}/pkg.XXXXXX")"
+            echo "[PACK] ${name}@${version} (${dir})"
+            (cd "${dir}" && pnpm pack --pack-destination "${pkg_pack_dir}")
+            tarballs=("${pkg_pack_dir}"/*.tgz)
+            echo "[PUBLISH] ${name}@${version} -> ${tarballs[0]}"
+            npm publish "${tarballs[0]}" --access public --provenance --registry=https://registry.npmjs.org/
+          done

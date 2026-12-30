@@ -1,7 +1,32 @@
 {
   "name": "@draki/core",
   "version": "0.1.0",
+  "description": "Target-agnostic TSX partial evaluator, contract parser, IR, router, and JSX runtime for Draki",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/core"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "core",
+    "tsx",
+    "compiler",
+    "rust",
+    "native-ui"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./jsx-runtime": "./src/jsx-runtime.ts",
@@ -10,7 +35,11 @@
     "./runner": "./src/runner.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "web"],
+    "engines": [
+      "iced",
+      "gpui",
+      "web"
+    ],
     "crates": {
       "draki-contract": "0.1",
       "draki-ops": "0.1",

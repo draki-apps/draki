@@ -3,6 +3,12 @@ name = "draki-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Pure-Rust CLI (`draki` and `cargo-draki`) for scaffolding, compiling, running, and bundling Draki apps"
+keywords = ["draki", "cli", "gui", "tsx", "native"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "draki"
@@ -16,8 +22,8 @@ path = "src/bin/cargo-draki.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 derive_more = { version = "2", features = ["display"] }
-draki-bundler = { path = "../draki-bundler" }
-draki-runtime = { path = "../draki-runtime" }
+draki-bundler.workspace = true
+draki-runtime.workspace = true
 notify = "9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

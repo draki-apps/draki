@@ -4,11 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Cross-platform accessibility tree and AccessKit integration plugin for Draki"
+keywords = ["draki", "a11y", "accessibility", "accesskit", "gui"]
+categories = ["accessibility", "gui"]
 
 [dependencies]
 accesskit = "0.24"
 derive_more = { version = "2", features = ["display"] }
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

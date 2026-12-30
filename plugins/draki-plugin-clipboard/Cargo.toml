@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Cross-platform system clipboard read and write plugin for Draki applications"
+keywords = ["draki", "clipboard", "desktop", "wasm", "plugin"]
+categories = ["os", "gui"]
 
 [dependencies]
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 flume = { version = "0.12", default-features = false }
 thiserror = "2"
 

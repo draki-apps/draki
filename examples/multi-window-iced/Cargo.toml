@@ -3,6 +3,7 @@ name = "multi-window-iced"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 iced = "0.14"

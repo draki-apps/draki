@@ -1,12 +1,40 @@
 {
   "name": "@draki/chart",
   "version": "0.1.0",
+  "description": "Engine-agnostic TSX chart component kit (Line, Area, Bar, Donut, Scatter, Radar, Sparkline) for Draki",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/chart"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "chart",
+    "dataviz",
+    "tsx",
+    "rust"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "web"],
+    "engines": [
+      "iced",
+      "gpui",
+      "web"
+    ],
     "crates": {
       "draki-chart": "0.1"
     },
@@ -14,19 +42,25 @@
       "iced": {
         "draki-iced-core": {
           "version": "0.1",
-          "features": ["chart"]
+          "features": [
+            "chart"
+          ]
         }
       },
       "gpui": {
         "draki-gpui-core": {
           "version": "0.1",
-          "features": ["chart"]
+          "features": [
+            "chart"
+          ]
         }
       },
       "web": {
         "draki-web-core": {
           "version": "0.1",
-          "features": ["chart"]
+          "features": [
+            "chart"
+          ]
         }
       }
     }

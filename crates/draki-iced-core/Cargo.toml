@@ -3,6 +3,12 @@ name = "draki-iced-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Iced 0.14 companion runtime, custom widgets, motion, chart, and devtools adapters for Draki"
+keywords = ["draki", "iced", "gui", "native", "desktop"]
+categories = ["gui", "rendering"]
 
 [features]
 default = ["host"]
@@ -13,10 +19,10 @@ lottie = ["host", "iced/canvas"]
 devtools = ["host", "iced/advanced", "iced/canvas", "dep:draki-devtools", "dep:raw-window-handle"]
 
 [dependencies]
-draki-runtime = { path = "../draki-runtime" }
-draki-motion = { path = "../draki-motion", optional = true }
-draki-chart = { path = "../draki-chart", optional = true }
-draki-devtools = { path = "../draki-devtools", optional = true }
+draki-runtime.workspace = true
+draki-motion = { workspace = true, optional = true }
+draki-chart = { workspace = true, optional = true }
+draki-devtools = { workspace = true, optional = true }
 iced = { version = "0.14", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 

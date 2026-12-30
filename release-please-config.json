@@ -16,6 +16,21 @@
           "jsonpath": "$.workspace.package.version"
         },
         {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.dependencies.*.version"
+        },
+        {
+          "type": "json",
+          "path": "packages/a11y/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "packages/chart/package.json",
+          "jsonpath": "$.version"
+        },
+        {
           "type": "json",
           "path": "packages/core/package.json",
           "jsonpath": "$.version"
@@ -23,6 +38,11 @@
         {
           "type": "json",
           "path": "packages/dnd/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "packages/draki/package.json",
           "jsonpath": "$.version"
         },
         {
@@ -37,12 +57,22 @@
         },
         {
           "type": "json",
+          "path": "packages/i18n/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
           "path": "packages/iced-core/package.json",
           "jsonpath": "$.version"
         },
         {
           "type": "json",
           "path": "packages/mdx/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "packages/menu/package.json",
           "jsonpath": "$.version"
         },
         {
@@ -58,6 +88,16 @@
         {
           "type": "json",
           "path": "packages/ui/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "packages/virtual/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "packages/web-core/package.json",
           "jsonpath": "$.version"
         }
       ]

@@ -1,12 +1,40 @@
 {
   "name": "@draki/i18n",
   "version": "0.1.0",
+  "description": "Internationalization and dynamic locale bindings for Draki TSX applications",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/i18n"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "i18n",
+    "localization",
+    "tsx",
+    "rust"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "web"],
+    "engines": [
+      "iced",
+      "gpui",
+      "web"
+    ],
     "crates": {
       "draki-plugin-i18n": "0.1"
     }

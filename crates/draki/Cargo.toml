@@ -1,0 +1,19 @@
+[package]
+name = "draki"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Compile-time TSX-to-Native declarative routing and view framework facade for Rust UI engines"
+keywords = ["ui", "gui", "tsx", "native", "framework"]
+categories = ["gui", "development-tools"]
+
+[dependencies]
+draki-contract.workspace = true
+draki-ops.workspace = true
+draki-runtime.workspace = true
+
+[dev-dependencies]
+draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }

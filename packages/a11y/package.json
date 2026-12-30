@@ -1,12 +1,40 @@
 {
   "name": "@draki/a11y",
   "version": "0.1.0",
+  "description": "Accessibility primitives and ARIA metadata bindings for Draki TSX applications",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/a11y"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "a11y",
+    "accessibility",
+    "tsx",
+    "rust"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "web"],
+    "engines": [
+      "iced",
+      "gpui",
+      "web"
+    ],
     "crates": {
       "draki-plugin-a11y": "0.1"
     }

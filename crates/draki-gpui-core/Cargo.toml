@@ -3,6 +3,12 @@ name = "draki-gpui-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "GPUI 0.3 and gpui-component companion runtime, glass window host, and adapters for Draki"
+keywords = ["draki", "gpui", "gui", "native", "desktop"]
+categories = ["gui", "rendering"]
 
 [features]
 default = ["motion"]
@@ -13,11 +19,11 @@ chart = ["dep:draki-chart"]
 devtools-capture = ["devtools", "gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
-draki-chart = { path = "../draki-chart", optional = true }
-draki-devtools = { path = "../draki-devtools", optional = true }
-draki-motion = { path = "../draki-motion", optional = true }
-draki-plugin-screenshot = { path = "../../plugins/draki-plugin-screenshot", optional = true }
-draki-runtime = { path = "../draki-runtime" }
+draki-chart = { workspace = true, optional = true }
+draki-devtools = { workspace = true, optional = true }
+draki-motion = { workspace = true, optional = true }
+draki-plugin-screenshot = { workspace = true, optional = true }
+draki-runtime.workspace = true
 gpui = "=0.3.0"
 gpui-component = "1.1"
 raw-window-handle = "0.6"
