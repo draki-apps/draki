@@ -1327,7 +1327,6 @@ mod tests {
         let meta = web_plugin.metadata();
         assert!(meta.supports_target(TargetPlatform::Wasm));
         assert!(meta.supports_engine(EngineKind::Web));
-        assert!(meta.supports_engine(EngineKind::Tui));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
 
@@ -1811,7 +1810,8 @@ mod tests {
         assert_eq!(os_plugin.supported_engines(), DESKTOP_ENGINES);
         assert!(!os_plugin.metadata().supports_target(TargetPlatform::Wasm));
         assert!(!os_plugin.metadata().supports_engine(EngineKind::Web));
-        assert!(os_plugin.metadata().supports_engine(EngineKind::Tui));
+        assert!(os_plugin.metadata().supports_engine(EngineKind::Iced));
+        assert!(os_plugin.metadata().supports_engine(EngineKind::Gpui));
 
         let mut web_host = AppLifecycle::with_target_and_capacity(
             "WebHost",
@@ -1827,16 +1827,5 @@ mod tests {
                 target: TargetPlatform::Wasm,
             })
         ));
-
-        let mut tui_host = AppLifecycle::with_target_and_capacity(
-            "TuiHost",
-            "dev.draki.tuihost",
-            EngineKind::Tui,
-            TargetPlatform::Linux,
-            8,
-        );
-        tui_host
-            .register_plugin(SecretStorePlugin::new("dev.draki.tui").unwrap())
-            .expect("OsKeyringBackend must still support desktop TUI");
     }
 }

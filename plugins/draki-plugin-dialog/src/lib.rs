@@ -874,7 +874,6 @@ mod tests {
         assert_eq!(native.supported_engines(), NATIVE_GUI_ENGINES);
         assert!(!native.metadata().supports_target(TargetPlatform::Wasm));
         assert!(!native.metadata().supports_engine(EngineKind::Web));
-        assert!(!native.metadata().supports_engine(EngineKind::Tui));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebNativeDialogReject",

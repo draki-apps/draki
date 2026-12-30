@@ -49,4 +49,4 @@ Feature: Secret Store Plugin
     When I configure SecretStorePlugin with keychain access group "TEAM123.dev.draki.shared"
     Then merged bundle metadata contains entitlement "keychain-access-groups:TEAM123.dev.draki.shared"
     And configuring a blank keychain access group fails with InvalidService
-    And SecretStorePlugin registers cleanly across ALL_ENGINES including Iced, Gpui, Tui, and Web on Wasm
+    And SecretStorePlugin registers cleanly across ALL_ENGINES including Iced, Gpui, and Web on Wasm

@@ -1114,6 +1114,15 @@ export default defineConfig({
       const parsed = await parseDrakiJson(webCfg);
       assert.equal(parsed.engine, "web");
 
+      const tuiCfg = join(dir, "tui.json");
+      await writeFile(tuiCfg, JSON.stringify({ engine: "tui" }), "utf8");
+      await assert.rejects(
+        () => parseDrakiJson(tuiCfg),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          err.message.includes('must specify "engine" as "iced", "gpui", or "web"'),
+      );
+
       const webAndIcedPlugin: CompilerPlugin = {
         name: "@acme/draki-custom",
         supportedEngines: ["iced", "web"],
@@ -1126,7 +1135,7 @@ export default defineConfig({
       assert.equal(pluginSupportsEngine(webAndIcedPlugin, "web"), true);
       assert.equal(pluginSupportsEngine(webAndIcedPlugin, "iced"), true);
       assert.equal(pluginSupportsEngine(webAndIcedPlugin, "gpui"), false);
-      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "tui"), false);
+      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "custom"), false);
 
       // Emitters-inferred and unrestricted fallback branches
       assert.equal(pluginSupportsEngine({ emitters: { web: () => "" } }, "web"), true);

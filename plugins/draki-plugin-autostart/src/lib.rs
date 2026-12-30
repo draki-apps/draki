@@ -1202,7 +1202,6 @@ mod tests {
         assert!(!meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
-        assert!(meta.supports_engine(EngineKind::Tui));
 
         let mut web_engine_host = AppLifecycle::with_target_and_capacity(
             "WebEngineDesktop",

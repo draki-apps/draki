@@ -148,7 +148,7 @@ pub fn build_cargo_debug_args(spec: &CargoDebugArgs<'_>) -> Vec<String> {
                 }
             }
         }
-        Engine::Tui | Engine::Web => {}
+        Engine::Web => {}
     }
 
     if !features.is_empty() {
@@ -243,14 +243,6 @@ pub fn format_debug_banner(
             } else {
                 out.push_str(
                     "  • Iced DevTools:   Pass --iced-debug or --time-travel to enable F12 Comet DevTools\n",
-                );
-            }
-        }
-        Engine::Tui => {
-            out.push_str("  • TUI Runtime:     Ratatui + Crossterm (Tab/Shift+Tab focus, Ctrl+C quit)\n");
-            if iced_debug || time_travel {
-                out.push_str(
-                    "  • Note:            --iced-debug / --time-travel only apply to Iced and were ignored\n",
                 );
             }
         }
@@ -2160,13 +2152,11 @@ mod tests {
                 "--cfg",
                 "iced",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
-                "--check-cfg",
-                "cfg(tui)",
                 "--check-cfg",
                 "cfg(web)",
             ]
@@ -2198,13 +2188,11 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
-                "--check-cfg",
-                "cfg(tui)",
                 "--check-cfg",
                 "cfg(web)",
             ]
@@ -2229,13 +2217,11 @@ mod tests {
                 "--cfg",
                 "web",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
+                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
-                "--check-cfg",
-                "cfg(tui)",
                 "--check-cfg",
                 "cfg(web)",
             ]

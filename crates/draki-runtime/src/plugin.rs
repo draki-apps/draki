@@ -423,7 +423,7 @@ impl PluginMetadata {
 }
 
 /// Cross-engine plugin interface executed by `draki-iced-core`, `draki-gpui-core`,
-/// `draki-tui-core`, and `draki-web-core` hosts.
+/// and `draki-web-core` hosts.
 pub trait DrakiPlugin: Send + 'static {
     /// Unique lowercase plugin identifier (e.g. `"screenshot"`, `"tray"`).
     fn name(&self) -> &'static str;

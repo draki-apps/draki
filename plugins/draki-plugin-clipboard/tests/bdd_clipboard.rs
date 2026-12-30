@@ -136,7 +136,6 @@ fn parse_engine(raw: &str) -> EngineKind {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
         "Web" => EngineKind::Web,
-        "Tui" => EngineKind::Tui,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -656,5 +655,5 @@ fn bdd_plugin_clipboard_feature() {
     );
     let feature = parse_feature_file(&path);
     let executed = run_feature::<ClipboardWorld>(&feature, execute_step);
-    assert_eq!(executed, 11);
+    assert_eq!(executed, 10);
 }

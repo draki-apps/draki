@@ -161,7 +161,6 @@ fn render_cargo_toml(pkg_name: &str, engine: Engine) -> String {
         Engine::Gpui => {
             "gpui = \"=0.3.0\"\ngpui-component = \"1.1\"\ndraki-gpui-core = \"0.1\""
         }
-        Engine::Tui => "draki-tui-core = \"0.1\"",
         Engine::Web => "draki-web-core = \"0.1\"",
     };
 
@@ -277,15 +276,6 @@ use generated::App;
 
 pub fn main() {
     App::run();
-}
-"#
-        .to_string(),
-        Engine::Tui => r#"mod generated;
-
-use generated::App;
-
-pub fn main() -> Result<(), draki_tui_core::TuiError> {
-    App::run()
 }
 "#
         .to_string(),

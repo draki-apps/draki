@@ -6,7 +6,7 @@
     ".": "./src/index.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "tui", "web"],
+    "engines": ["iced", "gpui", "web"],
     "crates": {
       "draki-plugin-menu": "0.1"
     }

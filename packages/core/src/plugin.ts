@@ -1,10 +1,10 @@
 import type { IrChild, IrExpr, IrNode, IrValue, LocalStateDecl } from "./types.ts";
 
 /** Canonical rendering engines supported by Draki. */
-export type DrakiEngine = "iced" | "gpui" | "tui" | "web";
+export type DrakiEngine = "iced" | "gpui" | "web";
 
 /** Ordered list of all official Draki rendering engines. */
-export const ALL_DRAKI_ENGINES: readonly DrakiEngine[] = ["iced", "gpui", "tui", "web"];
+export const ALL_DRAKI_ENGINES: readonly DrakiEngine[] = ["iced", "gpui", "web"];
 
 /**
  * Engine-provided emit facade passed to compiler plugin node emitters.

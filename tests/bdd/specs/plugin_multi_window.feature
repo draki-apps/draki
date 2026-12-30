@@ -176,13 +176,12 @@ Feature: Multi-Window Lifecycle, Bus Commands, Messaging, and Close Policies
     When I attempt to post a message on an unconfigured WebMultiWindowBridge
     Then the last bridge operation failed with "WebBridge"
 
-  Scenario Outline: Enforce GUI_ENGINES compatibility for MultiWindowPlugin
+  Scenario Outline: Support GUI_ENGINES compatibility for MultiWindowPlugin
     When I register MultiWindowPlugin on engine "<engine>" and target "<target>"
-    Then multi-window plugin registration result is "<outcome>"
+    Then multi-window plugin registration succeeds with GUI_ENGINES and ALL_TARGETS
 
     Examples:
-      | engine | target | outcome           |
-      | Iced   | Macos  | ok                |
-      | Gpui   | Linux  | ok                |
-      | Web    | Wasm   | ok                |
-      | Tui    | Linux  | UnsupportedEngine |
+      | engine | target |
+      | Iced   | Macos  |
+      | Gpui   | Linux  |
+      | Web    | Wasm   |

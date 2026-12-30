@@ -919,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_web_engine_and_wasm_target_rejects_tui_and_web_bridge_works() {
+    fn supports_web_engine_and_wasm_target_and_web_bridge_works() {
         let plugin = MultiWindowPlugin::new();
         assert_eq!(plugin.supported_targets(), ALL_TARGETS);
         assert_eq!(plugin.supported_engines(), GUI_ENGINES);
@@ -928,7 +928,6 @@ mod tests {
         assert!(meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
-        assert!(!meta.supports_engine(EngineKind::Tui));
 
         // Registers, boots, opens/navigates/messages/closes cleanly on EngineKind::Web + Wasm.
         let mut web_host = AppLifecycle::with_target_and_capacity(
@@ -974,26 +973,6 @@ mod tests {
         assert!(matches!(
             rx.try_recv().unwrap(),
             AppCommand::Plugin(ev) if ev.plugin == PLUGIN_NAME && ev.kind == "message"
-        ));
-
-        // TUI engine is rejected.
-        let mut tui_host = AppLifecycle::with_target_and_capacity(
-            "TuiApp",
-            "dev.draki.tui",
-            EngineKind::Tui,
-            TargetPlatform::Linux,
-            8,
-        );
-        let err = tui_host
-            .register_plugin(MultiWindowPlugin::new())
-            .err()
-            .expect("multi-window must reject TUI engine");
-        assert!(matches!(
-            err,
-            PluginError::UnsupportedEngine {
-                plugin: PLUGIN_NAME,
-                engine: EngineKind::Tui,
-            }
         ));
 
         // WebMultiWindowBridge opens popups deterministically and posts cross-tab messages.

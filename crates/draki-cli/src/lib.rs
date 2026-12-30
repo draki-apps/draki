@@ -178,11 +178,13 @@ mod tests {
             clap::error::ErrorKind::MissingRequiredArgument
         );
 
-        let unknown_engine = Cli::try_parse_from(normalize_argv(os_args(&[
-            "draki", "init", "app", "--engine", "gtk",
-        ])))
-        .expect_err("unknown engine must fail");
-        assert_eq!(unknown_engine.kind(), clap::error::ErrorKind::InvalidValue);
+        for invalid in ["gtk", "tui"] {
+            let unknown_engine = Cli::try_parse_from(normalize_argv(os_args(&[
+                "draki", "init", "app", "--engine", invalid,
+            ])))
+            .expect_err("unknown engine must fail");
+            assert_eq!(unknown_engine.kind(), clap::error::ErrorKind::InvalidValue);
+        }
 
         let unknown_bundle = Cli::try_parse_from(normalize_argv(os_args(&[
             "draki",

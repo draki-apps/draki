@@ -135,13 +135,12 @@ Feature: Window State Persistence, Controller Commands, and Vibrancy
     Then boot fails with plugin error "InitFailed"
     And the corrupt file still contains "{corrupt"
 
-  Scenario Outline: Enforce GUI_ENGINES compatibility for WindowPlugin
+  Scenario Outline: Support GUI_ENGINES compatibility for WindowPlugin and enforce NATIVE_GUI_ENGINES on file-backed stores
     When I register WindowPlugin on engine "<engine>" and target "<target>"
-    Then plugin registration result is "<outcome>"
+    Then window plugin registration succeeds with GUI_ENGINES and file-backed WindowPlugin rejects Web and Wasm
 
     Examples:
-      | engine | target  | outcome           |
-      | Iced   | Macos   | ok                |
-      | Gpui   | Linux   | ok                |
-      | Web    | Wasm    | ok                |
-      | Tui    | Linux   | UnsupportedEngine |
+      | engine | target |
+      | Iced   | Macos  |
+      | Gpui   | Linux  |
+      | Web    | Wasm   |

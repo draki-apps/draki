@@ -1,8 +1,8 @@
-@headless @iced @gpui @tui @web
+@headless @iced @gpui @web
 Feature: Accessibility (a11y) Plugin, AccessKit Bridge, Focus Traps, and WCAG 2.1 Auditing
   As a Draki application developer
   I want an external accessibility plugin extending Draki core without modifying core internals
-  So that desktop, terminal, and web UIs expose valid AccessKit trees, deterministic focus traps,
+  So that desktop and web UIs expose valid AccessKit trees, deterministic focus traps,
   screen-reader announcements, and compile-time + runtime WCAG 2.1 checks
 
   @rust @ts

@@ -10,7 +10,7 @@ Both `draki` and `cargo draki` expose the exact same subcommand interface (`crat
 Scaffold a new flat Draki project without `build.rs`.
 
 ```bash
-draki init <DIR> [--engine iced|gpui|tui|web] [--name <CRATE_NAME>]
+draki init <DIR> [--engine iced|gpui|web] [--name <CRATE_NAME>]
 ```
 
 ## `draki add`
@@ -62,7 +62,7 @@ draki dev [--config draki.json] [--devtools-port 9229] [--codegen-only] \
 Print supported target platforms, default triples, and bundle formats per rendering engine.
 
 ```bash
-draki targets [--engine iced|gpui|tui|web] [--json]
+draki targets [--engine iced|gpui|web] [--json]
 ```
 
 ## `draki bundle`

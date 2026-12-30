@@ -73,5 +73,4 @@ Feature: Cross-Platform Clipboard Backends, Image Validation, and RAII Watcher
       | Iced   | Macos   |
       | Gpui   | Linux   |
       | Web    | Wasm    |
-      | Tui    | Linux   |
       | Iced   | Windows |

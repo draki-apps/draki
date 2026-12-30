@@ -307,30 +307,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             .expect_err("unknown triple must fail");
             assert!(matches!(err, BundlerError::UnsupportedTarget { .. }));
         }
-        r#"plan_bundle rejects "tui" targeting "wasm32-unknown-unknown" and "web" targeting "x86_64-unknown-linux-gnu""# => {
-            let tui_err = plan_bundle(&BundlePlanRequest {
-                engine: EngineKind::Tui,
-                target_dir: PathBuf::from("target"),
-                binary_name: "demo".to_string(),
-                host_triple: "aarch64-apple-darwin".to_string(),
-                target: Some("wasm32-unknown-unknown".to_string()),
-                requested_formats: None,
-                configured_formats: Vec::new(),
-                runner: BuildRunner::Auto,
-                out_dir: None,
-                explicit_binary: None,
-                release: true,
-                emit_updater_manifest: false,
-            })
-            .expect_err("tui on wasm must fail");
-            assert!(matches!(
-                tui_err,
-                BundlerError::EngineUnsupportedTarget {
-                    engine: EngineKind::Tui,
-                    target: TargetPlatform::Wasm
-                }
-            ));
-
+        r#"plan_bundle rejects "web" targeting "x86_64-unknown-linux-gnu""# => {
             let web_err = plan_bundle(&BundlePlanRequest {
                 engine: EngineKind::Web,
                 target_dir: PathBuf::from("target"),

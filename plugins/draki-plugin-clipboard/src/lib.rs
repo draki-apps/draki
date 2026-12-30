@@ -735,7 +735,8 @@ mod tests {
         assert_eq!(desktop_only.supported_engines(), DESKTOP_ENGINES);
         assert!(!desktop_only.metadata().supports_target(TargetPlatform::Wasm));
         assert!(!desktop_only.metadata().supports_engine(EngineKind::Web));
-        assert!(desktop_only.metadata().supports_engine(EngineKind::Tui));
+        assert!(desktop_only.metadata().supports_engine(EngineKind::Iced));
+        assert!(desktop_only.metadata().supports_engine(EngineKind::Gpui));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebClipRejectStub",

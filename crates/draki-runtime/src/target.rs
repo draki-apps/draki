@@ -172,20 +172,18 @@ pub const CARGO_ENCODED_RUSTFLAGS_SEP: char = '\x1f';
 pub enum EngineKind {
     Iced,
     Gpui,
-    Tui,
     Web,
 }
 
-/// All supported Draki rendering engines (`iced`, `gpui`, `tui`, `web`).
+/// All supported Draki rendering engines (`iced`, `gpui`, `web`).
 pub const ALL_ENGINES: &[EngineKind] = &[
     EngineKind::Iced,
     EngineKind::Gpui,
-    EngineKind::Tui,
     EngineKind::Web,
 ];
 
-/// Desktop-capable rendering engines (`iced`, `gpui`, `tui`).
-pub const DESKTOP_ENGINES: &[EngineKind] = &[EngineKind::Iced, EngineKind::Gpui, EngineKind::Tui];
+/// Desktop-capable rendering engines (`iced`, `gpui`).
+pub const DESKTOP_ENGINES: &[EngineKind] = &[EngineKind::Iced, EngineKind::Gpui];
 
 /// Graphical UI rendering engines (`iced`, `gpui`, `web`).
 pub const GUI_ENGINES: &[EngineKind] = &[EngineKind::Iced, EngineKind::Gpui, EngineKind::Web];
@@ -213,7 +211,6 @@ impl EngineKind {
         match self {
             Self::Iced => "@draki/iced-core",
             Self::Gpui => "@draki/gpui-core",
-            Self::Tui => "@draki/tui-core",
             Self::Web => "@draki/web-core",
         }
     }
@@ -223,7 +220,6 @@ impl EngineKind {
         match self {
             Self::Iced => "draki-iced-core",
             Self::Gpui => "draki-gpui-core",
-            Self::Tui => "draki-tui-core",
             Self::Web => "draki-web-core",
         }
     }
@@ -233,7 +229,6 @@ impl EngineKind {
         match self {
             Self::Iced => "iced",
             Self::Gpui => "gpui",
-            Self::Tui => "tui",
             Self::Web => "web",
         }
     }
@@ -252,12 +247,6 @@ impl EngineKind {
                 supported_targets: ALL_TARGETS,
                 supports_raw_window_handle: true,
                 supports_wasm_bundle: true,
-            },
-            Self::Tui => EngineCapabilities {
-                engine: Self::Tui,
-                supported_targets: DESKTOP_TARGETS,
-                supports_raw_window_handle: false,
-                supports_wasm_bundle: false,
             },
             Self::Web => EngineCapabilities {
                 engine: Self::Web,
@@ -530,13 +519,6 @@ mod tests {
                 &[BundleFormat::PortableZip, BundleFormat::Nsis]
             );
         }
-        assert!(EngineKind::Tui.supports_target(TargetPlatform::Macos));
-        assert!(EngineKind::Tui.supports_target(TargetPlatform::Linux));
-        assert!(EngineKind::Tui.supports_target(TargetPlatform::Windows));
-        assert!(!EngineKind::Tui.supports_target(TargetPlatform::Wasm));
-        assert!(EngineKind::Tui.supported_bundles(TargetPlatform::Wasm).is_empty());
-        assert!(!EngineKind::Tui.capabilities().supports_raw_window_handle);
-        assert!(!EngineKind::Tui.capabilities().supports_wasm_bundle);
 
         assert!(EngineKind::Web.supports_target(TargetPlatform::Wasm));
         assert!(!EngineKind::Web.supports_target(TargetPlatform::Macos));
@@ -575,20 +557,17 @@ mod tests {
             &[
                 EngineKind::Iced,
                 EngineKind::Gpui,
-                EngineKind::Tui,
                 EngineKind::Web,
             ]
         );
 
         let expected_check_cfgs = [
             "--check-cfg",
-            "cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
+            "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
             "--check-cfg",
             "cfg(iced)",
             "--check-cfg",
             "cfg(gpui)",
-            "--check-cfg",
-            "cfg(tui)",
             "--check-cfg",
             "cfg(web)",
         ];
@@ -596,7 +575,6 @@ mod tests {
         for (engine, name) in [
             (EngineKind::Iced, "iced"),
             (EngineKind::Gpui, "gpui"),
-            (EngineKind::Tui, "tui"),
             (EngineKind::Web, "web"),
         ] {
             let mut expected = vec![
@@ -674,12 +652,10 @@ mod tests {
             "engine=\"iced\"",
             "--cfg=iced",
             "--check-cfg",
-            "cfg(engine, values(\"iced\", \"gpui\", \"tui\", \"web\"))",
+            "cfg(engine, values(\"iced\", \"gpui\", \"web\"))",
             "--check-cfg=cfg(iced)",
             "--check-cfg",
             "cfg(gpui)",
-            "--check-cfg",
-            "cfg(tui)",
             "--check-cfg",
             "cfg(web)",
             "--cfg",
@@ -762,7 +738,7 @@ mod tests {
         // stale engine flags in ambient RUSTFLAGS are also stripped on engine switch.
         let lookalikes_and_eq = [
             "--cfg=engine=\"iced\"",
-            "--check-cfg=cfg(engine,values(\"iced\",\"gpui\",\"tui\",\"web\"))",
+            "--check-cfg=cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
             "--cfg",
             "iced_custom",
             "--cfg=iced_custom",

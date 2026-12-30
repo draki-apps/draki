@@ -71,8 +71,7 @@ pub trait MenuBackend: Send + Sync {
         ALL_TARGETS
     }
 
-    /// Declares the rendering engines supported by this backend (defaults to [`GUI_ENGINES`],
-    /// never including [`EngineKind::Tui`]).
+    /// Declares the rendering engines supported by this backend (defaults to [`GUI_ENGINES`]).
     fn supported_engines(&self) -> &'static [EngineKind] {
         GUI_ENGINES
     }

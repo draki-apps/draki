@@ -71,5 +71,5 @@ Feature: Global Hotkey Plugin
     Then WebHotkeyBackend has 0 registered shortcuts remaining
 
   @rust
-  Scenario: GlobalHotkeyPlugin enforces GUI_ENGINES compatibility rejecting Tui
-    Then GlobalHotkeyPlugin accepts engines "Iced", "Gpui", and "Web" and rejects "Tui"
+  Scenario: GlobalHotkeyPlugin enforces GUI_ENGINES on web and NATIVE_GUI_ENGINES on native backends
+    Then GlobalHotkeyPlugin accepts engines "Iced", "Gpui", and "Web" on web and rejects Web and Wasm on native backends

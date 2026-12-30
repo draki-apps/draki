@@ -12,8 +12,9 @@ use draki_plugin_window::{
     apply_web_window_title,
 };
 use draki_runtime::{
-    AppCommand, AppLifecycle, CommandReceiver, CommandTryRecvError, EngineKind, PluginError,
-    TargetPlatform, WindowCommand, WindowHandleRef,
+    ALL_TARGETS, AppCommand, AppLifecycle, CommandReceiver, CommandTryRecvError, DESKTOP_TARGETS,
+    DrakiPlugin, EngineKind, GUI_ENGINES, NATIVE_GUI_ENGINES, PluginError, TargetPlatform,
+    WindowCommand, WindowHandleRef,
 };
 use tempfile::TempDir;
 
@@ -80,7 +81,6 @@ fn parse_engine(raw: &str) -> EngineKind {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
         "Web" => EngineKind::Web,
-        "Tui" => EngineKind::Tui,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -859,27 +859,55 @@ fn execute_step(world: &mut WindowWorld, step: &Step) {
         return;
     }
 
-    if let Some(outcome) = text
-        .strip_prefix("plugin registration result is \"")
-        .and_then(|s| s.strip_suffix('"'))
+    if text
+        == "window plugin registration succeeds with GUI_ENGINES and file-backed WindowPlugin rejects Web and Wasm"
     {
         let res = world
             .last_register_result
             .take()
             .expect("register result must exist");
-        match outcome {
-            "ok" => res.expect("registration should succeed"),
-            "UnsupportedEngine" => {
-                assert!(matches!(
-                    res,
-                    Err(PluginError::UnsupportedEngine {
-                        plugin: "window",
-                        engine: EngineKind::Tui,
-                    })
-                ));
-            }
-            other => panic!("unknown registration outcome `{other}`"),
-        }
+        res.expect("registration should succeed");
+
+        let probe = WindowPlugin::new(InMemoryWindowStateStore::new(None).expect("empty store"));
+        assert_eq!(probe.supported_targets(), ALL_TARGETS);
+        assert_eq!(probe.supported_engines(), GUI_ENGINES);
+
+        let dir = TempDir::new().expect("temp dir");
+        let file_probe = WindowPlugin::with_file(dir.path().join("window-state.json"));
+        assert_eq!(file_probe.supported_targets(), DESKTOP_TARGETS);
+        assert_eq!(file_probe.supported_engines(), NATIVE_GUI_ENGINES);
+
+        let mut wasm_host = AppLifecycle::with_target_and_capacity(
+            "WasmRejectFileWindow",
+            "dev.draki.wasmrejectfilewindow",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            4,
+        );
+        assert!(matches!(
+            wasm_host.register_plugin(file_probe),
+            Err(PluginError::UnsupportedPlatform {
+                plugin: "window",
+                target: TargetPlatform::Wasm,
+            })
+        ));
+
+        let mut web_linux_host = AppLifecycle::with_target_and_capacity(
+            "WebLinuxRejectFileWindow",
+            "dev.draki.weblinuxrejectfilewindow",
+            EngineKind::Web,
+            TargetPlatform::Linux,
+            4,
+        );
+        assert!(matches!(
+            web_linux_host.register_plugin(WindowPlugin::with_file(
+                dir.path().join("window-state-linux.json")
+            )),
+            Err(PluginError::UnsupportedEngine {
+                plugin: "window",
+                engine: EngineKind::Web,
+            })
+        ));
         return;
     }
 
@@ -891,5 +919,5 @@ fn bdd_plugin_window_feature() {
     let path = resolve_workspace_file(env!("CARGO_MANIFEST_DIR"), "tests/bdd/specs/plugin_window.feature");
     let feature = parse_feature_file(&path);
     let executed = run_feature::<WindowWorld>(&feature, execute_step);
-    assert_eq!(executed, 13);
+    assert_eq!(executed, 12);
 }

@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn bundle_metadata_contributes_plist_reason_supports_gui_and_web_engines_and_rejects_tui() {
+    fn bundle_metadata_contributes_plist_reason_and_supports_gui_and_web_engines() {
         let default_plugin = ScreenshotPlugin::web();
         assert_eq!(default_plugin.supported_targets(), ALL_TARGETS);
         assert_eq!(default_plugin.supported_engines(), GUI_ENGINES);
@@ -1022,7 +1022,6 @@ mod tests {
         assert!(meta_info.supports_engine(EngineKind::Web));
         assert!(meta_info.supports_engine(EngineKind::Iced));
         assert!(meta_info.supports_engine(EngineKind::Gpui));
-        assert!(!meta_info.supports_engine(EngineKind::Tui));
         assert_eq!(
             default_plugin.bundle_metadata().macos_info_plist,
             vec![(
@@ -1071,22 +1070,6 @@ mod tests {
         wasm_host
             .register_plugin(ScreenshotPlugin::web())
             .expect("screenshot plugin must support EngineKind::Web on Wasm");
-
-        // TUI engine is rejected.
-        let mut tui_host = AppLifecycle::with_target_and_capacity(
-            "SnapToolTui",
-            "dev.draki.snap.tui",
-            EngineKind::Tui,
-            TargetPlatform::Linux,
-            8,
-        );
-        assert!(matches!(
-            tui_host.register_plugin(ScreenshotPlugin::web()),
-            Err(draki_runtime::PluginError::UnsupportedEngine {
-                plugin: PLUGIN_NAME,
-                engine: EngineKind::Tui,
-            })
-        ));
     }
 
     #[test]
@@ -1686,7 +1669,7 @@ mod tests {
             Err(ScreenshotError::CaptureFailed(ref msg)) if msg.contains("RGBA buffer length mismatch")
         ));
 
-        // Native XcapBackend is desktop-only and rejects Web/Wasm/Tui via AppLifecycle.
+        // Native XcapBackend is desktop-only and rejects Web/Wasm via AppLifecycle.
         #[cfg(not(target_arch = "wasm32"))]
         {
             let native_plugin = ScreenshotPlugin::new();
@@ -1694,7 +1677,6 @@ mod tests {
             assert_eq!(native_plugin.supported_engines(), NATIVE_GUI_ENGINES);
             assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
             assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
-            assert!(!native_plugin.metadata().supports_engine(EngineKind::Tui));
 
             let mut wasm_host = AppLifecycle::with_target_and_capacity(
                 "WebSnapRejectNative",
@@ -1711,18 +1693,18 @@ mod tests {
                 })
             ));
 
-            let mut tui_host = AppLifecycle::with_target_and_capacity(
-                "TuiSnapRejectNative",
-                "dev.draki.tuisnaprejectnative",
-                EngineKind::Tui,
+            let mut web_on_linux = AppLifecycle::with_target_and_capacity(
+                "WebEngineSnapRejectNative",
+                "dev.draki.webenginesnaprejectnative",
+                EngineKind::Web,
                 TargetPlatform::Linux,
                 4,
             );
             assert!(matches!(
-                tui_host.register_plugin(ScreenshotPlugin::new()),
+                web_on_linux.register_plugin(ScreenshotPlugin::new()),
                 Err(draki_runtime::PluginError::UnsupportedEngine {
                     plugin: PLUGIN_NAME,
-                    engine: EngineKind::Tui,
+                    engine: EngineKind::Web,
                 })
             ));
         }

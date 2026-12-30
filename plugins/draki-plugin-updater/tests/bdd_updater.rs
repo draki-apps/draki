@@ -281,7 +281,6 @@ fn parse_engine(raw: &str) -> EngineKind {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
         "Web" => EngineKind::Web,
-        "Tui" => EngineKind::Tui,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -654,7 +653,7 @@ impl UpdaterWorld {
                 assert_eq!(probe.supported_targets(), DESKTOP_TARGETS);
                 assert_eq!(probe.supported_engines(), DESKTOP_ENGINES);
 
-                for engine in [EngineKind::Iced, EngineKind::Gpui, EngineKind::Tui] {
+                for engine in [EngineKind::Iced, EngineKind::Gpui] {
                     let mut host = AppLifecycle::with_target_and_capacity(
                         "DesktopUpdater",
                         "dev.draki.updater.desk",

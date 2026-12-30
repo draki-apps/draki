@@ -94,7 +94,6 @@ fn parse_engine(raw: &str) -> EngineKind {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
         "Web" => EngineKind::Web,
-        "Tui" => EngineKind::Tui,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -548,5 +547,5 @@ fn bdd_plugin_opener_feature() {
     );
     let feature = parse_feature_file(&path);
     let executed = run_feature::<OpenerWorld>(&feature, execute_step);
-    assert_eq!(executed, 17);
+    assert_eq!(executed, 16);
 }

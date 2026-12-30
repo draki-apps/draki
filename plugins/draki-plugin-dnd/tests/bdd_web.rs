@@ -46,7 +46,6 @@ struct WebDndWorld {
     plugin_supports_web: bool,
     plugin_supports_iced: bool,
     plugin_supports_gpui: bool,
-    plugin_supports_tui: bool,
     plugin_engines: Option<&'static [EngineKind]>,
     host: Option<AppLifecycle>,
     cmd_rx: Option<CommandReceiver>,
@@ -71,7 +70,6 @@ fn execute_plugin_step(world: &mut WebDndWorld, step: &Step) -> bool {
             world.plugin_supports_web = meta.supports_engine(EngineKind::Web);
             world.plugin_supports_iced = meta.supports_engine(EngineKind::Iced);
             world.plugin_supports_gpui = meta.supports_engine(EngineKind::Gpui);
-            world.plugin_supports_tui = meta.supports_engine(EngineKind::Tui);
             let registry = plugin.registry();
 
             let mut host = AppLifecycle::with_target_and_capacity(
@@ -112,13 +110,12 @@ fn execute_plugin_step(world: &mut WebDndWorld, step: &Step) -> bool {
             ));
             true
         }
-        "DndPlugin supports EngineKind::Web, EngineKind::Iced, and EngineKind::Gpui but excludes EngineKind::Tui" =>
+        "DndPlugin supports EngineKind::Web, EngineKind::Iced, and EngineKind::Gpui" =>
         {
             assert_eq!(world.plugin_engines, Some(GUI_ENGINES));
             assert!(world.plugin_supports_web);
             assert!(world.plugin_supports_iced);
             assert!(world.plugin_supports_gpui);
-            assert!(!world.plugin_supports_tui);
             true
         }
         "the registry context executes a pointer drag and broadcasts drag_start and drag_end on the Web host bus" =>

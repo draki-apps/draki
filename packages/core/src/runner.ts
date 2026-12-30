@@ -74,12 +74,11 @@ const ENGINE_META: Record<
 > = {
   iced: { packageName: "@draki/iced-core", factoryName: "iced" },
   gpui: { packageName: "@draki/gpui-core", factoryName: "gpui" },
-  tui: { packageName: "@draki/tui-core", factoryName: "tui" },
   web: { packageName: "@draki/web-core", factoryName: "web" },
 };
 
 function isEngine(value: unknown): value is DrakiEngine {
-  return value === "iced" || value === "gpui" || value === "tui" || value === "web";
+  return value === "iced" || value === "gpui" || value === "web";
 }
 
 function isThemeMode(value: unknown): value is ThemeMode {
@@ -225,7 +224,7 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
   const obj = parsed as Record<string, unknown>;
   if (!isEngine(obj.engine)) {
     throw new StaticEvalError(
-      `Config "${absConfig}" must specify "engine" as "iced", "gpui", "tui", or "web".`,
+      `Config "${absConfig}" must specify "engine" as "iced", "gpui", or "web".`,
     );
   }
   const enginePackage =

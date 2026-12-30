@@ -130,13 +130,10 @@ struct EngineInspectionOutputs {
     parsed_bundles: Vec<Option<BundleFormat>>,
     iced_targets: [bool; 4],
     gpui_targets: [bool; 4],
-    tui_linux: bool,
-    tui_wasm: bool,
     web_wasm: bool,
     web_macos: bool,
     iced_caps: EngineCapabilities,
     gpui_caps: EngineCapabilities,
-    tui_caps: EngineCapabilities,
     web_caps: EngineCapabilities,
     iced_cfg_flags: Vec<String>,
     switched_rustflags: String,
@@ -671,7 +668,6 @@ impl RuntimeWorld {
                     &[
                         EngineKind::Iced,
                         EngineKind::Gpui,
-                        EngineKind::Tui,
                         EngineKind::Web,
                     ]
                 );
@@ -719,13 +715,10 @@ impl RuntimeWorld {
                         EngineKind::Gpui.supports_target(TargetPlatform::Windows),
                         EngineKind::Gpui.supports_target(TargetPlatform::Wasm),
                     ],
-                    tui_linux: EngineKind::Tui.supports_target(TargetPlatform::Linux),
-                    tui_wasm: EngineKind::Tui.supports_target(TargetPlatform::Wasm),
                     web_wasm: EngineKind::Web.supports_target(TargetPlatform::Wasm),
                     web_macos: EngineKind::Web.supports_target(TargetPlatform::Macos),
                     iced_caps: EngineKind::Iced.capabilities(),
                     gpui_caps: EngineKind::Gpui.capabilities(),
-                    tui_caps: EngineKind::Tui.capabilities(),
                     web_caps: EngineKind::Web.capabilities(),
                     iced_cfg_flags: EngineKind::Iced.rustc_cfg_flags(),
                     switched_rustflags,
@@ -759,7 +752,7 @@ impl RuntimeWorld {
                     ]
                 );
             }
-            "Iced and Gpui support desktop plus Wasm, Tui supports desktop only, and Web supports Wasm only" =>
+            "Iced and Gpui support desktop plus Wasm, and Web supports Wasm only" =>
             {
                 let out = self
                     .engine_inspection
@@ -770,11 +763,8 @@ impl RuntimeWorld {
                 assert!(out.iced_caps.supports_raw_window_handle && out.iced_caps.supports_wasm_bundle);
                 assert!(out.gpui_caps.supports_raw_window_handle && out.gpui_caps.supports_wasm_bundle);
 
-                assert!(out.tui_linux && !out.tui_wasm);
-                assert!(!out.tui_caps.supports_raw_window_handle);
-
                 assert!(out.web_wasm && !out.web_macos);
-                assert!(out.web_caps.supports_wasm_bundle);
+                assert!(!out.web_caps.supports_raw_window_handle && out.web_caps.supports_wasm_bundle);
             }
             "merge_cargo_encoded_rustflags respects CARGO_ENCODED_RUSTFLAGS precedence, preserves user flags and lookalikes, and stays idempotent across engine switches" =>
             {

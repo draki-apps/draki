@@ -407,8 +407,6 @@ fn main() {
     let kv = "iced";
     #[cfg(engine = "gpui")]
     let kv = "gpui";
-    #[cfg(engine = "tui")]
-    let kv = "tui";
     #[cfg(engine = "web")]
     let kv = "web";
 
@@ -416,8 +414,6 @@ fn main() {
     let bare = "iced";
     #[cfg(gpui)]
     let bare = "gpui";
-    #[cfg(tui)]
-    let bare = "tui";
     #[cfg(web)]
     let bare = "web";
 
@@ -430,8 +426,6 @@ fn main() {
     assert_eq!(bare == "iced", cfg!(iced));
     assert_eq!(kv == "gpui", cfg!(engine = "gpui"));
     assert_eq!(bare == "gpui", cfg!(gpui));
-    assert_eq!(kv == "tui", cfg!(engine = "tui"));
-    assert_eq!(bare == "tui", cfg!(tui));
     assert_eq!(kv == "web", cfg!(engine = "web"));
     assert_eq!(bare == "web", cfg!(web));
 
@@ -537,6 +531,30 @@ fn main() {
                 && bad_stderr.contains("gtk")
                 && bad_stderr.contains("engine"),
             "expected unexpected_cfgs diagnostic for engine=\"gtk\", got: {bad_stderr}"
+        );
+
+        // Removed legacy `tui` cfg must also be rejected under `#![deny(unexpected_cfgs)]`.
+        fs::write(
+            tmp.path().join("src/main.rs"),
+            r#"#![deny(unexpected_cfgs)]
+fn main() {
+    #[cfg(engine = "tui")]
+    println!("removed-kv");
+    #[cfg(tui)]
+    println!("removed-bare");
+}
+"#,
+        )
+        .unwrap();
+        let tui_out = run_isolated(&check_args, &bad_env);
+        assert!(
+            !tui_out.status.success(),
+            "removed `tui` cfg must be rejected by unexpected_cfgs"
+        );
+        let tui_stderr = String::from_utf8_lossy(&tui_out.stderr);
+        assert!(
+            tui_stderr.contains("unexpected_cfgs") && tui_stderr.contains("tui"),
+            "expected unexpected_cfgs diagnostic for removed tui cfg, got: {tui_stderr}"
         );
     }
 

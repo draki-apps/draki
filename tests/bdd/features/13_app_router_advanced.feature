@@ -1,4 +1,4 @@
-@headless @iced @gpui @tui @web
+@headless @iced @gpui @web
 Feature: Advanced App Router — Catch-All Segments, Route Groups, Route Boundaries, and Route Guards
   As a Draki application developer
   I want Next.js-style catch-all segments, route groups, boundary files, and runtime route guards

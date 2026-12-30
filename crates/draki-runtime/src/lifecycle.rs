@@ -998,6 +998,10 @@ mod tests {
             targets: ALL_TARGETS,
             engines: DESKTOP_ENGINES,
         };
+        let desktop_meta = desktop_only.metadata();
+        assert!(desktop_meta.supports_engine(EngineKind::Iced));
+        assert!(desktop_meta.supports_engine(EngineKind::Gpui));
+        assert!(!desktop_meta.supports_engine(EngineKind::Web));
         let err = web_host
             .register_plugin(desktop_only)
             .err()
@@ -1033,7 +1037,7 @@ mod tests {
         assert_eq!(metadata[0].name, "gui-plugin");
         assert!(metadata[0].supports_engine(EngineKind::Web));
         assert!(metadata[0].supports_engine(EngineKind::Iced));
-        assert!(!metadata[0].supports_engine(EngineKind::Tui));
+        assert!(metadata[0].supports_engine(EngineKind::Gpui));
         assert!(metadata[0].supports_target(TargetPlatform::Wasm));
     }
 }

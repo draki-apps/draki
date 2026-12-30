@@ -1,5 +1,5 @@
 export interface EngineSpec {
-  id: 'gpui' | 'iced' | 'tui' | 'web';
+  id: 'gpui' | 'iced' | 'web';
   name: string;
   badge: string;
   npmPackage: string;
@@ -52,26 +52,6 @@ export const ENGINE_SPECS: EngineSpec[] = [
   iced::widget::button("Increment")
     .on_press(Message::Data(page_msg::Message::Increment)),
 ].spacing(12)`,
-  },
-  {
-    id: 'tui',
-    name: 'Ratatui TUI',
-    badge: 'Terminal Applications',
-    npmPackage: '@draki/tui-core',
-    companionCrate: 'draki-tui-core',
-    summary:
-      'Compiles the same TSX layouts and #[draki_model] contracts into flicker-free crossterm + Ratatui terminal UIs with TuiBox, TuiList, TuiGauge, and TuiSparkline.',
-    targets: ['macOS', 'Linux', 'Windows'],
-    bundles: ['app', 'dmg', 'deb', 'rpm', 'appimage', 'zip', 'nsis', 'msi'],
-    wasmSupport: false,
-    rawWindowHandle: false,
-    cfgFlag: '#[cfg(engine = "tui")]',
-    emittedRust: `draki_tui_core::render_frame(frame, area, |buf| {
-  let block = ratatui::widgets::Block::bordered().title("Draki TUI");
-  ratatui::widgets::Paragraph::new(self.data.status.as_str())
-    .block(block)
-    .render(area, buf);
-});`,
   },
   {
     id: 'web',
@@ -137,7 +117,7 @@ export const FAQ_ITEMS = [
   {
     question: 'Does Draki embed V8, QuickJS, or a WebView inside my app?',
     answer:
-      'No. TypeScript and JSX execute strictly at compile time inside the partial evaluator. The generated src/generated/mod.rs is 100% pure Rust compiled directly against GPUI, Iced, Ratatui, or web-sys.',
+      'No. TypeScript and JSX execute strictly at compile time inside the partial evaluator. The generated src/generated/mod.rs is 100% pure Rust compiled directly against GPUI, Iced, or web-sys.',
   },
   {
     question: 'How do the live GPUI demos on this site run without COOP/COEP headers?',

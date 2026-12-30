@@ -34,7 +34,6 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
       | engine | pkg           | crate_dep       | npm_pkg          | main_marker        |
       | iced   | demo-iced-app | draki-iced-core | @draki/iced-core | App::run()         |
       | gpui   | demo-gpui-app | draki-gpui-core | @draki/gpui-core | App::run()         |
-      | tui    | demo-tui-app  | draki-tui-core  | @draki/tui-core  | draki_tui_core     |
       | web    | demo-web-app  | draki-web-core  | @draki/web-core  | draki_web_core     |
 
   @cli
@@ -116,7 +115,7 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
   @cli
   Scenario: Format targets capability report in text and JSON
     When format_targets_output runs for all engines in text mode
-    Then the text targets report lists "iced", "gpui", "tui", and "web"
+    Then the text targets report lists "iced", "gpui", and "web"
     When format_targets_output runs filtered to engine "web" in JSON mode
     Then the JSON targets report contains only engine "web" with wasm bundle support
 
@@ -136,7 +135,7 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
     When plan_bundle runs for Iced engine targeting "x86_64-unknown-linux-gnu"
     Then the planned bundle targets platform "linux" with default Linux formats
     And plan_bundle rejects unknown target triple "mips64-unknown-plan9"
-    And plan_bundle rejects "tui" targeting "wasm32-unknown-unknown" and "web" targeting "x86_64-unknown-linux-gnu"
+    And plan_bundle rejects "web" targeting "x86_64-unknown-linux-gnu"
     And plan_bundle rejects format "dmg" on Linux target "x86_64-unknown-linux-gnu"
 
   @bundler

@@ -45,7 +45,7 @@ Feature: Web Engine Metadata, Code Generation, and WebDndSession Lifecycle
   Scenario: DndPlugin declares EngineKind::Web compatibility and boots on Web/WASM AppLifecycle
     Given a DndPlugin registered on an AppLifecycle targeting EngineKind::Web and TargetPlatform::Wasm
     When the Web AppLifecycle boots and creates a DnD context in DndRegistry
-    Then DndPlugin supports EngineKind::Web, EngineKind::Iced, and EngineKind::Gpui but excludes EngineKind::Tui
+    Then DndPlugin supports EngineKind::Web, EngineKind::Iced, and EngineKind::Gpui
     And the registry context executes a pointer drag and broadcasts drag_start and drag_end on the Web host bus
 
   @rust @rust_web

@@ -593,7 +593,6 @@ mod tests {
         assert_eq!(native_plugin.supported_engines(), DESKTOP_ENGINES);
         assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
         assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
-        assert!(native_plugin.metadata().supports_engine(EngineKind::Tui));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebNativeNotifyReject",

@@ -209,7 +209,7 @@ function renderTopLevelItem(
 
 /**
  * Cross-engine declarative menu bar component lowering into standard `@draki/core` IR
- * (`Container`, `Row`, `Button`, `Text`) for Iced, GPUI, and TUI targets.
+ * (`Container`, `Row`, `Button`, `Text`) for Iced, GPUI, and Web targets.
  */
 export function MenuBar({
   config,

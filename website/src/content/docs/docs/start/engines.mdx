@@ -1,6 +1,6 @@
 ---
 title: Choosing an Engine
-description: Compare GPUI 0.3, Iced 0.14, Ratatui TUI, and Web/DOM engines and branch platform Rust code with automatic #[cfg(engine = "...")] flags.
+description: Compare GPUI 0.3, Iced 0.14, and Web/DOM engines and branch platform Rust code with automatic #[cfg(engine = "...")] flags.
 ---
 
 Draki decouples your application's business logic, router, and declarative view primitives from the underlying renderer. Inspect live engine capabilities at any time with:
@@ -12,15 +12,15 @@ draki targets --json
 
 ## Engine Capability Matrix
 
-| Capability | GPUI (`gpui`) | Iced (`iced`) | Ratatui (`tui`) | Web (`web`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **macOS / Linux / Windows Desktop** | Yes | Yes | Terminal | No |
-| **WebAssembly (`wasm32-unknown-unknown`)** | Yes (WebGPU / WebGL2) | Yes | No | Yes (`web-sys` DOM) |
-| **Raw Window Handle** | Yes | Yes | No | No |
-| **GPU Motion (`draki-motion`)** | Yes | Yes | No | Yes (CSS / RAF) |
-| **GPU / SVG Charts (`draki-chart`)** | Yes (GPU paths) | Yes | Sparkline / Gauge | Yes (SVG) |
-| **Multi-Window Plugin** | Yes | Yes | No | No |
-| **Dedicated UI Kit** | `@draki/gpui-kit` | `@draki/ui` | `TuiBox` / `TuiList` | `@draki/ui` / `WebHtml` |
+| Capability | GPUI (`gpui`) | Iced (`iced`) | Web (`web`) |
+| :--- | :---: | :---: | :---: |
+| **macOS / Linux / Windows Desktop** | Yes | Yes | No |
+| **WebAssembly (`wasm32-unknown-unknown`)** | Yes (WebGPU / WebGL2) | Yes | Yes (`web-sys` DOM) |
+| **Raw Window Handle** | Yes | Yes | No |
+| **GPU Motion (`draki-motion`)** | Yes | Yes | Yes (CSS / RAF) |
+| **GPU / SVG Charts (`draki-chart`)** | Yes (GPU paths) | Yes | Yes (SVG) |
+| **Multi-Window Plugin** | Yes | Yes | No |
+| **Dedicated UI Kit** | `@draki/gpui-kit` | `@draki/ui` | `@draki/ui` / `WebHtml` |
 
 ## Conditional Rust Compilation (`#[cfg(engine = "...")]`)
 
@@ -46,10 +46,10 @@ pub fn supports_canvas() -> bool {
 
 ## Switching Engines
 
-Because `#[draki_model]` and `#[draki_actions]` modules stay GUI-free, switching an app from Iced to GPUI (or adding a companion TUI/Web target) requires:
+Because `#[draki_model]` and `#[draki_actions]` modules stay GUI-free, switching an app from Iced to GPUI (or adding a companion Web target) requires:
 
 1. Updating `"engine"` in `draki.json`.
-2. Swapping the target package (`@draki/iced-core` ↔ `@draki/gpui-core` ↔ `@draki/tui-core` ↔ `@draki/web-core`).
+2. Swapping the target package (`@draki/iced-core` ↔ `@draki/gpui-core` ↔ `@draki/web-core`).
 3. Running `draki sync && draki build`.
 
 Incompatible engine packages (for instance, keeping `@draki/gpui-kit` in an `"engine": "iced"` project) fail fast during `draki sync` so mismatches never leak into Cargo compilation errors.

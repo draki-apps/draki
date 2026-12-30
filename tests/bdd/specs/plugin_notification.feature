@@ -66,5 +66,4 @@ Feature: Notification Builder Validation, Bus Delivery, Loopback Suppression, an
       | Iced   | Macos   |
       | Gpui   | Linux   |
       | Web    | Wasm    |
-      | Tui    | Linux   |
       | Gpui   | Windows |

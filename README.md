@@ -1,6 +1,6 @@
 # Draki
 
-Compile-time partial evaluation **TSX-to-Native** declarative routing & view framework with pluggable Rust UI engines (**Iced 0.14** via `@draki/iced-core`, **GPUI 0.3 + `gpui-component` 1.1** via `@draki/gpui-core` & `@draki/gpui-kit`, **Ratatui TUI** via `@draki/tui-core`, and **Web / DOM / WebAssembly** via `@draki/web-core`).
+Compile-time partial evaluation **TSX-to-Native** declarative routing & view framework with pluggable Rust UI engines (**Iced 0.14** via `@draki/iced-core`, **GPUI 0.3 + `gpui-component` 1.1** via `@draki/gpui-core` & `@draki/gpui-kit`, and **Web / DOM / WebAssembly** via `@draki/web-core`).
 
 Write UI components in TSX using standard styling libraries (`class-variance-authority`, `tailwind-merge`, Tailwind `data-[...]:` variants), keep business data & actions in pure GUI-free Rust (`#[draki_model]` / `#[draki_actions]`), derive view values via typed 1-to-1 `draki_ops` expressions, and compile ahead-of-time via the native Rust CLI (`draki` / `cargo draki`) into **100% pure Rust native apps** with **zero JS runtime** and **no `build.rs` npm hooks**.
 
@@ -19,7 +19,7 @@ Each Draki app pins its native rendering engine in `draki.json` using a flat lay
 }
 ```
 
-Switching engines (`"iced"`, `"gpui"`, `"tui"`, `"web"`) only requires swapping the engine field and target UI package (`@draki/iced-core` + `@draki/ui`, `@draki/gpui-core` + `@draki/gpui-kit`, `@draki/tui-core`, or `@draki/web-core`), while your `#[draki_model]` / `#[draki_actions]` Rust business logic stays GUI-free.
+Switching engines (`"iced"`, `"gpui"`, `"web"`) only requires swapping the engine field and target UI package (`@draki/iced-core` + `@draki/ui`, `@draki/gpui-core` + `@draki/gpui-kit`, or `@draki/web-core`), while your `#[draki_model]` / `#[draki_actions]` Rust business logic stays GUI-free.
 
 ## Rust CLI (`draki` / `cargo draki`) & Package Crate Manifest Protocol
 
@@ -27,7 +27,7 @@ The CLI (`crates/draki-cli`) is written in pure Rust and ships both `draki` and 
 
 ```bash
 # Scaffold a new flat project (without build.rs)
-draki init my-app --engine gpui   # or --engine iced | tui | web
+draki init my-app --engine gpui   # or --engine iced | web
 
 # Install JS/TS packages AND auto-sync required Rust crates into Cargo.toml
 draki add @draki/gpui-kit
@@ -42,7 +42,7 @@ draki run
 draki eval --entry app/page.tsx --xml
 ```
 
-During `draki build`, `draki run`, `draki dev`, and `draki bundle`, the CLI automatically injects `rustc` `--cfg` and `--check-cfg` flags for the active `draki.json` engine via `CARGO_ENCODED_RUSTFLAGS` (preserving any existing `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`), so Rust code can branch cleanly using either `#[cfg(engine = "iced")]` / `#[cfg(engine = "gpui")]` / `#[cfg(engine = "tui")]` / `#[cfg(engine = "web")]` or the shorthand `#[cfg(iced)]` / `#[cfg(gpui)]` / `#[cfg(tui)]` / `#[cfg(web)]` (as well as `cfg!(...)`) without `unexpected_cfgs` warnings.
+During `draki build`, `draki run`, `draki dev`, and `draki bundle`, the CLI automatically injects `rustc` `--cfg` and `--check-cfg` flags for the active `draki.json` engine via `CARGO_ENCODED_RUSTFLAGS` (preserving any existing `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`), so Rust code can branch cleanly using either `#[cfg(engine = "iced")]` / `#[cfg(engine = "gpui")]` / `#[cfg(engine = "web")]` or the shorthand `#[cfg(iced)]` / `#[cfg(gpui)]` / `#[cfg(web)]` (as well as `cfg!(...)`) without `unexpected_cfgs` warnings.
 
 To avoid scanning all of `node_modules`, `draki add` / `draki sync` inspects **only** Draki-prefixed packages (`@draki/*` official packages, `draki-*` unscoped third-party packages, and `@<scope>/draki-*` scoped third-party packages) for a `"draki"` manifest in their `package.json`:
 
@@ -90,7 +90,6 @@ app/** + components/**   ──▶  [@draki/core Partial Eval]     ──▶  Ca
 - `packages/iced-core` (`@draki/iced-core`): Iced 0.14 backend codegen (`iced()` / `icedTarget()`) + Iced-specific primitives (`Pin`, `Float`, `VerticalSlider`).
 - `packages/gpui-core` (`@draki/gpui-core`): GPUI 0.3 + `gpui-component` 1.1 backend codegen (`gpui()` / `gpuiTarget()`) + GPUI primitives (`GpuiGlass`, `GpuiSurface`, `GpuiSidebar`, `GpuiTabBar`, `GpuiResizable`, `GpuiInput`, `GpuiButton`, `GpuiBadge`, `GpuiSwitch`, `GpuiMarkdown`).
 - `packages/gpui-kit` (`@draki/gpui-kit`): High-craft Liquid Glass & Typora TSX component kit built on `@draki/gpui-core` (`GlassSidebar`, `GlassCapsule`, `KitButton`, `KitTabs`, `KitMarkdownEditor`, `KitMarkdownView`, `KitResizableSplit`, `KitDialog`, etc.).
-- `packages/tui-core` (`@draki/tui-core`): Ratatui terminal UI backend codegen (`tui()` / `tuiTarget()`) + TUI primitives (`TuiBox`, `TuiList`, `TuiGauge`, `TuiStatusBar`, `TuiSparkline`).
 - `packages/web-core` (`@draki/web-core`): Web / DOM / WebAssembly backend codegen (`web()` / `webTarget()`) + Web primitives (`WebHtml`, `WebCanvas`, `WebAnchor`, `WebPortal`).
 - `examples/profile-demo`: Minimal single-page `#[draki_model]` + `useUiState` + `batch()` demo (`engine: "iced"`).
 - `examples/app-router-demo`: Multi-page App Router demo with nested layouts, dynamic `[section]` route, parallel `@inspector` slot, animations, Fontsource, and React Icons (`engine: "iced"`).

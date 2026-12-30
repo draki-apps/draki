@@ -10,7 +10,7 @@
     "./runner": "./src/runner.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "tui", "web"],
+    "engines": ["iced", "gpui", "web"],
     "crates": {
       "draki-contract": "0.1",
       "draki-ops": "0.1",

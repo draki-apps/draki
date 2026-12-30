@@ -1583,7 +1583,6 @@ mod tests {
         assert!(plugin.metadata().supports_engine(EngineKind::Web));
         assert!(plugin.metadata().supports_engine(EngineKind::Iced));
         assert!(plugin.metadata().supports_engine(EngineKind::Gpui));
-        assert!(!plugin.metadata().supports_engine(EngineKind::Tui));
     }
 
     #[test]

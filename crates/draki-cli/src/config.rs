@@ -20,14 +20,13 @@ use thiserror::Error;
 pub enum Engine {
     Iced,
     Gpui,
-    Tui,
     Web,
 }
 
 impl Engine {
     /// Returns all supported engines in display order.
     pub const fn all() -> &'static [Self] {
-        &[Self::Iced, Self::Gpui, Self::Tui, Self::Web]
+        &[Self::Iced, Self::Gpui, Self::Web]
     }
 
     /// Converts to the runtime [`EngineKind`].
@@ -35,7 +34,6 @@ impl Engine {
         match self {
             Self::Iced => EngineKind::Iced,
             Self::Gpui => EngineKind::Gpui,
-            Self::Tui => EngineKind::Tui,
             Self::Web => EngineKind::Web,
         }
     }
@@ -107,7 +105,6 @@ impl From<EngineKind> for Engine {
         match value {
             EngineKind::Iced => Self::Iced,
             EngineKind::Gpui => Self::Gpui,
-            EngineKind::Tui => Self::Tui,
             EngineKind::Web => Self::Web,
         }
     }
@@ -446,7 +443,7 @@ mod tests {
     fn engine_helpers_and_capabilities_match_explicit_contract() {
         assert_eq!(
             Engine::all(),
-            &[Engine::Iced, Engine::Gpui, Engine::Tui, Engine::Web]
+            &[Engine::Iced, Engine::Gpui, Engine::Web]
         );
 
         assert_eq!(Engine::Iced.as_str(), "iced");
@@ -458,31 +455,6 @@ mod tests {
         assert_eq!(Engine::Gpui.to_string(), "gpui");
         assert_eq!(Engine::Gpui.package_name(), "@draki/gpui-core");
         assert_eq!(Engine::Gpui.companion_crate(), "draki-gpui-core");
-
-        assert_eq!(Engine::Tui.as_str(), "tui");
-        assert_eq!(Engine::Tui.to_string(), "tui");
-        assert_eq!(Engine::Tui.package_name(), "@draki/tui-core");
-        assert_eq!(Engine::Tui.companion_crate(), "draki-tui-core");
-        assert_eq!(
-            Engine::Tui.supported_targets(),
-            &[
-                TargetPlatform::Macos,
-                TargetPlatform::Linux,
-                TargetPlatform::Windows,
-            ]
-        );
-        assert!(!Engine::Tui.capabilities().supports_wasm_bundle);
-        assert!(!Engine::Tui.supports_target(TargetPlatform::Wasm));
-        assert!(
-            Engine::Tui
-                .supported_bundles(TargetPlatform::Wasm)
-                .is_empty()
-        );
-        assert!(
-            Engine::Tui
-                .default_bundles(TargetPlatform::Wasm)
-                .is_empty()
-        );
 
         assert_eq!(Engine::Web.as_str(), "web");
         assert_eq!(Engine::Web.to_string(), "web");
@@ -867,18 +839,21 @@ mod tests {
 
     #[test]
     fn rejects_invalid_engine() {
-        let err = DrakiConfig::parse_str(r#"{"engine": "gtk"}"#, Path::new("draki.json"))
-            .expect_err("unknown engine must be rejected");
-        match err {
-            ConfigError::ParseFailed { path, source } => {
-                assert_eq!(path, Path::new("draki.json"));
-                let msg = source.to_string();
-                assert!(
-                    msg.contains("unknown variant"),
-                    "expected `unknown variant` error, got: {msg}"
-                );
+        for invalid in ["gtk", "tui"] {
+            let raw = format!(r#"{{"engine": "{invalid}"}}"#);
+            let err = DrakiConfig::parse_str(&raw, Path::new("draki.json"))
+                .expect_err("unknown engine must be rejected");
+            match err {
+                ConfigError::ParseFailed { path, source } => {
+                    assert_eq!(path, Path::new("draki.json"));
+                    let msg = source.to_string();
+                    assert!(
+                        msg.contains("unknown variant"),
+                        "expected `unknown variant` error for `{invalid}`, got: {msg}"
+                    );
+                }
+                other => panic!("expected ParseFailed for `{invalid}`, got {other:?}"),
             }
-            other => panic!("expected ParseFailed, got {other:?}"),
         }
     }
 

@@ -1170,23 +1170,6 @@ mod tests {
         assert_eq!(wasm_plugin.supported_engines(), GUI_ENGINES);
         assert!(wasm_plugin.metadata().supports_engine(EngineKind::Web));
         assert!(wasm_plugin.metadata().supports_target(TargetPlatform::Wasm));
-        assert!(!wasm_plugin.metadata().supports_engine(EngineKind::Tui));
-
-        // TUI engine must be rejected.
-        let mut tui_host = AppLifecycle::with_target_and_capacity(
-            "TuiMenu",
-            "dev.draki.tuimenu",
-            EngineKind::Tui,
-            TargetPlatform::Linux,
-            8,
-        );
-        assert!(matches!(
-            tui_host.register_plugin(MenuPlugin::web(sample_menu_config()).unwrap()),
-            Err(PluginError::UnsupportedEngine {
-                plugin: PLUGIN_NAME,
-                engine: EngineKind::Tui,
-            })
-        ));
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1204,7 +1187,6 @@ mod tests {
                 assert_eq!(native_plugin.supported_engines(), NATIVE_GUI_ENGINES);
                 assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
                 assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
-                assert!(!native_plugin.metadata().supports_engine(EngineKind::Tui));
 
                 let mut reject_wasm = AppLifecycle::with_target_and_capacity(
                     "WebRejectNativeMenu",
@@ -1222,15 +1204,15 @@ mod tests {
                 ));
             }
 
-            let mut reject_tui = AppLifecycle::with_target_and_capacity(
-                "TuiRejectNativeMenu",
-                "dev.draki.tuirejectnativemenu",
-                EngineKind::Tui,
+            let mut reject_web_engine = AppLifecycle::with_target_and_capacity(
+                "WebEngineRejectNativeMenu",
+                "dev.draki.webenginerejectnativemenu",
+                EngineKind::Web,
                 TargetPlatform::Linux,
                 4,
             );
             assert!(matches!(
-                reject_tui.register_plugin(
+                reject_web_engine.register_plugin(
                     MenuPlugin::with_backend(
                         sample_menu_config(),
                         Box::new(NativeMenuBackend::new()),
@@ -1239,7 +1221,7 @@ mod tests {
                 ),
                 Err(PluginError::UnsupportedEngine {
                     plugin: PLUGIN_NAME,
-                    engine: EngineKind::Tui,
+                    engine: EngineKind::Web,
                 })
             ));
         }

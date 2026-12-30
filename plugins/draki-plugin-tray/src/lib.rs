@@ -676,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn declares_native_gui_engines_and_rejects_web_and_tui_engines() {
+    fn declares_native_gui_engines_and_rejects_web_engine() {
         let (_, rx) = flume::bounded(1);
         let plugin =
             TrayPlugin::with_backend(TrayConfig::new("t-meta"), Box::new(MockTrayBackend::new(rx)))
@@ -686,24 +686,8 @@ mod tests {
         assert_eq!(plugin.supported_engines(), NATIVE_GUI_ENGINES);
         let meta = plugin.metadata();
         assert!(!meta.supports_engine(EngineKind::Web));
-        assert!(!meta.supports_engine(EngineKind::Tui));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
-
-        let mut tui_host = AppLifecycle::with_target_and_capacity(
-            "TuiApp",
-            "dev.draki.tui",
-            EngineKind::Tui,
-            TargetPlatform::Linux,
-            8,
-        );
-        assert!(matches!(
-            tui_host.register_plugin(plugin),
-            Err(PluginError::UnsupportedEngine {
-                plugin: PLUGIN_NAME,
-                engine: EngineKind::Tui,
-            })
-        ));
 
         let (_, rx_web) = flume::bounded(1);
         let web_plugin = TrayPlugin::with_backend(

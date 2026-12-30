@@ -1,8 +1,8 @@
-@headless @iced @gpui @tui @web
+@headless @iced @gpui @web
 Feature: Native MenuBar & ContextMenu Plugin
   As a Draki application developer
   I want to define declarative application menu bars and right-click context menus via an external plugin
-  So that desktop, terminal, and web apps get native or web menus, strict shortcut validation, dynamic state updates, and clean RAII teardown across engines
+  So that desktop and web apps get native or web menus, strict shortcut validation, dynamic state updates, and clean RAII teardown across engines
 
   @ts
   Scenario: Define and validate a declarative menu bar with nested submenus, check items, predefined items, and separators
@@ -25,7 +25,7 @@ Feature: Native MenuBar & ContextMenu Plugin
     Given a TSX page using <MenuBar config={...} onItemClick={...} /> and <ContextMenu menuId="editor-context">
     When the page is evaluated and lowered via @draki/core
     Then <ContextMenu> lowers to a <MouseArea> carrying the "menu-context" debug attribute and on_right_press bound to plugin_effect("menu", "popup", ["editor-context"])
-    And <MenuBar> lowers purely into standard <Container>, <Row>, <Button>, and <Text> IR nodes compatible with Iced, GPUI, and TUI
+    And <MenuBar> lowers purely into standard <Container>, <Row>, <Button>, and <Text> IR nodes compatible with Iced, GPUI, and Web
 
   @rust
   Scenario: Mutate menu item enabled, checked, and label state dynamically at runtime

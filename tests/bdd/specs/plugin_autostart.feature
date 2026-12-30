@@ -58,6 +58,6 @@ Feature: Autostart Plugin
 
   @rust
   Scenario: AutostartPlugin enforces DESKTOP_ENGINES and DESKTOP_TARGETS rejecting Wasm and Web
-    Then AutostartPlugin accepts desktop engines "Iced", "Gpui", and "Tui"
+    Then AutostartPlugin accepts desktop engines "Iced" and "Gpui"
     And AutostartPlugin rejects target "Wasm" with UnsupportedPlatform
     And AutostartPlugin rejects engine "Web" with UnsupportedEngine

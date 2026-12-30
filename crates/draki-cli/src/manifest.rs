@@ -1440,7 +1440,7 @@ rt = { package = "draki-runtime", version = "0.1" }
         .unwrap();
         let motion_manifest: DrakiPackageManifest = serde_json::from_str(
             r#"{
-                "engines": ["iced", "gpui", "tui", "web"],
+                "engines": ["iced", "gpui", "web"],
                 "crates": { "draki-motion": "0.1" },
                 "engineCrates": {
                     "web": { "draki-web-core": { "version": "0.1", "features": ["motion"] } }

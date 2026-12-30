@@ -9,9 +9,9 @@ use draki_plugin_multi_window::{
     WindowRegistry, validate_label, validate_route, validate_secondary_label,
 };
 use draki_runtime::{
-    AppCommand, AppLifecycle, CommandReceiver, CommandTryRecvError, EngineKind, Location,
-    PluginError, PluginEvent, SystemEvent, TargetPlatform, WindowCommand, WindowHandleRef,
-    WindowOpenOptions,
+    ALL_TARGETS, AppCommand, AppLifecycle, CommandReceiver, CommandTryRecvError, DrakiPlugin,
+    EngineKind, GUI_ENGINES, Location, PluginError, PluginEvent, SystemEvent, TargetPlatform,
+    WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
 
 struct EventLog(Arc<Mutex<Vec<MultiWindowEvent>>>);
@@ -69,7 +69,6 @@ fn parse_engine(raw: &str) -> EngineKind {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
         "Web" => EngineKind::Web,
-        "Tui" => EngineKind::Tui,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -777,27 +776,15 @@ fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
         return;
     }
 
-    if let Some(outcome) = text
-        .strip_prefix("multi-window plugin registration result is \"")
-        .and_then(|s| s.strip_suffix('"'))
-    {
+    if text == "multi-window plugin registration succeeds with GUI_ENGINES and ALL_TARGETS" {
         let res = world
             .last_register_result
             .take()
             .expect("register result must exist");
-        match outcome {
-            "ok" => res.expect("registration should succeed"),
-            "UnsupportedEngine" => {
-                assert!(matches!(
-                    res,
-                    Err(PluginError::UnsupportedEngine {
-                        plugin: PLUGIN_NAME,
-                        engine: EngineKind::Tui,
-                    })
-                ));
-            }
-            other => panic!("unknown registration outcome `{other}`"),
-        }
+        res.expect("registration should succeed");
+        let probe = MultiWindowPlugin::new();
+        assert_eq!(probe.supported_targets(), ALL_TARGETS);
+        assert_eq!(probe.supported_engines(), GUI_ENGINES);
         return;
     }
 
@@ -812,5 +799,5 @@ fn bdd_plugin_multi_window_feature() {
     );
     let feature = parse_feature_file(&path);
     let executed = run_feature::<MultiWindowWorld>(&feature, execute_step);
-    assert_eq!(executed, 14);
+    assert_eq!(executed, 13);
 }

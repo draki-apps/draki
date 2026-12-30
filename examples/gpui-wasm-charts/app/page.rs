@@ -26,9 +26,8 @@ impl Default for State {
                 "GPUI".to_string(),
                 "Iced".to_string(),
                 "Web".to_string(),
-                "TUI".to_string(),
             ],
-            engine_shares: vec![46.0, 28.0, 18.0, 8.0],
+            engine_shares: vec![50.0, 30.0, 20.0],
             frame_p95: String::new(),
             throughput: String::new(),
             memory_mb: String::new(),
@@ -50,7 +49,7 @@ impl State {
                     .collect();
                 self.gpui_fps = vec![114.0, 117.0, 118.5, 119.0, 119.4, 120.0];
                 self.iced_fps = vec![96.0, 102.0, 105.0, 108.0, 111.0, 113.0];
-                self.engine_shares = vec![49.0, 26.0, 17.0, 8.0];
+                self.engine_shares = vec![53.0, 28.0, 19.0];
                 self.frame_p95 = "4.8 ms".to_string();
                 self.throughput = "119.4 fps".to_string();
                 self.memory_mb = "18.2 MB".to_string();
@@ -63,7 +62,7 @@ impl State {
                     .collect();
                 self.gpui_fps = vec![104.0, 109.0, 114.0, 117.0, 118.8, 120.0];
                 self.iced_fps = vec![88.0, 94.0, 99.0, 104.0, 109.0, 112.0];
-                self.engine_shares = vec![52.0, 24.0, 16.0, 8.0];
+                self.engine_shares = vec![56.0, 26.0, 18.0];
                 self.frame_p95 = "4.3 ms".to_string();
                 self.throughput = "120.0 fps".to_string();
                 self.memory_mb = "17.4 MB".to_string();
@@ -76,7 +75,7 @@ impl State {
                     .collect();
                 self.gpui_fps = vec![116.0, 118.0, 117.0, 119.5, 120.0, 119.2, 120.0];
                 self.iced_fps = vec![101.0, 104.0, 103.0, 107.0, 110.0, 108.0, 111.0];
-                self.engine_shares = vec![46.0, 28.0, 18.0, 8.0];
+                self.engine_shares = vec![50.0, 30.0, 20.0];
                 self.frame_p95 = "5.1 ms".to_string();
                 self.throughput = "118.5 fps".to_string();
                 self.memory_mb = "18.9 MB".to_string();

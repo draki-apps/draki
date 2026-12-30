@@ -120,4 +120,3 @@ Feature: File Filter Validation, Dialog Plugin Bus, and Web Dialog Fallback
       | Iced   | Macos  |
       | Gpui   | Linux  |
       | Web    | Wasm   |
-      | Tui    | Linux  |

@@ -52,7 +52,6 @@ Draki splits every route into two orthogonal state shells:
 
 - **GPUI 0.3** — desktop GPU & WebAssembly (`gpui_platform_web`)
 - **Iced 0.14** — native desktop & WASM
-- **Ratatui** — terminal user interfaces
 - **Web DOM** — pure Rust `web-sys` mount
 "
             .to_string(),
@@ -131,7 +130,7 @@ pub fn apply_template(template_id: &str) -> String {
     let (title, body) = match template_id {
         "rfc" => (
             "Welcome.md",
-            "# RFC: Cross-Engine Plugin ABI\n\n## Summary\n\nDefine a deterministic lifecycle contract shared across GPUI, Iced, TUI, and Web.\n\n## Motivation\n\n- Keep business logic 100% GUI-free\n- Validate target compatibility at registration time\n\n```rust\nimpl DrakiPlugin for ClipboardPlugin {\n    fn name(&self) -> &'static str { \"clipboard\" }\n}\n```\n",
+            "# RFC: Cross-Engine Plugin ABI\n\n## Summary\n\nDefine a deterministic lifecycle contract shared across GPUI, Iced, and Web.\n\n## Motivation\n\n- Keep business logic 100% GUI-free\n- Validate target compatibility at registration time\n\n```rust\nimpl DrakiPlugin for ClipboardPlugin {\n    fn name(&self) -> &'static str { \"clipboard\" }\n}\n```\n",
         ),
         "changelog" => (
             "ReleaseChecklist.md",

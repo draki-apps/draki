@@ -281,7 +281,7 @@ fn resolve_bundle_execution_with_target_dir(
         let devtools_feature = match config.engine {
             Engine::Iced => Some("draki-iced-core/devtools"),
             Engine::Gpui => Some("draki-gpui-core/devtools"),
-            Engine::Tui | Engine::Web => None,
+            Engine::Web => None,
         };
         if let Some(feature) = devtools_feature {
             append_cargo_feature(&mut build_cmd.args, feature);
@@ -637,19 +637,17 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn targets_output_renders_both_engines_in_text_and_json() {
+    fn targets_output_renders_all_engines_in_text_and_json() {
         let all_text = format_targets_output(None, false).expect("render all targets table");
         let iced_text =
             format_targets_output(Some(Engine::Iced), false).expect("render iced targets table");
         let gpui_text =
             format_targets_output(Some(Engine::Gpui), false).expect("render gpui targets table");
-        let tui_text =
-            format_targets_output(Some(Engine::Tui), false).expect("render tui targets table");
         let web_text =
             format_targets_output(Some(Engine::Web), false).expect("render web targets table");
         assert_eq!(
             all_text,
-            format!("{iced_text}\n{gpui_text}\n{tui_text}\n{web_text}")
+            format!("{iced_text}\n{gpui_text}\n{web_text}")
         );
 
         assert!(iced_text.contains("Engine: iced"));
@@ -666,13 +664,6 @@ mod tests {
         assert!(gpui_text.contains("dmg"));
         assert!(gpui_text.contains("deb"));
 
-        assert!(tui_text.contains("Engine: tui"));
-        assert!(tui_text.contains("wasm-bundle=false"));
-        assert!(
-            !tui_text.contains("wasm32-unknown-unknown") && !tui_text.contains("- wasm"),
-            "tui text report must not advertise WASM targets:\n{tui_text}"
-        );
-
         assert!(web_text.contains("Engine: web"));
         assert!(web_text.contains("wasm-bundle=true"));
         assert!(web_text.contains("wasm32-unknown-unknown"));
@@ -680,15 +671,13 @@ mod tests {
         let all_json_str = format_targets_output(None, true).expect("render all json");
         let all_parsed: serde_json::Value = serde_json::from_str(&all_json_str).unwrap();
         let all_arr = all_parsed.as_array().expect("all json array");
-        assert_eq!(all_arr.len(), 4);
+        assert_eq!(all_arr.len(), 3);
         assert_eq!(all_arr[0]["engine"], "iced");
         assert_eq!(all_arr[0]["supportsWasmBundle"], true);
         assert_eq!(all_arr[1]["engine"], "gpui");
         assert_eq!(all_arr[1]["supportsWasmBundle"], true);
-        assert_eq!(all_arr[2]["engine"], "tui");
-        assert_eq!(all_arr[2]["supportsWasmBundle"], false);
-        assert_eq!(all_arr[3]["engine"], "web");
-        assert_eq!(all_arr[3]["supportsWasmBundle"], true);
+        assert_eq!(all_arr[2]["engine"], "web");
+        assert_eq!(all_arr[2]["supportsWasmBundle"], true);
 
         let gpui_json_str = format_targets_output(Some(Engine::Gpui), true).expect("render json");
         let gpui_parsed: serde_json::Value = serde_json::from_str(&gpui_json_str).unwrap();
@@ -1820,19 +1809,19 @@ fn main() {
             "unexpected wasm devtools error for gpui: {gpui_msg}"
         );
 
-        // TUI is desktop-only, so WASM fails upfront with `EngineUnsupportedTarget`.
-        let tui_project = tmp.path().join("wasm-devtools-tui");
-        fs::create_dir_all(&tui_project).unwrap();
+        // Web defaults to WASM, so `devtools: true` must also fail with the WASM devtools guard.
+        let web_project = tmp.path().join("desktop-devtools-web");
+        fs::create_dir_all(&web_project).unwrap();
         fs::write(
-            tui_project.join("draki.json"),
-            r#"{"engine": "tui", "devtools": true}"#,
+            web_project.join("draki.json"),
+            r#"{"engine": "web", "devtools": true}"#,
         )
         .unwrap();
 
-        let tui_err = resolve_bundle_execution(&BundleCliArgs {
-            config: tui_project.join("draki.json"),
-            target: Some("wasm".to_string()),
-            bundles: Some(vec![BundleFormat::Wasm]),
+        let web_wasm_err = resolve_bundle_execution(&BundleCliArgs {
+            config: web_project.join("draki.json"),
+            target: None,
+            bundles: None,
             runner: CliBuildRunner::Auto,
             out_dir: None,
             binary: None,
@@ -1842,13 +1831,35 @@ fn main() {
             updater: false,
             dry_run: true,
         })
-        .expect_err("TUI WASM bundle must fail fast with EngineUnsupportedTarget");
+        .expect_err("debug Web WASM bundle with devtools: true must fail fast");
+
+        let web_wasm_msg = web_wasm_err.to_string();
+        assert!(
+            web_wasm_msg.contains("WebAssembly") && web_wasm_msg.contains("\"devtools\": true"),
+            "unexpected wasm devtools error for web: {web_wasm_msg}"
+        );
+
+        // Web is WASM-only, so desktop targets fail upfront with `EngineUnsupportedTarget`.
+        let web_desktop_err = resolve_bundle_execution(&BundleCliArgs {
+            config: web_project.join("draki.json"),
+            target: Some("linux".to_string()),
+            bundles: Some(vec![BundleFormat::Deb]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: true,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect_err("Web desktop bundle must fail fast with EngineUnsupportedTarget");
 
         assert!(matches!(
-            tui_err.downcast_ref::<BundlerError>(),
+            web_desktop_err.downcast_ref::<BundlerError>(),
             Some(BundlerError::EngineUnsupportedTarget {
-                engine: draki_runtime::EngineKind::Tui,
-                target: TargetPlatform::Wasm,
+                engine: draki_runtime::EngineKind::Web,
+                target: TargetPlatform::Linux,
             })
         ));
     }

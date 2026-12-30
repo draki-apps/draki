@@ -119,4 +119,4 @@ Feature: Screenshot Plugin
     When I configure ScreenshotPlugin with permission reason "Capture workspace snapshots for bug reports."
     Then bundle metadata includes NSScreenCaptureUsageDescription "Capture workspace snapshots for bug reports."
     And default ScreenshotPlugin bundle metadata uses the default permission reason
-    And ScreenshotPlugin enforces GUI_ENGINES compatibility rejecting Tui
+    And ScreenshotPlugin enforces GUI_ENGINES compatibility on web and NATIVE_GUI_ENGINES on native backends

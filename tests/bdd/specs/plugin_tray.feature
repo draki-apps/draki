@@ -50,4 +50,3 @@ Feature: System Tray Plugin
     Then TrayPlugin accepts native desktop GUI engines "Iced" and "Gpui"
     And TrayPlugin rejects target "Wasm" with UnsupportedPlatform
     And TrayPlugin rejects engine "Web" with UnsupportedEngine
-    And TrayPlugin rejects engine "Tui" with UnsupportedEngine

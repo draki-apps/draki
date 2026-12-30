@@ -366,7 +366,7 @@ function executeStep(world: MenuBddWorld, step: BddStep): void {
       return;
     }
 
-    case "<MenuBar> lowers purely into standard <Container>, <Row>, <Button>, and <Text> IR nodes compatible with Iced, GPUI, and TUI": {
+    case "<MenuBar> lowers purely into standard <Container>, <Row>, <Button>, and <Text> IR nodes compatible with Iced, GPUI, and Web": {
       assert.ok(world.pageIr);
       const menuBarNode = childNode(world.pageIr.children[0]);
       assert.equal(menuBarNode.tag, "Container");

@@ -14,7 +14,7 @@ export default defineConfig({
     starlight({
       title: 'Draki',
       description:
-        'Compile-time TSX-to-Native Rust UI framework targeting GPUI, Iced, Ratatui TUI, and WebAssembly with zero JS runtime.',
+        'Compile-time TSX-to-Native Rust UI framework targeting GPUI, Iced, and WebAssembly with zero JS runtime.',
       favicon: '/favicon.svg',
       defaultLocale: 'root',
       locales: {

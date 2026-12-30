@@ -7,7 +7,7 @@ description: Complete field-by-field configuration reference for draki.json pars
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `engine` | `"iced" \| "gpui" \| "tui" \| "web"` | *(required)* | Target rendering engine; also injects `#[cfg(engine = "...")]` |
+| `engine` | `"iced" \| "gpui" \| "web"` | *(required)* | Target rendering engine; also injects `#[cfg(engine = "...")]` |
 | `enginePackage` | `string` | auto | Optional override for custom engine target npm package |
 | `appDir` | `string` | `"./app"` | Root directory scanned by the file-based App Router |
 | `outDir` | `string` | `"./src/generated"` | Output directory for generated Rust module & embedded fonts |

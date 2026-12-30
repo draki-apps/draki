@@ -13,7 +13,7 @@ use draki_plugin_screenshot::{
 };
 use draki_runtime::{
     ALL_TARGETS, AppCommand, AppLifecycle, CommandReceiver, DrakiPlugin, EngineKind, GUI_ENGINES,
-    PluginError, PluginEvent, SystemEvent, TargetPlatform,
+    PluginEvent, SystemEvent, TargetPlatform,
 };
 
 struct MockCaptureBackend {
@@ -124,7 +124,6 @@ fn parse_engine(raw: &str) -> EngineKind {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
         "Web" => EngineKind::Web,
-        "Tui" => EngineKind::Tui,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -492,7 +491,7 @@ impl ScreenshotWorld {
                 );
                 return;
             }
-            "ScreenshotPlugin enforces GUI_ENGINES compatibility rejecting Tui" => {
+            "ScreenshotPlugin enforces GUI_ENGINES compatibility on web and NATIVE_GUI_ENGINES on native backends" => {
                 let probe = ScreenshotPlugin::web();
                 assert_eq!(probe.supported_targets(), ALL_TARGETS);
                 assert_eq!(probe.supported_engines(), GUI_ENGINES);
@@ -511,20 +510,45 @@ impl ScreenshotWorld {
                     host.register_plugin(ScreenshotPlugin::web())
                         .expect("GUI engine must accept ScreenshotPlugin");
                 }
-                let mut tui_host = AppLifecycle::with_target_and_capacity(
-                    "TuiSnap",
-                    "dev.draki.tuisnap",
-                    EngineKind::Tui,
-                    TargetPlatform::Linux,
-                    8,
-                );
-                assert!(matches!(
-                    tui_host.register_plugin(ScreenshotPlugin::web()),
-                    Err(PluginError::UnsupportedEngine {
-                        plugin: PLUGIN_NAME,
-                        engine: EngineKind::Tui,
-                    })
-                ));
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES, PluginError};
+
+                    let native_probe = ScreenshotPlugin::new();
+                    assert_eq!(native_probe.supported_targets(), DESKTOP_TARGETS);
+                    assert_eq!(native_probe.supported_engines(), NATIVE_GUI_ENGINES);
+
+                    let mut wasm_host = AppLifecycle::with_target_and_capacity(
+                        "WasmRejectNativeSnap",
+                        "dev.draki.wasmrejectnativesnap",
+                        EngineKind::Web,
+                        TargetPlatform::Wasm,
+                        4,
+                    );
+                    assert!(matches!(
+                        wasm_host.register_plugin(native_probe),
+                        Err(PluginError::UnsupportedPlatform {
+                            plugin: PLUGIN_NAME,
+                            target: TargetPlatform::Wasm,
+                        })
+                    ));
+
+                    let mut web_linux_host = AppLifecycle::with_target_and_capacity(
+                        "WebLinuxRejectNativeSnap",
+                        "dev.draki.weblinuxrejectnativesnap",
+                        EngineKind::Web,
+                        TargetPlatform::Linux,
+                        4,
+                    );
+                    assert!(matches!(
+                        web_linux_host.register_plugin(ScreenshotPlugin::new()),
+                        Err(PluginError::UnsupportedEngine {
+                            plugin: PLUGIN_NAME,
+                            engine: EngineKind::Web,
+                        })
+                    ));
+                }
                 return;
             }
             _ => {}

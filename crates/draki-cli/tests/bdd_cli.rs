@@ -49,7 +49,6 @@ fn parse_engine(raw: &str) -> Engine {
     match raw {
         "iced" => Engine::Iced,
         "gpui" => Engine::Gpui,
-        "tui" => Engine::Tui,
         "web" => Engine::Web,
         other => panic!("unknown engine `{other}`"),
     }
@@ -520,9 +519,9 @@ iced = { workspace = true, features = ["svg"] }
             world.targets_text =
                 Some(format_targets_output(None, false).expect("format targets text"));
         }
-        r#"the text targets report lists "iced", "gpui", "tui", and "web""# => {
+        r#"the text targets report lists "iced", "gpui", and "web""# => {
             let text_out = world.targets_text.as_deref().expect("targets_text");
-            for engine in ["iced", "gpui", "tui", "web"] {
+            for engine in ["iced", "gpui", "web"] {
                 assert!(
                     text_out.contains(&format!("Engine: {engine} (")),
                     "expected `{engine}` in targets text report:\n{text_out}"
@@ -616,5 +615,5 @@ fn bdd_cli_scenarios() {
     );
     let feature = parse_feature_file(path);
     let executed = run_feature_with_tag::<CliWorld>(&feature, "@cli", exec_cli_step);
-    assert_eq!(executed, 12);
+    assert_eq!(executed, 11);
 }

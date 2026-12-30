@@ -1831,21 +1831,21 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         }
     ));
 
-    // 2b. Engine-unsupported target platform (TUI is desktop-only and does not support WASM),
+    // 2b. Engine-unsupported target platform (Web is WASM-only and does not support desktop),
     // including explicit format requests and prebuilt `--binary` inputs.
-    let fake_wasm = create_dummy_binary(tmp.path(), "demo.wasm", b"\0asm\x01\x00\x00\x00");
-    for (wasm_target, requested_formats, explicit_binary) in [
-        ("wasm", None, None),
-        ("wasm32-unknown-unknown", None, None),
-        ("wasm", Some(vec![BundleFormat::Wasm]), None),
-        ("wasm", Some(vec![BundleFormat::Wasm]), Some(fake_wasm)),
+    let fake_linux = create_dummy_binary(tmp.path(), "demo-linux", b"\x7fELF\x02\x01\x01\x00");
+    for (desktop_target, requested_formats, explicit_binary) in [
+        ("linux", None, None),
+        ("x86_64-unknown-linux-gnu", None, None),
+        ("linux", Some(vec![BundleFormat::Deb]), None),
+        ("linux", Some(vec![BundleFormat::Deb]), Some(fake_linux)),
     ] {
-        let tui_wasm_err = plan_bundle(&BundlePlanRequest {
-            engine: EngineKind::Tui,
+        let web_desktop_err = plan_bundle(&BundlePlanRequest {
+            engine: EngineKind::Web,
             target_dir: tmp.path().join("target"),
             binary_name: "demo".to_string(),
             host_triple: "aarch64-apple-darwin".to_string(),
-            target: Some(wasm_target.to_string()),
+            target: Some(desktop_target.to_string()),
             requested_formats,
             configured_formats: Vec::new(),
             runner: BuildRunner::Auto,
@@ -1854,12 +1854,12 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
             release: true,
             emit_updater_manifest: false,
         })
-        .expect_err("TUI must fail fast for WASM target in plan_bundle");
+        .expect_err("Web must fail fast for desktop target in plan_bundle");
         assert!(matches!(
-            tui_wasm_err,
+            web_desktop_err,
             BundlerError::EngineUnsupportedTarget {
-                engine: EngineKind::Tui,
-                target: TargetPlatform::Wasm,
+                engine: EngineKind::Web,
+                target: TargetPlatform::Linux,
             }
         ));
     }

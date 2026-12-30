@@ -689,7 +689,8 @@ mod tests {
         let meta = web_plugin.metadata();
         assert!(meta.supports_target(TargetPlatform::Wasm));
         assert!(meta.supports_engine(EngineKind::Web));
-        assert!(meta.supports_engine(EngineKind::Tui));
+        assert!(meta.supports_engine(EngineKind::Iced));
+        assert!(meta.supports_engine(EngineKind::Gpui));
 
         // Web + Wasm single-instance coordination works cleanly without OS threads or sockets.
         let shared_web_coord = WebSingleInstanceCoordinator::new("dev.draki.web")

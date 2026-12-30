@@ -21,7 +21,7 @@ import type {
   TransitionKind,
 } from "./types.ts";
 
-export type DevToolsEngine = "gpui" | "iced" | "tui" | "web";
+export type DevToolsEngine = "gpui" | "iced" | "web";
 
 export interface CollectDevToolsManifestOptions {
   engine: DevToolsEngine;

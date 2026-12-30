@@ -587,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn window_plugin_supports_web_and_gui_engines_rejects_tui_and_strict_vibrancy_errors_when_headless() {
+    fn window_plugin_supports_web_and_gui_engines_and_strict_vibrancy_errors_when_headless() {
         let web_plugin = WindowPlugin::web("dev.draki.web").expect("valid web app_id");
         assert_eq!(web_plugin.supported_targets(), ALL_TARGETS);
         assert_eq!(web_plugin.supported_engines(), GUI_ENGINES);
@@ -596,7 +596,6 @@ mod tests {
         assert!(meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
-        assert!(!meta.supports_engine(EngineKind::Tui));
 
         // Web engine + WASM target registers, boots, and shuts down cleanly.
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
@@ -624,27 +623,6 @@ mod tests {
             ]
         );
         wasm_host.shutdown();
-
-        // TUI engine is rejected via UnsupportedEngine.
-        let tui_store = InMemoryWindowStateStore::new(None).expect("empty in-memory store");
-        let mut tui_host = AppLifecycle::with_target_and_capacity(
-            "TuiApp",
-            "dev.draki.tui",
-            EngineKind::Tui,
-            TargetPlatform::Linux,
-            8,
-        );
-        let err = tui_host
-            .register_plugin(WindowPlugin::new(tui_store))
-            .err()
-            .expect("window plugin must reject TUI engine");
-        assert!(matches!(
-            err,
-            PluginError::UnsupportedEngine {
-                plugin: "window",
-                engine: EngineKind::Tui,
-            }
-        ));
 
         let strict_store = InMemoryWindowStateStore::new(Some(
             WindowState::default().with_vibrancy(VibrancyEffect::Mica),
@@ -835,7 +813,6 @@ mod tests {
         assert_eq!(file_plugin.supported_engines(), NATIVE_GUI_ENGINES);
         assert!(!file_plugin.metadata().supports_target(TargetPlatform::Wasm));
         assert!(!file_plugin.metadata().supports_engine(EngineKind::Web));
-        assert!(!file_plugin.metadata().supports_engine(EngineKind::Tui));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebFileStoreReject",
@@ -849,6 +826,23 @@ mod tests {
             Err(PluginError::UnsupportedPlatform {
                 plugin: "window",
                 target: TargetPlatform::Wasm,
+            })
+        ));
+
+        let mut web_on_linux = AppLifecycle::with_target_and_capacity(
+            "WebEngineFileStoreReject",
+            "dev.draki.webenginefilestorereject",
+            EngineKind::Web,
+            TargetPlatform::Linux,
+            4,
+        );
+        assert!(matches!(
+            web_on_linux.register_plugin(WindowPlugin::with_file(
+                dir.path().join("window-state-web.json")
+            )),
+            Err(PluginError::UnsupportedEngine {
+                plugin: "window",
+                engine: EngineKind::Web,
             })
         ));
 

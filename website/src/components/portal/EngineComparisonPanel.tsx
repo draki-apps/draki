@@ -94,7 +94,7 @@ export default function EngineComparisonPanel() {
                 ) : (
                   <>
                     <MinusCircle className="h-3.5 w-3.5 text-[#6b7280]" />
-                    Desktop terminals only
+                    Desktop only
                   </>
                 )}
               </span>

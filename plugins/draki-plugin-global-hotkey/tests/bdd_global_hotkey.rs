@@ -132,7 +132,6 @@ fn parse_engine(raw: &str) -> EngineKind {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
         "Web" => EngineKind::Web,
-        "Tui" => EngineKind::Tui,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -374,7 +373,7 @@ impl HotkeyWorld {
                 assert!(web.registered_shortcuts().is_empty());
                 return;
             }
-            "GlobalHotkeyPlugin accepts engines \"Iced\", \"Gpui\", and \"Web\" and rejects \"Tui\"" => {
+            "GlobalHotkeyPlugin accepts engines \"Iced\", \"Gpui\", and \"Web\" on web and rejects Web and Wasm on native backends" => {
                 let probe = GlobalHotkeyPlugin::web();
                 assert_eq!(probe.supported_targets(), ALL_TARGETS);
                 assert_eq!(probe.supported_engines(), GUI_ENGINES);
@@ -393,20 +392,45 @@ impl HotkeyWorld {
                     host.register_plugin(GlobalHotkeyPlugin::web())
                         .expect("GUI engine must accept GlobalHotkeyPlugin");
                 }
-                let mut tui_host = AppLifecycle::with_target_and_capacity(
-                    "TuiHotkeys",
-                    "dev.draki.tuihotkeys",
-                    EngineKind::Tui,
-                    TargetPlatform::Linux,
-                    8,
-                );
-                assert!(matches!(
-                    tui_host.register_plugin(GlobalHotkeyPlugin::web()),
-                    Err(PluginError::UnsupportedEngine {
-                        plugin: PLUGIN_NAME,
-                        engine: EngineKind::Tui,
-                    })
-                ));
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES};
+
+                    let native_probe = GlobalHotkeyPlugin::new();
+                    assert_eq!(native_probe.supported_targets(), DESKTOP_TARGETS);
+                    assert_eq!(native_probe.supported_engines(), NATIVE_GUI_ENGINES);
+
+                    let mut wasm_host = AppLifecycle::with_target_and_capacity(
+                        "WasmRejectNativeHotkeys",
+                        "dev.draki.wasmrejectnativehotkeys",
+                        EngineKind::Web,
+                        TargetPlatform::Wasm,
+                        4,
+                    );
+                    assert!(matches!(
+                        wasm_host.register_plugin(native_probe),
+                        Err(PluginError::UnsupportedPlatform {
+                            plugin: PLUGIN_NAME,
+                            target: TargetPlatform::Wasm,
+                        })
+                    ));
+
+                    let mut web_linux_host = AppLifecycle::with_target_and_capacity(
+                        "WebLinuxRejectNativeHotkeys",
+                        "dev.draki.weblinuxrejectnativehotkeys",
+                        EngineKind::Web,
+                        TargetPlatform::Linux,
+                        4,
+                    );
+                    assert!(matches!(
+                        web_linux_host.register_plugin(GlobalHotkeyPlugin::new()),
+                        Err(PluginError::UnsupportedEngine {
+                            plugin: PLUGIN_NAME,
+                            engine: EngineKind::Web,
+                        })
+                    ));
+                }
                 return;
             }
             _ => {}

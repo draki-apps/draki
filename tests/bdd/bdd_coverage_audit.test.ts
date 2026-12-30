@@ -118,7 +118,6 @@ const PLUGIN_SPECS: Record<string, string[]> = {
   "draki-plugin-updater": ["tests/bdd/specs/plugin_updater.feature"],
   "draki-plugin-virtual": ["tests/bdd/features/10_virtual_list.feature"],
   "draki-plugin-window": ["tests/bdd/specs/plugin_window.feature"],
-  "draki-tui-core": ["tests/bdd/features/14_tui_engine.feature"],
 };
 
 const CORE_CRATE_SPECS: Record<string, string[]> = {
@@ -164,7 +163,6 @@ const TS_PACKAGE_SPECS: Record<string, string[]> = {
   menu: ["tests/bdd/features/09_menu_plugin.feature"],
   motion: ["tests/bdd/specs/core_motion_and_chart.feature"],
   tailwind: ["tests/bdd/specs/core_tailwind_mdx_and_kits.feature"],
-  "tui-core": ["tests/bdd/features/14_tui_engine.feature"],
   ui: ["tests/bdd/specs/core_tailwind_mdx_and_kits.feature"],
   virtual: ["tests/bdd/features/10_virtual_list.feature"],
   "web-core": ["tests/bdd/specs/core_engines_iced_gpui_web.feature"],
@@ -210,7 +208,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
     }
   });
 
-  test("all 20 plugins in plugins/ load every registered Gherkin spec via executable Rust BDD runners", () => {
+  test("all 19 plugins in plugins/ load every registered Gherkin spec via executable Rust BDD runners", () => {
     const actualPlugins = listSubdirs("plugins");
     assert.deepEqual(actualPlugins, Object.keys(PLUGIN_SPECS).sort());
 
@@ -242,7 +240,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
     }
   });
 
-  test("all 16 TS packages in packages/ load every registered Gherkin spec and are wired into package.json", () => {
+  test("all 15 TS packages in packages/ load every registered Gherkin spec and are wired into package.json", () => {
     const actualPackages = listSubdirs("packages");
     assert.deepEqual(actualPackages, Object.keys(TS_PACKAGE_SPECS).sort());
 
@@ -274,16 +272,14 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
     }
   });
 
-  test("headless specs in tests/bdd/features/09..15 carry @headless and CI runs feature-gated Rust BDD suites", () => {
-    const headlessFeatureFiles = [
-      "tests/bdd/features/09_menu_plugin.feature",
-      "tests/bdd/features/10_virtual_list.feature",
-      "tests/bdd/features/11_i18n_dynamic.feature",
-      "tests/bdd/features/12_a11y_plugin.feature",
-      "tests/bdd/features/13_app_router_advanced.feature",
-      "tests/bdd/features/14_tui_engine.feature",
-      "tests/bdd/features/15_in_app_shortcuts.feature",
-    ];
+  test("headless specs in tests/bdd/features/ carry @headless and CI runs feature-gated Rust BDD suites", () => {
+    const headlessFeatureFiles = collectFeatureFiles("tests/bdd/features").filter(
+      (rel) => !/\/0[1-8]_/.test(rel),
+    );
+    assert.ok(
+      headlessFeatureFiles.length >= 6,
+      `Expected >= 6 headless feature files in tests/bdd/features/, found ${headlessFeatureFiles.length}`,
+    );
     for (const rel of headlessFeatureFiles) {
       const parsed = parseGherkinFeature(readFileSync(join(REPO_ROOT, rel), "utf8"));
       assert.ok(

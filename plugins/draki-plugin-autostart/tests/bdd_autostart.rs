@@ -134,9 +134,9 @@ impl AutostartWorld {
                     .expect("current test executable must exist");
                 return;
             }
-            "AutostartPlugin accepts desktop engines \"Iced\", \"Gpui\", and \"Tui\"" => {
+            "AutostartPlugin accepts desktop engines \"Iced\" and \"Gpui\"" => {
                 let cfg = AutostartConfig::new("Draki", cross_platform_abs_path("draki")).unwrap();
-                for engine in [EngineKind::Iced, EngineKind::Gpui, EngineKind::Tui] {
+                for engine in [EngineKind::Iced, EngineKind::Gpui] {
                     let plugin = AutostartPlugin::with_backend(
                         cfg.clone(),
                         Arc::new(InMemoryAutostartBackend::new()),

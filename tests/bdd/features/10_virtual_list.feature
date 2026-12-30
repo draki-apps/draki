@@ -1,8 +1,8 @@
-@headless @iced @gpui @tui @web
+@headless @iced @gpui @web
 Feature: TanStack-style Virtualizer Plugin
   As a Draki application developer
   I want an external virtualizer plugin with O(log N) range calculation, dynamic measurement, multi-lane masonry, sticky headers, and declarative TSX components
-  So that Iced, GPUI, TUI, and Web applications render 100,000+ rows smoothly without modifying Draki core.
+  So that Iced, GPUI, and Web applications render 100,000+ rows smoothly without modifying Draki core.
 
   @rust @ts
   Scenario: 100,000-item O(log N) windowing and overscan

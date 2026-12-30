@@ -626,7 +626,8 @@ mod tests {
         assert_eq!(sys.supported_engines(), DESKTOP_ENGINES);
         assert!(!sys.metadata().supports_target(TargetPlatform::Wasm));
         assert!(!sys.metadata().supports_engine(EngineKind::Web));
-        assert!(sys.metadata().supports_engine(EngineKind::Tui));
+        assert!(sys.metadata().supports_engine(EngineKind::Iced));
+        assert!(sys.metadata().supports_engine(EngineKind::Gpui));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebSysOpenerReject",

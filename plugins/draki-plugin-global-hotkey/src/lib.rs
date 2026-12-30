@@ -901,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_failure_rolls_back_multiple_hotkeys_in_reverse_and_tui_is_rejected() {
+    fn boot_failure_rolls_back_multiple_hotkeys_in_reverse_and_declares_gui_engines() {
         let (_, event_rx) = flume::bounded(1);
         let mut raw_backend = MockHotkeyBackend::new(event_rx);
         raw_backend.fail_on_key = Some(KeyCode::KeyC);
@@ -970,23 +970,6 @@ mod tests {
         assert!(meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
-        assert!(!meta.supports_engine(EngineKind::Tui));
-
-        // TUI engine is rejected.
-        let mut tui_host = AppLifecycle::with_target_and_capacity(
-            "TuiHotkeys",
-            "dev.draki.tuihotkeys",
-            EngineKind::Tui,
-            TargetPlatform::Linux,
-            8,
-        );
-        assert!(matches!(
-            tui_host.register_plugin(web_plugin),
-            Err(PluginError::UnsupportedEngine {
-                plugin: PLUGIN_NAME,
-                engine: EngineKind::Tui,
-            })
-        ));
     }
 
     #[test]
@@ -1221,7 +1204,6 @@ mod tests {
             assert_eq!(native_plugin.supported_engines(), NATIVE_GUI_ENGINES);
             assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
             assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
-            assert!(!native_plugin.metadata().supports_engine(EngineKind::Tui));
 
             let mut wasm_host = AppLifecycle::with_target_and_capacity(
                 "WebRejectNative",
@@ -1235,6 +1217,21 @@ mod tests {
                 Err(PluginError::UnsupportedPlatform {
                     plugin: PLUGIN_NAME,
                     target: TargetPlatform::Wasm,
+                })
+            ));
+
+            let mut web_on_linux = AppLifecycle::with_target_and_capacity(
+                "WebEngineRejectNative",
+                "dev.draki.webenginerejectnative",
+                EngineKind::Web,
+                TargetPlatform::Linux,
+                4,
+            );
+            assert!(matches!(
+                web_on_linux.register_plugin(GlobalHotkeyPlugin::new()),
+                Err(PluginError::UnsupportedEngine {
+                    plugin: PLUGIN_NAME,
+                    engine: EngineKind::Web,
                 })
             ));
         }
