@@ -1,8 +1,12 @@
 import {
   StaticEvalError,
   toSnakeCase,
+  type IrExpr,
   type IrValue,
   type LocalStateDecl,
+  type LocalStructField,
+  type LocalStructFieldKind,
+  type LocalStructInitialValue,
   type PrimitiveTag,
 } from "@draki/core";
 import type { EmitViewContext, LoopVarInfo } from "./context.ts";
@@ -179,18 +183,170 @@ export function getLoopVarInfo(varName: string, ctx: EmitViewContext): LoopVarIn
   };
 }
 
+export type ScopedCapableLocalStateDecl = Extract<
+  LocalStateDecl,
+  { kind: "bool" | "int" | "float" | "string" | "string_list" | "struct" | "struct_list" }
+>;
+
 export type ScopedLocalStateDecl = Extract<
   LocalStateDecl,
   { kind: "bool" | "int" | "float" | "string" | "string_list" }
 > & { scoped_by_index: true };
+
+export interface LocalStateInfo {
+  decl: LocalStateDecl;
+  structField?: LocalStructField;
+}
+
+export type ScopedLocalStateInfo =
+  | {
+      mode: "index";
+      decl: ScopedCapableLocalStateDecl;
+      structField?: LocalStructField;
+      indexVar: string;
+    }
+  | {
+      mode: "key";
+      decl: ScopedCapableLocalStateDecl;
+      structField?: LocalStructField;
+      keyExpr: IrExpr;
+    };
+
+export function structFieldRustType(kind: LocalStructFieldKind): string {
+  switch (kind) {
+    case "bool":
+      return "bool";
+    case "int":
+      return "i32";
+    case "float":
+      return "f32";
+    case "string":
+      return "String";
+    case "string_list":
+      return "Vec<String>";
+  }
+}
+
+export function emitStructFieldInitialValue(
+  kind: LocalStructFieldKind,
+  val: LocalStructInitialValue | undefined,
+): string {
+  switch (kind) {
+    case "bool":
+      return String(Boolean(val));
+    case "int":
+      return `${Math.round(Number(val ?? 0))}`;
+    case "float":
+      return formatFloat(Number(val ?? 0));
+    case "string":
+      return `${escapeRustString(String(val ?? ""))}.to_string()`;
+    case "string_list": {
+      const arr = Array.isArray(val) ? val : [];
+      const items = arr.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
+      return `vec![${items}]`;
+    }
+  }
+}
+
+export function emitStructInitExpr(
+  structName: string,
+  fields: readonly LocalStructField[],
+  initial: Record<string, LocalStructInitialValue>,
+): string {
+  const nameIdent = assertIdent(structName, "struct");
+  const assigns = fields.map((f) => {
+    const rustField = assertIdent(toSnakeCase(f.rust_name), "field");
+    const initVal =
+      Object.prototype.hasOwnProperty.call(initial, f.rust_name)
+        ? initial[f.rust_name]
+        : initial[f.name];
+    return `${rustField}: ${emitStructFieldInitialValue(f.kind, initVal)}`;
+  });
+  return `${nameIdent} { ${assigns.join(", ")} }`;
+}
+
+export function emitStructListInitExpr(
+  structName: string,
+  fields: readonly LocalStructField[],
+  initial: readonly Record<string, LocalStructInitialValue>[],
+): string {
+  const items = initial.map((row) => emitStructInitExpr(structName, fields, row)).join(", ");
+  return `vec![${items}]`;
+}
+
+export function isDeclScopedByIndex(decl: LocalStateDecl): boolean {
+  return "scoped_by_index" in decl && decl.scoped_by_index === true;
+}
+
+export function isDeclScopedByKey(decl: LocalStateDecl): boolean {
+  return "scoped_by_key" in decl && decl.scoped_by_key === true;
+}
+
+export function lookupLocalStateInfo(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+): LocalStateInfo | undefined {
+  if (source === "data" || path.length === 0 || !ctx.autoMessages) return undefined;
+  const rootId = toSnakeCase(path[0]!);
+  const decl = ctx.autoMessages.decls.find((d) => d.id === path[0] || d.id === rootId);
+  if (!decl) return undefined;
+  if (path.length === 1) return { decl };
+  if (path.length === 2 && decl.kind === "struct") {
+    const segSnake = toSnakeCase(path[1]!);
+    const structField = decl.fields.find(
+      (f) => f.rust_name === path[1] || f.rust_name === segSnake || f.name === path[1],
+    );
+    if (structField) return { decl, structField };
+  }
+  return undefined;
+}
+
+export function lookupEffectiveLocalStateKind(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+): LocalStateDecl["kind"] | undefined {
+  const info = lookupLocalStateInfo(path, ctx, source);
+  if (!info) return undefined;
+  return info.structField ? info.structField.kind : info.decl.kind;
+}
 
 export function lookupLocalStateDecl(
   path: string[],
   ctx: EmitViewContext,
   source?: StateSource,
 ): LocalStateDecl | undefined {
-  if (source === "data" || path.length !== 1 || !ctx.autoMessages) return undefined;
-  return ctx.autoMessages.decls.find((d) => d.id === path[0]);
+  if (path.length !== 1) return undefined;
+  return lookupLocalStateInfo(path, ctx, source)?.decl;
+}
+
+export function isScopedLocalStateInfo(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+  indexVar?: string,
+  keyExpr?: IrExpr,
+): ScopedLocalStateInfo | undefined {
+  const info = lookupLocalStateInfo(path, ctx, source);
+  if (!info) return undefined;
+  if (keyExpr && isDeclScopedByKey(info.decl)) {
+    return {
+      mode: "key",
+      decl: info.decl as ScopedCapableLocalStateDecl,
+      structField: info.structField,
+      keyExpr,
+    };
+  }
+  if (indexVar && isDeclScopedByIndex(info.decl)) {
+    return {
+      mode: "index",
+      decl: info.decl as ScopedCapableLocalStateDecl,
+      structField: info.structField,
+      indexVar,
+    };
+  }
+  return undefined;
 }
 
 export function isScopedLocalState(
@@ -207,31 +363,81 @@ export function isScopedLocalState(
   return undefined;
 }
 
+export function stateReceiverExpr(ctx: EmitViewContext, source?: StateSource): string {
+  return source === "data"
+    ? (ctx.dataReceiver ?? "state")
+    : source === "ui"
+      ? (ctx.uiReceiver ?? "state")
+      : "state";
+}
+
+export function emitScopedStateReadFromKeyRef(
+  rootBase: string,
+  recv: string,
+  decl: ScopedCapableLocalStateDecl,
+  structField: LocalStructField | undefined,
+  keyRefExpr: string,
+): string {
+  if (structField && decl.kind === "struct") {
+    const rf = assertIdent(toSnakeCase(structField.rust_name), "field");
+    const initVal = Object.prototype.hasOwnProperty.call(decl.initial, structField.rust_name)
+      ? decl.initial[structField.rust_name]
+      : decl.initial[structField.name];
+    switch (structField.kind) {
+      case "bool":
+        return `${rootBase}.get(${keyRefExpr}).map(|__s| __s.${rf}).unwrap_or(${Boolean(initVal)})`;
+      case "int":
+        return `${rootBase}.get(${keyRefExpr}).map(|__s| __s.${rf}).unwrap_or(${Math.round(Number(initVal ?? 0))}_i32)`;
+      case "float":
+        return `${rootBase}.get(${keyRefExpr}).map(|__s| __s.${rf}).unwrap_or(${formatFloat(Number(initVal ?? 0))})`;
+      case "string":
+        return `${rootBase}.get(${keyRefExpr}).map(|__s| __s.${rf}.as_str()).unwrap_or(${escapeRustString(String(initVal ?? ""))})`;
+      case "string_list": {
+        const arr = Array.isArray(initVal) ? initVal : [];
+        if (arr.length === 0) {
+          return `${rootBase}.get(${keyRefExpr}).map(|__s| __s.${rf}.as_slice()).unwrap_or(&[])`;
+        }
+        const items = arr.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
+        return `{ static __DRAKI_DEFAULT: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec![${items}]); ${rootBase}.get(${keyRefExpr}).map(|__s| __s.${rf}.as_slice()).unwrap_or(__DRAKI_DEFAULT.as_slice()) }`;
+      }
+    }
+  }
+  switch (decl.kind) {
+    case "bool":
+      return `${rootBase}.get(${keyRefExpr}).copied().unwrap_or(${decl.initial})`;
+    case "int":
+      return `${rootBase}.get(${keyRefExpr}).copied().unwrap_or(${Math.round(decl.initial)}_i32)`;
+    case "float":
+      return `${rootBase}.get(${keyRefExpr}).copied().unwrap_or(${formatFloat(decl.initial)})`;
+    case "string":
+      return `${rootBase}.get(${keyRefExpr}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)})`;
+    case "string_list": {
+      if (decl.initial.length === 0) {
+        return `${rootBase}.get(${keyRefExpr}).map(Vec::as_slice).unwrap_or(&[])`;
+      }
+      const items = decl.initial
+        .map((s) => `${escapeRustString(s)}.to_string()`)
+        .join(", ");
+      return `{ static __DRAKI_DEFAULT: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec![${items}]); ${rootBase}.get(${keyRefExpr}).map(Vec::as_slice).unwrap_or(__DRAKI_DEFAULT.as_slice()) }`;
+    }
+    case "struct": {
+      const fieldId = assertIdent(decl.id, "state field");
+      return `${rootBase}.get(${keyRefExpr}).unwrap_or_else(|| ${recv}.__draki_default_${fieldId}())`;
+    }
+    case "struct_list": {
+      const fieldId = assertIdent(decl.id, "state field");
+      return `${rootBase}.get(${keyRefExpr}).map(Vec::as_slice).unwrap_or_else(|| ${recv}.__draki_default_${fieldId}())`;
+    }
+  }
+}
+
 export function emitScopedStateRead(
   base: string,
   decl: ScopedLocalStateDecl,
   indexVar: string,
 ): string {
   const idx = assertIdent(indexVar, "loop index");
-  switch (decl.kind) {
-    case "bool":
-      return `${base}.get(&${idx}).copied().unwrap_or(${decl.initial})`;
-    case "int":
-      return `${base}.get(&${idx}).copied().unwrap_or(${Math.round(decl.initial)}_i32)`;
-    case "float":
-      return `${base}.get(&${idx}).copied().unwrap_or(${formatFloat(decl.initial)})`;
-    case "string":
-      return `${base}.get(&${idx}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)})`;
-    case "string_list": {
-      if (decl.initial.length === 0) {
-        return `${base}.get(&${idx}).map(Vec::as_slice).unwrap_or(&[])`;
-      }
-      const items = decl.initial
-        .map((s) => `${escapeRustString(s)}.to_string()`)
-        .join(", ");
-      return `{ static __DRAKI_DEFAULT: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec![${items}]); ${base}.get(&${idx}).map(Vec::as_slice).unwrap_or(__DRAKI_DEFAULT.as_slice()) }`;
-    }
-  }
+  return emitScopedStateReadFromKeyRef(base, "state", decl, undefined, `&${idx}`);
 }
 
 export function emitStateValueExpr(
@@ -239,13 +445,39 @@ export function emitStateValueExpr(
   ctx: EmitViewContext,
   source?: StateSource,
   indexVar?: string,
+  keyExprCode?: string,
 ): string {
-  const base = statePathExpr(path, ctx, source);
-  const scopedDecl = isScopedLocalState(path, ctx, source, indexVar);
-  if (scopedDecl && indexVar) {
-    return emitScopedStateRead(base, scopedDecl, indexVar);
+  const scoped = isScopedLocalStateInfo(
+    path,
+    ctx,
+    source,
+    indexVar,
+    keyExprCode !== undefined ? { kind: "literal_string", value: "" } : undefined,
+  );
+  if (scoped) {
+    const rootBase = statePathExpr([scoped.decl.id], ctx, source);
+    const recv = stateReceiverExpr(ctx, source);
+    if (scoped.mode === "key" && keyExprCode !== undefined) {
+      return emitScopedStateReadFromKeyRef(
+        rootBase,
+        recv,
+        scoped.decl,
+        scoped.structField,
+        `&${keyExprCode}`,
+      );
+    }
+    if (scoped.mode === "index") {
+      const idx = assertIdent(scoped.indexVar, "loop index");
+      return emitScopedStateReadFromKeyRef(
+        rootBase,
+        recv,
+        scoped.decl,
+        scoped.structField,
+        `&${idx}`,
+      );
+    }
   }
-  return base;
+  return statePathExpr(path, ctx, source);
 }
 
 export function readNumber(

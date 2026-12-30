@@ -14,9 +14,19 @@ import {
 import {
   emitDataStyleConds,
   emitTextDataStyleMutations,
-  wrapWithDataConds,
 } from "./data_style.ts";
-import { emitIrExpr, exprUsesLoopIndex, exprUsesLoopItem } from "./expr.ts";
+import {
+  emitDynamicFixedLength,
+  emitDynamicPixels,
+  emitTextDynamicStyleInfo,
+  wrapWithPreludeLets,
+} from "./dynamic_style.ts";
+import {
+  emitIrExpr,
+  emitStateReadExpr,
+  exprUsesLoopIndex,
+  exprUsesLoopItem,
+} from "./expr.ts";
 import {
   emitPayloadMessageClosure,
   emitShowCondition,
@@ -24,7 +34,7 @@ import {
 } from "./messages.ts";
 import {
   assertIdent, colorsEqual, emitColor, emitFontStruct, emitHorizontalAlign, emitLength,
-  emitPadding, emitStateValueExpr, emitTextAlign, emitTextWrapping, emitVerticalAlign,
+  emitPadding, emitTextAlign, emitTextWrapping, emitVerticalAlign,
   escapeRustString, formatFloat, formatIntOrFloat, getLoopVarInfo, loopItemExpr, readBool,
   readColor, readLength, readNumber, readPadding, readString,
 } from "./primitives.ts";
@@ -70,19 +80,42 @@ function scanLoopUsage(
   let usesIndex = false;
   let usesItem = false;
 
+  function scanExpr(expr: import("@draki/core").IrExpr): void {
+    if (exprUsesLoopIndex(expr, indexVar)) usesIndex = true;
+    if (exprUsesLoopItem(expr, itemVar)) usesItem = true;
+  }
+
   function scanLocalAction(val: Extract<IrValue, { kind: "local_action" }>): void {
     for (const op of val.ops) {
       if ("index_var" in op && op.index_var === indexVar) usesIndex = true;
       if ("source_index_var" in op && op.source_index_var === indexVar) usesIndex = true;
       if ("scope_index_var" in op && op.scope_index_var === indexVar) usesIndex = true;
+      if ("key_expr" in op && op.key_expr) scanExpr(op.key_expr);
+      if (op.op === "push_from" && op.source_key_expr) scanExpr(op.source_key_expr);
       if (op.op === "set_expr") {
-        if (exprUsesLoopIndex(op.expr, indexVar)) usesIndex = true;
-        if (exprUsesLoopItem(op.expr, itemVar)) usesItem = true;
+        scanExpr(op.expr);
+      } else if (op.op === "remove_at" && op.index_expr) {
+        scanExpr(op.index_expr);
+      } else if (op.op === "set_struct_field") {
+        scanExpr(op.value);
+      } else if (op.op === "push_struct") {
+        for (const v of Object.values(op.fields)) scanExpr(v);
+      } else if (op.op === "update_struct_at") {
+        scanExpr(op.index);
+        for (const v of Object.values(op.fields)) scanExpr(v);
+      } else if (op.op === "toggle_struct_at") {
+        scanExpr(op.index);
       } else if (op.op === "clipboard_write") {
-        if (op.value.kind === "state" && op.value.index_var === indexVar) usesIndex = true;
+        if (op.value.kind === "state") {
+          if (op.value.index_var === indexVar) usesIndex = true;
+          if (op.value.key_expr) scanExpr(op.value.key_expr);
+        }
       } else if (op.op === "plugin_effect") {
-        if (op.args.some((a) => a.kind === "state" && a.index_var === indexVar)) {
-          usesIndex = true;
+        for (const a of op.args) {
+          if (a.kind === "state") {
+            if (a.index_var === indexVar) usesIndex = true;
+            if (a.key_expr) scanExpr(a.key_expr);
+          }
         }
       }
     }
@@ -91,8 +124,7 @@ function scanLoopUsage(
   function scanContractAction(val: Extract<IrValue, { kind: "contract_action" }>): void {
     if (val.args) {
       for (const arg of val.args) {
-        if (exprUsesLoopIndex(arg, indexVar)) usesIndex = true;
-        if (exprUsesLoopItem(arg, itemVar)) usesItem = true;
+        scanExpr(arg);
       }
     }
   }
@@ -104,11 +136,12 @@ function scanLoopUsage(
       if (val.var_name === itemVar) usesItem = true;
     } else if (val.kind === "state") {
       if (val.index_var === indexVar) usesIndex = true;
+      if (val.key_expr) scanExpr(val.key_expr);
     } else if (val.kind === "local_setter") {
       if (val.index_var === indexVar) usesIndex = true;
+      if (val.key_expr) scanExpr(val.key_expr);
     } else if (val.kind === "expr") {
-      if (exprUsesLoopIndex(val.expr, indexVar)) usesIndex = true;
-      if (exprUsesLoopItem(val.expr, itemVar)) usesItem = true;
+      scanExpr(val.expr);
     } else if (val.kind === "local_action") {
       scanLocalAction(val);
     } else if (val.kind === "contract_action") {
@@ -138,8 +171,7 @@ function scanLoopUsage(
       ];
       for (const e of exprs) {
         if (!e) continue;
-        if (exprUsesLoopIndex(e, indexVar)) usesIndex = true;
-        if (exprUsesLoopItem(e, itemVar)) usesItem = true;
+        scanExpr(e);
       }
     }
   }
@@ -153,6 +185,11 @@ function scanLoopUsage(
         scanValue(rule.cond);
       }
     }
+    if (n.dynamic_styles) {
+      for (const val of Object.values(n.dynamic_styles)) {
+        scanValue(val);
+      }
+    }
     for (const child of n.children) {
       if (child.kind === "loop_index") {
         if (child.var_name === indexVar) usesIndex = true;
@@ -160,9 +197,9 @@ function scanLoopUsage(
         if (child.var_name === itemVar) usesItem = true;
       } else if (child.kind === "state") {
         if (child.index_var === indexVar) usesIndex = true;
+        if (child.key_expr) scanExpr(child.key_expr);
       } else if (child.kind === "expr") {
-        if (exprUsesLoopIndex(child.expr, indexVar)) usesIndex = true;
-        if (exprUsesLoopItem(child.expr, itemVar)) usesItem = true;
+        scanExpr(child.expr);
       } else if (child.kind === "node") {
         visit(child.node);
       }
@@ -219,7 +256,7 @@ export function emitForIterExpr(
     const parentInfo = getLoopVarInfo(each.var_name, ctx);
     itemLocalBorrow = parentInfo.owned || parentInfo.localBorrow;
   } else {
-    iterPrefix = `${emitStateValueExpr(each.path, ctx, each.source, each.index_var)}.iter()`;
+    iterPrefix = `${emitStateReadExpr(each.path, ctx, each.source, each.index_var, each.key_expr)}.iter()`;
   }
 
   const nextLoopVars = new Map(ctx.loopVars);
@@ -308,22 +345,28 @@ export function emitStack(
   emitNode: NodeEmitter,
 ): string {
   let expr = `iced::widget::${kind}::new()${appendCollectionChildren(node.children, kind, ctx, emitNode)}`;
+  const dyn = node.dynamic_styles;
 
   const spacing = readNumber(node.props, "spacing", kind);
-  if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
+  if (dyn?.spacing) expr += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
+  else if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
 
   const padding = readPadding(node.props, "padding", kind);
-  if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  else if (padding) expr += `.padding(${emitPadding(padding)})`;
 
   const width = readLength(node.props, "width", kind);
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
 
   const height = readLength(node.props, "height", kind);
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
 
   if (kind === "Column") {
     const maxWidth = readNumber(node.props, "max_width", kind);
-    if (maxWidth !== undefined) expr += `.max_width(${formatFloat(maxWidth)})`;
+    if (dyn?.max_width) expr += `.max_width(${emitDynamicPixels(dyn.max_width, ctx)})`;
+    else if (maxWidth !== undefined) expr += `.max_width(${formatFloat(maxWidth)})`;
     const alignX = readString(node.props, "align_x", kind);
     if (alignX) expr += `.align_x(${emitHorizontalAlign(alignX, kind)})`;
   } else {
@@ -334,9 +377,19 @@ export function emitStack(
   const clip = readBool(node.props, "clip", kind);
   if (clip !== undefined) expr += `.clip(${clip})`;
 
-  // `.wrap()` consumes `Row` and returns `Wrapping`, so it MUST be chained last.
+  // `.wrap()` consumes `Row` and returns `Wrapping`, so it MUST be chained last on Row.
   if (kind === "Row" && readBool(node.props, "wrap", kind) === true) {
     expr += ".wrap()";
+  }
+
+  // Iced 0.14 Column lacks `.max_height()`, and Row lacks `.max_width()` / `.max_height()`.
+  // Wrap in `container(...)` when those dynamic constraints are requested.
+  const wrapMaxW = kind === "Row" ? dyn?.max_width : undefined;
+  const wrapMaxH = dyn?.max_height;
+  if (wrapMaxW || wrapMaxH) {
+    expr = `iced::widget::container(${expr})`;
+    if (wrapMaxW) expr += `.max_width(${emitDynamicPixels(wrapMaxW, ctx)})`;
+    if (wrapMaxH) expr += `.max_height(${emitDynamicPixels(wrapMaxH, ctx)})`;
   }
 
   return expr;
@@ -351,9 +404,11 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
   }
   const arg = emitTextChildren(node.children, "Text", ctx);
   let expr = `iced::widget::text(${arg})`;
+  const dyn = node.dynamic_styles;
 
   const size = readNumber(node.props, "size", "Text");
-  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+  if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
 
   const lineHeight = readNumber(node.props, "line_height", "Text");
   if (lineHeight !== undefined) expr += `.line_height(${formatFloat(lineHeight)})`;
@@ -376,10 +431,31 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
     ? emitTextDataStyleMutations(dataRules, dataConds.vars, "style")
     : null;
   const hasDataStyles = Boolean(dataMut && dataMut.stmts.length > 0);
+  const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style");
 
-  if (hasDataStyles && dataMut) {
-    const needsIsDark = dataMut.needsIsDark || (Boolean(darkColor) && !colorTransition);
-    const needsTheme = needsIsDark || pulse;
+  const preludeLets: string[] = [];
+  if (dataConds && hasDataStyles && dataMut) {
+    preludeLets.push(...dataConds.lets.filter((_, idx) => dataMut.usedIndices.has(idx)));
+  }
+
+  if (
+    !hasDataStyles &&
+    !colorTransition &&
+    !pulse &&
+    !darkColor &&
+    dynText.hasColor &&
+    !dynText.hasOpacity &&
+    dynText.colorExpr
+  ) {
+    const colorOptExpr = color
+      ? `${dynText.colorExpr}.or(Some(${emitColor(color)}))`
+      : dynText.colorExpr;
+    expr += `.color_maybe(${colorOptExpr})`;
+  } else if (hasDataStyles || dynText.hasAny) {
+    preludeLets.push(...dynText.lets);
+    const needsIsDark =
+      Boolean(dataMut?.needsIsDark) || (Boolean(darkColor) && !colorTransition);
+    const needsTheme = needsIsDark || pulse || dynText.hasOpacity;
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
     const lines: string[] = [];
     if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
@@ -397,7 +473,8 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
     } else {
       lines.push("let mut style = iced::widget::text::Style::default();");
     }
-    lines.push(...dataMut.stmts);
+    if (dataMut) lines.push(...dataMut.stmts);
+    lines.push(...dynText.stmts);
     if (pulse) {
       lines.push(
         "style.color = Some(style.color.unwrap_or_else(|| theme.palette().text).scale_alpha(anim.pulse()));",
@@ -428,10 +505,12 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
   }
 
   const width = readLength(node.props, "width", "Text");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
 
   const height = readLength(node.props, "height", "Text");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
 
   const alignX = readString(node.props, "align_x", "Text");
   if (alignX) expr += `.align_x(${emitTextAlign(alignX, "Text")})`;
@@ -439,9 +518,7 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
   const alignY = readString(node.props, "align_y", "Text");
   if (alignY) expr += `.align_y(${emitVerticalAlign(alignY, "Text")})`;
 
-  return dataConds && hasDataStyles && dataMut
-    ? wrapWithDataConds(expr, dataConds.lets, dataMut.usedIndices)
-    : expr;
+  return wrapWithPreludeLets(expr, preludeLets);
 }
 
 export function emitScrollArea(
@@ -466,23 +543,29 @@ export function emitScrollArea(
     }
     expr += `.on_scroll(${emitPayloadMessageClosure(onScroll, "ScrollArea", "onScroll", ctx, argExpr, "vp")})`;
   }
+  const dyn = node.dynamic_styles;
   const width = readLength(node.props, "width", "ScrollArea");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
   const height = readLength(node.props, "height", "ScrollArea");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
   expr += emitScrollAreaStyle(node);
   return expr;
 }
 
-export function emitSpacer(node: IrNode): string {
+export function emitSpacer(node: IrNode, ctx?: EmitViewContext): string {
   let expr = "iced::widget::Space::new()";
+  const dyn = node.dynamic_styles;
   const width = readLength(node.props, "width", "Spacer");
   const height = readLength(node.props, "height", "Spacer");
-  if (!width && !height) {
+  if (!width && !height && !dyn?.width && !dyn?.height) {
     expr += ".width(iced::Length::Fill)";
   } else {
-    if (width) expr += `.width(${emitLength(width)})`;
-    if (height) expr += `.height(${emitLength(height)})`;
+    if (dyn?.width && ctx) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+    else if (width) expr += `.width(${emitLength(width)})`;
+    if (dyn?.height && ctx) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+    else if (height) expr += `.height(${emitLength(height)})`;
   }
   return expr;
 }

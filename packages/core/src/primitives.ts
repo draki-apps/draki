@@ -1,5 +1,5 @@
 import { MOTION_PRIMITIVE_SPEC } from "./motion.ts";
-import type { BoolInput, ListInput, NumInput, StrInput } from "./ops.ts";
+import type { BoolInput, ListInput, NumExpr, NumInput, StrInput } from "./ops.ts";
 import type { DrakiStyleObject } from "./style/plugin.ts";
 import { SVG_PRIMITIVE_SPEC } from "./svg.ts";
 import {
@@ -87,13 +87,14 @@ export const Motion = definePrimitive<MotionProps>(MOTION_PRIMITIVE_SPEC);
 
 export interface ForProps<T = unknown> {
   each: ListInput<T>;
+  key?: (item: T, index: NumExpr) => StrInput | NumInput;
   children: (item: T, index: number) => RawHNode | RawFragment | RawComponentNode;
 }
 
 /** Target-agnostic compile-time list rendering primitive (`<For each={state.items}>{(item) => ...}</For>`). */
 export const For = definePrimitive<ForProps<any>>({
   tag: "For",
-  allowedProps: new Set(["each"]),
+  allowedProps: new Set(["each", "key"]),
 }) as <T>(props: ForProps<T>) => RawHNode;
 
 /** Target-agnostic conditional rendering primitive. */

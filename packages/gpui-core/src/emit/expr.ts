@@ -2,10 +2,13 @@ import {
   StaticEvalError,
   matchHrefToRoute,
   parseHrefUrl,
+  toSnakeCase,
   type IrExpr,
   type LocalStateDecl,
+  type LocalStructFieldKind,
 } from "@draki/core";
 import {
+  STRING_RETURN_OPS,
   emitOpCall,
   emitOpVarExpr,
   exprUsesLoopIndex,
@@ -24,13 +27,100 @@ import {
 
 export { exprUsesLoopIndex, exprUsesLoopItem, exprUsesOpVar };
 
+export interface ResolvedUiStateField {
+  decl: LocalStateDecl;
+  fieldKind: LocalStateDecl["kind"] | LocalStructFieldKind;
+  isScoped: boolean;
+  isEmptyListInitial: boolean;
+}
+
 function lookupStateDecl(
   path: string[],
   ctx: EmitViewContext,
   source?: StateSource,
 ): LocalStateDecl | undefined {
   if (source === "data" || path.length !== 1 || !ctx.autoMessages) return undefined;
-  return ctx.autoMessages.decls.find((d) => d.id === path[0]);
+  const ident = toSnakeCase(path[0]!);
+  return ctx.autoMessages.decls.find((d) => d.id === ident);
+}
+
+export function resolveUiStateField(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+  indexVar?: string,
+  keyExpr?: IrExpr,
+): ResolvedUiStateField | undefined {
+  if (source === "data" || !ctx.autoMessages || path.length === 0) return undefined;
+  const rootIdent = toSnakeCase(path[0]!);
+  const decl = ctx.autoMessages.decls.find((d) => d.id === rootIdent);
+  if (!decl) return undefined;
+
+  const isScoped = Boolean(
+    ("scoped_by_key" in decl && decl.scoped_by_key && keyExpr) ||
+      ("scoped_by_index" in decl && decl.scoped_by_index && indexVar),
+  );
+
+  if (path.length === 1) {
+    const isEmptyListInitial =
+      (decl.kind === "string_list" || decl.kind === "struct_list") &&
+      decl.initial.length === 0;
+    return { decl, fieldKind: decl.kind, isScoped, isEmptyListInitial };
+  }
+
+  if (path.length === 2 && decl.kind === "struct") {
+    const fieldIdent = toSnakeCase(path[1]!);
+    const field = decl.fields.find((f) => f.rust_name === fieldIdent);
+    if (!field) return undefined;
+    const initVal = Object.prototype.hasOwnProperty.call(decl.initial, field.rust_name)
+      ? decl.initial[field.rust_name]
+      : decl.initial[field.name];
+    const isEmptyListInitial =
+      field.kind === "string_list" && (!Array.isArray(initVal) || initVal.length === 0);
+    return { decl, fieldKind: field.kind, isScoped, isEmptyListInitial };
+  }
+
+  return undefined;
+}
+
+/** Emits a `String` Rust expression for a keyed `<For key={...}>` / `scoped_by_key` lookup key. */
+export function emitKeyStringExpr(keyExpr: IrExpr, ctx: EmitViewContext): string {
+  if (keyExpr.kind === "literal_string") {
+    return `${escapeRustString(keyExpr.value)}.to_string()`;
+  }
+  if (keyExpr.kind === "literal_number") {
+    return `${escapeRustString(String(keyExpr.value))}.to_string()`;
+  }
+  if (keyExpr.kind === "literal_bool") {
+    return `${escapeRustString(String(keyExpr.value))}.to_string()`;
+  }
+  if (keyExpr.kind === "loop_index") {
+    return `${assertIdent(keyExpr.var_name, "loop index")}.to_string()`;
+  }
+  if (keyExpr.kind === "loop_item") {
+    return `${loopItemExpr(keyExpr.var_name, keyExpr.path)}.to_string()`;
+  }
+  const code = emitIrExpr(keyExpr, ctx);
+  if (
+    keyExpr.kind === "op_call" &&
+    STRING_RETURN_OPS.has(keyExpr.op) &&
+    !ctx.hoistPool?.isHoistedIdent(code)
+  ) {
+    return code;
+  }
+  return `format!("{}", ${code})`;
+}
+
+/** Emits a state field expression supporting unscoped, `scoped_by_index`, and `scoped_by_key` decls. */
+export function emitStatePathExpr(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+  indexVar?: string,
+  keyExpr?: IrExpr,
+): string {
+  const keyStrExpr = keyExpr ? emitKeyStringExpr(keyExpr, ctx) : undefined;
+  return statePathExpr(path, ctx, source, indexVar, keyStrExpr);
 }
 
 function emitRouteExpr(
@@ -99,7 +189,7 @@ function emitRouteExpr(
 export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
   switch (expr.kind) {
     case "state":
-      return statePathExpr(expr.path, ctx, expr.source, expr.index_var);
+      return emitStatePathExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr);
     case "loop_item":
       return loopItemExpr(expr.var_name, expr.path);
     case "loop_index":
@@ -126,6 +216,11 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return String(expr.value);
     case "literal_string":
       return escapeRustString(expr.value);
+    case "literal_string_list": {
+      if (expr.values.length === 0) return "Vec::<String>::new()";
+      const items = expr.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
+      return `vec![${items}]`;
+    }
     case "literal_number":
       return Number.isInteger(expr.value) ? String(expr.value) : formatFloat(expr.value);
     case "method_call": {
@@ -145,20 +240,28 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return emitOpCall(expr, ctx, {
         emitExpr: emitIrExpr,
         emitBool: emitIrBoolExpr,
+        emitStatePath: emitStatePathExpr,
         lookupDecl: lookupStateDecl,
+        lookupFieldKind: (path, c, src) => resolveUiStateField(path, c, src)?.fieldKind,
       });
   }
 }
 
 function emitCallArg(arg: IrExpr, ctx: EmitViewContext): string {
   if (arg.kind === "state") {
-    const code = statePathExpr(arg.path, ctx, arg.source, arg.index_var);
-    const decl = lookupStateDecl(arg.path, ctx, arg.source);
-    if (decl?.kind === "text_editor") {
+    const code = emitStatePathExpr(arg.path, ctx, arg.source, arg.index_var, arg.key_expr);
+    const info = resolveUiStateField(arg.path, ctx, arg.source, arg.index_var, arg.key_expr);
+    if (info?.fieldKind === "text_editor") {
       return `${code}.text()`;
     }
-    if (decl?.kind === "bool" || decl?.kind === "int" || decl?.kind === "float") return code;
-    if (decl && "scoped_by_index" in decl && decl.scoped_by_index && decl.kind === "string") {
+    if (
+      info?.fieldKind === "bool" ||
+      info?.fieldKind === "int" ||
+      info?.fieldKind === "float"
+    ) {
+      return code;
+    }
+    if (info?.isScoped && info.fieldKind === "string") {
       return code;
     }
     return `&${code}`;
@@ -177,19 +280,25 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return String(expr.value);
     case "literal_string":
       return String(expr.value.length > 0);
+    case "literal_string_list":
+      return String(expr.values.length > 0);
     case "literal_number":
       return String(expr.value !== 0);
     case "state": {
-      const code = statePathExpr(expr.path, ctx, expr.source, expr.index_var);
-      const decl = lookupStateDecl(expr.path, ctx, expr.source);
-      if (decl?.kind === "string" || decl?.kind === "string_list") {
+      const code = emitStatePathExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr);
+      const info = resolveUiStateField(expr.path, ctx, expr.source, expr.index_var, expr.key_expr);
+      if (
+        info?.fieldKind === "string" ||
+        info?.fieldKind === "string_list" ||
+        info?.fieldKind === "struct_list"
+      ) {
         return `!${code}.is_empty()`;
       }
-      if (decl?.kind === "text_editor") {
+      if (info?.fieldKind === "text_editor") {
         return `!${code}.text().is_empty()`;
       }
-      if (decl?.kind === "int") return `${code} != 0`;
-      if (decl?.kind === "float") return `${code} != 0.0_f32`;
+      if (info?.fieldKind === "int") return `${code} != 0`;
+      if (info?.fieldKind === "float") return `${code} != 0.0_f32`;
       return code;
     }
     case "loop_index":

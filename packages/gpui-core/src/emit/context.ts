@@ -49,12 +49,17 @@ export interface EmitViewContext {
   uiMsgWrap?: (inner: string) => string;
   dataMsgPath?: string;
   uiMsgPath?: string;
+  /** Module path containing generated `useUiState` structs (e.g. `page_home` or `page_home_ui`). */
+  uiStateModPath?: string;
   batchMsgCtor?: string;
   mode: ViewMode;
   svgPool?: Map<string, string>;
   imagePool?: Map<string, string>;
+  lottiePool?: Map<string, string>;
   motionCurves?: Map<string, string>;
   motionTracks?: Map<string, string>;
+  /** Shared mutable flag set to `true` when any emitted node uses a dynamic color style. */
+  dynamicColorUsed?: { value: boolean };
   hoistPool?: ViewHoistPool;
   autoMessages?: AutoMessageCollector;
   idCounter?: ViewIdCounter;
@@ -62,6 +67,8 @@ export interface EmitViewContext {
   unitScope?: string;
   /** Active enclosing `<For>` loop index identifiers for disambiguating GPUI ElementIds. */
   loopIndexVars?: string[];
+  /** Parallel to `loopIndexVars`: local `String` key variable name when the enclosing `<For>` has `key={...}`. */
+  loopKeyVars?: Array<string | undefined>;
   /** Active enclosing `<For>` loop item identifiers. */
   loopItemVars?: string[];
   loopItemOwned?: boolean;
@@ -86,17 +93,42 @@ export function isLoopItemOwned(varName: string, ctx: EmitViewContext): boolean 
 
 export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;
 
+/** Resolves loop disambiguators (`__draki_key_N` when keyed, else loop index var). */
+function resolveLoopDisambiguators(ctx: EmitViewContext): {
+  vars: string[];
+  hasKeyVar: boolean;
+} {
+  const indices = ctx.loopIndexVars ?? [];
+  const keyVars = ctx.loopKeyVars ?? [];
+  let hasKeyVar = false;
+  const vars = indices.map((idx, i) => {
+    const kv = keyVars[i];
+    if (kv) {
+      hasKeyVar = true;
+      return kv;
+    }
+    return idx;
+  });
+  return { vars, hasKeyVar };
+}
+
 /** Formats a Draki debug node ID into a loop-safe `Into<gpui::ElementId>` expression. */
 export function emitDebugElementIdExpr(nodeId: string, ctx: EmitViewContext): string {
-  const indices = ctx.loopIndexVars ?? [];
-  if (indices.length === 0) {
+  const { vars, hasKeyVar } = resolveLoopDisambiguators(ctx);
+  if (vars.length === 0) {
     return `gpui::SharedString::from(${JSON.stringify(nodeId)})`;
   }
-  if (indices.length === 1) {
-    return `(${JSON.stringify(nodeId)}, ${indices[0]!})`;
+  if (vars.length === 1 && !hasKeyVar) {
+    return `(${JSON.stringify(nodeId)}, ${vars[0]!})`;
   }
-  const fmt = `${nodeId}[${indices.map(() => "{}").join(",")}]`;
-  return `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${indices.join(", ")}))`;
+  const fmt = `${nodeId}[${vars.map(() => "{}").join(",")}]`;
+  const expr = `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${vars.join(", ")}))`;
+  if (ctx.tooltipCaptures && hasKeyVar) {
+    const name = `__draki_tt_${ctx.tooltipCaptures.length}`;
+    ctx.tooltipCaptures.push({ name, init: expr });
+    return `${name}.clone()`;
+  }
+  return expr;
 }
 
 /** Emits a `gpui::div()` with a unique debug `ElementId` attached when `ctx.devtools` is enabled. */
@@ -134,18 +166,24 @@ export function allocElementIdExpr(
       : ctx.idCounter
         ? ctx.idCounter.next(prefix)
         : `draki_${prefix}`);
-  const indices = ctx.loopIndexVars ?? [];
-  if (indices.length === 0) {
+  const { vars, hasKeyVar } = resolveLoopDisambiguators(ctx);
+  if (vars.length === 0) {
     return JSON.stringify(base);
   }
-  if (indices.length === 1) {
-    return `(${JSON.stringify(base)}, ${indices[0]!})`;
+  if (vars.length === 1 && !hasKeyVar) {
+    return `(${JSON.stringify(base)}, ${vars[0]!})`;
   }
   const escapedBase = base.replace(/\{/g, "{{").replace(/\}/g, "}}");
   const fmt = useDebugId
-    ? `${escapedBase}[${indices.map(() => "{}").join(",")}]`
-    : `${escapedBase}_${indices.map(() => "{}").join("_")}`;
-  return `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${indices.join(", ")}))`;
+    ? `${escapedBase}[${vars.map(() => "{}").join(",")}]`
+    : `${escapedBase}_${vars.map(() => "{}").join("_")}`;
+  const expr = `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${vars.join(", ")}))`;
+  if (ctx.tooltipCaptures && hasKeyVar) {
+    const name = `__draki_tt_${ctx.tooltipCaptures.length}`;
+    ctx.tooltipCaptures.push({ name, init: expr });
+    return `${name}.clone()`;
+  }
+  return expr;
 }
 
 /** Allocates a Rust `&str` expression for keying `InputHost` entries uniquely. */
@@ -162,13 +200,19 @@ export function allocInputKeyExpr(
   } else {
     base = ctx.unitScope ? `${ctx.unitScope}_draki_${prefix}` : `draki_${prefix}`;
   }
-  const indices = ctx.loopIndexVars ?? [];
-  if (indices.length === 0) {
+  const { vars, hasKeyVar } = resolveLoopDisambiguators(ctx);
+  if (vars.length === 0) {
     return JSON.stringify(base);
   }
   const escapedBase = base.replace(/\{/g, "{{").replace(/\}/g, "}}");
-  const fmt = `${escapedBase}_${indices.map(() => "{}").join("_")}`;
-  return `&format!(${JSON.stringify(fmt)}, ${indices.join(", ")})`;
+  const fmt = `${escapedBase}_${vars.map(() => "{}").join("_")}`;
+  const fmtExpr = `format!(${JSON.stringify(fmt)}, ${vars.join(", ")})`;
+  if (ctx.tooltipCaptures && hasKeyVar) {
+    const name = `__draki_tt_${ctx.tooltipCaptures.length}`;
+    ctx.tooltipCaptures.push({ name, init: fmtExpr });
+    return `${name}.as_str()`;
+  }
+  return `&${fmtExpr}`;
 }
 
 function visitChildNodes(n: IrNode, visit: (child: IrNode) => void): void {

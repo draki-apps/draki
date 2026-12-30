@@ -9,25 +9,26 @@ import {
   type PrimitiveTag,
 } from "@draki/core";
 import {
+  emitPayloadClosureWithDisabled,
   emitPayloadMessageClosure,
   emitUnitMessageExpr,
 } from "./actions.ts";
 import type { EmitViewContext } from "./context.ts";
-import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
+import { emitIrBoolExpr, emitIrExpr, emitStateReadExpr } from "./expr.ts";
 import { STRING_RETURN_OPS } from "./ops.ts";
 import {
   assertIdent,
-  emitStateValueExpr,
   escapeRustString,
   formatFloat,
   getLoopVarInfo,
-  isScopedLocalState,
+  isScopedLocalStateInfo,
+  lookupLocalStateDecl,
   loopItemExpr,
   statePathExpr,
   type StateSource,
 } from "./primitives.ts";
 
-export { emitPayloadMessageClosure, emitUnitMessageExpr };
+export { emitPayloadClosureWithDisabled, emitPayloadMessageClosure, emitUnitMessageExpr };
 
 export function emitRouteTextExpr(
   child: Extract<
@@ -66,8 +67,8 @@ export function emitTextChildren(
     const only = children[0]!;
     if (only.kind === "text") return escapeRustString(only.value);
     if (only.kind === "state") {
-      if (isScopedLocalState(only.path, ctx, only.source, only.index_var)) {
-        return emitStateValueExpr(only.path, ctx, only.source, only.index_var);
+      if (isScopedLocalStateInfo(only.path, ctx, only.source, only.index_var, only.key_expr)) {
+        return emitStateReadExpr(only.path, ctx, only.source, only.index_var, only.key_expr);
       }
       return `&${statePathExpr(only.path, ctx, only.source)}`;
     }
@@ -115,7 +116,9 @@ export function emitTextChildren(
       fmtStr += child.value.replace(/\{/g, "{{").replace(/\}/g, "}}");
     } else if (child.kind === "state") {
       fmtStr += "{}";
-      args.push(emitStateValueExpr(child.path, ctx, child.source, child.index_var));
+      args.push(
+        emitStateReadExpr(child.path, ctx, child.source, child.index_var, child.key_expr),
+      );
     } else if (child.kind === "loop_item") {
       fmtStr += "{}";
       args.push(loopItemExpr(child.var_name, child.path));
@@ -157,6 +160,7 @@ export function emitBoolExpr(
         path: val.path,
         source: val.source,
         ...(val.index_var ? { index_var: val.index_var } : {}),
+        ...(val.key_expr ? { key_expr: val.key_expr } : {}),
       },
       ctx,
     );
@@ -236,8 +240,8 @@ export function emitStringRefExpr(
   if (!val) return fallback;
   if (val.kind === "string") return escapeRustString(val.value);
   if (val.kind === "state") {
-    if (isScopedLocalState(val.path, ctx, val.source, val.index_var)) {
-      return emitStateValueExpr(val.path, ctx, val.source, val.index_var);
+    if (isScopedLocalStateInfo(val.path, ctx, val.source, val.index_var, val.key_expr)) {
+      return emitStateReadExpr(val.path, ctx, val.source, val.index_var, val.key_expr);
     }
     return `&${statePathExpr(val.path, ctx, val.source)}`;
   }
@@ -253,18 +257,17 @@ function emitStateAsStrExpr(
   path: string[],
   source: StateSource | undefined,
   indexVar: string | undefined,
+  keyExpr: IrExpr | undefined,
   ctx: EmitViewContext,
 ): string {
-  const scopedDecl = isScopedLocalState(path, ctx, source, indexVar);
-  if (scopedDecl && indexVar) {
-    const readExpr = emitStateValueExpr(path, ctx, source, indexVar);
-    return scopedDecl.kind === "string" ? readExpr : `AsRef::<str>::as_ref(&${readExpr})`;
+  const scoped = isScopedLocalStateInfo(path, ctx, source, indexVar, keyExpr);
+  if (scoped) {
+    const readExpr = emitStateReadExpr(path, ctx, source, indexVar, keyExpr);
+    const effKind = scoped.structField ? scoped.structField.kind : scoped.decl.kind;
+    return effKind === "string" ? readExpr : `AsRef::<str>::as_ref(&${readExpr})`;
   }
   const code = statePathExpr(path, ctx, source);
-  const decl =
-    source !== "data" && path.length === 1 && ctx.autoMessages
-      ? ctx.autoMessages.decls.find((d) => d.id === path[0])
-      : undefined;
+  const decl = lookupLocalStateDecl(path, ctx, source);
   if (decl?.kind === "text_editor" && ctx.autoMessages) {
     const cacheField = ctx.autoMessages.markTextEditorCached(decl.id);
     return `${ctx.uiReceiver ?? "state"}.${cacheField}.as_str()`;
@@ -296,7 +299,7 @@ function emitIrExprAsStrExpr(
     case "literal_string":
       return escapeRustString(expr.value);
     case "state":
-      return emitStateAsStrExpr(expr.path, expr.source, expr.index_var, ctx);
+      return emitStateAsStrExpr(expr.path, expr.source, expr.index_var, expr.key_expr, ctx);
     case "loop_item":
       return emitLoopItemAsStrExpr(expr.var_name, expr.path, ctx, allowTempBorrow);
     case "param":
@@ -324,7 +327,9 @@ export function emitAsStrExpr(
 ): string {
   if (!val) return fallback;
   if (val.kind === "string") return escapeRustString(val.value);
-  if (val.kind === "state") return emitStateAsStrExpr(val.path, val.source, val.index_var, ctx);
+  if (val.kind === "state") {
+    return emitStateAsStrExpr(val.path, val.source, val.index_var, val.key_expr, ctx);
+  }
   if (val.kind === "loop_item") {
     return emitLoopItemAsStrExpr(val.var_name, val.path, ctx, allowTempBorrow);
   }
@@ -360,7 +365,7 @@ export function emitFloatValueExpr(
   if (!val) return fallback;
   if (val.kind === "number") return formatFloat(val.value);
   if (val.kind === "state") {
-    return `(${emitStateValueExpr(val.path, ctx, val.source, val.index_var)}) as f32`;
+    return `(${emitStateReadExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}) as f32`;
   }
   if (val.kind === "loop_index") {
     return `(${assertIdent(val.var_name, "loop index")}) as f32`;

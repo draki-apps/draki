@@ -8,8 +8,13 @@ import {
 import {
   emitContainerDataStyleMutations,
   emitDataStyleConds,
-  wrapWithDataConds,
 } from "./data_style.ts";
+import {
+  emitBoxDynamicStyleInfo,
+  emitDynamicFixedLength,
+  emitDynamicPixels,
+  wrapWithPreludeLets,
+} from "./dynamic_style.ts";
 import {
   diffDarkProps,
   emitBackgroundExpr,
@@ -71,21 +76,27 @@ export function emitContainer(
 ): string {
   const content = emitSingleOrColumnChildren(node.children, "Container", ctx, emitNode);
   let expr = `iced::widget::container(${content})`;
+  const dyn = node.dynamic_styles;
 
   const padding = readPadding(node.props, "padding", "Container");
-  if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  else if (padding) expr += `.padding(${emitPadding(padding)})`;
 
   const width = readLength(node.props, "width", "Container");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
 
   const height = readLength(node.props, "height", "Container");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
 
   const maxWidth = readNumber(node.props, "max_width", "Container");
-  if (maxWidth !== undefined) expr += `.max_width(${formatFloat(maxWidth)})`;
+  if (dyn?.max_width) expr += `.max_width(${emitDynamicPixels(dyn.max_width, ctx)})`;
+  else if (maxWidth !== undefined) expr += `.max_width(${formatFloat(maxWidth)})`;
 
   const maxHeight = readNumber(node.props, "max_height", "Container");
-  if (maxHeight !== undefined) expr += `.max_height(${formatFloat(maxHeight)})`;
+  if (dyn?.max_height) expr += `.max_height(${emitDynamicPixels(dyn.max_height, ctx)})`;
+  else if (maxHeight !== undefined) expr += `.max_height(${formatFloat(maxHeight)})`;
 
   const alignX = readString(node.props, "align_x", "Container");
   if (alignX) expr += `.align_x(${emitHorizontalAlign(alignX, "Container")})`;
@@ -97,6 +108,7 @@ export function emitContainer(
   if (clip !== undefined) expr += `.clip(${clip})`;
 
   const perSideOnly =
+    dyn?.border_width === undefined &&
     readNumber(node.props, "border_width", "Container") === undefined &&
     (readNumber(node.props, "border_left", "Container") !== undefined ||
       readNumber(node.props, "border_right", "Container") !== undefined ||
@@ -121,6 +133,8 @@ export function emitContainer(
     ? emitContainerDataStyleMutations(dataRules, dataConds.vars, "style")
     : null;
   const hasDataStyles = Boolean(dataMut && dataMut.stmts.length > 0);
+  const dynBox = emitBoxDynamicStyleInfo(dyn, ctx, "style", true);
+  const hasDynStyle = dynBox.hasAny;
   const pulseApply =
     "let alpha = anim.pulse(); style.background = style.background.map(|bg| bg.scale_alpha(alpha)); style.text_color = style.text_color.map(|tc| tc.scale_alpha(alpha)); style.border.color = style.border.color.scale_alpha(alpha);";
 
@@ -240,11 +254,13 @@ export function emitContainer(
 
     const themeParam = needsTheme || Boolean(dataMut?.needsIsDark) ? "theme: &iced::Theme" : "_theme";
     const styleStruct = `iced::widget::container::Style { ${fields.join(", ")}, ..Default::default() }`;
-    if (hasDataStyles && dataMut) {
+    if (hasDataStyles || hasDynStyle) {
       const lines: string[] = [];
-      if (dataMut.needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
+      if (dataMut?.needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
       lines.push(`let mut style = ${styleStruct};`);
-      lines.push(...dataMut.stmts);
+      if (dataMut) lines.push(...dataMut.stmts);
+      lines.push(...dynBox.baseStmts);
+      if (dynBox.hasOpacity) lines.push(dynBox.opacityApplyStmt("style"));
       if (pulse) lines.push(pulseApply);
       lines.push("style");
       expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
@@ -253,8 +269,8 @@ export function emitContainer(
     } else {
       expr += `.style(move |${themeParam}| ${styleStruct})`;
     }
-  } else if (hasDataStyles && dataMut) {
-    const needsIsDark = dataMut.needsIsDark || Boolean(darkStyle);
+  } else if (hasDataStyles || hasDynStyle) {
+    const needsIsDark = Boolean(dataMut?.needsIsDark) || Boolean(darkStyle);
     const themeParam = needsIsDark ? "theme: &iced::Theme" : "_theme";
     const baseInit = baseStyle ?? "iced::widget::container::Style::default()";
     const styleInit = darkStyle
@@ -263,7 +279,9 @@ export function emitContainer(
     const lines: string[] = [];
     if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
     lines.push(`let mut style = ${styleInit};`);
-    lines.push(...dataMut.stmts);
+    if (dataMut) lines.push(...dataMut.stmts);
+    lines.push(...dynBox.baseStmts);
+    if (dynBox.hasOpacity) lines.push(dynBox.opacityApplyStmt("style"));
     if (pulse) lines.push(pulseApply);
     lines.push("style");
     expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
@@ -280,10 +298,12 @@ export function emitContainer(
     expr += `.style(|_theme| ${baseStyle})`;
   }
 
-  const finalExpr =
-    dataConds && hasDataStyles && dataMut
-      ? wrapWithDataConds(expr, dataConds.lets, dataMut.usedIndices)
-      : expr;
+  const preludeLets: string[] = [];
+  if (dataConds && hasDataStyles && dataMut) {
+    preludeLets.push(...dataConds.lets.filter((_, idx) => dataMut.usedIndices.has(idx)));
+  }
+  preludeLets.push(...dynBox.lets);
+  const finalExpr = wrapWithPreludeLets(expr, preludeLets);
   return wrapPerSideBorders(finalExpr, node);
 }
 

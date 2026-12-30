@@ -23,6 +23,9 @@ pub struct WebKeyEvent {
     pub meta: bool,
 }
 
+/// Resize callback signature receiving `(width, height)` in CSS pixels.
+pub type WebResizeHandler<M> = Rc<dyn Fn((f32, f32)) -> M>;
+
 /// Event callback set attached to any [`WebNode`].
 pub struct WebHandlers<M> {
     pub on_click: Option<M>,
@@ -42,6 +45,7 @@ pub struct WebHandlers<M> {
     pub on_pointer_up_many: Option<Rc<dyn Fn(WebPointerEvent) -> Vec<M>>>,
     pub on_key_down_many: Option<Rc<dyn Fn(WebKeyEvent) -> Vec<M>>>,
     pub on_scroll: Option<Rc<dyn Fn(f32) -> M>>,
+    pub on_resize: Option<WebResizeHandler<M>>,
 }
 
 impl<M> Default for WebHandlers<M> {
@@ -64,6 +68,7 @@ impl<M> Default for WebHandlers<M> {
             on_pointer_up_many: None,
             on_key_down_many: None,
             on_scroll: None,
+            on_resize: None,
         }
     }
 }
@@ -88,6 +93,7 @@ impl<M: Clone> Clone for WebHandlers<M> {
             on_pointer_up_many: self.on_pointer_up_many.clone(),
             on_key_down_many: self.on_key_down_many.clone(),
             on_scroll: self.on_scroll.clone(),
+            on_resize: self.on_resize.clone(),
         }
     }
 }
@@ -145,6 +151,9 @@ impl<M: 'static> WebHandlers<M> {
             ),
             on_scroll: self.on_scroll.map(|cb| -> Rc<dyn Fn(f32) -> U> {
                 Rc::new(move |v| f(cb(v)))
+            }),
+            on_resize: self.on_resize.map(|cb| -> Rc<dyn Fn((f32, f32)) -> U> {
+                Rc::new(move |size| f(cb(size)))
             }),
         }
     }
@@ -265,6 +274,18 @@ pub enum WebNodeKind<M> {
         selected: Option<String>,
         placeholder: String,
         disabled: bool,
+    },
+    ComboBox {
+        options: Vec<String>,
+        selected: Option<String>,
+        placeholder: String,
+        disabled: bool,
+    },
+    Tooltip {
+        trigger: Box<WebNode<M>>,
+        content: Box<WebNode<M>>,
+        position: String,
+        delay_ms: u32,
     },
     Radio {
         name: String,
@@ -425,10 +446,40 @@ impl<M> WebNode<M> {
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
+        match &mut self.kind {
+            WebNodeKind::Input { disabled: d, .. }
+            | WebNodeKind::TextArea { disabled: d, .. }
+            | WebNodeKind::Checkbox { disabled: d, .. }
+            | WebNodeKind::Switch { disabled: d, .. }
+            | WebNodeKind::Slider { disabled: d, .. }
+            | WebNodeKind::Select { disabled: d, .. }
+            | WebNodeKind::ComboBox { disabled: d, .. }
+            | WebNodeKind::Radio { disabled: d, .. } => {
+                *d = disabled;
+            }
+            _ => {}
+        }
         if disabled {
             self.attrs.insert("disabled".to_string(), "true".to_string());
             self.attrs
                 .insert("aria-disabled".to_string(), "true".to_string());
+        } else {
+            self.attrs.remove("disabled");
+            self.attrs.remove("aria-disabled");
+        }
+        self
+    }
+
+    pub fn tooltip_position(mut self, pos: impl Into<String>) -> Self {
+        if let WebNodeKind::Tooltip { position, .. } = &mut self.kind {
+            *position = normalize_tooltip_position(&pos.into()).to_string();
+        }
+        self
+    }
+
+    pub fn tooltip_delay_ms(mut self, delay_ms: u32) -> Self {
+        if let WebNodeKind::Tooltip { delay_ms: d, .. } = &mut self.kind {
+            *d = delay_ms;
         }
         self
     }
@@ -557,6 +608,11 @@ impl<M> WebNode<M> {
         self
     }
 
+    pub fn on_resize(mut self, f: impl Fn(f32, f32) -> M + 'static) -> Self {
+        self.handlers.on_resize = Some(Rc::new(move |(w, h)| f(w, h)));
+        self
+    }
+
     /// Maps every message emitted by this node and its descendants using `f`.
     pub fn map<U: 'static>(self, f: fn(M) -> U) -> WebNode<U>
     where
@@ -638,6 +694,28 @@ impl<M> WebNode<M> {
                 selected,
                 placeholder,
                 disabled,
+            },
+            WebNodeKind::ComboBox {
+                options,
+                selected,
+                placeholder,
+                disabled,
+            } => WebNodeKind::ComboBox {
+                options,
+                selected,
+                placeholder,
+                disabled,
+            },
+            WebNodeKind::Tooltip {
+                trigger,
+                content,
+                position,
+                delay_ms,
+            } => WebNodeKind::Tooltip {
+                trigger: Box::new(trigger.map(f)),
+                content: Box::new(content.map(f)),
+                position,
+                delay_ms,
             },
             WebNodeKind::Radio {
                 name,
@@ -917,7 +995,13 @@ pub fn combo_box<M>(
     selected: Option<String>,
     placeholder: impl Into<String>,
 ) -> WebNode<M> {
-    select(options, selected, placeholder).data("widget", "combobox")
+    WebNode::from_kind(WebNodeKind::ComboBox {
+        options,
+        selected,
+        placeholder: placeholder.into(),
+        disabled: false,
+    })
+    .data("widget", "combobox")
 }
 
 pub fn table<M>(headers: Vec<String>, rows: Vec<Vec<WebNode<M>>>) -> WebNode<M> {
@@ -955,6 +1039,28 @@ pub fn table<M>(headers: Vec<String>, rows: Vec<Vec<WebNode<M>>>) -> WebNode<M> 
 
 pub fn tooltip<M>(child: WebNode<M>, tip: impl Into<String>) -> WebNode<M> {
     container(child).title_attr(tip).data("widget", "tooltip")
+}
+
+/// Builds a rich hover/focus popover tooltip wrapping `trigger` with an arbitrary `content` node.
+pub fn tooltip_node<M>(trigger: WebNode<M>, content: WebNode<M>) -> WebNode<M> {
+    WebNode::from_kind(WebNodeKind::Tooltip {
+        trigger: Box::new(trigger),
+        content: Box::new(content),
+        position: "top".to_string(),
+        delay_ms: 0,
+    })
+    .data("widget", "tooltip")
+}
+
+pub(crate) fn normalize_tooltip_position(pos: &str) -> &'static str {
+    match pos.trim().to_ascii_lowercase().as_str() {
+        "top" => "top",
+        "bottom" => "bottom",
+        "left" => "left",
+        "right" => "right",
+        "follow" => "follow",
+        _ => "top",
+    }
 }
 
 pub fn markdown<M: Clone + 'static>(source: impl AsRef<str>) -> WebNode<M> {

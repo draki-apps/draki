@@ -7,8 +7,13 @@ import {
   type PrimitiveTag,
 } from "@draki/core";
 import type { EmitViewContext } from "./emit/context.ts";
-import { emitIrExpr } from "./emit/expr.ts";
-import { emitBoolExpr, emitRouteTextExpr } from "./emit/messages.ts";
+import { emitIrExpr, emitStatePathExpr } from "./emit/expr.ts";
+import {
+  emitAsStrExpr,
+  emitBoolExpr,
+  emitFloatValueExpr,
+  emitRouteTextExpr,
+} from "./emit/messages.ts";
 import {
   assertIdent,
   diffDarkProps,
@@ -28,7 +33,6 @@ import {
   readRadius,
   readShadow,
   readString,
-  statePathExpr,
   type RadiusValue,
 } from "./emit/primitives.ts";
 
@@ -269,7 +273,7 @@ function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): str
   const rhs = escapeRustString(value);
   switch (cond.kind) {
     case "state":
-      return `AsRef::<str>::as_ref(&${statePathExpr(cond.path, ctx, cond.source, cond.index_var)}) == ${rhs}`;
+      return `AsRef::<str>::as_ref(&${emitStatePathExpr(cond.path, ctx, cond.source, cond.index_var, cond.key_expr)}) == ${rhs}`;
     case "expr":
       return `AsRef::<str>::as_ref(&${emitIrExpr(cond.expr, ctx)}) == ${rhs}`;
     case "loop_item":
@@ -325,9 +329,142 @@ function emitInteractiveStateClosure(
   return `move |mut s| {\n${body.join("\n")}\ns\n}`;
 }
 
+/** Emits the compact `#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`/`transparent` parser used by dynamic inline color styles. */
+export function emitDynamicHexColorHelper(): string[] {
+  return [
+    "#[allow(dead_code)]",
+    "fn __draki_parse_hex_color(raw: &str) -> Option<gpui::Hsla> {",
+    "    let s = raw.trim();",
+    '    if s.eq_ignore_ascii_case("transparent") {',
+    "        return Some(gpui::transparent_black());",
+    "    }",
+    "    let hex = s.strip_prefix('#')?;",
+    "    let bytes = hex.as_bytes();",
+    "    let nibble = |b: u8| -> Option<u8> {",
+    "        match b {",
+    "            b'0'..=b'9' => Some(b - b'0'),",
+    "            b'a'..=b'f' => Some(b - b'a' + 10),",
+    "            b'A'..=b'F' => Some(b - b'A' + 10),",
+    "            _ => None,",
+    "        }",
+    "    };",
+    "    let pair = |hi: u8, lo: u8| -> Option<u8> { Some((nibble(hi)? << 4) | nibble(lo)?) };",
+    "    match bytes.len() {",
+    "        3 => {",
+    "            let r = nibble(bytes[0])? * 17;",
+    "            let g = nibble(bytes[1])? * 17;",
+    "            let b = nibble(bytes[2])? * 17;",
+    "            Some(draki_gpui_core::rgb_u8(r, g, b))",
+    "        }",
+    "        4 => {",
+    "            let r = nibble(bytes[0])? * 17;",
+    "            let g = nibble(bytes[1])? * 17;",
+    "            let b = nibble(bytes[2])? * 17;",
+    "            let a = nibble(bytes[3])? * 17;",
+    "            Some(draki_gpui_core::rgba_u32(r, g, b, a))",
+    "        }",
+    "        6 => {",
+    "            let r = pair(bytes[0], bytes[1])?;",
+    "            let g = pair(bytes[2], bytes[3])?;",
+    "            let b = pair(bytes[4], bytes[5])?;",
+    "            Some(draki_gpui_core::rgb_u8(r, g, b))",
+    "        }",
+    "        8 => {",
+    "            let r = pair(bytes[0], bytes[1])?;",
+    "            let g = pair(bytes[2], bytes[3])?;",
+    "            let b = pair(bytes[4], bytes[5])?;",
+    "            let a = pair(bytes[6], bytes[7])?;",
+    "            Some(draki_gpui_core::rgba_u32(r, g, b, a))",
+    "        }",
+    "        _ => None,",
+    "    }",
+    "}",
+  ];
+}
+
+function wrapFloatReceiver(expr: string): string {
+  return expr.includes(" ") || expr.startsWith("-") ? `(${expr})` : expr;
+}
+
+function emitDynamicInlineStyles(
+  dynamicStyles: Record<string, IrValue> | undefined,
+  tag: PrimitiveTag,
+  ctx: EmitViewContext,
+): { numericChain: string; colorStmts: string[] } {
+  if (!dynamicStyles) return { numericChain: "", colorStmts: [] };
+  const numericMethods: string[] = [];
+  const colorStmts: string[] = [];
+
+  for (const [key, val] of Object.entries(dynamicStyles)) {
+    switch (key) {
+      case "width":
+        numericMethods.push(`.w(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "height":
+        numericMethods.push(`.h(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "min_width":
+        numericMethods.push(`.min_w(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "max_width":
+        numericMethods.push(`.max_w(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "min_height":
+        numericMethods.push(`.min_h(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "max_height":
+        numericMethods.push(`.max_h(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "opacity":
+        numericMethods.push(`.opacity(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.clamp(0.0_f32, 1.0_f32))`);
+        break;
+      case "radius":
+        numericMethods.push(`.rounded(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "border_width":
+        numericMethods.push(`.border(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "padding":
+        numericMethods.push(`.p(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "spacing":
+        numericMethods.push(`.gap(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32)))`);
+        break;
+      case "size":
+        numericMethods.push(`.text_size(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(1.0_f32)))`);
+        break;
+      case "bg": {
+        if (ctx.dynamicColorUsed) ctx.dynamicColorUsed.value = true;
+        const strRef = emitAsStrExpr(val, ctx);
+        colorStmts.push(`if let Some(__c) = __draki_parse_hex_color(${strRef}) { __el = __el.bg(__c); }`);
+        break;
+      }
+      case "color": {
+        if (ctx.dynamicColorUsed) ctx.dynamicColorUsed.value = true;
+        const strRef = emitAsStrExpr(val, ctx);
+        colorStmts.push(`if let Some(__c) = __draki_parse_hex_color(${strRef}) { __el = __el.text_color(__c); }`);
+        break;
+      }
+      case "border_color": {
+        if (ctx.dynamicColorUsed) ctx.dynamicColorUsed.value = true;
+        const strRef = emitAsStrExpr(val, ctx);
+        colorStmts.push(`if let Some(__c) = __draki_parse_hex_color(${strRef}) { __el = __el.border_color(__c); }`);
+        break;
+      }
+      default:
+        throw new StaticEvalError(
+          `Unsupported dynamic inline style "${key}" on <${tag}>.`,
+          { tag, prop: "style" },
+        );
+    }
+  }
+
+  return { numericChain: numericMethods.join(""), colorStmts };
+}
+
 /**
- * Applies all layout, typography, visual, `dark:`, `data-[...]:`, `hover:`, `active:`,
- * and `disabled:` styles to a base GPUI `Styled` element expression.
+ * Applies all layout, typography, visual, `dark:`, `data-[...]:`, dynamic inline `style={{ ... }}`,
+ * `hover:`, `active:`, and `disabled:` styles to a base GPUI `Styled` element expression.
  */
 export function applyGpuiStyles(
   baseExpr: string,
@@ -369,6 +506,9 @@ export function applyGpuiStyles(
     }
   }
 
+  const { numericChain: dynamicNumericChain, colorStmts: dynamicColorStmts } =
+    emitDynamicInlineStyles(node.dynamic_styles, node.tag, ctx);
+
   let hoverClosure: string | null = null;
   let activeClosure: string | null = null;
   if (opts.interactive) {
@@ -392,9 +532,14 @@ export function applyGpuiStyles(
 
   const debugNodeId = ctx.devtools ? node.debug?.id : undefined;
 
-  // Fast path: no dynamic dark, data-styles, or disabled blocks needed.
-  if (!needsDarkVar && dataLets.length === 0 && !hasDisabledStyles) {
-    let out = `${baseExpr}${layoutChain}${lightVisual}`;
+  // Fast path: no dynamic dark, data-styles, dynamic color, or disabled blocks needed.
+  if (
+    !needsDarkVar &&
+    dataLets.length === 0 &&
+    !hasDisabledStyles &&
+    dynamicColorStmts.length === 0
+  ) {
+    let out = `${baseExpr}${layoutChain}${lightVisual}${dynamicNumericChain}`;
     if (hoverClosure) out += `.hover(${hoverClosure})`;
     if (activeClosure) out += `.active(${activeClosure})`;
     if (debugNodeId) {
@@ -411,6 +556,10 @@ export function applyGpuiStyles(
     stmts.push(`if __draki_dark { __el = __el${darkVisual}; }`);
   }
   stmts.push(...dataStmts);
+  if (dynamicNumericChain.length > 0) {
+    stmts.push(`__el = __el${dynamicNumericChain};`);
+  }
+  stmts.push(...dynamicColorStmts);
   if (hoverClosure) {
     stmts.push(`__el = __el.hover(${hoverClosure});`);
   }

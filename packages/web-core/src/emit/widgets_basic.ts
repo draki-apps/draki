@@ -13,8 +13,9 @@ import {
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import { emitIrExpr, statePathExpr } from "./expr.ts";
 import {
+  emitAttrValueExpr,
   emitBoolExpr,
   emitOwnedTextChildren,
   emitShowCondition,
@@ -27,7 +28,6 @@ import {
   readBool,
   readNumber,
   readString,
-  statePathExpr,
 } from "./primitives.ts";
 
 export function emitChildNode(
@@ -87,7 +87,7 @@ export function emitForVecExpr(
         : `(${exprCode}).into_iter()`
     : each.kind === "loop_item"
       ? `${loopItemExpr(each.var_name, each.path)}.iter()`
-      : `${statePathExpr(each.path, ctx, each.source, each.index_var)}.iter()`;
+      : `${statePathExpr(each.path, ctx, each.source, each.index_var, each.key_expr)}.iter()`;
 
   const depth = ctx.loopIndexVars?.length ?? 0;
   const itemVar = assertIdent(
@@ -109,6 +109,11 @@ export function emitForVecExpr(
     loopItemOwnedByVar: nextOwnedByVar,
   };
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
+  const keyVal = node.props.key_expr;
+  if (keyVal) {
+    const keyAttrExpr = emitAttrValueExpr(keyVal, innerCtx);
+    return `{ let mut __draki_items: Vec<draki_web_core::WebNode<AppMessage>> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, ${itemVar}) in (${iterExpr}).enumerate() { let __draki_item = ${bodyExpr}; __draki_items.push(__draki_item.data("key", ${keyAttrExpr})); } __draki_items }`;
+  }
 
   return `{ let mut __draki_items: Vec<draki_web_core::WebNode<AppMessage>> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, ${itemVar}) in (${iterExpr}).enumerate() { __draki_items.push(${bodyExpr}); } __draki_items }`;
 }

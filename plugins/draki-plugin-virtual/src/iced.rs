@@ -6,7 +6,8 @@ use iced::{Element, Length};
 
 use crate::options::VirtualItem;
 use crate::window::{
-    VirtualLaneSlice, VirtualWindowConfig, compute_virtual_window, sanitize_non_negative,
+    VirtualLaneSlice, VirtualScrollMetrics, VirtualWindowConfig, compute_virtual_window,
+    sanitize_non_negative,
 };
 
 fn build_vertical_spacer<'a, M: 'a>(height: f32) -> Element<'a, M> {
@@ -27,7 +28,7 @@ fn wrap_scrollable<'a, M: 'a>(
     id: Option<&str>,
     horizontal: bool,
     content: Element<'a, M>,
-    on_scroll: impl Fn(f32) -> M + 'a,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
 ) -> Element<'a, M> {
     let direction = if horizontal {
         Direction::Horizontal(Scrollbar::default())
@@ -38,8 +39,17 @@ fn wrap_scrollable<'a, M: 'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .on_scroll(move |vp| {
-            let offset = vp.absolute_offset();
-            on_scroll(if horizontal { offset.x } else { offset.y })
+            let offset = if horizontal {
+                vp.absolute_offset().x
+            } else {
+                vp.absolute_offset().y
+            };
+            let viewport = if horizontal {
+                vp.bounds().width
+            } else {
+                vp.bounds().height
+            };
+            on_scroll(VirtualScrollMetrics { offset, viewport })
         });
     if let Some(raw_id) = id
         && !raw_id.is_empty()
@@ -133,8 +143,29 @@ where
 pub fn virtual_list<'a, T, M: 'a, F>(
     id: Option<&str>,
     items: &'a [T],
-    mut cfg: VirtualWindowConfig,
+    cfg: VirtualWindowConfig,
     on_scroll: impl Fn(f32) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_list_measured(
+        id,
+        items,
+        cfg,
+        move |metrics| on_scroll(metrics.offset),
+        render_item,
+    )
+}
+
+/// Renders a windowed virtual list in Iced 0.14 while reporting both live scroll offset and
+/// measured viewport extent via [`VirtualScrollMetrics`].
+pub fn virtual_list_measured<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    mut cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
     mut render_item: F,
 ) -> Element<'a, M>
 where
@@ -187,8 +218,29 @@ where
 pub fn virtual_grid<'a, T, M: 'a, F>(
     id: Option<&str>,
     items: &'a [T],
-    mut cfg: VirtualWindowConfig,
+    cfg: VirtualWindowConfig,
     on_scroll: impl Fn(f32) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_grid_measured(
+        id,
+        items,
+        cfg,
+        move |metrics| on_scroll(metrics.offset),
+        render_item,
+    )
+}
+
+/// Renders a windowed multi-lane virtual grid in Iced 0.14 while reporting both live scroll offset
+/// and measured viewport height via [`VirtualScrollMetrics`].
+pub fn virtual_grid_measured<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    mut cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
     mut render_item: F,
 ) -> Element<'a, M>
 where
@@ -232,8 +284,31 @@ pub fn virtual_table<'a, T, M: 'a, F>(
     id: Option<&str>,
     header: Option<Element<'a, M>>,
     items: &'a [T],
-    mut cfg: VirtualWindowConfig,
+    cfg: VirtualWindowConfig,
     on_scroll: impl Fn(f32) -> M + 'a,
+    render_row: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_table_measured(
+        id,
+        header,
+        items,
+        cfg,
+        move |metrics| on_scroll(metrics.offset),
+        render_row,
+    )
+}
+
+/// Renders a virtualized table in Iced 0.14 with an optional sticky header while reporting both
+/// live scroll offset and measured body viewport height via [`VirtualScrollMetrics`].
+pub fn virtual_table_measured<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    header: Option<Element<'a, M>>,
+    items: &'a [T],
+    mut cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
     render_row: F,
 ) -> Element<'a, M>
 where
@@ -241,7 +316,7 @@ where
 {
     cfg.horizontal = false;
     cfg.lanes = 1;
-    let body = virtual_list(id, items, cfg, on_scroll, render_row);
+    let body = virtual_list_measured(id, items, cfg, on_scroll, render_row);
     match header {
         Some(hdr) => Column::new()
             .width(Length::Fill)

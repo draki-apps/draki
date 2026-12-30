@@ -6,8 +6,14 @@ import {
   type PrimitiveTag,
 } from "@draki/core";
 import type { EmitViewContext } from "./emit/context.ts";
-import { emitIrExpr } from "./emit/expr.ts";
-import { emitAttrValueExpr, emitBoolExpr, emitRouteTextExpr } from "./emit/messages.ts";
+import { emitIrExpr, statePathExpr } from "./emit/expr.ts";
+import {
+  emitAttrValueExpr,
+  emitBoolExpr,
+  emitFloatValueExpr,
+  emitOwnedStringExpr,
+  emitRouteTextExpr,
+} from "./emit/messages.ts";
 import {
   assertIdent,
   colorToCssLiteral,
@@ -28,7 +34,6 @@ import {
   readRadius,
   readShadow,
   readString,
-  statePathExpr,
   type RadiusValue,
 } from "./emit/primitives.ts";
 
@@ -297,6 +302,105 @@ export function emitVisualStyleMethods(
   return methods;
 }
 
+function wrapForMethodCall(expr: string): string {
+  return /\bas\b/.test(expr) ? `(${expr})` : expr;
+}
+
+/** Emits `WebStyle` builder methods for dynamic inline `style={{ ... }}` expressions. */
+export function emitDynamicStyleMethods(
+  dynamicStyles: Record<string, IrValue> | undefined,
+  tag: PrimitiveTag,
+  ctx: EmitViewContext,
+): string[] {
+  if (!dynamicStyles) return [];
+  const methods: string[] = [];
+  for (const [key, val] of Object.entries(dynamicStyles)) {
+    switch (key) {
+      case "width": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.width(draki_web_core::WebLength::Px(${num}.max(0.0_f32)))`);
+        break;
+      }
+      case "height": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.height(draki_web_core::WebLength::Px(${num}.max(0.0_f32)))`);
+        break;
+      }
+      case "min_width": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.min_width(draki_web_core::WebLength::Px(${num}.max(0.0_f32)))`);
+        break;
+      }
+      case "max_width": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.max_width(draki_web_core::WebLength::Px(${num}.max(0.0_f32)))`);
+        break;
+      }
+      case "min_height": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.min_height(draki_web_core::WebLength::Px(${num}.max(0.0_f32)))`);
+        break;
+      }
+      case "max_height": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.max_height(draki_web_core::WebLength::Px(${num}.max(0.0_f32)))`);
+        break;
+      }
+      case "opacity": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.opacity(${num}.clamp(0.0_f32, 1.0_f32))`);
+        break;
+      }
+      case "radius": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.radius(${num}.max(0.0_f32))`);
+        break;
+      }
+      case "border_width": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.custom_prop("border-width", format!("{}px", ${num}.max(0.0_f32)))`);
+        break;
+      }
+      case "padding": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.padding(draki_web_core::WebSpacing::all(${num}.max(0.0_f32)))`);
+        break;
+      }
+      case "spacing": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.gap(${num}.max(0.0_f32))`);
+        break;
+      }
+      case "size": {
+        const num = wrapForMethodCall(emitFloatValueExpr(val, ctx));
+        methods.push(`.font_size(${num}.max(1.0_f32))`);
+        break;
+      }
+      case "bg": {
+        const str = emitOwnedStringExpr(val, ctx);
+        methods.push(`.custom_prop("background-color", ${str})`);
+        break;
+      }
+      case "color": {
+        const str = emitOwnedStringExpr(val, ctx);
+        methods.push(`.custom_prop("color", ${str})`);
+        break;
+      }
+      case "border_color": {
+        const str = emitOwnedStringExpr(val, ctx);
+        methods.push(`.custom_prop("border-color", ${str})`);
+        break;
+      }
+      default:
+        throw new StaticEvalError(
+          `Unsupported dynamic inline style "${key}" on <${tag}> in @draki/web-core.`,
+          { tag, prop: "style" },
+        );
+    }
+  }
+  return methods;
+}
+
 function buildWebStyleExpr(methods: readonly string[]): string | null {
   if (methods.length === 0) return null;
   return `draki_web_core::WebStyle::new()${methods.join("")}`;
@@ -323,7 +427,7 @@ function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): str
   const rhs = escapeRustString(value);
   switch (cond.kind) {
     case "state":
-      return `AsRef::<str>::as_ref(&${statePathExpr(cond.path, ctx, cond.source, cond.index_var)}) == ${rhs}`;
+      return `AsRef::<str>::as_ref(&${statePathExpr(cond.path, ctx, cond.source, cond.index_var, cond.key_expr)}) == ${rhs}`;
     case "expr":
       return `AsRef::<str>::as_ref(&${emitIrExpr(cond.expr, ctx)}) == ${rhs}`;
     case "loop_item":
@@ -451,7 +555,8 @@ export function applyWebStyles(
     ...emitLayoutAndTextStyleMethods(node.props, node.tag, opts.axisMode),
     ...emitVisualStyleMethods(node.props, node.tag),
   ];
-  const baseStyleExpr = buildWebStyleExpr(baseMethods);
+  const dynamicMethods = emitDynamicStyleMethods(node.dynamic_styles, node.tag, ctx);
+  const dynamicStyleExpr = buildWebStyleExpr(dynamicMethods);
 
   const darkDiff = diffDarkProps(node.props, node.dark?.props);
   const darkStyleExpr = buildWebStyleExpr(
@@ -556,14 +661,20 @@ export function applyWebStyles(
     needsDarkVar = true;
   }
 
+  if (!needsDarkVar && dataLets.length === 0 && !hasDisabledStyles && darkPseudoStmts.length === 0) {
+    const mergedStyleExpr = buildWebStyleExpr([...baseMethods, ...dynamicMethods]);
+    const staticSuffix =
+      attrChain +
+      (mergedStyleExpr ? `.style(${mergedStyleExpr})` : "") +
+      staticPseudoChains.join("");
+    return `${baseExpr}${staticSuffix}`;
+  }
+
+  const baseStyleExpr = buildWebStyleExpr(baseMethods);
   const staticSuffix =
     attrChain +
     (baseStyleExpr ? `.style(${baseStyleExpr})` : "") +
     staticPseudoChains.join("");
-
-  if (!needsDarkVar && dataLets.length === 0 && !hasDisabledStyles && darkPseudoStmts.length === 0) {
-    return `${baseExpr}${staticSuffix}`;
-  }
 
   const stmts: string[] = [];
   if (needsDarkVar) stmts.push("let __draki_dark = theme_mode.is_dark();");
@@ -571,6 +682,9 @@ export function applyWebStyles(
   stmts.push(`let mut __el = ${baseExpr}${staticSuffix};`);
   if (darkStyleExpr) {
     stmts.push(`if __draki_dark { __el = __el.style(${darkStyleExpr}); }`);
+  }
+  if (dynamicStyleExpr) {
+    stmts.push(`__el = __el.style(${dynamicStyleExpr});`);
   }
   stmts.push(...darkPseudoStmts);
   stmts.push(...dataStmts);

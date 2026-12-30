@@ -15,7 +15,7 @@ import {
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import { emitIrExpr, statePathExpr } from "./expr.ts";
 import {
   emitAsStrExpr,
   emitBoolExpr,
@@ -29,7 +29,6 @@ import {
   loopItemExpr,
   readNumber,
   readString,
-  statePathExpr,
 } from "./primitives.ts";
 import { emitSingleOrColNode } from "./widgets_basic.ts";
 
@@ -169,7 +168,7 @@ export function emitStringVecExpr(val: IrValue | undefined, ctx: EmitViewContext
     return `vec![${val.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`;
   }
   if (val.kind === "state") {
-    return `${statePathExpr(val.path, ctx, val.source, val.index_var)}.iter().map(ToString::to_string).collect::<Vec<String>>()`;
+    return `${statePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}.iter().map(ToString::to_string).collect::<Vec<String>>()`;
   }
   if (val.kind === "loop_item") {
     return `${loopItemExpr(val.var_name, val.path)}.iter().map(ToString::to_string).collect::<Vec<String>>()`;
@@ -196,7 +195,13 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
     const cb = emitWebValueCallback(handler, "Select", "onChange", ctx, "String");
     base += `.on_select(${cb})`;
   }
-  return applyWebStyles(base, node, ctx, { interactive: true });
+  const disabledExpr = node.props.disabled
+    ? emitBoolExpr(node.props.disabled, ctx, "disabled")
+    : undefined;
+  if (disabledExpr) {
+    base += `.disabled(${disabledExpr})`;
+  }
+  return applyWebStyles(base, node, ctx, { interactive: true, disabledExpr });
 }
 
 export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
@@ -213,7 +218,23 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
     const cb = emitWebValueCallback(handler, "ComboBox", "onSelect", ctx, "String");
     base += `.on_select(${cb})`;
   }
-  return applyWebStyles(base, node, ctx, { interactive: true });
+  if (node.props.on_query_change) {
+    const cb = emitWebValueCallback(
+      node.props.on_query_change,
+      "ComboBox",
+      "onQueryChange",
+      ctx,
+      "String",
+    );
+    base += `.on_input(${cb})`;
+  }
+  const disabledExpr = node.props.disabled
+    ? emitBoolExpr(node.props.disabled, ctx, "disabled")
+    : undefined;
+  if (disabledExpr) {
+    base += `.disabled(${disabledExpr})`;
+  }
+  return applyWebStyles(base, node, ctx, { interactive: true, disabledExpr });
 }
 
 export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
@@ -233,7 +254,13 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
     const cb = emitWebValueCallback(handler, "Radio", "onSelect", ctx, "String");
     base += `.on_select(${cb})`;
   }
-  return applyWebStyles(base, node, ctx, { interactive: true });
+  const disabledExpr = node.props.disabled
+    ? emitBoolExpr(node.props.disabled, ctx, "disabled")
+    : undefined;
+  if (disabledExpr) {
+    base += `.disabled(${disabledExpr})`;
+  }
+  return applyWebStyles(base, node, ctx, { interactive: true, disabledExpr });
 }
 
 function extractNodeHeaderTextExpr(headerNode: IrNode, ctx: EmitViewContext): string {
@@ -314,11 +341,31 @@ export function emitTooltip(
 ): string {
   const child = emitSingleOrColNode(node.children, "Tooltip", ctx, emitNode);
   const content = node.props.content;
-  const tipExpr =
-    content && content.kind === "node"
-      ? extractNodeHeaderTextExpr(content.node, ctx)
-      : emitOwnedStringExpr(content, ctx);
-  const base = `draki_web_core::tooltip(${child}, ${tipExpr})`;
+  const pos = readString(node.props, "position", "Tooltip");
+  const delay = readNumber(node.props, "delay", "Tooltip");
+
+  let base: string;
+  if (content?.kind === "node") {
+    base = `draki_web_core::tooltip_node(${child}, ${emitNode(content.node, ctx)})`;
+    if (pos !== undefined) {
+      base += `.tooltip_position(${escapeRustString(pos)})`;
+    }
+    if (delay !== undefined) {
+      base += `.tooltip_delay_ms(${Math.max(0, Math.round(delay))}u32)`;
+    }
+  } else if (pos !== undefined || delay !== undefined) {
+    const tipExpr = emitOwnedStringExpr(content, ctx);
+    base = `draki_web_core::tooltip_node(${child}, draki_web_core::text(${tipExpr}))`;
+    if (pos !== undefined) {
+      base += `.tooltip_position(${escapeRustString(pos)})`;
+    }
+    if (delay !== undefined) {
+      base += `.tooltip_delay_ms(${Math.max(0, Math.round(delay))}u32)`;
+    }
+  } else {
+    const tipExpr = emitOwnedStringExpr(content, ctx);
+    base = `draki_web_core::tooltip(${child}, ${tipExpr})`;
+  }
   return applyWebStyles(base, node, ctx);
 }
 
@@ -327,7 +374,7 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
   if (node.props.source) {
     sourceExpr = emitAsStrExpr(node.props.source, ctx);
   } else if (node.props.items?.kind === "state") {
-    sourceExpr = `AsRef::<str>::as_ref(&${statePathExpr(node.props.items.path, ctx, node.props.items.source, node.props.items.index_var)})`;
+    sourceExpr = `AsRef::<str>::as_ref(&${statePathExpr(node.props.items.path, ctx, node.props.items.source, node.props.items.index_var, node.props.items.key_expr)})`;
   } else if (node.props.content?.kind === "string") {
     sourceExpr = escapeRustString(node.props.content.value);
   } else {

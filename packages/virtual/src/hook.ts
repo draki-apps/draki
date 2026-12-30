@@ -8,6 +8,7 @@ import {
   type NumInput,
   type NumberSetter,
 } from "@draki/core";
+import { isDrakiBinding, normalizeStaticMeasuredSizes } from "./primitives.ts";
 import type { ScrollAlignment, ScrollBehavior, ScrollToOptions } from "./virtualizer.ts";
 
 const VALID_ID = /^[a-zA-Z0-9_-]+$/;
@@ -29,6 +30,8 @@ export interface UseVirtualizerOptions {
   viewportSize?: number;
   enabled?: boolean;
   stickyIndices?: readonly number[];
+  measuredSizes?: Readonly<Record<number, number>> | unknown;
+  throttleScroll?: boolean;
 }
 
 export interface VirtualizerConfig {
@@ -46,6 +49,8 @@ export interface VirtualizerConfig {
   readonly viewportSize: number;
   readonly enabled: boolean;
   readonly stickyIndices: readonly number[];
+  readonly measuredSizes?: Readonly<Record<number, number>> | unknown;
+  readonly throttleScroll?: boolean;
 }
 
 export interface UseVirtualizerHandle {
@@ -137,6 +142,24 @@ export function useVirtualizer(options: UseVirtualizerOptions): UseVirtualizerHa
   for (const idx of stickyIndices) {
     validateNonNegativeInt("stickyIndices[]", idx);
   }
+  if (options.throttleScroll !== undefined && typeof options.throttleScroll !== "boolean") {
+    throw new StaticEvalError(`useVirtualizer() option "throttleScroll" must be a boolean.`);
+  }
+  let resolvedMeasuredSizes: Readonly<Record<number, number>> | unknown;
+  if (options.measuredSizes !== undefined) {
+    if (isDrakiBinding(options.measuredSizes)) {
+      resolvedMeasuredSizes = options.measuredSizes;
+    } else {
+      const normalized = normalizeStaticMeasuredSizes(
+        "useVirtualizer",
+        options.measuredSizes,
+        "measuredSizes",
+      );
+      if (normalized !== undefined) {
+        resolvedMeasuredSizes = Object.freeze(normalized);
+      }
+    }
+  }
 
   const fieldName =
     options.id !== undefined
@@ -160,6 +183,8 @@ export function useVirtualizer(options: UseVirtualizerOptions): UseVirtualizerHa
     viewportSize,
     enabled,
     stickyIndices: Object.freeze(stickyIndices),
+    ...(resolvedMeasuredSizes !== undefined ? { measuredSizes: resolvedMeasuredSizes } : {}),
+    ...(options.throttleScroll !== undefined ? { throttleScroll: options.throttleScroll } : {}),
   });
 
   return {

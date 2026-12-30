@@ -7,8 +7,10 @@ import {
   collectReferencedFontAssets,
   collectReferencedImageAssets,
   emitColorLerpHelper,
+  emitHexColorParserHelper,
   emitImagePoolConstants,
   emitSvgPoolConstants,
+  irNodeHasDynamicColor,
   type EmitViewContext,
   type TreeAnimAnalysis,
   type ViewMode,
@@ -62,9 +64,11 @@ export {
   collectReferencedImageAssets,
   createViewHoistPool,
   emitColorLerpHelper,
+  emitHexColorParserHelper,
   emitImagePoolConstants,
   emitSvgPoolConstants,
   emitTextChildren,
+  irNodeHasDynamicColor,
   type EmitViewContext,
   type TreeAnimAnalysis,
   type ViewMode,
@@ -82,7 +86,7 @@ export function emitNode(node: IrNode, ctx: EmitViewContext): string {
     case "Svg": expr = emitSvg(node, ctx); break;
     case "Motion": expr = emitMotion(node, ctx, emitNode); break;
     case "ScrollArea": expr = emitScrollArea(node, ctx, emitNode); break;
-    case "Spacer": expr = emitSpacer(node); break;
+    case "Spacer": expr = emitSpacer(node, ctx); break;
     case "Divider": expr = emitDivider(node); break;
     case "Input": expr = emitInput(node, ctx); break;
     case "Checkbox": expr = emitToggleControl(node, "Checkbox", ctx); break;

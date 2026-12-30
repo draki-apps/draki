@@ -1,8 +1,11 @@
 //! Pure-Rust unit & boundary tests for `compute_virtual_window` across single-lane, horizontal,
 //! multi-lane, sticky-header, gap/padding, fractional-offset, and degenerate configurations.
 
+use std::collections::BTreeMap;
+
 use draki_plugin_virtual::{
-    DEFAULT_ESTIMATE_SIZE, DEFAULT_VIEWPORT_SIZE, VirtualWindowConfig, compute_virtual_window,
+    DEFAULT_ESTIMATE_SIZE, DEFAULT_VIEWPORT_SIZE, VirtualScrollMetrics, VirtualWindowConfig,
+    compute_virtual_window, should_update_virtual_window, visible_index_bounds,
 };
 
 #[test]
@@ -183,6 +186,7 @@ fn edge_cases_zero_count_and_non_finite_or_negative_options_sanitize_cleanly() {
         lanes: 0,
         horizontal: false,
         sticky_indices: Vec::new(),
+        measured_sizes: BTreeMap::new(),
     };
     let slice = compute_virtual_window(&bad_cfg);
     let expected_visible = (DEFAULT_VIEWPORT_SIZE / DEFAULT_ESTIMATE_SIZE) as usize;
@@ -358,4 +362,297 @@ fn sticky_indices_pin_only_scrolled_past_headers_and_keep_items_consistent_with_
         at_top.items.iter().map(|i| i.index).collect::<Vec<_>>(),
         (0..=10).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn measured_sizes_shift_total_size_spacers_and_visible_ranges_across_single_and_multi_lane() {
+    // 1. Single-lane variable heights with gap and padding.
+    // 100 items, estimate 40px, gap 10px, padding (20, 30):
+    // Measured: item 0 = 120px, item 1 = 80px, item 2 = 200px (deltas +80, +40, +160 = +280px).
+    // Base total = 20 + 99 * 50 + 40 + 30 = 5,040px => variable total = 5,320px.
+    // Item positions:
+    //   0: [20, 140] (size 120)
+    //   1: [150, 230] (size 80)
+    //   2: [240, 440] (size 200)
+    //   3: [450, 490] (size 40)
+    //   4: [500, 540] (size 40)
+    let mut map = BTreeMap::new();
+    map.insert(0, 120.0);
+    map.insert(1, 80.0);
+    map.insert(2, 200.0);
+
+    let via_map = VirtualWindowConfig::new(100, 40.0)
+        .with_viewport_size(300.0)
+        .with_gap(10.0)
+        .with_padding(20.0, 30.0)
+        .with_overscan(0)
+        .with_measured_sizes(map);
+
+    let via_single = VirtualWindowConfig::new(100, 40.0)
+        .with_viewport_size(300.0)
+        .with_gap(10.0)
+        .with_padding(20.0, 30.0)
+        .with_overscan(0)
+        .with_measured_size(0, 120.0)
+        .with_measured_size(1, 60.0)
+        .with_measured_size(1, 80.0) // overrides previous measurement for index 1
+        .with_measured_size(2, 200.0);
+    assert_eq!(via_map, via_single);
+
+    // At offset 0, viewport [0, 300) intersects items 0 [20,140], 1 [150,230], 2 [240,440].
+    let top = compute_virtual_window(&via_map);
+    assert_eq!(top.total_size, 5_320.0);
+    assert_eq!(
+        top.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(top.items[0].start, 20.0);
+    assert_eq!(top.items[0].size, 120.0);
+    assert_eq!(top.items[1].start, 150.0);
+    assert_eq!(top.items[1].size, 80.0);
+    assert_eq!(top.items[2].start, 240.0);
+    assert_eq!(top.items[2].end, 440.0);
+    assert_eq!(top.leading_spacer, 20.0);
+    assert_eq!(top.trailing_spacer, 5_320.0 - 440.0);
+
+    // At offset 240, viewport [240, 540) intersects items 2 [240,440], 3 [450,490], 4 [500,540].
+    let mid = compute_virtual_window(&via_map.clone().with_scroll_offset(240.0));
+    assert_eq!(mid.total_size, 5_320.0);
+    assert_eq!(
+        mid.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+    assert_eq!(mid.leading_spacer, 240.0);
+    assert_eq!(mid.trailing_spacer, 5_320.0 - 540.0);
+
+    // Measured sizes smaller than estimate_size shrink total_size and clamp bottom scroll with overscan.
+    let compact_cfg = VirtualWindowConfig::new(20, 40.0)
+        .with_viewport_size(100.0)
+        .with_overscan(1)
+        .with_scroll_offset(9_999.0)
+        .with_measured_size(17, 10.0)
+        .with_measured_size(18, 10.0)
+        .with_measured_size(19, 10.0);
+    // Total = 17 * 40 + 3 * 10 = 710px; clamped viewport [610, 710) -> visible 15..=19, overscan 1 -> 14..=19.
+    let compact = compute_virtual_window(&compact_cfg);
+    assert_eq!(compact.total_size, 710.0);
+    assert_eq!(
+        compact.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        vec![14, 15, 16, 17, 18, 19]
+    );
+    assert_eq!(compact.leading_spacer, 560.0);
+    assert_eq!(compact.trailing_spacer, 0.0);
+
+    // 2. Multi-lane masonry variable heights:
+    // 6 items, 2 lanes, estimate 50px, gap 10px, measured {0: 140, 1: 40}:
+    //   lane 0: item 0 [0,140], item 4 [150,200]
+    //   lane 1: item 1 [0,40], item 2 [50,100], item 3 [110,160], item 5 [170,220]
+    // Total size = 220px. At offset 150, viewport [150, 210), overscan 0:
+    //   lane 0 -> [4] (lead 150, trail 20)
+    //   lane 1 -> [3, 5] (lead 110, trail 0)
+    let masonry_cfg = VirtualWindowConfig::new(6, 50.0)
+        .with_lanes(2)
+        .with_gap(10.0)
+        .with_viewport_size(60.0)
+        .with_overscan(0)
+        .with_scroll_offset(150.0)
+        .with_measured_size(0, 140.0)
+        .with_measured_size(1, 40.0);
+    let masonry = compute_virtual_window(&masonry_cfg);
+    assert_eq!(masonry.total_size, 220.0);
+    assert_eq!(
+        masonry.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        vec![3, 4, 5]
+    );
+    assert_eq!(
+        masonry.lanes[0].items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        vec![4]
+    );
+    assert_eq!(masonry.lanes[0].leading_spacer, 150.0);
+    assert_eq!(masonry.lanes[0].trailing_spacer, 20.0);
+    assert_eq!(
+        masonry.lanes[1].items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        vec![3, 5]
+    );
+    assert_eq!(masonry.lanes[1].leading_spacer, 110.0);
+    assert_eq!(masonry.lanes[1].trailing_spacer, 0.0);
+    assert_eq!(masonry.leading_spacer, 110.0);
+    assert_eq!(masonry.trailing_spacer, 0.0);
+
+    // 3. Invalid measurements (<= 0, NaN, +/-inf, out-of-range) are ignored cleanly.
+    let baseline = compute_virtual_window(
+        &VirtualWindowConfig::new(10, 40.0)
+            .with_viewport_size(120.0)
+            .with_overscan(0),
+    );
+    let all_invalid = compute_virtual_window(
+        &VirtualWindowConfig::new(10, 40.0)
+            .with_viewport_size(120.0)
+            .with_overscan(0)
+            .with_measured_size(0, 0.0)
+            .with_measured_size(1, -25.0)
+            .with_measured_size(2, f32::NAN)
+            .with_measured_size(3, f32::INFINITY)
+            .with_measured_size(4, f32::NEG_INFINITY)
+            .with_measured_size(10, 500.0)
+            .with_measured_size(999, 300.0),
+    );
+    assert_eq!(all_invalid, baseline);
+
+    // Mixed valid + invalid: only the valid in-range measurement applies.
+    let mixed = compute_virtual_window(
+        &VirtualWindowConfig::new(10, 40.0)
+            .with_viewport_size(120.0)
+            .with_overscan(0)
+            .with_measured_size(0, 100.0)
+            .with_measured_size(1, -10.0)
+            .with_measured_size(2, f32::NAN)
+            .with_measured_size(50, 200.0),
+    );
+    assert_eq!(mixed.total_size, 460.0);
+    assert_eq!(
+        mixed.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(mixed.items[0].size, 100.0);
+    assert_eq!(mixed.items[1].start, 100.0);
+    assert_eq!(mixed.items[1].size, 40.0);
+
+    // 4. Serde round-trip and backwards-compatible deserialization without `measured_sizes`.
+    let encoded = serde_json::to_string(&via_map).expect("serialize config with measured_sizes");
+    let decoded: VirtualWindowConfig =
+        serde_json::from_str(&encoded).expect("deserialize config with measured_sizes");
+    assert_eq!(decoded, via_map);
+
+    let legacy_json = r#"{
+        "count": 10,
+        "estimate_size": 40.0,
+        "viewport_size": 200.0,
+        "scroll_offset": 0.0,
+        "overscan": 1,
+        "gap": 0.0,
+        "padding_start": 0.0,
+        "padding_end": 0.0,
+        "lanes": 1,
+        "horizontal": false,
+        "sticky_indices": []
+    }"#;
+    let legacy: VirtualWindowConfig =
+        serde_json::from_str(legacy_json).expect("deserialize legacy config");
+    assert!(legacy.measured_sizes.is_empty());
+
+    let metrics = VirtualScrollMetrics {
+        offset: 128.5,
+        viewport: 640.0,
+    };
+    let metrics_json = serde_json::to_string(&metrics).expect("serialize metrics");
+    let metrics_back: VirtualScrollMetrics =
+        serde_json::from_str(&metrics_json).expect("deserialize metrics");
+    assert_eq!(metrics_back, metrics);
+}
+
+#[test]
+fn visible_index_bounds_and_should_update_virtual_window_throttling() {
+    // Empty config returns None for bounds.
+    let empty_cfg = VirtualWindowConfig::new(0, 40.0);
+    assert_eq!(visible_index_bounds(&empty_cfg), None);
+    assert!(!should_update_virtual_window(&empty_cfg, 0.0, 600.0, 50.0, 600.0));
+    // Initial viewport measurement still signals an update even when empty.
+    assert!(should_update_virtual_window(&empty_cfg, 0.0, 0.0, 0.0, 600.0));
+
+    // Standard list: 1,000 items * 40px, viewport 120px, overscan 0.
+    let cfg = VirtualWindowConfig::new(1_000, 40.0)
+        .with_viewport_size(120.0)
+        .with_overscan(0);
+    assert_eq!(visible_index_bounds(&cfg), Some((0, 2)));
+    assert_eq!(
+        visible_index_bounds(&cfg.clone().with_scroll_offset(40.1)),
+        Some((1, 4))
+    );
+
+    // Intra-row pixel jitter within [40.1, 79.9) keeps exact window (1, 4) -> false.
+    assert!(!should_update_virtual_window(&cfg, 41.0, 120.0, 55.5, 120.0));
+    assert!(!should_update_virtual_window(&cfg, 41.0, 120.0, 79.5, 120.0));
+    // Sub-pixel viewport jitter (< 1px) keeping same window -> false,
+    // while < 1px resize crossing an item boundary ([1, 2, 3] -> [1, 2, 3, 4]) -> true.
+    assert!(!should_update_virtual_window(&cfg, 45.0, 120.0, 46.0, 120.4));
+    assert!(should_update_virtual_window(&cfg, 40.0, 120.0, 40.0, 120.4));
+
+    // Crossing an item boundary -> true.
+    assert!(should_update_virtual_window(&cfg, 39.9, 120.0, 40.0, 120.0));
+    assert!(should_update_virtual_window(&cfg, 40.0, 120.0, 40.1, 120.0));
+
+    // Viewport transitions: initial measurement (<= 0 -> > 0), collapse (120 -> 0), and >= 1px resize -> true.
+    assert!(should_update_virtual_window(&cfg, 0.0, 0.0, 0.0, 600.0));
+    assert!(should_update_virtual_window(&cfg, 0.0, -10.0, 0.0, 0.5));
+    assert!(should_update_virtual_window(&cfg, 0.0, f32::NAN, 0.0, 300.0));
+    assert!(should_update_virtual_window(&cfg, 50.0, 120.0, 50.0, 121.0));
+    assert!(should_update_virtual_window(&cfg, 50.0, 120.0, 50.0, 119.0));
+    assert!(should_update_virtual_window(&cfg, 50.0, 120.0, 50.0, 0.0));
+    assert!(!should_update_virtual_window(&cfg, 0.0, 0.0, 0.0, -5.0));
+
+    // Clamped negative / overflow scroll jitter -> false.
+    assert!(!should_update_virtual_window(&cfg, -20.0, 120.0, -2.0, 120.0));
+    assert!(!should_update_virtual_window(
+        &cfg,
+        999_000.0,
+        120.0,
+        999_500.0,
+        120.0
+    ));
+
+    // Variable-height tall item: 200px tall row allows large intra-item scroll without rebuild.
+    let var_cfg = VirtualWindowConfig::new(100, 40.0)
+        .with_viewport_size(100.0)
+        .with_overscan(0)
+        .with_measured_size(0, 200.0);
+    // Viewport [10, 110) and [90, 190) are both entirely inside item 0 [0, 200).
+    assert_eq!(
+        visible_index_bounds(&var_cfg.clone().with_scroll_offset(10.0)),
+        Some((0, 0))
+    );
+    assert!(!should_update_virtual_window(&var_cfg, 10.0, 100.0, 90.0, 100.0));
+    // Viewport [105, 205) crosses into item 1 [200, 240) -> true.
+    assert!(should_update_virtual_window(&var_cfg, 90.0, 100.0, 105.0, 100.0));
+
+    // Sticky headers: flow bounds exclude pinned header 0, sticky transition triggers update,
+    // and leading flow exit while sticky 0 stays pinned STILL triggers update.
+    let sticky_cfg = VirtualWindowConfig::new(100, 40.0)
+        .with_viewport_size(120.0)
+        .with_overscan(0)
+        .with_sticky_indices(vec![0]);
+    assert_eq!(
+        visible_index_bounds(&sticky_cfg.clone().with_scroll_offset(160.0)),
+        Some((4, 6))
+    );
+    // At offset 10 -> 20, both have flow 0..=3 and sticky [] -> false.
+    assert!(!should_update_virtual_window(&sticky_cfg, 10.0, 120.0, 20.0, 120.0));
+    // At offset 20 -> 40, item 0 becomes pinned sticky -> true.
+    assert!(should_update_virtual_window(&sticky_cfg, 20.0, 120.0, 40.0, 120.0));
+    // While sticky [0] stays pinned: 125 -> 130 keeps flow 3..=6 -> false.
+    assert!(!should_update_virtual_window(&sticky_cfg, 125.0, 120.0, 130.0, 120.0));
+    // While sticky [0] stays pinned: 159 (flow 3..=6) -> 160 (flow 4..=6) drops item 3 -> true!
+    assert!(should_update_virtual_window(&sticky_cfg, 159.0, 120.0, 160.0, 120.0));
+
+    // Multi-lane masonry:
+    // - 99 -> 100 drops interior item 2 in lane 1 while visible_index_bounds stays Some((0, 4)).
+    // - 155 -> 160 drops item 3 in lane 1 while global max index remains 5.
+    let masonry_cfg = VirtualWindowConfig::new(6, 50.0)
+        .with_lanes(2)
+        .with_gap(10.0)
+        .with_viewport_size(60.0)
+        .with_overscan(0)
+        .with_measured_size(0, 140.0)
+        .with_measured_size(1, 40.0);
+    assert_eq!(
+        visible_index_bounds(&masonry_cfg.clone().with_scroll_offset(99.0)),
+        Some((0, 4))
+    );
+    assert_eq!(
+        visible_index_bounds(&masonry_cfg.clone().with_scroll_offset(100.0)),
+        Some((0, 4))
+    );
+    assert!(should_update_virtual_window(&masonry_cfg, 99.0, 60.0, 100.0, 60.0));
+    assert!(!should_update_virtual_window(&masonry_cfg, 150.0, 60.0, 155.0, 60.0));
+    assert!(should_update_virtual_window(&masonry_cfg, 155.0, 60.0, 160.0, 60.0));
 }

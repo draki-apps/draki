@@ -11,6 +11,7 @@ import {
   Grid,
   Input,
   Link,
+  Lottie,
   Markdown,
   Modal,
   MouseArea,
@@ -40,6 +41,7 @@ import {
   focus,
   focusNext,
   focusPrevious,
+  localLottie,
   navigate,
   notify,
   opener,
@@ -67,6 +69,7 @@ import {
   type StrExpr,
 } from "@draki/core";
 import { jsx, jsxs } from "@draki/core/jsx-runtime";
+import { clearRegisteredLotties } from "../../core/src/lottie/bake.ts";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { GpuiMarkdown, generateGpuiAppRs, gpui, gpuiTarget } from "../src/index.ts";
 
@@ -5298,5 +5301,693 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes('RouterMessage::Push(Location::parse("/settings"))'));
     assert.ok(code.includes("RouterMessage::ClearError"));
     assert.ok(code.includes("ThemeMessage::Toggle"));
+  });
+
+  test("emits native GPUI <Lottie> with baked DrakiLottieSpec constants, deduplication, and dynamic playing", () => {
+    const spinnerJson = {
+      v: "5.7.0",
+      fr: 30,
+      ip: 0,
+      op: 10,
+      w: 120,
+      h: 120,
+      layers: [
+        {
+          ty: 4,
+          ip: 0,
+          op: 10,
+          ks: {
+            o: { a: 0, k: 100 },
+            r: { a: 0, k: 0 },
+            p: { a: 0, k: [60, 60] },
+            a: { a: 0, k: [0, 0] },
+            s: { a: 0, k: [100, 100] },
+          },
+          shapes: [
+            {
+              ty: "rc",
+              p: { a: 0, k: [0, 0] },
+              s: { a: 0, k: [40, 40] },
+              r: { a: 0, k: 6 },
+            },
+            {
+              ty: "fl",
+              c: { a: 0, k: [0.23, 0.51, 0.96, 1] },
+              o: { a: 0, k: 90 },
+            },
+            {
+              ty: "st",
+              c: { a: 0, k: [0.06, 0.09, 0.16, 1] },
+              o: { a: 0, k: 100 },
+              w: { a: 0, k: 2 },
+              lc: 2,
+              lj: 2,
+            },
+          ],
+        },
+      ],
+    };
+
+    const badgeJson = {
+      ...spinnerJson,
+      w: 64,
+      h: 64,
+      fr: 24,
+    };
+
+    const pageEval = (() => {
+      // keep try/finally wrapping registration & emission below
+      return null;
+    })();
+    void pageEval;
+    try {
+      const lottiePageEval = runWithEvalContext({}, (ctx) => {
+        const [playing, setPlaying] = useUiState(true, "playing");
+        const spinner = localLottie(spinnerJson);
+        const badge = localLottie(badgeJson);
+
+        const root = validateAndLowerNode(
+          jsxs(Column, {
+            class: "gap-4 p-4",
+            children: [
+              jsx(Lottie, {
+                src: spinner,
+                speed: 1.5,
+                loop: false,
+                playing,
+                class: "w-24 h-24",
+              }),
+              // Reusing the same baked asset should intern to the same LOTTIE_ASSET_0 constant
+              jsx(Lottie, {
+                src: spinner,
+                class: "w-12 h-12",
+              }),
+              jsx(Lottie, {
+                src: badge,
+                speed: 0.75,
+                loop: true,
+                playing: false,
+              }),
+              jsx(Button, { onClick: setPlaying.toggle, children: "Toggle" }),
+            ],
+          }),
+        );
+
+        return {
+          version: 1 as const,
+          kind: "page" as const,
+          source: "app/page.tsx",
+          local_states: ctx.localStates.decls,
+          root,
+        };
+      });
+
+      const code = generateGpuiAppRs(
+        {
+          appDir: "/tmp/draki-gpui-lottie/app",
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "/tmp/draki-gpui-lottie/app/page.tsx",
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [],
+              ir: lottiePageEval,
+            },
+          ],
+        },
+        "/tmp/draki-gpui-lottie/src/generated",
+      );
+
+      assertValidRustSyntax(code);
+      assert.match(
+        code,
+        /const LOTTIE_ASSET_0: draki_gpui_core::lottie::DrakiLottieSpec = draki_gpui_core::lottie::DrakiLottieSpec \{ width: 120\.0_f32, height: 120\.0_f32, fps: 30\.0_f32, ops: &\[\d+/,
+      );
+      assert.match(
+        code,
+        /const LOTTIE_ASSET_1: draki_gpui_core::lottie::DrakiLottieSpec = draki_gpui_core::lottie::DrakiLottieSpec \{ width: 64\.0_f32, height: 64\.0_f32, fps: 24\.0_f32, ops: &\[\d+/,
+      );
+      assert.ok(!code.includes("LOTTIE_ASSET_2"));
+      assert.ok(code.includes("draki_gpui_core::lottie::DrakiLottieShape {"));
+      assert.ok(code.includes("draki_gpui_core::lottie::rgba8("));
+      assert.equal((code.match(/&LOTTIE_ASSET_0\b/g) ?? []).length, 2);
+      assert.equal((code.match(/&LOTTIE_ASSET_1\b/g) ?? []).length, 1);
+      assert.match(
+        code,
+        /draki_gpui_core::DrakiLottie::new\([^,]+,\s*&LOTTIE_ASSET_0\)\.speed\(1\.5_f32\)\.looping\(false\)\.playing\(state\.playing\)\.w\(gpui::px\(96\.0_f32\)\)\.h\(gpui::px\(96\.0_f32\)\)/,
+      );
+      assert.match(
+        code,
+        /draki_gpui_core::DrakiLottie::new\([^,]+,\s*&LOTTIE_ASSET_0\)\.speed\(1\.0_f32\)\.looping\(true\)\.playing\(true\)\.w\(gpui::px\(48\.0_f32\)\)\.h\(gpui::px\(48\.0_f32\)\)/,
+      );
+      assert.match(
+        code,
+        /draki_gpui_core::DrakiLottie::new\([^,]+,\s*&LOTTIE_ASSET_1\)\.speed\(0\.75_f32\)\.looping\(true\)\.playing\(false\)/,
+      );
+    } finally {
+      clearRegisteredLotties();
+    }
+  });
+
+  test("emits stable keyed <For key={...}> and scoped_by_key HashMap<String, T> state, setters, and actions", () => {
+    const pageEval = runWithEvalContext({}, (ctx) => {
+      const [rows] = useUiState(
+        [
+          { id: "row-a", label: "Alpha" },
+          { id: "row-b", label: "Beta" },
+        ],
+        "rows",
+      );
+      const [targetIdx] = useUiState(0, "targetIdx");
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          class: "gap-2 p-4",
+          children: [
+            jsx(For, {
+              each: rows,
+              key: (item) => item.id,
+              children: (item) => {
+                const [expanded, setExpanded] = useUiState(false, "expanded");
+                const [note, setNote] = useUiState("", "note");
+                const [clicks, setClicks] = useUiState(0, "clicks");
+                const [score, setScore] = useUiState(10, "score");
+                const [rating, setRating] = useUiState(0.5, "rating");
+                const [prio, setPrio] = useUiState("low", "prio");
+                const [tags, setTags] = useUiState(["base"] as const, "tags");
+                const [meta, setMeta] = useUiState(
+                  { pinned: false, alias: "default" },
+                  "meta",
+                );
+
+                return jsxs(Column, {
+                  class: "gap-1 p-2",
+                  children: [
+                    jsxs(Row, {
+                      class: "gap-2 items-center",
+                      children: [
+                        jsx(Text, {
+                          children: [item.id, ":", item.label, " (", clicks, "/", score, "/", rating, "/", prio, "/", meta.alias, ")"],
+                        }),
+                        jsx(Switch, {
+                          checked: expanded,
+                          onToggle: setExpanded,
+                          label: "Open",
+                        }),
+                        jsx(Slider, {
+                          min: 0,
+                          max: 100,
+                          value: score,
+                          onChange: setScore,
+                        }),
+                        jsx(Button, {
+                          onClick: batch(
+                            setExpanded.toggle,
+                            setClicks.inc(1),
+                            setScore.inc(1),
+                            setRating.dec(0.1),
+                            setPrio.cycle(["low", "med", "high"]),
+                            setTags.push(note),
+                            setTags.removeAt(targetIdx),
+                            setMeta.toggleField("pinned"),
+                          ),
+                          children: "UpdateKeyed",
+                        }),
+                        jsx(Button, {
+                          onClick: batch(setTags.clear, setNote.clear, setMeta.reset),
+                          children: "ResetKeyed",
+                        }),
+                        jsx(Tooltip, {
+                          content: jsx(Button, { children: "Tip" }),
+                          children: jsx(Text, { children: "Info" }),
+                        }),
+                      ],
+                    }),
+                    jsx(Input, {
+                      value: note,
+                      onChange: setNote,
+                      placeholder: "Per-key note...",
+                    }),
+                    jsx(Show, {
+                      when: meta.pinned,
+                      children: jsx(Text, { children: "Pinned!" }),
+                    }),
+                  ],
+                });
+              },
+            }),
+          ],
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-keyed/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-keyed/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-keyed/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+
+    // HashMap<String, T> declarations for all scoped_by_key state kinds
+    assert.ok(code.includes("pub expanded: std::collections::HashMap<String, bool>,"));
+    assert.ok(code.includes("pub note: std::collections::HashMap<String, String>,"));
+    assert.ok(code.includes("pub clicks: std::collections::HashMap<String, i32>,"));
+    assert.ok(code.includes("pub score: std::collections::HashMap<String, f32>,"));
+    assert.ok(code.includes("pub rating: std::collections::HashMap<String, f32>,"));
+    assert.ok(code.includes("pub prio: std::collections::HashMap<String, String>,"));
+    assert.ok(code.includes("pub tags: std::collections::HashMap<String, Vec<String>>,"));
+    assert.ok(code.includes("pub meta: std::collections::HashMap<String, UiMeta>,"));
+
+    // Stable key reads with initial fallbacks
+    assert.ok(code.includes("state.expanded.get(&item.id.to_string()).copied().unwrap_or(false)"));
+    assert.ok(code.includes('state.note.get(&item.id.to_string()).map(|s| s.as_str()).unwrap_or("")'));
+    assert.ok(code.includes('state.meta.get(&item.id.to_string()).map(|s| s.alias.as_str()).unwrap_or("default")'));
+    assert.ok(code.includes("state.meta.get(&item.id.to_string()).map(|s| s.pinned).unwrap_or(false)"));
+
+    // Keyed setters pre-bind String key outside `'static` closures and clone inside
+    assert.ok(code.includes("SetExpanded(String, bool)"));
+    assert.ok(code.includes("SetScore(String, f32)"));
+    assert.ok(code.includes("SetNote(String, String)"));
+    assert.ok(code.includes("let __draki_scope_key = item.id.to_string();"));
+    assert.ok(code.includes("__draki_scope_key.clone()"));
+
+    // Batched multi-op keyed action shares one String key param and clones before final move
+    assert.ok(code.includes("BatchExpanded(String, usize)"));
+    assert.ok(code.includes("self.expanded.entry(v0.clone()).or_insert(false)"));
+    assert.ok(code.includes("let __entry = self.meta.entry(v0).or_insert_with(||"));
+
+    // Unique loop-safe keyed ElementId & InputHost keys anchored to __draki_key_0 interpolation
+    assert.ok(code.includes("let __draki_key_0 = item.id.to_string();"));
+    assert.match(
+      code,
+      /gpui::SharedString::from\(format!\("page_home_draki_[^"]+",\s*__draki_key_0\)\)/,
+    );
+    assert.match(code, /&format!\("page_home_draki_input_[^"]+",\s*__draki_key_0\)/);
+  });
+
+  test("emits pure-TSX struct & struct_list useUiState with all 7 ops, literal_string_list, and list derivations", () => {
+    const pageEval = runWithEvalContext({}, (ctx) => {
+      const [draftTitle, setDraftTitle] = useUiState("Ship GPUI", "draftTitle");
+      const [selectedIdx] = useUiState(1, "selectedIdx");
+      const [profile, setProfile] = useUiState(
+        {
+          displayName: "Ada",
+          active: true,
+          level: 3,
+          rating: 4.5,
+          tags: ["rust", "gpui"],
+        },
+        "profile",
+      );
+      const [tasks, setTasks] = useUiState(
+        [
+          { id: "t1", title: "Lottie", done: false, weight: 1, progress: 0.25, labels: ["p0"] },
+          { id: "t2", title: "Structs", done: true, weight: 2, progress: 1.0, labels: [] as string[] },
+        ],
+        "tasks",
+      );
+
+      const pending = tasks.filter((t) => t.done.not());
+      const titles = tasks.map((t) => t.title);
+      const weights = tasks.map((t) => t.weight);
+      const doneCount = tasks.count((t) => t.done);
+      const anyDone = tasks.any((t) => t.done);
+      const allDone = tasks.all((t) => t.done);
+      const firstDone = tasks.find((t) => t.done);
+      const firstItem = tasks.get(0);
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          class: "gap-3 p-4",
+          children: [
+            jsx(Text, {
+              children: [
+                profile.displayName,
+                " lvl=",
+                profile.level,
+                " rating=",
+                profile.rating,
+                " done=",
+                doneCount,
+                " total=",
+                tasks.len(),
+                " weights=",
+                weights.len(),
+              ],
+            }),
+            jsx(Show, {
+              when: profile.active.and(anyDone).and(allDone.not()).and(firstDone.isSome()).and(firstItem.isSome()),
+              children: jsx(Text, { children: "Active workspace" }),
+            }),
+            jsx(Input, { value: draftTitle, onChange: setDraftTitle }),
+            jsxs(Row, {
+              class: "gap-2",
+              children: [
+                // 1. set_struct_field (static literals + literal_string_list + dynamic expr)
+                jsx(Button, {
+                  onClick: batch(
+                    setProfile.setField("displayName", draftTitle),
+                    setProfile.setField("level", 4),
+                    setProfile.setField("rating", 4.9),
+                    setProfile.setField("tags", ["gpui", "native"]),
+                  ),
+                  children: "UpdateProfile",
+                }),
+                // 2. toggle_struct_field
+                jsx(Button, {
+                  onClick: setProfile.toggleField("active"),
+                  children: "ToggleProfileActive",
+                }),
+                // 3. reset_struct
+                jsx(Button, {
+                  onClick: setProfile.reset,
+                  children: "ResetProfile",
+                }),
+                // 4. push_struct (mix of static literals + dynamic expr + literal_string_list)
+                jsx(Button, {
+                  onClick: setTasks.push({
+                    id: "t3",
+                    title: draftTitle,
+                    done: false,
+                    weight: 3,
+                    progress: 0.0,
+                    labels: ["new", "gpui"],
+                  }),
+                  children: "PushTask",
+                }),
+                // 5. update_struct_at (dynamic index + dynamic/static patch fields)
+                jsx(Button, {
+                  onClick: setTasks.updateAt(selectedIdx, {
+                    title: draftTitle,
+                    done: true,
+                    labels: profile.tags,
+                  }),
+                  children: "UpdateSelectedTask",
+                }),
+                // 6. toggle_struct_at (literal index)
+                jsx(Button, {
+                  onClick: setTasks.toggleAt(0, "done"),
+                  children: "ToggleFirst",
+                }),
+                // 7. reset_struct_list + clear_list + remove_at(dynamic index)
+                jsx(Button, {
+                  onClick: setTasks.reset,
+                  children: "ResetTasks",
+                }),
+                jsx(Button, {
+                  onClick: setTasks.clear,
+                  children: "ClearTasks",
+                }),
+                jsx(Button, {
+                  onClick: setTasks.removeAt(selectedIdx),
+                  children: "RemoveSelected",
+                }),
+              ],
+            }),
+            pending.each(
+              (task, idx) =>
+                jsxs(Row, {
+                  class: "gap-2",
+                  children: [
+                    jsx(Text, { children: [idx, ": ", task.title, " (", task.weight, ")"] }),
+                    jsx(Button, {
+                      onClick: setTasks.toggleAt(idx, "done"),
+                      children: "Toggle",
+                    }),
+                    jsx(Button, {
+                      onClick: setTasks.updateAt(idx, { title: "Edited", progress: 0.8 }),
+                      children: "Rename",
+                    }),
+                    jsx(Button, {
+                      onClick: setTasks.removeAt(idx),
+                      children: "Delete",
+                    }),
+                  ],
+                }),
+              { key: (t) => t.id },
+            ),
+            titles.each((title) => jsx(Text, { children: title })),
+          ],
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-structs/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-structs/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-structs/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+
+    // Generated structs & fields
+    assert.ok(code.includes("#[derive(Debug, Clone, PartialEq)]"));
+    assert.ok(code.includes("pub struct UiProfile {"));
+    assert.ok(code.includes("pub display_name: String,"));
+    assert.ok(code.includes("pub active: bool,"));
+    assert.ok(code.includes("pub level: i32,"));
+    assert.ok(code.includes("pub rating: f32,"));
+    assert.ok(code.includes("pub tags: Vec<String>,"));
+    assert.ok(code.includes("pub struct UiTasksItem {"));
+    assert.ok(code.includes("pub profile: UiProfile,"));
+    assert.ok(code.includes("pub tasks: Vec<UiTasksItem>,"));
+    assert.ok(code.includes("impl Default for State"));
+
+    // All 7 new LocalStateOp mutations + clear_list + remove_at
+    assert.ok(code.includes("self.profile.display_name = v;"));
+    assert.ok(code.includes("self.profile.level = 4;"));
+    assert.ok(code.includes("self.profile.rating = 4.9_f32;"));
+    assert.ok(code.includes('self.profile.tags = vec!["gpui".to_string(), "native".to_string()];'));
+    assert.ok(code.includes("self.profile.active = !self.profile.active;"));
+    assert.ok(code.includes("self.profile = UiProfile {"));
+    assert.ok(code.includes("self.tasks.push(UiTasksItem {"));
+    assert.match(
+      code,
+      /if let Some\(__item\) = self\.tasks\.get_mut\(v0\) \{[\s\S]*?__item\.title = v1;[\s\S]*?__item\.done = true;[\s\S]*?__item\.labels = v2;/,
+    );
+    assert.match(
+      code,
+      /if let Some\(__item\) = self\.tasks\.get_mut\(v\) \{[\s\S]*?__item\.title = "Edited"\.to_string\(\);[\s\S]*?__item\.progress = 0\.8_f32;/,
+    );
+    assert.ok(code.includes("__item.done = !__item.done;"));
+    assert.ok(code.includes("self.tasks = vec![UiTasksItem {"));
+    assert.ok(code.includes("self.tasks.clear();"));
+    assert.match(code, /if v < self\.tasks\.len\(\) \{\s*self\.tasks\.remove\(v\);\s*\}/);
+
+    // List derivations (.filter, .map with non-Copy clone & Copy direct, .count, .any, .all, .find, .get, .len)
+    assert.ok(code.includes("draki_ops::filter(&state.tasks, |"));
+    assert.ok(code.includes(".title.clone())"));
+    assert.match(code, /draki_ops::map\(&state\.tasks, \|(__u\d+)\| \1\.weight\)/);
+    assert.ok(code.includes("draki_ops::count(&state.tasks, |"));
+    assert.ok(code.includes("draki_ops::any(&state.tasks, |"));
+    assert.ok(code.includes("draki_ops::all(&state.tasks, |"));
+    assert.ok(code.includes("draki_ops::find(&state.tasks, |"));
+    assert.ok(code.includes("draki_ops::get(&state.tasks, 0)"));
+    assert.ok(code.includes("draki_ops::len(&state.tasks)"));
+  });
+
+  test("emits GPUI dynamic inline styles for numeric and color props and omits hex parser when unused", () => {
+    // 1. Numeric-only dynamic styles -> must NOT emit __draki_parse_hex_color
+    const numericOnlyEval = runWithEvalContext({}, (ctx) => {
+      const [w] = useUiState(240, "w");
+      const [h] = useUiState(120, "h");
+      const [alpha] = useUiState(0.75, "alpha");
+      const [radius] = useUiState(12, "radius");
+      const [pad] = useUiState(16, "pad");
+      const [gap] = useUiState(8, "gap");
+      const [fontSize] = useUiState(18, "fontSize");
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          style: {
+            width: w,
+            height: h,
+            minWidth: w.sub(40),
+            maxWidth: w.add(100),
+            minHeight: h.sub(20),
+            maxHeight: h.add(80),
+            opacity: alpha,
+            borderRadius: radius,
+            borderWidth: gap,
+            padding: pad,
+            gap,
+          },
+          children: jsx(Text, {
+            style: { fontSize },
+            children: "Sized",
+          }),
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const numericCode = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-dyn-num/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-dyn-num/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: numericOnlyEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-dyn-num/src/generated",
+    );
+
+    assertValidRustSyntax(numericCode);
+    assert.ok(!numericCode.includes("fn __draki_parse_hex_color("));
+    assert.ok(numericCode.includes(".w(gpui::px(((state.w) as f32).max(0.0_f32)))"));
+    assert.ok(numericCode.includes(".h(gpui::px(((state.h) as f32).max(0.0_f32)))"));
+    assert.ok(numericCode.includes(".min_w(gpui::px("));
+    assert.ok(numericCode.includes(".max_w(gpui::px("));
+    assert.ok(numericCode.includes(".min_h(gpui::px("));
+    assert.ok(numericCode.includes(".max_h(gpui::px("));
+    assert.ok(numericCode.includes(".opacity(((state.alpha) as f32).clamp(0.0_f32, 1.0_f32))"));
+    assert.ok(numericCode.includes(".rounded(gpui::px(((state.radius) as f32).max(0.0_f32)))"));
+    assert.ok(numericCode.includes(".border(gpui::px(((state.gap) as f32).max(0.0_f32)))"));
+    assert.ok(numericCode.includes(".p(gpui::px(((state.pad) as f32).max(0.0_f32)))"));
+    assert.ok(numericCode.includes(".gap(gpui::px(((state.gap) as f32).max(0.0_f32)))"));
+    assert.ok(numericCode.includes(".text_size(gpui::px(((state.font_size) as f32).max(1.0_f32)))"));
+
+    // 2. Dynamic color styles -> emits __draki_parse_hex_color and applies bg/text_color/border_color safely
+    const colorEval = runWithEvalContext({}, (ctx) => {
+      const [bgHex] = useUiState("#2563eb", "bgHex");
+      const [active] = useUiState(true, "active");
+      const [borderHex] = useUiState("#1e40af", "borderHex");
+      const textHex = active.select("#ffffff", "#cbd5e1");
+
+      const root = validateAndLowerNode(
+        jsx(Container, {
+          class: "p-4 rounded-lg",
+          style: {
+            backgroundColor: bgHex,
+            borderColor: borderHex,
+          },
+          children: jsx(Text, {
+            style: { color: textHex },
+            children: "Themed",
+          }),
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const colorCode = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-dyn-color/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-dyn-color/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: colorEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-dyn-color/src/generated",
+    );
+
+    assertValidRustSyntax(colorCode);
+    assert.ok(colorCode.includes("fn __draki_parse_hex_color(raw: &str) -> Option<gpui::Hsla>"));
+    assert.ok(
+      colorCode.includes(
+        "if let Some(__c) = __draki_parse_hex_color(AsRef::<str>::as_ref(&state.bg_hex)) { __el = __el.bg(__c); }",
+      ),
+    );
+    assert.ok(
+      colorCode.includes(
+        "if let Some(__c) = __draki_parse_hex_color(AsRef::<str>::as_ref(&state.border_hex)) { __el = __el.border_color(__c); }",
+      ),
+    );
+    assert.ok(
+      colorCode.includes(
+        'if let Some(__c) = __draki_parse_hex_color(AsRef::<str>::as_ref(&draki_ops::select_str(state.active, "#ffffff", "#cbd5e1"))) { __el = __el.text_color(__c); }',
+      ),
+    );
   });
 });

@@ -9,15 +9,14 @@ import {
 } from "@draki/core";
 import { emitPayloadMessageClosure, emitUnitMessageExpr } from "./actions.ts";
 import type { EmitViewContext, NodeEmitter } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import { emitIrExpr, emitStateReadExpr } from "./expr.ts";
 import { emitBoolExpr, emitFloatValueExpr, emitRouteTextExpr } from "./messages.ts";
 import {
   assertIdent,
   emitLength,
-  emitStateValueExpr,
   escapeRustString,
   getLoopVarInfo,
-  isScopedLocalState,
+  isScopedLocalStateInfo,
   loopItemExpr,
   statePathExpr,
 } from "./primitives.ts";
@@ -43,8 +42,8 @@ function emitIcedStringRef(
   if (!val) return fallback;
   if (val.kind === "string") return escapeRustString(val.value);
   if (val.kind === "state") {
-    if (isScopedLocalState(val.path, ctx, val.source, val.index_var)) {
-      return emitStateValueExpr(val.path, ctx, val.source, val.index_var);
+    if (isScopedLocalStateInfo(val.path, ctx, val.source, val.index_var, val.key_expr)) {
+      return emitStateReadExpr(val.path, ctx, val.source, val.index_var, val.key_expr);
     }
     return `&${statePathExpr(val.path, ctx, val.source)}`;
   }
@@ -87,7 +86,7 @@ function emitIcedStringList(val: IrValue | undefined, ctx: EmitViewContext): str
     return `vec![${items}]`;
   }
   if (val.kind === "state") {
-    return `${emitStateValueExpr(val.path, ctx, val.source, val.index_var)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
+    return `${emitStateReadExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
   }
   if (val.kind === "expr") {
     const exprCode = emitIrExpr(val.expr, ctx);
@@ -98,8 +97,8 @@ function emitIcedStringList(val: IrValue | undefined, ctx: EmitViewContext): str
 
 function emitIcedItemsSlice(val: IrValue, ctx: EmitViewContext): string {
   if (val.kind === "state") {
-    if (isScopedLocalState(val.path, ctx, val.source, val.index_var)) {
-      return emitStateValueExpr(val.path, ctx, val.source, val.index_var);
+    if (isScopedLocalStateInfo(val.path, ctx, val.source, val.index_var, val.key_expr)) {
+      return emitStateReadExpr(val.path, ctx, val.source, val.index_var, val.key_expr);
     }
     return `&${statePathExpr(val.path, ctx, val.source)}`;
   }

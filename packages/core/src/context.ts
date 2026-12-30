@@ -22,11 +22,16 @@ import {
 import {
   LocalStateCollector,
   type BoolSetter,
+  type LocalStructConstraint,
   type NumberSetter,
   type StateSetter,
   type StringListSetter,
   type StringSetter,
+  type StructListSetter,
+  type StructSetter,
+  type StructStateProxy,
   type UiStateExpr,
+  type UiStateInitial,
 } from "./state.ts";
 import {
   createTargetInfo,
@@ -38,6 +43,7 @@ import {
   DRAKI_CONTEXT_PROVIDER_SYMBOL,
   type DrakiChild,
   type IrChild,
+  type IrExpr,
   type RawComponentNode,
   type SymbolicParams,
   type SymbolicRoute,
@@ -60,6 +66,8 @@ export interface EvalAmbientContext {
   componentScopeStack: ComponentScopeFrame[];
   loopIndexVarStack: string[];
   activeLoopIndexVar?: string;
+  loopKeyExprStack: (IrExpr | undefined)[];
+  activeLoopKeyExpr?: IrExpr;
 }
 
 export interface DrakiContextProviderProps<T> {
@@ -162,6 +170,7 @@ export function runWithEvalContext<T>(
     localStates: new LocalStateCollector(),
     componentScopeStack: [],
     loopIndexVarStack: [],
+    loopKeyExprStack: [],
   };
   contextStack.push(ctx);
   try {
@@ -190,18 +199,33 @@ export function getActiveLoopIndexVar(): string | undefined {
   return contextStack[contextStack.length - 1]?.activeLoopIndexVar;
 }
 
-export function withLoopIndexVar<T>(indexVar: string, fn: () => T): T {
+export function getActiveLoopKeyExpr(): IrExpr | undefined {
+  return contextStack[contextStack.length - 1]?.activeLoopKeyExpr;
+}
+
+export function withLoopIndexVar<T>(
+  indexVar: string,
+  fn: () => T,
+  keyExpr?: IrExpr,
+): T {
   const top = contextStack[contextStack.length - 1];
   if (!top) return fn();
   top.loopIndexVarStack.push(indexVar);
+  top.loopKeyExprStack.push(keyExpr);
   top.activeLoopIndexVar = indexVar;
+  top.activeLoopKeyExpr = keyExpr;
   try {
     return fn();
   } finally {
     top.loopIndexVarStack.pop();
+    top.loopKeyExprStack.pop();
     top.activeLoopIndexVar =
       top.loopIndexVarStack.length > 0
         ? top.loopIndexVarStack[top.loopIndexVarStack.length - 1]
+        : undefined;
+    top.activeLoopKeyExpr =
+      top.loopKeyExprStack.length > 0
+        ? top.loopKeyExprStack[top.loopKeyExprStack.length - 1]
         : undefined;
   }
 }
@@ -243,14 +267,22 @@ export function useUiState(
   initial: readonly string[],
   name?: string,
 ): [ListExpr<string>, StringListSetter];
-export function useUiState<T extends boolean | number | string | readonly string[]>(
+export function useUiState<Item extends LocalStructConstraint<Item>>(
+  initial: readonly Item[],
+  name?: string,
+): [ListExpr<StructStateProxy<Item>>, StructListSetter<Item>];
+export function useUiState<T extends LocalStructConstraint<T>>(
+  initial: T,
+  name?: string,
+): [StructStateProxy<T>, StructSetter<T>];
+export function useUiState<T extends UiStateInitial>(
   initial: T,
   name?: string,
 ): [UiStateExpr<T>, StateSetter<T>];
-export function useUiState<T extends boolean | number | string | readonly string[]>(
-  initial: T,
+export function useUiState(
+  initial: UiStateInitial,
   name?: string,
-): [BoolExpr | NumExpr | StrExpr | ListExpr<string>, StateSetter<T>] {
+): [unknown, unknown] {
   const ctx = currentEvalContext("useUiState");
   const scope =
     ctx.componentScopeStack.length > 0
@@ -258,7 +290,11 @@ export function useUiState<T extends boolean | number | string | readonly string
       : undefined;
   return ctx.localStates.addUiState(initial, name, {
     ...(scope ? { scope } : {}),
-    ...(ctx.activeLoopIndexVar ? { loopIndexVar: ctx.activeLoopIndexVar } : {}),
+    ...(ctx.activeLoopKeyExpr
+      ? { loopKeyExpr: ctx.activeLoopKeyExpr }
+      : ctx.activeLoopIndexVar
+        ? { loopIndexVar: ctx.activeLoopIndexVar }
+        : {}),
   });
 }
 
@@ -349,7 +385,7 @@ export function useWindowTitle(
     }
     const binding = extractBinding(part);
     if (binding?.kind === "state" && binding.path.length > 0) {
-      if (binding.index_var) {
+      if (binding.index_var || binding.key_expr) {
         throw new StaticEvalError(
           `useWindowTitle() cannot reference loop-scoped useUiState("${binding.path.join(".")}") inside <For>.`,
         );

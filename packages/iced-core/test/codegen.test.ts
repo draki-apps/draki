@@ -10,13 +10,22 @@ import {
   For,
   Input,
   Markdown,
+  Progress,
+  Radio,
+  RichText,
   Row,
   ScrollArea,
   Select,
   Show,
+  Slider,
+  Spacer,
+  Span,
   StaticEvalError,
+  Svg,
+  Switch,
   Text,
   TextEditor,
+  Tooltip,
   batch,
   clipboard,
   createContractAction,
@@ -6774,5 +6783,824 @@ describe("@draki/iced-core codegen", () => {
       code,
       /Settings::with_text_size\(\s*15\.0_f32,\s*to_iced_theme\(theme_mode\.mode\),?\s*\)/,
     );
+  });
+
+  test("emits static and dynamic disabled guards on Slider, Select, Radio, and ComboBox (including trackComboBoxFocus and layout AppMessage::Noop)", () => {
+    const evalPage = runWithEvalContext({}, (ctx) => {
+      const [locked, setLocked] = useUiState(false, "locked");
+      const [vol, setVol] = useUiState(50, "vol");
+      const [choice, setChoice] = useUiState("a", "choice");
+      const [opts] = useUiState(["a", "b"], "opts");
+      const [comboVal, setComboVal] = useUiState("Rust", "comboVal");
+      const [comboQuery, setComboQuery] = useUiState("", "comboQuery");
+      useShortcut("mod+k", setLocked.toggle);
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Slider, { value: vol, disabled: true, onChange: setVol }),
+            jsx(Slider, { value: vol, disabled: locked, onChange: setVol }),
+            jsx(Select, {
+              options: ["a", "b"],
+              value: choice,
+              disabled: true,
+              onChange: setChoice,
+            }),
+            jsx(Select, {
+              options: ["a", "b"],
+              value: choice,
+              disabled: locked,
+              onChange: setChoice,
+            }),
+            jsx(Select, {
+              options: opts,
+              value: choice,
+              disabled: locked,
+              onChange: setChoice,
+            }),
+            jsx(Radio, {
+              label: "Static A",
+              value: "a",
+              selected: choice,
+              disabled: true,
+              onSelect: setChoice,
+            }),
+            jsx(Radio, {
+              label: "Dyn B",
+              value: "b",
+              selected: choice,
+              disabled: locked,
+              onSelect: setChoice,
+            }),
+            jsx(ComboBox, {
+              options: ["Rust", "TypeScript"],
+              value: comboVal,
+              disabled: true,
+              onSelect: setComboVal,
+              onQueryChange: setComboQuery,
+            }),
+            jsx(ComboBox, {
+              options: ["Rust", "TypeScript"],
+              value: comboVal,
+              disabled: locked,
+              onSelect: setComboVal,
+              onQueryChange: setComboQuery,
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    const evalLayout = runWithEvalContext({}, (ctx) => {
+      const [layoutLocked] = useUiState(false, "layoutLocked");
+      const [layoutVol, setLayoutVol] = useUiState(25, "layoutVol");
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Slider, { value: layoutVol, disabled: true, onChange: setLayoutVol }),
+            jsx(Slider, { value: layoutVol, disabled: layoutLocked, onChange: setLayoutVol }),
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "children" },
+              rawChildren: [],
+            },
+          ],
+        }),
+        { allowSlot: true },
+      );
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/layout.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: evalLayout,
+        },
+      ],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [0],
+          ir: evalPage,
+        },
+      ],
+    };
+
+    const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out"));
+    assertValidRustSyntax(code);
+
+    // Static disabled: forbid crossing another `iced::widget::` call so each widget's own Noop is verified
+    assert.match(code, /iced::widget::slider\((?:(?!iced::widget::)[\s\S])*?\|_\| RouteEvent::Noop/);
+    assert.match(code, /iced::widget::pick_list\((?:(?!iced::widget::)[\s\S])*?\|_\| RouteEvent::Noop/);
+    assert.match(code, /iced::widget::radio\((?:(?!iced::widget::)[\s\S])*?\|_\| RouteEvent::Noop/);
+    assert.match(
+      code,
+      /__DrakiComboBoxFocus::new\(\s*iced::widget::combo_box\((?:(?!iced::widget::)[\s\S])*?\|_\| __DrakiComboBoxMsg::Selected\(RouteEvent::Noop\)/,
+    );
+    assert.match(code, /\.on_input\(\|_\| __DrakiComboBoxMsg::Inner\(RouteEvent::Noop\)\)/);
+
+    // Dynamic disabled: let __draki_disabled = state.locked; move |v| if __draki_disabled { ... } else { ... }
+    assert.match(
+      code,
+      /let __draki_disabled = state\.locked;\s*iced::widget::slider\([\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetVol\(v\)\)\s*\}/,
+    );
+    assert.match(
+      code,
+      /let __draki_disabled = state\.locked;\s*iced::widget::pick_list\(\s*&?\["a", "b"\][\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetChoice\(v\.to_string\(\)\)\)\s*\}/,
+    );
+    assert.match(
+      code,
+      /let __draki_disabled = state\.locked;\s*iced::widget::pick_list\(\s*&state\.opts\[\.\.\][\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetChoice\(v\)\)\s*\}/,
+    );
+    assert.match(
+      code,
+      /let __draki_disabled = state\.locked;\s*iced::widget::radio\([\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetChoice\(v\.to_string\(\)\)\)\s*\}/,
+    );
+    assert.match(
+      code,
+      /let __draki_disabled = state\.locked;\s*__DrakiComboBoxFocus::new\(\s*iced::widget::combo_box\([\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*__DrakiComboBoxMsg::Selected\(\s*RouteEvent::Noop,?\s*\)\s*\} else \{\s*__DrakiComboBoxMsg::Selected\(\s*RouteEvent::Local\(\s*page_home::Message::SetComboVal\(v\),?\s*\),?\s*\)\s*\}[\s\S]*?\.on_input\(move \|v\|\s*\{?\s*if __draki_disabled \{\s*__DrakiComboBoxMsg::Inner\(\s*RouteEvent::Noop,?\s*\)\s*\} else \{\s*__DrakiComboBoxMsg::Inner\(\s*RouteEvent::Local\(\s*page_home::Message::SetComboQuery\(v\),?\s*\),?\s*\)\s*\}/,
+    );
+
+    // Non-shortcut ComboBox path (trackComboBoxFocus === false) emits direct RouteEvent::Noop without __DrakiComboBoxFocus
+    const evalPlainCombo = runWithEvalContext({}, (ctx) => {
+      const [locked] = useUiState(false, "locked");
+      const [comboVal, setComboVal] = useUiState("", "comboVal");
+      const [comboQuery, setComboQuery] = useUiState("", "comboQuery");
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(ComboBox, {
+              options: ["alpha", "beta"],
+              value: comboVal,
+              disabled: true,
+              onSelect: setComboVal,
+              onQueryChange: setComboQuery,
+            }),
+            jsx(ComboBox, {
+              options: ["alpha", "beta"],
+              value: comboVal,
+              disabled: locked,
+              onSelect: setComboVal,
+              onQueryChange: setComboQuery,
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+    const plainComboCode = emitSinglePageApp(evalPlainCombo);
+    assertValidRustSyntax(plainComboCode);
+    assert.doesNotMatch(plainComboCode, /__DrakiComboBoxFocus/);
+    assert.match(
+      plainComboCode,
+      /iced::widget::combo_box\((?:(?!iced::widget::)[\s\S])*?\|_\| RouteEvent::Noop(?:(?!iced::widget::)[\s\S])*?\.on_input\(\|_\| RouteEvent::Noop\)/,
+    );
+    assert.match(
+      plainComboCode,
+      /let __draki_disabled = state\.locked;\s*iced::widget::combo_box\((?:(?!iced::widget::)[\s\S])*?if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetComboVal\(v\)\)\s*\}(?:(?!iced::widget::)[\s\S])*?\.on_input\(move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetComboQuery\(v\)\)\s*\}/,
+    );
+
+    // Layout mode emits AppMessage::Noop
+    assert.match(code, /view_layout_root[\s\S]*?\|_\| AppMessage::Noop/);
+    assert.match(
+      code,
+      /view_layout_root[\s\S]*?let __draki_disabled = state\.layout_locked;[\s\S]*?if __draki_disabled \{\s*AppMessage::Noop\s*\}/,
+    );
+  });
+
+  test("emits stable keyed <For key={...}> and scoped_by_key HashMap<String, T> state, setters, ops, and batches", () => {
+    const dataProxy = createContractModelProxy<{
+      items: ListExpr<{ id: NumExpr; slug: StrExpr }>;
+    }>({
+      structs: {
+        Item: { id: "num", slug: "str" },
+      },
+      fields: {
+        items: { listStruct: "Item" },
+      },
+    });
+
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [removeIdx] = useUiState(1, "removeIdx");
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(For, {
+              each: dataProxy.items,
+              key: (item: { id: NumExpr; slug: StrExpr }) => item.id,
+              children: (item: { id: NumExpr; slug: StrExpr }) => {
+                const [expanded, setExpanded] = useUiState(false, "expanded");
+                const [count, setCount] = useUiState(0, "count");
+                const [note, setNote] = useUiState("", "note");
+                const [tags, setTags] = useUiState<string[]>(["init"], "tags");
+                return jsx(Column, {
+                  children: [
+                    // Note: `item` is only referenced inside key_expr on useUiState hooks for this branch
+                    jsx(Button, {
+                      onClick: batch(setExpanded.toggle, setCount.inc(1)),
+                      children: "ToggleAndInc",
+                    }),
+                    jsx(Show, {
+                      when: expanded,
+                      children: jsx(Column, {
+                        children: [
+                          jsx(Text, { children: count }),
+                          jsx(Input, { value: note, onChange: setNote }),
+                          jsx(Button, {
+                            onClick: setTags.push(note),
+                            children: "PushFromKeyedNote",
+                          }),
+                          jsx(Button, {
+                            onClick: setTags.removeAt(removeIdx),
+                            children: "RemoveDynIdx",
+                          }),
+                          jsx(Button, {
+                            onClick: setNote(item.slug),
+                            children: "SetExprKeyed",
+                          }),
+                          jsx(For, {
+                            each: tags,
+                            children: (tag: StrExpr, tIdx: NumExpr) =>
+                              jsx(Button, {
+                                onClick: setTags.removeAt(tIdx),
+                                children: tag,
+                              }),
+                          }),
+                        ],
+                      }),
+                    }),
+                  ],
+                });
+              },
+            }),
+            dataProxy.items.each(
+              (_item) => {
+                const [pinned, setPinned] = useUiState(false, "pinned");
+                return jsx(Button, {
+                  onClick: setPinned.toggle,
+                  children: pinned.select("Pinned", "Pin"),
+                });
+              },
+              { key: (item) => item.slug.concat("-key") },
+            ),
+          ],
+        }),
+      );
+      return { root, decls: ctx.localStates.decls };
+    });
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "BoardData",
+      messageName: "BoardMsg",
+      enums: [],
+      fields: [],
+      methods: [],
+    };
+
+    const code = emitSinglePageApp(
+      {
+        version: 1,
+        kind: "page",
+        source: "app/page.tsx",
+        local_states: evalRes.decls,
+        root: evalRes.root,
+      },
+      contract,
+    );
+    assertValidRustSyntax(code);
+
+    // HashMap<String, T> declarations in UiState
+    assert.match(code, /pub expanded: std::collections::HashMap<String, bool>/);
+    assert.match(code, /pub count: std::collections::HashMap<String, i32>/);
+    assert.match(code, /pub note: std::collections::HashMap<String, String>/);
+    assert.match(code, /pub tags: std::collections::HashMap<String, Vec<String>>/);
+    assert.match(code, /pub pinned: std::collections::HashMap<String, bool>/);
+
+    // Keyed reads with &<key_str>
+    assert.match(
+      code,
+      /state\s*\.ui\s*\.expanded\s*\.get\(&item\.id\.to_string\(\)\)\s*\.copied\(\)\s*\.unwrap_or\(false\)/,
+    );
+    assert.match(
+      code,
+      /state\s*\.ui\s*\.note\s*\.get\(&item\.id\.to_string\(\)\)\s*\.map\(\|s\| s\.as_str\(\)\)\s*\.unwrap_or\(""\)/,
+    );
+    assert.match(
+      code,
+      /state\s*\.ui\s*\.pinned\s*\.get\(&draki_ops::str_concat\(&item\.slug, "-key"\)\)\s*\.copied\(\)\s*\.unwrap_or\(false\)/,
+    );
+
+    // Keyed local_setter tuple variant (String, String) + pre-bound __draki_key clone in Fn closure
+    assert.match(code, /SetNote\(String, String\)/);
+    assert.match(
+      code,
+      /let __draki_key = item\.id\.to_string\(\);\s*move \|v\|[\s\S]*?SetNote\(\s*__draki_key\.clone\(\),\s*v,?\s*\)/,
+    );
+
+    // Batched keyed action clones v safely across multiple ops sharing the same key
+    assert.match(code, /BatchExpanded\(String\)/);
+    assert.match(
+      code,
+      /UiMessage::BatchExpanded\(v\)\s*=>\s*\{[\s\S]*?self\.expanded\.entry\(v\.clone\(\)\)\.or_insert\(false\)[\s\S]*?\*self\.count\.entry\(v\.clone\(\)\)\.or_insert\(0\) \+= 1;/,
+    );
+
+    // push_from with both key_expr and source_key_expr
+    assert.match(code, /PushTags\(String\)/);
+    assert.match(
+      code,
+      /self\.note\.get\(&v\)\.map\(\|s\| s\.as_str\(\)\)[\s\S]*?self\.tags\s*\.entry\(v\)\s*\.or_insert_with/,
+    );
+
+    // remove_at with dynamic index_expr AND keyed scope
+    assert.match(code, /RemoveTags\(String, usize\)/);
+    assert.match(
+      code,
+      /RemoveTags\(v0, v1\)\s*=>\s*\{[\s\S]*?self\s*\.tags\s*\.entry\(v0\)\s*\.or_insert_with[\s\S]*?if v1 < __entry\.len\(\)\s*\{\s*__entry\.remove\(v1\);/,
+    );
+
+    // scanLoopUsage MUST keep `item` (not `_item`) in the second keyed loop where only key_expr uses `item.slug`
+    assert.doesNotMatch(code, /state\.data\.items\.iter\(\)\.map\(\|_item\|/);
+    assert.match(
+      code,
+      /state\.data\.items\.iter\(\)\.map\(\|item\|(?:(?!\.iter\(\)\.map\()[\s\S])*?str_concat\(&item\.slug, "-key"\)/,
+    );
+  });
+
+  test("emits pure-TSX struct and struct_list useUiState with all 7 ops, scoped maps, and draki_ops queries", () => {
+    const dataProxy = createContractModelProxy<{
+      boards: ListExpr<{ id: StrExpr }>;
+    }>({
+      structs: {
+        Board: { id: "str" },
+      },
+      fields: {
+        boards: { listStruct: "Board" },
+      },
+    });
+
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [draft, setDraft] = useUiState("Ship", "draft");
+      const [nextPriority] = useUiState(2, "nextPriority");
+      const [extraTags] = useUiState<string[]>(["ui", "v2"], "extraTags");
+      const [dynIdx] = useUiState(0, "dynIdx");
+
+      const [profile, setProfile] = useUiState(
+        { name: "Ada", age: 30, score: 9.5, active: true, tags: ["rust"] },
+        "profile",
+      );
+      const [tasks, setTasks] = useUiState(
+        [{ title: "Build", priority: 1, weight: 0.5, done: false, labels: ["p0"] }],
+        "tasks",
+      );
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Input, { value: draft, onChange: setDraft }),
+            jsx(Show, {
+              when: profile.active,
+              children: jsx(Text, { children: [profile.name, " (", profile.age, ")"] }),
+            }),
+            profile.tags.each((tag) => jsx(Text, { children: tag })),
+            jsx(Button, { onClick: setProfile.setField("name", "Grace"), children: "StaticName" }),
+            jsx(Button, { onClick: setProfile.setField("name", draft), children: "DynName" }),
+            jsx(Button, {
+              onClick: setProfile.setField("age", profile.age.add(1)),
+              children: "IncAge",
+            }),
+            jsx(Button, {
+              onClick: setProfile.setField("tags", ["iced", "rust"]),
+              children: "StaticTags",
+            }),
+            jsx(Button, {
+              onClick: setProfile.setField("tags", extraTags),
+              children: "DynTags",
+            }),
+            jsx(Button, { onClick: setProfile.toggleField("active"), children: "ToggleActive" }),
+            jsx(Button, { onClick: setProfile.reset, children: "ResetProfile" }),
+
+            // struct_list reads & draki_ops queries
+            jsx(Text, { children: tasks.count((t) => t.done) }),
+            jsx(Text, { children: tasks.len() }),
+            jsx(Show, {
+              when: tasks.any((t) => t.done).and(tasks.find((t) => t.done).isSome()),
+              children: jsx(Text, { children: "HasDone" }),
+            }),
+            jsx(Show, {
+              when: tasks.all((t) => t.done).or(tasks.get(0).isSome()),
+              children: jsx(Text, { children: "AllOrFirst" }),
+            }),
+            tasks.map((t) => t.title).each((title) => jsx(Text, { children: title })),
+            tasks
+              .filter((t) => t.done.not())
+              .each((t, idx) =>
+                jsx(Row, {
+                  children: [
+                    jsx(Text, { children: t.title }),
+                    jsx(Button, {
+                      onClick: setTasks.toggleAt(idx, "done"),
+                      children: "ToggleAtIdx",
+                    }),
+                    jsx(Button, {
+                      onClick: setTasks.updateAt(idx, { title: draft, done: true }),
+                      children: "UpdateAtIdx",
+                    }),
+                    jsx(Button, {
+                      onClick: setTasks.removeAt(idx),
+                      children: "RemoveAtIdx",
+                    }),
+                  ],
+                }),
+              ),
+            jsx(Button, {
+              onClick: setTasks.push({
+                title: draft,
+                priority: nextPriority,
+                weight: 1.5,
+                done: false,
+                labels: ["new"],
+              }),
+              children: "PushTask",
+            }),
+            jsx(Button, {
+              onClick: setTasks.updateAt(0, { title: "StaticTitle", done: true }),
+              children: "UpdateStatic",
+            }),
+            jsx(Button, {
+              onClick: setTasks.toggleAt(dynIdx, "done"),
+              children: "ToggleDynIdx",
+            }),
+            jsx(Button, {
+              onClick: setTasks.removeAt(dynIdx),
+              children: "RemoveDynIdx",
+            }),
+            jsx(Button, { onClick: setTasks.clear, children: "ClearTasks" }),
+            jsx(Button, { onClick: setTasks.reset, children: "ResetTasks" }),
+
+            // Key-scoped struct & struct_list inside <For key={...}>
+            dataProxy.boards.each(
+              (_board) => {
+                const [card, setCard] = useUiState({ title: "Card", open: false }, "card");
+                const [subtasks, setSubtasks] = useUiState(
+                  [{ label: "Sub", done: false }],
+                  "subtasks",
+                );
+                return jsx(Column, {
+                  children: [
+                    jsx(Text, { children: card.title }),
+                    jsx(Button, { onClick: setCard.toggleField("open"), children: "ToggleCard" }),
+                    jsx(Button, { onClick: setCard.reset, children: "ResetCard" }),
+                    subtasks.each((s, sIdx) =>
+                      jsx(Row, {
+                        children: [
+                          jsx(Text, { children: s.label }),
+                          jsx(Button, {
+                            onClick: setSubtasks.toggleAt(sIdx, "done"),
+                            children: "ToggleSub",
+                          }),
+                        ],
+                      }),
+                    ),
+                    jsx(Button, {
+                      onClick: setSubtasks.push({ label: draft, done: false }),
+                      children: "PushSub",
+                    }),
+                    jsx(Button, { onClick: setSubtasks.reset, children: "ResetSub" }),
+                  ],
+                });
+              },
+              { key: (b) => b.id },
+            ),
+          ],
+        }),
+      );
+      return { root, decls: ctx.localStates.decls };
+    });
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "WorkspaceData",
+      messageName: "WorkspaceMsg",
+      enums: [],
+      fields: [],
+      methods: [],
+    };
+
+    const code = emitSinglePageApp(
+      {
+        version: 1,
+        kind: "page",
+        source: "app/page.tsx",
+        local_states: evalRes.decls,
+        root: evalRes.root,
+      },
+      contract,
+    );
+    assertValidRustSyntax(code);
+
+    // Generated structs inside UI module
+    assert.match(
+      code,
+      /#\[derive\(Debug, Clone, PartialEq\)\]\s*pub struct UiProfile\s*\{\s*pub name: String,\s*pub age: i32,\s*pub score: f32,\s*pub active: bool,\s*pub tags: Vec<String>,\s*\}/,
+    );
+    assert.match(
+      code,
+      /#\[derive\(Debug, Clone, PartialEq\)\]\s*pub struct UiTasksItem\s*\{\s*pub title: String,\s*pub priority: i32,\s*pub weight: f32,\s*pub done: bool,\s*pub labels: Vec<String>,\s*\}/,
+    );
+    assert.match(code, /pub card: std::collections::HashMap<String, UiCard>/);
+    assert.match(code, /pub subtasks: std::collections::HashMap<String, Vec<UiSubtasksItem>>/);
+    assert.match(code, /pub fn __draki_default_subtasks\(&self\) -> &'static \[UiSubtasksItem\]/);
+
+    // All 7 new LocalStateOp update arms
+    assert.match(code, /self\.profile\.name = "Grace"\.to_string\(\);/);
+    assert.match(code, /self\.profile\.name = v;/);
+    assert.match(code, /self\.profile\.age = v;/);
+    assert.match(code, /self\.profile\.tags = vec!\["iced"\.to_string\(\), "rust"\.to_string\(\)\];/);
+    assert.match(code, /self\.profile\.tags = v;/);
+    assert.match(code, /self\.profile\.active = !self\.profile\.active;/);
+    assert.match(code, /self\.profile = UiProfile\s*\{/);
+    assert.match(code, /self\.tasks\.push\(UiTasksItem\s*\{\s*title: v0,\s*priority: v1,\s*weight: 1\.5_f32,\s*done: false,\s*labels: vec!\["new"\.to_string\(\)\]/);
+    assert.match(code, /if let Some\(target\) = self\.tasks\.get_mut\(v0\)\s*\{\s*target\.title = v1;\s*target\.done = true;\s*\}/);
+    assert.match(code, /if let Some\(target\) = self\.tasks\.get_mut\(0\)\s*\{\s*target\.title = "StaticTitle"\.to_string\(\);\s*target\.done = true;\s*\}/);
+    assert.match(code, /if let Some\(target\) = self\.tasks\.get_mut\(v\)\s*\{\s*target\.done = !target\.done;\s*\}/);
+    assert.match(code, /if v < self\.tasks\.len\(\)\s*\{\s*self\.tasks\.remove\(v\);\s*\}/);
+    assert.match(code, /self\.tasks\.clear\(\);/);
+    assert.match(code, /self\.tasks = vec!\[UiTasksItem\s*\{/);
+
+    // Keyed struct & struct_list ops
+    assert.match(
+      code,
+      /self\.card\s*\.entry\(v\)\s*\.or_insert_with\(\|\|\s*\{?\s*UiCard\s*\{[\s\S]*?__entry\.open = !__entry\.open;/,
+    );
+    assert.match(
+      code,
+      /self\.subtasks\s*\.entry\(v0\)\s*\.or_insert_with\(\|\|\s*\{?\s*vec!\[UiSubtasksItem[\s\S]*?\.push\(UiSubtasksItem\s*\{\s*label: v1,\s*done: false,?\s*\}\)/,
+    );
+    assert.match(
+      code,
+      /state\s*\.ui\s*\.subtasks\s*\.get\(&item\.id\.to_string\(\)\)\s*\.map\(Vec::as_slice\)\s*\.unwrap_or_else\(\|\| state\.ui\.__draki_default_subtasks\(\)\)\s*\.iter\(\)/,
+    );
+
+    // draki_ops queries on struct_list
+    assert.match(code, /draki_ops::filter\(&state\.ui\.tasks, \|__u\d+\| draki_ops::not\(__u\d+\.done\)\)/);
+    assert.match(code, /draki_ops::count\(&state\.ui\.tasks, \|__u\d+\| __u\d+\.done\)/);
+    assert.match(code, /draki_ops::map\(&state\.ui\.tasks, \|__u\d+\| __u\d+\.title\.clone\(\)\)/);
+  });
+
+  test("emits dynamic inline styles (layout, typography, hex colors, opacity) and conditionally emits __draki_parse_hex_color", () => {
+    // 1. Page with dynamic colors + layout + visual styles across widgets
+    const evalDyn = runWithEvalContext({}, (ctx) => {
+      const [w] = useUiState(240, "w");
+      const [h] = useUiState(120, "h");
+      const [pad] = useUiState(16, "pad");
+      const [gap] = useUiState(8, "gap");
+      const [fontSz] = useUiState(18, "fontSz");
+      const [rad] = useUiState(12, "rad");
+      const [bw] = useUiState(2, "bw");
+      const [op] = useUiState(0.75, "op");
+      const [bgHex] = useUiState("#1e293b", "bgHex");
+      const [fgHex] = useUiState("#f8fafc", "fgHex");
+      const [borderHex] = useUiState("#38bdf8", "borderHex");
+      const [txt, setTxt] = useUiState("hi", "txt");
+      const [chk, setChk] = useUiState(true, "chk");
+      const [vol, setVol] = useUiState(40, "vol");
+      const [choice, setChoice] = useUiState("a", "choice");
+      const [combo, setCombo] = useUiState("x", "combo");
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          style: { width: w, height: h, padding: pad, gap, maxWidth: w, maxHeight: h },
+          children: [
+            jsx(Container, {
+              style: {
+                width: w,
+                height: h,
+                minWidth: w,
+                minHeight: h,
+                maxWidth: w,
+                maxHeight: h,
+                padding: pad,
+                backgroundColor: bgHex,
+                color: fgHex,
+                borderColor: borderHex,
+                borderWidth: bw,
+                borderRadius: rad,
+                opacity: op,
+              },
+              children: jsx(Text, {
+                style: { fontSize: fontSz, color: fgHex },
+                children: "HexText",
+              }),
+            }),
+            jsx(Text, {
+              style: { fontSize: fontSz, color: fgHex, opacity: op, width: w, height: h },
+              children: "OpacityText",
+            }),
+            jsx(Button, {
+              onClick: setChk.toggle,
+              style: {
+                width: w,
+                height: h,
+                padding: pad,
+                fontSize: fontSz,
+                backgroundColor: bgHex,
+                color: fgHex,
+                borderColor: borderHex,
+                borderWidth: bw,
+                borderRadius: rad,
+                opacity: op,
+              },
+              children: "DynButton",
+            }),
+            jsx(Row, {
+              style: {
+                flexWrap: "wrap",
+                width: w,
+                height: h,
+                padding: pad,
+                gap,
+                maxWidth: w,
+                maxHeight: h,
+              },
+              children: [
+                jsx(Input, {
+                  value: txt,
+                  onChange: setTxt,
+                  style: { width: w, padding: pad, fontSize: fontSz },
+                }),
+                jsx(Checkbox, {
+                  checked: chk,
+                  onToggle: setChk,
+                  style: { width: w, gap, fontSize: fontSz },
+                }),
+                jsx(Switch, {
+                  checked: chk,
+                  onToggle: setChk,
+                  style: { width: w, gap, fontSize: fontSz },
+                }),
+                jsx(Radio, {
+                  label: "A",
+                  value: "a",
+                  selected: choice,
+                  onSelect: setChoice,
+                  style: { width: w, gap, fontSize: fontSz },
+                }),
+                jsx(Select, {
+                  options: ["a", "b"],
+                  value: choice,
+                  onChange: setChoice,
+                  style: { width: w, padding: pad },
+                }),
+                jsx(ComboBox, {
+                  options: ["x", "y"],
+                  value: combo,
+                  onSelect: setCombo,
+                  style: { width: w, padding: pad, fontSize: fontSz },
+                }),
+                jsx(Slider, { value: vol, onChange: setVol, style: { width: w, height: h } }),
+                jsx(Progress, { value: vol, style: { width: w, height: h } }),
+                jsx(Tooltip, {
+                  content: "Tip",
+                  style: { padding: pad },
+                  children: jsx(Text, { children: "Hover" }),
+                }),
+                jsx(Spacer, { style: { width: w, height: h } }),
+                jsx(RichText, {
+                  style: { fontSize: fontSz, color: fgHex },
+                  children: jsx(Span, { children: "Rich" }),
+                }),
+                jsx(Svg, {
+                  content: "<svg></svg>",
+                  style: { width: w, height: h, color: fgHex, opacity: op },
+                }),
+              ],
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const codeWithColors = emitSinglePageApp(evalDyn);
+    assertValidRustSyntax(codeWithColors);
+
+    // Helper emitted when dynamic color props are present
+    assert.match(codeWithColors, /fn __draki_parse_hex_color\(raw: &str\) -> Option<iced::Color>/);
+
+    // No invalid Iced methods emitted
+    assert.doesNotMatch(codeWithColors, /\.min_width\(/);
+    assert.doesNotMatch(codeWithColors, /\.min_height\(/);
+    // Exactly ONE `.opacity(` call across the entire file — exclusively on `Svg` (never Container/Button/Text)
+    const opacityCalls = codeWithColors.match(/\.opacity\(/g) ?? [];
+    assert.equal(opacityCalls.length, 1, `Expected .opacity() only on Svg, found ${opacityCalls.length}`);
+    assert.match(
+      codeWithColors,
+      /iced::widget::svg\([\s\S]*?\.opacity\(\(\(state\.op\) as f32\)\.clamp\(0\.0_f32, 1\.0_f32\)\)/,
+    );
+
+    // Container dynamic pre-evaluated Copy bindings + style closure + layout methods
+    assert.match(codeWithColors, /let __draki_dyn_bg: Option<iced::Color> =\s*__draki_parse_hex_color\(/);
+    assert.match(codeWithColors, /let __draki_dyn_color: Option<iced::Color> =\s*__draki_parse_hex_color\(/);
+    assert.match(codeWithColors, /let __draki_dyn_border_color: Option<iced::Color> =\s*__draki_parse_hex_color\(/);
+    assert.match(codeWithColors, /let __draki_dyn_border_width: f32 =\s*\(\(state\.bw\) as f32\)\.max\(0\.0_f32\);/);
+    assert.match(codeWithColors, /let __draki_dyn_radius: f32 =\s*\(\(state\.rad\) as f32\)\.max\(0\.0_f32\);/);
+    assert.match(codeWithColors, /let __draki_dyn_opacity: f32 =\s*\(\(state\.op\) as f32\)\.clamp\(0\.0_f32, 1\.0_f32\);/);
+    assert.match(codeWithColors, /\.width\(iced::Length::Fixed\(\(\(state\.w\) as f32\)\.max\(0\.0_f32\)\)\)/);
+    assert.match(codeWithColors, /\.height\(iced::Length::Fixed\(\(\(state\.h\) as f32\)\.max\(0\.0_f32\)\)\)/);
+    assert.match(codeWithColors, /\.padding\(\(\(state\.pad\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /\.spacing\(\(\(state\.gap\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /\.size\(\(\(state\.font_sz\) as f32\)\.max\(1\.0_f32\)\)/);
+    assert.match(codeWithColors, /scale_alpha\(__draki_dyn_opacity\)/);
+
+    // Anchor dynamic style emission per widget category (avoid matching across sibling widget constructors)
+    assert.match(codeWithColors, /iced::widget::text\("OpacityText"\)(?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?scale_alpha\(__draki_dyn_opacity\)/);
+    assert.match(codeWithColors, /iced::widget::button\([\s\S]{0,200}"DynButton"(?:(?!iced::widget::(?:text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?scale_alpha\(__draki_dyn_opacity\)/);
+    assert.match(codeWithColors, /iced::widget::text_input\((?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.size\(\(\(state\.font_sz\) as f32\)\.max\(1\.0_f32\)\)/);
+    assert.match(codeWithColors, /iced::widget::checkbox\((?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.spacing\(\(\(state\.gap\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /iced::widget::toggler\((?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.spacing\(\(\(state\.gap\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /iced::widget::radio\((?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.spacing\(\(\(state\.gap\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /iced::widget::pick_list\((?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.padding\(\(\(state\.pad\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /iced::widget::combo_box\((?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.padding\(\(\(state\.pad\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /iced::widget::slider\((?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.height\(\(\(state\.h\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /iced::widget::progress_bar\((?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.girth\(\(\(state\.h\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /iced::widget::tooltip\((?:(?!iced::widget::(?:Space|rich_text|svg|slider|progress_bar)\()[\s\S])*?\.padding\(\(\(state\.pad\) as f32\)\.max\(0\.0_f32\)\)/);
+    assert.match(codeWithColors, /iced::widget::Space::new\(\)(?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.width\(iced::Length::Fixed\(\(\(state\.w\) as f32\)\.max\(0\.0_f32\)\)\)/);
+    assert.match(codeWithColors, /iced::widget::rich_text(?:::<[^>]+>)?\((?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|svg)\()[\s\S])*?\.color_maybe\(__draki_parse_hex_color\(/);
+
+    // Standalone Text dynamic color uses .color_maybe(__draki_parse_hex_color(...))
+    assert.match(
+      codeWithColors,
+      /iced::widget::text\("HexText"\)(?:(?!iced::widget::(?:text|button|container|text_input|checkbox|toggler|radio|pick_list|combo_box|slider|progress_bar|tooltip|Space|rich_text|svg)\()[\s\S])*?\.color_maybe\(__draki_parse_hex_color\(/,
+    );
+
+    // 2. Page with ONLY numeric dynamic styles (no bg/color/border_color) omits __draki_parse_hex_color
+    const evalNumericOnly = runWithEvalContext({}, (ctx) => {
+      const [w] = useUiState(100, "w");
+      const root = validateAndLowerNode(
+        jsx(Container, {
+          style: { width: w },
+          children: jsx(Text, { children: "NoColors" }),
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+    const codeNoColors = emitSinglePageApp(evalNumericOnly);
+    assertValidRustSyntax(codeNoColors);
+    assert.doesNotMatch(codeNoColors, /__draki_parse_hex_color/);
   });
 });

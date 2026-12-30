@@ -1,4 +1,12 @@
-import { assertIdent } from "./emit/primitives.ts";
+import { toSnakeCase } from "@draki/core";
+import {
+  assertIdent,
+  emitStructInitExpr,
+  emitStructListInitExpr,
+  isDeclScopedByIndex,
+  isDeclScopedByKey,
+  structFieldRustType,
+} from "./emit/primitives.ts";
 import {
   AutoMessageCollector,
   escapeRustString,
@@ -25,17 +33,40 @@ export function emitAutoStateModule(
   const modIdent = assertIdent(moduleName, "state module");
   const stateIdent = assertIdent(stateType, "state struct");
   const messageIdent = assertIdent(messageType, "state message");
+  const structDefs: string[] = [];
+  const emittedStructNames = new Set<string>();
   const fields: string[] = [];
   const defaults: string[] = [];
   const debugFields: string[] = [];
+  const defaultHelperMethods: string[] = [];
 
   for (const decl of collector.decls) {
     const field = assertIdent(decl.id, "state field");
-    const isScoped = "scoped_by_index" in decl && decl.scoped_by_index === true;
+    const isIndexScoped = isDeclScopedByIndex(decl);
+    const isKeyScoped = isDeclScopedByKey(decl);
+    const scopedKeyType = isKeyScoped ? "String" : isIndexScoped ? "usize" : undefined;
+
+    if (decl.kind === "struct" || decl.kind === "struct_list") {
+      const structIdent = assertIdent(decl.struct_name, "struct");
+      if (!emittedStructNames.has(structIdent)) {
+        emittedStructNames.add(structIdent);
+        structDefs.push(
+          "    #[derive(Debug, Clone, PartialEq)]",
+          `    pub struct ${structIdent} {`,
+          ...decl.fields.map(
+            (f) =>
+              `        pub ${assertIdent(toSnakeCase(f.rust_name), "struct field")}: ${structFieldRustType(f.kind)},`,
+          ),
+          "    }",
+          "",
+        );
+      }
+    }
+
     switch (decl.kind) {
       case "bool":
-        if (isScoped) {
-          fields.push(`    pub ${field}: std::collections::HashMap<usize, bool>,`);
+        if (scopedKeyType) {
+          fields.push(`    pub ${field}: std::collections::HashMap<${scopedKeyType}, bool>,`);
           defaults.push(`            ${field}: std::collections::HashMap::new(),`);
         } else {
           fields.push(`    pub ${field}: bool,`);
@@ -44,8 +75,8 @@ export function emitAutoStateModule(
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "int":
-        if (isScoped) {
-          fields.push(`    pub ${field}: std::collections::HashMap<usize, i32>,`);
+        if (scopedKeyType) {
+          fields.push(`    pub ${field}: std::collections::HashMap<${scopedKeyType}, i32>,`);
           defaults.push(`            ${field}: std::collections::HashMap::new(),`);
         } else {
           fields.push(`    pub ${field}: i32,`);
@@ -54,8 +85,8 @@ export function emitAutoStateModule(
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "float":
-        if (isScoped) {
-          fields.push(`    pub ${field}: std::collections::HashMap<usize, f32>,`);
+        if (scopedKeyType) {
+          fields.push(`    pub ${field}: std::collections::HashMap<${scopedKeyType}, f32>,`);
           defaults.push(`            ${field}: std::collections::HashMap::new(),`);
         } else {
           fields.push(`    pub ${field}: f32,`);
@@ -64,8 +95,8 @@ export function emitAutoStateModule(
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "string":
-        if (isScoped) {
-          fields.push(`    pub ${field}: std::collections::HashMap<usize, String>,`);
+        if (scopedKeyType) {
+          fields.push(`    pub ${field}: std::collections::HashMap<${scopedKeyType}, String>,`);
           defaults.push(`            ${field}: std::collections::HashMap::new(),`);
         } else {
           fields.push(`    pub ${field}: String,`);
@@ -74,8 +105,10 @@ export function emitAutoStateModule(
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "string_list": {
-        if (isScoped) {
-          fields.push(`    pub ${field}: std::collections::HashMap<usize, Vec<String>>,`);
+        if (scopedKeyType) {
+          fields.push(
+            `    pub ${field}: std::collections::HashMap<${scopedKeyType}, Vec<String>>,`,
+          );
           defaults.push(`            ${field}: std::collections::HashMap::new(),`);
         } else {
           fields.push(`    pub ${field}: Vec<String>,`);
@@ -83,6 +116,48 @@ export function emitAutoStateModule(
             .map((s) => `${escapeRustString(s)}.to_string()`)
             .join(", ");
           defaults.push(`            ${field}: vec![${items}],`);
+        }
+        debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
+        break;
+      }
+      case "struct": {
+        const structIdent = assertIdent(decl.struct_name, "struct");
+        const initExpr = emitStructInitExpr(structIdent, decl.fields, decl.initial);
+        if (scopedKeyType) {
+          fields.push(
+            `    pub ${field}: std::collections::HashMap<${scopedKeyType}, ${structIdent}>,`,
+          );
+          defaults.push(`            ${field}: std::collections::HashMap::new(),`);
+          defaultHelperMethods.push(
+            `        pub fn __draki_default_${field}(&self) -> &'static ${structIdent} {`,
+            `            static DEFAULT: std::sync::LazyLock<${structIdent}> = std::sync::LazyLock::new(|| ${initExpr});`,
+            "            &DEFAULT",
+            "        }",
+          );
+        } else {
+          fields.push(`    pub ${field}: ${structIdent},`);
+          defaults.push(`            ${field}: ${initExpr},`);
+        }
+        debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
+        break;
+      }
+      case "struct_list": {
+        const structIdent = assertIdent(decl.struct_name, "struct");
+        const initListExpr = emitStructListInitExpr(structIdent, decl.fields, decl.initial);
+        if (scopedKeyType) {
+          fields.push(
+            `    pub ${field}: std::collections::HashMap<${scopedKeyType}, Vec<${structIdent}>>,`,
+          );
+          defaults.push(`            ${field}: std::collections::HashMap::new(),`);
+          defaultHelperMethods.push(
+            `        pub fn __draki_default_${field}(&self) -> &'static [${structIdent}] {`,
+            `            static DEFAULT: std::sync::LazyLock<Vec<${structIdent}>> = std::sync::LazyLock::new(|| ${initListExpr});`,
+            "            DEFAULT.as_slice()",
+            "        }",
+          );
+        } else {
+          fields.push(`    pub ${field}: Vec<${structIdent}>,`);
+          defaults.push(`            ${field}: ${initListExpr},`);
         }
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
@@ -234,8 +309,10 @@ export function emitAutoStateModule(
     );
   }
 
+  const allImplMethods = [...defaultHelperMethods, ...implMethods];
+
   const canDeriveDefault = collector.decls.every((decl) => {
-    if ("scoped_by_index" in decl && decl.scoped_by_index) return true;
+    if (isDeclScopedByIndex(decl) || isDeclScopedByKey(decl)) return true;
     switch (decl.kind) {
       case "bool":
         return decl.initial === false;
@@ -254,6 +331,7 @@ export function emitAutoStateModule(
   const modLines = [
     "#[allow(dead_code)]",
     `pub mod ${modIdent} {`,
+    ...structDefs,
     ...(canDeriveDefault ? ["    #[derive(Default)]"] : []),
     `    pub struct ${stateIdent} {`,
     ...fields.map((f) => `    ${f}`),
@@ -278,8 +356,9 @@ export function emitAutoStateModule(
           "        }",
           "    }",
         ]),
-    ...(hasMsg
-      ? ["", ...msgEnumLines, "", `    impl ${stateIdent} {`, ...implMethods, "    }"]
+    ...(hasMsg ? ["", ...msgEnumLines] : []),
+    ...(allImplMethods.length > 0
+      ? ["", `    impl ${stateIdent} {`, ...allImplMethods, "    }"]
       : []),
     "}",
   ];

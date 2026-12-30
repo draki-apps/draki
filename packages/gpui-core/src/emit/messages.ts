@@ -9,13 +9,17 @@ import {
 } from "@draki/core";
 import { STRING_RETURN_OPS } from "../ops_emit.ts";
 import { isLoopItemOwned, type EmitViewContext } from "./context.ts";
-import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
+import {
+  emitIrBoolExpr,
+  emitIrExpr,
+  emitStatePathExpr,
+  resolveUiStateField,
+} from "./expr.ts";
 import {
   assertIdent,
   escapeRustString,
   formatFloat,
   loopItemExpr,
-  statePathExpr,
 } from "./primitives.ts";
 
 function captureTooltipValue(
@@ -94,7 +98,7 @@ export function emitOwnedTextChildren(
     const only = children[0]!;
     if (only.kind === "text") return escapeRustString(only.value);
     if (only.kind === "state") {
-      return `${statePathExpr(only.path, ctx, only.source, only.index_var)}.to_string()`;
+      return `${emitStatePathExpr(only.path, ctx, only.source, only.index_var, only.key_expr)}.to_string()`;
     }
     if (only.kind === "loop_item") {
       return `${loopItemExpr(only.var_name, only.path)}.to_string()`;
@@ -135,7 +139,7 @@ export function emitOwnedTextChildren(
       fmtStr += child.value.replace(/\{/g, "{{").replace(/\}/g, "}}");
     } else if (child.kind === "state") {
       fmtStr += "{}";
-      args.push(statePathExpr(child.path, ctx, child.source, child.index_var));
+      args.push(emitStatePathExpr(child.path, ctx, child.source, child.index_var, child.key_expr));
     } else if (child.kind === "loop_item") {
       fmtStr += "{}";
       args.push(loopItemExpr(child.var_name, child.path));
@@ -181,6 +185,7 @@ export function emitBoolExpr(
         path: val.path,
         ...(val.source ? { source: val.source } : {}),
         ...(val.index_var ? { index_var: val.index_var } : {}),
+        ...(val.key_expr ? { key_expr: val.key_expr } : {}),
       },
       ctx,
     );
@@ -244,13 +249,10 @@ export function emitAsStrExpr(
   }
   if (val.kind === "string") return escapeRustString(val.value);
   if (val.kind === "state") {
-    const code = statePathExpr(val.path, ctx, val.source, val.index_var);
-    const decl =
-      val.source !== "data" && val.path.length === 1 && ctx.autoMessages
-        ? ctx.autoMessages.decls.find((d) => d.id === val.path[0])
-        : undefined;
-    if (decl?.kind === "text_editor") return `${code}.text()`;
-    if (decl && "scoped_by_index" in decl && decl.scoped_by_index && decl.kind === "string") {
+    const code = emitStatePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr);
+    const info = resolveUiStateField(val.path, ctx, val.source, val.index_var, val.key_expr);
+    if (info?.fieldKind === "text_editor") return `${code}.text()`;
+    if (info?.isScoped && info.fieldKind === "string") {
       return code;
     }
     return `AsRef::<str>::as_ref(&${code})`;
@@ -303,7 +305,7 @@ export function emitFloatValueExpr(
   }
   if (val.kind === "number") return formatFloat(val.value);
   if (val.kind === "state") {
-    return `(${statePathExpr(val.path, ctx, val.source, val.index_var)}) as f32`;
+    return `(${emitStatePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}) as f32`;
   }
   if (val.kind === "loop_item") {
     const code = loopItemExpr(val.var_name, val.path);

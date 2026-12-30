@@ -270,6 +270,9 @@ function createElementInternal(
     const spec = type[DRAKI_PRIMITIVE_SYMBOL];
     if (spec) {
       const { children, ...restProps } = safeProps;
+      if (_key !== undefined && spec.tag === "For" && !("key" in restProps)) {
+        restProps.key = _key;
+      }
       const debug = buildDebugMeta(devSource);
       return {
         [DRAKI_HNODE_SYMBOL]: true,

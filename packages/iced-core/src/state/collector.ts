@@ -2,15 +2,22 @@ import {
   StaticEvalError,
   toPascalCase,
   type EffectArgExpr,
+  type IrExpr,
   type LocalStateDecl,
   type LocalStateOp,
   type LocalWidgetActionBinding,
 } from "@draki/core";
-import { assertIdent } from "../emit/primitives.ts";
+import {
+  assertIdent,
+  isDeclScopedByIndex,
+  isDeclScopedByKey,
+  structFieldRustType,
+} from "../emit/primitives.ts";
 import {
   emitSingleLocalOp,
   escapeRustString,
   formatFloat,
+  isStaticStructFieldExpr,
   preferredActionVariantName,
   sanitizeVariantSeed,
 } from "./ops_emit.ts";
@@ -24,13 +31,27 @@ function formatSetterTemplate(template: string, varName = "v"): string {
     .join(`{${varName}}`);
 }
 
+export type RuntimePayloadKind = "bool" | "int" | "float" | "string" | "string_list" | "usize";
+
+export interface RuntimeExprPayload {
+  kind: RuntimePayloadKind;
+  expr: IrExpr;
+}
+
 export interface LocalActionRuntimeSpec {
   indexVars: string[];
-  setExprOps: Array<Extract<LocalStateOp, { op: "set_expr" }>>;
+  keyExprs: IrExpr[];
+  exprPayloads: RuntimeExprPayload[];
+}
+
+function runtimePayloadRustType(kind: RuntimePayloadKind): string {
+  if (kind === "usize") return "usize";
+  return structFieldRustType(kind);
 }
 
 export function collectLocalActionRuntimeSpec(
   ops: readonly LocalStateOp[],
+  getDecl: (field: string) => LocalStateDecl,
 ): LocalActionRuntimeSpec {
   const indexVars: string[] = [];
   const seenIdx = new Set<string>();
@@ -42,50 +63,160 @@ export function collectLocalActionRuntimeSpec(
       indexVars.push(name);
     }
   };
-  const setExprOps: Array<Extract<LocalStateOp, { op: "set_expr" }>> = [];
+  const keyExprs: IrExpr[] = [];
+  const seenKey = new Set<string>();
+  const addKey = (keyExpr: IrExpr | undefined, decl?: LocalStateDecl) => {
+    if (!keyExpr) return;
+    if (decl && !isDeclScopedByKey(decl)) return;
+    const k = JSON.stringify(keyExpr);
+    if (!seenKey.has(k)) {
+      seenKey.add(k);
+      keyExprs.push(keyExpr);
+    }
+  };
+  const exprPayloads: RuntimeExprPayload[] = [];
 
   for (const op of ops) {
     if (op.op === "remove_at") {
+      const decl = getDecl(op.field);
       addIdx(op.scope_index_var);
       addIdx(op.index_var);
+      addKey(op.key_expr, decl);
+      if (op.index_expr !== undefined && op.index_expr.kind !== "literal_number") {
+        exprPayloads.push({ kind: "usize", expr: op.index_expr });
+      }
     } else if (op.op === "push_from") {
+      const destDecl = getDecl(op.field);
+      const srcDecl = getDecl(op.source_field);
       addIdx(op.index_var);
       addIdx(op.source_index_var);
+      addKey(op.key_expr, destDecl);
+      addKey(op.source_key_expr, srcDecl);
     } else if (op.op === "set_expr") {
+      const decl = getDecl(op.field);
       addIdx(op.index_var);
-      setExprOps.push(op);
+      addKey(op.key_expr, decl);
+      if (
+        decl.kind === "bool" ||
+        decl.kind === "int" ||
+        decl.kind === "float" ||
+        decl.kind === "string"
+      ) {
+        exprPayloads.push({ kind: decl.kind, expr: op.expr });
+      } else {
+        throw new StaticEvalError(
+          `Dynamic setter on state field "${decl.id}" (${decl.kind}) is not supported.`,
+        );
+      }
+    } else if (op.op === "set_struct_field") {
+      const decl = getDecl(op.field);
+      addIdx(op.index_var);
+      addKey(op.key_expr, decl);
+      if (!isStaticStructFieldExpr(op.value, op.value_kind)) {
+        exprPayloads.push({ kind: op.value_kind, expr: op.value });
+      }
+    } else if (op.op === "push_struct") {
+      const decl = getDecl(op.field);
+      addIdx(op.index_var);
+      addKey(op.key_expr, decl);
+      if (decl.kind !== "struct_list") {
+        throw new StaticEvalError(
+          `push_struct requires a struct_list state field, got "${decl.kind}".`,
+        );
+      }
+      for (const f of decl.fields) {
+        const valExpr =
+          Object.prototype.hasOwnProperty.call(op.fields, f.rust_name)
+            ? op.fields[f.rust_name]
+            : op.fields[f.name];
+        if (!valExpr) {
+          throw new StaticEvalError(
+            `push_struct on "${decl.id}" is missing field "${f.rust_name}".`,
+          );
+        }
+        if (!isStaticStructFieldExpr(valExpr, f.kind)) {
+          exprPayloads.push({ kind: f.kind, expr: valExpr });
+        }
+      }
+    } else if (op.op === "update_struct_at") {
+      const decl = getDecl(op.field);
+      addIdx(op.index_var);
+      addKey(op.key_expr, decl);
+      if (decl.kind !== "struct_list") {
+        throw new StaticEvalError(
+          `update_struct_at requires a struct_list state field, got "${decl.kind}".`,
+        );
+      }
+      if (op.index.kind !== "literal_number") {
+        exprPayloads.push({ kind: "usize", expr: op.index });
+      }
+      for (const f of decl.fields) {
+        const valExpr =
+          Object.prototype.hasOwnProperty.call(op.fields, f.rust_name)
+            ? op.fields[f.rust_name]
+            : op.fields[f.name];
+        if (!valExpr) continue;
+        if (!isStaticStructFieldExpr(valExpr, f.kind)) {
+          exprPayloads.push({ kind: f.kind, expr: valExpr });
+        }
+      }
+    } else if (op.op === "toggle_struct_at") {
+      const decl = getDecl(op.field);
+      addIdx(op.index_var);
+      addKey(op.key_expr, decl);
+      if (op.index.kind !== "literal_number") {
+        exprPayloads.push({ kind: "usize", expr: op.index });
+      }
     } else if (op.op === "clipboard_write") {
-      if (op.value.kind === "state") addIdx(op.value.index_var);
+      if (op.value.kind === "state") {
+        const decl = getDecl(op.value.field);
+        addIdx(op.value.index_var);
+        addKey(op.value.key_expr, decl);
+      }
     } else if (op.op === "plugin_effect") {
       for (const arg of op.args) {
-        if (arg.kind === "state") addIdx(arg.index_var);
+        if (arg.kind === "state") {
+          const decl = getDecl(arg.field);
+          addIdx(arg.index_var);
+          addKey(arg.key_expr, decl);
+        }
       }
-    } else if ("index_var" in op) {
-      addIdx(op.index_var);
+    } else {
+      const decl = "field" in op ? getDecl(op.field) : undefined;
+      if ("index_var" in op) addIdx(op.index_var);
+      if ("key_expr" in op) addKey(op.key_expr, decl);
     }
   }
 
-  return { indexVars, setExprOps };
+  return { indexVars, keyExprs, exprPayloads };
 }
 
 function normalizeOpForDedup(
   op: LocalStateOp,
+  getDecl: (field: string) => LocalStateDecl,
   idxSlot: ReadonlyMap<string, string>,
-  nextSetExprSlot: () => string,
+  keySlot: ReadonlyMap<string, string>,
+  nextExprSlot: () => string,
 ): unknown {
   const normIdx = (v?: string) => (v !== undefined ? (idxSlot.get(v) ?? v) : undefined);
-  const normEffectArg = (a: EffectArgExpr): unknown =>
-    a.kind === "state" && a.index_var !== undefined
-      ? { ...a, index_var: normIdx(a.index_var) }
-      : a;
+  const normKey = (k?: IrExpr) => (k !== undefined ? (keySlot.get(JSON.stringify(k)) ?? k) : undefined);
+  const normEffectArg = (a: EffectArgExpr): unknown => {
+    if (a.kind !== "state") return a;
+    return {
+      ...a,
+      ...(a.index_var !== undefined ? { index_var: normIdx(a.index_var) } : {}),
+      ...(a.key_expr !== undefined ? { key_expr: normKey(a.key_expr) } : {}),
+    };
+  };
   switch (op.op) {
     case "set_expr":
       return {
         op: "set_expr",
         field: op.field,
         value_kind: op.value_kind,
-        expr: nextSetExprSlot(),
+        expr: nextExprSlot(),
         ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
+        ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
       };
     case "remove_at":
       return {
@@ -93,6 +224,13 @@ function normalizeOpForDedup(
         ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
         ...(op.scope_index_var !== undefined
           ? { scope_index_var: normIdx(op.scope_index_var) }
+          : {}),
+        ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
+        ...(op.index_expr !== undefined
+          ? {
+              index_expr:
+                op.index_expr.kind === "literal_number" ? op.index_expr : nextExprSlot(),
+            }
           : {}),
       };
     case "push_from":
@@ -102,15 +240,91 @@ function normalizeOpForDedup(
         ...(op.source_index_var !== undefined
           ? { source_index_var: normIdx(op.source_index_var) }
           : {}),
+        ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
+        ...(op.source_key_expr !== undefined
+          ? { source_key_expr: normKey(op.source_key_expr) }
+          : {}),
+      };
+    case "set_struct_field":
+      return {
+        op: "set_struct_field",
+        field: op.field,
+        struct_field: op.struct_field,
+        value_kind: op.value_kind,
+        value: isStaticStructFieldExpr(op.value, op.value_kind) ? op.value : nextExprSlot(),
+        ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
+        ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
+      };
+    case "push_struct": {
+      const decl = getDecl(op.field);
+      const normFields: Record<string, unknown> = {};
+      if (decl.kind === "struct_list") {
+        for (const f of decl.fields) {
+          const valExpr =
+            Object.prototype.hasOwnProperty.call(op.fields, f.rust_name)
+              ? op.fields[f.rust_name]!
+              : op.fields[f.name]!;
+          normFields[f.rust_name] = isStaticStructFieldExpr(valExpr, f.kind)
+            ? valExpr
+            : nextExprSlot();
+        }
+      }
+      return {
+        op: "push_struct",
+        field: op.field,
+        fields: normFields,
+        ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
+        ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
+      };
+    }
+    case "update_struct_at": {
+      const decl = getDecl(op.field);
+      const normIndex = op.index.kind === "literal_number" ? op.index : nextExprSlot();
+      const normFields: Record<string, unknown> = {};
+      if (decl.kind === "struct_list") {
+        for (const f of decl.fields) {
+          const valExpr =
+            Object.prototype.hasOwnProperty.call(op.fields, f.rust_name)
+              ? op.fields[f.rust_name]
+              : op.fields[f.name];
+          if (!valExpr) continue;
+          normFields[f.rust_name] = isStaticStructFieldExpr(valExpr, f.kind)
+            ? valExpr
+            : nextExprSlot();
+        }
+      }
+      return {
+        op: "update_struct_at",
+        field: op.field,
+        index: normIndex,
+        fields: normFields,
+        ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
+        ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
+      };
+    }
+    case "toggle_struct_at":
+      return {
+        op: "toggle_struct_at",
+        field: op.field,
+        index: op.index.kind === "literal_number" ? op.index : nextExprSlot(),
+        struct_field: op.struct_field,
+        ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
+        ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
       };
     case "clipboard_write":
       return { ...op, value: normEffectArg(op.value) };
     case "plugin_effect":
       return { ...op, args: op.args.map(normEffectArg) };
     default:
-      return "index_var" in op && op.index_var !== undefined
-        ? { ...op, index_var: normIdx(op.index_var) }
-        : op;
+      return {
+        ...op,
+        ...("index_var" in op && op.index_var !== undefined
+          ? { index_var: normIdx(op.index_var) }
+          : {}),
+        ...("key_expr" in op && op.key_expr !== undefined
+          ? { key_expr: normKey(op.key_expr) }
+          : {}),
+      };
   }
 }
 
@@ -186,6 +400,7 @@ export class AutoMessageCollector {
   private emitEffectArgExpr(
     arg: EffectArgExpr,
     idxParamMap?: ReadonlyMap<string, string>,
+    keyParamMap?: ReadonlyMap<string, string>,
   ): string {
     switch (arg.kind) {
       case "string":
@@ -197,34 +412,42 @@ export class AutoMessageCollector {
       case "state": {
         const field = assertIdent(arg.field, "state field");
         const decl = this.getDecl(field);
-        const isScoped =
-          arg.index_var !== undefined &&
-          "scoped_by_index" in decl &&
-          decl.scoped_by_index === true;
-        if (isScoped) {
-          const idxParam = idxParamMap?.get(arg.index_var!);
+        let keyRef: string | undefined;
+        if (arg.key_expr !== undefined && isDeclScopedByKey(decl)) {
+          const kp = keyParamMap?.get(JSON.stringify(arg.key_expr));
+          if (!kp) {
+            throw new StaticEvalError(
+              `Missing key parameter for keyed scoped state "${field}" in effect argument.`,
+            );
+          }
+          keyRef = `&${kp}`;
+        } else if (arg.index_var !== undefined && isDeclScopedByIndex(decl)) {
+          const idxParam = idxParamMap?.get(arg.index_var);
           if (!idxParam) {
             throw new StaticEvalError(
               `Missing index parameter for scoped state "${field}" in effect argument.`,
             );
           }
+          keyRef = `&${idxParam}`;
+        }
+        if (keyRef) {
           if (decl.kind === "string") {
-            return `self.${field}.get(&${idxParam}).cloned().unwrap_or_else(|| ${escapeRustString(decl.initial)}.to_string())`;
+            return `self.${field}.get(${keyRef}).cloned().unwrap_or_else(|| ${escapeRustString(decl.initial)}.to_string())`;
           }
           if (decl.kind === "string_list") {
             const items = decl.initial
               .map((s) => `${escapeRustString(s)}.to_string()`)
               .join(", ");
-            return `self.${field}.get(&${idxParam}).cloned().unwrap_or_else(|| vec![${items}])`;
+            return `self.${field}.get(${keyRef}).cloned().unwrap_or_else(|| vec![${items}])`;
           }
           if (decl.kind === "bool") {
-            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${decl.initial})`;
+            return `self.${field}.get(${keyRef}).copied().unwrap_or(${decl.initial})`;
           }
           if (decl.kind === "int") {
-            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${Math.round(decl.initial)}_i32)`;
+            return `self.${field}.get(${keyRef}).copied().unwrap_or(${Math.round(decl.initial)}_i32)`;
           }
           if (decl.kind === "float") {
-            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${formatFloat(decl.initial)})`;
+            return `self.${field}.get(${keyRef}).copied().unwrap_or(${formatFloat(decl.initial)})`;
           }
         }
         if (decl.kind === "string" || decl.kind === "string_list") {
@@ -247,6 +470,7 @@ export class AutoMessageCollector {
   private emitEffectArgAsString(
     arg: EffectArgExpr,
     idxParamMap?: ReadonlyMap<string, string>,
+    keyParamMap?: ReadonlyMap<string, string>,
   ): string {
     switch (arg.kind) {
       case "string":
@@ -258,31 +482,39 @@ export class AutoMessageCollector {
       case "state": {
         const field = assertIdent(arg.field, "state field");
         const decl = this.getDecl(field);
-        const isScoped =
-          arg.index_var !== undefined &&
-          "scoped_by_index" in decl &&
-          decl.scoped_by_index === true;
-        if (isScoped) {
-          const idxParam = idxParamMap?.get(arg.index_var!);
+        let keyRef: string | undefined;
+        if (arg.key_expr !== undefined && isDeclScopedByKey(decl)) {
+          const kp = keyParamMap?.get(JSON.stringify(arg.key_expr));
+          if (!kp) {
+            throw new StaticEvalError(
+              `Missing key parameter for keyed scoped state "${field}" in effect argument.`,
+            );
+          }
+          keyRef = `&${kp}`;
+        } else if (arg.index_var !== undefined && isDeclScopedByIndex(decl)) {
+          const idxParam = idxParamMap?.get(arg.index_var);
           if (!idxParam) {
             throw new StaticEvalError(
               `Missing index parameter for scoped state "${field}" in effect argument.`,
             );
           }
+          keyRef = `&${idxParam}`;
+        }
+        if (keyRef) {
           if (decl.kind === "string") {
-            return `self.${field}.get(&${idxParam}).cloned().unwrap_or_else(|| ${escapeRustString(decl.initial)}.to_string())`;
+            return `self.${field}.get(${keyRef}).cloned().unwrap_or_else(|| ${escapeRustString(decl.initial)}.to_string())`;
           }
           if (decl.kind === "string_list") {
-            return `self.${field}.get(&${idxParam}).map(|v| v.join(",")).unwrap_or_else(|| ${escapeRustString(decl.initial.join(","))}.to_string())`;
+            return `self.${field}.get(${keyRef}).map(|v| v.join(",")).unwrap_or_else(|| ${escapeRustString(decl.initial.join(","))}.to_string())`;
           }
           if (decl.kind === "bool") {
-            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${decl.initial}).to_string()`;
+            return `self.${field}.get(${keyRef}).copied().unwrap_or(${decl.initial}).to_string()`;
           }
           if (decl.kind === "int") {
-            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${Math.round(decl.initial)}_i32).to_string()`;
+            return `self.${field}.get(${keyRef}).copied().unwrap_or(${Math.round(decl.initial)}_i32).to_string()`;
           }
           if (decl.kind === "float") {
-            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${formatFloat(decl.initial)}).to_string()`;
+            return `self.${field}.get(${keyRef}).copied().unwrap_or(${formatFloat(decl.initial)}).to_string()`;
           }
         }
         switch (decl.kind) {
@@ -296,6 +528,8 @@ export class AutoMessageCollector {
           case "int":
           case "float":
             return `self.${field}.to_string()`;
+          case "struct":
+          case "struct_list":
           case "markdown_items":
           case "qr_data":
           case "combo_box":
@@ -369,17 +603,28 @@ export class AutoMessageCollector {
   }
 
   public registerAction(ops: readonly LocalStateOp[]): string {
-    const spec = collectLocalActionRuntimeSpec(ops);
-    const totalPayloads = spec.indexVars.length + spec.setExprOps.length;
+    const getDecl = (f: string) => this.getDecl(f);
+    const spec = collectLocalActionRuntimeSpec(ops, getDecl);
+    const totalPayloads =
+      spec.indexVars.length + spec.keyExprs.length + spec.exprPayloads.length;
     const idxSlot = new Map<string, string>();
     const idxParamMap = new Map<string, string>();
     spec.indexVars.forEach((varName, i) => {
       idxSlot.set(varName, `$idx${i}`);
       idxParamMap.set(varName, totalPayloads === 1 ? "v" : `v${i}`);
     });
-    let dedupSetExprIdx = 0;
+    const keySlot = new Map<string, string>();
+    const keyParamMap = new Map<string, string>();
+    spec.keyExprs.forEach((keyExpr, i) => {
+      const serialized = JSON.stringify(keyExpr);
+      const slotIndex = spec.indexVars.length + i;
+      keySlot.set(serialized, `$key${i}`);
+      keyParamMap.set(serialized, totalPayloads === 1 ? "v" : `v${slotIndex}`);
+    });
+
+    let dedupExprIdx = 0;
     const normalizedOps = ops.map((op) =>
-      normalizeOpForDedup(op, idxSlot, () => `$arg${dedupSetExprIdx++}`),
+      normalizeOpForDedup(op, getDecl, idxSlot, keySlot, () => `$arg${dedupExprIdx++}`),
     );
     const key = `action:${JSON.stringify(normalizedOps)}`;
     const existing = this.dedupKeyToVariant.get(key);
@@ -389,28 +634,47 @@ export class AutoMessageCollector {
     for (let i = 0; i < spec.indexVars.length; i++) {
       payloadTypes.push("usize");
     }
-    for (const setOp of spec.setExprOps) {
-      const decl = this.getDecl(setOp.field);
-      if (decl.kind === "bool") payloadTypes.push("bool");
-      else if (decl.kind === "int") payloadTypes.push("i32");
-      else if (decl.kind === "float") payloadTypes.push("f32");
-      else if (decl.kind === "string") payloadTypes.push("String");
-      else {
-        throw new StaticEvalError(
-          `Dynamic setter on state field "${decl.id}" (${decl.kind}) is not supported.`,
-        );
+    for (let i = 0; i < spec.keyExprs.length; i++) {
+      payloadTypes.push("String");
+    }
+    for (const ep of spec.exprPayloads) {
+      payloadTypes.push(runtimePayloadRustType(ep.kind));
+    }
+
+    // Count how many ops reference each serialized key_expr so single-op uses can move
+    // without cloning while multi-op batches clone safely.
+    const keyOpUseCount = new Map<string, number>();
+    for (const op of ops) {
+      const opKeys = new Set<string>();
+      const addOpKey = (ke?: IrExpr) => {
+        if (ke) opKeys.add(JSON.stringify(ke));
+      };
+      if ("key_expr" in op) addOpKey(op.key_expr);
+      if (op.op === "push_from") addOpKey(op.source_key_expr);
+      if (op.op === "clipboard_write" && op.value.kind === "state") addOpKey(op.value.key_expr);
+      if (op.op === "plugin_effect") {
+        for (const arg of op.args) {
+          if (arg.kind === "state") addOpKey(arg.key_expr);
+        }
+      }
+      for (const k of opKeys) {
+        if (keyParamMap.has(k)) {
+          keyOpUseCount.set(k, (keyOpUseCount.get(k) ?? 0) + 1);
+        }
       }
     }
 
-    let nextSetExprOffset = 0;
+    let nextExprOffset = 0;
     const preferred = preferredActionVariantName(ops, this.variants.length);
     const variantName = this.allocateVariantName(preferred);
     const bodyLines: string[] = [];
     const taskExprs: string[] = [];
     const cb = {
-      getDecl: (f: string) => this.getDecl(f),
-      emitEffectArgExpr: (a: EffectArgExpr) => this.emitEffectArgExpr(a, idxParamMap),
-      emitEffectArgAsString: (a: EffectArgExpr) => this.emitEffectArgAsString(a, idxParamMap),
+      getDecl,
+      emitEffectArgExpr: (a: EffectArgExpr) =>
+        this.emitEffectArgExpr(a, idxParamMap, keyParamMap),
+      emitEffectArgAsString: (a: EffectArgExpr) =>
+        this.emitEffectArgAsString(a, idxParamMap, keyParamMap),
       ensureClipboardReadVariant: (f: string) => this.ensureClipboardReadVariant(f),
       ensurePluginResultVariant: (f: string) => this.ensurePluginResultVariant(f),
       ensurePluginDispatchVariant: () => this.ensurePluginDispatchVariant(),
@@ -421,8 +685,24 @@ export class AutoMessageCollector {
         }
         return param;
       },
-      nextSetExprParam: () => {
-        const slot = spec.indexVars.length + nextSetExprOffset++;
+      resolveKeyParamOwned: (keyExpr: IrExpr) => {
+        const k = JSON.stringify(keyExpr);
+        const param = keyParamMap.get(k);
+        if (!param) {
+          throw new StaticEvalError(`Unresolved keyed scope parameter.`);
+        }
+        return (keyOpUseCount.get(k) ?? 0) > 1 ? `${param}.clone()` : param;
+      },
+      resolveKeyParamRef: (keyExpr: IrExpr) => {
+        const k = JSON.stringify(keyExpr);
+        const param = keyParamMap.get(k);
+        if (!param) {
+          throw new StaticEvalError(`Unresolved keyed scope parameter.`);
+        }
+        return `&${param}`;
+      },
+      nextExprParam: () => {
+        const slot = spec.indexVars.length + spec.keyExprs.length + nextExprOffset++;
         return totalPayloads === 1 ? "v" : `v${slot}`;
       },
       messageType: this.messageType,
@@ -452,14 +732,24 @@ export class AutoMessageCollector {
   public registerSetter(
     field: string,
     formatTemplate?: string,
-    scoped = false,
+    scoped: boolean | "index" | "key" = false,
   ): string {
     const fieldIdent = assertIdent(field, "state field");
     const decl = this.getDecl(fieldIdent);
-    const isScoped =
-      scoped || ("scoped_by_index" in decl && decl.scoped_by_index === true);
+    const scopeMode: "none" | "index" | "key" =
+      scoped === "key"
+        ? "key"
+        : scoped === true || scoped === "index"
+          ? "index"
+          : isDeclScopedByKey(decl)
+            ? "key"
+            : isDeclScopedByIndex(decl)
+              ? "index"
+              : "none";
+    const isScoped = scopeMode !== "none";
     const hasTemplate = formatTemplate !== undefined;
-    const scopeTag = isScoped ? ":scoped" : "";
+    const scopeTag =
+      scopeMode === "key" ? ":scoped_key" : scopeMode === "index" ? ":scoped" : "";
     const key = hasTemplate
       ? `setter:${fieldIdent}${scopeTag}:fmt:${formatTemplate}`
       : `setter:${fieldIdent}${scopeTag}:raw`;
@@ -518,9 +808,10 @@ export class AutoMessageCollector {
     const variantName = this.allocateVariantName(
       hasTemplate ? `Format_${fieldIdent}` : `Set_${fieldIdent}`,
     );
+    const keyType = scopeMode === "key" ? "String" : "usize";
     this.variants.push({
       variantName,
-      ...(isScoped ? { payloadTypes: ["usize", valueType] } : { payloadType: valueType }),
+      ...(isScoped ? { payloadTypes: [keyType, valueType] } : { payloadType: valueType }),
       bodyLines,
       taskExprs: [],
     });

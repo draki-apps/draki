@@ -317,3 +317,97 @@ fn gpui_scroll_handle_sanitization_and_empty_or_degenerate_inputs() {
         Some(ElementId::from("e-tbl"))
     );
 }
+
+#[test]
+fn gpui_adapters_honor_variable_height_measured_sizes_for_lists_grids_and_tables() {
+    let items: Vec<usize> = (0..100).collect();
+
+    // Single-lane virtual_list with variable heights: 0=120, 1=80, 2=200, rest=40.
+    // At offset 0, viewport [0, 300) fits only [0, 1, 2] (not 0..8).
+    let list_handle = ScrollHandle::new();
+    let var_cfg = VirtualWindowConfig::new(items.len(), 40.0)
+        .with_viewport_size(300.0)
+        .with_overscan(0)
+        .with_measured_size(0, 120.0)
+        .with_measured_size(1, 80.0)
+        .with_measured_size(2, 200.0);
+
+    let mut top_rendered = Vec::new();
+    let _top_el = virtual_list("var-list", &list_handle, &items, var_cfg.clone(), |item, idx| {
+        assert_eq!(*item, idx);
+        top_rendered.push(idx);
+        let h = var_cfg.measured_sizes.get(&idx).copied().unwrap_or(40.0);
+        div().h(px(h)).into_any_element()
+    });
+    assert_eq!(top_rendered, vec![0, 1, 2]);
+
+    // Live scroll offset 200px covers [200, 500) -> items [2, 3, 4, 5].
+    set_scroll_handle_offset(&list_handle, 200.0, false);
+    let mut mid_rendered = Vec::new();
+    let _mid_el = virtual_list("var-list", &list_handle, &items, var_cfg.clone(), |item, idx| {
+        assert_eq!(*item, idx);
+        mid_rendered.push(idx);
+        div().into_any_element()
+    });
+    assert_eq!(mid_rendered, vec![2, 3, 4, 5]);
+
+    // Horizontal variable-width virtual_list honors measured_sizes and horizontal ScrollHandle offset.
+    let h_handle = ScrollHandle::new();
+    set_scroll_handle_offset(&h_handle, 200.0, true);
+    let mut h_rendered = Vec::new();
+    let _h_el = virtual_list(
+        "var-h-list",
+        &h_handle,
+        &items,
+        var_cfg.clone().with_horizontal(true),
+        |item, idx| {
+            assert_eq!(*item, idx);
+            h_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(h_rendered, vec![2, 3, 4, 5]);
+
+    // Multi-lane masonry virtual_grid: 6 items, 2 lanes, gap 10, estimate 50, {0: 140, 1: 40}.
+    // At offset 150, viewport [150, 210), overscan 0: lane 0 -> [4], lane 1 -> [3, 5].
+    let masonry_items: Vec<usize> = (0..6).collect();
+    let grid_handle = ScrollHandle::new();
+    set_scroll_handle_offset(&grid_handle, 150.0, false);
+    let mut grid_rendered = Vec::new();
+    let _grid_el = virtual_grid(
+        "var-grid",
+        &grid_handle,
+        &masonry_items,
+        VirtualWindowConfig::new(masonry_items.len(), 50.0)
+            .with_lanes(2)
+            .with_gap(10.0)
+            .with_viewport_size(60.0)
+            .with_overscan(0)
+            .with_measured_size(0, 140.0)
+            .with_measured_size(1, 40.0),
+        |item, idx| {
+            assert_eq!(*item, idx);
+            grid_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(grid_rendered, vec![4, 3, 5]);
+
+    // virtual_table also honors measured_sizes.
+    let table_handle = ScrollHandle::new();
+    set_scroll_handle_offset(&table_handle, 200.0, false);
+    let mut table_rendered = Vec::new();
+    let _tbl_el = virtual_table(
+        "var-table",
+        &table_handle,
+        Some(div().child("Header").into_any_element()),
+        &items,
+        var_cfg,
+        |item, idx| {
+            assert_eq!(*item, idx);
+            table_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(table_rendered, vec![2, 3, 4, 5]);
+}

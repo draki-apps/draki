@@ -41,11 +41,12 @@ pub use markdown::parse_markdown;
 #[cfg(feature = "motion")]
 pub use motion::{WebMotionManager, WebMotionSpec, pose_to_web_style};
 pub use node::{
-    WebHandlers, WebKeyEvent, WebNode, WebNodeKind, WebPointerEvent, WebTextSpan, button, checkbox,
-    column, combo_box, container, divider, empty, fragment, grid, image, input, link, lottie,
-    markdown, mouse_area, opaque, pane_grid, password_input, progress, qr_code, qr_code_with_size,
-    radio, rich_text, row, scroll_area, select, slider, spacer, stack, svg, switch, table, text,
-    text_editor, tooltip, web_anchor, web_canvas, web_html, web_portal,
+    WebHandlers, WebKeyEvent, WebNode, WebNodeKind, WebPointerEvent, WebResizeHandler,
+    WebTextSpan, button, checkbox, column, combo_box, container, divider, empty, fragment, grid,
+    image, input, link, lottie, markdown, mouse_area, opaque, pane_grid, password_input, progress,
+    qr_code, qr_code_with_size, radio, rich_text, row, scroll_area, select, slider, spacer, stack,
+    svg, switch, table, text, text_editor, tooltip, tooltip_node, web_anchor, web_canvas,
+    web_html, web_portal,
 };
 #[cfg(feature = "chart")]
 pub use node::chart;
@@ -65,6 +66,6 @@ pub use style::{
     WebStyle, WebTextAlign,
 };
 pub use vdom::{
-    DomPatch, VElement, VHandlerFlags, VNamespace, VNode, diff_vdom, flatten_vnodes,
-    serialize_vnodes_to_html,
+    DomPatch, HydrateMatch, SsrDomSummary, VElement, VHandlerFlags, VNamespace, VNode,
+    classify_ssr_node_match, diff_vdom, flatten_vnodes, serialize_vnodes_to_html,
 };

@@ -10,13 +10,12 @@ import {
 } from "@draki/core";
 import { STRING_RETURN_OPS } from "../ops_emit.ts";
 import { isLoopItemOwned, type EmitViewContext } from "./context.ts";
-import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
+import { emitIrBoolExpr, emitIrExpr, statePathExpr } from "./expr.ts";
 import {
   assertIdent,
   escapeRustString,
   formatFloat,
   loopItemExpr,
-  statePathExpr,
 } from "./primitives.ts";
 
 export function emitRouteTextExpr(
@@ -50,7 +49,7 @@ export function emitOwnedTextChildren(
     const only = children[0]!;
     if (only.kind === "text") return escapeRustString(only.value);
     if (only.kind === "state") {
-      return `${statePathExpr(only.path, ctx, only.source, only.index_var)}.to_string()`;
+      return `${statePathExpr(only.path, ctx, only.source, only.index_var, only.key_expr)}.to_string()`;
     }
     if (only.kind === "loop_item") {
       return `${loopItemExpr(only.var_name, only.path)}.to_string()`;
@@ -91,7 +90,7 @@ export function emitOwnedTextChildren(
       fmtStr += child.value.replace(/\{/g, "{{").replace(/\}/g, "}}");
     } else if (child.kind === "state") {
       fmtStr += "{}";
-      args.push(statePathExpr(child.path, ctx, child.source, child.index_var));
+      args.push(statePathExpr(child.path, ctx, child.source, child.index_var, child.key_expr));
     } else if (child.kind === "loop_item") {
       fmtStr += "{}";
       args.push(loopItemExpr(child.var_name, child.path));
@@ -133,6 +132,7 @@ export function emitBoolExpr(
         path: val.path,
         source: val.source,
         ...(val.index_var ? { index_var: val.index_var } : {}),
+        ...(val.key_expr ? { key_expr: val.key_expr } : {}),
       },
       ctx,
     );
@@ -190,7 +190,7 @@ export function emitAsStrExpr(
   if (!val) return fallback;
   if (val.kind === "string") return escapeRustString(val.value);
   if (val.kind === "state") {
-    return `AsRef::<str>::as_ref(&${statePathExpr(val.path, ctx, val.source, val.index_var)})`;
+    return `AsRef::<str>::as_ref(&${statePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr)})`;
   }
   if (val.kind === "loop_item") {
     return `AsRef::<str>::as_ref(&${loopItemExpr(val.var_name, val.path)})`;
@@ -255,7 +255,7 @@ export function emitAttrValueExpr(val: IrValue, ctx: EmitViewContext): string {
     case "theme_is_system":
       return `format!("{}", ${emitBoolExpr(val, ctx, "attr")})`;
     case "state":
-      return `${statePathExpr(val.path, ctx, val.source, val.index_var)}.to_string()`;
+      return `${statePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}.to_string()`;
     case "loop_item":
       return `${loopItemExpr(val.var_name, val.path)}.to_string()`;
     case "expr": {
@@ -293,7 +293,7 @@ export function emitFloatValueExpr(
   if (val.kind === "number") return formatFloat(val.value);
   if (val.kind === "loop_index") return `(${assertIdent(val.var_name, "loop index")}) as f32`;
   if (val.kind === "state") {
-    return `(${statePathExpr(val.path, ctx, val.source, val.index_var)}) as f32`;
+    return `(${statePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}) as f32`;
   }
   if (val.kind === "loop_item") {
     const code = loopItemExpr(val.var_name, val.path);

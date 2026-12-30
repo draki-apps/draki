@@ -2,8 +2,12 @@ import {
   StaticEvalError,
   toPascalCase,
   type EffectArgExpr,
+  type IrExpr,
   type LocalStateDecl,
   type LocalStateOp,
+  type LocalStructField,
+  type LocalStructFieldKind,
+  type LocalStructInitialValue,
   type LocalWidgetActionBinding,
 } from "@draki/core";
 import { assertIdent, escapeRustString, formatFloat } from "./emit/primitives.ts";
@@ -67,11 +71,91 @@ export interface EmittedMsgVariant {
 
 export interface DynamicActionSpecs {
   indexVars?: readonly string[];
+  keyExprs?: readonly IrExpr[];
+  valueTypes?: readonly string[];
   setExprTypes?: readonly string[];
 }
 
-function isScopedDecl(decl: LocalStateDecl): boolean {
+function isIndexScopedDecl(decl: LocalStateDecl): boolean {
   return "scoped_by_index" in decl && decl.scoped_by_index === true;
+}
+
+function isKeyScopedDecl(decl: LocalStateDecl): boolean {
+  return "scoped_by_key" in decl && decl.scoped_by_key === true;
+}
+
+function isScopedDecl(decl: LocalStateDecl): boolean {
+  return isIndexScopedDecl(decl) || isKeyScopedDecl(decl);
+}
+
+function structFieldRustType(kind: LocalStructFieldKind): string {
+  switch (kind) {
+    case "bool":
+      return "bool";
+    case "int":
+      return "i32";
+    case "float":
+      return "f32";
+    case "string":
+      return "String";
+    case "string_list":
+      return "Vec<String>";
+  }
+}
+
+function emitStructFieldInitialLiteral(
+  kind: LocalStructFieldKind,
+  value: LocalStructInitialValue,
+): string {
+  switch (kind) {
+    case "bool":
+      return String(Boolean(value));
+    case "int":
+      return `${Math.round(Number(value))}i32`;
+    case "float":
+      return formatFloat(Number(value));
+    case "string":
+      return `${escapeRustString(String(value))}.to_string()`;
+    case "string_list": {
+      const arr = Array.isArray(value) ? (value as string[]) : [];
+      return `vec![${arr.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`;
+    }
+  }
+}
+
+function emitStructFieldZeroLiteral(kind: LocalStructFieldKind): string {
+  switch (kind) {
+    case "bool":
+      return "false";
+    case "int":
+      return "0i32";
+    case "float":
+      return "0.0_f32";
+    case "string":
+      return "String::new()";
+    case "string_list":
+      return "Vec::new()";
+  }
+}
+
+function emitStructLiteral(
+  structName: string,
+  fields: readonly LocalStructField[],
+  values?: Record<string, LocalStructInitialValue>,
+): string {
+  const inits = fields.map((f) => {
+    const fIdent = assertIdent(f.rust_name, "struct field");
+    const valExpr =
+      values && f.rust_name in values
+        ? emitStructFieldInitialLiteral(f.kind, values[f.rust_name]!)
+        : emitStructFieldZeroLiteral(f.kind);
+    return `${fIdent}: ${valExpr}`;
+  });
+  return `${assertIdent(structName, "struct")} { ${inits.join(", ")} }`;
+}
+
+function keyExprCanonicalKey(expr: IrExpr): string {
+  return JSON.stringify(expr);
 }
 
 function emitStringListOrInsertWith(initial: readonly string[]): string {
@@ -111,12 +195,50 @@ export function collectLocalOpsIndexVars(ops: readonly LocalStateOp[]): string[]
   return out;
 }
 
+/** Collects all unique `key_expr` expressions referenced by a `LocalStateOp[]` in deterministic order. */
+export function collectLocalOpsKeyExprs(ops: readonly LocalStateOp[]): IrExpr[] {
+  const seen = new Set<string>();
+  const out: IrExpr[] = [];
+  const add = (expr?: IrExpr) => {
+    if (!expr) return;
+    const key = keyExprCanonicalKey(expr);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(expr);
+    }
+  };
+  const addEffectArg = (arg: EffectArgExpr) => {
+    if (arg.kind === "state") add(arg.key_expr);
+  };
+  for (const op of ops) {
+    if ("key_expr" in op && op.key_expr) {
+      add(op.key_expr);
+    }
+    if (op.op === "push_from") {
+      add(op.source_key_expr);
+    } else if (op.op === "clipboard_write") {
+      addEffectArg(op.value);
+    } else if (op.op === "plugin_effect") {
+      for (const a of op.args) addEffectArg(a);
+    }
+  }
+  return out;
+}
+
 function canonicalizeEffectArg(
   arg: EffectArgExpr,
   idxSlotMap: ReadonlyMap<string, string>,
+  keySlotMap: ReadonlyMap<string, string>,
 ): unknown {
-  if (arg.kind === "state" && arg.index_var) {
-    return { ...arg, index_var: idxSlotMap.get(arg.index_var) ?? arg.index_var };
+  if (arg.kind === "state") {
+    return {
+      kind: "state",
+      field: arg.field,
+      ...(arg.index_var ? { index_var: idxSlotMap.get(arg.index_var) ?? arg.index_var } : {}),
+      ...(arg.key_expr
+        ? { key_expr: keySlotMap.get(keyExprCanonicalKey(arg.key_expr)) ?? arg.key_expr }
+        : {}),
+    };
   }
   return arg;
 }
@@ -124,51 +246,141 @@ function canonicalizeEffectArg(
 function canonicalizeOpsForKey(
   ops: readonly LocalStateOp[],
   idxSlotMap: ReadonlyMap<string, string>,
-  setExprTypes: readonly string[],
+  keySlotMap: ReadonlyMap<string, string>,
+  valueTypes: readonly string[],
+  declMap: ReadonlyMap<string, LocalStateDecl>,
 ): unknown[] {
   let valIdx = 0;
+  const mapIdx = (v?: string) => (v ? { index_var: idxSlotMap.get(v) ?? v } : {});
+  const mapKey = (k?: IrExpr) =>
+    k ? { key_expr: keySlotMap.get(keyExprCanonicalKey(k)) ?? k } : {};
+
   return ops.map((op) => {
     switch (op.op) {
       case "set_expr": {
-        const rustType = setExprTypes[valIdx++] ?? op.value_kind;
+        const rustType = valueTypes[valIdx++] ?? op.value_kind;
         return {
           op: "set_expr",
           field: op.field,
           value_kind: op.value_kind,
           rust_type: rustType,
-          ...(op.index_var ? { index_var: idxSlotMap.get(op.index_var) ?? op.index_var } : {}),
+          ...mapIdx(op.index_var),
+          ...mapKey(op.key_expr),
+        };
+      }
+      case "set_struct_field": {
+        const rustType = valueTypes[valIdx++] ?? op.value_kind;
+        return {
+          op: "set_struct_field",
+          field: op.field,
+          struct_field: op.struct_field,
+          value_kind: op.value_kind,
+          rust_type: rustType,
+          ...mapIdx(op.index_var),
+          ...mapKey(op.key_expr),
+        };
+      }
+      case "push_struct": {
+        const decl = declMap.get(op.field);
+        const fieldTypes: string[] = [];
+        if (decl && decl.kind === "struct_list") {
+          for (let i = 0; i < decl.fields.length; i++) {
+            fieldTypes.push(valueTypes[valIdx++] ?? decl.fields[i]!.kind);
+          }
+        }
+        return {
+          op: "push_struct",
+          field: op.field,
+          field_types: fieldTypes,
+          ...mapIdx(op.index_var),
+          ...mapKey(op.key_expr),
+        };
+      }
+      case "update_struct_at": {
+        const decl = declMap.get(op.field);
+        const indexType = valueTypes[valIdx++] ?? "usize";
+        const patchedFields: string[] = [];
+        const fieldTypes: string[] = [];
+        if (decl && decl.kind === "struct_list") {
+          for (const f of decl.fields) {
+            if (f.rust_name in op.fields) {
+              patchedFields.push(f.rust_name);
+              fieldTypes.push(valueTypes[valIdx++] ?? f.kind);
+            }
+          }
+        }
+        return {
+          op: "update_struct_at",
+          field: op.field,
+          index_type: indexType,
+          patched_fields: patchedFields,
+          field_types: fieldTypes,
+          ...mapIdx(op.index_var),
+          ...mapKey(op.key_expr),
+        };
+      }
+      case "toggle_struct_at": {
+        const indexType = valueTypes[valIdx++] ?? "usize";
+        return {
+          op: "toggle_struct_at",
+          field: op.field,
+          struct_field: op.struct_field,
+          index_type: indexType,
+          ...mapIdx(op.index_var),
+          ...mapKey(op.key_expr),
         };
       }
       case "push_from":
         return {
-          ...op,
-          ...(op.index_var ? { index_var: idxSlotMap.get(op.index_var) ?? op.index_var } : {}),
+          op: "push_from",
+          field: op.field,
+          source_field: op.source_field,
+          trim: op.trim,
+          skip_empty: op.skip_empty,
+          ...mapIdx(op.index_var),
+          ...mapKey(op.key_expr),
           ...(op.source_index_var
             ? { source_index_var: idxSlotMap.get(op.source_index_var) ?? op.source_index_var }
             : {}),
+          ...(op.source_key_expr
+            ? {
+                source_key_expr:
+                  keySlotMap.get(keyExprCanonicalKey(op.source_key_expr)) ?? op.source_key_expr,
+              }
+            : {}),
         };
-      case "remove_at":
+      case "remove_at": {
+        const hasIndexExpr =
+          op.index_literal === undefined && op.index_var === undefined && op.index_expr !== undefined;
+        const indexExprType = hasIndexExpr ? (valueTypes[valIdx++] ?? "usize") : undefined;
         return {
-          ...op,
-          ...(op.index_var ? { index_var: idxSlotMap.get(op.index_var) ?? op.index_var } : {}),
+          op: "remove_at",
+          field: op.field,
+          ...(op.index_literal !== undefined ? { index_literal: op.index_literal } : {}),
+          ...mapIdx(op.index_var),
+          ...(indexExprType ? { index_expr_type: indexExprType } : {}),
           ...(op.scope_index_var
             ? { scope_index_var: idxSlotMap.get(op.scope_index_var) ?? op.scope_index_var }
             : {}),
+          ...mapKey(op.key_expr),
         };
+      }
       case "clipboard_write":
         return {
           op: "clipboard_write",
-          value: canonicalizeEffectArg(op.value, idxSlotMap),
+          value: canonicalizeEffectArg(op.value, idxSlotMap, keySlotMap),
         };
       case "plugin_effect":
         return {
           ...op,
-          args: op.args.map((a) => canonicalizeEffectArg(a, idxSlotMap)),
+          args: op.args.map((a) => canonicalizeEffectArg(a, idxSlotMap, keySlotMap)),
         };
       default:
-        return "index_var" in op && op.index_var
-          ? { ...op, index_var: idxSlotMap.get(op.index_var) ?? op.index_var }
-          : op;
+        return {
+          ...op,
+          ...("index_var" in op && op.index_var ? mapIdx(op.index_var) : {}),
+          ...("key_expr" in op && op.key_expr ? mapKey(op.key_expr) : {}),
+        };
     }
   });
 }
@@ -191,8 +403,15 @@ function preferredActionVariantName(ops: readonly LocalStateOp[], fallbackIdx: n
       case "set_number":
       case "set_string":
       case "set_expr": return sanitizeVariantSeed(`Set_${only.field}`);
+      case "set_struct_field": return sanitizeVariantSeed(`Set_${only.field}_${only.struct_field}`);
+      case "toggle_struct_field": return sanitizeVariantSeed(`Toggle_${only.field}_${only.struct_field}`);
+      case "reset_struct":
+      case "reset_struct_list": return sanitizeVariantSeed(`Reset_${only.field}`);
+      case "push_struct":
       case "push_literal":
       case "push_from": return sanitizeVariantSeed(`Push_${only.field}`);
+      case "update_struct_at": return sanitizeVariantSeed(`Update_${only.field}`);
+      case "toggle_struct_at": return sanitizeVariantSeed(`Toggle_${only.field}_${only.struct_field}`);
       case "remove_at": return sanitizeVariantSeed(`Remove_${only.field}`);
       case "clipboard_write": return "Clipboard_write";
       case "clipboard_read": return sanitizeVariantSeed(`Clipboard_read_${only.target_field}`);
@@ -287,15 +506,63 @@ export class AutoMessageCollector {
     return slot;
   }
 
+  private resolveScopedKeyParam(
+    field: string,
+    keyExpr: IrExpr | undefined,
+    keySlotMap: ReadonlyMap<string, string>,
+  ): string {
+    const slot = keyExpr ? keySlotMap.get(keyExprCanonicalKey(keyExpr)) : undefined;
+    if (!slot) {
+      throw new StaticEvalError(
+        `Key-scoped useUiState field "${field}" requires an active loop key binding.`,
+      );
+    }
+    return slot;
+  }
+
+  private resolveScopeAccess(
+    field: string,
+    decl: LocalStateDecl,
+    indexVar: string | undefined,
+    keyExpr: IrExpr | undefined,
+    idxSlotMap: ReadonlyMap<string, string>,
+    keySlotMap: ReadonlyMap<string, string>,
+  ):
+    | { mode: "none" }
+    | { mode: "index" | "key"; getArg: string; entryArg: string; insertArg: string; removeArg: string } {
+    if (isKeyScopedDecl(decl)) {
+      const slot = this.resolveScopedKeyParam(field, keyExpr, keySlotMap);
+      return {
+        mode: "key",
+        getArg: `${slot}.as_str()`,
+        entryArg: `${slot}.clone()`,
+        insertArg: `${slot}.clone()`,
+        removeArg: `${slot}.as_str()`,
+      };
+    }
+    if (isIndexScopedDecl(decl)) {
+      const slot = this.resolveScopedIdxParam(field, indexVar, idxSlotMap);
+      return {
+        mode: "index",
+        getArg: `&${slot}`,
+        entryArg: slot,
+        insertArg: slot,
+        removeArg: `&${slot}`,
+      };
+    }
+    return { mode: "none" };
+  }
+
   private emitEffectArgExpr(
     arg: EffectArgExpr,
     idxSlotMap: ReadonlyMap<string, string> = new Map(),
+    keySlotMap: ReadonlyMap<string, string> = new Map(),
   ): string {
     switch (arg.kind) {
       case "string":
       case "param":
       case "route_pathname":
-        return `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap)})`;
+        return `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap, keySlotMap)})`;
       case "number":
         return Number.isFinite(arg.value) ? emitJsonNumberLiteralExpr(arg.value) : `"null"`;
       case "boolean":
@@ -303,18 +570,25 @@ export class AutoMessageCollector {
       case "state": {
         const field = assertIdent(arg.field, "state field");
         const decl = this.getDecl(field);
-        if (isScopedDecl(decl)) {
-          const idxParam = this.resolveScopedIdxParam(field, arg.index_var, idxSlotMap);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          arg.index_var,
+          arg.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
           if (decl.kind === "bool") {
-            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${decl.initial})`;
+            return `self.${field}.get(${scope.getArg}).copied().unwrap_or(${decl.initial})`;
           }
           if (decl.kind === "int") {
-            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${Math.round(decl.initial)}i32)`;
+            return `self.${field}.get(${scope.getArg}).copied().unwrap_or(${Math.round(decl.initial)}i32)`;
           }
           if (decl.kind === "float") {
-            return `{ let __v = self.${field}.get(&${idxParam}).copied().unwrap_or(${formatFloat(decl.initial)}); if __v.is_finite() { __v.to_string() } else { "null".to_string() } }`;
+            return `{ let __v = self.${field}.get(${scope.getArg}).copied().unwrap_or(${formatFloat(decl.initial)}); if __v.is_finite() { __v.to_string() } else { "null".to_string() } }`;
           }
-          return `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap)})`;
+          return `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap, keySlotMap)})`;
         }
         if (decl.kind === "bool" || decl.kind === "int") {
           return `self.${field}`;
@@ -322,7 +596,7 @@ export class AutoMessageCollector {
         if (decl.kind === "float" || decl.kind === "pane_grid") {
           return `if self.${field}.is_finite() { self.${field}.to_string() } else { "null".to_string() }`;
         }
-        return `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap)})`;
+        return `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap, keySlotMap)})`;
       }
     }
   }
@@ -330,6 +604,7 @@ export class AutoMessageCollector {
   private emitEffectArgAsString(
     arg: EffectArgExpr,
     idxSlotMap: ReadonlyMap<string, string> = new Map(),
+    keySlotMap: ReadonlyMap<string, string> = new Map(),
   ): string {
     switch (arg.kind) {
       case "string":
@@ -341,19 +616,30 @@ export class AutoMessageCollector {
       case "state": {
         const field = assertIdent(arg.field, "state field");
         const decl = this.getDecl(field);
-        if (isScopedDecl(decl)) {
-          const idxParam = this.resolveScopedIdxParam(field, arg.index_var, idxSlotMap);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          arg.index_var,
+          arg.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
           switch (decl.kind) {
             case "string":
-              return `self.${field}.get(&${idxParam}).cloned().unwrap_or_else(|| ${escapeRustString(decl.initial)}.to_string())`;
+              return `self.${field}.get(${scope.getArg}).cloned().unwrap_or_else(|| ${escapeRustString(decl.initial)}.to_string())`;
             case "string_list":
-              return `self.${field}.get(&${idxParam}).map(|v| v.join(",")).unwrap_or_else(|| ${escapeRustString(decl.initial.join(","))}.to_string())`;
+              return `self.${field}.get(${scope.getArg}).map(|v| v.join(",")).unwrap_or_else(|| ${escapeRustString(decl.initial.join(","))}.to_string())`;
             case "bool":
-              return `self.${field}.get(&${idxParam}).copied().unwrap_or(${decl.initial}).to_string()`;
+              return `self.${field}.get(${scope.getArg}).copied().unwrap_or(${decl.initial}).to_string()`;
             case "int":
-              return `self.${field}.get(&${idxParam}).copied().unwrap_or(${Math.round(decl.initial)}i32).to_string()`;
+              return `self.${field}.get(${scope.getArg}).copied().unwrap_or(${Math.round(decl.initial)}i32).to_string()`;
             case "float":
-              return `self.${field}.get(&${idxParam}).copied().unwrap_or(${formatFloat(decl.initial)}).to_string()`;
+              return `self.${field}.get(${scope.getArg}).copied().unwrap_or(${formatFloat(decl.initial)}).to_string()`;
+            case "struct":
+              return `format!("{:?}", self.${field}.get(${scope.getArg}).cloned().unwrap_or_else(__draki_default_${field}))`;
+            case "struct_list":
+              return `format!("{:?}", self.${field}.get(${scope.getArg}).cloned().unwrap_or_else(__draki_default_${field}))`;
           }
         }
         switch (decl.kind) {
@@ -370,6 +656,9 @@ export class AutoMessageCollector {
           case "float":
           case "pane_grid":
             return `self.${field}.to_string()`;
+          case "struct":
+          case "struct_list":
+            return `format!("{:?}", self.${field})`;
           default: {
             const _exhaustive: never = decl;
             throw new StaticEvalError(`Unsupported state kind: ${String(_exhaustive)}`);
@@ -390,16 +679,24 @@ export class AutoMessageCollector {
   private emitEffectArgAsStrRef(
     arg: EffectArgExpr,
     idxSlotMap: ReadonlyMap<string, string> = new Map(),
+    keySlotMap: ReadonlyMap<string, string> = new Map(),
   ): string {
     if (arg.kind === "state") {
       const field = assertIdent(arg.field, "state field");
       const decl = this.getDecl(field);
-      if (isScopedDecl(decl) && decl.kind === "string") {
-        const idxParam = this.resolveScopedIdxParam(field, arg.index_var, idxSlotMap);
-        return `self.${field}.get(&${idxParam}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)})`;
+      const scope = this.resolveScopeAccess(
+        field,
+        decl,
+        arg.index_var,
+        arg.key_expr,
+        idxSlotMap,
+        keySlotMap,
+      );
+      if (scope.mode !== "none" && decl.kind === "string") {
+        return `self.${field}.get(${scope.getArg}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)})`;
       }
     }
-    const raw = this.emitEffectArgAsString(arg, idxSlotMap);
+    const raw = this.emitEffectArgAsString(arg, idxSlotMap, keySlotMap);
     if (raw.startsWith('"') && raw.endsWith(".to_string()")) {
       return raw.slice(0, -".to_string()".length);
     }
@@ -419,35 +716,36 @@ export class AutoMessageCollector {
     arg: EffectArgExpr,
     hint: I18nArgHint | undefined,
     idxSlotMap: ReadonlyMap<string, string> = new Map(),
+    keySlotMap: ReadonlyMap<string, string> = new Map(),
   ): { expr: string; nativeTypeMatchesHint: boolean } {
-    const emitStateBool = (field: string, indexVar?: string): string => {
+    const emitStateBool = (field: string, indexVar?: string, keyExpr?: IrExpr): string => {
       const decl = this.getDecl(field);
-      if (isScopedDecl(decl) && decl.kind === "bool") {
-        const idxParam = this.resolveScopedIdxParam(field, indexVar, idxSlotMap);
-        return `self.${field}.get(&${idxParam}).copied().unwrap_or(${decl.initial})`;
+      const scope = this.resolveScopeAccess(field, decl, indexVar, keyExpr, idxSlotMap, keySlotMap);
+      if (scope.mode !== "none" && decl.kind === "bool") {
+        return `self.${field}.get(${scope.getArg}).copied().unwrap_or(${decl.initial})`;
       }
       return `self.${field}`;
     };
-    const emitStateInt = (field: string, indexVar?: string): string => {
+    const emitStateInt = (field: string, indexVar?: string, keyExpr?: IrExpr): string => {
       const decl = this.getDecl(field);
-      if (isScopedDecl(decl) && decl.kind === "int") {
-        const idxParam = this.resolveScopedIdxParam(field, indexVar, idxSlotMap);
-        return `self.${field}.get(&${idxParam}).copied().unwrap_or(${Math.round(decl.initial)}i32)`;
+      const scope = this.resolveScopeAccess(field, decl, indexVar, keyExpr, idxSlotMap, keySlotMap);
+      if (scope.mode !== "none" && decl.kind === "int") {
+        return `self.${field}.get(${scope.getArg}).copied().unwrap_or(${Math.round(decl.initial)}i32)`;
       }
       return `self.${field}`;
     };
-    const emitStateFloat = (field: string, indexVar?: string): string => {
+    const emitStateFloat = (field: string, indexVar?: string, keyExpr?: IrExpr): string => {
       const decl = this.getDecl(field);
-      if (isScopedDecl(decl) && decl.kind === "float") {
-        const idxParam = this.resolveScopedIdxParam(field, indexVar, idxSlotMap);
-        return `{ let __v = self.${field}.get(&${idxParam}).copied().unwrap_or(${formatFloat(decl.initial)}); if __v.is_finite() { __v.to_string() } else { super::__draki_json_string(&__v.to_string()) } }`;
+      const scope = this.resolveScopeAccess(field, decl, indexVar, keyExpr, idxSlotMap, keySlotMap);
+      if (scope.mode !== "none" && decl.kind === "float") {
+        return `{ let __v = self.${field}.get(${scope.getArg}).copied().unwrap_or(${formatFloat(decl.initial)}); if __v.is_finite() { __v.to_string() } else { super::__draki_json_string(&__v.to_string()) } }`;
       }
       return `if self.${field}.is_finite() { self.${field}.to_string() } else { super::__draki_json_string(&self.${field}.to_string()) }`;
     };
 
     if (hint === "str") {
       return {
-        expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap)})`,
+        expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap, keySlotMap)})`,
         nativeTypeMatchesHint: true,
       };
     }
@@ -458,11 +756,14 @@ export class AutoMessageCollector {
       if (arg.kind === "state") {
         const field = assertIdent(arg.field, "state field");
         if (this.getDecl(field).kind === "bool") {
-          return { expr: emitStateBool(field, arg.index_var), nativeTypeMatchesHint: true };
+          return {
+            expr: emitStateBool(field, arg.index_var, arg.key_expr),
+            nativeTypeMatchesHint: true,
+          };
         }
       }
       return {
-        expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap)})`,
+        expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap, keySlotMap)})`,
         nativeTypeMatchesHint: false,
       };
     }
@@ -474,17 +775,20 @@ export class AutoMessageCollector {
         const field = assertIdent(arg.field, "state field");
         const decl = this.getDecl(field);
         if (decl.kind === "int") {
-          return { expr: emitStateInt(field, arg.index_var), nativeTypeMatchesHint: true };
+          return {
+            expr: emitStateInt(field, arg.index_var, arg.key_expr),
+            nativeTypeMatchesHint: true,
+          };
         }
         if (decl.kind === "float") {
           return {
-            expr: emitStateFloat(field, arg.index_var),
+            expr: emitStateFloat(field, arg.index_var, arg.key_expr),
             nativeTypeMatchesHint: true,
           };
         }
       }
       return {
-        expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap)})`,
+        expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap, keySlotMap)})`,
         nativeTypeMatchesHint: false,
       };
     }
@@ -498,20 +802,26 @@ export class AutoMessageCollector {
       const field = assertIdent(arg.field, "state field");
       const decl = this.getDecl(field);
       if (decl.kind === "bool") {
-        return { expr: emitStateBool(field, arg.index_var), nativeTypeMatchesHint: true };
+        return {
+          expr: emitStateBool(field, arg.index_var, arg.key_expr),
+          nativeTypeMatchesHint: true,
+        };
       }
       if (decl.kind === "int") {
-        return { expr: emitStateInt(field, arg.index_var), nativeTypeMatchesHint: true };
+        return {
+          expr: emitStateInt(field, arg.index_var, arg.key_expr),
+          nativeTypeMatchesHint: true,
+        };
       }
       if (decl.kind === "float") {
         return {
-          expr: emitStateFloat(field, arg.index_var),
+          expr: emitStateFloat(field, arg.index_var, arg.key_expr),
           nativeTypeMatchesHint: true,
         };
       }
     }
     return {
-      expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap)})`,
+      expr: `super::__draki_json_string(${this.emitEffectArgAsStrRef(arg, idxSlotMap, keySlotMap)})`,
       nativeTypeMatchesHint: true,
     };
   }
@@ -519,28 +829,30 @@ export class AutoMessageCollector {
   private emitI18nPayloadExpr(
     op: Extract<LocalStateOp, { op: "plugin_effect" }>,
     idxSlotMap: ReadonlyMap<string, string> = new Map(),
+    keySlotMap: ReadonlyMap<string, string> = new Map(),
   ): string | null {
+    const strRef = (a: EffectArgExpr) => this.emitEffectArgAsStrRef(a, idxSlotMap, keySlotMap);
     if (op.command === "set_locale" && op.args.length >= 1) {
-      return `format!("{{\\"locale\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}))`;
+      return `format!("{{\\"locale\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}))`;
     }
     if (op.command === "clear_overrides") {
       if (op.args.length === 0) return '"{}".to_string()';
-      return `format!("{{\\"locale\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}))`;
+      return `format!("{{\\"locale\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}))`;
     }
     if (op.command === "load_json" && op.args.length >= 2) {
-      return `format!("{{\\"locale\\":{},\\"json\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}))`;
+      return `format!("{{\\"locale\\":{},\\"json\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), super::__draki_json_string(${strRef(op.args[1]!)}))`;
     }
     if (op.command === "load_file" && op.args.length >= 2) {
-      return `format!("{{\\"locale\\":{},\\"path\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}))`;
+      return `format!("{{\\"locale\\":{},\\"path\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), super::__draki_json_string(${strRef(op.args[1]!)}))`;
     }
     if (op.command === "set_override" && op.args.length >= 3) {
-      return `format!("{{\\"locale\\":{},\\"key\\":{},\\"template\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!, idxSlotMap)}))`;
+      return `format!("{{\\"locale\\":{},\\"key\\":{},\\"template\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), super::__draki_json_string(${strRef(op.args[1]!)}), super::__draki_json_string(${strRef(op.args[2]!)}))`;
     }
     if (op.command === "remove_override" && op.args.length >= 2) {
-      return `format!("{{\\"locale\\":{},\\"key\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}))`;
+      return `format!("{{\\"locale\\":{},\\"key\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), super::__draki_json_string(${strRef(op.args[1]!)}))`;
     }
     if (op.command === "resolve" && op.args.length >= 1 && (op.args.length - 1) % 2 === 0) {
-      const keyExpr = `super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)})`;
+      const keyExpr = `super::__draki_json_string(${strRef(op.args[0]!)})`;
       if (op.args.length === 1) {
         return `format!("{{\\"key\\":{}}}", ${keyExpr})`;
       }
@@ -559,7 +871,7 @@ export class AutoMessageCollector {
           const parsedKey = parseI18nTypedKey(keyArg.value);
           const hasAmbiguousStrippedSuffix =
             parsedKey.hint !== undefined && parseI18nTypedKey(parsedKey.name).hint !== undefined;
-          const val = this.emitI18nJsonValueExpr(valArg, parsedKey.hint, idxSlotMap);
+          const val = this.emitI18nJsonValueExpr(valArg, parsedKey.hint, idxSlotMap, keySlotMap);
           if (
             hasAmbiguousStrippedSuffix ||
             !val.nativeTypeMatchesHint ||
@@ -571,7 +883,7 @@ export class AutoMessageCollector {
           pairs.push({ keyArg, valArg, parsedKey, val });
         } else {
           useObject = false;
-          const val = this.emitI18nJsonValueExpr(valArg, undefined, idxSlotMap);
+          const val = this.emitI18nJsonValueExpr(valArg, undefined, idxSlotMap, keySlotMap);
           pairs.push({ keyArg, valArg, val });
         }
       }
@@ -590,7 +902,7 @@ export class AutoMessageCollector {
       const entries: string[] = [];
       for (const pair of pairs) {
         entries.push("[{},{}]");
-        fmtArgs.push(`super::__draki_json_string(${this.emitEffectArgAsStrRef(pair.keyArg, idxSlotMap)})`);
+        fmtArgs.push(`super::__draki_json_string(${strRef(pair.keyArg)})`);
         fmtArgs.push(pair.val.expr);
       }
       const fmt = `{{"key":{},"args":[${entries.join(",")}]}}`;
@@ -602,36 +914,39 @@ export class AutoMessageCollector {
   private emitMultiWindowPayloadExpr(
     op: Extract<LocalStateOp, { op: "plugin_effect" }>,
     idxSlotMap: ReadonlyMap<string, string> = new Map(),
+    keySlotMap: ReadonlyMap<string, string> = new Map(),
   ): string | null {
+    const strRef = (a: EffectArgExpr) => this.emitEffectArgAsStrRef(a, idxSlotMap, keySlotMap);
+    const jsonExpr = (a: EffectArgExpr) => this.emitEffectArgExpr(a, idxSlotMap, keySlotMap);
     if (op.command === "open" && op.args.length >= 9) {
-      return `format!("{{\\"label\\":{},\\"route\\":{},\\"title\\":{},\\"width\\":{},\\"height\\":{},\\"decorations\\":{},\\"resizable\\":{},\\"alwaysOnTop\\":{},\\"focusIfExists\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!, idxSlotMap)}), ${this.emitEffectArgExpr(op.args[3]!, idxSlotMap)}, ${this.emitEffectArgExpr(op.args[4]!, idxSlotMap)}, ${this.emitEffectArgExpr(op.args[5]!, idxSlotMap)}, ${this.emitEffectArgExpr(op.args[6]!, idxSlotMap)}, ${this.emitEffectArgExpr(op.args[7]!, idxSlotMap)}, ${this.emitEffectArgExpr(op.args[8]!, idxSlotMap)})`;
+      return `format!("{{\\"label\\":{},\\"route\\":{},\\"title\\":{},\\"width\\":{},\\"height\\":{},\\"decorations\\":{},\\"resizable\\":{},\\"alwaysOnTop\\":{},\\"focusIfExists\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), super::__draki_json_string(${strRef(op.args[1]!)}), super::__draki_json_string(${strRef(op.args[2]!)}), ${jsonExpr(op.args[3]!)}, ${jsonExpr(op.args[4]!)}, ${jsonExpr(op.args[5]!)}, ${jsonExpr(op.args[6]!)}, ${jsonExpr(op.args[7]!)}, ${jsonExpr(op.args[8]!)})`;
     }
     if ((op.command === "close" || op.command === "focus") && op.args.length >= 1) {
-      return `format!("{{\\"label\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}))`;
+      return `format!("{{\\"label\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}))`;
     }
     if (op.command === "navigate" && op.args.length >= 2) {
-      return `format!("{{\\"label\\":{},\\"route\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}))`;
+      return `format!("{{\\"label\\":{},\\"route\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), super::__draki_json_string(${strRef(op.args[1]!)}))`;
     }
     if (op.command === "set_title" && op.args.length >= 2) {
-      return `format!("{{\\"label\\":{},\\"title\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}))`;
+      return `format!("{{\\"label\\":{},\\"title\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), super::__draki_json_string(${strRef(op.args[1]!)}))`;
     }
     if (op.command === "set_size" && op.args.length >= 3) {
-      return `format!("{{\\"label\\":{},\\"width\\":{},\\"height\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), ${this.emitEffectArgExpr(op.args[1]!, idxSlotMap)}, ${this.emitEffectArgExpr(op.args[2]!, idxSlotMap)})`;
+      return `format!("{{\\"label\\":{},\\"width\\":{},\\"height\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), ${jsonExpr(op.args[1]!)}, ${jsonExpr(op.args[2]!)})`;
     }
     if (op.command === "set_position" && op.args.length >= 3) {
-      return `format!("{{\\"label\\":{},\\"x\\":{},\\"y\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), ${this.emitEffectArgExpr(op.args[1]!, idxSlotMap)}, ${this.emitEffectArgExpr(op.args[2]!, idxSlotMap)})`;
+      return `format!("{{\\"label\\":{},\\"x\\":{},\\"y\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), ${jsonExpr(op.args[1]!)}, ${jsonExpr(op.args[2]!)})`;
     }
     if (op.command === "set_visible" && op.args.length >= 2) {
-      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), ${this.emitEffectArgExpr(op.args[1]!, idxSlotMap)})`;
+      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), ${jsonExpr(op.args[1]!)})`;
     }
     if (op.command === "set_always_on_top" && op.args.length >= 2) {
-      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), ${this.emitEffectArgExpr(op.args[1]!, idxSlotMap)})`;
+      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), ${jsonExpr(op.args[1]!)})`;
     }
     if (op.command === "broadcast" && op.args.length >= 3) {
-      return `format!("{{\\"from\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!, idxSlotMap)}))`;
+      return `format!("{{\\"from\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), super::__draki_json_string(${strRef(op.args[1]!)}), super::__draki_json_string(${strRef(op.args[2]!)}))`;
     }
     if (op.command === "send_message" && op.args.length >= 4) {
-      return `format!("{{\\"from\\":{},\\"to\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[3]!, idxSlotMap)}))`;
+      return `format!("{{\\"from\\":{},\\"to\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${strRef(op.args[0]!)}), super::__draki_json_string(${strRef(op.args[1]!)}), super::__draki_json_string(${strRef(op.args[2]!)}), super::__draki_json_string(${strRef(op.args[3]!)}))`;
     }
     return null;
   }
@@ -639,28 +954,29 @@ export class AutoMessageCollector {
   private emitPluginPayloadExpr(
     op: Extract<LocalStateOp, { op: "plugin_effect" }>,
     idxSlotMap: ReadonlyMap<string, string> = new Map(),
+    keySlotMap: ReadonlyMap<string, string> = new Map(),
   ): string {
     if (op.plugin === "i18n") {
-      const i18nExpr = this.emitI18nPayloadExpr(op, idxSlotMap);
+      const i18nExpr = this.emitI18nPayloadExpr(op, idxSlotMap, keySlotMap);
       if (i18nExpr !== null) return i18nExpr;
     }
     if (op.plugin === "multi-window") {
-      const mwExpr = this.emitMultiWindowPayloadExpr(op, idxSlotMap);
+      const mwExpr = this.emitMultiWindowPayloadExpr(op, idxSlotMap, keySlotMap);
       if (mwExpr !== null) return mwExpr;
     }
     if (op.plugin === "notification" && op.command === "send") {
       if (op.args.length === 0) return '"{}".to_string()';
       if (op.args.length === 1) {
-        return `format!("{{\\"title\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}))`;
+        return `format!("{{\\"title\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap, keySlotMap)}))`;
       }
-      return `format!("{{\\"title\\":{},\\"body\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap)}))`;
+      return `format!("{{\\"title\\":{},\\"body\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, idxSlotMap, keySlotMap)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, idxSlotMap, keySlotMap)}))`;
     }
     if (op.plugin === "dialog" && op.args.length === 0) {
       return '"{}".to_string()';
     }
     if (op.args.length === 0) return "String::new()";
-    if (op.args.length === 1) return this.emitEffectArgAsString(op.args[0]!, idxSlotMap);
-    return `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => this.emitEffectArgAsString(a, idxSlotMap)).join(", ")})`;
+    if (op.args.length === 1) return this.emitEffectArgAsString(op.args[0]!, idxSlotMap, keySlotMap);
+    return `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => this.emitEffectArgAsString(a, idxSlotMap, keySlotMap)).join(", ")})`;
   }
 
   private ensureClipboardReadVariant(targetField: string): string {
@@ -700,26 +1016,41 @@ export class AutoMessageCollector {
   private emitSingleOp(
     op: LocalStateOp,
     idxSlotMap: ReadonlyMap<string, string>,
-    valParam?: string,
+    keySlotMap: ReadonlyMap<string, string>,
+    takeValParam: () => string,
   ): { bodyLines: string[]; effectExpr?: string } {
     switch (op.op) {
       case "set_bool": {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
-        if (isScopedDecl(decl)) {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
-          return { bodyLines: [`self.${field}.insert(${idx}, ${op.value});`] };
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return { bodyLines: [`self.${field}.insert(${scope.insertArg}, ${op.value});`] };
         }
         return { bodyLines: [`self.${field} = ${op.value};`] };
       }
       case "toggle": {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
-        if (isScopedDecl(decl) && decl.kind === "bool") {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none" && decl.kind === "bool") {
           return {
             bodyLines: [
-              `let __entry = self.${field}.entry(${idx}).or_insert(${decl.initial});`,
+              `let __entry = self.${field}.entry(${scope.entryArg}).or_insert(${decl.initial});`,
               `*__entry = !*__entry;`,
             ],
           };
@@ -730,22 +1061,40 @@ export class AutoMessageCollector {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
         const lit = decl.kind === "float" ? formatFloat(op.value) : `${Math.round(op.value)}i32`;
-        if (isScopedDecl(decl)) {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
-          return { bodyLines: [`self.${field}.insert(${idx}, ${lit});`] };
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return { bodyLines: [`self.${field}.insert(${scope.insertArg}, ${lit});`] };
         }
-        return { bodyLines: [`self.${field} = ${decl.kind === "float" ? formatFloat(op.value) : `${Math.round(op.value)}`};`] };
+        return {
+          bodyLines: [
+            `self.${field} = ${decl.kind === "float" ? formatFloat(op.value) : `${Math.round(op.value)}`};`,
+          ],
+        };
       }
       case "inc": {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
         const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
-        if (isScopedDecl(decl) && (decl.kind === "int" || decl.kind === "float")) {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none" && (decl.kind === "int" || decl.kind === "float")) {
           const initLit =
             decl.kind === "float" ? formatFloat(decl.initial) : `${Math.round(decl.initial)}i32`;
           return {
-            bodyLines: [`*self.${field}.entry(${idx}).or_insert(${initLit}) += ${lit};`],
+            bodyLines: [`*self.${field}.entry(${scope.entryArg}).or_insert(${initLit}) += ${lit};`],
           };
         }
         return { bodyLines: [`self.${field} += ${lit};`] };
@@ -754,12 +1103,19 @@ export class AutoMessageCollector {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
         const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
-        if (isScopedDecl(decl) && (decl.kind === "int" || decl.kind === "float")) {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none" && (decl.kind === "int" || decl.kind === "float")) {
           const initLit =
             decl.kind === "float" ? formatFloat(decl.initial) : `${Math.round(decl.initial)}i32`;
           return {
-            bodyLines: [`*self.${field}.entry(${idx}).or_insert(${initLit}) -= ${lit};`],
+            bodyLines: [`*self.${field}.entry(${scope.entryArg}).or_insert(${initLit}) -= ${lit};`],
           };
         }
         return { bodyLines: [`self.${field} -= ${lit};`] };
@@ -767,10 +1123,19 @@ export class AutoMessageCollector {
       case "set_string": {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
-        if (isScopedDecl(decl)) {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
           return {
-            bodyLines: [`self.${field}.insert(${idx}, ${escapeRustString(op.value)}.to_string());`],
+            bodyLines: [
+              `self.${field}.insert(${scope.insertArg}, ${escapeRustString(op.value)}.to_string());`,
+            ],
           };
         }
         return { bodyLines: [`self.${field} = ${escapeRustString(op.value)}.to_string();`] };
@@ -778,9 +1143,16 @@ export class AutoMessageCollector {
       case "clear_string": {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
-        if (isScopedDecl(decl)) {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
-          return { bodyLines: [`self.${field}.insert(${idx}, String::new());`] };
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return { bodyLines: [`self.${field}.insert(${scope.insertArg}, String::new());`] };
         }
         return { bodyLines: [`self.${field}.clear();`] };
       }
@@ -791,14 +1163,21 @@ export class AutoMessageCollector {
           throw new StaticEvalError(`cycle_string on "${field}" requires at least one option.`);
         }
         const list = op.options.map(escapeRustString).join(", ");
-        if (isScopedDecl(decl) && decl.kind === "string") {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none" && decl.kind === "string") {
           return {
             bodyLines: [
               `let options: &[&str] = &[${list}];`,
-              `let current = self.${field}.get(&${idx}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)});`,
+              `let current = self.${field}.get(${scope.getArg}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)});`,
               `let next_idx = options.iter().position(|&s| s == current).map_or(0, |i| (i + 1) % options.len());`,
-              `self.${field}.insert(${idx}, options[next_idx].to_string());`,
+              `self.${field}.insert(${scope.insertArg}, options[next_idx].to_string());`,
             ],
           };
         }
@@ -813,24 +1192,228 @@ export class AutoMessageCollector {
       case "set_expr": {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
-        if (!valParam) {
-          throw new StaticEvalError(`Dynamic set_expr on "${field}" is missing a payload parameter.`);
-        }
-        if (isScopedDecl(decl)) {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
-          return { bodyLines: [`self.${field}.insert(${idx}, ${valParam});`] };
+        const valParam = takeValParam();
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return { bodyLines: [`self.${field}.insert(${scope.insertArg}, ${valParam});`] };
         }
         return { bodyLines: [`self.${field} = ${valParam};`] };
+      }
+      case "set_struct_field": {
+        const field = assertIdent(op.field, "state field");
+        const structField = assertIdent(op.struct_field, "struct field");
+        const decl = this.getDecl(field);
+        if (decl.kind !== "struct") {
+          throw new StaticEvalError(`set_struct_field requires struct state field "${field}".`);
+        }
+        const valParam = takeValParam();
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return {
+            bodyLines: [
+              `self.${field}.entry(${scope.entryArg}).or_insert_with(__draki_default_${field}).${structField} = ${valParam};`,
+            ],
+          };
+        }
+        return { bodyLines: [`self.${field}.${structField} = ${valParam};`] };
+      }
+      case "toggle_struct_field": {
+        const field = assertIdent(op.field, "state field");
+        const structField = assertIdent(op.struct_field, "struct field");
+        const decl = this.getDecl(field);
+        if (decl.kind !== "struct") {
+          throw new StaticEvalError(`toggle_struct_field requires struct state field "${field}".`);
+        }
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return {
+            bodyLines: [
+              `let __entry = self.${field}.entry(${scope.entryArg}).or_insert_with(__draki_default_${field});`,
+              `__entry.${structField} = !__entry.${structField};`,
+            ],
+          };
+        }
+        return { bodyLines: [`self.${field}.${structField} = !self.${field}.${structField};`] };
+      }
+      case "reset_struct": {
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
+        if (decl.kind !== "struct") {
+          throw new StaticEvalError(`reset_struct requires struct state field "${field}".`);
+        }
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return { bodyLines: [`self.${field}.remove(${scope.removeArg});`] };
+        }
+        return { bodyLines: [`self.${field} = __draki_default_${field}();`] };
+      }
+      case "push_struct": {
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
+        if (decl.kind !== "struct_list") {
+          throw new StaticEvalError(`push_struct requires struct_list state field "${field}".`);
+        }
+        const structIdent = assertIdent(decl.struct_name, "struct");
+        const fieldInits = decl.fields.map((f) => {
+          const fIdent = assertIdent(f.rust_name, "struct field");
+          return `${fIdent}: ${takeValParam()}`;
+        });
+        const itemLit = `${structIdent} { ${fieldInits.join(", ")} }`;
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return {
+            bodyLines: [
+              `self.${field}.entry(${scope.entryArg}).or_insert_with(__draki_default_${field}).push(${itemLit});`,
+            ],
+          };
+        }
+        return { bodyLines: [`self.${field}.push(${itemLit});`] };
+      }
+      case "update_struct_at": {
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
+        if (decl.kind !== "struct_list") {
+          throw new StaticEvalError(`update_struct_at requires struct_list state field "${field}".`);
+        }
+        const targetIdx = takeValParam();
+        const assignLines: string[] = [];
+        for (const f of decl.fields) {
+          if (!(f.rust_name in op.fields)) continue;
+          const fIdent = assertIdent(f.rust_name, "struct field");
+          assignLines.push(`    __item.${fIdent} = ${takeValParam()};`);
+        }
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return {
+            bodyLines: [
+              `let __list = self.${field}.entry(${scope.entryArg}).or_insert_with(__draki_default_${field});`,
+              `if let Some(__item) = __list.get_mut(${targetIdx}) {`,
+              ...assignLines,
+              "}",
+            ],
+          };
+        }
+        return {
+          bodyLines: [
+            `if let Some(__item) = self.${field}.get_mut(${targetIdx}) {`,
+            ...assignLines,
+            "}",
+          ],
+        };
+      }
+      case "toggle_struct_at": {
+        const field = assertIdent(op.field, "state field");
+        const structField = assertIdent(op.struct_field, "struct field");
+        const decl = this.getDecl(field);
+        if (decl.kind !== "struct_list") {
+          throw new StaticEvalError(`toggle_struct_at requires struct_list state field "${field}".`);
+        }
+        const targetIdx = takeValParam();
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return {
+            bodyLines: [
+              `let __list = self.${field}.entry(${scope.entryArg}).or_insert_with(__draki_default_${field});`,
+              `if let Some(__item) = __list.get_mut(${targetIdx}) {`,
+              `    __item.${structField} = !__item.${structField};`,
+              "}",
+            ],
+          };
+        }
+        return {
+          bodyLines: [
+            `if let Some(__item) = self.${field}.get_mut(${targetIdx}) {`,
+            `    __item.${structField} = !__item.${structField};`,
+            "}",
+          ],
+        };
+      }
+      case "reset_struct_list": {
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
+        if (decl.kind !== "struct_list") {
+          throw new StaticEvalError(
+            `reset_struct_list requires struct_list state field "${field}".`,
+          );
+        }
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return { bodyLines: [`self.${field}.remove(${scope.removeArg});`] };
+        }
+        return { bodyLines: [`self.${field} = __draki_default_${field}();`] };
       }
       case "push_literal": {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
-        if (isScopedDecl(decl) && decl.kind === "string_list") {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none" && decl.kind === "string_list") {
           const initOp = emitStringListOrInsertWith(decl.initial);
           return {
             bodyLines: [
-              `self.${field}.entry(${idx}).${initOp}.push(${escapeRustString(op.value)}.to_string());`,
+              `self.${field}.entry(${scope.entryArg}).${initOp}.push(${escapeRustString(op.value)}.to_string());`,
             ],
           };
         }
@@ -843,23 +1426,31 @@ export class AutoMessageCollector {
         const sourceField = assertIdent(op.source_field, "state field");
         const targetDecl = this.getDecl(field);
         const sourceDecl = this.getDecl(sourceField);
-        const targetScoped = isScopedDecl(targetDecl) && targetDecl.kind === "string_list";
-        const sourceScoped = isScopedDecl(sourceDecl) && sourceDecl.kind === "string";
-        const targetIdx = targetScoped
-          ? this.resolveScopedIdxParam(field, op.index_var, idxSlotMap)
-          : undefined;
-        const sourceIdx = sourceScoped
-          ? this.resolveScopedIdxParam(sourceField, op.source_index_var, idxSlotMap)
-          : undefined;
+        const targetScope = this.resolveScopeAccess(
+          field,
+          targetDecl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        const sourceScope = this.resolveScopeAccess(
+          sourceField,
+          sourceDecl,
+          op.source_index_var,
+          op.source_key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
         const pushStmt = (valExpr: string) =>
-          targetScoped && targetIdx && targetDecl.kind === "string_list"
-            ? `self.${field}.entry(${targetIdx}).${emitStringListOrInsertWith(targetDecl.initial)}.push(${valExpr});`
+          targetScope.mode !== "none" && targetDecl.kind === "string_list"
+            ? `self.${field}.entry(${targetScope.entryArg}).${emitStringListOrInsertWith(targetDecl.initial)}.push(${valExpr});`
             : `self.${field}.push(${valExpr});`;
 
         const lines: string[] = [];
         const srcExpr =
-          sourceScoped && sourceIdx && sourceDecl.kind === "string"
-            ? `self.${sourceField}.get(&${sourceIdx}).map(|s| s.as_str()).unwrap_or(${escapeRustString(sourceDecl.initial)})`
+          sourceScope.mode !== "none" && sourceDecl.kind === "string"
+            ? `self.${sourceField}.get(${sourceScope.getArg}).map(|s| s.as_str()).unwrap_or(${escapeRustString(sourceDecl.initial)})`
             : `self.${sourceField}.as_str()`;
 
         if (op.trim) {
@@ -882,9 +1473,16 @@ export class AutoMessageCollector {
       case "clear_list": {
         const field = assertIdent(op.field, "state field");
         const decl = this.getDecl(field);
-        if (isScopedDecl(decl)) {
-          const idx = this.resolveScopedIdxParam(field, op.index_var, idxSlotMap);
-          return { bodyLines: [`self.${field}.insert(${idx}, Vec::new());`] };
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return { bodyLines: [`self.${field}.insert(${scope.insertArg}, Vec::new());`] };
         }
         return { bodyLines: [`self.${field}.clear();`] };
       }
@@ -902,17 +1500,29 @@ export class AutoMessageCollector {
             );
           }
           removeIdxExpr = slot;
+        } else if (op.index_expr !== undefined) {
+          removeIdxExpr = takeValParam();
         } else {
           throw new StaticEvalError(
-            `remove_at on "${field}" requires index_literal or index_var.`,
+            `remove_at on "${field}" requires index_literal, index_var, or index_expr.`,
           );
         }
-        if (isScopedDecl(decl) && decl.kind === "string_list") {
-          const scopeIdx = this.resolveScopedIdxParam(field, op.scope_index_var, idxSlotMap);
-          const initOp = emitStringListOrInsertWith(decl.initial);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.scope_index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none" && (decl.kind === "string_list" || decl.kind === "struct_list")) {
+          const initOp =
+            decl.kind === "struct_list"
+              ? `or_insert_with(__draki_default_${field})`
+              : emitStringListOrInsertWith(decl.initial);
           return {
             bodyLines: [
-              `let __list = self.${field}.entry(${scopeIdx}).${initOp};`,
+              `let __list = self.${field}.entry(${scope.entryArg}).${initOp};`,
               `if ${removeIdxExpr} < __list.len() {`,
               `    __list.remove(${removeIdxExpr});`,
               "}",
@@ -931,7 +1541,7 @@ export class AutoMessageCollector {
         this.hasAsyncOps = true;
         return {
           bodyLines: [],
-          effectExpr: `draki_web_core::WebEffect::ClipboardWrite(${this.emitEffectArgAsString(op.value, idxSlotMap)})`,
+          effectExpr: `draki_web_core::WebEffect::ClipboardWrite(${this.emitEffectArgAsString(op.value, idxSlotMap, keySlotMap)})`,
         };
       }
       case "clipboard_read": {
@@ -972,7 +1582,7 @@ export class AutoMessageCollector {
       }
       case "plugin_effect": {
         this.hasAsyncOps = true;
-        const payloadExpr = this.emitPluginPayloadExpr(op, idxSlotMap);
+        const payloadExpr = this.emitPluginPayloadExpr(op, idxSlotMap, keySlotMap);
         const onResultExpr = op.target_field
           ? `Some(Box::new(${this.messageType}::${this.ensurePluginResultVariant(op.target_field)}))`
           : "None";
@@ -986,19 +1596,26 @@ export class AutoMessageCollector {
 
   public registerAction(ops: readonly LocalStateOp[], specs?: DynamicActionSpecs): string {
     const indexVars = specs?.indexVars ?? collectLocalOpsIndexVars(ops);
-    const setExprTypes = specs?.setExprTypes ?? [];
+    const keyExprs = specs?.keyExprs ?? collectLocalOpsKeyExprs(ops);
+    const valueTypes = specs?.valueTypes ?? specs?.setExprTypes ?? [];
     const idxSlotMap = new Map<string, string>();
+    const keySlotMap = new Map<string, string>();
     const payloadParams: EmittedMsgPayloadParam[] = [];
     for (let i = 0; i < indexVars.length; i++) {
       const slot = `__idx_${i}`;
       idxSlotMap.set(indexVars[i]!, slot);
       payloadParams.push({ name: slot, type: "usize" });
     }
-    for (let j = 0; j < setExprTypes.length; j++) {
-      payloadParams.push({ name: `__val_${j}`, type: setExprTypes[j]! });
+    for (let k = 0; k < keyExprs.length; k++) {
+      const slot = `__key_${k}`;
+      keySlotMap.set(keyExprCanonicalKey(keyExprs[k]!), slot);
+      payloadParams.push({ name: slot, type: "String" });
+    }
+    for (let j = 0; j < valueTypes.length; j++) {
+      payloadParams.push({ name: `__val_${j}`, type: valueTypes[j]! });
     }
 
-    const key = `action:${JSON.stringify(canonicalizeOpsForKey(ops, idxSlotMap, setExprTypes))}`;
+    const key = `action:${JSON.stringify(canonicalizeOpsForKey(ops, idxSlotMap, keySlotMap, valueTypes, this.declMap))}`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
@@ -1008,9 +1625,14 @@ export class AutoMessageCollector {
     const bodyLines: string[] = [];
     const effectExprs: string[] = [];
     let valCursor = 0;
+    const takeValParam = (): string => {
+      if (valCursor >= valueTypes.length) {
+        throw new StaticEvalError(`Action "${variantName}" is missing a dynamic payload parameter.`);
+      }
+      return `__val_${valCursor++}`;
+    };
     for (const op of ops) {
-      const valParam = op.op === "set_expr" ? `__val_${valCursor++}` : undefined;
-      const emitted = this.emitSingleOp(op, idxSlotMap, valParam);
+      const emitted = this.emitSingleOp(op, idxSlotMap, keySlotMap, takeValParam);
       bodyLines.push(...emitted.bodyLines);
       if (emitted.effectExpr) effectExprs.push(emitted.effectExpr);
     }
@@ -1027,13 +1649,18 @@ export class AutoMessageCollector {
   public registerSetter(
     field: string,
     formatTemplate?: string,
-    scopedByIndex?: boolean,
+    scopeMode?: "index" | "key" | boolean,
   ): string {
     const fieldIdent = assertIdent(field, "state field");
     const decl = this.getDecl(fieldIdent);
-    const isScoped = Boolean(scopedByIndex || isScopedDecl(decl));
+    const mode: "none" | "index" | "key" =
+      scopeMode === "key" || isKeyScopedDecl(decl)
+        ? "key"
+        : scopeMode === "index" || scopeMode === true || isIndexScopedDecl(decl)
+          ? "index"
+          : "none";
     const hasTemplate = formatTemplate !== undefined;
-    const scopeTag = isScoped ? ":scoped" : "";
+    const scopeTag = mode === "key" ? ":scoped_key" : mode === "index" ? ":scoped" : "";
     const key = hasTemplate
       ? `setter:${fieldIdent}${scopeTag}:fmt:${formatTemplate}`
       : `setter:${fieldIdent}${scopeTag}:raw`;
@@ -1044,7 +1671,11 @@ export class AutoMessageCollector {
     let bodyLines: string[];
 
     const assign = (rhs: string) =>
-      isScoped ? `self.${fieldIdent}.insert(__idx, ${rhs});` : `self.${fieldIdent} = ${rhs};`;
+      mode === "key"
+        ? `self.${fieldIdent}.insert(__key, ${rhs});`
+        : mode === "index"
+          ? `self.${fieldIdent}.insert(__idx, ${rhs});`
+          : `self.${fieldIdent} = ${rhs};`;
 
     if (decl.kind === "bool") {
       payloadType = "bool";
@@ -1078,14 +1709,21 @@ export class AutoMessageCollector {
     );
     this.variants.push({
       variantName,
-      ...(isScoped
+      ...(mode === "key"
         ? {
             payloadParams: [
-              { name: "__idx", type: "usize" },
+              { name: "__key", type: "String" },
               { name: "v", type: payloadType },
             ],
           }
-        : { payloadType }),
+        : mode === "index"
+          ? {
+              payloadParams: [
+                { name: "__idx", type: "usize" },
+                { name: "v", type: payloadType },
+              ],
+            }
+          : { payloadType }),
       bodyLines,
       effectExprs: [],
     });
@@ -1204,12 +1842,56 @@ export function emitAutoStateModule(
   const modIdent = assertIdent(moduleName, "state module");
   const stateIdent = assertIdent(stateType, "state struct");
   const messageIdent = assertIdent(messageType, "state message");
+  const structDefLines: string[] = [];
+  const emittedStructNames = new Set<string>();
   const fields: string[] = [];
   const defaults: string[] = [];
 
   for (const decl of collector.decls) {
     const field = assertIdent(decl.id, "state field");
+    if (decl.kind === "struct" || decl.kind === "struct_list") {
+      const structIdent = assertIdent(decl.struct_name, "struct");
+      if (!emittedStructNames.has(structIdent)) {
+        emittedStructNames.add(structIdent);
+        structDefLines.push(
+          "    #[derive(Debug, Clone, PartialEq)]",
+          `    pub struct ${structIdent} {`,
+          ...decl.fields.map(
+            (f) =>
+              `        pub ${assertIdent(f.rust_name, "struct field")}: ${structFieldRustType(f.kind)},`,
+          ),
+          "    }",
+          "",
+          `    impl Default for ${structIdent} {`,
+          "        fn default() -> Self {",
+          `            ${emitStructLiteral(structIdent, decl.fields, decl.kind === "struct" ? decl.initial : undefined)}`,
+          "        }",
+          "    }",
+          "",
+        );
+      }
+      if (decl.kind === "struct") {
+        structDefLines.push(
+          `    pub fn __draki_default_${field}() -> ${structIdent} {`,
+          `        ${emitStructLiteral(structIdent, decl.fields, decl.initial)}`,
+          "    }",
+          "",
+        );
+      } else {
+        const items = decl.initial
+          .map((row) => emitStructLiteral(structIdent, decl.fields, row))
+          .join(", ");
+        structDefLines.push(
+          `    pub fn __draki_default_${field}() -> Vec<${structIdent}> {`,
+          `        vec![${items}]`,
+          "    }",
+          "",
+        );
+      }
+    }
+
     if (isScopedDecl(decl)) {
+      const mapKeyType = isKeyScopedDecl(decl) ? "String" : "usize";
       let mapValType: string;
       switch (decl.kind) {
         case "bool":
@@ -1227,10 +1909,16 @@ export function emitAutoStateModule(
         case "string_list":
           mapValType = "Vec<String>";
           break;
+        case "struct":
+          mapValType = assertIdent(decl.struct_name, "struct");
+          break;
+        case "struct_list":
+          mapValType = `Vec<${assertIdent(decl.struct_name, "struct")}>`;
+          break;
         default:
           throw new StaticEvalError(`Scoped state is not supported for kind "${decl.kind}".`);
       }
-      fields.push(`    pub ${field}: std::collections::HashMap<usize, ${mapValType}>,`);
+      fields.push(`    pub ${field}: std::collections::HashMap<${mapKeyType}, ${mapValType}>,`);
       defaults.push(`            ${field}: std::collections::HashMap::new(),`);
       continue;
     }
@@ -1255,6 +1943,18 @@ export function emitAutoStateModule(
         fields.push(`    pub ${field}: Vec<String>,`);
         const items = decl.initial.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
         defaults.push(`            ${field}: vec![${items}],`);
+        break;
+      }
+      case "struct": {
+        const structIdent = assertIdent(decl.struct_name, "struct");
+        fields.push(`    pub ${field}: ${structIdent},`);
+        defaults.push(`            ${field}: __draki_default_${field}(),`);
+        break;
+      }
+      case "struct_list": {
+        const structIdent = assertIdent(decl.struct_name, "struct");
+        fields.push(`    pub ${field}: Vec<${structIdent}>,`);
+        defaults.push(`            ${field}: __draki_default_${field}(),`);
         break;
       }
       case "markdown_items":
@@ -1368,6 +2068,7 @@ export function emitAutoStateModule(
   const modLines = [
     "#[allow(dead_code)]",
     `pub mod ${modIdent} {`,
+    ...structDefLines,
     `    #[derive(Debug${canDeriveDefault ? ", Default" : ""})]`,
     `    pub struct ${stateIdent} {`,
     ...fields.map((f) => `    ${f}`),

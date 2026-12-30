@@ -64,6 +64,16 @@ fn wrap_virtual_item<M>(
         .style(style)
 }
 
+fn apply_virtual_mode_attrs<M>(mut node: WebNode<M>, cfg: &VirtualWindowConfig) -> WebNode<M> {
+    if !cfg.measured_sizes.is_empty() {
+        node = node.data("virtual-measured", "true");
+    }
+    if !cfg.viewport_size.is_finite() || cfg.viewport_size <= 0.0 {
+        node = node.data("virtual-viewport-auto", "true");
+    }
+    node
+}
+
 fn build_scroll_style(cfg: &VirtualWindowConfig) -> WebStyle {
     if cfg.horizontal {
         let mut style = WebStyle::new()
@@ -208,16 +218,24 @@ where
     }
 }
 
-/// Renders a windowed virtual list as a [`draki_web_core::WebNode`].
-///
-/// Renders ONLY the visible + overscan (+ pinned sticky) items with leading/trailing spacer `<div>`
-/// elements inside `draki_web_core::scroll_area`, wired with `.id(id)`, `.on_scroll(on_scroll)`,
-/// and `data-virtual-*` metadata attributes.
-pub fn virtual_list<T, M: 'static, F>(
+fn attach_resize<M: 'static>(
+    scroll_node: WebNode<M>,
+    horizontal: bool,
+    on_resize: Option<impl Fn(f32) -> M + 'static>,
+) -> WebNode<M> {
+    if let Some(on_resize) = on_resize {
+        scroll_node.on_resize(move |w, h| on_resize(if horizontal { w } else { h }))
+    } else {
+        scroll_node
+    }
+}
+
+fn virtual_list_inner<T, M: 'static, F>(
     id: &str,
     items: &[T],
     mut cfg: VirtualWindowConfig,
     on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: Option<impl Fn(f32) -> M + 'static>,
     mut render_item: F,
 ) -> WebNode<M>
 where
@@ -261,19 +279,26 @@ where
             .data("virtual-viewport", id)
     };
 
-    let scroll_node = scroll_area(track_node)
-        .id(id)
-        .on_scroll(on_scroll)
-        .data("virtual-id", id)
-        .data("virtual-kind", "list")
-        .data(
-            "virtual-orientation",
-            if horizontal { "horizontal" } else { "vertical" },
-        )
-        .data("virtual-count", items.len().to_string())
-        .data("virtual-rendered-count", rendered_count.to_string())
-        .data("virtual-total-size", format_metric(slice.total_size))
-        .style(build_scroll_style(&cfg));
+    let scroll_node = attach_resize(
+        apply_virtual_mode_attrs(
+            scroll_area(track_node)
+                .id(id)
+                .on_scroll(on_scroll)
+                .data("virtual-id", id)
+                .data("virtual-kind", "list")
+                .data(
+                    "virtual-orientation",
+                    if horizontal { "horizontal" } else { "vertical" },
+                )
+                .data("virtual-count", items.len().to_string())
+                .data("virtual-rendered-count", rendered_count.to_string())
+                .data("virtual-total-size", format_metric(slice.total_size))
+                .style(build_scroll_style(&cfg)),
+            &cfg,
+        ),
+        horizontal,
+        on_resize,
+    );
 
     wrap_with_sticky(
         id,
@@ -286,12 +311,47 @@ where
     )
 }
 
-/// Renders a windowed multi-lane virtual grid as a [`draki_web_core::WebNode`].
-pub fn virtual_grid<T, M: 'static, F>(
+/// Renders a windowed virtual list as a [`draki_web_core::WebNode`].
+///
+/// Renders ONLY the visible + overscan (+ pinned sticky) items with leading/trailing spacer `<div>`
+/// elements inside `draki_web_core::scroll_area`, wired with `.id(id)`, `.on_scroll(on_scroll)`,
+/// and `data-virtual-*` metadata attributes.
+pub fn virtual_list<T, M: 'static, F>(
+    id: &str,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    render_item: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_list_inner(id, items, cfg, on_scroll, None::<fn(f32) -> M>, render_item)
+}
+
+/// Renders a windowed virtual list as a [`draki_web_core::WebNode`] while reporting live scroll
+/// container extent changes along the active axis via `on_resize` (`width` for horizontal lists,
+/// `height` for vertical lists).
+pub fn virtual_list_measured<T, M: 'static, F>(
+    id: &str,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: impl Fn(f32) -> M + 'static,
+    render_item: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_list_inner(id, items, cfg, on_scroll, Some(on_resize), render_item)
+}
+
+fn virtual_grid_inner<T, M: 'static, F>(
     id: &str,
     items: &[T],
     mut cfg: VirtualWindowConfig,
     on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: Option<impl Fn(f32) -> M + 'static>,
     mut render_item: F,
 ) -> WebNode<M>
 where
@@ -325,16 +385,23 @@ where
         .data("virtual-lanes", slice.lanes.len().to_string())
         .style(lanes_style);
 
-    let scroll_node = scroll_area(grid_track)
-        .id(id)
-        .on_scroll(on_scroll)
-        .data("virtual-id", id)
-        .data("virtual-kind", "grid")
-        .data("virtual-lanes", slice.lanes.len().to_string())
-        .data("virtual-count", items.len().to_string())
-        .data("virtual-rendered-count", slice.items.len().to_string())
-        .data("virtual-total-size", format_metric(slice.total_size))
-        .style(build_scroll_style(&cfg));
+    let scroll_node = attach_resize(
+        apply_virtual_mode_attrs(
+            scroll_area(grid_track)
+                .id(id)
+                .on_scroll(on_scroll)
+                .data("virtual-id", id)
+                .data("virtual-kind", "grid")
+                .data("virtual-lanes", slice.lanes.len().to_string())
+                .data("virtual-count", items.len().to_string())
+                .data("virtual-rendered-count", slice.items.len().to_string())
+                .data("virtual-total-size", format_metric(slice.total_size))
+                .style(build_scroll_style(&cfg)),
+            &cfg,
+        ),
+        false,
+        on_resize,
+    );
 
     wrap_with_sticky(
         id,
@@ -347,14 +414,43 @@ where
     )
 }
 
-/// Renders a virtualized table as a [`draki_web_core::WebNode`] with an optional sticky header
-/// above the scrollable virtualized rows.
-pub fn virtual_table<T, M: 'static, F>(
+/// Renders a windowed multi-lane virtual grid as a [`draki_web_core::WebNode`].
+pub fn virtual_grid<T, M: 'static, F>(
+    id: &str,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    render_item: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_grid_inner(id, items, cfg, on_scroll, None::<fn(f32) -> M>, render_item)
+}
+
+/// Renders a windowed multi-lane virtual grid as a [`draki_web_core::WebNode`] while reporting
+/// live scroll container viewport height changes via `on_resize`.
+pub fn virtual_grid_measured<T, M: 'static, F>(
+    id: &str,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: impl Fn(f32) -> M + 'static,
+    render_item: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_grid_inner(id, items, cfg, on_scroll, Some(on_resize), render_item)
+}
+
+fn virtual_table_inner<T, M: 'static, F>(
     id: &str,
     header: Option<WebNode<M>>,
     items: &[T],
     mut cfg: VirtualWindowConfig,
     on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: Option<impl Fn(f32) -> M + 'static>,
     render_row: F,
 ) -> WebNode<M>
 where
@@ -362,7 +458,7 @@ where
 {
     cfg.horizontal = false;
     cfg.lanes = 1;
-    let body = virtual_list(id, items, cfg, on_scroll, render_row)
+    let body = virtual_list_inner(id, items, cfg, on_scroll, on_resize, render_row)
         .data("virtual-kind", "table-body");
 
     match header {
@@ -387,4 +483,53 @@ where
         }
         None => body.data("virtual-kind", "table"),
     }
+}
+
+/// Renders a virtualized table as a [`draki_web_core::WebNode`] with an optional sticky header
+/// above the scrollable virtualized rows.
+pub fn virtual_table<T, M: 'static, F>(
+    id: &str,
+    header: Option<WebNode<M>>,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    render_row: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_table_inner(
+        id,
+        header,
+        items,
+        cfg,
+        on_scroll,
+        None::<fn(f32) -> M>,
+        render_row,
+    )
+}
+
+/// Renders a virtualized table as a [`draki_web_core::WebNode`] with an optional sticky header
+/// while reporting live scrollable body viewport height changes via `on_resize`.
+pub fn virtual_table_measured<T, M: 'static, F>(
+    id: &str,
+    header: Option<WebNode<M>>,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: impl Fn(f32) -> M + 'static,
+    render_row: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_table_inner(
+        id,
+        header,
+        items,
+        cfg,
+        on_scroll,
+        Some(on_resize),
+        render_row,
+    )
 }

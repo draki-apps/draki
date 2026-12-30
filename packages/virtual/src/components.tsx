@@ -17,9 +17,12 @@ import {
 } from "@draki/core";
 import type { UseVirtualizerHandle } from "./hook.ts";
 import {
+  DRAKI_BINDING_SYMBOL,
   VirtualGridPrimitive,
   VirtualListPrimitive,
   VirtualTablePrimitive,
+  isDrakiBinding,
+  normalizeStaticMeasuredSizes,
 } from "./primitives.ts";
 import {
   createVirtualizer,
@@ -28,10 +31,36 @@ import {
   type VirtualItem,
 } from "./virtualizer.ts";
 
-const DRAKI_BINDING_SYMBOL = Symbol.for("draki.binding");
 const DRAKI_HNODE_SYMBOL = Symbol.for("draki.hnode");
 const DRAKI_FRAGMENT_SYMBOL = Symbol.for("draki.fragment");
 const VALID_VIRTUAL_ID = /^[a-zA-Z0-9_-]+$/;
+
+function sanitizeVirtualId(id: string): string {
+  return id.replace(/-/g, "_h_");
+}
+
+function assertOptionalBool(tag: string, prop: string, value: unknown): void {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new StaticEvalError(`<${tag} ${prop}={...}> requires a boolean.`, {
+      tag,
+      prop,
+    });
+  }
+}
+
+function resolveStaticMeasuredSizesForArray(
+  tag: string,
+  raw: unknown,
+): Record<string, number> | undefined {
+  if (raw === undefined) return undefined;
+  if (isDrakiBinding(raw)) {
+    throw new StaticEvalError(
+      `<${tag} measuredSizes={...}> cannot bind dynamic Rust state when "items" is a static array.`,
+      { tag, prop: "measuredSizes" },
+    );
+  }
+  return normalizeStaticMeasuredSizes(tag, raw, "measuredSizes");
+}
 
 function assertValidVirtualId(tag: string, rawId: string): string {
   const trimmed = rawId.trim();
@@ -130,6 +159,8 @@ export interface VirtualListProps<T> {
   viewportSize?: number;
   initialOffset?: number;
   stickyIndices?: readonly number[];
+  measuredSizes?: Readonly<Record<number, number>> | unknown;
+  throttleScroll?: boolean;
   width?: number | string;
   height?: number | string;
   class?: string;
@@ -159,6 +190,10 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
   const scrollMargin = props.scrollMargin ?? cfg?.scrollMargin ?? 0;
   const initialOffset = props.initialOffset ?? cfg?.initialOffset ?? 0;
   const stickyIndices = props.stickyIndices ?? cfg?.stickyIndices ?? [];
+  const measuredSizes =
+    props.measuredSizes !== undefined ? props.measuredSizes : cfg?.measuredSizes;
+  const throttleScroll =
+    props.throttleScroll !== undefined ? props.throttleScroll : cfg?.throttleScroll;
 
   const estimateFn =
     typeof props.estimateSize === "function"
@@ -175,6 +210,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
   assertNonNegativeFinite("VirtualList", "paddingEnd", paddingEnd);
   assertNonNegativeFinite("VirtualList", "scrollMargin", scrollMargin);
   assertNonNegativeFinite("VirtualList", "initialOffset", initialOffset);
+  assertOptionalBool("VirtualList", "throttleScroll", throttleScroll);
   if (props.viewportSize !== undefined) {
     assertNonNegativeFinite("VirtualList", "viewportSize", props.viewportSize);
   }
@@ -197,6 +233,11 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
       ? [props.virtualizer.scrollOffset, props.virtualizer.scrollOffsetSetter]
       : useUiState(initialOffset);
 
+    const responsiveViewport =
+      effectiveViewport === 0
+        ? useUiState(0.0, `__virtual_${sanitizeVirtualId(id)}_viewport_size`)
+        : undefined;
+
     return (
       <VirtualListPrimitive
         id={id}
@@ -211,10 +252,18 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
           lanes: 1,
           viewportSize: effectiveViewport,
           stickyIndices: [...stickyIndices],
+          ...(throttleScroll !== undefined ? { throttleScroll } : {}),
         }}
         items={props.items as ListInput<T>}
         scrollOffset={scrollOffset}
         onScroll={onScroll}
+        {...(responsiveViewport
+          ? {
+              viewport_size: responsiveViewport[0],
+              on_viewport_resize: responsiveViewport[1],
+            }
+          : {})}
+        {...(measuredSizes !== undefined ? { measuredSizes } : {})}
         class={props.class}
         className={props.className}
         style={scrollStyle}
@@ -249,11 +298,16 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
     ...(gap > 0 ? { gap } : {}),
   };
 
+  const staticMeasured = resolveStaticMeasuredSizesForArray("VirtualList", measuredSizes);
+  const effectiveEstimate = staticMeasured
+    ? (index: number) => staticMeasured[String(index)] ?? estimateFn(index)
+    : estimateFn;
+
   const arr = props.items as readonly T[];
   const staticCount = arr.length;
   const engine = createVirtualizer({
     count: arr.length,
-    estimateSize: estimateFn,
+    estimateSize: effectiveEstimate,
     overscan,
     horizontal,
     gap,
@@ -332,6 +386,8 @@ export interface VirtualGridProps<T> {
   scrollMargin?: number;
   viewportSize?: number;
   initialOffset?: number;
+  measuredSizes?: Readonly<Record<number, number>> | unknown;
+  throttleScroll?: boolean;
   width?: number | string;
   height?: number | string;
   class?: string;
@@ -368,6 +424,10 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
   const paddingEnd = props.paddingEnd ?? cfg?.paddingEnd ?? 0;
   const scrollMargin = props.scrollMargin ?? cfg?.scrollMargin ?? 0;
   const initialOffset = props.initialOffset ?? cfg?.initialOffset ?? 0;
+  const measuredSizes =
+    props.measuredSizes !== undefined ? props.measuredSizes : cfg?.measuredSizes;
+  const throttleScroll =
+    props.throttleScroll !== undefined ? props.throttleScroll : cfg?.throttleScroll;
   const estimateFn =
     typeof props.estimateSize === "function"
       ? props.estimateSize
@@ -383,6 +443,7 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
   assertNonNegativeFinite("VirtualGrid", "paddingEnd", paddingEnd);
   assertNonNegativeFinite("VirtualGrid", "scrollMargin", scrollMargin);
   assertNonNegativeFinite("VirtualGrid", "initialOffset", initialOffset);
+  assertOptionalBool("VirtualGrid", "throttleScroll", throttleScroll);
   if (props.viewportSize !== undefined) {
     assertNonNegativeFinite("VirtualGrid", "viewportSize", props.viewportSize);
   }
@@ -402,6 +463,11 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
       ? [props.virtualizer.scrollOffset, props.virtualizer.scrollOffsetSetter]
       : useUiState(initialOffset);
 
+    const responsiveViewport =
+      effectiveViewport === 0
+        ? useUiState(0.0, `__virtual_${sanitizeVirtualId(id)}_viewport_size`)
+        : undefined;
+
     return (
       <VirtualGridPrimitive
         id={id}
@@ -416,10 +482,18 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
           lanes,
           viewportSize: effectiveViewport,
           stickyIndices: cfg?.stickyIndices ? [...cfg.stickyIndices] : [],
+          ...(throttleScroll !== undefined ? { throttleScroll } : {}),
         }}
         items={props.items as ListInput<T>}
         scrollOffset={scrollOffset}
         onScroll={onScroll}
+        {...(responsiveViewport
+          ? {
+              viewport_size: responsiveViewport[0],
+              on_viewport_resize: responsiveViewport[1],
+            }
+          : {})}
+        {...(measuredSizes !== undefined ? { measuredSizes } : {})}
         class={props.class}
         className={props.className}
         style={scrollStyle}
@@ -447,11 +521,16 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
 
   const viewportStyle = resolvePaddingStyle(false, paddingStart, paddingEnd);
 
+  const staticMeasured = resolveStaticMeasuredSizesForArray("VirtualGrid", measuredSizes);
+  const effectiveEstimate = staticMeasured
+    ? (index: number) => staticMeasured[String(index)] ?? estimateFn(index)
+    : estimateFn;
+
   const arr = props.items as readonly T[];
   const staticCount = arr.length;
   const engine = createVirtualizer({
     count: arr.length,
-    estimateSize: estimateFn,
+    estimateSize: effectiveEstimate,
     lanes,
     overscan,
     gap,
@@ -542,6 +621,8 @@ export interface VirtualTableProps<T> {
   paddingEnd?: number;
   viewportSize?: number;
   initialOffset?: number;
+  measuredSizes?: Readonly<Record<number, number>> | unknown;
+  throttleScroll?: boolean;
   width?: number | string;
   height?: number | string;
   class?: string;
@@ -586,6 +667,10 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
   const paddingStart = props.paddingStart ?? cfg?.paddingStart ?? 0;
   const paddingEnd = props.paddingEnd ?? cfg?.paddingEnd ?? 0;
   const initialOffset = props.initialOffset ?? cfg?.initialOffset ?? 0;
+  const measuredSizes =
+    props.measuredSizes !== undefined ? props.measuredSizes : cfg?.measuredSizes;
+  const throttleScroll =
+    props.throttleScroll !== undefined ? props.throttleScroll : cfg?.throttleScroll;
 
   assertNonNegativeFinite("VirtualTable", "estimateRowHeight", rowHeight);
   assertNonNegativeFinite("VirtualTable", "headerHeight", headerHeight);
@@ -594,6 +679,7 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
   assertNonNegativeFinite("VirtualTable", "paddingStart", paddingStart);
   assertNonNegativeFinite("VirtualTable", "paddingEnd", paddingEnd);
   assertNonNegativeFinite("VirtualTable", "initialOffset", initialOffset);
+  assertOptionalBool("VirtualTable", "throttleScroll", throttleScroll);
   if (props.viewportSize !== undefined) {
     assertNonNegativeFinite("VirtualTable", "viewportSize", props.viewportSize);
   }
@@ -647,6 +733,11 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
       bodyViewport = 0;
     }
 
+    const responsiveViewport =
+      bodyViewport === 0
+        ? useUiState(0.0, `__virtual_${sanitizeVirtualId(id)}_viewport_size`)
+        : undefined;
+
     return (
       <VirtualTablePrimitive
         id={id}
@@ -662,10 +753,18 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
           viewportSize: bodyViewport,
           stickyIndices: cfg?.stickyIndices ? [...cfg.stickyIndices] : [],
           stickyHeader,
+          ...(throttleScroll !== undefined ? { throttleScroll } : {}),
         }}
         items={props.items as ListInput<T>}
         scrollOffset={scrollOffset}
         onScroll={onScroll}
+        {...(responsiveViewport
+          ? {
+              viewport_size: responsiveViewport[0],
+              on_viewport_resize: responsiveViewport[1],
+            }
+          : {})}
+        {...(measuredSizes !== undefined ? { measuredSizes } : {})}
         header={headerRow}
         class={props.class}
         className={props.className}
@@ -702,9 +801,14 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
     bodyViewport = Number.MAX_SAFE_INTEGER / 4;
   }
 
+  const staticMeasured = resolveStaticMeasuredSizesForArray("VirtualTable", measuredSizes);
+  const effectiveEstimate = staticMeasured
+    ? (index: number) => staticMeasured[String(index)] ?? rowHeight
+    : () => rowHeight;
+
   const engine = createVirtualizer({
     count: arr.length,
-    estimateSize: () => rowHeight,
+    estimateSize: effectiveEstimate,
     overscan,
     gap,
     paddingStart,

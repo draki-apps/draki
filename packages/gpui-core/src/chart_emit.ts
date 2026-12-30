@@ -18,7 +18,7 @@ import {
 } from "@draki/core";
 import {
   emitAppMessageExpr,
-  emitPayloadAppMessageExpr,
+  emitPayloadAppMessageBinding,
   isUnitActionValue,
 } from "./emit/actions.ts";
 import { allocElementIdExpr, type EmitViewContext } from "./emit/context.ts";
@@ -178,8 +178,14 @@ function emitGpuiChartClickClosure(val: IrValue, ctx: EmitViewContext): string {
     const decl = ctx.autoMessages?.decls.find((d) => d.id === val.field);
     payloadExpr = decl?.kind === "int" ? "__ev.point_index as i32" : "__ev.value";
   }
-  const msgExpr = emitPayloadAppMessageExpr(val, "Chart", "onPointClick", ctx, payloadExpr);
-  return `{ let __draki_app = cx.entity(); move |__ev: ${NS}::ChartClickEvent, window, cx| { let __draki_msg = ${msgExpr}; __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg, window, cx)); } }`;
+  const { preLet, msgExpr } = emitPayloadAppMessageBinding(
+    val,
+    "Chart",
+    "onPointClick",
+    ctx,
+    payloadExpr,
+  );
+  return `{ let __draki_app = cx.entity(); ${preLet}move |__ev: ${NS}::ChartClickEvent, window, cx| { let __draki_msg = ${msgExpr}; __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg, window, cx)); } }`;
 }
 
 export function emitChart(node: IrNode, ctx: EmitViewContext): string {

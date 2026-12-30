@@ -1,6 +1,7 @@
 import type { EngineEmitHelpers, IrNode, IrValue } from "@draki/core";
 import {
   emitOnScrollCallback,
+  emitOnViewportResizeCallback,
   emitVirtualItemsSlice,
   emitVirtualLoopBodyExpr,
   emitVirtualWindowConfig,
@@ -10,6 +11,7 @@ import {
   hasOuterBoxStyle,
   readVirtualSpec,
 } from "./emit_shared.ts";
+import type { VirtualSpecData } from "./primitives.ts";
 
 const NS = "draki_plugin_virtual::iced";
 
@@ -79,6 +81,48 @@ function wrapIcedBoxStyle(
   return expr;
 }
 
+function emitIcedVirtualCall(
+  kind: "list" | "grid" | "table",
+  idArg: string,
+  headerArg: string | undefined,
+  node: IrNode,
+  spec: VirtualSpecData,
+  helpers: EngineEmitHelpers,
+): string {
+  const itemsSlice = emitVirtualItemsSlice(node, helpers);
+  const cfgExpr = emitVirtualWindowConfig(
+    spec,
+    node.props.scroll_offset,
+    helpers,
+    node.props.viewport_size,
+    node.props.measured_sizes,
+  );
+  const onScroll = emitOnScrollCallback(node, helpers);
+  const loopBody = extractVirtualLoopBody(node);
+  const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
+  const renderClosure = `|${loopBody.itemVar}, ${loopBody.indexVar}| iced::Element::from(${bodyExpr})`;
+  const headerPrefix = headerArg !== undefined ? `${headerArg}, ` : "";
+
+  const batchCtor = helpers.isRoutedPage ? "RouteEvent::Batch" : "AppMessage::Batch";
+  const noopExpr = helpers.isRoutedPage ? "RouteEvent::Noop" : "AppMessage::Noop";
+  const hasViewportResize = node.props.on_viewport_resize !== undefined;
+
+  if (hasViewportResize) {
+    const onViewportResize = emitOnViewportResizeCallback(node, helpers);
+    const shouldThrottle = spec.throttleScroll !== false;
+    if (shouldThrottle) {
+      return `{ let __draki_vitems = ${itemsSlice}; let mut __draki_vcfg = ${cfgExpr}; __draki_vcfg.count = __draki_vitems.len(); let __draki_vcfg_check = __draki_vcfg.clone(); let __draki_prev_off = __draki_vcfg.scroll_offset; let __draki_prev_vp = __draki_vcfg.viewport_size; let __draki_on_scroll = ${onScroll}; let __draki_on_vp = ${onViewportResize}; ${NS}::virtual_${kind}_measured(${idArg}, ${headerPrefix}__draki_vitems, __draki_vcfg, move |__m: draki_plugin_virtual::VirtualScrollMetrics| { if draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check, __draki_prev_off, __draki_prev_vp, __m.offset, __m.viewport) { ${batchCtor}(vec![__draki_on_scroll(__m.offset), __draki_on_vp(__m.viewport)]) } else { ${noopExpr} } }, ${renderClosure}) }`;
+    }
+    return `{ let __draki_on_scroll = ${onScroll}; let __draki_on_vp = ${onViewportResize}; ${NS}::virtual_${kind}_measured(${idArg}, ${headerPrefix}${itemsSlice}, ${cfgExpr}, move |__m: draki_plugin_virtual::VirtualScrollMetrics| ${batchCtor}(vec![__draki_on_scroll(__m.offset), __draki_on_vp(__m.viewport)]), ${renderClosure}) }`;
+  }
+
+  if (spec.throttleScroll === true) {
+    return `{ let __draki_vitems = ${itemsSlice}; let mut __draki_vcfg = ${cfgExpr}; __draki_vcfg.count = __draki_vitems.len(); let __draki_vcfg_check = __draki_vcfg.clone(); let __draki_prev_off = __draki_vcfg.scroll_offset; let __draki_prev_vp = __draki_vcfg.viewport_size; let __draki_on_scroll = ${onScroll}; ${NS}::virtual_${kind}(${idArg}, ${headerPrefix}__draki_vitems, __draki_vcfg, move |__scroll_offset: f32| { if draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check, __draki_prev_off, __draki_prev_vp, __scroll_offset, __draki_prev_vp) { __draki_on_scroll(__scroll_offset) } else { ${noopExpr} } }, ${renderClosure}) }`;
+  }
+
+  return `${NS}::virtual_${kind}(${idArg}, ${headerPrefix}${itemsSlice}, ${cfgExpr}, ${onScroll}, ${renderClosure})`;
+}
+
 export function emitIcedVirtualNode(
   node: IrNode,
   helpers: EngineEmitHelpers,
@@ -86,48 +130,33 @@ export function emitIcedVirtualNode(
   switch (node.tag) {
     case "VirtualList": {
       const spec = readVirtualSpec(node, "virtual_list");
-      const itemsSlice = emitVirtualItemsSlice(node, helpers);
-      const cfgExpr = emitVirtualWindowConfig(spec, node.props.scroll_offset, helpers);
-      const onScroll = emitOnScrollCallback(node, helpers);
-      const loopBody = extractVirtualLoopBody(node);
-      const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const idArg = `Some(${escapeRustString(spec.id)})`;
-      const callExpr = `${NS}::virtual_list(${idArg}, ${itemsSlice}, ${cfgExpr}, ${onScroll}, |${loopBody.itemVar}, ${loopBody.indexVar}| iced::Element::from(${bodyExpr}))`;
+      const callExpr = emitIcedVirtualCall("list", idArg, undefined, node, spec, helpers);
       return wrapIcedBoxStyle(callExpr, node, helpers);
     }
 
     case "VirtualGrid": {
       const spec = readVirtualSpec(node, "virtual_grid");
-      const itemsSlice = emitVirtualItemsSlice(node, helpers);
-      const cfgExpr = emitVirtualWindowConfig(spec, node.props.scroll_offset, helpers);
-      const onScroll = emitOnScrollCallback(node, helpers);
-      const loopBody = extractVirtualLoopBody(node);
-      const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const idArg = `Some(${escapeRustString(spec.id)})`;
-      const callExpr = `${NS}::virtual_grid(${idArg}, ${itemsSlice}, ${cfgExpr}, ${onScroll}, |${loopBody.itemVar}, ${loopBody.indexVar}| iced::Element::from(${bodyExpr}))`;
+      const callExpr = emitIcedVirtualCall("grid", idArg, undefined, node, spec, helpers);
       return wrapIcedBoxStyle(callExpr, node, helpers);
     }
 
     case "VirtualTable": {
       const spec = readVirtualSpec(node, "virtual_table");
-      const itemsSlice = emitVirtualItemsSlice(node, helpers);
-      const cfgExpr = emitVirtualWindowConfig(spec, node.props.scroll_offset, helpers);
-      const onScroll = emitOnScrollCallback(node, helpers);
-      const loopBody = extractVirtualLoopBody(node);
-      const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const idArg = `Some(${escapeRustString(spec.id)})`;
       const headerNode = node.props.header?.kind === "node" ? node.props.header.node : undefined;
 
       let tableExpr: string;
       if (headerNode && spec.stickyHeader === false) {
         const headerExpr = helpers.emitChild(headerNode);
-        const bodyTable = `${NS}::virtual_table(${idArg}, None, ${itemsSlice}, ${cfgExpr}, ${onScroll}, |${loopBody.itemVar}, ${loopBody.indexVar}| iced::Element::from(${bodyExpr}))`;
+        const bodyTable = emitIcedVirtualCall("table", idArg, "None", node, spec, helpers);
         tableExpr = `iced::widget::Column::new().width(iced::Length::Fill).height(iced::Length::Fill).push(iced::Element::from(${headerExpr})).push(${bodyTable})`;
       } else {
         const headerArg = headerNode
           ? `Some(iced::Element::from(${helpers.emitChild(headerNode)}))`
           : "None";
-        tableExpr = `${NS}::virtual_table(${idArg}, ${headerArg}, ${itemsSlice}, ${cfgExpr}, ${onScroll}, |${loopBody.itemVar}, ${loopBody.indexVar}| iced::Element::from(${bodyExpr}))`;
+        tableExpr = emitIcedVirtualCall("table", idArg, headerArg, node, spec, helpers);
       }
       return wrapIcedBoxStyle(tableExpr, node, helpers);
     }

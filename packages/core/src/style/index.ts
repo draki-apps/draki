@@ -22,9 +22,13 @@ export {
 } from "./plugin.ts";
 export {
   CSS_STYLE_IR_PROPS,
+  DYNAMIC_STYLE_PROP_MAP,
   normalizeInlineStyleToDeclarations,
+  partitionInlineStyles,
   transformStylesToIr,
+  type DynamicStylePropSpec,
   type LoweredDataRule,
+  type PartitionedInlineStyles,
   type TransformedNodeStyles,
 } from "./transform.ts";
 export {

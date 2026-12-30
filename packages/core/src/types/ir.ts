@@ -9,6 +9,7 @@ export interface StateBinding {
   path: string[];
   source?: StateSource;
   index_var?: string;
+  key_expr?: IrExpr;
 }
 
 export interface LoopItemBinding {
@@ -123,12 +124,46 @@ export type ThemeExprBinding =
   | ThemeNameBinding
   | ThemeActionBinding;
 
+export type LocalStructFieldKind = "bool" | "int" | "float" | "string" | "string_list";
+
+export interface LocalStructField {
+  name: string;
+  rust_name: string;
+  kind: LocalStructFieldKind;
+}
+
+export type LocalStructInitialValue = boolean | number | string | string[];
+
 export type LocalStateDecl =
-  | { id: string; kind: "bool"; initial: boolean; scoped_by_index?: true }
-  | { id: string; kind: "int"; initial: number; scoped_by_index?: true }
-  | { id: string; kind: "float"; initial: number; scoped_by_index?: true }
-  | { id: string; kind: "string"; initial: string; scoped_by_index?: true }
-  | { id: string; kind: "string_list"; initial: string[]; scoped_by_index?: true }
+  | { id: string; kind: "bool"; initial: boolean; scoped_by_index?: true; scoped_by_key?: true }
+  | { id: string; kind: "int"; initial: number; scoped_by_index?: true; scoped_by_key?: true }
+  | { id: string; kind: "float"; initial: number; scoped_by_index?: true; scoped_by_key?: true }
+  | { id: string; kind: "string"; initial: string; scoped_by_index?: true; scoped_by_key?: true }
+  | {
+      id: string;
+      kind: "string_list";
+      initial: string[];
+      scoped_by_index?: true;
+      scoped_by_key?: true;
+    }
+  | {
+      id: string;
+      kind: "struct";
+      struct_name: string;
+      fields: LocalStructField[];
+      initial: Record<string, LocalStructInitialValue>;
+      scoped_by_index?: true;
+      scoped_by_key?: true;
+    }
+  | {
+      id: string;
+      kind: "struct_list";
+      struct_name: string;
+      fields: LocalStructField[];
+      initial: Array<Record<string, LocalStructInitialValue>>;
+      scoped_by_index?: true;
+      scoped_by_key?: true;
+    }
   | { id: string; kind: "markdown_items"; source: string }
   | { id: string; kind: "qr_data"; payload: string }
   | { id: string; kind: "text_editor"; initial: string }
@@ -145,19 +180,25 @@ export type EffectArgExpr =
   | { kind: "string"; value: string }
   | { kind: "number"; value: number }
   | { kind: "boolean"; value: boolean }
-  | { kind: "state"; field: string; index_var?: string }
+  | { kind: "state"; field: string; index_var?: string; key_expr?: IrExpr }
   | { kind: "param"; name: string }
   | { kind: "route_pathname" };
 
 export type LocalStateOp =
-  | { op: "set_bool"; field: string; value: boolean; index_var?: string }
-  | { op: "toggle"; field: string; index_var?: string }
-  | { op: "set_number"; field: string; value: number; index_var?: string }
-  | { op: "inc"; field: string; by: number; index_var?: string }
-  | { op: "dec"; field: string; by: number; index_var?: string }
-  | { op: "set_string"; field: string; value: string; index_var?: string }
-  | { op: "cycle_string"; field: string; options: string[]; index_var?: string }
-  | { op: "push_literal"; field: string; value: string; index_var?: string }
+  | { op: "set_bool"; field: string; value: boolean; index_var?: string; key_expr?: IrExpr }
+  | { op: "toggle"; field: string; index_var?: string; key_expr?: IrExpr }
+  | { op: "set_number"; field: string; value: number; index_var?: string; key_expr?: IrExpr }
+  | { op: "inc"; field: string; by: number; index_var?: string; key_expr?: IrExpr }
+  | { op: "dec"; field: string; by: number; index_var?: string; key_expr?: IrExpr }
+  | { op: "set_string"; field: string; value: string; index_var?: string; key_expr?: IrExpr }
+  | {
+      op: "cycle_string";
+      field: string;
+      options: string[];
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
+  | { op: "push_literal"; field: string; value: string; index_var?: string; key_expr?: IrExpr }
   | {
       op: "push_from";
       field: string;
@@ -165,23 +206,79 @@ export type LocalStateOp =
       trim: boolean;
       skip_empty: boolean;
       index_var?: string;
+      key_expr?: IrExpr;
       source_index_var?: string;
+      source_key_expr?: IrExpr;
     }
-  | { op: "clear_list"; field: string; index_var?: string }
+  | { op: "clear_list"; field: string; index_var?: string; key_expr?: IrExpr }
   | {
       op: "remove_at";
       field: string;
       index_var?: string;
       index_literal?: number;
+      index_expr?: IrExpr;
       scope_index_var?: string;
+      key_expr?: IrExpr;
     }
-  | { op: "clear_string"; field: string; index_var?: string }
+  | { op: "clear_string"; field: string; index_var?: string; key_expr?: IrExpr }
   | {
       op: "set_expr";
       field: string;
       value_kind: "bool" | "number" | "string";
       expr: IrExpr;
       index_var?: string;
+      key_expr?: IrExpr;
+    }
+  | {
+      op: "set_struct_field";
+      field: string;
+      struct_field: string;
+      value_kind: LocalStructFieldKind;
+      value: IrExpr;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
+  | {
+      op: "toggle_struct_field";
+      field: string;
+      struct_field: string;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
+  | {
+      op: "reset_struct";
+      field: string;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
+  | {
+      op: "push_struct";
+      field: string;
+      fields: Record<string, IrExpr>;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
+  | {
+      op: "update_struct_at";
+      field: string;
+      index: IrExpr;
+      fields: Record<string, IrExpr>;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
+  | {
+      op: "toggle_struct_at";
+      field: string;
+      index: IrExpr;
+      struct_field: string;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
+  | {
+      op: "reset_struct_list";
+      field: string;
+      index_var?: string;
+      key_expr?: IrExpr;
     }
   | { op: "clipboard_write"; value: EffectArgExpr }
   | { op: "clipboard_read"; target_field: string }
@@ -208,6 +305,7 @@ export interface LocalSetterBinding {
   valueKind: "bool" | "number" | "string" | "string_list";
   formatTemplate?: string;
   index_var?: string;
+  key_expr?: IrExpr;
 }
 
 export interface LocalWidgetActionBinding {
@@ -328,7 +426,13 @@ export type IrValue =
       offset_y: number;
       blur_radius: number;
     }
-  | { kind: "state"; path: string[]; source?: StateSource; index_var?: string }
+  | {
+      kind: "state";
+      path: string[];
+      source?: StateSource;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
   | { kind: "loop_item"; var_name: string; path: string[] }
   | { kind: "loop_index"; var_name: string }
   | { kind: "expr"; expr: IrExpr }
@@ -367,7 +471,13 @@ export type IrValue =
 export type IrChild =
   | { kind: "node"; node: IrNode }
   | { kind: "text"; value: string }
-  | { kind: "state"; path: string[]; source?: StateSource; index_var?: string }
+  | {
+      kind: "state";
+      path: string[];
+      source?: StateSource;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
   | { kind: "loop_item"; var_name: string; path: string[] }
   | { kind: "loop_index"; var_name: string }
   | { kind: "expr"; expr: IrExpr }
@@ -392,6 +502,7 @@ export interface IrNode {
   states?: Partial<Record<InteractionState, Record<string, IrValue>>>;
   dark?: DarkStyleOverrides;
   data_styles?: IrDataStyleRule[];
+  dynamic_styles?: Record<string, IrValue>;
   children: IrChild[];
   debug?: IrDebugMeta;
 }

@@ -9,8 +9,10 @@ import { emitLottiePoolConstants } from "./lottie_emit.ts";
 import {
   collectReferencedFontAssets,
   emitColorLerpHelper,
+  emitHexColorParserHelper,
   emitImagePoolConstants,
   emitSvgPoolConstants,
+  irNodeHasDynamicColor,
   type TreeAnimAnalysis,
 } from "./emit.ts";
 import { irNodeHasTag } from "./emit/context.ts";
@@ -104,6 +106,7 @@ export function generateAppRouterRs(
     ...(tree.errorEntries ?? []).map((b) => b.ir.root),
   ];
   const hasAnyComboBox = trackShortcutInputs && allIrRoots.some((r) => irNodeHasTag(r, "ComboBox"));
+  const hasAnyDynamicColor = allIrRoots.some((r) => irNodeHasDynamicColor(r));
 
   const col: RouterEmitCollector = {
     outDir,
@@ -253,6 +256,7 @@ export function generateAppRouterRs(
     ...lottieConsts,
     ...(lottieConsts.length > 0 ? [""] : []),
     ...emitColorLerpHelper(),
+    ...(hasAnyDynamicColor ? ["", ...emitHexColorParserHelper()] : []),
     "",
     ...emitAppTaskTrait(),
     "",

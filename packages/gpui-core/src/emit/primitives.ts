@@ -2,6 +2,9 @@ import {
   StaticEvalError,
   toSnakeCase,
   type IrValue,
+  type LocalStructField,
+  type LocalStructFieldKind,
+  type LocalStructInitialValue,
   type PrimitiveTag,
 } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
@@ -142,11 +145,93 @@ export function formatFloat(n: number): string {
   return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
 }
 
+export function emitStructFieldRustType(kind: LocalStructFieldKind): string {
+  switch (kind) {
+    case "bool":
+      return "bool";
+    case "int":
+      return "i32";
+    case "float":
+      return "f32";
+    case "string":
+      return "String";
+    case "string_list":
+      return "Vec<String>";
+  }
+}
+
+export function emitStructFieldInitialExpr(
+  kind: LocalStructFieldKind,
+  value: LocalStructInitialValue,
+): string {
+  switch (kind) {
+    case "bool":
+      return String(Boolean(value));
+    case "int":
+      return `${Math.round(Number(value))}`;
+    case "float":
+      return formatFloat(Number(value));
+    case "string":
+      return `${escapeRustString(String(value))}.to_string()`;
+    case "string_list": {
+      const arr = Array.isArray(value) ? value : [];
+      if (arr.length === 0) return "Vec::new()";
+      const items = arr.map((s) => `${escapeRustString(String(s))}.to_string()`).join(", ");
+      return `vec![${items}]`;
+    }
+  }
+}
+
+export function emitStructLiteralExpr(
+  structName: string,
+  fields: readonly LocalStructField[],
+  initial: Record<string, LocalStructInitialValue>,
+  modPrefix?: string,
+): string {
+  const structIdent = assertIdent(structName, "struct name");
+  const typePath = modPrefix
+    ? `${assertIdent(modPrefix, "state module")}::${structIdent}`
+    : structIdent;
+  const assigns = fields.map((f) => {
+    const fIdent = assertIdent(f.rust_name, "struct field");
+    const rawVal = Object.prototype.hasOwnProperty.call(initial, f.rust_name)
+      ? initial[f.rust_name]!
+      : initial[f.name]!;
+    return `${fIdent}: ${emitStructFieldInitialExpr(f.kind, rawVal)}`;
+  });
+  return `${typePath} { ${assigns.join(", ")} }`;
+}
+
+export function emitStructListLiteralExpr(
+  structName: string,
+  fields: readonly LocalStructField[],
+  initial: readonly Record<string, LocalStructInitialValue>[],
+  modPrefix?: string,
+): string {
+  if (initial.length === 0) return "Vec::new()";
+  const items = initial.map((row) =>
+    emitStructLiteralExpr(structName, fields, row, modPrefix),
+  );
+  return `vec![${items.join(", ")}]`;
+}
+
+function resolveUiStructModPrefix(ctx: EmitViewContext): string | undefined {
+  if (ctx.uiStateModPath) return ctx.uiStateModPath;
+  if (ctx.uiMsgPath?.includes("::")) {
+    return ctx.uiMsgPath.slice(0, ctx.uiMsgPath.lastIndexOf("::"));
+  }
+  if (ctx.mode.msgPath?.includes("::")) {
+    return ctx.mode.msgPath.slice(0, ctx.mode.msgPath.lastIndexOf("::"));
+  }
+  return undefined;
+}
+
 export function statePathExpr(
   path: string[],
   ctx: EmitViewContext,
   source?: StateSource,
   indexVar?: string,
+  keyStrExpr?: string,
 ): string {
   const segments = path.map((seg) => assertIdent(toSnakeCase(seg), "field"));
   const recv =
@@ -156,27 +241,88 @@ export function statePathExpr(
         ? (ctx.uiReceiver ?? "state")
         : "state";
   const base = `${recv}.${segments.join(".")}`;
-  if (indexVar && source !== "data" && path.length === 1) {
-    const idx = assertIdent(indexVar, "loop index");
+  if ((indexVar || keyStrExpr) && source !== "data" && (path.length === 1 || path.length === 2)) {
     const decl = ctx.autoMessages?.decls.find((d) => d.id === segments[0]);
-    if (decl && "scoped_by_index" in decl && decl.scoped_by_index) {
-      switch (decl.kind) {
-        case "bool":
-          return `${base}.get(&${idx}).copied().unwrap_or(${decl.initial})`;
-        case "int":
-          return `${base}.get(&${idx}).copied().unwrap_or(${Math.round(decl.initial)})`;
-        case "float":
-          return `${base}.get(&${idx}).copied().unwrap_or(${formatFloat(decl.initial)})`;
-        case "string":
-          return `${base}.get(&${idx}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)})`;
-        case "string_list": {
-          if (decl.initial.length === 0) {
-            return `${base}.get(&${idx}).map(|v| v.as_slice()).unwrap_or(&[])`;
+    const useKey = Boolean(
+      keyStrExpr && decl && "scoped_by_key" in decl && decl.scoped_by_key,
+    );
+    const useIdx = Boolean(
+      !useKey && indexVar && decl && "scoped_by_index" in decl && decl.scoped_by_index,
+    );
+    if (decl && (useKey || useIdx)) {
+      const mapBase = `${recv}.${segments[0]!}`;
+      const lookupArg = useKey
+        ? `&${keyStrExpr!}`
+        : `&${assertIdent(indexVar!, "loop index")}`;
+
+      if (path.length === 1) {
+        switch (decl.kind) {
+          case "bool":
+            return `${mapBase}.get(${lookupArg}).copied().unwrap_or(${decl.initial})`;
+          case "int":
+            return `${mapBase}.get(${lookupArg}).copied().unwrap_or(${Math.round(decl.initial)})`;
+          case "float":
+            return `${mapBase}.get(${lookupArg}).copied().unwrap_or(${formatFloat(decl.initial)})`;
+          case "string":
+            return `${mapBase}.get(${lookupArg}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)})`;
+          case "string_list": {
+            if (decl.initial.length === 0) {
+              return `${mapBase}.get(${lookupArg}).map(|v| v.as_slice()).unwrap_or(&[])`;
+            }
+            const items = decl.initial
+              .map((s) => `${escapeRustString(s)}.to_string()`)
+              .join(", ");
+            return `${mapBase}.get(${lookupArg}).cloned().unwrap_or_else(|| vec![${items}])`;
           }
-          const items = decl.initial
-            .map((s) => `${escapeRustString(s)}.to_string()`)
-            .join(", ");
-          return `${base}.get(&${idx}).cloned().unwrap_or_else(|| vec![${items}])`;
+          case "struct": {
+            const initExpr = emitStructLiteralExpr(
+              decl.struct_name,
+              decl.fields,
+              decl.initial,
+              resolveUiStructModPrefix(ctx),
+            );
+            return `${mapBase}.get(${lookupArg}).cloned().unwrap_or_else(|| ${initExpr})`;
+          }
+          case "struct_list": {
+            if (decl.initial.length === 0) {
+              return `${mapBase}.get(${lookupArg}).map(|v| v.as_slice()).unwrap_or(&[])`;
+            }
+            const initExpr = emitStructListLiteralExpr(
+              decl.struct_name,
+              decl.fields,
+              decl.initial,
+              resolveUiStructModPrefix(ctx),
+            );
+            return `${mapBase}.get(${lookupArg}).cloned().unwrap_or_else(|| ${initExpr})`;
+          }
+        }
+      } else if (path.length === 2 && decl.kind === "struct") {
+        const field = decl.fields.find((f) => f.rust_name === segments[1]);
+        if (field) {
+          const fIdent = assertIdent(field.rust_name, "struct field");
+          const initVal = Object.prototype.hasOwnProperty.call(decl.initial, field.rust_name)
+            ? decl.initial[field.rust_name]!
+            : decl.initial[field.name]!;
+          switch (field.kind) {
+            case "bool":
+              return `${mapBase}.get(${lookupArg}).map(|s| s.${fIdent}).unwrap_or(${Boolean(initVal)})`;
+            case "int":
+              return `${mapBase}.get(${lookupArg}).map(|s| s.${fIdent}).unwrap_or(${Math.round(Number(initVal))})`;
+            case "float":
+              return `${mapBase}.get(${lookupArg}).map(|s| s.${fIdent}).unwrap_or(${formatFloat(Number(initVal))})`;
+            case "string":
+              return `${mapBase}.get(${lookupArg}).map(|s| s.${fIdent}.as_str()).unwrap_or(${escapeRustString(String(initVal))})`;
+            case "string_list": {
+              const arr = Array.isArray(initVal) ? initVal : [];
+              if (arr.length === 0) {
+                return `${mapBase}.get(${lookupArg}).map(|s| s.${fIdent}.as_slice()).unwrap_or(&[])`;
+              }
+              const items = arr
+                .map((s) => `${escapeRustString(String(s))}.to_string()`)
+                .join(", ");
+              return `${mapBase}.get(${lookupArg}).map(|s| s.${fIdent}.clone()).unwrap_or_else(|| vec![${items}])`;
+            }
+          }
         }
       }
     }

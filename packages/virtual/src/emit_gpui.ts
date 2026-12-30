@@ -88,7 +88,13 @@ export function emitGpuiVirtualNode(
       const scrollKey = resolveScrollKeyExpr(spec.id, helpers);
       const rawIdLit = escapeRustString(spec.id);
       const itemsSlice = emitVirtualItemsSlice(node, helpers);
-      const cfgExpr = emitVirtualWindowConfig(spec, node.props.scroll_offset, helpers);
+      const cfgExpr = emitVirtualWindowConfig(
+        spec,
+        node.props.scroll_offset,
+        helpers,
+        node.props.viewport_size,
+        node.props.measured_sizes,
+      );
       const loopBody = extractVirtualLoopBody(node);
       const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const innerExpr = `{ let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit})); ${NS}::virtual_list(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr}) }`;
@@ -101,7 +107,13 @@ export function emitGpuiVirtualNode(
       const scrollKey = resolveScrollKeyExpr(spec.id, helpers);
       const rawIdLit = escapeRustString(spec.id);
       const itemsSlice = emitVirtualItemsSlice(node, helpers);
-      const cfgExpr = emitVirtualWindowConfig(spec, node.props.scroll_offset, helpers);
+      const cfgExpr = emitVirtualWindowConfig(
+        spec,
+        node.props.scroll_offset,
+        helpers,
+        node.props.viewport_size,
+        node.props.measured_sizes,
+      );
       const loopBody = extractVirtualLoopBody(node);
       const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const innerExpr = `{ let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit})); ${NS}::virtual_grid(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr}) }`;
@@ -114,7 +126,13 @@ export function emitGpuiVirtualNode(
       const scrollKey = resolveScrollKeyExpr(spec.id, helpers);
       const rawIdLit = escapeRustString(spec.id);
       const itemsSlice = emitVirtualItemsSlice(node, helpers);
-      const cfgExpr = emitVirtualWindowConfig(spec, node.props.scroll_offset, helpers);
+      const cfgExpr = emitVirtualWindowConfig(
+        spec,
+        node.props.scroll_offset,
+        helpers,
+        node.props.viewport_size,
+        node.props.measured_sizes,
+      );
       const loopBody = extractVirtualLoopBody(node);
       const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const headerNode = node.props.header?.kind === "node" ? node.props.header.node : undefined;

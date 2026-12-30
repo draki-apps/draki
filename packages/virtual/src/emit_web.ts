@@ -1,6 +1,7 @@
 import type { EngineEmitHelpers, IrNode, IrValue } from "@draki/core";
 import {
   emitOnScrollCallback,
+  emitOnViewportResizeCallback,
   emitVirtualItemsSlice,
   emitVirtualLoopBodyExpr,
   emitVirtualWindowConfig,
@@ -10,6 +11,7 @@ import {
   hasOuterBoxStyle,
   readVirtualSpec,
 } from "./emit_shared.ts";
+import type { VirtualSpecData } from "./primitives.ts";
 
 const NS = "draki_plugin_virtual::web";
 
@@ -66,6 +68,45 @@ function wrapWebBoxStyle(
   return `draki_web_core::container(${innerExpr}).style(${style})`;
 }
 
+function emitWebVirtualCall(
+  kind: "list" | "grid" | "table",
+  idLit: string,
+  headerArg: string | undefined,
+  node: IrNode,
+  spec: VirtualSpecData,
+  helpers: EngineEmitHelpers,
+): string {
+  const itemsSlice = emitVirtualItemsSlice(node, helpers);
+  const cfgExpr = emitVirtualWindowConfig(
+    spec,
+    node.props.scroll_offset,
+    helpers,
+    node.props.viewport_size,
+    node.props.measured_sizes,
+  );
+  const onScroll = emitOnScrollCallback(node, helpers);
+  const loopBody = extractVirtualLoopBody(node);
+  const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
+  const renderClosure = `|${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr}`;
+  const headerPrefix = headerArg !== undefined ? `${headerArg}, ` : "";
+  const hasViewportResize = node.props.on_viewport_resize !== undefined;
+  const shouldThrottle = spec.throttleScroll === true;
+
+  if (hasViewportResize) {
+    const onResize = emitOnViewportResizeCallback(node, helpers);
+    if (shouldThrottle) {
+      return `{ let __draki_vitems = ${itemsSlice}; let mut __draki_vcfg = ${cfgExpr}; __draki_vcfg.count = __draki_vitems.len(); let __draki_vcfg_check = __draki_vcfg.clone(); let __draki_prev_off = __draki_vcfg.scroll_offset; let __draki_prev_vp = __draki_vcfg.viewport_size; let __draki_on_scroll = ${onScroll}; ${NS}::virtual_${kind}_measured(${idLit}, ${headerPrefix}__draki_vitems, __draki_vcfg, move |__scroll_offset: f32| { if draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check, __draki_prev_off, __draki_prev_vp, __scroll_offset, __draki_prev_vp) { __draki_on_scroll(__scroll_offset) } else { AppMessage::Noop } }, ${onResize}, ${renderClosure}) }`;
+    }
+    return `${NS}::virtual_${kind}_measured(${idLit}, ${headerPrefix}${itemsSlice}, ${cfgExpr}, ${onScroll}, ${onResize}, ${renderClosure})`;
+  }
+
+  if (shouldThrottle) {
+    return `{ let __draki_vitems = ${itemsSlice}; let mut __draki_vcfg = ${cfgExpr}; __draki_vcfg.count = __draki_vitems.len(); let __draki_vcfg_check = __draki_vcfg.clone(); let __draki_prev_off = __draki_vcfg.scroll_offset; let __draki_prev_vp = __draki_vcfg.viewport_size; let __draki_on_scroll = ${onScroll}; ${NS}::virtual_${kind}(${idLit}, ${headerPrefix}__draki_vitems, __draki_vcfg, move |__scroll_offset: f32| { if draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check, __draki_prev_off, __draki_prev_vp, __scroll_offset, __draki_prev_vp) { __draki_on_scroll(__scroll_offset) } else { AppMessage::Noop } }, ${renderClosure}) }`;
+  }
+
+  return `${NS}::virtual_${kind}(${idLit}, ${headerPrefix}${itemsSlice}, ${cfgExpr}, ${onScroll}, ${renderClosure})`;
+}
+
 export function emitWebVirtualNode(
   node: IrNode,
   helpers: EngineEmitHelpers,
@@ -74,45 +115,30 @@ export function emitWebVirtualNode(
     case "VirtualList": {
       const spec = readVirtualSpec(node, "virtual_list");
       const idLit = escapeRustString(spec.id);
-      const itemsSlice = emitVirtualItemsSlice(node, helpers);
-      const cfgExpr = emitVirtualWindowConfig(spec, node.props.scroll_offset, helpers);
-      const onScroll = emitOnScrollCallback(node, helpers);
-      const loopBody = extractVirtualLoopBody(node);
-      const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
-      const callExpr = `${NS}::virtual_list(${idLit}, ${itemsSlice}, ${cfgExpr}, ${onScroll}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+      const callExpr = emitWebVirtualCall("list", idLit, undefined, node, spec, helpers);
       return wrapWebBoxStyle(callExpr, node, helpers);
     }
 
     case "VirtualGrid": {
       const spec = readVirtualSpec(node, "virtual_grid");
       const idLit = escapeRustString(spec.id);
-      const itemsSlice = emitVirtualItemsSlice(node, helpers);
-      const cfgExpr = emitVirtualWindowConfig(spec, node.props.scroll_offset, helpers);
-      const onScroll = emitOnScrollCallback(node, helpers);
-      const loopBody = extractVirtualLoopBody(node);
-      const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
-      const callExpr = `${NS}::virtual_grid(${idLit}, ${itemsSlice}, ${cfgExpr}, ${onScroll}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+      const callExpr = emitWebVirtualCall("grid", idLit, undefined, node, spec, helpers);
       return wrapWebBoxStyle(callExpr, node, helpers);
     }
 
     case "VirtualTable": {
       const spec = readVirtualSpec(node, "virtual_table");
       const idLit = escapeRustString(spec.id);
-      const itemsSlice = emitVirtualItemsSlice(node, helpers);
-      const cfgExpr = emitVirtualWindowConfig(spec, node.props.scroll_offset, helpers);
-      const onScroll = emitOnScrollCallback(node, helpers);
-      const loopBody = extractVirtualLoopBody(node);
-      const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const headerNode = node.props.header?.kind === "node" ? node.props.header.node : undefined;
 
       let tableExpr: string;
       if (headerNode && spec.stickyHeader === false) {
         const headerExpr = helpers.emitChild(headerNode);
-        const bodyCall = `${NS}::virtual_table(${idLit}, None, ${itemsSlice}, ${cfgExpr}, ${onScroll}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+        const bodyCall = emitWebVirtualCall("table", idLit, "None", node, spec, helpers);
         tableExpr = `draki_web_core::column(vec![${headerExpr}, ${bodyCall}]).data("virtual-id", ${idLit}).data("virtual-kind", "table").data("virtual-sticky-header", "false").style(draki_web_core::WebStyle::new().width(draki_web_core::WebLength::Fill).height(draki_web_core::WebLength::Fill))`;
       } else {
         const headerArg = headerNode ? `Some(${helpers.emitChild(headerNode)})` : "None";
-        tableExpr = `${NS}::virtual_table(${idLit}, ${headerArg}, ${itemsSlice}, ${cfgExpr}, ${onScroll}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+        tableExpr = emitWebVirtualCall("table", idLit, headerArg, node, spec, helpers);
       }
       return wrapWebBoxStyle(tableExpr, node, helpers);
     }

@@ -3,21 +3,29 @@ import {
   toPascalCase,
   type IrExpr,
   type IrValue,
-  type LocalStateDecl,
-  type LocalStateOp,
   type PrimitiveTag,
 } from "@draki/core";
-import { collectLocalActionRuntimeSpec } from "../state/collector.ts";
+import {
+  collectLocalActionRuntimeSpec,
+  type RuntimeExprPayload,
+} from "../state/collector.ts";
 import type { EmitViewContext } from "./context.ts";
-import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
-import { COPY_RETURN_OPS, STRING_RETURN_OPS } from "./ops.ts";
+import {
+  emitIrBoolExpr,
+  emitIrExpr,
+  emitKeyStringExpr,
+  emitStateReadExpr,
+} from "./expr.ts";
+import { COPY_RETURN_OPS, STRING_RETURN_OPS, USIZE_RETURN_OPS } from "./ops.ts";
 import {
   assertIdent,
-  emitStateValueExpr,
   escapeRustString,
   formatFloat,
   getLoopVarInfo,
-  isScopedLocalState,
+  isDeclScopedByIndex,
+  isDeclScopedByKey,
+  isScopedLocalStateInfo,
+  lookupEffectiveLocalStateKind,
   lookupLocalStateDecl,
   loopItemExpr,
   statePathExpr,
@@ -78,22 +86,37 @@ function emitContractActionArg(
     return `params.${assertIdent(arg.name, "route param")}.to_string()`;
   }
   if (arg.kind === "state") {
-    const scopedDecl = isScopedLocalState(arg.path, ctx, arg.source, arg.index_var);
-    if (scopedDecl && arg.index_var) {
-      const readExpr = emitStateValueExpr(arg.path, ctx, arg.source, arg.index_var);
-      if (scopedDecl.kind === "bool" || scopedDecl.kind === "int" || scopedDecl.kind === "float") {
+    const scoped = isScopedLocalStateInfo(
+      arg.path,
+      ctx,
+      arg.source,
+      arg.index_var,
+      arg.key_expr,
+    );
+    if (scoped) {
+      const readExpr = emitStateReadExpr(
+        arg.path,
+        ctx,
+        arg.source,
+        arg.index_var,
+        arg.key_expr,
+      );
+      const effKind = scoped.structField ? scoped.structField.kind : scoped.decl.kind;
+      if (effKind === "bool" || effKind === "int" || effKind === "float") {
         return readExpr;
       }
-      if (scopedDecl.kind === "string") return `${readExpr}.to_string()`;
+      if (effKind === "string") return `${readExpr}.to_string()`;
+      if (effKind === "struct") return `${readExpr}.clone()`;
       return `${readExpr}.to_vec()`;
     }
     const code = statePathExpr(arg.path, ctx, arg.source);
-    if (arg.source !== "data" && arg.path.length === 1 && ctx.autoMessages) {
-      const decl = ctx.autoMessages.decls.find((d) => d.id === arg.path[0]);
-      if (decl?.kind === "bool" || decl?.kind === "int" || decl?.kind === "float") {
-        return code;
-      }
-      if (decl?.kind === "text_editor") {
+    const effectiveKind = lookupEffectiveLocalStateKind(arg.path, ctx, arg.source);
+    if (effectiveKind === "bool" || effectiveKind === "int" || effectiveKind === "float") {
+      return code;
+    }
+    if (effectiveKind === "text_editor" && arg.path.length === 1 && ctx.autoMessages) {
+      const decl = lookupLocalStateDecl(arg.path, ctx, arg.source);
+      if (decl) {
         const cacheField = ctx.autoMessages.markTextEditorCached(decl.id);
         return `${ctx.uiReceiver ?? "state"}.${cacheField}.clone()`;
       }
@@ -129,21 +152,20 @@ function emitLocalContractAction(
   return ctx.dataMsgWrap ? ctx.dataMsgWrap(inner) : inner;
 }
 
-function emitSetExprValueArg(
-  op: Extract<LocalStateOp, { op: "set_expr" }>,
-  decl: LocalStateDecl,
+function emitRuntimeExprArg(
+  payload: RuntimeExprPayload,
   ctx: EmitViewContext,
 ): string {
-  const expr = op.expr;
-  if (decl.kind === "bool") {
+  const { kind, expr } = payload;
+  if (kind === "bool") {
     return emitIrBoolExpr(expr, ctx);
   }
-  if (decl.kind === "int") {
+  if (kind === "int") {
     if (expr.kind === "literal_number") return `${Math.round(expr.value)}_i32`;
     if (expr.kind === "state") {
-      const srcDecl = lookupLocalStateDecl(expr.path, ctx, expr.source);
+      const effKind = lookupEffectiveLocalStateKind(expr.path, ctx, expr.source);
       const code = emitIrExpr(expr, ctx);
-      return srcDecl?.kind === "int" ? code : `(${code}) as i32`;
+      return effKind === "int" ? code : `(${code}) as i32`;
     }
     if (expr.kind === "loop_item") {
       const code = loopItemExpr(expr.var_name, expr.path);
@@ -156,12 +178,12 @@ function emitSetExprValueArg(
       ? `(*${code}) as i32`
       : `(${code}) as i32`;
   }
-  if (decl.kind === "float") {
+  if (kind === "float") {
     if (expr.kind === "literal_number") return formatFloat(expr.value);
     if (expr.kind === "state") {
-      const srcDecl = lookupLocalStateDecl(expr.path, ctx, expr.source);
+      const effKind = lookupEffectiveLocalStateKind(expr.path, ctx, expr.source);
       const code = emitIrExpr(expr, ctx);
-      return srcDecl?.kind === "float" ? code : `(${code}) as f32`;
+      return effKind === "float" ? code : `(${code}) as f32`;
     }
     if (expr.kind === "loop_item") {
       const code = loopItemExpr(expr.var_name, expr.path);
@@ -174,7 +196,24 @@ function emitSetExprValueArg(
       ? `(*${code}) as f32`
       : `(${code}) as f32`;
   }
-  if (decl.kind === "string") {
+  if (kind === "usize") {
+    if (expr.kind === "literal_number") return `${Math.max(0, Math.trunc(expr.value))}usize`;
+    if (expr.kind === "loop_index") return assertIdent(expr.var_name, "loop index");
+    if (expr.kind === "op_call" && USIZE_RETURN_OPS.has(expr.op)) {
+      return emitIrExpr(expr, ctx);
+    }
+    if (expr.kind === "loop_item") {
+      const code = loopItemExpr(expr.var_name, expr.path);
+      return !getLoopVarInfo(expr.var_name, ctx).owned && expr.path.length === 0
+        ? `(*${code}) as usize`
+        : `(${code}) as usize`;
+    }
+    const code = emitIrExpr(expr, ctx);
+    return expr.kind === "op_var" && (!expr.path || expr.path.length === 0)
+      ? `(*${code}) as usize`
+      : `(${code}) as usize`;
+  }
+  if (kind === "string") {
     if (expr.kind === "literal_string") return `${escapeRustString(expr.value)}.to_string()`;
     if (expr.kind === "param") {
       return `params.${assertIdent(expr.name, "route param")}.to_string()`;
@@ -189,17 +228,26 @@ function emitSetExprValueArg(
       return `${emitIrExpr(expr, ctx)}.to_string()`;
     }
     if (expr.kind === "state") {
-      const scopedDecl = isScopedLocalState(expr.path, ctx, expr.source, expr.index_var);
-      if (scopedDecl && expr.index_var) {
-        return `${emitStateValueExpr(expr.path, ctx, expr.source, expr.index_var)}.to_string()`;
+      const scoped = isScopedLocalStateInfo(
+        expr.path,
+        ctx,
+        expr.source,
+        expr.index_var,
+        expr.key_expr,
+      );
+      if (scoped) {
+        return `${emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)}.to_string()`;
       }
-      const srcDecl = lookupLocalStateDecl(expr.path, ctx, expr.source);
-      if (srcDecl?.kind === "text_editor" && ctx.autoMessages) {
-        const cacheField = ctx.autoMessages.markTextEditorCached(srcDecl.id);
-        return `${ctx.uiReceiver ?? "state"}.${cacheField}.clone()`;
+      const effKind = lookupEffectiveLocalStateKind(expr.path, ctx, expr.source);
+      if (effKind === "text_editor" && expr.path.length === 1 && ctx.autoMessages) {
+        const srcDecl = lookupLocalStateDecl(expr.path, ctx, expr.source);
+        if (srcDecl) {
+          const cacheField = ctx.autoMessages.markTextEditorCached(srcDecl.id);
+          return `${ctx.uiReceiver ?? "state"}.${cacheField}.clone()`;
+        }
       }
       const code = statePathExpr(expr.path, ctx, expr.source);
-      if (srcDecl?.kind === "string") return `${code}.clone()`;
+      if (effKind === "string") return `${code}.clone()`;
       return `AsRef::<str>::as_ref(&${code}).to_string()`;
     }
     if (expr.kind === "loop_item") {
@@ -212,9 +260,31 @@ function emitSetExprValueArg(
     const code = emitIrExpr(expr, ctx);
     return `AsRef::<str>::as_ref(&${code}).to_string()`;
   }
-  throw new StaticEvalError(
-    `Dynamic setter on state field "${decl.id}" (${decl.kind}) is not supported.`,
-  );
+  if (kind === "string_list") {
+    if (expr.kind === "literal_string_list") {
+      return `vec![${expr.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`;
+    }
+    if (expr.kind === "state") {
+      const scoped = isScopedLocalStateInfo(
+        expr.path,
+        ctx,
+        expr.source,
+        expr.index_var,
+        expr.key_expr,
+      );
+      if (scoped) {
+        return `${emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)}.to_vec()`;
+      }
+      return `${statePathExpr(expr.path, ctx, expr.source)}.clone()`;
+    }
+    if (expr.kind === "loop_item") {
+      return `${loopItemExpr(expr.var_name, expr.path)}.clone()`;
+    }
+    const code = emitIrExpr(expr, ctx);
+    if (ctx.hoistPool?.isHoistedIdent(code)) return `${code}.clone()`;
+    return code;
+  }
+  throw new StaticEvalError(`Unsupported runtime payload kind "${String(kind)}".`);
 }
 
 function emitLocalUiAction(
@@ -235,29 +305,40 @@ function emitLocalUiAction(
     only &&
     only.op === "remove_at" &&
     only.index_var !== undefined &&
-    only.scope_index_var === undefined
+    only.scope_index_var === undefined &&
+    only.key_expr === undefined
   ) {
     const variant = ctx.autoMessages.registerIndexedRemove(only.field);
     variantExpr = `${variant}(${assertIdent(only.index_var, "loop index")})`;
   } else if (only && only.op === "set_expr") {
     const decl = ctx.autoMessages.getDecl(only.field);
-    const isScoped =
-      only.index_var !== undefined &&
-      "scoped_by_index" in decl &&
-      decl.scoped_by_index === true;
-    const variant = ctx.autoMessages.registerSetter(only.field, undefined, isScoped);
-    const valArg = emitSetExprValueArg(only, decl, ctx);
-    variantExpr = isScoped
-      ? `${variant}(${assertIdent(only.index_var!, "loop index")}, ${valArg})`
-      : `${variant}(${valArg})`;
+    if (
+      decl.kind !== "bool" &&
+      decl.kind !== "int" &&
+      decl.kind !== "float" &&
+      decl.kind !== "string"
+    ) {
+      throw new StaticEvalError(
+        `Dynamic setter on state field "${decl.id}" (${decl.kind}) is not supported.`,
+      );
+    }
+    const isKeyScoped = only.key_expr !== undefined && isDeclScopedByKey(decl);
+    const isIndexScoped = !isKeyScoped && only.index_var !== undefined && isDeclScopedByIndex(decl);
+    const scopeMode = isKeyScoped ? "key" : isIndexScoped ? "index" : false;
+    const variant = ctx.autoMessages.registerSetter(only.field, undefined, scopeMode);
+    const valArg = emitRuntimeExprArg({ kind: decl.kind, expr: only.expr }, ctx);
+    variantExpr = isKeyScoped
+      ? `${variant}(${emitKeyStringExpr(only.key_expr!, ctx)}, ${valArg})`
+      : isIndexScoped
+        ? `${variant}(${assertIdent(only.index_var!, "loop index")}, ${valArg})`
+        : `${variant}(${valArg})`;
   } else {
-    const spec = collectLocalActionRuntimeSpec(val.ops);
+    const spec = collectLocalActionRuntimeSpec(val.ops, (f) => ctx.autoMessages!.getDecl(f));
     const variant = ctx.autoMessages.registerAction(val.ops);
     const runtimeArgs: string[] = [
       ...spec.indexVars.map((iv) => assertIdent(iv, "loop index")),
-      ...spec.setExprOps.map((setOp) =>
-        emitSetExprValueArg(setOp, ctx.autoMessages!.getDecl(setOp.field), ctx),
-      ),
+      ...spec.keyExprs.map((ke) => emitKeyStringExpr(ke, ctx)),
+      ...spec.exprPayloads.map((ep) => emitRuntimeExprArg(ep, ctx)),
     ];
     variantExpr =
       runtimeArgs.length > 0 ? `${variant}(${runtimeArgs.join(", ")})` : variant;
@@ -441,14 +522,21 @@ export function emitDirectAppMessageExpr(
   );
 }
 
-export function emitPayloadMessageClosure(
+export interface PayloadClosureParts {
+  preludeLets: string[];
+  param: string;
+  body: string;
+  needsMove: boolean;
+}
+
+export function emitPayloadMessageParts(
   val: IrValue,
   tag: PrimitiveTag,
   propName: string,
   ctx: EmitViewContext,
   argExpr = "v",
   paramName = "v",
-): string {
+): PayloadClosureParts {
   if (
     val.kind === "router_action" ||
     val.kind === "theme_action" ||
@@ -464,15 +552,22 @@ export function emitPayloadMessageClosure(
       val.kind === "theme_action" ||
       val.kind === "route_action"
     ) {
-      return `|_| ${unitMsg}`;
+      return { preludeLets: [], param: "_", body: unitMsg, needsMove: false };
     }
-    return `{ let __draki_msg = ${unitMsg}; move |_| __draki_msg.clone() }`;
+    return {
+      preludeLets: [`let __draki_msg = ${unitMsg};`],
+      param: "_",
+      body: "__draki_msg.clone()",
+      needsMove: true,
+    };
   }
 
   let variant: string;
   let enumPath: string;
   let wrap: ((inner: string) => string) | undefined;
   let scopedIndexIdent: string | undefined;
+  const preludeLets: string[] = [];
+  let scopedKeyBinding: string | undefined;
 
   if (val.kind === "local_setter") {
     if (!ctx.autoMessages) {
@@ -480,9 +575,14 @@ export function emitPayloadMessageClosure(
         `<${tag} ${propName}> uses useUiState() setter outside an auto-state module.`,
       );
     }
-    const isScoped = val.index_var !== undefined;
-    variant = ctx.autoMessages.registerSetter(val.field, val.formatTemplate, isScoped);
-    if (isScoped) {
+    const isKeyScoped = val.key_expr !== undefined;
+    const isIndexScoped = !isKeyScoped && val.index_var !== undefined;
+    const scopeMode = isKeyScoped ? "key" : isIndexScoped ? "index" : false;
+    variant = ctx.autoMessages.registerSetter(val.field, val.formatTemplate, scopeMode);
+    if (isKeyScoped) {
+      preludeLets.push(`let __draki_key = ${emitKeyStringExpr(val.key_expr!, ctx)};`);
+      scopedKeyBinding = "__draki_key.clone()";
+    } else if (isIndexScoped) {
       scopedIndexIdent = assertIdent(val.index_var!, "loop index");
     }
     enumPath = resolveMsgEnumPath("ui", tag, propName, ctx);
@@ -511,10 +611,56 @@ export function emitPayloadMessageClosure(
     );
   }
 
-  const payloadArgs = scopedIndexIdent ? `${scopedIndexIdent}, ${argExpr}` : argExpr;
+  const payloadArgs = scopedKeyBinding
+    ? `${scopedKeyBinding}, ${argExpr}`
+    : scopedIndexIdent
+      ? `${scopedIndexIdent}, ${argExpr}`
+      : argExpr;
   const raw = `${enumPath}::${variant}(${payloadArgs})`;
   const inner = wrap ? wrap(raw) : raw;
   const outer = wrapOuterLocalMessage(inner, tag, propName, ctx);
-  const movePrefix = scopedIndexIdent || paramName !== "v" ? "move " : "";
-  return `${movePrefix}|${paramName}| ${outer}`;
+  const needsMove = Boolean(scopedKeyBinding || scopedIndexIdent || paramName !== "v");
+  return { preludeLets, param: paramName, body: outer, needsMove };
+}
+
+export function emitPayloadClosureWithDisabled(
+  val: IrValue,
+  tag: PrimitiveTag,
+  propName: string,
+  ctx: EmitViewContext,
+  options?: {
+    argExpr?: string;
+    paramName?: string;
+    disabledVar?: string;
+    wrapOutput?: (expr: string) => string;
+  },
+): string {
+  const argExpr = options?.argExpr ?? "v";
+  const paramName = options?.paramName ?? "v";
+  const parts = emitPayloadMessageParts(val, tag, propName, ctx, argExpr, paramName);
+  const wrapOutput = options?.wrapOutput;
+  const wrappedBody = wrapOutput ? wrapOutput(parts.body) : parts.body;
+  let closure: string;
+  if (options?.disabledVar) {
+    const noop = ctx.mode.kind === "routed_page" ? "RouteEvent::Noop" : "AppMessage::Noop";
+    const wrappedNoop = wrapOutput ? wrapOutput(noop) : noop;
+    closure = `move |${parts.param}| if ${options.disabledVar} { ${wrappedNoop} } else { ${wrappedBody} }`;
+  } else {
+    const movePrefix = parts.needsMove ? "move " : "";
+    closure = `${movePrefix}|${parts.param}| ${wrappedBody}`;
+  }
+  return parts.preludeLets.length > 0
+    ? `{ ${parts.preludeLets.join(" ")} ${closure} }`
+    : closure;
+}
+
+export function emitPayloadMessageClosure(
+  val: IrValue,
+  tag: PrimitiveTag,
+  propName: string,
+  ctx: EmitViewContext,
+  argExpr = "v",
+  paramName = "v",
+): string {
+  return emitPayloadClosureWithDisabled(val, tag, propName, ctx, { argExpr, paramName });
 }

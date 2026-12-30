@@ -13,6 +13,7 @@ import {
 
 export const VIRTUAL_PLUGIN_NAME = "@draki/virtual";
 export const VIRTUAL_SPEC_PLUGIN = "virtual";
+export const DRAKI_BINDING_SYMBOL = Symbol.for("draki.binding");
 
 export type VirtualSpecType = "virtual_list" | "virtual_grid" | "virtual_table";
 
@@ -28,6 +29,69 @@ export interface VirtualSpecData {
   readonly viewportSize: number;
   readonly stickyIndices: readonly number[];
   readonly stickyHeader?: boolean;
+  readonly measuredSizes?: Readonly<Record<string, number>>;
+  readonly throttleScroll?: boolean;
+}
+
+const CANONICAL_NON_NEG_INT_KEY = /^(0|[1-9]\d*)$/;
+
+/** Returns `true` when `value` carries a compile-time Draki symbolic binding. */
+export function isDrakiBinding(value: unknown): boolean {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    (value as Record<symbol, unknown>)[DRAKI_BINDING_SYMBOL] !== undefined
+  );
+}
+
+/**
+ * Validates and normalizes a static `Record<number, number>` of per-index measured item sizes.
+ * Keys must be non-negative integers and values must be positive finite numbers.
+ * Returns `undefined` when the map is empty so the fast O(1) fixed-size path is preserved.
+ */
+export function normalizeStaticMeasuredSizes(
+  tag: string,
+  raw: unknown,
+  prop = "measuredSizes",
+): Record<string, number> | undefined {
+  if (
+    typeof raw !== "object" ||
+    raw === null ||
+    Array.isArray(raw) ||
+    isDrakiBinding(raw)
+  ) {
+    throw new StaticEvalError(
+      `<${tag} ${prop}={...}> expects a plain object Record<number, number> or a symbolic BTreeMap<usize, f32> state binding.`,
+      { tag, prop },
+    );
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0) return undefined;
+
+  const sorted: Array<[number, string, number]> = [];
+  for (const [key, val] of entries) {
+    const idx = Number(key);
+    if (!CANONICAL_NON_NEG_INT_KEY.test(key) || !Number.isSafeInteger(idx) || idx < 0) {
+      throw new StaticEvalError(
+        `<${tag} ${prop}> keys must be non-negative integers, got "${key}".`,
+        { tag, prop },
+      );
+    }
+    if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
+      throw new StaticEvalError(
+        `<${tag} ${prop}[${key}]> must be a positive finite number.`,
+        { tag, prop },
+      );
+    }
+    sorted.push([idx, key, val]);
+  }
+  sorted.sort((a, b) => a[0] - b[0]);
+
+  const normalized: Record<string, number> = {};
+  for (const [, key, val] of sorted) {
+    normalized[key] = val;
+  }
+  return normalized;
 }
 
 const VIRTUAL_BOX_STYLE_PROPS: readonly string[] = [
@@ -56,6 +120,9 @@ const VIRTUAL_LIST_ALLOWED_PROPS = new Set<string>([
   "items",
   "scroll_offset",
   "on_scroll",
+  "viewport_size",
+  "on_viewport_resize",
+  "measured_sizes",
   ...VIRTUAL_BOX_STYLE_PROPS,
 ]);
 
@@ -65,6 +132,9 @@ const VIRTUAL_TABLE_ALLOWED_PROPS = new Set<string>([
   "items",
   "scroll_offset",
   "on_scroll",
+  "viewport_size",
+  "on_viewport_resize",
+  "measured_sizes",
   "header",
   ...VIRTUAL_BOX_STYLE_PROPS,
 ]);
@@ -129,6 +199,16 @@ function validateVirtualSpec(tag: string, raw: unknown): VirtualSpecData {
       prop: "virtualSpec",
     });
   }
+  if (obj.throttleScroll !== undefined && typeof obj.throttleScroll !== "boolean") {
+    throw new StaticEvalError(`<${tag}> virtualSpec.throttleScroll must be a boolean.`, {
+      tag,
+      prop: "virtualSpec",
+    });
+  }
+  const measuredSizes =
+    obj.measuredSizes !== undefined
+      ? normalizeStaticMeasuredSizes(tag, obj.measuredSizes, "virtualSpec.measuredSizes")
+      : undefined;
   return {
     id: obj.id.trim(),
     estimateSize: obj.estimateSize as number,
@@ -141,6 +221,8 @@ function validateVirtualSpec(tag: string, raw: unknown): VirtualSpecData {
     viewportSize: obj.viewportSize as number,
     stickyIndices: [...(rawSticky as number[])],
     ...(obj.stickyHeader !== undefined ? { stickyHeader: obj.stickyHeader as boolean } : {}),
+    ...(measuredSizes !== undefined ? { measuredSizes } : {}),
+    ...(obj.throttleScroll !== undefined ? { throttleScroll: obj.throttleScroll as boolean } : {}),
   };
 }
 
@@ -151,12 +233,24 @@ function lowerVirtualHostProps(
   props: Record<string, IrValue>,
   ctx: PrimitiveLowerContext,
 ): Set<string> {
-  const consumed = new Set<string>(["id", "virtualSpec", "items", "scrollOffset", "onScroll"]);
+  const consumed = new Set<string>([
+    "id",
+    "virtualSpec",
+    "items",
+    "scrollOffset",
+    "onScroll",
+    "viewportSize",
+    "viewport_size",
+    "onViewportResize",
+    "on_viewport_resize",
+    "measuredSizes",
+    "measured_sizes",
+  ]);
   if (allowHeader) {
     consumed.add("header");
   }
 
-  const spec = validateVirtualSpec(ctx.tag, rawProps.virtualSpec);
+  let spec = validateVirtualSpec(ctx.tag, rawProps.virtualSpec);
   const rawId = rawProps.id !== undefined ? rawProps.id : spec.id;
   if (typeof rawId === "string" && rawId.trim().length === 0) {
     throw new StaticEvalError(`<${ctx.tag} id={...}> cannot be empty.`, {
@@ -165,13 +259,6 @@ function lowerVirtualHostProps(
     });
   }
   props.id = ctx.lowerValue("id", rawId);
-
-  props.virtual_spec = {
-    kind: "plugin_data",
-    plugin: VIRTUAL_SPEC_PLUGIN,
-    type: specType,
-    data: spec,
-  };
 
   if (rawProps.items === undefined) {
     throw new StaticEvalError(`<${ctx.tag}> requires an "items" prop.`, {
@@ -201,6 +288,55 @@ function lowerVirtualHostProps(
     props.on_scroll = ctx.lowerEventHandler("onScroll", rawProps.onScroll);
   }
 
+  const rawViewportSize =
+    rawProps.viewport_size !== undefined ? rawProps.viewport_size : rawProps.viewportSize;
+  if (rawViewportSize !== undefined) {
+    props.viewport_size = ctx.lowerValue("viewportSize", rawViewportSize);
+  }
+
+  const rawOnViewportResize =
+    rawProps.on_viewport_resize !== undefined
+      ? rawProps.on_viewport_resize
+      : rawProps.onViewportResize;
+  if (rawOnViewportResize !== undefined) {
+    props.on_viewport_resize = ctx.lowerEventHandler("onViewportResize", rawOnViewportResize);
+  }
+
+  const rawMeasuredSizes =
+    rawProps.measured_sizes !== undefined ? rawProps.measured_sizes : rawProps.measuredSizes;
+  if (rawMeasuredSizes !== undefined) {
+    if (isDrakiBinding(rawMeasuredSizes)) {
+      const loweredMeasured = ctx.lowerValue("measuredSizes", rawMeasuredSizes);
+      if (
+        loweredMeasured.kind !== "state" &&
+        loweredMeasured.kind !== "expr" &&
+        loweredMeasured.kind !== "loop_item"
+      ) {
+        throw new StaticEvalError(
+          `<${ctx.tag} measuredSizes={...}> symbolic binding must reference state, loop item, or expression of type BTreeMap<usize, f32>.`,
+          { tag: ctx.tag, prop: "measuredSizes" },
+        );
+      }
+      props.measured_sizes = loweredMeasured;
+    } else {
+      const staticMeasured = normalizeStaticMeasuredSizes(
+        ctx.tag,
+        rawMeasuredSizes,
+        "measuredSizes",
+      );
+      if (staticMeasured !== undefined) {
+        spec = { ...spec, measuredSizes: staticMeasured };
+      }
+    }
+  }
+
+  props.virtual_spec = {
+    kind: "plugin_data",
+    plugin: VIRTUAL_SPEC_PLUGIN,
+    type: specType,
+    data: spec,
+  };
+
   if (allowHeader && rawProps.header !== undefined && rawProps.header !== null) {
     props.header = { kind: "node", node: ctx.lowerChildNode(rawProps.header) };
   }
@@ -214,6 +350,12 @@ export interface VirtualHostPrimitiveProps<T = unknown> extends BaseStyleSugarPr
   items: ListInput<T>;
   scrollOffset?: NumInput;
   onScroll?: EventHandler;
+  viewportSize?: NumInput;
+  viewport_size?: NumInput;
+  onViewportResize?: EventHandler;
+  on_viewport_resize?: EventHandler;
+  measuredSizes?: Readonly<Record<number, number>> | unknown;
+  measured_sizes?: Readonly<Record<number, number>> | unknown;
   children?: DrakiChild;
 }
 

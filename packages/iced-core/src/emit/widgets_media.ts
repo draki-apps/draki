@@ -13,8 +13,13 @@ import {
 import {
   emitDataStyleConds,
   emitSvgDataStyleMutations,
-  wrapWithDataConds,
 } from "./data_style.ts";
+import {
+  emitDynamicFixedLength,
+  emitDynamicHexColor,
+  emitDynamicOpacity,
+  wrapWithPreludeLets,
+} from "./dynamic_style.ts";
 import { emitBoolExpr } from "./messages.ts";
 import {
   colorsEqual,
@@ -34,12 +39,15 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   if (!xml) throw new StaticEvalError(`<Svg> requires a static "content" SVG string.`);
   const bytesExpr = internSvg(xml, ctx);
   let expr = `iced::widget::svg(iced::widget::svg::Handle::from_memory(${bytesExpr}))`;
+  const dyn = node.dynamic_styles;
 
   const width = readLength(node.props, "width", "Svg");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
 
   const height = readLength(node.props, "height", "Svg");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
 
   const color = readColor(node.props, "color", "Svg");
   const rawDarkColor = node.dark?.props ? readColor(node.dark.props, "color", "Svg") : undefined;
@@ -52,6 +60,7 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
     ? emitSvgDataStyleMutations(dataRules, dataConds.vars, "style")
     : null;
   const hasDataColor = Boolean(dataMut && dataMut.stmts.length > 0);
+  const hasDynColor = Boolean(dyn?.color);
 
   const usedDataIndices = new Set<number>(dataMut?.usedIndices ?? []);
   const opacityStmts: string[] = [];
@@ -66,8 +75,14 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
     }
   }
 
-  if (hasDataColor && dataMut) {
-    const needsIsDark = dataMut.needsIsDark || (Boolean(darkColor) && !colorTransition);
+  const dynLets: string[] = [];
+  if (dyn?.color) {
+    dynLets.push(`let __draki_dyn_color: Option<iced::Color> = ${emitDynamicHexColor(dyn.color, ctx)};`);
+  }
+
+  if (hasDataColor || hasDynColor) {
+    const needsIsDark =
+      Boolean(dataMut?.needsIsDark) || (Boolean(darkColor) && !colorTransition);
     const baseNeedsTheme = !color && !colorTransition;
     const needsTheme = needsIsDark || baseNeedsTheme;
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
@@ -87,7 +102,10 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
     } else {
       lines.push("let mut style = iced::widget::svg::Style { color: Some(theme.palette().text) };");
     }
-    lines.push(...dataMut.stmts);
+    if (dataMut) lines.push(...dataMut.stmts);
+    if (hasDynColor) {
+      lines.push("if let Some(__c) = __draki_dyn_color { style.color = Some(__c); }");
+    }
     lines.push("style");
     expr += `.style(move |${themeParam}, _status| { ${lines.join(" ")} })`;
   } else if (colorTransition && color && darkColor) {
@@ -106,12 +124,27 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
     expr += `.rotation(iced::Rotation::Floating(iced::Radians(anim.spin_radians())))`;
   }
 
+  const activeDataLets =
+    dataConds && usedDataIndices.size > 0
+      ? dataConds.lets.filter((_, idx) => usedDataIndices.has(idx))
+      : [];
   const baseOpacity = readNumber(node.props, "opacity", "Svg");
+  if (dyn?.opacity) {
+    const dynOp = emitDynamicOpacity(dyn.opacity, ctx);
+    const opExpr = animate === "pulse" ? `(${dynOp}) * anim.pulse()` : dynOp;
+    expr += `.opacity(${opExpr})`;
+    return wrapWithPreludeLets(expr, [...activeDataLets, ...dynLets]);
+  }
   if (opacityStmts.length > 0) {
     const opExpr = animate === "pulse" ? "__draki_op * anim.pulse()" : "__draki_op";
     expr += `.opacity(${opExpr})`;
-    const activeLets = dataConds!.lets.filter((_, idx) => usedDataIndices.has(idx));
-    return `{ ${activeLets.join(" ")} let mut __draki_op: f32 = ${formatFloat(baseOpacity ?? 1)}; ${opacityStmts.join(" ")} ${expr} }`;
+    const prelude = [
+      ...activeDataLets,
+      ...dynLets,
+      `let mut __draki_op: f32 = ${formatFloat(baseOpacity ?? 1)};`,
+      ...opacityStmts,
+    ];
+    return wrapWithPreludeLets(expr, prelude);
   }
   if (animate === "pulse") {
     const factor =
@@ -123,9 +156,7 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
     expr += `.opacity(${formatFloat(baseOpacity)})`;
   }
 
-  return dataConds && usedDataIndices.size > 0
-    ? wrapWithDataConds(expr, dataConds.lets, usedDataIndices)
-    : expr;
+  return wrapWithPreludeLets(expr, [...activeDataLets, ...dynLets]);
 }
 
 function internMotionCurve(samples: number[], ctx: EmitViewContext): string {
@@ -202,10 +233,13 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   }
 
   let expr = `iced::widget::image(${handleExpr})`;
+  const dyn = node.dynamic_styles;
   const width = readLength(node.props, "width", "Image");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
   const height = readLength(node.props, "height", "Image");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
 
   const fit = readString(node.props, "content_fit", "Image");
   if (fit) {
@@ -220,7 +254,8 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   }
 
   const opacity = readNumber(node.props, "opacity", "Image");
-  if (opacity !== undefined && opacity !== 1) expr += `.opacity(${formatFloat(opacity)})`;
+  if (dyn?.opacity) expr += `.opacity(${emitDynamicOpacity(dyn.opacity, ctx)})`;
+  else if (opacity !== undefined && opacity !== 1) expr += `.opacity(${formatFloat(opacity)})`;
   const scale = readNumber(node.props, "scale", "Image");
   if (scale !== undefined) expr += `.scale(${formatFloat(scale)})`;
   return expr;

@@ -1,11 +1,15 @@
-import { toSnakeCase, type IrExpr, type LocalStateDecl } from "@draki/core";
+import {
+  toSnakeCase,
+  type IrExpr,
+  type LocalStateDecl,
+  type LocalStructFieldKind,
+} from "@draki/core";
 import { isLoopItemOwned, type EmitViewContext } from "./emit/context.ts";
 import {
   assertIdent,
   formatF64,
   formatFloat,
   loopItemExpr,
-  statePathExpr,
   type StateSource,
 } from "./emit/primitives.ts";
 
@@ -60,11 +64,18 @@ export const USIZE_RETURN_OPS: ReadonlySet<string> = new Set([
 export interface OpEmitCallbacks {
   emitExpr: (expr: IrExpr, ctx: EmitViewContext) => string;
   emitBool: (expr: IrExpr, ctx: EmitViewContext) => string;
-  lookupDecl: (
+  emitStatePath: (
     path: string[],
     ctx: EmitViewContext,
     source?: StateSource,
-  ) => LocalStateDecl | undefined;
+    indexVar?: string,
+    keyExpr?: IrExpr,
+  ) => string;
+  lookupValueKind: (
+    path: string[],
+    ctx: EmitViewContext,
+    source?: StateSource,
+  ) => LocalStateDecl["kind"] | LocalStructFieldKind | undefined;
 }
 
 export function emitOpVarExpr(
@@ -90,7 +101,7 @@ function emitRefArg(
   cb: OpEmitCallbacks,
 ): string {
   if (arg.kind === "state") {
-    return `&${statePathExpr(arg.path, ctx, arg.source, arg.index_var)}`;
+    return `&${cb.emitStatePath(arg.path, ctx, arg.source, arg.index_var, arg.key_expr)}`;
   }
   if (arg.kind === "loop_item") {
     const code = loopItemExpr(arg.var_name, arg.path);
@@ -119,8 +130,8 @@ function emitF32Arg(
   cb: OpEmitCallbacks,
 ): string {
   if (arg.kind === "literal_number") return formatFloat(arg.value);
-  if (arg.kind === "state" && cb.lookupDecl(arg.path, ctx, arg.source)?.kind === "float") {
-    return statePathExpr(arg.path, ctx, arg.source, arg.index_var);
+  if (arg.kind === "state" && cb.lookupValueKind(arg.path, ctx, arg.source) === "float") {
+    return cb.emitStatePath(arg.path, ctx, arg.source, arg.index_var, arg.key_expr);
   }
   const code = cb.emitExpr(arg, ctx);
   return isBorrowedScalar(arg, ctx) ? `(*${code}) as f32` : `(${code}) as f32`;
@@ -173,7 +184,9 @@ function emitOptRefArg(
   ctx: EmitViewContext,
   cb: OpEmitCallbacks,
 ): string {
-  if (arg.kind === "state") return `&${statePathExpr(arg.path, ctx, arg.source, arg.index_var)}`;
+  if (arg.kind === "state") {
+    return `&${cb.emitStatePath(arg.path, ctx, arg.source, arg.index_var, arg.key_expr)}`;
+  }
   if (arg.kind === "op_var") return emitOpVarExpr(arg, true);
   if (arg.kind === "loop_item") {
     const code = loopItemExpr(arg.var_name, arg.path);
@@ -188,7 +201,9 @@ function emitOptValArg(
   ctx: EmitViewContext,
   cb: OpEmitCallbacks,
 ): string {
-  if (arg.kind === "state") return `${statePathExpr(arg.path, ctx, arg.source, arg.index_var)}.as_ref()`;
+  if (arg.kind === "state") {
+    return `${cb.emitStatePath(arg.path, ctx, arg.source, arg.index_var, arg.key_expr)}.as_ref()`;
+  }
   if (arg.kind === "op_var") return `${emitOpVarExpr(arg, false)}.as_ref()`;
   if (arg.kind === "loop_item") return `${loopItemExpr(arg.var_name, arg.path)}.as_ref()`;
   const code = cb.emitExpr(arg, ctx);
@@ -290,7 +305,7 @@ export function exprUsesLoopIndex(expr: IrExpr): boolean {
     case "loop_index":
       return true;
     case "state":
-      return Boolean(expr.index_var);
+      return Boolean(expr.index_var) || (expr.key_expr ? exprUsesLoopIndex(expr.key_expr) : false);
     case "method_call":
     case "op_call":
       return expr.args.some((a) => exprUsesLoopIndex(a));
@@ -305,6 +320,8 @@ export function exprUsesLoopItem(expr: IrExpr): boolean {
   switch (expr.kind) {
     case "loop_item":
       return true;
+    case "state":
+      return expr.key_expr ? exprUsesLoopItem(expr.key_expr) : false;
     case "method_call":
     case "op_call":
       return expr.args.some((a) => exprUsesLoopItem(a));
@@ -322,6 +339,8 @@ export function exprUsesOpVar(
   switch (expr.kind) {
     case "op_var":
       return !bound.has(expr.name);
+    case "state":
+      return expr.key_expr ? exprUsesOpVar(expr.key_expr, bound) : false;
     case "method_call":
     case "op_call":
       return expr.args.some((a) => exprUsesOpVar(a, bound));

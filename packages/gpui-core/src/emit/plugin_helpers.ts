@@ -9,7 +9,7 @@ import {
 } from "@draki/core";
 import {
   emitAppMessageExpr,
-  emitPayloadAppMessageExpr,
+  emitPayloadAppMessageBinding,
   isUnitActionValue,
 } from "./actions.ts";
 import {
@@ -18,7 +18,7 @@ import {
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import { emitIrExpr, emitStatePathExpr } from "./expr.ts";
 import {
   emitAsStrExpr,
   emitBoolExpr,
@@ -30,7 +30,6 @@ import {
   escapeRustString,
   formatFloat,
   loopItemExpr,
-  statePathExpr,
 } from "./primitives.ts";
 import { emitSingleOrColElement } from "./widgets_basic.ts";
 
@@ -41,7 +40,7 @@ function emitGpuiStringList(val: IrValue | undefined, ctx: EmitViewContext): str
     return `vec![${items}]`;
   }
   if (val.kind === "state") {
-    return `${statePathExpr(val.path, ctx, val.source, val.index_var)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
+    return `${emitStatePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
   }
   if (val.kind === "loop_item") {
     return `${loopItemExpr(val.var_name, val.path)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
@@ -55,7 +54,7 @@ function emitGpuiStringList(val: IrValue | undefined, ctx: EmitViewContext): str
 
 function emitGpuiItemsSlice(val: IrValue, ctx: EmitViewContext): string {
   if (val.kind === "state") {
-    return `&(${statePathExpr(val.path, ctx, val.source, val.index_var)})[..]`;
+    return `&(${emitStatePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr)})[..]`;
   }
   if (val.kind === "loop_item") {
     return `&(${loopItemExpr(val.var_name, val.path)})[..]`;
@@ -106,6 +105,7 @@ export function createGpuiEmitHelpers(
       const innerCtx: EmitViewContext = {
         ...ctx,
         loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
+        loopKeyVars: [...(ctx.loopKeyVars ?? []), undefined],
         loopItemVars: [...(ctx.loopItemVars ?? []), itemVar],
         loopItemOwned: itemOwned,
         loopItemLocalBorrow: Boolean(options.itemLocalBorrow),
@@ -158,8 +158,14 @@ export function createGpuiEmitHelpers(
         const msgExpr = emitAppMessageExpr(val, tag, propName, ctx);
         return `{ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } }`;
       }
-      const msgExpr = emitPayloadAppMessageExpr(val, tag, propName, ctx, payloadExpr);
-      return `{ let __draki_app = cx.entity(); move |${eventParam}: ${eventType}, window, cx| { let __draki_msg = ${msgExpr}; __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg, window, cx)); } }`;
+      const { preLet, msgExpr } = emitPayloadAppMessageBinding(
+        val,
+        tag,
+        propName,
+        ctx,
+        payloadExpr,
+      );
+      return `{ let __draki_app = cx.entity(); ${preLet}move |${eventParam}: ${eventType}, window, cx| { let __draki_msg = ${msgExpr}; __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg, window, cx)); } }`;
     },
     allocElementId(prefix: string, explicitId?: string, debugNodeId?: string): string {
       return allocElementIdExpr(prefix, explicitId, ctx, debugNodeId);

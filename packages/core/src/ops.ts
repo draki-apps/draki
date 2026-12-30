@@ -16,6 +16,7 @@ import {
 } from "./types.ts";
 
 export const DRAKI_EXPR_KIND_SYMBOL = Symbol.for("draki.expr-kind");
+export const DRAKI_LIST_ELEM_KIND_SYMBOL = Symbol.for("draki.list-elem-kind");
 
 export type StructFieldKind =
   | "str"
@@ -25,12 +26,16 @@ export type StructFieldKind =
   | "list_num"
   | "list_bool"
   | "raw"
-  | { struct: StructSchema }
-  | { listStruct: StructSchema };
+  | { struct: StructSchema; fieldNames?: Readonly<Record<string, string>> }
+  | { listStruct: StructSchema; fieldNames?: Readonly<Record<string, string>> };
 
 export type StructSchema = Readonly<Record<string, StructFieldKind>>;
 
-export type ListElemKind = "str" | "num" | "bool" | { struct: StructSchema };
+export type ListElemKind =
+  | "str"
+  | "num"
+  | "bool"
+  | { struct: StructSchema; fieldNames?: Readonly<Record<string, string>> };
 export type ExprSource = DrakiBinding | IrExpr;
 
 export type BoolInput = boolean | BoolExpr;
@@ -106,6 +111,10 @@ export interface NumExpr {
   wrapText(prefix: StrInput, suffix: StrInput): StrExpr;
 }
 
+export interface ListEachOptions<T = string> {
+  key?: (item: ExprOf<T>, idx: NumExpr) => StrInput | NumInput;
+}
+
 export interface ListExpr<T = string> {
   readonly [DRAKI_BINDING_SYMBOL]: DrakiBinding;
   readonly [DRAKI_EXPR_KIND_SYMBOL]: "list";
@@ -124,6 +133,7 @@ export interface ListExpr<T = string> {
   get(idx: NumInput): OptionExpr<T>;
   each(
     render: (item: ExprOf<T>, idx: NumExpr) => RawHNode | RawFragment | RawComponentNode,
+    options?: ListEachOptions<T>,
   ): RawHNode;
 }
 
@@ -138,7 +148,7 @@ export interface OptionExpr<T = string> {
 }
 
 const SHOW_SPEC: PrimitiveSpec = { tag: "Show", allowedProps: new Set(["when", "fallback"]) };
-const FOR_SPEC: PrimitiveSpec = { tag: "For", allowedProps: new Set(["each"]) };
+const FOR_SPEC: PrimitiveSpec = { tag: "For", allowedProps: new Set(["each", "key"]) };
 const DIRECT_BINDINGS = new Set([
   "param",
   "route_pathname",
@@ -238,6 +248,9 @@ export function toIrExpr(value: unknown): IrExpr {
     return { kind: "literal_number", value };
   }
   if (typeof value === "string") return { kind: "literal_string", value };
+  if (Array.isArray(value) && value.every((v) => typeof v === "string")) {
+    return { kind: "literal_string_list", values: [...value] };
+  }
 
   const binding = extractBinding(value);
   if (!binding) {
@@ -254,6 +267,7 @@ export function toIrExpr(value: unknown): IrExpr {
         path: binding.path,
         ...(binding.source ? { source: binding.source } : {}),
         ...(binding.index_var ? { index_var: binding.index_var } : {}),
+        ...(binding.key_expr ? { key_expr: binding.key_expr } : {}),
       };
     case "loop_item":
       return { kind: "loop_item", var_name: binding.varName, path: binding.path };
@@ -298,6 +312,7 @@ function extendStructSourcePath(src: ExprSource, field: string): ExprSource {
       path: [...src.path, field],
       ...(src.source ? { source: src.source } : {}),
       ...(src.index_var ? { index_var: src.index_var } : {}),
+      ...(src.key_expr ? { key_expr: src.key_expr } : {}),
     };
   }
   if (src.kind === "expr") {
@@ -316,9 +331,14 @@ function wrapStructField(childSrc: ExprSource, fieldKind?: StructFieldKind): unk
   if (fieldKind === "list_num") return makeListExpr(childSrc, "num");
   if (fieldKind === "list_bool") return makeListExpr(childSrc, "bool");
   if (fieldKind && typeof fieldKind === "object") {
-    if ("struct" in fieldKind) return makeStructExpr(childSrc, fieldKind.struct);
+    if ("struct" in fieldKind) {
+      return makeStructExpr(childSrc, fieldKind.struct, fieldKind.fieldNames);
+    }
     if ("listStruct" in fieldKind) {
-      return makeListExpr(childSrc, { struct: fieldKind.listStruct });
+      return makeListExpr(childSrc, {
+        struct: fieldKind.listStruct,
+        ...(fieldKind.fieldNames ? { fieldNames: fieldKind.fieldNames } : {}),
+      });
     }
   }
   return Object.freeze({
@@ -329,6 +349,7 @@ function wrapStructField(childSrc: ExprSource, fieldKind?: StructFieldKind): unk
 export function makeStructExpr<T extends object = Record<string, unknown>>(
   source: ExprSource,
   schema: StructSchema,
+  fieldNames?: Readonly<Record<string, string>>,
 ): T {
   const binding = normalizeBinding(source);
   return new Proxy(Object.create(null), {
@@ -343,7 +364,8 @@ export function makeStructExpr<T extends object = Record<string, unknown>>(
         };
       }
       if (prop === "then" || typeof prop === "symbol") return undefined;
-      const childSrc = extendStructSourcePath(source, prop);
+      const resolvedField = fieldNames?.[prop] ?? prop;
+      const childSrc = extendStructSourcePath(source, resolvedField);
       return wrapStructField(childSrc, schema[prop]);
     },
     set(_target, prop) {
@@ -354,11 +376,22 @@ export function makeStructExpr<T extends object = Record<string, unknown>>(
   }) as T;
 }
 
-function makeElemExpr(src: ExprSource, elemKind: ListElemKind): unknown {
+export const makeStructProxy = makeStructExpr;
+
+export function getListElemKind(value: unknown): ListElemKind | undefined {
+  if ((typeof value !== "object" && typeof value !== "function") || value === null) {
+    return undefined;
+  }
+  return (value as Record<symbol, unknown>)[DRAKI_LIST_ELEM_KIND_SYMBOL] as
+    | ListElemKind
+    | undefined;
+}
+
+export function makeElemExpr(src: ExprSource, elemKind: ListElemKind): unknown {
   if (elemKind === "bool") return makeBoolExpr(src);
   if (elemKind === "num") return makeNumExpr(src);
   if (typeof elemKind === "object" && "struct" in elemKind) {
-    return makeStructExpr(src, elemKind.struct);
+    return makeStructExpr(src, elemKind.struct, elemKind.fieldNames);
   }
   return makeStrExpr(src);
 }
@@ -468,9 +501,10 @@ export function makeListExpr<T = string>(
     return { lambda: { kind: "op_lambda", params: [v], body: toIrExpr(result) }, result };
   };
 
-  const self: ListExpr<T> = {
+  const self: ListExpr<T> & { readonly [DRAKI_LIST_ELEM_KIND_SYMBOL]: ListElemKind } = {
     [DRAKI_BINDING_SYMBOL]: binding,
     [DRAKI_EXPR_KIND_SYMBOL]: "list",
+    [DRAKI_LIST_ELEM_KIND_SYMBOL]: elemKind,
     filter(pred) {
       const { lambda } = buildLambda(pred);
       return makeListExpr<T>(
@@ -493,8 +527,35 @@ export function makeListExpr<T = string>(
     len: () => makeNumExpr(opCall("len", [self])),
     isEmpty: () => makeBoolExpr(opCall("is_empty", [self])),
     get: (idx) => makeOptionExpr<T>(opCall("get", [self, idx])),
-    each(render) {
-      return makeRawNode("For", FOR_SPEC, { each: self }, [
+    each(render, options) {
+      const rawProps: Record<string, unknown> = { each: self };
+      if (options !== undefined) {
+        if (typeof options !== "object" || options === null || Array.isArray(options)) {
+          throw new StaticEvalError(
+            `list.each(render, options) expects an options object (e.g. { key: (item) => item.id }).`,
+          );
+        }
+        if (options.key !== undefined) {
+          if (typeof options.key !== "function") {
+            throw new StaticEvalError(
+              `list.each(..., { key }) expects a function (item, index) => keyExpr.`,
+            );
+          }
+          const keyFn = options.key;
+          rawProps.key = (rawItem: unknown, rawIdx: unknown) => {
+            const itemBinding = extractBinding(rawItem);
+            const idxBinding = extractBinding(rawIdx);
+            const itemExpr = itemBinding
+              ? (makeElemExpr(itemBinding, elemKind) as ExprOf<T>)
+              : (rawItem as ExprOf<T>);
+            const idxExpr = idxBinding
+              ? makeNumExpr(idxBinding)
+              : makeNumExpr({ kind: "literal_number", value: rawIdx as number });
+            return keyFn(itemExpr, idxExpr);
+          };
+        }
+      }
+      return makeRawNode("For", FOR_SPEC, rawProps, [
         (rawItem: unknown, rawIdx: number) => {
           const itemBinding = extractBinding(rawItem);
           const idxBinding = extractBinding(rawIdx);

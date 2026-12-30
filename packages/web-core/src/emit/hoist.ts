@@ -1,4 +1,4 @@
-import type { IrExpr, IrNode } from "@draki/core";
+import type { EffectArgExpr, IrExpr, IrNode, LocalStateOp } from "@draki/core";
 import { exprUsesLoopIndex, exprUsesLoopItem, exprUsesOpVar } from "./expr.ts";
 
 export interface HoistedBinding {
@@ -57,6 +57,9 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
 
   function visitExpr(expr: IrExpr): void {
     switch (expr.kind) {
+      case "state":
+        if (expr.key_expr) visitExpr(expr.key_expr);
+        break;
       case "method_call":
       case "op_call":
         for (const a of expr.args) visitExpr(a);
@@ -73,16 +76,60 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     }
   }
 
+  function visitEffectArg(arg: EffectArgExpr): void {
+    if (arg.kind === "state" && arg.key_expr) {
+      visitExpr(arg.key_expr);
+    }
+  }
+
+  function visitLocalOps(ops: readonly LocalStateOp[]): void {
+    for (const op of ops) {
+      if ("key_expr" in op && op.key_expr) visitExpr(op.key_expr);
+      switch (op.op) {
+        case "set_expr":
+          visitExpr(op.expr);
+          break;
+        case "push_from":
+          if (op.source_key_expr) visitExpr(op.source_key_expr);
+          break;
+        case "remove_at":
+          if (op.index_expr) visitExpr(op.index_expr);
+          break;
+        case "set_struct_field":
+          visitExpr(op.value);
+          break;
+        case "push_struct":
+          for (const v of Object.values(op.fields)) visitExpr(v);
+          break;
+        case "update_struct_at":
+          visitExpr(op.index);
+          for (const v of Object.values(op.fields)) visitExpr(v);
+          break;
+        case "toggle_struct_at":
+          visitExpr(op.index);
+          break;
+        case "clipboard_write":
+          visitEffectArg(op.value);
+          break;
+        case "plugin_effect":
+          for (const a of op.args) visitEffectArg(a);
+          break;
+      }
+    }
+  }
+
   function visitNode(n: IrNode): void {
     for (const val of Object.values(n.props)) {
       if (val.kind === "expr") {
         visitExpr(val.expr);
+      } else if (val.kind === "state" && val.key_expr) {
+        visitExpr(val.key_expr);
       } else if (val.kind === "node") {
         visitNode(val.node);
       } else if (val.kind === "local_action") {
-        for (const op of val.ops) {
-          if (op.op === "set_expr") visitExpr(op.expr);
-        }
+        visitLocalOps(val.ops);
+      } else if (val.kind === "local_setter" && val.key_expr) {
+        visitExpr(val.key_expr);
       } else if (val.kind === "contract_action") {
         if (val.args) {
           for (const a of val.args) visitExpr(a);
@@ -92,9 +139,7 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
           if (act.kind === "contract_action" && act.args) {
             for (const a of act.args) visitExpr(a);
           } else if (act.kind === "local_action") {
-            for (const op of act.ops) {
-              if (op.op === "set_expr") visitExpr(op.expr);
-            }
+            visitLocalOps(act.ops);
           }
         }
       } else if (val.kind === "chart_spec") {
@@ -121,15 +166,24 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
       for (const [k, val] of Object.entries(n.attrs)) {
         if (k in n.props) continue;
         if (val.kind === "expr") visitExpr(val.expr);
+        else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr);
       }
     }
     if (n.data_styles) {
       for (const rule of n.data_styles) {
         if (rule.cond.kind === "expr") visitExpr(rule.cond.expr);
+        else if (rule.cond.kind === "state" && rule.cond.key_expr) visitExpr(rule.cond.key_expr);
+      }
+    }
+    if (n.dynamic_styles) {
+      for (const val of Object.values(n.dynamic_styles)) {
+        if (val.kind === "expr") visitExpr(val.expr);
+        else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr);
       }
     }
     for (const child of n.children) {
       if (child.kind === "expr") visitExpr(child.expr);
+      else if (child.kind === "state" && child.key_expr) visitExpr(child.key_expr);
       else if (child.kind === "node") visitNode(child.node);
     }
   }

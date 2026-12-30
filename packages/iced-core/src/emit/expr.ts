@@ -12,6 +12,7 @@ import {
   exprUsesLoopIndex,
   exprUsesLoopItem,
   exprUsesOpVar,
+  STRING_RETURN_OPS,
 } from "./ops.ts";
 import {
   assertIdent,
@@ -19,7 +20,8 @@ import {
   escapeRustString,
   formatFloat,
   getLoopVarInfo,
-  isScopedLocalState,
+  isScopedLocalStateInfo,
+  lookupEffectiveLocalStateKind,
   lookupLocalStateDecl,
   loopItemExpr,
   statePathExpr,
@@ -99,10 +101,53 @@ function emitRouteExpr(
   }
 }
 
+export function emitKeyStringExpr(keyExpr: IrExpr, ctx: EmitViewContext): string {
+  switch (keyExpr.kind) {
+    case "literal_string":
+      return `${escapeRustString(keyExpr.value)}.to_string()`;
+    case "literal_number":
+      return `${escapeRustString(String(keyExpr.value))}.to_string()`;
+    case "literal_bool":
+      return `${escapeRustString(String(keyExpr.value))}.to_string()`;
+    case "loop_index":
+      return `${assertIdent(keyExpr.var_name, "loop index")}.to_string()`;
+    case "loop_item":
+      return `${loopItemExpr(keyExpr.var_name, keyExpr.path)}.to_string()`;
+    case "param":
+      return `params.${assertIdent(keyExpr.name, "route param")}.to_string()`;
+    case "route_pathname":
+    case "route_hash":
+    case "route_query":
+    case "route_error_message":
+    case "theme_name":
+      return `${emitIrExpr(keyExpr, ctx)}.to_string()`;
+    case "op_call": {
+      const code = emitIrExpr(keyExpr, ctx);
+      if (STRING_RETURN_OPS.has(keyExpr.op)) {
+        return ctx.hoistPool?.isHoistedIdent(code) ? `${code}.clone()` : code;
+      }
+      return `format!("{}", ${code})`;
+    }
+    default:
+      return `format!("{}", ${emitIrExpr(keyExpr, ctx)})`;
+  }
+}
+
+export function emitStateReadExpr(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+  indexVar?: string,
+  keyExpr?: IrExpr,
+): string {
+  const keyCode = keyExpr ? emitKeyStringExpr(keyExpr, ctx) : undefined;
+  return emitStateValueExpr(path, ctx, source, indexVar, keyCode);
+}
+
 export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
   switch (expr.kind) {
     case "state":
-      return emitStateValueExpr(expr.path, ctx, expr.source, expr.index_var);
+      return emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr);
     case "loop_item":
       return loopItemExpr(expr.var_name, expr.path);
     case "loop_index":
@@ -131,6 +176,10 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return escapeRustString(expr.value);
     case "literal_number":
       return Number.isInteger(expr.value) ? String(expr.value) : formatFloat(expr.value);
+    case "literal_string_list": {
+      const items = expr.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
+      return `vec![${items}]`;
+    }
     case "method_call": {
       const method = assertIdent(expr.method, "contract getter");
       const recv = ctx.dataReceiver ?? "state";
@@ -148,6 +197,7 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return emitOpCall(expr, ctx, {
         emitExpr: emitIrExpr,
         emitBool: emitIrBoolExpr,
+        emitStateRead: emitStateReadExpr,
         lookupDecl: lookupStateDecl,
       });
   }
@@ -155,19 +205,21 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
 
 function emitCallArg(arg: IrExpr, ctx: EmitViewContext): string {
   if (arg.kind === "state") {
-    if (isScopedLocalState(arg.path, ctx, arg.source, arg.index_var)) {
-      return emitStateValueExpr(arg.path, ctx, arg.source, arg.index_var);
+    if (isScopedLocalStateInfo(arg.path, ctx, arg.source, arg.index_var, arg.key_expr)) {
+      return emitStateReadExpr(arg.path, ctx, arg.source, arg.index_var, arg.key_expr);
     }
     const code = statePathExpr(arg.path, ctx, arg.source);
-    const decl = lookupStateDecl(arg.path, ctx, arg.source);
-    if (decl?.kind === "text_editor") {
+    const effectiveKind = lookupEffectiveLocalStateKind(arg.path, ctx, arg.source);
+    if (effectiveKind === "text_editor") {
       if (ctx.autoMessages && arg.path.length === 1) {
         const cacheField = ctx.autoMessages.markTextEditorCached(arg.path[0]!);
         return `&${ctx.uiReceiver ?? "state"}.${cacheField}`;
       }
       return `&${code}.text()`;
     }
-    if (decl?.kind === "bool" || decl?.kind === "int" || decl?.kind === "float") return code;
+    if (effectiveKind === "bool" || effectiveKind === "int" || effectiveKind === "float") {
+      return code;
+    }
     return `&${code}`;
   }
   if (arg.kind === "loop_item") {
@@ -184,20 +236,29 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return String(expr.value);
     case "literal_string":
       return String(expr.value.length > 0);
+    case "literal_string_list":
+      return String(expr.values.length > 0);
     case "literal_number":
       return String(expr.value !== 0);
     case "state": {
-      const code = emitStateValueExpr(expr.path, ctx, expr.source, expr.index_var);
-      const decl = lookupStateDecl(expr.path, ctx, expr.source);
-      if (decl?.kind === "string" || decl?.kind === "string_list") {
+      const code = emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr);
+      const effectiveKind = lookupEffectiveLocalStateKind(expr.path, ctx, expr.source);
+      if (
+        effectiveKind === "string" ||
+        effectiveKind === "string_list" ||
+        effectiveKind === "struct_list"
+      ) {
         return `!${code}.is_empty()`;
       }
-      if (decl?.kind === "text_editor") {
-        const cacheField = ctx.autoMessages!.markTextEditorCached(decl.id);
-        return `!${ctx.uiReceiver ?? "state"}.${cacheField}.is_empty()`;
+      if (effectiveKind === "text_editor") {
+        const decl = lookupStateDecl(expr.path, ctx, expr.source);
+        if (decl) {
+          const cacheField = ctx.autoMessages!.markTextEditorCached(decl.id);
+          return `!${ctx.uiReceiver ?? "state"}.${cacheField}.is_empty()`;
+        }
       }
-      if (decl?.kind === "int") return `${code} != 0`;
-      if (decl?.kind === "float") return `${code} != 0.0_f32`;
+      if (effectiveKind === "int") return `${code} != 0`;
+      if (effectiveKind === "float") return `${code} != 0.0_f32`;
       return code;
     }
     case "loop_index":

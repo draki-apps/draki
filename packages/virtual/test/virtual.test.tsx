@@ -1609,7 +1609,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("float-strip"), &state.data.cards,'), icedRust);
     assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_grid(Some("cards-grid"), &state.data.cards,'), icedRust);
     assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_table(Some("sticky-table"), Some(iced::Element::from('), icedRust);
-    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_table(Some("plain-table"), None,'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_table_measured(Some("plain-table"), None,'), icedRust);
     assert.ok(icedRust.includes(".with_viewport_size(420.0_f32)"), icedRust);
     assert.ok(icedRust.includes(".with_overscan(3)"), icedRust);
     assert.ok(icedRust.includes(".with_gap(6.0_f32)"), icedRust);
@@ -1645,9 +1645,12 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("float-strip", &state.data.cards,'), webRust);
     assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_grid("cards-grid", &state.data.cards,'), webRust);
     assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_table("sticky-table", Some('), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_table("plain-table", None,'), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_table_measured("plain-table", None,'), webRust);
     assert.ok(webRust.includes(".with_viewport_size(358.0_f32)"), webRust);
-    assert.ok(webRust.includes(".with_viewport_size(0.0_f32)"), webRust);
+    assert.ok(
+      webRust.includes(".with_viewport_size((state.ui.virtual_plain_h_table_viewport_size) as f32)"),
+      webRust,
+    );
     assert.ok(webRust.includes("move |__scroll_offset: f32|"), webRust);
     assert.ok(webRust.includes("f32::round(__scroll_offset) as i32"), webRust);
     assert.ok(webRust.includes("SetVirtualFloatHStripScrollOffset(__scroll_offset)"), webRust);
@@ -1800,5 +1803,501 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assertRustfmtValid(webRust, "Web ui-only virtual list");
     assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("ui-only-list", &state.items,'), webRust);
     assert.ok(webRust.includes(".with_scroll_offset((state.s0) as f32)"), webRust);
+  });
+
+  test("emits responsive virtual_*_measured with throttling on Iced and resize callbacks on Web while preserving fixed-height emission", async (t: TestContext) => {
+    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+      import("../../iced-core/src/index.ts"),
+      import("../../gpui-core/src/index.ts"),
+      import("../../web-core/src/index.ts"),
+    ]);
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [
+        { name: "rows", rustType: "Vec<RowItem>", tsType: "readonly { name: string }[]" },
+        { name: "cards", rustType: "Vec<String>", tsType: "readonly string[]" },
+      ],
+      methods: [],
+    };
+
+    interface RowItem {
+      name: string;
+    }
+
+    const doc: IrDocument = runWithEvalContext({}, (ctx) => {
+      const model = createContractModelProxy<{
+        rows: readonly RowItem[];
+        cards: readonly string[];
+      }>(contract);
+
+      const root = validateAndLowerNode(
+        <Column style={{ width: "100%", height: "100%" }}>
+          <VirtualList
+            id="resp-list"
+            items={model.rows}
+            estimateSize={44}
+            height="100%"
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          <VirtualList
+            id="resp-horiz"
+            items={model.cards}
+            horizontal
+            estimateSize={120}
+            height={140}
+            renderItem={(card) => <Text>{card}</Text>}
+          />
+          <VirtualGrid id="resp-grid" items={model.cards} lanes={3} estimateSize={100}>
+            {(card) => <Text>{card}</Text>}
+          </VirtualGrid>
+          <VirtualTable
+            id="resp-table"
+            items={model.rows}
+            estimateRowHeight={38}
+            headerHeight={40}
+            height="100%"
+            columns={[{ id: "name", header: "Name", cell: (r) => r.name }]}
+          />
+          <VirtualList
+            id="fixed-list"
+            items={model.rows}
+            estimateSize={40}
+            height={420}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          <VirtualList
+            id="unthrottled-resp"
+            items={model.rows}
+            estimateSize={40}
+            height="100%"
+            throttleScroll={false}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          <VirtualList
+            id="throttled-fixed"
+            items={model.rows}
+            estimateSize={40}
+            height={420}
+            throttleScroll={true}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          <VirtualList
+            id="throttled-resp"
+            items={model.rows}
+            estimateSize={40}
+            height="100%"
+            throttleScroll={true}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+        </Column>,
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    // Verify lowered IR attaches companion viewport state ONLY on responsive (viewportSize === 0) nodes.
+    const rootChildren = doc.root.children.map((c) => {
+      assert.equal(c.kind, "node");
+      return c.node;
+    });
+    for (const idx of [0, 1, 2, 3, 5, 7]) {
+      assert.equal(rootChildren[idx]!.props.viewport_size?.kind, "state");
+      assert.equal(rootChildren[idx]!.props.on_viewport_resize?.kind, "local_setter");
+    }
+    for (const idx of [4, 6]) {
+      assert.equal(rootChildren[idx]!.props.viewport_size, undefined);
+      assert.equal(rootChildren[idx]!.props.on_viewport_resize, undefined);
+    }
+
+    const tree: AppIrTree = {
+      appDir: "/virtual-responsive/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/virtual-responsive/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_home",
+          params: [],
+          layoutIndices: [],
+          contract,
+          ir: doc,
+        },
+      ],
+    };
+
+    const assertRustfmtValid = (code: string, label: string) => {
+      const res = spawnSync("rustfmt", ["--edition", "2024", "--emit", "stdout"], {
+        input: code,
+        encoding: "utf8",
+      });
+      if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(`rustfmt not installed; skipped syntax validation for ${label}`);
+        return;
+      }
+      assert.equal(res.status, 0, `${label} failed rustfmt:\n${res.stderr ?? ""}\n--- CODE ---\n${code}`);
+    };
+
+    // --- ICED ---
+    const icedFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      iced({ outDir: "out", format: false }).emitAppRouter(tree, { projectDir: "/virtual-responsive" }),
+    );
+    const icedRust = String(icedFiles[0]!.content);
+    assertRustfmtValid(icedRust, "Iced responsive virtual page");
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list_measured(Some("resp-list"),'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list_measured(Some("resp-horiz"),'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_grid_measured(Some("resp-grid"),'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_table_measured(Some("resp-table"), Some(iced::Element::from('), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("fixed-list"), &state.data.rows,'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list_measured(Some("unthrottled-resp"), &state.data.rows,'), icedRust);
+    assert.match(
+      icedRust,
+      /virtual_list_measured\(Some\("unthrottled-resp"\),(?:(?!should_update_virtual_window)[\s\S])*?RouteEvent::Batch\(vec!\[__draki_on_scroll\(__m\.offset\), __draki_on_vp\(__m\.viewport\)\]\)/,
+    );
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("throttled-fixed"), __draki_vitems, __draki_vcfg,'), icedRust);
+    assert.ok(icedRust.includes("draki_plugin_virtual::VirtualScrollMetrics"), icedRust);
+    assert.ok(icedRust.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"), icedRust);
+    assert.ok(icedRust.includes("__draki_vcfg.count = __draki_vitems.len();"), icedRust);
+    assert.ok(icedRust.includes("RouteEvent::Batch(vec![__draki_on_scroll(__m.offset), __draki_on_vp(__m.viewport)])"), icedRust);
+    assert.ok(icedRust.includes("RouteEvent::Noop"), icedRust);
+    assert.ok(icedRust.includes(".with_viewport_size((state.ui.virtual_resp_h_list_viewport_size) as f32)"), icedRust);
+    assert.ok(icedRust.includes("SetVirtualRespHListViewportSize(f32::round(__viewport_size) as i32)"), icedRust);
+
+    // Non-routed Iced mode (real layout emission through iced().emitAppRouter + rustfmt check)
+    const layoutDoc: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [navItems] = useUiState(["Home", "Settings"], "navItems");
+      const root = validateAndLowerNode(
+        <Column style={{ width: "100%", height: "100%" }}>
+          <VirtualList id="layout-nav" items={navItems} estimateSize={36} height="100%">
+            {(label) => <Text>{label}</Text>}
+          </VirtualList>
+          {
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "children" },
+              rawChildren: [],
+            } as unknown as JSX.Element
+          }
+        </Column>,
+        { allowSlot: true },
+      );
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/layout.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+    const layoutTree: AppIrTree = {
+      ...tree,
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "/virtual-responsive/app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: layoutDoc,
+        },
+      ],
+      pages: [{ ...tree.pages[0]!, layoutIndices: [0] }],
+    };
+    const icedLayoutRust = String(
+      (
+        await withCompilerPlugins([virtualCompilerPlugin], () =>
+          iced({ outDir: "out", format: false }).emitAppRouter(layoutTree, {
+            projectDir: "/virtual-responsive",
+          }),
+        )
+      )[0]!.content,
+    );
+    assertRustfmtValid(icedLayoutRust, "Iced responsive virtual layout");
+    const layoutViewSection = icedLayoutRust.slice(icedLayoutRust.indexOf("fn view_layout_root"));
+    assert.ok(layoutViewSection.includes('virtual_list_measured(Some("layout-nav"),'), layoutViewSection);
+    assert.ok(
+      layoutViewSection.includes("AppMessage::Batch(vec![__draki_on_scroll(__m.offset), __draki_on_vp(__m.viewport)])"),
+      layoutViewSection,
+    );
+    assert.ok(layoutViewSection.includes("AppMessage::Noop"), layoutViewSection);
+
+    // --- GPUI ---
+    const gpuiFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      gpui({ outDir: "out", format: false }).emitAppRouter(tree, { projectDir: "/virtual-responsive" }),
+    );
+    const gpuiRust = String(gpuiFiles[0]!.content);
+    assertRustfmtValid(gpuiRust, "GPUI responsive virtual page");
+    assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_list("resp-list", &__draki_vscroll, &(state.data.rows)[..],'), gpuiRust);
+    assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_grid("resp-grid", &__draki_vscroll, &(state.data.cards)[..],'), gpuiRust);
+    assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_table("resp-table", &__draki_vscroll, Some('), gpuiRust);
+    assert.ok(!gpuiRust.includes("_measured("), gpuiRust);
+
+    // --- WEB ---
+    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
+      generateWebAppRs(tree, "/virtual-responsive/out"),
+    );
+    assertRustfmtValid(webRust, "Web responsive virtual page");
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list_measured("resp-list", &state.data.rows,'), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list_measured("resp-horiz", &state.data.cards,'), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_grid_measured("resp-grid", &state.data.cards,'), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_table_measured("resp-table", Some('), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("fixed-list", &state.data.rows,'), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("throttled-fixed", __draki_vitems, __draki_vcfg,'), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list_measured("throttled-resp", __draki_vitems, __draki_vcfg,'), webRust);
+    assert.ok(webRust.includes("move |__viewport_size: f32|"), webRust);
+    assert.ok(webRust.includes("SetVirtualRespHListViewportSize(f32::round(__viewport_size) as i32)"), webRust);
+    assert.ok(webRust.includes("AppMessage::Noop"), webRust);
+  });
+
+  test("emits static and dynamic BTreeMap measuredSizes across Iced, GPUI, and Web and validates inputs", async (t: TestContext) => {
+    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+      import("../../iced-core/src/index.ts"),
+      import("../../gpui-core/src/index.ts"),
+      import("../../web-core/src/index.ts"),
+    ]);
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [
+        { name: "rows", rustType: "Vec<RowItem>", tsType: "readonly { name: string }[]" },
+        { name: "cards", rustType: "Vec<String>", tsType: "readonly string[]" },
+        { name: "row_heights", rustType: "std::collections::BTreeMap<usize, f32>", tsType: "Readonly<Record<number, number>>" },
+      ],
+      methods: [],
+    };
+
+    interface RowItem {
+      name: string;
+    }
+
+    const doc: IrDocument = runWithEvalContext({}, (ctx) => {
+      const model = createContractModelProxy<{
+        rows: readonly RowItem[];
+        cards: readonly string[];
+        rowHeights: Readonly<Record<number, number>>;
+      }>(contract);
+
+      const staticVirt = useVirtualizer({
+        id: "hook-measured",
+        count: 500,
+        estimateSize: 40,
+        measuredSizes: { 5: 120, 0: 88 },
+      });
+      const dynVirt = useVirtualizer({
+        id: "hook-dyn-measured",
+        count: 500,
+        estimateSize: 40,
+        measuredSizes: model.rowHeights,
+      });
+
+      const root = validateAndLowerNode(
+        <Column style={{ width: "100%", height: "100%" }}>
+          <VirtualList
+            virtualizer={staticVirt}
+            items={model.rows}
+            height={400}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          <VirtualGrid
+            id="static-measured-grid"
+            items={model.cards}
+            lanes={2}
+            height={360}
+            measuredSizes={{ 0: 140, 3: 95.5 }}
+          >
+            {(card) => <Text>{card}</Text>}
+          </VirtualGrid>
+          <VirtualTable
+            id="dyn-measured-table"
+            items={model.rows}
+            height={420}
+            measuredSizes={model.rowHeights}
+            columns={[{ id: "name", header: "Name", cell: (r) => r.name }]}
+          />
+          <VirtualList
+            virtualizer={dynVirt}
+            items={model.rows}
+            height={400}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          <VirtualList
+            id="static-arr-measured"
+            items={["A", "B", "C", "D"]}
+            estimateSize={40}
+            height={300}
+            measuredSizes={{ 0: 120, 1: 80 }}
+          >
+            {(label) => <Text>{label}</Text>}
+          </VirtualList>
+        </Column>,
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    // Verify static-array measuredSizes applied exact sizes and total size (120 + 80 + 40 + 40 = 280).
+    const staticArrNode = doc.root.children[4];
+    assert.equal(staticArrNode?.kind, "node");
+    assert.deepEqual(staticArrNode.node.attrs?.["data-virtual-total-size"], {
+      kind: "number",
+      value: 280,
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/virtual-measured/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/virtual-measured/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_home",
+          params: [],
+          layoutIndices: [],
+          contract,
+          ir: doc,
+        },
+      ],
+    };
+
+    const assertRustfmtValid = (code: string, label: string) => {
+      const res = spawnSync("rustfmt", ["--edition", "2024", "--emit", "stdout"], {
+        input: code,
+        encoding: "utf8",
+      });
+      if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(`rustfmt not installed; skipped syntax validation for ${label}`);
+        return;
+      }
+      assert.equal(res.status, 0, `${label} failed rustfmt:\n${res.stderr ?? ""}\n--- CODE ---\n${code}`);
+    };
+
+    const icedFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      iced({ outDir: "out", format: false }).emitAppRouter(tree, { projectDir: "/virtual-measured" }),
+    );
+    const gpuiFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      gpui({ outDir: "out", format: false }).emitAppRouter(tree, { projectDir: "/virtual-measured" }),
+    );
+    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
+      generateWebAppRs(tree, "/virtual-measured/out"),
+    );
+
+    const targets: Array<[string, string]> = [
+      ["Iced measuredSizes", String(icedFiles[0]!.content)],
+      ["GPUI measuredSizes", String(gpuiFiles[0]!.content)],
+      ["Web measuredSizes", webRust],
+    ];
+    for (const [label, rust] of targets) {
+      assertRustfmtValid(rust, label);
+      assert.ok(
+        rust.includes(".with_measured_size(0, 88.0_f32).with_measured_size(5, 120.0_f32)"),
+        `${label} missing sorted static list measuredSizes`,
+      );
+      assert.ok(
+        rust.includes(".with_measured_size(0, 140.0_f32).with_measured_size(3, 95.5_f32)"),
+        `${label} missing static grid measuredSizes`,
+      );
+      const dynMatches =
+        rust.match(/\.with_measured_sizes\(state\.data\.row_heights\.clone\(\)\)/g) ?? [];
+      assert.equal(
+        dynMatches.length,
+        2,
+        `${label} must emit dynamic BTreeMap measuredSizes on BOTH VirtualTable and useVirtualizer VirtualList`,
+      );
+    }
+
+    // Validation rejects invalid keys, non-positive / non-finite sizes, non-plain objects, and symbolic on static array.
+    const state = createStateProxy<{ rows: string[]; heights: Record<number, number> }>();
+    runWithEvalContext({}, () => {
+      const badMaps: unknown[] = [
+        { "-1": 40 },
+        { "1.5": 40 },
+        { abc: 40 },
+        { 0: 0 },
+        { 0: -12 },
+        { 0: Number.NaN },
+        { 0: Number.POSITIVE_INFINITY },
+        [40, 80],
+        42,
+        null,
+      ];
+      for (const bad of badMaps) {
+        assert.throws(
+          () =>
+            validateAndLowerNode(
+              <VirtualList id="bad-ms" items={state.rows} height={300} measuredSizes={bad}>
+                {(x) => <Text>{x}</Text>}
+              </VirtualList>,
+            ),
+          (err: unknown) => err instanceof StaticEvalError && err.prop === "measuredSizes",
+        );
+      }
+      assert.throws(
+        () =>
+          validateAndLowerNode(
+            <VirtualList id="dyn-on-static" items={["a", "b"]} height={300} measuredSizes={state.heights}>
+              {(x) => <Text>{x}</Text>}
+            </VirtualList>,
+          ),
+        (err: unknown) => err instanceof StaticEvalError && err.prop === "measuredSizes",
+      );
+      assert.throws(
+        () =>
+          useVirtualizer({
+            id: "bad-hook-ms",
+            count: 10,
+            estimateSize: 40,
+            measuredSizes: { 0: -1 },
+          }),
+        (err: unknown) => err instanceof StaticEvalError && err.prop === "measuredSizes",
+      );
+      assert.throws(
+        () =>
+          validateAndLowerNode(
+            <VirtualList
+              id="bad-throttle"
+              items={state.rows}
+              height={300}
+              throttleScroll={"yes" as never}
+            >
+              {(x) => <Text>{x}</Text>}
+            </VirtualList>,
+          ),
+        (err: unknown) => err instanceof StaticEvalError && err.prop === "throttleScroll",
+      );
+    });
   });
 });

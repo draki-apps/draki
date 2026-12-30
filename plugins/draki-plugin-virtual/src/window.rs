@@ -3,13 +3,13 @@
 //! Always compiled with zero GUI dependencies so Iced, GPUI, Web, and custom renderers share
 //! identical window slicing, spacer geometry, multi-lane partitioning, and sticky-item rules.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::options::{SizeEstimator, VirtualItem, VirtualizerOptions};
-use crate::range::StickyRangeExtractor;
+use crate::range::{DefaultRangeExtractor, StickyRangeExtractor};
 use crate::virtualizer::Virtualizer;
 
 /// Fallback viewport dimension used when [`VirtualWindowConfig::viewport_size`] is `<= 0` or non-finite.
@@ -17,6 +17,13 @@ pub const DEFAULT_VIEWPORT_SIZE: f32 = 600.0;
 
 /// Fallback item dimension used when [`VirtualWindowConfig::estimate_size`] is `<= 0` or non-finite.
 pub const DEFAULT_ESTIMATE_SIZE: f32 = 40.0;
+
+/// Scroll offset and live viewport extent reported along the active scroll axis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct VirtualScrollMetrics {
+    pub offset: f32,
+    pub viewport: f32,
+}
 
 /// Lightweight input configuration for [`compute_virtual_window`] and engine adapters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,6 +39,12 @@ pub struct VirtualWindowConfig {
     pub lanes: usize,
     pub horizontal: bool,
     pub sticky_indices: Vec<usize>,
+    /// Optional per-index measured item sizes along the active axis.
+    ///
+    /// When empty (the default), single-lane windowing keeps [`Virtualizer`]'s O(1) fixed-size
+    /// fast path with zero allocation overhead.
+    #[serde(default)]
+    pub measured_sizes: BTreeMap<usize, f32>,
 }
 
 impl Default for VirtualWindowConfig {
@@ -48,6 +61,7 @@ impl Default for VirtualWindowConfig {
             lanes: 1,
             horizontal: false,
             sticky_indices: Vec::new(),
+            measured_sizes: BTreeMap::new(),
         }
     }
 }
@@ -111,6 +125,16 @@ impl VirtualWindowConfig {
         self.sticky_indices = sticky_indices;
         self
     }
+
+    pub fn with_measured_sizes(mut self, measured_sizes: BTreeMap<usize, f32>) -> Self {
+        self.measured_sizes = measured_sizes;
+        self
+    }
+
+    pub fn with_measured_size(mut self, index: usize, size: f32) -> Self {
+        self.measured_sizes.insert(index, size);
+        self
+    }
 }
 
 /// Per-lane visible item slice and spacer geometry for single-lane lists and multi-lane grids.
@@ -171,13 +195,59 @@ fn sanitize_scroll_offset(offset: f32) -> f32 {
     }
 }
 
+fn build_window_virtualizer(cfg: &VirtualWindowConfig, viewport_size: f32) -> Virtualizer {
+    let lanes = cfg.lanes.max(1);
+    let padding_start = sanitize_non_negative(cfg.padding_start);
+    let padding_end = sanitize_non_negative(cfg.padding_end);
+    let gap = sanitize_non_negative(cfg.gap);
+    let estimate_size = sanitize_positive_or(cfg.estimate_size, DEFAULT_ESTIMATE_SIZE);
+    let viewport_size = sanitize_positive_or(viewport_size, DEFAULT_VIEWPORT_SIZE);
+
+    let options = VirtualizerOptions::new(cfg.count, SizeEstimator::fixed(estimate_size))
+        .with_viewport_size(viewport_size)
+        .with_overscan(cfg.overscan)
+        .with_gap(gap)
+        .with_padding(padding_start, padding_end)
+        .with_lanes(lanes)
+        .with_horizontal(cfg.horizontal);
+
+    // Every input field is sanitized above, so validation cannot fail.
+    let mut virtualizer =
+        Virtualizer::new(options).expect("sanitized VirtualWindowConfig produces valid options");
+    if !cfg.measured_sizes.is_empty() {
+        virtualizer
+            .seed_measured_sizes(cfg.measured_sizes.iter().map(|(&idx, &size)| (idx, size)));
+    }
+    virtualizer
+}
+
+fn collect_pinned_sticky(
+    virtualizer: &mut Virtualizer,
+    flow_items: &[VirtualItem],
+    sticky_indices: &[usize],
+) -> Vec<VirtualItem> {
+    if sticky_indices.is_empty() {
+        return Vec::new();
+    }
+    virtualizer.set_range_extractor(Arc::new(StickyRangeExtractor::new(
+        sticky_indices.iter().copied(),
+    )));
+    let with_sticky = virtualizer.get_virtual_items();
+    let flow_indices: HashSet<usize> = flow_items.iter().map(|item| item.index).collect();
+    let first_flow_index = flow_items.first().map_or(usize::MAX, |item| item.index);
+
+    with_sticky
+        .into_iter()
+        .filter(|item| !flow_indices.contains(&item.index) && item.index < first_flow_index)
+        .collect()
+}
+
 /// Computes the visible item slice, total scrollable extent, per-lane buckets, and leading/trailing
 /// spacers directly via [`Virtualizer`].
 pub fn compute_virtual_window(cfg: &VirtualWindowConfig) -> VirtualWindowSlice {
     let lanes = cfg.lanes.max(1);
     let padding_start = sanitize_non_negative(cfg.padding_start);
     let padding_end = sanitize_non_negative(cfg.padding_end);
-    let gap = sanitize_non_negative(cfg.gap);
 
     if cfg.count == 0 {
         let total_size = (padding_start + padding_end).max(0.0);
@@ -199,21 +269,8 @@ pub fn compute_virtual_window(cfg: &VirtualWindowConfig) -> VirtualWindowSlice {
         };
     }
 
-    let estimate_size = sanitize_positive_or(cfg.estimate_size, DEFAULT_ESTIMATE_SIZE);
-    let viewport_size = sanitize_positive_or(cfg.viewport_size, DEFAULT_VIEWPORT_SIZE);
     let requested_offset = sanitize_scroll_offset(cfg.scroll_offset);
-
-    let options = VirtualizerOptions::new(cfg.count, SizeEstimator::fixed(estimate_size))
-        .with_viewport_size(viewport_size)
-        .with_overscan(cfg.overscan)
-        .with_gap(gap)
-        .with_padding(padding_start, padding_end)
-        .with_lanes(lanes)
-        .with_horizontal(cfg.horizontal);
-
-    // Every input field is sanitized above, so validation cannot fail.
-    let mut virtualizer =
-        Virtualizer::new(options).expect("sanitized VirtualWindowConfig produces valid options");
+    let mut virtualizer = build_window_virtualizer(cfg, cfg.viewport_size);
     let _ = virtualizer.set_scroll_offset(requested_offset);
 
     let total_size = virtualizer.get_total_size();
@@ -222,18 +279,7 @@ pub fn compute_virtual_window(cfg: &VirtualWindowConfig) -> VirtualWindowSlice {
     let (items, sticky_items) = if cfg.sticky_indices.is_empty() {
         (flow_items.clone(), Vec::new())
     } else {
-        virtualizer.set_range_extractor(Arc::new(StickyRangeExtractor::new(
-            cfg.sticky_indices.iter().copied(),
-        )));
-        let with_sticky = virtualizer.get_virtual_items();
-        let flow_indices: HashSet<usize> = flow_items.iter().map(|item| item.index).collect();
-        let first_flow_index = flow_items.first().map_or(usize::MAX, |item| item.index);
-
-        let pinned: Vec<VirtualItem> = with_sticky
-            .iter()
-            .filter(|item| !flow_indices.contains(&item.index) && item.index < first_flow_index)
-            .cloned()
-            .collect();
+        let pinned = collect_pinned_sticky(&mut virtualizer, &flow_items, &cfg.sticky_indices);
 
         // Keep `items` strictly equal to the sorted union of `sticky_items` and `flow_items`
         // so future sticky headers below the viewport are not prematurely mounted.
@@ -255,6 +301,100 @@ pub fn compute_virtual_window(cfg: &VirtualWindowConfig) -> VirtualWindowSlice {
         sticky_items,
         lanes: lane_slices,
     }
+}
+
+/// Returns `(first_index, last_index)` of the computed flow window slice, or `None` when empty.
+pub fn visible_index_bounds(cfg: &VirtualWindowConfig) -> Option<(usize, usize)> {
+    let slice = compute_virtual_window(cfg);
+    let mut min_idx = usize::MAX;
+    let mut max_idx = 0usize;
+    let mut found = false;
+    for lane in &slice.lanes {
+        if let (Some(first), Some(last)) = (lane.items.first(), lane.items.last()) {
+            min_idx = min_idx.min(first.index);
+            max_idx = max_idx.max(last.index);
+            found = true;
+        }
+    }
+    found.then_some((min_idx, max_idx))
+}
+
+/// Returns `true` when transitioning from `(prev_offset, prev_viewport)` to
+/// `(next_offset, next_viewport)` requires re-rendering the virtual window.
+///
+/// Rebuilds are triggered when an initial viewport measurement arrives (`prev_viewport <= 0` and
+/// `next_viewport > 0`), when the viewport changes by at least `1.0px`, or when the rendered flow
+/// item window or pinned sticky header set changes. Small sub-item pixel scroll changes that keep
+/// the exact same window and sticky headers return `false`.
+pub fn should_update_virtual_window(
+    cfg: &VirtualWindowConfig,
+    prev_offset: f32,
+    prev_viewport: f32,
+    next_offset: f32,
+    next_viewport: f32,
+) -> bool {
+    fn evaluate_window_signature(
+        virtualizer: &mut Virtualizer,
+        sticky_indices: &[usize],
+        offset: f32,
+        viewport_size: f32,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let sanitized_viewport = sanitize_positive_or(viewport_size, DEFAULT_VIEWPORT_SIZE);
+        let _ = virtualizer.set_viewport_size(sanitized_viewport);
+        virtualizer.set_range_extractor(Arc::new(DefaultRangeExtractor));
+        let _ = virtualizer.set_scroll_offset(sanitize_scroll_offset(offset));
+
+        let flow_items = virtualizer.get_virtual_items();
+        let flow_indices: Vec<usize> = flow_items.iter().map(|item| item.index).collect();
+        let pinned_indices: Vec<usize> =
+            collect_pinned_sticky(virtualizer, &flow_items, sticky_indices)
+                .into_iter()
+                .map(|item| item.index)
+                .collect();
+        (flow_indices, pinned_indices)
+    }
+
+    let prev_has_viewport = prev_viewport.is_finite() && prev_viewport > 0.0;
+    let next_has_viewport = next_viewport.is_finite() && next_viewport > 0.0;
+
+    if !prev_has_viewport && next_has_viewport {
+        return true;
+    }
+    if (prev_has_viewport || next_has_viewport)
+        && prev_viewport.is_finite()
+        && next_viewport.is_finite()
+        && (next_viewport - prev_viewport).abs() >= 1.0
+    {
+        return true;
+    }
+    if cfg.count == 0 {
+        return false;
+    }
+
+    let prev_sanitized_offset = sanitize_scroll_offset(prev_offset);
+    let next_sanitized_offset = sanitize_scroll_offset(next_offset);
+    let prev_sanitized_viewport = sanitize_positive_or(prev_viewport, DEFAULT_VIEWPORT_SIZE);
+    let next_sanitized_viewport = sanitize_positive_or(next_viewport, DEFAULT_VIEWPORT_SIZE);
+    if prev_sanitized_offset == next_sanitized_offset
+        && prev_sanitized_viewport == next_sanitized_viewport
+    {
+        return false;
+    }
+
+    let mut virtualizer = build_window_virtualizer(cfg, prev_viewport);
+    let prev_sig = evaluate_window_signature(
+        &mut virtualizer,
+        &cfg.sticky_indices,
+        prev_offset,
+        prev_viewport,
+    );
+    let next_sig = evaluate_window_signature(
+        &mut virtualizer,
+        &cfg.sticky_indices,
+        next_offset,
+        next_viewport,
+    );
+    prev_sig != next_sig
 }
 
 fn compute_window_spacers(flow_items: &[VirtualItem], total_size: f32) -> (f32, f32) {

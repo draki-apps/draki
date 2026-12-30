@@ -6,7 +6,7 @@ import {
   type PrimitiveTag,
 } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import { emitIrExpr, emitStateReadExpr } from "./expr.ts";
 import { emitBoolExpr, emitRouteTextExpr } from "./messages.ts";
 import {
   assertIdent,
@@ -14,10 +14,9 @@ import {
   emitColor,
   emitRadius,
   emitShadow,
-  emitStateValueExpr,
   escapeRustString,
   formatFloat,
-  isScopedLocalState,
+  isScopedLocalStateInfo,
   loopItemExpr,
   readColor,
   readGradient,
@@ -60,10 +59,23 @@ function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): str
   const rhs = escapeRustString(value);
   switch (cond.kind) {
     case "state": {
-      const scopedDecl = isScopedLocalState(cond.path, ctx, cond.source, cond.index_var);
-      if (scopedDecl && cond.index_var) {
-        const readExpr = emitStateValueExpr(cond.path, ctx, cond.source, cond.index_var);
-        return scopedDecl.kind === "string"
+      const scoped = isScopedLocalStateInfo(
+        cond.path,
+        ctx,
+        cond.source,
+        cond.index_var,
+        cond.key_expr,
+      );
+      if (scoped) {
+        const readExpr = emitStateReadExpr(
+          cond.path,
+          ctx,
+          cond.source,
+          cond.index_var,
+          cond.key_expr,
+        );
+        const effKind = scoped.structField ? scoped.structField.kind : scoped.decl.kind;
+        return effKind === "string"
           ? `${readExpr} == ${rhs}`
           : `AsRef::<str>::as_ref(&${readExpr}) == ${rhs}`;
       }

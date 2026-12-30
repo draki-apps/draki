@@ -11,6 +11,7 @@ import {
   Chart,
   Checkbox,
   Column,
+  ComboBox,
   Container,
   Divider,
   For,
@@ -3988,6 +3989,578 @@ describe("@draki/web-core Web primitives, styles, plugins, and codegen", () => {
         '        assert!(driver.click("btn-stateless-batch"));',
         "        assert!(driver.app().state.router.is_loading());",
         "        assert_eq!(driver.app().state.theme_mode, ThemeMode::Dark);",
+        "    }",
+        "}",
+      ].join("\n"),
+    });
+  });
+
+  test("emits, compiles, and executes disabled controls, searchable ComboBox, rich Tooltip, keyed <For> + scoped_by_key, struct/struct_list useUiState, and dynamic inline styles on WebTestDriver", () => {
+    const projectDir = "/tmp/draki-web-wave2-upgrades";
+
+    const homeIr = runWithEvalContext({}, (ctx) => {
+      // 1. Controls + searchable ComboBox + rich Tooltip
+      const [locked, setLocked] = useUiState(false, "locked");
+      const [lang, setLang] = useUiState("Rust", "lang");
+      const [lastQuery, setLastQuery] = useUiState("", "lastQuery");
+      const [themePick, setThemePick] = useUiState("Light", "themePick");
+
+      // 2. Pure-TSX struct useUiState
+      const [draft, setDraft] = useUiState("Grace", "draft");
+      const [otherTags] = useUiState(["zig", "c"] as const, "otherTags");
+      const [profile, setProfile] = useUiState(
+        {
+          fullName: "Ada",
+          age: 32,
+          rating: 4.5,
+          isActive: true,
+          tags: ["rust"] as const,
+        },
+        "profile",
+      );
+
+      // 3. Pure-TSX struct_list useUiState + keyed <For> + scoped_by_key state
+      const [selectedIdx, setSelectedIdx] = useUiState(0, "selectedIdx");
+      const [todos, setTodos] = useUiState(
+        [
+          { id: 101, title: "Alpha", done: false, weight: 1 },
+          { id: 202, title: "Beta", done: true, weight: 2.5 },
+        ],
+        "todos",
+      );
+
+      // 4. Dynamic inline styles (all 15 props)
+      const [boxW, setBoxW] = useUiState(200, "boxW");
+      const [boxH, setBoxH] = useUiState(100, "boxH");
+      const [minW] = useUiState(80, "minW");
+      const [maxW] = useUiState(400, "maxW");
+      const [minH] = useUiState(40, "minH");
+      const [maxH] = useUiState(300, "maxH");
+      const [alpha, setAlpha] = useUiState(0.75, "alpha");
+      const [rad, setRad] = useUiState(12, "rad");
+      const [bw, setBw] = useUiState(2, "bw");
+      const [pad, setPad] = useUiState(16, "pad");
+      const [sp, setSp] = useUiState(8, "sp");
+      const [fs, setFs] = useUiState(18, "fs");
+      const [bgHex, setBgHex] = useUiState("#111827", "bgHex");
+      const [bcHex] = useUiState("#3b82f6", "bcHex");
+
+      const activeTodos = todos.filter((t) => t.done.not());
+      const todoTitles = todos.map((t) => t.title);
+      const doneCount = todos.count((t) => t.done);
+      const hasDone = todos.any((t) => t.done);
+      const allDone = todos.all((t) => t.done);
+      const has101 = todos.find((t) => t.id.eq(101)).isSome();
+
+      const root = validateAndLowerNode(
+        <Column style={{ gap: sp, padding: pad }} data-testid="dyn-stack">
+          {/* --- Section 1: Controls, ComboBox search, Rich Tooltip --- */}
+          <Text>
+            Controls: Locked={locked} Lang={lang} Query={lastQuery} Theme={themePick}
+          </Text>
+          <Button data-testid="toggle-lock" onClick={setLocked.toggle}>
+            ToggleLock
+          </Button>
+          <Select
+            data-testid="theme-select"
+            options={["Light", "Dark"]}
+            value={themePick}
+            onChange={setThemePick}
+            disabled={locked}
+          />
+          <ComboBox
+            data-testid="lang-cb"
+            options={["Rust", "TypeScript", "Python", "Scala"]}
+            value={lang}
+            placeholder="Search languages..."
+            disabled={locked}
+            onSelect={setLang}
+            onQueryChange={setLastQuery}
+          />
+          <Radio
+            data-testid="theme-radio-dark"
+            label="Dark"
+            value="Dark"
+            selected={themePick}
+            onSelect={setThemePick}
+            disabled={locked}
+          />
+          <Tooltip
+            data-testid="rich-tip"
+            position="bottom"
+            delay={250}
+            content={
+              <Column>
+                <Text>Save Draft</Text>
+                <Text>Cmd+S</Text>
+              </Column>
+            }
+          >
+            <Button data-testid="rich-tip-trigger" onClick={setLocked.toggle}>
+              RichTrigger
+            </Button>
+          </Tooltip>
+          <Tooltip data-testid="delayed-tip" position="right" delay={150} content="Quick hint">
+            <Text>DelayedTarget</Text>
+          </Tooltip>
+          <Tooltip data-testid="legacy-tip" content="Plain tip">
+            <Text>LegacyTarget</Text>
+          </Tooltip>
+
+          {/* --- Section 2: Pure-TSX struct useUiState --- */}
+          <Text>
+            Profile: Name={profile.fullName} Age={profile.age} Rating={profile.rating} Active=
+            {profile.isActive} TagsLen={profile.tags.len()}
+          </Text>
+          <For each={profile.tags}>{(t) => <Text>PTag={t}</Text>}</For>
+          <Input data-testid="draft-input" value={draft} onChange={setDraft} placeholder="Draft" />
+          <Button data-testid="prof-lit-name" onClick={setProfile.setField("fullName", "Linus")}>
+            LitName
+          </Button>
+          <Button data-testid="prof-sym-name" onClick={setProfile.setField("fullName", draft)}>
+            SymName
+          </Button>
+          <Button
+            data-testid="prof-inc-age"
+            onClick={setProfile.setField("age", profile.age.add(1))}
+          >
+            IncAge
+          </Button>
+          <Button data-testid="prof-set-rating" onClick={setProfile.setField("rating", 5.0)}>
+            SetRating
+          </Button>
+          <Button
+            data-testid="prof-lit-tags"
+            onClick={setProfile.setField("tags", ["rust", "wasm"])}
+          >
+            LitTags
+          </Button>
+          <Button data-testid="prof-sym-tags" onClick={setProfile.setField("tags", otherTags)}>
+            SymTags
+          </Button>
+          <Button data-testid="prof-toggle-active" onClick={setProfile.toggleField("isActive")}>
+            ToggleActive
+          </Button>
+          <Button data-testid="prof-reset" onClick={setProfile.reset}>
+            ResetProfile
+          </Button>
+
+          {/* --- Section 3: struct_list + keyed <For> + scoped_by_key --- */}
+          <Text>
+            TodosStats: Len={todos.len()} Active={activeTodos.len()} Done={doneCount} Any={hasDone}{" "}
+            All={allDone} Has101={has101}
+          </Text>
+          <For each={todoTitles}>{(title) => <Text>TitleItem={title}</Text>}</For>
+          <Button
+            data-testid="todos-push"
+            onClick={setTodos.push({
+              id: todos.len().add(301),
+              title: draft,
+              done: false,
+              weight: 1.5,
+            })}
+          >
+            PushTodo
+          </Button>
+          <Button
+            data-testid="todos-update0"
+            onClick={setTodos.updateAt(0, { title: "AlphaEdited", weight: 3.5 })}
+          >
+            Update0
+          </Button>
+          <Button data-testid="todos-sel1" onClick={setSelectedIdx(1)}>
+            Sel1
+          </Button>
+          <Button
+            data-testid="todos-toggle-sel"
+            onClick={setTodos.toggleAt(selectedIdx, "done")}
+          >
+            ToggleSel
+          </Button>
+          <Button data-testid="todos-rm0" onClick={setTodos.removeAt(0)}>
+            Rm0
+          </Button>
+          <Button data-testid="todos-rm-sel" onClick={setTodos.removeAt(selectedIdx)}>
+            RmSel
+          </Button>
+          <Button data-testid="todos-clear" onClick={setTodos.clear}>
+            ClearTodos
+          </Button>
+          <Button data-testid="todos-reset" onClick={setTodos.reset}>
+            ResetTodos
+          </Button>
+
+          <For each={todos} key={(t) => t.id}>
+            {(todo, idx) => {
+              const [expanded, setExpanded] = useUiState(false, "expanded");
+              const [votes, setVotes] = useUiState(0, "votes");
+              const [note, setNote] = useUiState("", "note");
+              const [rowTags, setRowTags] = useUiState([] as string[], "rowTags");
+              const [meta, setMeta] = useUiState({ pinned: false, label: "init" }, "meta");
+              const [cards, setCards] = useUiState([{ cid: 1, ok: false }], "cards");
+
+              return (
+                <Column>
+                  <Text>
+                    Row[{idx}]#{todo.id}={todo.title} Done={todo.done} W={todo.weight} Exp=
+                    {expanded} Votes={votes} Note={note} NoteUp={note.toUpper()} NoteUp2=
+                    {note.toUpper()} Pin={meta.pinned} MetaLbl={meta.label} Cards={cards.len()}
+                  </Text>
+                  <Button
+                    data-testid={todo.title.concat("-exp")}
+                    onClick={setExpanded.toggle}
+                  >
+                    Exp
+                  </Button>
+                  <Button
+                    data-testid={todo.title.concat("-vote")}
+                    onClick={setVotes.inc(3)}
+                  >
+                    Vote
+                  </Button>
+                  <Input
+                    data-testid={todo.title.concat("-note")}
+                    value={note}
+                    onChange={setNote}
+                    placeholder="Note"
+                  />
+                  <Button
+                    data-testid={todo.title.concat("-add-tag")}
+                    onClick={batch(setRowTags.push(note), setRowTags.push("fixed"))}
+                  >
+                    AddTag
+                  </Button>
+                  <Button
+                    data-testid={todo.title.concat("-rm-tag0")}
+                    onClick={setRowTags.removeAt(0)}
+                  >
+                    RmTag0
+                  </Button>
+                  <Button
+                    data-testid={todo.title.concat("-pin")}
+                    onClick={batch(
+                      setMeta.toggleField("pinned"),
+                      setMeta.setField("label", "saved"),
+                    )}
+                  >
+                    Pin
+                  </Button>
+                  <Button
+                    data-testid={todo.title.concat("-add-card")}
+                    onClick={setCards.push({ cid: 2, ok: true })}
+                  >
+                    AddCard
+                  </Button>
+                  <Button
+                    data-testid={todo.title.concat("-toggle-done")}
+                    onClick={setTodos.toggleAt(idx, "done")}
+                  >
+                    ToggleRowDone
+                  </Button>
+                  <Button
+                    data-testid={todo.title.concat("-rm-row")}
+                    onClick={setTodos.removeAt(idx)}
+                  >
+                    RmRow
+                  </Button>
+                  <For each={rowTags}>
+                    {(rt) => (
+                      <Text>
+                        RowTag[{todo.id}]={rt}
+                      </Text>
+                    )}
+                  </For>
+                </Column>
+              );
+            }}
+          </For>
+
+          {/* --- Section 4: Dynamic inline styles --- */}
+          <Container
+            data-testid="dyn-box"
+            class="bg-white dark:bg-zinc-900"
+            style={{
+              width: boxW,
+              height: boxH,
+              minWidth: minW,
+              maxWidth: maxW,
+              minHeight: minH,
+              maxHeight: maxH,
+              opacity: alpha,
+              borderRadius: rad,
+              borderWidth: bw,
+              backgroundColor: bgHex,
+              color: profile.isActive.select("#22c55e", "#ef4444"),
+              borderColor: bcHex,
+            }}
+          >
+            <Text data-testid="dyn-text" style={{ fontSize: fs }}>
+              DynamicBox
+            </Text>
+          </Container>
+          <Button
+            data-testid="dyn-mutate"
+            onClick={batch(
+              setBoxW(320),
+              setBoxH(180),
+              setAlpha(0.5),
+              setRad(24),
+              setBw(4),
+              setPad(24),
+              setSp(12),
+              setFs(22),
+              setBgHex("#0f172a"),
+            )}
+          >
+            MutateStyles
+          </Button>
+          <Button
+            data-testid="dyn-clamp"
+            onClick={batch(setBoxW(-50), setAlpha(1.8))}
+          >
+            ClampStyles
+          </Button>
+        </Column>,
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const generated = generateWebAppRs(
+      {
+        appDir: `${projectDir}/app`,
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: `${projectDir}/app/page.tsx`,
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: homeIr,
+          },
+        ],
+      },
+      `${projectDir}/src/generated`,
+    );
+
+    assertValidRustSyntax(generated);
+    // Verify generated code structure for all 4 upgrade pillars
+    assert.ok(generated.includes("draki_web_core::tooltip_node("));
+    assert.ok(generated.includes('.tooltip_position("bottom")'));
+    assert.ok(generated.includes(".tooltip_delay_ms(250u32)"));
+    assert.ok(generated.includes('.tooltip_position("right")'));
+    assert.ok(generated.includes(".tooltip_delay_ms(150u32)"));
+    assert.ok(generated.includes("draki_web_core::tooltip("));
+    assert.ok(generated.includes('.data("key",'));
+    assert.ok(generated.includes("std::collections::HashMap<String, bool>"));
+    assert.ok(generated.includes("std::collections::HashMap<String, i32>"));
+    assert.ok(generated.includes("std::collections::HashMap<String, String>"));
+    assert.ok(generated.includes("std::collections::HashMap<String, Vec<String>>"));
+    assert.ok(generated.includes("pub struct UiProfile"));
+    assert.ok(generated.includes("pub struct UiTodosItem"));
+    assert.ok(generated.includes("std::collections::HashMap<String, UiMeta>"));
+    assert.ok(generated.includes("std::collections::HashMap<String, Vec<UiCardsItem>>"));
+
+    runIsolatedCargoProbe({
+      probeName: "wave2-web-upgrades",
+      generatedRs: generated,
+      testBodyRs: [
+        "#[cfg(test)]",
+        "mod tests {",
+        "    use crate::generated::App;",
+        "",
+        "    #[test]",
+        "    fn all_web_codegen_upgrades_execute_live_on_test_driver() {",
+        "        let mut driver = App::into_driver().unwrap();",
+        "",
+        "        // 1. Searchable ComboBox filtering + onQueryChange + option click + disabled forwarding",
+        '        assert!(driver.input("lang-cb", "sc"));',
+        '        assert!(driver.text_content().contains("Query=sc"), "txt={}", driver.text_content());',
+        '        assert_eq!(driver.find_by_attr("data-combobox-option", "TypeScript").len(), 1);',
+        '        assert_eq!(driver.find_by_attr("data-combobox-option", "Scala").len(), 1);',
+        '        assert!(driver.find_by_attr("data-combobox-option", "Rust").is_empty());',
+        '        let ts_opt = driver.find_by_attr("data-combobox-option", "TypeScript")[0].draki_id.clone();',
+        "        assert!(driver.click(&ts_opt));",
+        '        assert!(driver.text_content().contains("Lang=TypeScript"));',
+        '        assert_eq!(driver.find_by_attr("data-combobox-option", "Rust").len(), 1);',
+        "",
+        "        // Toggle disabled=true -> Select, ComboBox, Radio all become disabled",
+        '        assert!(driver.click("toggle-lock"));',
+        '        assert_eq!(driver.find_by_test_id("theme-select").unwrap().attrs.get("disabled").map(String::as_str), Some("true"));',
+        '        assert_eq!(driver.find_by_test_id("lang-cb").unwrap().attrs.get("aria-disabled").map(String::as_str), Some("true"));',
+        '        assert_eq!(driver.find_by_test_id("theme-radio-dark").unwrap().attrs.get("disabled").map(String::as_str), Some("true"));',
+        '        assert!(!driver.input("lang-cb", "py"));',
+        '        assert!(driver.click("toggle-lock"));',
+        '        assert!(!driver.find_by_test_id("theme-select").unwrap().attrs.contains_key("disabled"));',
+        '        assert!(driver.select("theme-select", "Dark"));',
+        '        assert!(driver.text_content().contains("Theme=Dark"));',
+        "",
+        "        // Rich <Tooltip> + delayed string <Tooltip> + legacy plain <Tooltip>",
+        '        let rich_tip = driver.find_by_test_id("rich-tip").unwrap();',
+        '        assert_eq!(rich_tip.attrs.get("data-widget").map(String::as_str), Some("tooltip"));',
+        '        assert_eq!(rich_tip.attrs.get("data-tooltip-position").map(String::as_str), Some("bottom"));',
+        '        assert_eq!(rich_tip.attrs.get("data-tooltip-delay-ms").map(String::as_str), Some("250"));',
+        '        assert!(driver.text_content().contains("Save Draft"));',
+        '        assert!(driver.text_content().contains("Cmd+S"));',
+        '        assert!(driver.scoped_css().contains("data-draki-tooltip-content"));',
+        '        let delayed_tip = driver.find_by_test_id("delayed-tip").unwrap();',
+        '        assert_eq!(delayed_tip.attrs.get("data-tooltip-position").map(String::as_str), Some("right"));',
+        '        assert_eq!(delayed_tip.attrs.get("data-tooltip-delay-ms").map(String::as_str), Some("150"));',
+        '        let legacy_tip = driver.find_by_test_id("legacy-tip").unwrap();',
+        '        assert_eq!(legacy_tip.attrs.get("title").map(String::as_str), Some("Plain tip"));',
+        "",
+        "        // 2. Pure-TSX struct useUiState interactions",
+        '        assert!(driver.text_content().contains("Profile: Name=Ada Age=32 Rating=4.5 Active=true TagsLen=1"));',
+        '        assert!(driver.click("prof-lit-name"));',
+        '        assert!(driver.text_content().contains("Name=Linus"));',
+        '        assert!(driver.input("draft-input", "Barbara"));',
+        '        assert!(driver.click("prof-sym-name"));',
+        '        assert!(driver.text_content().contains("Name=Barbara"));',
+        '        assert!(driver.click("prof-inc-age"));',
+        '        assert!(driver.text_content().contains("Age=33"));',
+        '        assert!(driver.click("prof-set-rating"));',
+        '        assert!(driver.text_content().contains("Rating=5"));',
+        '        assert!(driver.click("prof-lit-tags"));',
+        '        assert!(driver.text_content().contains("TagsLen=2"));',
+        '        assert!(driver.text_content().contains("PTag=wasm"));',
+        '        assert!(driver.click("prof-sym-tags"));',
+        '        assert!(driver.text_content().contains("PTag=zig"));',
+        '        assert!(driver.click("prof-toggle-active"));',
+        '        assert!(driver.text_content().contains("Active=false"));',
+        '        assert!(driver.click("prof-reset"));',
+        '        assert!(driver.text_content().contains("Profile: Name=Ada Age=32 Rating=4.5 Active=true TagsLen=1"));',
+        "",
+        "        // 3. Keyed <For> data-key + scoped_by_key HashMap<String, T> surviving item removal",
+        '        assert_eq!(driver.find_by_attr("data-key", "101").len(), 1);',
+        '        assert_eq!(driver.find_by_attr("data-key", "202").len(), 1);',
+        '        assert!(driver.text_content().contains("TodosStats: Len=2 Active=1 Done=1 Any=true All=false Has101=true"));',
+        '        assert!(driver.click("Beta-exp"));',
+        '        assert!(driver.click("Beta-vote"));',
+        '        assert!(driver.input("Beta-note", "keep-me"));',
+        '        assert!(driver.click("Beta-add-tag"));',
+        '        assert!(driver.click("Beta-pin"));',
+        '        assert!(driver.click("Beta-add-card"));',
+        '        assert!(driver.text_content().contains("Row[1]#202=Beta Done=true W=2.5 Exp=true Votes=3 Note=keep-me NoteUp=KEEP-ME NoteUp2=KEEP-ME Pin=true MetaLbl=saved Cards=2"), "txt={}", driver.text_content());',
+        '        assert!(driver.text_content().contains("RowTag[202]=keep-me"));',
+        '        assert!(driver.text_content().contains("RowTag[202]=fixed"));',
+        '        assert!(driver.click("Beta-rm-tag0"));',
+        '        assert!(!driver.text_content().contains("RowTag[202]=keep-me"));',
+        '        assert!(driver.text_content().contains("RowTag[202]=fixed"));',
+        "",
+        "        // Remove item #101 at index 0 -> #202 shifts from index 1 to index 0, keeping its keyed state!",
+        '        assert!(driver.click("todos-rm0"));',
+        '        assert!(driver.find_by_attr("data-key", "101").is_empty());',
+        '        assert_eq!(driver.find_by_attr("data-key", "202").len(), 1);',
+        '        assert!(driver.text_content().contains("Row[0]#202=Beta Done=true W=2.5 Exp=true Votes=3 Note=keep-me NoteUp=KEEP-ME NoteUp2=KEEP-ME Pin=true MetaLbl=saved Cards=2"), "keyed state must follow key 202 after shift! txt={}", driver.text_content());',
+        "",
+        "        // Push new dynamic struct item -> appears at index 1 with fresh defaults",
+        '        assert!(driver.input("draft-input", "Gamma"));',
+        '        assert!(driver.click("todos-push"));',
+        '        assert!(driver.text_content().contains("Row[1]#302=Gamma Done=false W=1.5 Exp=false Votes=0 Note= NoteUp= NoteUp2= Pin=false MetaLbl=init Cards=1"), "txt={}", driver.text_content());',
+        "",
+        "        // updateAt, toggleAt (dynamic index & loop index), removeAt (dynamic index), clear, reset",
+        '        assert!(driver.click("todos-update0"));',
+        '        assert!(driver.text_content().contains("Row[0]#202=AlphaEdited Done=true W=3.5"));',
+        '        assert!(driver.click("AlphaEdited-toggle-done"));',
+        '        assert!(driver.text_content().contains("Row[0]#202=AlphaEdited Done=false W=3.5"));',
+        '        assert!(driver.click("AlphaEdited-toggle-done"));',
+        '        assert!(driver.text_content().contains("Row[0]#202=AlphaEdited Done=true W=3.5"));',
+        '        assert!(driver.click("todos-sel1"));',
+        '        assert!(driver.click("todos-toggle-sel"));',
+        '        assert!(driver.text_content().contains("Row[1]#302=Gamma Done=true"));',
+        '        assert!(driver.click("todos-rm-sel"));',
+        '        assert!(driver.text_content().contains("TodosStats: Len=1"));',
+        '        assert!(driver.click("todos-clear"));',
+        '        assert!(driver.text_content().contains("TodosStats: Len=0"));',
+        '        assert!(driver.click("todos-reset"));',
+        '        assert!(driver.text_content().contains("TodosStats: Len=2 Active=1 Done=1 Any=true All=false Has101=true"));',
+        "",
+        "        // 4. Dynamic inline styles live CSS updates & clamping (parsed per element from VDOM)",
+        "        fn find_style(nodes: &[draki_web_core::VNode], tid: &str) -> Option<String> {",
+        "            for node in nodes {",
+        "                match node {",
+        "                    draki_web_core::VNode::Element(el) => {",
+        '                        if el.attrs.get("data-testid").map(String::as_str) == Some(tid) {',
+        '                            return Some(el.attrs.get("style").cloned().unwrap_or_default());',
+        "                        }",
+        "                        if let Some(found) = find_style(&el.children, tid) {",
+        "                            return Some(found);",
+        "                        }",
+        "                    }",
+        "                    draki_web_core::VNode::Fragment(children) => {",
+        "                        if let Some(found) = find_style(children, tid) {",
+        "                            return Some(found);",
+        "                        }",
+        "                    }",
+        "                    _ => {}",
+        "                }",
+        "            }",
+        "            None",
+        "        }",
+        "        let style_map = |driver: &draki_web_core::WebTestDriver<App>, tid: &str| {",
+        '            let style = find_style(&driver.rendered().vdom, tid).unwrap_or_else(|| panic!("missing {tid}"));',
+        "            style",
+        "                .split(';')",
+        "                .filter_map(|decl| {",
+        "                    let (k, v) = decl.split_once(':')?;",
+        "                    Some((k.trim().to_string(), v.trim().to_string()))",
+        "                })",
+        "                .collect::<std::collections::BTreeMap<String, String>>()",
+        "        };",
+        "",
+        '        let stack0 = style_map(&driver, "dyn-stack");',
+        '        assert_eq!(stack0.get("gap").map(String::as_str), Some("8px"));',
+        '        assert_eq!(stack0.get("padding").map(String::as_str), Some("16px"));',
+        "",
+        '        let box0 = style_map(&driver, "dyn-box");',
+        '        assert_eq!(box0.get("width").map(String::as_str), Some("200px"));',
+        '        assert_eq!(box0.get("height").map(String::as_str), Some("100px"));',
+        '        assert_eq!(box0.get("min-width").map(String::as_str), Some("80px"));',
+        '        assert_eq!(box0.get("max-width").map(String::as_str), Some("400px"));',
+        '        assert_eq!(box0.get("min-height").map(String::as_str), Some("40px"));',
+        '        assert_eq!(box0.get("max-height").map(String::as_str), Some("300px"));',
+        '        assert_eq!(box0.get("opacity").map(String::as_str), Some("0.75"));',
+        '        assert_eq!(box0.get("border-radius").map(String::as_str), Some("12px"));',
+        '        assert_eq!(box0.get("border-width").map(String::as_str), Some("2px"));',
+        '        assert_eq!(box0.get("background-color").map(String::as_str), Some("#111827"));',
+        '        assert_eq!(box0.get("color").map(String::as_str), Some("#22c55e"));',
+        '        assert_eq!(box0.get("border-color").map(String::as_str), Some("#3b82f6"));',
+        "",
+        '        let text0 = style_map(&driver, "dyn-text");',
+        '        assert_eq!(text0.get("font-size").map(String::as_str), Some("18px"));',
+        "",
+        "        // Mutate dynamic styles + toggle profile.isActive to flip dynamic color select()",
+        '        assert!(driver.click("dyn-mutate"));',
+        '        assert!(driver.click("prof-toggle-active"));',
+        '        let stack1 = style_map(&driver, "dyn-stack");',
+        '        assert_eq!(stack1.get("gap").map(String::as_str), Some("12px"));',
+        '        assert_eq!(stack1.get("padding").map(String::as_str), Some("24px"));',
+        '        let box1 = style_map(&driver, "dyn-box");',
+        '        assert_eq!(box1.get("width").map(String::as_str), Some("320px"));',
+        '        assert_eq!(box1.get("height").map(String::as_str), Some("180px"));',
+        '        assert_eq!(box1.get("opacity").map(String::as_str), Some("0.5"));',
+        '        assert_eq!(box1.get("border-radius").map(String::as_str), Some("24px"));',
+        '        assert_eq!(box1.get("border-width").map(String::as_str), Some("4px"));',
+        '        assert_eq!(box1.get("background-color").map(String::as_str), Some("#0f172a"));',
+        '        assert_eq!(box1.get("color").map(String::as_str), Some("#ef4444"));',
+        '        assert_eq!(style_map(&driver, "dyn-text").get("font-size").map(String::as_str), Some("22px"));',
+        "",
+        "        // Clamp negative width -> 0 and opacity > 1 -> 1 (exact value equality prevents prefix collision)",
+        '        assert!(driver.click("dyn-clamp"));',
+        '        let box2 = style_map(&driver, "dyn-box");',
+        '        assert_eq!(box2.get("width").map(String::as_str), Some("0"));',
+        '        assert_eq!(box2.get("opacity").map(String::as_str), Some("1"));',
         "    }",
         "}",
       ].join("\n"),

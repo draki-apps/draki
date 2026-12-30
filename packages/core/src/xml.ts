@@ -1,4 +1,4 @@
-import type { IrChild, IrNode, IrValue, LocalStateOp } from "./types.ts";
+import type { IrChild, IrExpr, IrNode, IrValue, LocalStateOp } from "./types.ts";
 
 function escapeXml(text: string): string {
   return text
@@ -15,8 +15,37 @@ function toSnakeCase(segment: string): string {
     .toLowerCase();
 }
 
-function formatStatePath(path: string[], indexVar?: string): string {
+function formatExprBrief(expr: IrExpr): string {
+  switch (expr.kind) {
+    case "state":
+      return formatStatePath(expr.path, expr.index_var, expr.key_expr);
+    case "loop_item":
+      return expr.path.length > 0
+        ? `${expr.var_name}.${expr.path.map(toSnakeCase).join(".")}`
+        : expr.var_name;
+    case "loop_index":
+      return expr.var_name;
+    case "param":
+      return `params.${expr.name}`;
+    case "literal_bool":
+    case "literal_number":
+      return String(expr.value);
+    case "literal_string":
+      return JSON.stringify(expr.value);
+    case "literal_string_list":
+      return `[${expr.values.join(",")}]`;
+    case "op_call":
+      return `${expr.op}(${expr.args.map(formatExprBrief).join(",")})`;
+    case "method_call":
+      return `${expr.method}(${expr.args.map(formatExprBrief).join(",")})`;
+    default:
+      return expr.kind;
+  }
+}
+
+function formatStatePath(path: string[], indexVar?: string, keyExpr?: IrExpr): string {
   const base = `self.${path.map(toSnakeCase).join(".")}`;
+  if (keyExpr) return `${base}[key=${formatExprBrief(keyExpr)}]`;
   return indexVar ? `${base}[${indexVar}]` : base;
 }
 
@@ -50,6 +79,10 @@ function formatLocalOp(op: LocalStateOp): string {
       return op.target_field
         ? `plugin:${op.plugin}.${op.command}->${op.target_field}`
         : `plugin:${op.plugin}.${op.command}`;
+    case "set_struct_field":
+    case "toggle_struct_field":
+    case "toggle_struct_at":
+      return `${op.op}:${op.field}.${op.struct_field}`;
     default:
       return `${op.op}:${op.field}`;
   }
@@ -95,7 +128,7 @@ function formatAttrValue(val: IrValue): string | null {
     case "shadow":
       return `rgba(${val.r},${val.g},${val.b},${val.a}) ${val.offset_x}px ${val.offset_y}px ${val.blur_radius}px`;
     case "state":
-      return formatStatePath(val.path, val.index_var);
+      return formatStatePath(val.path, val.index_var, val.key_expr);
     case "loop_item":
       return val.path.length > 0
         ? `${val.var_name}.${val.path.map(toSnakeCase).join(".")}`
@@ -177,7 +210,7 @@ function renderChild(child: IrChild, indent: number): string {
     case "text":
       return `${pad}<Text value="${escapeXml(child.value)}" />`;
     case "state":
-      return `${pad}<Bind path="${escapeXml(formatStatePath(child.path, child.index_var))}" />`;
+      return `${pad}<Bind path="${escapeXml(formatStatePath(child.path, child.index_var, child.key_expr))}" />`;
     case "loop_item":
       return `${pad}<LoopItem path="${escapeXml(
         child.path.length > 0
@@ -264,6 +297,15 @@ function renderNode(node: IrNode, indent: number): string {
     }
   }
 
+  if (node.dynamic_styles) {
+    for (const [key, val] of Object.entries(node.dynamic_styles)) {
+      const formatted = formatAttrValue(val);
+      if (formatted !== null) {
+        attrs.push(`dyn:${key}="${escapeXml(formatted)}"`);
+      }
+    }
+  }
+
   if (node.tag === "Text" && node.children.length === 1) {
     const only = node.children[0]!;
     if (only.kind === "text") {
@@ -271,7 +313,7 @@ function renderNode(node: IrNode, indent: number): string {
       return `${pad}<Text${attrs.length ? " " + attrs.join(" ") : ""} />`;
     }
     if (only.kind === "state") {
-      attrs.push(`bind="${escapeXml(formatStatePath(only.path, only.index_var))}"`);
+      attrs.push(`bind="${escapeXml(formatStatePath(only.path, only.index_var, only.key_expr))}"`);
       return `${pad}<Text${attrs.length ? " " + attrs.join(" ") : ""} />`;
     }
     if (only.kind === "loop_item") {

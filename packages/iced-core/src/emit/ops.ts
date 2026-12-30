@@ -2,10 +2,10 @@ import { toSnakeCase, type IrExpr, type LocalStateDecl } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
 import {
   assertIdent,
-  emitStateValueExpr,
   formatFloat,
   getLoopVarInfo,
-  isScopedLocalState,
+  isScopedLocalStateInfo,
+  lookupEffectiveLocalStateKind,
   loopItemExpr,
   statePathExpr,
   type StateSource,
@@ -62,6 +62,13 @@ export const USIZE_RETURN_OPS: ReadonlySet<string> = new Set([
 export interface OpEmitCallbacks {
   emitExpr: (expr: IrExpr, ctx: EmitViewContext) => string;
   emitBool: (expr: IrExpr, ctx: EmitViewContext) => string;
+  emitStateRead: (
+    path: string[],
+    ctx: EmitViewContext,
+    source?: StateSource,
+    indexVar?: string,
+    keyExpr?: IrExpr,
+  ) => string;
   lookupDecl: (
     path: string[],
     ctx: EmitViewContext,
@@ -98,8 +105,8 @@ function emitRefArg(
   cb: OpEmitCallbacks,
 ): string {
   if (arg.kind === "state") {
-    if (isScopedLocalState(arg.path, ctx, arg.source, arg.index_var)) {
-      return emitStateValueExpr(arg.path, ctx, arg.source, arg.index_var);
+    if (isScopedLocalStateInfo(arg.path, ctx, arg.source, arg.index_var, arg.key_expr)) {
+      return cb.emitStateRead(arg.path, ctx, arg.source, arg.index_var, arg.key_expr);
     }
     const decl = cb.lookupDecl(arg.path, ctx, arg.source);
     if (decl?.kind === "text_editor") {
@@ -138,7 +145,10 @@ function emitF32Arg(
   cb: OpEmitCallbacks,
 ): string {
   if (arg.kind === "literal_number") return formatFloat(arg.value);
-  if (arg.kind === "state" && cb.lookupDecl(arg.path, ctx, arg.source)?.kind === "float") {
+  if (
+    arg.kind === "state" &&
+    lookupEffectiveLocalStateKind(arg.path, ctx, arg.source) === "float"
+  ) {
     return cb.emitExpr(arg, ctx);
   }
   const code = cb.emitExpr(arg, ctx);
@@ -186,13 +196,22 @@ function emitMapLambdaArg(
           ? `${emitOpVarExpr(body, false)}.clone()`
           : `Clone::clone(${emitOpVarExpr(body, false)})`;
     } else if (body.kind === "state") {
-      const decl = cb.lookupDecl(body.path, ctx, body.source);
-      const scoped = isScopedLocalState(body.path, ctx, body.source, body.index_var);
-      if (decl && (decl.kind === "bool" || decl.kind === "int" || decl.kind === "float")) {
+      const effectiveKind = lookupEffectiveLocalStateKind(body.path, ctx, body.source);
+      const scoped = isScopedLocalStateInfo(
+        body.path,
+        ctx,
+        body.source,
+        body.index_var,
+        body.key_expr,
+      );
+      if (effectiveKind === "bool" || effectiveKind === "int" || effectiveKind === "float") {
         bodyCode = cb.emitExpr(body, ctx);
-      } else if (scoped?.kind === "string") {
+      } else if (scoped && effectiveKind === "string") {
         bodyCode = `${cb.emitExpr(body, ctx)}.to_string()`;
-      } else if (scoped?.kind === "string_list") {
+      } else if (
+        scoped &&
+        (effectiveKind === "string_list" || effectiveKind === "struct_list")
+      ) {
         bodyCode = `${cb.emitExpr(body, ctx)}.to_vec()`;
       } else {
         bodyCode = `${cb.emitExpr(body, ctx)}.clone()`;
@@ -321,8 +340,9 @@ export function exprUsesLoopIndex(expr: IrExpr, targetVar?: string): boolean {
       return targetVar === undefined || expr.var_name === targetVar;
     case "state":
       return (
-        expr.index_var !== undefined &&
-        (targetVar === undefined || expr.index_var === targetVar)
+        (expr.index_var !== undefined &&
+          (targetVar === undefined || expr.index_var === targetVar)) ||
+        (expr.key_expr !== undefined && exprUsesLoopIndex(expr.key_expr, targetVar))
       );
     case "method_call":
     case "op_call":
@@ -338,6 +358,8 @@ export function exprUsesLoopItem(expr: IrExpr, targetVar?: string): boolean {
   switch (expr.kind) {
     case "loop_item":
       return targetVar === undefined || expr.var_name === targetVar;
+    case "state":
+      return expr.key_expr !== undefined && exprUsesLoopItem(expr.key_expr, targetVar);
     case "method_call":
     case "op_call":
       return expr.args.some((a) => exprUsesLoopItem(a, targetVar));
@@ -355,6 +377,8 @@ export function exprUsesOpVar(
   switch (expr.kind) {
     case "op_var":
       return !bound.has(expr.name);
+    case "state":
+      return expr.key_expr !== undefined && exprUsesOpVar(expr.key_expr, bound);
     case "method_call":
     case "op_call":
       return expr.args.some((a) => exprUsesOpVar(a, bound));

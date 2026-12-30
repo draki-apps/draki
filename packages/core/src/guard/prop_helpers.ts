@@ -4,6 +4,7 @@ import { extractBinding } from "../proxy.ts";
 import {
   StaticEvalError,
   type InteractionState,
+  type IrExpr,
   type IrNode,
   type IrValue,
   type StateSource,
@@ -104,12 +105,14 @@ export function stateBindingToIr(binding: {
   path: string[];
   source?: StateSource;
   index_var?: string;
+  key_expr?: IrExpr;
 }): IrValue {
   return {
     kind: "state",
     path: binding.path,
     ...(binding.source ? { source: binding.source } : {}),
     ...(binding.index_var ? { index_var: binding.index_var } : {}),
+    ...(binding.key_expr ? { key_expr: binding.key_expr } : {}),
   };
 }
 

@@ -16,8 +16,13 @@ import {
   emitButtonDataStyleMutations,
   emitButtonStateDataMutations,
   emitDataStyleConds,
-  wrapWithDataConds,
 } from "./data_style.ts";
+import {
+  emitBoxDynamicStyleInfo,
+  emitDynamicFixedLength,
+  emitDynamicPixels,
+  wrapWithPreludeLets,
+} from "./dynamic_style.ts";
 import { emitNegatedBoolExpr, emitTextChildren, emitUnitMessageExpr } from "./messages.ts";
 import {
   diffDarkProps, emitBackgroundExpr, emitBorder, emitColor, emitFontStruct, emitGradient,
@@ -61,13 +66,15 @@ function emitButtonLike(
   const hasOnlyTextOrState =
     node.children.length > 0 &&
     node.children.every((c) => c.kind !== "node");
+  const dyn = node.dynamic_styles;
 
   let content: string;
   if (hasOnlyTextOrState) {
     const arg = emitTextChildren(node.children, node.tag, ctx);
     content = `iced::widget::text(${arg})`;
     const size = readNumber(node.props, "size", node.tag);
-    if (size !== undefined) content += `.size(${formatIntOrFloat(size)})`;
+    if (dyn?.size) content += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+    else if (size !== undefined) content += `.size(${formatIntOrFloat(size)})`;
     const fontExpr = emitFontStruct(node.props, node.tag);
     if (fontExpr) content += `.font(${fontExpr})`;
   } else {
@@ -89,13 +96,16 @@ function emitButtonLike(
   }
 
   const padding = readPadding(node.props, "padding", node.tag);
-  if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  else if (padding) expr += `.padding(${emitPadding(padding)})`;
 
   const width = readLength(node.props, "width", node.tag);
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
 
   const height = readLength(node.props, "height", node.tag);
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
 
   const clip = readBool(node.props, "clip", node.tag);
   if (clip !== undefined) expr += `.clip(${clip})`;
@@ -198,8 +208,17 @@ function emitButtonLike(
   const hasAnyDark = hasDarkBase || stateArmsNeedIsDark || Boolean(baseData?.needsIsDark);
   const pulse = isPulseAnimated(node);
   const colorTransition = hasColorTransition(node) && hasDarkBase;
+  const dynBox = emitBoxDynamicStyleInfo(dyn, ctx, "base", false);
+  const hasDynStyle = dynBox.hasAny;
 
-  if (hasBaseStyle || compiledArms.length > 0 || hasAnyDark || pulse || hasDataStyles) {
+  if (
+    hasBaseStyle ||
+    compiledArms.length > 0 ||
+    hasAnyDark ||
+    pulse ||
+    hasDataStyles ||
+    hasDynStyle
+  ) {
     let lightBaseExpr: string;
     if (hasBaseStyle) {
       const fields: string[] = [];
@@ -215,7 +234,7 @@ function emitButtonLike(
       lightBaseExpr = "iced::widget::button::primary(theme, status)";
     }
 
-    if (compiledArms.length === 0 && !hasAnyDark && !pulse && !hasDataStyles) {
+    if (compiledArms.length === 0 && !hasAnyDark && !pulse && !hasDataStyles && !hasDynStyle) {
       expr += `.style(|_theme, _status| ${lightBaseExpr})`;
     } else {
       const needsIsDark =
@@ -226,7 +245,8 @@ function emitButtonLike(
       const needsStatus = !hasBaseStyle || compiledArms.length > 0;
       const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme";
       const statusParam = needsStatus ? "status" : "_status";
-      const closurePrefix = pulse || colorTransition || hasDataStyles ? "move " : "";
+      const closurePrefix =
+        pulse || colorTransition || hasDataStyles || hasDynStyle ? "move " : "";
 
       const lines: string[] = [];
       if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
@@ -293,7 +313,8 @@ function emitButtonLike(
         baseExprStmt = lightBaseExpr;
       }
 
-      if (compiledArms.length === 0 && !pulse && !hasBaseData) {
+      const hasBaseMut = hasBaseData || dynBox.baseStmts.length > 0;
+      if (compiledArms.length === 0 && !pulse && !hasBaseMut && !dynBox.hasOpacity) {
         if (hasDarkBase && !colorTransition && darkBaseProps) {
           const darkBaseOverride = emitButtonStateOverride(node.tag, darkBaseProps);
           lines.push(`let base = ${lightBaseExpr};`);
@@ -302,8 +323,9 @@ function emitButtonLike(
           lines.push(baseExprStmt);
         }
       } else {
-        if (hasBaseData && baseData) {
-          lines.push(`let mut base = ${baseExprStmt}; ${baseData.stmts.join(" ")}`);
+        if (hasBaseMut) {
+          const mutStmts = [...(baseData?.stmts ?? []), ...dynBox.baseStmts];
+          lines.push(`let mut base = ${baseExprStmt}; ${mutStmts.join(" ")}`);
         } else {
           lines.push(`let base = ${baseExprStmt};`);
         }
@@ -311,10 +333,16 @@ function emitButtonLike(
           compiledArms.length === 0
             ? "base"
             : `match status { ${compiledArms.join(", ")}, _ => base }`;
-        if (pulse) {
-          lines.push(
-            `let mut style = ${finalExpr}; let alpha = anim.pulse(); style.background = style.background.map(|bg| bg.scale_alpha(alpha)); style.text_color = style.text_color.scale_alpha(alpha); style.border.color = style.border.color.scale_alpha(alpha); style`,
-          );
+        if (pulse || dynBox.hasOpacity) {
+          const postStmts: string[] = [`let mut style = ${finalExpr};`];
+          if (dynBox.hasOpacity) postStmts.push(dynBox.opacityApplyStmt("style"));
+          if (pulse) {
+            postStmts.push(
+              "let alpha = anim.pulse(); style.background = style.background.map(|bg| bg.scale_alpha(alpha)); style.text_color = style.text_color.scale_alpha(alpha); style.border.color = style.border.color.scale_alpha(alpha);",
+            );
+          }
+          postStmts.push("style");
+          lines.push(postStmts.join(" "));
         } else {
           lines.push(finalExpr);
         }
@@ -324,9 +352,12 @@ function emitButtonLike(
     }
   }
 
-  return dataConds && hasDataStyles
-    ? wrapWithDataConds(expr, dataConds.lets, usedDataIndices)
-    : expr;
+  const preludeLets: string[] = [];
+  if (dataConds && hasDataStyles) {
+    preludeLets.push(...dataConds.lets.filter((_, idx) => usedDataIndices.has(idx)));
+  }
+  preludeLets.push(...dynBox.lets);
+  return wrapWithPreludeLets(expr, preludeLets);
 }
 
 export function emitButton(

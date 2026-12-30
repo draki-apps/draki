@@ -1,8 +1,12 @@
-import { StaticEvalError, type IrNode } from "@draki/core";
+import { StaticEvalError, toSnakeCase, type IrNode } from "@draki/core";
 import type { EmitViewContext, NodeEmitter } from "./context.ts";
+import { emitDynamicFixedLength, emitDynamicPixels } from "./dynamic_style.ts";
+import { emitKeyStringExpr, emitStateReadExpr } from "./expr.ts";
 import {
   emitAsStrExpr,
+  emitBoolExpr,
   emitFloatValueExpr,
+  emitPayloadClosureWithDisabled,
   emitPayloadMessageClosure,
   emitStringRefExpr,
   emitUnitMessageExpr,
@@ -12,11 +16,10 @@ import {
   emitFontStruct,
   emitLength,
   emitPadding,
-  emitStateValueExpr,
   escapeRustString,
   formatFloat,
   formatIntOrFloat,
-  isScopedLocalState,
+  isScopedLocalStateInfo,
   readBool,
   readLength,
   readNumber,
@@ -56,10 +59,12 @@ export function emitTooltip(
   const posVariant = posMap[readString(node.props, "position", "Tooltip") ?? "top"] ?? "Top";
   let expr = `iced::widget::tooltip(${target}, ${tipExpr}, iced::widget::tooltip::Position::${posVariant})`;
 
+  const dyn = node.dynamic_styles;
   const gap = readNumber(node.props, "gap", "Tooltip");
   if (gap !== undefined) expr += `.gap(${formatFloat(gap)})`;
   const padding = readPadding(node.props, "padding", "Tooltip");
-  if (padding) expr += `.padding(${formatFloat(padding.top)})`;
+  if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  else if (padding) expr += `.padding(${formatFloat(padding.top)})`;
   const delay = readNumber(node.props, "delay", "Tooltip");
   if (delay !== undefined) expr += `.delay(iced::time::Duration::from_millis(${Math.round(delay)}))`;
   const snap = readBool(node.props, "snap", "Tooltip");
@@ -135,10 +140,13 @@ export function emitStackOverlay(
   emitNode: NodeEmitter,
 ): string {
   let expr = `iced::widget::Stack::new()${appendCollectionChildren(node.children, "Stack", ctx, emitNode)}`;
+  const dyn = node.dynamic_styles;
   const width = readLength(node.props, "width", "Stack");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
   const height = readLength(node.props, "height", "Stack");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
   const clip = readBool(node.props, "clip", "Stack");
   if (clip !== undefined) expr += `.clip(${clip})`;
   return expr;
@@ -150,16 +158,20 @@ export function emitGrid(
   emitNode: NodeEmitter,
 ): string {
   let expr = `iced::widget::Grid::new()${appendCollectionChildren(node.children, "Grid", ctx, emitNode)}`;
+  const dyn = node.dynamic_styles;
   const columns = readNumber(node.props, "columns", "Grid");
   if (columns !== undefined) expr += `.columns(${columns})`;
   const fluid = readNumber(node.props, "fluid", "Grid");
   if (fluid !== undefined) expr += `.fluid(${formatFloat(fluid)})`;
   const spacing = readNumber(node.props, "spacing", "Grid");
-  if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
+  if (dyn?.spacing) expr += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
+  else if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
   const width = readLength(node.props, "width", "Grid");
-  if (width && width.mode === "fixed") expr += `.width(${formatFloat(width.value)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicPixels(dyn.width, ctx)})`;
+  else if (width && width.mode === "fixed") expr += `.width(${formatFloat(width.value)})`;
   const height = readLength(node.props, "height", "Grid");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
   return expr;
 }
 
@@ -169,14 +181,17 @@ export function emitPin(
   emitNode: NodeEmitter,
 ): string {
   let expr = `iced::widget::pin(${emitSingleOrColumnChildren(node.children, "Pin", ctx, emitNode)})`;
+  const dyn = node.dynamic_styles;
   const x = readNumber(node.props, "x", "Pin");
   if (x !== undefined) expr += `.x(${formatFloat(x)})`;
   const y = readNumber(node.props, "y", "Pin");
   if (y !== undefined) expr += `.y(${formatFloat(y)})`;
   const width = readLength(node.props, "width", "Pin");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
   const height = readLength(node.props, "height", "Pin");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
   return expr;
 }
 
@@ -274,8 +289,14 @@ function emitHighlightThemeExpr(val: IrNode["props"][string] | undefined, ctx: E
   if (!val) return "iced::highlighter::Theme::Base16Ocean";
   if (val.kind === "string") return mapStatic(val.value);
   if (val.kind === "state") {
-    const matchTarget = isScopedLocalState(val.path, ctx, val.source, val.index_var)
-      ? emitStateValueExpr(val.path, ctx, val.source, val.index_var)
+    const matchTarget = isScopedLocalStateInfo(
+      val.path,
+      ctx,
+      val.source,
+      val.index_var,
+      val.key_expr,
+    )
+      ? emitStateReadExpr(val.path, ctx, val.source, val.index_var, val.key_expr)
       : `${statePathExpr(val.path, ctx, val.source)}.as_str()`;
     return `match ${matchTarget} { "solarized-dark" => iced::highlighter::Theme::SolarizedDark, "base16-eighties" => iced::highlighter::Theme::Base16Eighties, "base16-mocha" => iced::highlighter::Theme::Base16Mocha, "inspired-github" => iced::highlighter::Theme::InspiredGitHub, _ => iced::highlighter::Theme::Base16Ocean }`;
   }
@@ -309,31 +330,21 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
     const themeExpr = emitHighlightThemeExpr(node.props.highlight_theme, ctx);
     expr += `.highlight(${syntaxExpr}, ${themeExpr})`;
   }
+  const dyn = node.dynamic_styles;
+  if (dyn?.width) expr += `.width(${emitDynamicPixels(dyn.width, ctx)})`;
   const height = readLength(node.props, "height", "TextEditor");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.max_height) expr += `.max_height(${emitDynamicPixels(dyn.max_height, ctx)})`;
   const padding = readPadding(node.props, "padding", "TextEditor");
-  if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  else if (padding) expr += `.padding(${emitPadding(padding)})`;
   const size = readNumber(node.props, "size", "TextEditor");
-  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+  if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
   const fontExpr = emitFontStruct(node.props, "TextEditor");
   if (fontExpr) expr += `.font(${fontExpr})`;
   return expr;
-}
-
-function wrapClosureOutput(rawClosure: string, ctor: string): string {
-  if (rawClosure.startsWith("move |v| ")) {
-    return `move |v| ${ctor}(${rawClosure.slice(9)})`;
-  }
-  if (rawClosure.startsWith("|v| ")) {
-    return `|v| ${ctor}(${rawClosure.slice(4)})`;
-  }
-  if (rawClosure.startsWith("move |_| ")) {
-    return `move |_| ${ctor}(${rawClosure.slice(9)})`;
-  }
-  if (rawClosure.startsWith("|_| ")) {
-    return `|_| ${ctor}(${rawClosure.slice(4)})`;
-  }
-  return `move |v| ${ctor}((${rawClosure})(v))`;
 }
 
 export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
@@ -351,37 +362,56 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
   const placeholder = emitStringRefExpr(node.props.placeholder, ctx, `""`);
   let selectionExpr = "None";
   if (node.props.value?.kind === "state") {
-    if (
-      isScopedLocalState(
-        node.props.value.path,
-        ctx,
-        node.props.value.source,
-        node.props.value.index_var,
-      )
-    ) {
-      const base = statePathExpr(node.props.value.path, ctx, node.props.value.source);
-      const idx = assertIdent(node.props.value.index_var!, "loop index");
-      selectionExpr = `${base}.get(&${idx}).filter(|s| !s.is_empty())`;
+    const scoped = isScopedLocalStateInfo(
+      node.props.value.path,
+      ctx,
+      node.props.value.source,
+      node.props.value.index_var,
+      node.props.value.key_expr,
+    );
+    if (scoped) {
+      const base = statePathExpr([scoped.decl.id], ctx, node.props.value.source);
+      const keyRef =
+        scoped.mode === "key"
+          ? `&${emitKeyStringExpr(scoped.keyExpr, ctx)}`
+          : `&${assertIdent(scoped.indexVar, "loop index")}`;
+      if (scoped.structField) {
+        const rf = assertIdent(toSnakeCase(scoped.structField.rust_name), "field");
+        selectionExpr = `${base}.get(${keyRef}).map(|__s| &__s.${rf}).filter(|s| !s.is_empty())`;
+      } else {
+        selectionExpr = `${base}.get(${keyRef}).filter(|s| !s.is_empty())`;
+      }
     } else {
       const valExpr = statePathExpr(node.props.value.path, ctx, node.props.value.source);
       selectionExpr = `(!${valExpr}.is_empty()).then_some(&${valExpr})`;
     }
   }
-  const rawOnSelected = emitPayloadMessageClosure(handlerProp, "ComboBox", "onSelect", ctx);
-  const onSelected = ctx.trackComboBoxFocus
-    ? wrapClosureOutput(rawOnSelected, "__DrakiComboBoxMsg::Selected")
-    : rawOnSelected;
+  const disabled = node.props.disabled;
+  const isStaticDisabled = disabled?.kind === "boolean" && disabled.value;
+  const isDynamicDisabled = Boolean(disabled && disabled.kind !== "boolean");
+  const noopMsg = ctx.mode.kind === "routed_page" ? "RouteEvent::Noop" : "AppMessage::Noop";
+  const selectedWrap = ctx.trackComboBoxFocus
+    ? (e: string) => `__DrakiComboBoxMsg::Selected(${e})`
+    : undefined;
+  const innerWrap = ctx.trackComboBoxFocus
+    ? (e: string) => `__DrakiComboBoxMsg::Inner(${e})`
+    : undefined;
+
+  const onSelected = isStaticDisabled
+    ? `|_| ${selectedWrap ? selectedWrap(noopMsg) : noopMsg}`
+    : emitPayloadClosureWithDisabled(handlerProp, "ComboBox", "onSelect", ctx, {
+        ...(isDynamicDisabled ? { disabledVar: "__draki_disabled" } : {}),
+        ...(selectedWrap ? { wrapOutput: selectedWrap } : {}),
+      });
   let expr = `iced::widget::combo_box(${stateRef}, ${placeholder}, ${selectionExpr}, ${onSelected})`;
   if (node.props.on_query_change) {
-    const rawOnInput = emitPayloadMessageClosure(
-      node.props.on_query_change,
-      "ComboBox",
-      "onQueryChange",
-      ctx,
-    );
-    expr += `.on_input(${
-      ctx.trackComboBoxFocus ? wrapClosureOutput(rawOnInput, "__DrakiComboBoxMsg::Inner") : rawOnInput
-    })`;
+    const onInput = isStaticDisabled
+      ? `|_| ${innerWrap ? innerWrap(noopMsg) : noopMsg}`
+      : emitPayloadClosureWithDisabled(node.props.on_query_change, "ComboBox", "onQueryChange", ctx, {
+          ...(isDynamicDisabled ? { disabledVar: "__draki_disabled" } : {}),
+          ...(innerWrap ? { wrapOutput: innerWrap } : {}),
+        });
+    expr += `.on_input(${onInput})`;
   }
   if (ctx.trackComboBoxFocus) {
     if (node.props.on_open) {
@@ -402,12 +432,19 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
       expr += `.on_close(${emitUnitMessageExpr(node.props.on_close, "ComboBox", "onClose", ctx)})`;
     }
   }
+  const dyn = node.dynamic_styles;
   const width = readLength(node.props, "width", "ComboBox");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
   const padding = readPadding(node.props, "padding", "ComboBox");
-  if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  else if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
   if (ctx.trackComboBoxFocus) {
-    return `__DrakiComboBoxFocus::new(${expr})`;
+    expr = `__DrakiComboBoxFocus::new(${expr})`;
+  }
+  if (isDynamicDisabled && disabled) {
+    return `{ let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")}; ${expr} }`;
   }
   return expr;
 }

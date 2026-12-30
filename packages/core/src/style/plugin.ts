@@ -1,4 +1,5 @@
 import type { FontRef } from "../fonts.ts";
+import type { NumInput, StrInput } from "../ops.ts";
 import type { InteractionState } from "../types.ts";
 
 /** A single normalized CSS declaration (`property: value`). */
@@ -60,18 +61,20 @@ export interface StylePluginModule {
 
 /** Standard React-like inline CSS style object accepted by `@draki/core` primitives without plugins. */
 export interface DrakiStyleObject {
-  width?: number | string;
-  height?: number | string;
-  maxWidth?: number | string;
-  maxHeight?: number | string;
-  padding?: number | string;
+  width?: NumInput | string;
+  height?: NumInput | string;
+  minWidth?: NumInput | string;
+  maxWidth?: NumInput | string;
+  minHeight?: NumInput | string;
+  maxHeight?: NumInput | string;
+  padding?: NumInput | string;
   paddingTop?: number | string;
   paddingRight?: number | string;
   paddingBottom?: number | string;
   paddingLeft?: number | string;
   paddingInline?: number | string;
   paddingBlock?: number | string;
-  gap?: number | string;
+  gap?: NumInput | string;
   flex?: number | string;
   flexGrow?: number | string;
   flexWrap?: "nowrap" | "wrap";
@@ -80,24 +83,24 @@ export interface DrakiStyleObject {
   alignContent?: "flex-start" | "start" | "center" | "flex-end" | "end";
   overflow?: "visible" | "hidden" | "clip";
   cursor?: string;
-  backgroundColor?: string;
+  backgroundColor?: StrInput;
   backgroundImage?: string;
-  color?: string;
+  color?: StrInput;
   border?: string;
-  borderWidth?: number | string;
+  borderWidth?: NumInput | string;
   borderTopWidth?: number | string;
   borderRightWidth?: number | string;
   borderBottomWidth?: number | string;
   borderLeftWidth?: number | string;
-  borderColor?: string;
-  borderRadius?: number | string;
+  borderColor?: StrInput;
+  borderRadius?: NumInput | string;
   borderTopLeftRadius?: number | string;
   borderTopRightRadius?: number | string;
   borderBottomRightRadius?: number | string;
   borderBottomLeftRadius?: number | string;
   boxShadow?: string;
-  opacity?: number | string;
-  fontSize?: number | string;
+  opacity?: NumInput | string;
+  fontSize?: NumInput | string;
   lineHeight?: number | string;
   fontWeight?: number | string;
   fontFamily?: string | FontRef;

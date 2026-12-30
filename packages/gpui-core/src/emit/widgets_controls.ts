@@ -8,7 +8,7 @@ import {
   emitAppMessageExpr,
   emitGpuiClickClosure,
   emitGpuiMouseDownClosure,
-  emitPayloadAppMessageExpr,
+  emitPayloadAppMessageBinding,
   isUnitActionValue,
 } from "./actions.ts";
 import {
@@ -21,7 +21,7 @@ import {
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import { emitIrExpr, emitStatePathExpr } from "./expr.ts";
 import {
   emitAsStrExpr,
   emitBoolExpr,
@@ -35,7 +35,6 @@ import {
   readBool,
   readNumber,
   readString,
-  statePathExpr,
 } from "./primitives.ts";
 import { emitSingleOrColElement } from "./widgets_basic.ts";
 
@@ -50,8 +49,9 @@ function emitStringCallbackOpt(
     const msgExpr = emitAppMessageExpr(handler, tag, propName, ctx);
     return `{ let __draki_cb_msg = ${msgExpr}; Some(Box::new(move |app: &mut App, _val: String, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_cb_msg.clone(), window, cx); })) }`;
   }
-  const msgExpr = emitPayloadAppMessageExpr(handler, tag, propName, ctx, "val");
-  return `Some(Box::new(move |app: &mut App, val: String, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${msgExpr}, window, cx); }))`;
+  const { preLet, msgExpr } = emitPayloadAppMessageBinding(handler, tag, propName, ctx, "val");
+  const inner = `Some(Box::new(move |app: &mut App, val: String, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${msgExpr}, window, cx); }))`;
+  return preLet ? `{ ${preLet}${inner} }` : inner;
 }
 
 export function emitInput(node: IrNode, ctx: EmitViewContext): string {
@@ -140,8 +140,14 @@ export function emitSwitch(node: IrNode, ctx: EmitViewContext): string {
       const msgExpr = emitAppMessageExpr(onToggle, node.tag, "onToggle", ctx);
       expr += `.on_change({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
     } else {
-      const msgExpr = emitPayloadAppMessageExpr(onToggle, node.tag, "onToggle", ctx, "*checked");
-      expr += `.on_change({ let __draki_app = cx.entity(); move |checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
+      const { preLet, msgExpr } = emitPayloadAppMessageBinding(
+        onToggle,
+        node.tag,
+        "onToggle",
+        ctx,
+        "*checked",
+      );
+      expr += `.on_change({ let __draki_app = cx.entity(); ${preLet}move |checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
     }
   }
   return `${wrapDevToolsStyleExpr(expr, node, ctx)}.into_any_element()`;
@@ -166,8 +172,14 @@ export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
       const msgExpr = emitAppMessageExpr(onToggle, "Checkbox", "onToggle", ctx);
       expr += `.on_change({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
     } else {
-      const msgExpr = emitPayloadAppMessageExpr(onToggle, "Checkbox", "onToggle", ctx, "*checked");
-      expr += `.on_change({ let __draki_app = cx.entity(); move |checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
+      const { preLet, msgExpr } = emitPayloadAppMessageBinding(
+        onToggle,
+        "Checkbox",
+        "onToggle",
+        ctx,
+        "*checked",
+      );
+      expr += `.on_change({ let __draki_app = cx.entity(); ${preLet}move |checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
     }
   }
   return `${wrapDevToolsStyleExpr(expr, node, ctx)}.into_any_element()`;
@@ -206,8 +218,15 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
         onChange.kind === "local_setter" &&
         ctx.autoMessages?.decls.find((d) => d.id === onChange.field)?.kind === "int";
       const payloadExpr = isIntSetter ? "val.round() as i32" : "val";
-      const msgExpr = emitPayloadAppMessageExpr(onChange, "Slider", "onChange", ctx, payloadExpr);
-      onChangeCb = `Some(Box::new(move |app: &mut App, val: f32, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${msgExpr}, window, cx); }))`;
+      const { preLet, msgExpr } = emitPayloadAppMessageBinding(
+        onChange,
+        "Slider",
+        "onChange",
+        ctx,
+        payloadExpr,
+      );
+      const inner = `Some(Box::new(move |app: &mut App, val: f32, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${msgExpr}, window, cx); }))`;
+      onChangeCb = preLet ? `{ ${preLet}${inner} }` : inner;
     }
   }
 
@@ -244,8 +263,14 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
       expr += `.on_change({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
     } else {
       const valueExpr = emitOwnedStringExpr(node.props.value, ctx);
-      const msgExpr = emitPayloadAppMessageExpr(handler, "Radio", "onSelect", ctx, "__val.clone()");
-      expr += `.on_change({ let __draki_app = cx.entity(); let __val = (${valueExpr}).to_string(); move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
+      const { preLet, msgExpr } = emitPayloadAppMessageBinding(
+        handler,
+        "Radio",
+        "onSelect",
+        ctx,
+        "__val.clone()",
+      );
+      expr += `.on_change({ let __draki_app = cx.entity(); let __val = (${valueExpr}).to_string(); ${preLet}move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
     }
   }
   return `${applyGpuiStyles(expr, node, ctx, { axisMode: "none" })}.into_any_element()`;
@@ -261,7 +286,7 @@ function emitSelectOptionsVecExpr(
     return `vec![${items}]`;
   }
   if (optionsVal.kind === "state") {
-    return `${statePathExpr(optionsVal.path, ctx, optionsVal.source, optionsVal.index_var)}.iter().map(|s| s.to_string()).collect()`;
+    return `${emitStatePathExpr(optionsVal.path, ctx, optionsVal.source, optionsVal.index_var, optionsVal.key_expr)}.iter().map(|s| s.to_string()).collect()`;
   }
   if (optionsVal.kind === "loop_item") {
     return `${loopItemExpr(optionsVal.var_name, optionsVal.path)}.iter().map(|s| s.to_string()).collect()`;
@@ -376,7 +401,7 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   if (src?.kind === "image_asset") {
     imgSource = internImage(src.file_name, ctx);
   } else if (handle?.kind === "state") {
-    imgSource = `${statePathExpr(handle.path, ctx, handle.source, handle.index_var)}.clone()`;
+    imgSource = `${emitStatePathExpr(handle.path, ctx, handle.source, handle.index_var, handle.key_expr)}.clone()`;
   } else {
     throw new StaticEvalError(`<Image> requires src="..." or handle={state.img}.`);
   }
@@ -414,7 +439,7 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
   } else if (node.props.items?.kind === "state") {
     sourceExpr = ctx.tooltipCaptures
       ? emitOwnedStringExpr(node.props.items, ctx)
-      : `${statePathExpr(node.props.items.path, ctx, node.props.items.source, node.props.items.index_var)}.clone()`;
+      : `${emitStatePathExpr(node.props.items.path, ctx, node.props.items.source, node.props.items.index_var, node.props.items.key_expr)}.clone()`;
   } else if (node.props.content?.kind === "string") {
     sourceExpr = escapeRustString(node.props.content.value);
   } else {
@@ -436,14 +461,14 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
       const msgExpr = emitAppMessageExpr(onLinkClick, node.tag, "onLinkClick", ctx);
       viewExpr += `.on_link_click({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_url, _ev, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
     } else {
-      const msgExpr = emitPayloadAppMessageExpr(
+      const { preLet, msgExpr } = emitPayloadAppMessageBinding(
         onLinkClick,
         node.tag,
         "onLinkClick",
         ctx,
         "__url",
       );
-      viewExpr += `.on_link_click({ let __draki_app = cx.entity(); move |url, _ev, window, cx| { let __url = url.to_string(); __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
+      viewExpr += `.on_link_click({ let __draki_app = cx.entity(); ${preLet}move |url, _ev, window, cx| { let __url = url.to_string(); __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
     }
   }
   return `${applyGpuiStyles(viewExpr, node, ctx, { axisMode: "none" })}.into_any_element()`;
@@ -536,12 +561,13 @@ export function emitTable(
     const innerCtx: EmitViewContext = {
       ...ctx,
       loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
+      loopKeyVars: [...(ctx.loopKeyVars ?? []), undefined],
     };
     const cells = spec.columns.map((col) => {
       const cellEl = col.cell ? emitNode(col.cell, innerCtx) : "gpui::div().into_any_element()";
       return `gpui::div().flex_1().px(gpui::px(${formatFloat(padX)})).py(gpui::px(${formatFloat(padY)})).child(${cellEl})`;
     });
-    const iter = `${statePathExpr(spec.rows_state, ctx, spec.rows_state_source)}.iter()`;
+    const iter = `${emitStatePathExpr(spec.rows_state, ctx, spec.rows_state_source)}.iter()`;
     rowsExpr = `{ let mut __rows: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, row) in (${iter}).enumerate() { __rows.push(gpui::div().flex().flex_row().w_full().border_b(gpui::px(1.0_f32)).border_color(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.06_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.06_f32) })${cells.map((c) => `.child(${c})`).join("")}.into_any_element()); } __rows }`;
   } else {
     const count = spec.static_row_count ?? 0;

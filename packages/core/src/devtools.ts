@@ -309,6 +309,7 @@ function summarizeExpr(expr: IrExpr): string {
   switch (expr.kind) {
     case "state": {
       const base = `${expr.source ?? "state"}.${expr.path.join(".")}`;
+      if (expr.key_expr) return `${base}[key:${summarizeExpr(expr.key_expr)}]`;
       return expr.index_var ? `${base}[${expr.index_var}]` : base;
     }
     case "loop_item":
@@ -322,6 +323,8 @@ function summarizeExpr(expr: IrExpr): string {
       return String(expr.value);
     case "literal_string":
       return JSON.stringify(expr.value);
+    case "literal_string_list":
+      return JSON.stringify(expr.values);
     case "method_call":
       return `call:${expr.method}()`;
     case "op_call":
@@ -373,6 +376,7 @@ function summarizeIrValue(key: string, val: IrValue): string {
       return `rgba(${val.r}, ${val.g}, ${val.b}, ${val.a}) ${val.offset_x}px ${val.offset_y}px ${val.blur_radius}px`;
     case "state": {
       const base = `${val.source ?? "state"}.${val.path.join(".")}`;
+      if (val.key_expr) return `${base}[key:${summarizeExpr(val.key_expr)}]`;
       return val.index_var ? `${base}[${val.index_var}]` : base;
     }
     case "loop_item":

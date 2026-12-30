@@ -2,6 +2,7 @@ import {
   StaticEvalError,
   matchHrefToRoute,
   type IrChild,
+  type IrExpr,
   type IrNode,
   type PrimitiveTag,
   type ResolvedMotionPose,
@@ -15,7 +16,11 @@ import {
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import {
+  emitIrExpr,
+  emitKeyStringExpr,
+  emitStatePathExpr,
+} from "./expr.ts";
 import {
   emitBoolExpr,
   emitOwnedTextChildren,
@@ -30,7 +35,6 @@ import {
   readLength,
   readNumber,
   readString,
-  statePathExpr,
 } from "./primitives.ts";
 
 export function emitChildElement(
@@ -92,7 +96,7 @@ export function emitForVecExpr(
         : `(${exprCode}).into_iter()`
     : each.kind === "loop_item"
       ? `${loopItemExpr(each.var_name, each.path)}.iter()`
-      : `${statePathExpr(each.path, ctx, each.source, each.index_var)}.iter()`;
+      : `${emitStatePathExpr(each.path, ctx, each.source, each.index_var, each.key_expr)}.iter()`;
 
   const depth = ctx.loopIndexVars?.length ?? 0;
   const itemVar = assertIdent(
@@ -103,20 +107,35 @@ export function emitForVecExpr(
     readString(node.props, "index_var", "For") ?? (depth === 0 ? "index" : `index_${depth}`),
     "loop index",
   );
+  const keyVal = node.props.key_expr;
+  let keyIrExpr: IrExpr | undefined;
+  if (keyVal) {
+    if (keyVal.kind === "loop_item" || keyVal.kind === "loop_index") {
+      keyIrExpr = keyVal;
+    } else if (keyVal.kind === "expr") {
+      keyIrExpr = keyVal.expr;
+    }
+  }
+  const keyVar = keyIrExpr ? `__draki_key_${depth}` : undefined;
   const ownedThisLoop = isOwned && !isHoisted;
   const nextOwnedVars = new Map(ctx.loopItemOwnedVars ?? []);
   nextOwnedVars.set(itemVar, ownedThisLoop);
   const innerCtx: EmitViewContext = {
     ...ctx,
     loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
+    loopKeyVars: [...(ctx.loopKeyVars ?? []), keyVar],
     loopItemVars: [...(ctx.loopItemVars ?? []), itemVar],
     loopItemOwned: ownedThisLoop,
     loopItemLocalBorrow: isOwned && isHoisted,
     loopItemOwnedVars: nextOwnedVars,
   };
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
+  const keyBindStmt =
+    keyVar && keyIrExpr && bodyExpr.includes(keyVar)
+      ? `let ${keyVar} = ${emitKeyStringExpr(keyIrExpr, innerCtx)}; `
+      : "";
 
-  return `{ let mut __draki_items: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, ${itemVar}) in (${iterExpr}).enumerate() { __draki_items.push((${bodyExpr}).into_any_element()); } __draki_items }`;
+  return `{ let mut __draki_items: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, ${itemVar}) in (${iterExpr}).enumerate() { ${keyBindStmt}__draki_items.push((${bodyExpr}).into_any_element()); } __draki_items }`;
 }
 
 export function appendGpuiChildren(

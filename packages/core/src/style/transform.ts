@@ -1,6 +1,8 @@
 import { isFontRef } from "../fonts.ts";
-import { DARK_VISUAL_PROPS } from "../guard/prop_helpers.ts";
+import { DARK_VISUAL_PROPS, stateBindingToIr } from "../guard/prop_helpers.ts";
 import { describeInvalidValue } from "../guard/source_guard.ts";
+import { DRAKI_EXPR_KIND_SYMBOL } from "../ops.ts";
+import { extractBinding } from "../proxy.ts";
 import {
   StaticEvalError,
   type InteractionState,
@@ -93,6 +95,41 @@ const UNITLESS_STYLE_PROPS = new Set([
   "flex-grow",
 ]);
 
+export interface DynamicStylePropSpec {
+  readonly irKey: string;
+  readonly kind: "num" | "str";
+}
+
+/**
+ * Supported dynamic inline `style={{ ... }}` properties lowered into `IrNode.dynamic_styles`.
+ * Maps camelCase React-like style keys to canonical IR keys and expected symbolic value kind.
+ */
+export const DYNAMIC_STYLE_PROP_MAP: Readonly<Record<string, DynamicStylePropSpec>> =
+  Object.freeze({
+    width: { irKey: "width", kind: "num" },
+    height: { irKey: "height", kind: "num" },
+    minWidth: { irKey: "min_width", kind: "num" },
+    maxWidth: { irKey: "max_width", kind: "num" },
+    minHeight: { irKey: "min_height", kind: "num" },
+    maxHeight: { irKey: "max_height", kind: "num" },
+    opacity: { irKey: "opacity", kind: "num" },
+    borderRadius: { irKey: "radius", kind: "num" },
+    borderWidth: { irKey: "border_width", kind: "num" },
+    padding: { irKey: "padding", kind: "num" },
+    gap: { irKey: "spacing", kind: "num" },
+    fontSize: { irKey: "size", kind: "num" },
+    backgroundColor: { irKey: "bg", kind: "str" },
+    color: { irKey: "color", kind: "str" },
+    borderColor: { irKey: "border_color", kind: "str" },
+  });
+
+const SUPPORTED_DYNAMIC_STYLE_NAMES = Object.keys(DYNAMIC_STYLE_PROP_MAP).join(", ");
+
+export interface PartitionedInlineStyles {
+  declarations: CssDeclaration[];
+  dynamicStyles: Record<string, IrValue>;
+}
+
 export interface LoweredDataRule {
   attr: string;
   value?: string;
@@ -148,14 +185,10 @@ function camelToKebab(key: string): string {
   return key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
 }
 
-/**
- * Validates a React-like inline `style={{ ... }}` object and converts it into
- * standard kebab-case `CssDeclaration[]` for the unified Attribute Transform.
- */
-export function normalizeInlineStyleToDeclarations(
+function assertPlainStyleObject(
   value: unknown,
   tag: PrimitiveTag,
-): CssDeclaration[] {
+): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new StaticEvalError(
       `Expected plain CSS style object for <${tag} style={{ ... }}>, got ${describeInvalidValue(value)}.`,
@@ -169,9 +202,151 @@ export function normalizeInlineStyleToDeclarations(
       { tag, prop: "style" },
     );
   }
+  return value as Record<string, unknown>;
+}
 
+function lowerDynamicStyleValue(
+  rawKey: string,
+  rawVal: unknown,
+  tag: PrimitiveTag,
+): { irKey: string; value: IrValue } | null {
+  const binding = extractBinding(rawVal);
+  if (!binding) return null;
+
+  const spec = Object.prototype.hasOwnProperty.call(DYNAMIC_STYLE_PROP_MAP, rawKey)
+    ? DYNAMIC_STYLE_PROP_MAP[rawKey]!
+    : undefined;
+  if (!spec) {
+    throw new StaticEvalError(
+      `Dynamic inline style "${rawKey}" is not supported on <${tag}>. ` +
+        `Supported dynamic inline style properties: ${SUPPORTED_DYNAMIC_STYLE_NAMES}.`,
+      { tag, prop: "style" },
+    );
+  }
+
+  const exprKind =
+    typeof rawVal === "object" && rawVal !== null
+      ? (rawVal as Record<symbol, unknown>)[DRAKI_EXPR_KIND_SYMBOL]
+      : undefined;
+
+  if (binding.kind === "state") {
+    if (binding.path.length === 0) {
+      throw new StaticEvalError(
+        `Cannot pass root "state" proxy directly to <${tag} style={{ ${rawKey}: ... }}>; access a concrete field.`,
+        { tag, prop: "style" },
+      );
+    }
+    if (exprKind !== undefined && exprKind !== spec.kind) {
+      throw new StaticEvalError(
+        `Dynamic style "${rawKey}" on <${tag}> expects a ${spec.kind === "num" ? "numeric" : "string/color"} expression, got "${String(exprKind)}" expression.`,
+        { tag, prop: "style" },
+      );
+    }
+    return { irKey: spec.irKey, value: stateBindingToIr(binding) };
+  }
+
+  if (binding.kind === "expr") {
+    if (exprKind !== undefined && exprKind !== spec.kind) {
+      throw new StaticEvalError(
+        `Dynamic style "${rawKey}" on <${tag}> expects a ${spec.kind === "num" ? "numeric" : "string/color"} expression, got "${String(exprKind)}" expression.`,
+        { tag, prop: "style" },
+      );
+    }
+    return { irKey: spec.irKey, value: { kind: "expr", expr: binding.expr } };
+  }
+
+  if (binding.kind === "loop_item") {
+    if (exprKind !== undefined && exprKind !== spec.kind) {
+      throw new StaticEvalError(
+        `Dynamic style "${rawKey}" on <${tag}> expects a ${spec.kind === "num" ? "numeric" : "string/color"} expression, got "${String(exprKind)}" expression.`,
+        { tag, prop: "style" },
+      );
+    }
+    return {
+      irKey: spec.irKey,
+      value: { kind: "loop_item", var_name: binding.varName, path: binding.path },
+    };
+  }
+
+  if (binding.kind === "loop_index") {
+    if (spec.kind !== "num") {
+      throw new StaticEvalError(
+        `Dynamic style "${rawKey}" on <${tag}> expects a string/color expression, got loop index "${binding.varName}".`,
+        { tag, prop: "style" },
+      );
+    }
+    return { irKey: spec.irKey, value: { kind: "loop_index", var_name: binding.varName } };
+  }
+
+  throw new StaticEvalError(
+    `Unsupported symbolic binding "${binding.kind}" for <${tag} style={{ ${rawKey}: ... }}>. ` +
+      `Expected a symbolic state, expression, loop item, or loop index binding.`,
+    { tag, prop: "style" },
+  );
+}
+
+/**
+ * Splits a React-like inline `style={{ ... }}` object into static CSS declarations
+ * (for the compile-time CSS Attribute Transform) and symbolic dynamic inline styles
+ * (`IrNode.dynamic_styles`).
+ */
+export function partitionInlineStyles(
+  value: unknown,
+  tag: PrimitiveTag,
+): PartitionedInlineStyles {
+  const styleObj = assertPlainStyleObject(value, tag);
+  const declarations: CssDeclaration[] = [];
+  const dynamicStyles: Record<string, IrValue> = {};
+
+  for (const [rawKey, rawVal] of Object.entries(styleObj)) {
+    if (rawVal === undefined) continue;
+    const property = camelToKebab(rawKey);
+
+    if (property === "font-family" && isFontRef(rawVal)) {
+      declarations.push({ property, value: `"${rawVal.family}"` });
+      continue;
+    }
+    if (typeof rawVal === "string") {
+      declarations.push({ property, value: rawVal.trim() });
+      continue;
+    }
+    if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
+      const formatted =
+        property.startsWith("--") || UNITLESS_STYLE_PROPS.has(property)
+          ? String(rawVal)
+          : property === "transition-duration"
+            ? `${rawVal}ms`
+            : `${rawVal}px`;
+      declarations.push({ property, value: formatted });
+      continue;
+    }
+
+    const dynamic = lowerDynamicStyleValue(rawKey, rawVal, tag);
+    if (dynamic) {
+      dynamicStyles[dynamic.irKey] = dynamic.value;
+      continue;
+    }
+
+    throw new StaticEvalError(
+      `Invalid value for <${tag} style={{ ${rawKey}: ... }}>: got ${describeInvalidValue(rawVal)}.`,
+      { tag, prop: "style" },
+    );
+  }
+
+  return { declarations, dynamicStyles };
+}
+
+/**
+ * Validates a React-like inline `style={{ ... }}` object and converts it into
+ * standard kebab-case `CssDeclaration[]` for the unified Attribute Transform.
+ */
+export function normalizeInlineStyleToDeclarations(
+  value: unknown,
+  tag: PrimitiveTag,
+): CssDeclaration[] {
+  const styleObj = assertPlainStyleObject(value, tag);
   const out: CssDeclaration[] = [];
-  for (const [rawKey, rawVal] of Object.entries(value as Record<string, unknown>)) {
+  for (const [rawKey, rawVal] of Object.entries(styleObj)) {
     if (rawVal === undefined) continue;
     const property = camelToKebab(rawKey);
 

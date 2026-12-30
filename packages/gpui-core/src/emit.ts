@@ -1,5 +1,6 @@
 import { StaticEvalError, resolvePluginNodeEmitter, type IrNode } from "@draki/core";
 import { emitChart } from "./chart_emit.ts";
+import { emitLottie, emitLottiePoolConstants } from "./lottie_emit.ts";
 import {
   ViewIdCounter,
   collectReferencedFontAssets,
@@ -69,6 +70,7 @@ export {
   collectReferencedImageAssets,
   createViewHoistPool,
   emitImagePoolConstants,
+  emitLottiePoolConstants,
   emitOwnedTextChildren,
   emitSvgPoolConstants,
   type EmitViewContext,
@@ -119,6 +121,7 @@ export function emitGpuiNode(node: IrNode, ctx: EmitViewContext): string {
     case "ComboBox": expr = emitComboBox(node, ctx); break;
     case "QrCode": expr = emitQrCode(node, ctx); break;
     case "Chart": expr = emitChart(node, ctx); break;
+    case "Lottie": expr = emitLottie(node, ctx); break;
 
     // GPUI-specific primitives (@draki/gpui-core)
     case "GpuiGlass": expr = emitGpuiGlass(node, ctx, emitGpuiNode); break;

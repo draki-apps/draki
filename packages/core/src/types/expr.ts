@@ -1,7 +1,13 @@
 export type StateSource = "data" | "ui";
 
 export type IrExpr =
-  | { kind: "state"; path: string[]; source?: StateSource; index_var?: string }
+  | {
+      kind: "state";
+      path: string[];
+      source?: StateSource;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
   | { kind: "loop_item"; var_name: string; path: string[] }
   | { kind: "loop_index"; var_name: string }
   | { kind: "param"; name: string }
@@ -23,6 +29,7 @@ export type IrExpr =
   | { kind: "literal_bool"; value: boolean }
   | { kind: "literal_number"; value: number }
   | { kind: "literal_string"; value: string }
+  | { kind: "literal_string_list"; values: string[] }
   | { kind: "method_call"; method: string; args: IrExpr[]; is_list?: boolean }
   | { kind: "op_call"; op: string; args: IrExpr[]; is_list?: boolean }
   | { kind: "op_lambda"; params: string[]; body: IrExpr }

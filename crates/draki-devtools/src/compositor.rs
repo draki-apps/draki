@@ -1381,7 +1381,7 @@ mod tests {
         );
         let win_last = win_cmd
             .get_args()
-            .next_back()
+            .last()
             .expect("ffmpeg output arg")
             .to_string_lossy()
             .into_owned();

@@ -37,6 +37,7 @@ pub struct VHandlerFlags {
     pub pointer_move: bool,
     pub pointer_up: bool,
     pub scroll: bool,
+    pub resize: bool,
 }
 
 impl VHandlerFlags {
@@ -55,6 +56,7 @@ impl VHandlerFlags {
             pointer_move: h.on_pointer_move.is_some() || h.on_pointer_move_many.is_some(),
             pointer_up: h.on_pointer_up.is_some() || h.on_pointer_up_many.is_some(),
             scroll: h.on_scroll.is_some(),
+            resize: h.on_resize.is_some(),
         }
     }
 
@@ -72,6 +74,7 @@ impl VHandlerFlags {
             || self.pointer_move
             || self.pointer_up
             || self.scroll
+            || self.resize
     }
 }
 
@@ -115,6 +118,63 @@ impl VNode {
             Self::RawSvg { key, .. } => key.as_deref(),
             Self::Text(_) | Self::Fragment(_) => None,
         }
+    }
+}
+
+/// Lightweight structural summary of an existing DOM node inspected during SSR hydration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsrDomSummary {
+    /// A DOM `Text` node (`nodeType === 3`).
+    Text(String),
+    /// A DOM `Element` node (`nodeType === 1`) with its tag name and XML namespace.
+    Element { tag: String, ns: VNamespace },
+    /// Any other DOM node type (comments, processing instructions, etc.).
+    Other,
+}
+
+/// Hydration compatibility classification returned by [`classify_ssr_node_match`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HydrateMatch {
+    Reuse,
+    Replace,
+}
+
+/// Classifies whether an existing SSR DOM node can be reused in place for `target` or must be
+/// replaced with a newly created DOM node.
+pub fn classify_ssr_node_match(
+    existing_tag_or_text: &SsrDomSummary,
+    target: &VNode,
+) -> HydrateMatch {
+    match (existing_tag_or_text, target) {
+        (SsrDomSummary::Text(_), VNode::Text(_)) => HydrateMatch::Reuse,
+        (
+            SsrDomSummary::Element {
+                tag: existing_tag,
+                ns: existing_ns,
+            },
+            VNode::Element(vel),
+        ) => {
+            if *existing_ns != vel.ns {
+                return HydrateMatch::Replace;
+            }
+            let tag_matches = match vel.ns {
+                VNamespace::Html => existing_tag.eq_ignore_ascii_case(&vel.tag),
+                VNamespace::Svg => existing_tag == &vel.tag,
+            };
+            if tag_matches {
+                HydrateMatch::Reuse
+            } else {
+                HydrateMatch::Replace
+            }
+        }
+        (
+            SsrDomSummary::Element {
+                tag: existing_tag,
+                ns: VNamespace::Html,
+            },
+            VNode::RawSvg { .. },
+        ) if existing_tag.eq_ignore_ascii_case("div") => HydrateMatch::Reuse,
+        _ => HydrateMatch::Replace,
     }
 }
 

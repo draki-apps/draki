@@ -2,10 +2,8 @@ import {
   StaticEvalError,
   toSnakeCase,
   type IrValue,
-  type LocalStateDecl,
   type PrimitiveTag,
 } from "@draki/core";
-import type { EmitViewContext } from "./context.ts";
 
 export interface RgbaColor {
   r: number;
@@ -157,57 +155,6 @@ export function formatFloat(n: number): string {
 
 export function formatF64(n: number): string {
   return formatRustFloat(n, "f64");
-}
-
-export function lookupScopedStateDecl(
-  path: string[],
-  ctx: EmitViewContext,
-  source?: StateSource,
-  indexVar?: string,
-): LocalStateDecl | undefined {
-  if (!indexVar || source === "data" || path.length !== 1 || !ctx.autoMessages) {
-    return undefined;
-  }
-  const decl = ctx.autoMessages.decls.find((d) => d.id === path[0]);
-  return decl && "scoped_by_index" in decl && decl.scoped_by_index ? decl : undefined;
-}
-
-export function statePathExpr(
-  path: string[],
-  ctx: EmitViewContext,
-  source?: StateSource,
-  indexVar?: string,
-): string {
-  const segments = path.map((seg) => assertIdent(toSnakeCase(seg), "field"));
-  const recv =
-    source === "data"
-      ? (ctx.dataReceiver ?? "state")
-      : source === "ui"
-        ? (ctx.uiReceiver ?? "state")
-        : "state";
-  const basePath = `${recv}.${segments.join(".")}`;
-  const scopedDecl = lookupScopedStateDecl(path, ctx, source, indexVar);
-  if (scopedDecl && indexVar) {
-    const idx = assertIdent(indexVar, "loop index");
-    switch (scopedDecl.kind) {
-      case "bool":
-        return `${basePath}.get(&${idx}).copied().unwrap_or(${scopedDecl.initial})`;
-      case "int":
-        return `${basePath}.get(&${idx}).copied().unwrap_or(${Math.round(scopedDecl.initial)}i32)`;
-      case "float":
-        return `${basePath}.get(&${idx}).copied().unwrap_or(${formatFloat(scopedDecl.initial)})`;
-      case "string":
-        return `${basePath}.get(&${idx}).map(|s| s.as_str()).unwrap_or(${escapeRustString(scopedDecl.initial)})`;
-      case "string_list": {
-        if (scopedDecl.initial.length === 0) {
-          return `${basePath}.get(&${idx}).map(|v| v.as_slice()).unwrap_or(&[])`;
-        }
-        const items = scopedDecl.initial.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
-        return `${basePath}.get(&${idx}).cloned().unwrap_or_else(|| vec![${items}])`;
-      }
-    }
-  }
-  return basePath;
 }
 
 export function loopItemExpr(varName: string, path: string[]): string {

@@ -3,9 +3,9 @@ import { assertSafeWebHref, assertSafeWebHtmlTag } from "../primitives.ts";
 import { applyWebStyles } from "../style_emit.ts";
 import { emitAppMessageExpr, emitWebValueCallback, isUnitActionValue } from "./actions.ts";
 import type { EmitViewContext, NodeEmitter } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import { emitIrExpr, statePathExpr } from "./expr.ts";
 import { emitAttrValueExpr, emitOwnedStringExpr, emitOwnedTextChildren } from "./messages.ts";
-import { escapeRustString, readString, statePathExpr } from "./primitives.ts";
+import { escapeRustString, readString } from "./primitives.ts";
 import { emitChildrenVecExpr } from "./widgets_basic.ts";
 
 function emitWebPointerCallback(
@@ -87,7 +87,7 @@ function emitOptionalU32Expr(val: IrValue | undefined, ctx: EmitViewContext): st
   if (!val) return "None";
   if (val.kind === "number") return `Some(${Math.max(0, Math.round(val.value))}u32)`;
   if (val.kind === "state") {
-    return `Some(((${statePathExpr(val.path, ctx, val.source, val.index_var)}) as f64).max(0.0).round() as u32)`;
+    return `Some(((${statePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}) as f64).max(0.0).round() as u32)`;
   }
   if (val.kind === "expr") {
     return `Some(((${emitIrExpr(val.expr, ctx)}) as f64).max(0.0).round() as u32)`;

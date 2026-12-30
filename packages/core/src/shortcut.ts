@@ -270,9 +270,11 @@ function assertNoLoopScopedIrExpr(
 ): void {
   switch (expr.kind) {
     case "state":
-      if (expr.index_var !== undefined) {
+      if (expr.index_var !== undefined || expr.key_expr !== undefined) {
+        const scopeDesc =
+          expr.index_var !== undefined ? `index "${expr.index_var}"` : "keyed loop scope";
         throw new StaticEvalError(
-          `useShortcut("${keysLabel}") ${contextLabel} cannot reference loop-scoped state "${expr.path.join(".")}" (index "${expr.index_var}") because shortcuts are registered at page/layout scope outside <For> loops.`,
+          `useShortcut("${keysLabel}") ${contextLabel} cannot reference loop-scoped state "${expr.path.join(".")}" (${scopeDesc}) because shortcuts are registered at page/layout scope outside <For> loops.`,
         );
       }
       return;
@@ -324,24 +326,62 @@ function validateShortcutAction(action: ShortcutActionIrValue, keysLabel: string
   }
   if (action.kind === "local_action") {
     for (const op of action.ops) {
-      if (op.op === "remove_at" && (op.index_var !== undefined || op.scope_index_var !== undefined)) {
-        const badIdx = op.index_var ?? op.scope_index_var!;
+      if (
+        op.op === "remove_at" &&
+        (op.index_var !== undefined ||
+          op.scope_index_var !== undefined ||
+          op.key_expr !== undefined)
+      ) {
+        const badScope =
+          op.index_var ?? op.scope_index_var ?? "keyed loop scope";
         throw new StaticEvalError(
-          `useShortcut("${keysLabel}") action cannot use loop-scoped index "${badIdx}" in removeAt() because shortcuts are registered at page/layout scope outside <For> loops.`,
+          `useShortcut("${keysLabel}") action cannot use loop-scoped index "${badScope}" in removeAt() because shortcuts are registered at page/layout scope outside <For> loops.`,
         );
+      }
+      if (op.op === "remove_at" && op.index_expr !== undefined) {
+        assertNoLoopScopedIrExpr(op.index_expr, keysLabel, "action", EMPTY_BOUND_VARS);
       }
       if ("index_var" in op && op.index_var !== undefined) {
         throw new StaticEvalError(
           `useShortcut("${keysLabel}") action cannot use loop-scoped state "${op.field}" (index "${op.index_var}") because shortcuts are registered at page/layout scope outside <For> loops.`,
         );
       }
-      if (op.op === "push_from" && op.source_index_var !== undefined) {
+      if ("key_expr" in op && op.key_expr !== undefined) {
         throw new StaticEvalError(
-          `useShortcut("${keysLabel}") action cannot use loop-scoped state "${op.source_field}" (index "${op.source_index_var}") because shortcuts are registered at page/layout scope outside <For> loops.`,
+          `useShortcut("${keysLabel}") action cannot use loop-scoped state "${op.field}" (keyed loop scope) because shortcuts are registered at page/layout scope outside <For> loops.`,
+        );
+      }
+      if (
+        op.op === "push_from" &&
+        (op.source_index_var !== undefined || op.source_key_expr !== undefined)
+      ) {
+        const scopeDesc =
+          op.source_index_var !== undefined
+            ? `index "${op.source_index_var}"`
+            : "keyed loop scope";
+        throw new StaticEvalError(
+          `useShortcut("${keysLabel}") action cannot use loop-scoped state "${op.source_field}" (${scopeDesc}) because shortcuts are registered at page/layout scope outside <For> loops.`,
         );
       }
       if (op.op === "set_expr") {
         assertNoLoopScopedIrExpr(op.expr, keysLabel, "action", EMPTY_BOUND_VARS);
+      }
+      if (op.op === "set_struct_field") {
+        assertNoLoopScopedIrExpr(op.value, keysLabel, "action", EMPTY_BOUND_VARS);
+      }
+      if (op.op === "push_struct") {
+        for (const valExpr of Object.values(op.fields)) {
+          assertNoLoopScopedIrExpr(valExpr, keysLabel, "action", EMPTY_BOUND_VARS);
+        }
+      }
+      if (op.op === "update_struct_at") {
+        assertNoLoopScopedIrExpr(op.index, keysLabel, "action", EMPTY_BOUND_VARS);
+        for (const valExpr of Object.values(op.fields)) {
+          assertNoLoopScopedIrExpr(valExpr, keysLabel, "action", EMPTY_BOUND_VARS);
+        }
+      }
+      if (op.op === "toggle_struct_at") {
+        assertNoLoopScopedIrExpr(op.index, keysLabel, "action", EMPTY_BOUND_VARS);
       }
     }
     return;
@@ -409,9 +449,11 @@ export function lowerShortcutWhen(
   }
 
   if (binding.kind === "state") {
-    if (binding.index_var !== undefined) {
+    if (binding.index_var !== undefined || binding.key_expr !== undefined) {
+      const scopeDesc =
+        binding.index_var !== undefined ? `index "${binding.index_var}"` : "keyed loop scope";
       throw new StaticEvalError(
-        `useShortcut("${keysLabel}", ..., { when }) cannot reference loop-scoped state "${binding.path.join(".")}" (index "${binding.index_var}") because shortcuts are registered at page/layout scope outside <For> loops.`,
+        `useShortcut("${keysLabel}", ..., { when }) cannot reference loop-scoped state "${binding.path.join(".")}" (${scopeDesc}) because shortcuts are registered at page/layout scope outside <For> loops.`,
       );
     }
     if (binding.path.length === 0) {
@@ -423,15 +465,29 @@ export function lowerShortcutWhen(
     if (collector && binding.source !== "data") {
       const decl = collector.decls.find((d) => d.id === binding.path[0]);
       if (decl) {
-        if (decl.kind !== "bool") {
-          throw new StaticEvalError(
-            `useShortcut("${keysLabel}", ..., { when }) requires a boolean state, but "${decl.id}" has non-boolean kind "${decl.kind}".`,
-          );
-        }
-        if (binding.path.length !== 1) {
-          throw new StaticEvalError(
-            `useShortcut("${keysLabel}", ..., { when }) cannot access nested path "${binding.path.join(".")}" on boolean local state "${decl.id}".`,
-          );
+        if (decl.kind === "struct") {
+          if (binding.path.length !== 2) {
+            throw new StaticEvalError(
+              `useShortcut("${keysLabel}", ..., { when }) requires a boolean field on struct state "${decl.id}".`,
+            );
+          }
+          const fieldDecl = decl.fields.find((f) => f.rust_name === binding.path[1]);
+          if (fieldDecl && fieldDecl.kind !== "bool") {
+            throw new StaticEvalError(
+              `useShortcut("${keysLabel}", ..., { when }) requires a boolean field, but "${decl.id}.${fieldDecl.name}" has non-boolean kind "${fieldDecl.kind}".`,
+            );
+          }
+        } else {
+          if (decl.kind !== "bool") {
+            throw new StaticEvalError(
+              `useShortcut("${keysLabel}", ..., { when }) requires a boolean state, but "${decl.id}" has non-boolean kind "${decl.kind}".`,
+            );
+          }
+          if (binding.path.length !== 1) {
+            throw new StaticEvalError(
+              `useShortcut("${keysLabel}", ..., { when }) cannot access nested path "${binding.path.join(".")}" on boolean local state "${decl.id}".`,
+            );
+          }
         }
       }
     }

@@ -1,6 +1,7 @@
 import {
   StaticEvalError,
   DRAKI_BINDING_SYMBOL,
+  type IrExpr,
   type LoopIndexBinding,
   type LoopItemBinding,
   type StateBinding,
@@ -66,15 +67,17 @@ export function createLoopItemProxy<T = Record<string, unknown>>(
 
 export function createStateProxy<T = Record<string, unknown>>(
   path: string[] = [],
-  options?: { source?: StateSource; index_var?: string },
+  options?: { source?: StateSource; index_var?: string; key_expr?: IrExpr },
 ): T {
   const source = options?.source;
   const indexVar = options?.index_var;
+  const keyExpr = options?.key_expr;
   const binding: StateBinding = {
     kind: "state",
     path,
     ...(source ? { source } : {}),
     ...(indexVar ? { index_var: indexVar } : {}),
+    ...(keyExpr ? { key_expr: keyExpr } : {}),
   };
 
   return new Proxy(Object.create(null), {
@@ -97,10 +100,11 @@ export function createStateProxy<T = Record<string, unknown>>(
       if (prop === "then" || typeof prop === "symbol") return undefined;
       return createStateProxy(
         [...path, prop],
-        source || indexVar
+        source || indexVar || keyExpr
           ? {
               ...(source ? { source } : {}),
               ...(indexVar ? { index_var: indexVar } : {}),
+              ...(keyExpr ? { key_expr: keyExpr } : {}),
             }
           : undefined,
       );

@@ -1,11 +1,14 @@
 import type { IrNode } from "@draki/core";
 import { StaticEvalError } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
+import { emitDynamicFixedLength, emitDynamicPixels } from "./dynamic_style.ts";
+import { emitStateReadExpr } from "./expr.ts";
 import {
   emitAsStrExpr,
   emitBoolExpr,
   emitFloatValueExpr,
   emitNegatedBoolExpr,
+  emitPayloadClosureWithDisabled,
   emitPayloadMessageClosure,
   emitStringRefExpr,
   emitUnitMessageExpr,
@@ -14,11 +17,10 @@ import {
   emitFontStruct,
   emitLength,
   emitPadding,
-  emitStateValueExpr,
   escapeRustString,
   formatFloat,
   formatIntOrFloat,
-  isScopedLocalState,
+  isScopedLocalStateInfo,
   readLength,
   readNumber,
   readPadding,
@@ -32,6 +34,10 @@ import {
   emitSliderStyle,
   emitSwitchStyle,
 } from "./widgets_style.ts";
+
+function noopMsgExpr(ctx: EmitViewContext): string {
+  return ctx.mode.kind === "routed_page" ? "RouteEvent::Noop" : "AppMessage::Noop";
+}
 
 export function emitInput(node: IrNode, ctx: EmitViewContext): string {
   const placeholder = emitStringRefExpr(node.props.placeholder, ctx, `""`);
@@ -58,14 +64,18 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
   const secure = node.props.secure;
   if (secure) expr += `.secure(${emitBoolExpr(secure, ctx, "secure")})`;
 
+  const dyn = node.dynamic_styles;
   const padding = readPadding(node.props, "padding", "Input");
-  if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  else if (padding) expr += `.padding(${emitPadding(padding)})`;
 
   const width = readLength(node.props, "width", "Input");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
 
   const size = readNumber(node.props, "size", "Input");
-  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+  if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
 
   const fontExpr = emitFontStruct(node.props, "Input");
   if (fontExpr) expr += `.font(${fontExpr})`;
@@ -96,14 +106,18 @@ export function emitToggleControl(
     }
   }
 
+  const dyn = node.dynamic_styles;
   const size = readNumber(node.props, "size", kind);
-  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+  if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
 
   const spacing = readNumber(node.props, "spacing", kind);
-  if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
+  if (dyn?.spacing) expr += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
+  else if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
 
   const width = readLength(node.props, "width", kind);
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
 
   expr += kind === "Checkbox" ? emitCheckboxStyle(node) : emitSwitchStyle(node);
   return expr;
@@ -115,19 +129,35 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
   const valueExpr = emitFloatValueExpr(node.props.value, ctx, formatFloat(min));
   const onChange = node.props.on_change;
   if (!onChange) throw new StaticEvalError(`<Slider> requires an "onChange" message handler.`);
-  const handler = emitPayloadMessageClosure(onChange, "Slider", "onChange", ctx);
+
+  const disabled = node.props.disabled;
+  const isStaticDisabled = disabled?.kind === "boolean" && disabled.value;
+  const isDynamicDisabled = Boolean(disabled && disabled.kind !== "boolean");
+  const handler = isStaticDisabled
+    ? `|_| ${noopMsgExpr(ctx)}`
+    : isDynamicDisabled
+      ? emitPayloadClosureWithDisabled(onChange, "Slider", "onChange", ctx, {
+          disabledVar: "__draki_disabled",
+        })
+      : emitPayloadMessageClosure(onChange, "Slider", "onChange", ctx);
   let expr = `iced::widget::slider(${formatFloat(min)}..=${formatFloat(max)}, ${valueExpr}, ${handler})`;
 
+  const dyn = node.dynamic_styles;
   const step = readNumber(node.props, "step", "Slider");
   if (step !== undefined) expr += `.step(${formatFloat(step)})`;
 
   const width = readLength(node.props, "width", "Slider");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
 
   const height = readLength(node.props, "height", "Slider");
-  if (height && height.mode === "fixed") expr += `.height(${formatFloat(height.value)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicPixels(dyn.height, ctx)})`;
+  else if (height && height.mode === "fixed") expr += `.height(${formatFloat(height.value)})`;
 
   expr += emitSliderStyle(node);
+  if (isDynamicDisabled && disabled) {
+    return `{ let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")}; ${expr} }`;
+  }
   return expr;
 }
 
@@ -137,11 +167,14 @@ export function emitProgress(node: IrNode, ctx: EmitViewContext): string {
   const valueExpr = emitFloatValueExpr(node.props.value, ctx, formatFloat(min));
   let expr = `iced::widget::progress_bar(${formatFloat(min)}..=${formatFloat(max)}, ${valueExpr})`;
 
+  const dyn = node.dynamic_styles;
   const width = readLength(node.props, "width", "Progress");
-  if (width) expr += `.length(${emitLength(width)})`;
+  if (dyn?.width) expr += `.length(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.length(${emitLength(width)})`;
 
   const girth = readNumber(node.props, "girth", "Progress");
-  if (girth !== undefined) expr += `.girth(${formatFloat(girth)})`;
+  if (dyn?.height) expr += `.girth(${emitDynamicPixels(dyn.height, ctx)})`;
+  else if (girth !== undefined) expr += `.girth(${formatFloat(girth)})`;
 
   expr += emitProgressStyle(node);
   return expr;
@@ -155,6 +188,10 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
     throw new StaticEvalError(`<Select> requires an "onChange" (or "onSelect") handler.`);
   }
 
+  const disabled = node.props.disabled;
+  const isStaticDisabled = disabled?.kind === "boolean" && disabled.value;
+  const isDynamicDisabled = Boolean(disabled && disabled.kind !== "boolean");
+
   let optionsExpr: string;
   let selectedExpr: string;
   let handlerExpr: string;
@@ -162,15 +199,31 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
   if (opts.kind === "string_list") {
     optionsExpr = `&[${opts.values.map(escapeRustString).join(", ")}][..]`;
     selectedExpr = node.props.value ? `Some(${emitAsStrExpr(node.props.value, ctx)})` : "None";
-    handlerExpr = emitPayloadMessageClosure(handlerProp, "Select", "onChange", ctx, "v.to_string()");
+    handlerExpr = isStaticDisabled
+      ? `|_| ${noopMsgExpr(ctx)}`
+      : emitPayloadClosureWithDisabled(handlerProp, "Select", "onChange", ctx, {
+          argExpr: "v.to_string()",
+          ...(isDynamicDisabled ? { disabledVar: "__draki_disabled" } : {}),
+        });
   } else if (opts.kind === "state") {
-    optionsExpr = isScopedLocalState(opts.path, ctx, opts.source, opts.index_var)
-      ? emitStateValueExpr(opts.path, ctx, opts.source, opts.index_var)
+    optionsExpr = isScopedLocalStateInfo(
+      opts.path,
+      ctx,
+      opts.source,
+      opts.index_var,
+      opts.key_expr,
+    )
+      ? emitStateReadExpr(opts.path, ctx, opts.source, opts.index_var, opts.key_expr)
       : `&${statePathExpr(opts.path, ctx, opts.source)}[..]`;
     selectedExpr = node.props.value
       ? `Some(${emitAsStrExpr(node.props.value, ctx)}.to_string())`
       : "None";
-    handlerExpr = emitPayloadMessageClosure(handlerProp, "Select", "onChange", ctx, "v");
+    handlerExpr = isStaticDisabled
+      ? `|_| ${noopMsgExpr(ctx)}`
+      : emitPayloadClosureWithDisabled(handlerProp, "Select", "onChange", ctx, {
+          argExpr: "v",
+          ...(isDynamicDisabled ? { disabledVar: "__draki_disabled" } : {}),
+        });
   } else {
     throw new StaticEvalError(`<Select options={...}> must be string[] or state binding.`);
   }
@@ -179,10 +232,16 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
   if (node.props.placeholder) {
     expr += `.placeholder(${emitStringRefExpr(node.props.placeholder, ctx)})`;
   }
+  const dyn = node.dynamic_styles;
   const width = readLength(node.props, "width", "Select");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
   const padding = readPadding(node.props, "padding", "Select");
-  if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  else if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (isDynamicDisabled && disabled) {
+    return `{ let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")}; ${expr} }`;
+  }
   return expr;
 }
 
@@ -200,14 +259,29 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
   if (!handlerProp) {
     throw new StaticEvalError(`<Radio> requires an "onSelect" (or "onChange") handler.`);
   }
-  const handler = emitPayloadMessageClosure(handlerProp, "Radio", "onSelect", ctx, "v.to_string()");
+  const disabled = node.props.disabled;
+  const isStaticDisabled = disabled?.kind === "boolean" && disabled.value;
+  const isDynamicDisabled = Boolean(disabled && disabled.kind !== "boolean");
+  const handler = isStaticDisabled
+    ? `|_| ${noopMsgExpr(ctx)}`
+    : emitPayloadClosureWithDisabled(handlerProp, "Radio", "onSelect", ctx, {
+        argExpr: "v.to_string()",
+        ...(isDynamicDisabled ? { disabledVar: "__draki_disabled" } : {}),
+      });
   let expr = `iced::widget::radio(${labelExpr}, ${valueExpr}, ${selectedExpr}, ${handler})`;
 
+  const dyn = node.dynamic_styles;
   const size = readNumber(node.props, "size", "Radio");
-  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+  if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
   const spacing = readNumber(node.props, "spacing", "Radio");
-  if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
+  if (dyn?.spacing) expr += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
+  else if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
   const width = readLength(node.props, "width", "Radio");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
+  if (isDynamicDisabled && disabled) {
+    return `{ let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")}; ${expr} }`;
+  }
   return expr;
 }

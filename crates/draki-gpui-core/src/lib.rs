@@ -7,6 +7,7 @@ pub mod color;
 #[cfg(feature = "devtools")]
 pub mod devtools;
 pub mod inspector;
+pub mod lottie;
 pub mod markdown;
 #[cfg(feature = "motion")]
 pub mod motion;
@@ -36,6 +37,7 @@ pub use draki_runtime::{
 };
 pub use gpui;
 pub use gpui_component;
+pub use lottie::{DrakiLottie, DrakiLottieShape, DrakiLottieSpec};
 pub use markdown::{
     MarkdownBlock, parse_markdown_blocks, render_markdown, render_markdown_blocks,
     render_markdown_with_size,

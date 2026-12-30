@@ -16,7 +16,10 @@ use draki_runtime::shortcut::ShortcutKeyEvent;
 use crate::error::WebError;
 use crate::lottie::WebLottieManager;
 use crate::node::{WebKeyEvent, WebNode, WebPointerEvent};
-use crate::render::{RenderedElement, RenderedTree, render_document_html, render_tree_full};
+use crate::render::{
+    ComboboxBinding, ComboboxElementRole, RenderedElement, RenderedTree, render_document_html,
+    render_tree_for_controller,
+};
 
 /// Canonical engine identifier for the Draki Web rendering engine.
 pub const WEB_ENGINE_NAME: &str = "web";
@@ -184,6 +187,7 @@ pub struct WebAppConfig {
     pub sync_browser_history: bool,
     pub use_hash_routing: bool,
     pub sync_system_theme: bool,
+    pub hydrate: bool,
     pub event_capacity: usize,
 }
 
@@ -197,6 +201,7 @@ impl Default for WebAppConfig {
             sync_browser_history: true,
             use_hash_routing: false,
             sync_system_theme: true,
+            hydrate: true,
             event_capacity: DEFAULT_WEB_EVENT_CAPACITY,
         }
     }
@@ -229,6 +234,8 @@ pub struct WebController<A: WebApplication> {
     lifecycle: Option<Arc<Mutex<AppLifecycle>>>,
     listeners: Vec<Arc<dyn WebEventListener>>,
     rendered: RenderedTree<A::Message>,
+    combobox_queries: BTreeMap<String, String>,
+    combobox_bindings: BTreeMap<String, ComboboxBinding>,
     #[cfg(feature = "motion")]
     motion: crate::motion::WebMotionManager,
     lottie: WebLottieManager,
@@ -278,6 +285,8 @@ impl<A: WebApplication> WebController<A> {
             lifecycle,
             listeners: effective_listeners,
             rendered: RenderedTree::default(),
+            combobox_queries: BTreeMap::new(),
+            combobox_bindings: BTreeMap::new(),
             #[cfg(feature = "motion")]
             motion: crate::motion::WebMotionManager::new(),
             lottie: WebLottieManager::new(),
@@ -427,12 +436,26 @@ impl<A: WebApplication> WebController<A> {
         let theme = self.app.theme_mode();
         #[cfg(feature = "motion")]
         {
-            self.rendered =
-                render_tree_full(&node, theme, Some(&mut self.motion), Some(&mut self.lottie));
+            let (tree, bindings) = render_tree_for_controller(
+                &node,
+                theme,
+                Some(&mut self.motion),
+                Some(&mut self.lottie),
+                Some(&self.combobox_queries),
+            );
+            self.rendered = tree;
+            self.combobox_bindings = bindings;
         }
         #[cfg(not(feature = "motion"))]
         {
-            self.rendered = render_tree_full(&node, theme, Some(&mut self.lottie));
+            let (tree, bindings) = render_tree_for_controller(
+                &node,
+                theme,
+                Some(&mut self.lottie),
+                Some(&self.combobox_queries),
+            );
+            self.rendered = tree;
+            self.combobox_bindings = bindings;
         }
 
         self.apply_pending_headless_focus();
@@ -508,6 +531,30 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
+        if let Some(binding) = self.combobox_bindings.get(&draki_id).cloned()
+            && matches!(
+                binding.role,
+                ComboboxElementRole::Root | ComboboxElementRole::Input
+            )
+        {
+            if binding.disabled {
+                return false;
+            }
+            self.combobox_queries
+                .insert(binding.logical_key, value.clone());
+            let on_input = self
+                .rendered
+                .handlers
+                .get(&binding.root_draki_id)
+                .and_then(|h| h.on_input.clone());
+            if let Some(cb) = on_input {
+                let msg = cb(value);
+                self.dispatch(msg);
+            } else {
+                self.render();
+            }
+            return true;
+        }
         let (on_input, on_slide) = self
             .rendered
             .handlers
@@ -534,10 +581,18 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
+        let handler_id = if let Some(binding) = self.combobox_bindings.get(&draki_id) {
+            if binding.disabled {
+                return false;
+            }
+            binding.root_draki_id.clone()
+        } else {
+            draki_id
+        };
         let (on_submit, on_key_down, on_key_down_many) = self
             .rendered
             .handlers
-            .get(&draki_id)
+            .get(&handler_id)
             .map(|h| {
                 (
                     h.on_submit.clone(),
@@ -659,6 +714,26 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
+        if let Some(binding) = self.combobox_bindings.get(&draki_id).cloned() {
+            if binding.disabled {
+                return false;
+            }
+            if let ComboboxElementRole::Option(option_value) = binding.role {
+                self.combobox_queries.remove(&binding.logical_key);
+                let on_select = self
+                    .rendered
+                    .handlers
+                    .get(&binding.root_draki_id)
+                    .and_then(|h| h.on_select.clone());
+                if let Some(cb) = on_select {
+                    let msg = cb(option_value);
+                    self.dispatch(msg);
+                } else {
+                    self.render();
+                }
+                return true;
+            }
+        }
         let msg = self
             .rendered
             .handlers
@@ -676,6 +751,31 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
+        if let Some(binding) = self.combobox_bindings.get(&draki_id).cloned()
+            && matches!(
+                binding.role,
+                ComboboxElementRole::Root | ComboboxElementRole::Input
+            )
+        {
+            if binding.disabled {
+                return false;
+            }
+            let query = value.into();
+            self.combobox_queries
+                .insert(binding.logical_key, query.clone());
+            let on_input = self
+                .rendered
+                .handlers
+                .get(&binding.root_draki_id)
+                .and_then(|h| h.on_input.clone());
+            if let Some(cb) = on_input {
+                let msg = cb(query);
+                self.dispatch(msg);
+            } else {
+                self.render();
+            }
+            return true;
+        }
         let cb = self
             .rendered
             .handlers
@@ -694,10 +794,18 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
+        let handler_id = if let Some(binding) = self.combobox_bindings.get(&draki_id) {
+            if binding.disabled {
+                return false;
+            }
+            binding.root_draki_id.clone()
+        } else {
+            draki_id
+        };
         let msg = self
             .rendered
             .handlers
-            .get(&draki_id)
+            .get(&handler_id)
             .and_then(|h| h.on_submit.clone());
         if let Some(msg) = msg {
             self.dispatch(msg);
@@ -781,6 +889,23 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
+        if let Some(binding) = self.combobox_bindings.get(&draki_id).cloned() {
+            if binding.disabled {
+                return false;
+            }
+            let cb = self
+                .rendered
+                .handlers
+                .get(&binding.root_draki_id)
+                .and_then(|h| h.on_select.clone());
+            if let Some(cb) = cb {
+                self.combobox_queries.remove(&binding.logical_key);
+                let msg = cb(value.into());
+                self.dispatch(msg);
+                return true;
+            }
+            return false;
+        }
         let cb = self
             .rendered
             .handlers
@@ -799,10 +924,18 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
+        let handler_id = if let Some(binding) = self.combobox_bindings.get(&draki_id) {
+            if binding.disabled {
+                return false;
+            }
+            binding.root_draki_id.clone()
+        } else {
+            draki_id
+        };
         let (single, many) = self
             .rendered
             .handlers
-            .get(&draki_id)
+            .get(&handler_id)
             .map(|h| (h.on_key_down.clone(), h.on_key_down_many.clone()))
             .unwrap_or((None, None));
         let mut messages = Vec::new();
@@ -896,6 +1029,27 @@ impl<A: WebApplication> WebController<A> {
         false
     }
 
+    /// Dispatches an element resize observation `(width, height)` to the matching element.
+    pub fn resize(&mut self, target: &str, width: f32, height: f32) -> bool {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return false;
+        }
+        let Some(draki_id) = self.resolve_draki_id(target) else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_resize.clone());
+        if let Some(cb) = cb {
+            let msg = cb((width, height));
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
     /// Dispatches a route navigation command into the application.
     pub fn navigate(&mut self, url: &str) {
         self.handle_host_command(AppCommand::Navigate(draki_runtime::Location::parse(url)));
@@ -923,7 +1077,9 @@ impl<A: WebApplication> WebController<A> {
     }
 
     fn resolve_draki_id(&self, target: &str) -> Option<String> {
-        if self.rendered.handlers.contains_key(target) {
+        if self.rendered.handlers.contains_key(target)
+            || self.combobox_bindings.contains_key(target)
+        {
             return Some(target.to_string());
         }
         self.rendered
@@ -1298,6 +1454,11 @@ impl<A: WebApplication> WebAppBuilder<A> {
         self
     }
 
+    pub fn hydrate(mut self, enabled: bool) -> Self {
+        self.config.hydrate = enabled;
+        self
+    }
+
     pub fn event_capacity(mut self, capacity: usize) -> Self {
         self.config.event_capacity = capacity.max(1);
         self
@@ -1499,6 +1660,10 @@ impl<A: WebApplication> WebTestDriver<A> {
         &self.controller.rendered().html
     }
 
+    pub fn rendered(&self) -> &RenderedTree<A::Message> {
+        self.controller.rendered()
+    }
+
     pub fn scoped_css(&self) -> &str {
         &self.controller.rendered().scoped_css
     }
@@ -1601,6 +1766,10 @@ impl<A: WebApplication> WebTestDriver<A> {
 
     pub fn scroll(&mut self, target: &str, offset: f32) -> bool {
         self.controller.scroll(target, offset)
+    }
+
+    pub fn resize(&mut self, target: &str, width: f32, height: f32) -> bool {
+        self.controller.resize(target, width, height)
     }
 
     pub fn navigate(&mut self, url: &str) {

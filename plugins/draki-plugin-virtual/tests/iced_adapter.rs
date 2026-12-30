@@ -3,8 +3,11 @@
 
 use std::cell::RefCell;
 
-use draki_plugin_virtual::VirtualWindowConfig;
-use draki_plugin_virtual::iced::{virtual_grid, virtual_list, virtual_table};
+use draki_plugin_virtual::{VirtualScrollMetrics, VirtualWindowConfig};
+use draki_plugin_virtual::iced::{
+    virtual_grid, virtual_grid_measured, virtual_list, virtual_list_measured, virtual_table,
+    virtual_table_measured,
+};
 use iced::advanced::layout::Limits;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::Tree;
@@ -15,6 +18,7 @@ use iced::{Element, Font, Length, Pixels, Point, Rectangle, Size};
 #[derive(Debug, Clone, PartialEq)]
 enum Msg {
     Scrolled(f32),
+    Measured(VirtualScrollMetrics),
 }
 
 fn headless_renderer() -> iced::Renderer {
@@ -315,4 +319,239 @@ fn iced_virtual_grid_table_and_empty_edge_cases() {
     assert_eq!(Tree::new(&e_list).children[0].children.len(), 2);
     assert_eq!(Tree::new(&e_grid).children[0].children.len(), 3);
     assert_eq!(Tree::new(&e_table).children[0].children.len(), 2);
+}
+
+#[test]
+fn iced_measured_adapters_dispatch_viewport_bounds_and_support_variable_heights() {
+    let renderer = headless_renderer();
+    let items: Vec<usize> = (0..1_000).collect();
+
+    // 1. Vertical virtual_list_measured dispatches offset.y and real Viewport::bounds().height.
+    let mut v_list: Element<'_, Msg> = virtual_list_measured(
+        Some("measured-list"),
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(0.0)
+            .with_overscan(1),
+        Msg::Measured,
+        |_item, _idx| {
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(40.0))
+                .into()
+        },
+    );
+    let mut v_tree = Tree::new(&v_list);
+    let v_viewport = Rectangle::with_size(Size::new(320.0, 480.0));
+    let v_limits = Limits::new(Size::ZERO, v_viewport.size());
+    let v_node = v_list
+        .as_widget_mut()
+        .layout(&mut v_tree, &renderer, &v_limits);
+
+    let mut msgs = Vec::new();
+    let mut cb = clipboard::Null;
+    let wheel_down = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -120.0 },
+    });
+    let mut shell = Shell::new(&mut msgs);
+    v_list.as_widget_mut().update(
+        &mut v_tree,
+        &wheel_down,
+        Layout::new(&v_node),
+        iced::mouse::Cursor::Available(Point::new(40.0, 40.0)),
+        &renderer,
+        &mut cb,
+        &mut shell,
+        &v_viewport,
+    );
+    assert_eq!(
+        msgs,
+        vec![Msg::Measured(VirtualScrollMetrics {
+            offset: 120.0,
+            viewport: 480.0,
+        })]
+    );
+
+    // 2. Horizontal virtual_list_measured dispatches offset.x and real Viewport::bounds().width.
+    let mut h_list: Element<'_, Msg> = virtual_list_measured(
+        Some("measured-h-list"),
+        &items,
+        VirtualWindowConfig::new(items.len(), 100.0)
+            .with_viewport_size(300.0)
+            .with_overscan(1)
+            .with_horizontal(true),
+        Msg::Measured,
+        |_item, _idx| {
+            Space::new()
+                .width(Length::Fixed(100.0))
+                .height(Length::Fixed(40.0))
+                .into()
+        },
+    );
+    let mut h_tree = Tree::new(&h_list);
+    let h_viewport = Rectangle::with_size(Size::new(360.0, 200.0));
+    let h_limits = Limits::new(Size::ZERO, h_viewport.size());
+    let h_node = h_list
+        .as_widget_mut()
+        .layout(&mut h_tree, &renderer, &h_limits);
+
+    msgs.clear();
+    let wheel_right = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: -150.0, y: 0.0 },
+    });
+    let mut shell = Shell::new(&mut msgs);
+    h_list.as_widget_mut().update(
+        &mut h_tree,
+        &wheel_right,
+        Layout::new(&h_node),
+        iced::mouse::Cursor::Available(Point::new(40.0, 40.0)),
+        &renderer,
+        &mut cb,
+        &mut shell,
+        &h_viewport,
+    );
+    assert_eq!(
+        msgs,
+        vec![Msg::Measured(VirtualScrollMetrics {
+            offset: 150.0,
+            viewport: 360.0,
+        })]
+    );
+
+    // 3. virtual_grid_measured dispatches offset.y and real viewport height (cfg.viewport_size = 0).
+    let mut g_el: Element<'_, Msg> = virtual_grid_measured(
+        Some("measured-grid"),
+        &items,
+        VirtualWindowConfig::new(items.len(), 80.0)
+            .with_lanes(4)
+            .with_gap(8.0)
+            .with_viewport_size(0.0)
+            .with_overscan(1),
+        Msg::Measured,
+        |_item, _idx| {
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(80.0))
+                .into()
+        },
+    );
+    let mut g_tree = Tree::new(&g_el);
+    let g_viewport = Rectangle::with_size(Size::new(400.0, 500.0));
+    let g_limits = Limits::new(Size::ZERO, g_viewport.size());
+    let g_node = g_el
+        .as_widget_mut()
+        .layout(&mut g_tree, &renderer, &g_limits);
+
+    msgs.clear();
+    let wheel_grid = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -80.0 },
+    });
+    let mut shell = Shell::new(&mut msgs);
+    g_el.as_widget_mut().update(
+        &mut g_tree,
+        &wheel_grid,
+        Layout::new(&g_node),
+        iced::mouse::Cursor::Available(Point::new(40.0, 40.0)),
+        &renderer,
+        &mut cb,
+        &mut shell,
+        &g_viewport,
+    );
+    assert_eq!(
+        msgs,
+        vec![Msg::Measured(VirtualScrollMetrics {
+            offset: 80.0,
+            viewport: 500.0,
+        })]
+    );
+
+    // 4. virtual_table_measured with a 40px sticky header inside a 400x540 container reports
+    // body viewport height == 500px (excluding header height).
+    let mut t_el: Element<'_, Msg> = virtual_table_measured(
+        Some("measured-table"),
+        Some(
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(40.0))
+                .into(),
+        ),
+        &items,
+        VirtualWindowConfig::new(items.len(), 36.0)
+            .with_viewport_size(0.0)
+            .with_overscan(1),
+        Msg::Measured,
+        |_item, _idx| {
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(36.0))
+                .into()
+        },
+    );
+    let mut t_tree = Tree::new(&t_el);
+    let t_viewport = Rectangle::with_size(Size::new(400.0, 540.0));
+    let t_limits = Limits::new(Size::ZERO, t_viewport.size());
+    let t_node = t_el
+        .as_widget_mut()
+        .layout(&mut t_tree, &renderer, &t_limits);
+
+    msgs.clear();
+    let wheel_table = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -90.0 },
+    });
+    let mut shell = Shell::new(&mut msgs);
+    t_el.as_widget_mut().update(
+        &mut t_tree,
+        &wheel_table,
+        Layout::new(&t_node),
+        iced::mouse::Cursor::Available(Point::new(50.0, 120.0)),
+        &renderer,
+        &mut cb,
+        &mut shell,
+        &t_viewport,
+    );
+    assert_eq!(
+        msgs,
+        vec![Msg::Measured(VirtualScrollMetrics {
+            offset: 90.0,
+            viewport: 500.0,
+        })]
+    );
+
+    // 5. Variable-height measured_sizes preserve exact laid-out track height and rendered window.
+    let var_items: Vec<usize> = (0..100).collect();
+    let var_cfg = VirtualWindowConfig::new(var_items.len(), 40.0)
+        .with_viewport_size(300.0)
+        .with_overscan(0)
+        .with_scroll_offset(200.0)
+        .with_measured_size(0, 120.0)
+        .with_measured_size(1, 80.0)
+        .with_measured_size(2, 200.0);
+    // Total = 120 + 80 + 200 + 97 * 40 = 4,280px; at offset 200 viewport [200, 500) -> items [2, 3, 4, 5].
+    let mut rendered_var = Vec::new();
+    let mut var_el: Element<'_, Msg> = virtual_list_measured(
+        Some("var-list"),
+        &var_items,
+        var_cfg.clone(),
+        Msg::Measured,
+        |_item, idx| {
+            rendered_var.push(idx);
+            let h = var_cfg.measured_sizes.get(&idx).copied().unwrap_or(40.0);
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(h))
+                .into()
+        },
+    );
+    assert_eq!(rendered_var, vec![2, 3, 4, 5]);
+    let mut var_tree = Tree::new(&var_el);
+    let var_limits = Limits::new(Size::ZERO, Size::new(300.0, 300.0));
+    let var_node = var_el
+        .as_widget_mut()
+        .layout(&mut var_tree, &renderer, &var_limits);
+    let track = &var_node.children()[0];
+    assert_eq!(track.bounds().height, 4_280.0);
+    assert_eq!(track.children().len(), 3);
+    assert_eq!(track.children()[0].bounds().height, 200.0);
+    assert_eq!(track.children()[1].bounds().height, 320.0);
+    assert_eq!(track.children()[2].bounds().height, 3_760.0);
 }

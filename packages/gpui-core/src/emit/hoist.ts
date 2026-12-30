@@ -1,4 +1,4 @@
-import type { IrExpr, IrNode } from "@draki/core";
+import type { IrExpr, IrNode, LocalStateOp } from "@draki/core";
 import { exprUsesLoopIndex, exprUsesLoopItem, exprUsesOpVar } from "./expr.ts";
 
 export interface HoistedBinding {
@@ -65,6 +65,9 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
           counts.set(key, (counts.get(key) ?? 0) + 1);
         }
         break;
+      case "state":
+        if (expr.key_expr) visitExpr(expr.key_expr);
+        break;
       case "op_lambda":
         visitExpr(expr.body);
         break;
@@ -73,10 +76,36 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     }
   }
 
+  function visitLocalOp(op: LocalStateOp): void {
+    if ("key_expr" in op && op.key_expr) visitExpr(op.key_expr);
+    if (op.op === "push_from" && op.source_key_expr) visitExpr(op.source_key_expr);
+    if (op.op === "remove_at" && op.index_expr) visitExpr(op.index_expr);
+    if (op.op === "set_expr") visitExpr(op.expr);
+    if (op.op === "set_struct_field") visitExpr(op.value);
+    if (op.op === "push_struct") {
+      for (const v of Object.values(op.fields)) visitExpr(v);
+    }
+    if (op.op === "update_struct_at") {
+      visitExpr(op.index);
+      for (const v of Object.values(op.fields)) visitExpr(v);
+    }
+    if (op.op === "toggle_struct_at") visitExpr(op.index);
+    if (op.op === "clipboard_write" && op.value.kind === "state" && op.value.key_expr) {
+      visitExpr(op.value.key_expr);
+    }
+    if (op.op === "plugin_effect") {
+      for (const a of op.args) {
+        if (a.kind === "state" && a.key_expr) visitExpr(a.key_expr);
+      }
+    }
+  }
+
   function visitNode(n: IrNode): void {
     for (const val of Object.values(n.props)) {
       if (val.kind === "expr") {
         visitExpr(val.expr);
+      } else if (val.kind === "state") {
+        if (val.key_expr) visitExpr(val.key_expr);
       } else if (val.kind === "node") {
         visitNode(val.node);
       } else if (val.kind === "contract_action") {
@@ -84,17 +113,15 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
           for (const a of val.args) visitExpr(a);
         }
       } else if (val.kind === "local_action") {
-        for (const op of val.ops) {
-          if (op.op === "set_expr") visitExpr(op.expr);
-        }
+        for (const op of val.ops) visitLocalOp(op);
+      } else if (val.kind === "local_setter") {
+        if (val.key_expr) visitExpr(val.key_expr);
       } else if (val.kind === "combined_action") {
         for (const act of val.actions) {
           if (act.kind === "contract_action" && act.args) {
             for (const a of act.args) visitExpr(a);
           } else if (act.kind === "local_action") {
-            for (const op of act.ops) {
-              if (op.op === "set_expr") visitExpr(op.expr);
-            }
+            for (const op of act.ops) visitLocalOp(op);
           }
         }
       } else if (val.kind === "chart_spec") {
@@ -120,10 +147,18 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     if (n.data_styles) {
       for (const rule of n.data_styles) {
         if (rule.cond.kind === "expr") visitExpr(rule.cond.expr);
+        else if (rule.cond.kind === "state" && rule.cond.key_expr) visitExpr(rule.cond.key_expr);
+      }
+    }
+    if (n.dynamic_styles) {
+      for (const val of Object.values(n.dynamic_styles)) {
+        if (val.kind === "expr") visitExpr(val.expr);
+        else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr);
       }
     }
     for (const child of n.children) {
       if (child.kind === "expr") visitExpr(child.expr);
+      else if (child.kind === "state" && child.key_expr) visitExpr(child.key_expr);
       else if (child.kind === "node") visitNode(child.node);
     }
   }

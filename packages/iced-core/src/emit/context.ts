@@ -102,6 +102,21 @@ export function irNodeHasTag(root: IrNode, tag: string): boolean {
   return found;
 }
 
+export function irNodeHasDynamicColor(root: IrNode): boolean {
+  let found = false;
+  function visit(n: IrNode): void {
+    if (found) return;
+    const dyn = n.dynamic_styles;
+    if (dyn && (dyn.bg !== undefined || dyn.color !== undefined || dyn.border_color !== undefined)) {
+      found = true;
+      return;
+    }
+    visitChildNodes(n, visit);
+  }
+  visit(root);
+  return found;
+}
+
 export function analyzeNodeAnimations(node: IrNode): TreeAnimAnalysis {
   const result: TreeAnimAnalysis = {
     hasContinuousAnim: false,
@@ -148,6 +163,47 @@ export function emitColorLerpHelper(): string[] {
     "        g: a.g + (b.g - a.g) * t,",
     "        b: a.b + (b.b - a.b) * t,",
     "        a: a.a + (b.a - a.a) * t,",
+    "    }",
+    "}",
+  ];
+}
+
+export function emitHexColorParserHelper(): string[] {
+  return [
+    "#[allow(dead_code)]",
+    "fn __draki_parse_hex_color(raw: &str) -> Option<iced::Color> {",
+    "    let hex = raw.trim().strip_prefix('#')?;",
+    "    if !hex.is_ascii() {",
+    "        return None;",
+    "    }",
+    "    match hex.len() {",
+    "        3 => {",
+    "            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;",
+    "            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;",
+    "            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;",
+    "            Some(iced::Color::from_rgb8(r * 17, g * 17, b * 17))",
+    "        }",
+    "        4 => {",
+    "            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;",
+    "            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;",
+    "            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;",
+    "            let a = u8::from_str_radix(&hex[3..4], 16).ok()?;",
+    "            Some(iced::Color::from_rgba8(r * 17, g * 17, b * 17, f32::from(a * 17) / 255.0_f32))",
+    "        }",
+    "        6 => {",
+    "            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;",
+    "            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;",
+    "            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;",
+    "            Some(iced::Color::from_rgb8(r, g, b))",
+    "        }",
+    "        8 => {",
+    "            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;",
+    "            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;",
+    "            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;",
+    "            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;",
+    "            Some(iced::Color::from_rgba8(r, g, b, f32::from(a) / 255.0_f32))",
+    "        }",
+    "        _ => None,",
     "    }",
     "}",
   ];

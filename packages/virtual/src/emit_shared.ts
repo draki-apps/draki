@@ -259,13 +259,47 @@ export function emitScrollOffsetExpr(
   return "0.0_f32";
 }
 
+export function emitMeasuredSizesCloneExpr(
+  val: IrValue,
+  helpers: EngineEmitHelpers,
+): string {
+  if (val.kind === "state") {
+    const raw = helpers.emitExpr({
+      kind: "state",
+      path: val.path,
+      ...(val.source ? { source: val.source } : {}),
+      ...(val.index_var ? { index_var: val.index_var } : {}),
+    });
+    return `${raw}.clone()`;
+  }
+  if (val.kind === "loop_item") {
+    const raw = helpers.emitExpr({
+      kind: "loop_item",
+      var_name: val.var_name,
+      path: val.path,
+    });
+    return `${raw}.clone()`;
+  }
+  if (val.kind === "expr") {
+    return `(${helpers.emitExpr(val.expr)}).clone()`;
+  }
+  throw new StaticEvalError(
+    `Expected symbolic state, loop item, or expression for measured_sizes, got "${val.kind}".`,
+  );
+}
+
 export function emitVirtualWindowConfig(
   spec: VirtualSpecData,
   scrollOffsetVal: IrValue | undefined,
   helpers: EngineEmitHelpers,
+  viewportSizeVal?: IrValue,
+  measuredSizesVal?: IrValue,
 ): string {
   let cfg = `draki_plugin_virtual::VirtualWindowConfig::new(0, ${formatRustFloat(spec.estimateSize)})`;
-  cfg += `.with_viewport_size(${formatRustFloat(spec.viewportSize)})`;
+  const viewportExpr = viewportSizeVal
+    ? emitScrollOffsetExpr(viewportSizeVal, helpers)
+    : formatRustFloat(spec.viewportSize);
+  cfg += `.with_viewport_size(${viewportExpr})`;
   cfg += `.with_scroll_offset(${emitScrollOffsetExpr(scrollOffsetVal, helpers)})`;
   cfg += `.with_overscan(${formatRustUsize(spec.overscan)})`;
   if (spec.gap > 0) {
@@ -283,35 +317,68 @@ export function emitVirtualWindowConfig(
   if (spec.stickyIndices.length > 0) {
     cfg += `.with_sticky_indices(vec![${spec.stickyIndices.map(formatRustUsize).join(", ")}])`;
   }
+  if (measuredSizesVal) {
+    cfg += `.with_measured_sizes(${emitMeasuredSizesCloneExpr(measuredSizesVal, helpers)})`;
+  } else if (spec.measuredSizes) {
+    const entries = Object.entries(spec.measuredSizes).sort(
+      ([a], [b]) => Number(a) - Number(b),
+    );
+    for (const [key, size] of entries) {
+      cfg += `.with_measured_size(${formatRustUsize(Number(key))}, ${formatRustFloat(size)})`;
+    }
+  }
   return cfg;
+}
+
+function emitFloatEventCallback(
+  node: IrNode,
+  propKey: string,
+  propName: string,
+  eventParam: string,
+  helpers: EngineEmitHelpers,
+): string {
+  const val = node.props[propKey];
+  if (!val) {
+    throw new StaticEvalError(
+      `<${node.tag}> requires an "${propKey}" binding for runtime virtualization.`,
+      { tag: node.tag, prop: propName },
+    );
+  }
+  let payloadExpr = eventParam;
+  if (val.kind === "local_setter") {
+    const decl = helpers.getLocalSetterDecl(val.field);
+    if (decl?.kind === "int") {
+      payloadExpr = `f32::round(${eventParam}) as i32`;
+    }
+  }
+  return helpers.emitEventCallback({
+    val,
+    tag: node.tag,
+    propName,
+    eventParam,
+    eventType: "f32",
+    payloadExpr,
+  });
 }
 
 export function emitOnScrollCallback(
   node: IrNode,
   helpers: EngineEmitHelpers,
 ): string {
-  const val = node.props.on_scroll;
-  if (!val) {
-    throw new StaticEvalError(
-      `<${node.tag}> requires an "on_scroll" binding for runtime virtualization.`,
-      { tag: node.tag, prop: "onScroll" },
-    );
-  }
-  let payloadExpr = "__scroll_offset";
-  if (val.kind === "local_setter") {
-    const decl = helpers.getLocalSetterDecl(val.field);
-    if (decl?.kind === "int") {
-      payloadExpr = "f32::round(__scroll_offset) as i32";
-    }
-  }
-  return helpers.emitEventCallback({
-    val,
-    tag: node.tag,
-    propName: "onScroll",
-    eventParam: "__scroll_offset",
-    eventType: "f32",
-    payloadExpr,
-  });
+  return emitFloatEventCallback(node, "on_scroll", "onScroll", "__scroll_offset", helpers);
+}
+
+export function emitOnViewportResizeCallback(
+  node: IrNode,
+  helpers: EngineEmitHelpers,
+): string {
+  return emitFloatEventCallback(
+    node,
+    "on_viewport_resize",
+    "onViewportResize",
+    "__viewport_size",
+    helpers,
+  );
 }
 
 export function isNonFillLength(val: IrValue | undefined): boolean {

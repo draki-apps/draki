@@ -29,10 +29,16 @@ import {
 import { applyAutoWidgetStateAndInvariants } from "./guard/widget_state.ts";
 import { withComponentStack } from "./jsx-runtime.ts";
 import { applyStaggerToMotionChildren, lowerMotionProps, type StaggerConfig } from "./motion.ts";
-import { createLoopIndexProxy, createLoopItemProxy, extractBinding } from "./proxy.ts";
+import {
+  DRAKI_EXPR_KIND_SYMBOL,
+  getListElemKind,
+  makeElemExpr,
+  makeNumExpr,
+} from "./ops.ts";
+import { createLoopItemProxy, extractBinding } from "./proxy.ts";
 import { getActiveStylePlugin } from "./style/plugin.ts";
 import {
-  normalizeInlineStyleToDeclarations,
+  partitionInlineStyles,
   transformStylesToIr,
   type LoweredDataRule,
 } from "./style/transform.ts";
@@ -45,6 +51,7 @@ import {
   type IrChild,
   type IrDataStyleRule,
   type IrDebugMeta,
+  type IrExpr,
   type IrNode,
   type IrValue,
   type PrimitiveLowerContext,
@@ -98,6 +105,7 @@ function lowerDataAttrValue(tag: string, rawKey: string, value: unknown): IrValu
         path: binding.path,
         ...(binding.source ? { source: binding.source } : {}),
         ...(binding.index_var ? { index_var: binding.index_var } : {}),
+        ...(binding.key_expr ? { key_expr: binding.key_expr } : {}),
       };
     }
     if (binding.kind === "expr") return { kind: "expr", expr: binding.expr };
@@ -180,7 +188,57 @@ function lowerBindingChild(binding: DrakiBinding, tag: string, allowStateChild: 
     path: binding.path,
     ...(binding.source ? { source: binding.source } : {}),
     ...(binding.index_var ? { index_var: binding.index_var } : {}),
+    ...(binding.key_expr ? { key_expr: binding.key_expr } : {}),
   };
+}
+
+function lowerForKeyExpr(
+  rawKey: unknown,
+  itemProxy: unknown,
+  indexProxy: unknown,
+  componentStack: readonly string[] | undefined,
+): { irValue: IrValue; irExpr: IrExpr } {
+  if (typeof rawKey !== "function") {
+    throw new StaticEvalError(
+      `<For key={...}> expects a function (item, index) => keyExpr, got ${describeInvalidValue(rawKey)}.`,
+      { tag: "For", prop: "key" },
+    );
+  }
+  const rawResult = withComponentStack(componentStack, () =>
+    (rawKey as (item: unknown, index: unknown) => unknown)(itemProxy, indexProxy),
+  );
+  const binding = extractBinding(rawResult);
+  if (!binding) {
+    throw new StaticEvalError(
+      `<For key={...}> must return a symbolic string/number expression, loop item field, or loop index (got ${describeInvalidValue(rawResult)}).`,
+      { tag: "For", prop: "key" },
+    );
+  }
+  const exprKind =
+    typeof rawResult === "object" && rawResult !== null
+      ? (rawResult as Record<symbol, unknown>)[DRAKI_EXPR_KIND_SYMBOL]
+      : undefined;
+  if (exprKind !== undefined && exprKind !== "str" && exprKind !== "num") {
+    throw new StaticEvalError(
+      `<For key={...}> must return a symbolic string or numeric expression, got "${String(exprKind)}" expression.`,
+      { tag: "For", prop: "key" },
+    );
+  }
+  if (binding.kind === "loop_item") {
+    const ir = { kind: "loop_item" as const, var_name: binding.varName, path: binding.path };
+    return { irValue: ir, irExpr: ir };
+  }
+  if (binding.kind === "loop_index") {
+    const ir = { kind: "loop_index" as const, var_name: binding.varName };
+    return { irValue: ir, irExpr: ir };
+  }
+  if (binding.kind === "expr") {
+    return { irValue: { kind: "expr", expr: binding.expr }, irExpr: binding.expr };
+  }
+  throw new StaticEvalError(
+    `<For key={...}> must return a symbolic loop_item, loop_index, or string/number expression, got "${binding.kind}" binding.`,
+    { tag: "For", prop: "key" },
+  );
 }
 
 function getContextProviderTarget(node: RawComponentNode): DrakiContext<unknown> | null {
@@ -484,10 +542,15 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     }
   }
 
-  const inlineDeclarations =
+  const partitionedStyle =
     rawProps.style !== undefined
-      ? normalizeInlineStyleToDeclarations(rawProps.style, tag)
+      ? partitionInlineStyles(rawProps.style, tag)
       : undefined;
+  const inlineDeclarations =
+    partitionedStyle && partitionedStyle.declarations.length > 0
+      ? partitionedStyle.declarations
+      : undefined;
+  const dynamicStyles = partitionedStyle?.dynamicStyles;
 
   if (resolvedClassStyles || inlineDeclarations) {
     const transformed = transformStylesToIr({
@@ -629,6 +692,7 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
         attrs.role = lowerDataAttrValue(tag, rawKey, value);
         continue;
       }
+      if (tag === "For" && rawKey === "key") continue;
       if (tag === "Table" && (rawKey === "rows" || rawKey === "columns")) continue;
       if (tag === "PaneGrid" && rawKey === "panes") continue;
       if (tag === "Chart" && CHART_SKIP_PROPS.has(rawKey)) continue;
@@ -666,16 +730,38 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
       props.item_var = { kind: "string", value: itemVar };
       props.index_var = { kind: "string", value: indexVar };
     }
-    const childCtx: ValidationContext = { ...ctx, loopDepth: depth + 1 };
-    const bodyNode = withLoopIndexVar(indexVar, () => {
-      const rendered = withComponentStack(raw.debug?.componentStack, () =>
-        (flatForChildren[0] as (item: unknown, index: number) => unknown)(
-          createLoopItemProxy(itemVar),
-          createLoopIndexProxy(indexVar),
-        ),
+    const listElemKind = getListElemKind(rawProps.each);
+    const itemProxy = listElemKind
+      ? makeElemExpr({ kind: "loop_item", varName: itemVar, path: [] }, listElemKind)
+      : createLoopItemProxy(itemVar);
+    const indexProxy = makeNumExpr({ kind: "loop_index", varName: indexVar });
+
+    let keyIrExpr: IrExpr | undefined;
+    if (rawProps.key !== undefined) {
+      const loweredKey = lowerForKeyExpr(
+        rawProps.key,
+        itemProxy,
+        indexProxy,
+        raw.debug?.componentStack,
       );
-      return validateNodeInner(rendered, childCtx);
-    });
+      props.key_expr = loweredKey.irValue;
+      keyIrExpr = loweredKey.irExpr;
+    }
+
+    const childCtx: ValidationContext = { ...ctx, loopDepth: depth + 1 };
+    const bodyNode = withLoopIndexVar(
+      indexVar,
+      () => {
+        const rendered = withComponentStack(raw.debug?.componentStack, () =>
+          (flatForChildren[0] as (item: unknown, index: unknown) => unknown)(
+            itemProxy,
+            indexProxy,
+          ),
+        );
+        return validateNodeInner(rendered, childCtx);
+      },
+      keyIrExpr,
+    );
     const testId = dataAttrs.testid?.kind === "string" ? dataAttrs.testid.value : undefined;
     const forDebug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs), testId);
     return {
@@ -708,6 +794,9 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     };
   }
   if (dataStyles.length > 0) node.data_styles = dataStyles;
+  if (dynamicStyles && Object.keys(dynamicStyles).length > 0) {
+    node.dynamic_styles = dynamicStyles;
+  }
   const testId = dataAttrs.testid?.kind === "string" ? dataAttrs.testid.value : undefined;
   const debug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs), testId);
   if (debug) node.debug = debug;

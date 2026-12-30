@@ -1,7 +1,8 @@
 //! Live browser DOM mounting, incremental VDOM patcher, RAII event listeners, and RAF driver (`wasm32`).
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
 use draki_runtime::ThemeMode;
@@ -17,8 +18,9 @@ use crate::error::WebError;
 use crate::node::{WebKeyEvent, WebPointerEvent};
 use crate::runtime::{PendingDomEffect, WebApplication, WebController};
 use crate::vdom::{
-    DomPatch, VElement, VHandlerFlags, VNamespace, VNode, diff_vdom, flatten_vnodes,
-    is_live_form_prop_attr, raw_svg_effective_attrs,
+    DomPatch, HydrateMatch, SsrDomSummary, VElement, VHandlerFlags, VNamespace, VNode,
+    classify_ssr_node_match, diff_vdom, flatten_vnodes, is_live_form_prop_attr,
+    raw_svg_effective_attrs,
 };
 
 const FOCUSABLE_SELECTOR: &str = "button:not([disabled]), input:not([disabled]):not([type=\"hidden\"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex=\"-1\"]), [contenteditable=\"\"], [contenteditable=\"true\"]";
@@ -63,14 +65,35 @@ impl Drop for EventListenerGuard {
     }
 }
 
+/// RAII guard disconnecting a browser `ResizeObserver` on drop.
+struct ResizeObserverGuard {
+    observer: JsValue,
+    alive: Rc<Cell<bool>>,
+    _closure: Closure<dyn FnMut(js_sys::Array)>,
+}
+
+impl Drop for ResizeObserverGuard {
+    fn drop(&mut self) {
+        self.alive.set(false);
+        if let Ok(disconnect) =
+            js_sys::Reflect::get(&self.observer, &JsValue::from_str("disconnect"))
+            && let Ok(func) = disconnect.dyn_into::<js_sys::Function>()
+        {
+            let _ = func.call0(&self.observer);
+        }
+    }
+}
+
 /// Live DOM node slot mirroring `node.childNodes` alongside per-node RAII event listener guards.
 ///
-/// Dropping a `LiveDomNode` recursively drops all attached `EventListenerGuard`s in its subtree.
+/// Dropping a `LiveDomNode` recursively drops all attached `EventListenerGuard`s and
+/// `ResizeObserverGuard`s in its subtree.
 struct LiveDomNode {
     node: Node,
     ns: VNamespace,
     handler_flags: VHandlerFlags,
     guards: Vec<EventListenerGuard>,
+    resize_observer: Option<ResizeObserverGuard>,
     children: Vec<LiveDomNode>,
 }
 
@@ -81,6 +104,7 @@ impl LiveDomNode {
             ns: VNamespace::Html,
             handler_flags: VHandlerFlags::default(),
             guards: Vec::new(),
+            resize_observer: None,
             children: Vec::new(),
         }
     }
@@ -112,6 +136,7 @@ struct DomSyncPlan {
     document: Document,
     root: Element,
     style_el: Element,
+    hydrate: bool,
     update_op: DomUpdateOp,
     next_vdom: Vec<VNode>,
     css_update: Option<String>,
@@ -224,6 +249,7 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
                 document: inner.document.clone(),
                 root: inner.root.clone(),
                 style_el: inner.style_el.clone(),
+                hydrate: inner.controller.config().hydrate,
                 update_op,
                 next_vdom,
                 css_update,
@@ -263,12 +289,16 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
         let weak = Rc::downgrade(mount);
         match &plan.update_op {
             DomUpdateOp::InitialMount(vnodes) => {
-                live_tree.children.clear();
-                plan.root.set_text_content(Some(""));
-                for vnode in flatten_vnodes(vnodes) {
-                    if let Some(child) = create_dom_node(&plan.document, vnode, &weak) {
-                        let _ = live_tree.node.append_child(&child.node);
-                        live_tree.children.push(child);
+                if plan.hydrate && plan.root.child_nodes().length() > 0 {
+                    hydrate_dom_children(&plan.document, &mut live_tree, vnodes, &weak);
+                } else {
+                    live_tree.children.clear();
+                    plan.root.set_text_content(Some(""));
+                    for vnode in flatten_vnodes(vnodes) {
+                        if let Some(child) = create_dom_node(&plan.document, vnode, &weak) {
+                            let _ = live_tree.node.append_child(&child.node);
+                            live_tree.children.push(child);
+                        }
                     }
                 }
             }
@@ -341,6 +371,200 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
     }
 }
 
+/// Hydrates existing SSR child DOM nodes in place against `vnodes`, reusing matching nodes,
+/// replacing mismatched nodes, appending missing nodes, and removing surplus trailing nodes.
+fn hydrate_dom_children<A: WebApplication + 'static>(
+    document: &Document,
+    parent: &mut LiveDomNode,
+    vnodes: &[VNode],
+    weak_mount: &Weak<RefCell<BrowserMount<A>>>,
+) {
+    parent.children.clear();
+    let targets = flatten_vnodes(vnodes);
+    let node_list = parent.node.child_nodes();
+    let mut existing = Vec::with_capacity(node_list.length() as usize);
+    for idx in 0..node_list.length() {
+        if let Some(node) = node_list.item(idx) {
+            existing.push(node);
+        }
+    }
+
+    for (idx, target) in targets.iter().enumerate() {
+        if let Some(existing_node) = existing.get(idx) {
+            let summary = summarize_dom_node(existing_node);
+            match classify_ssr_node_match(&summary, target) {
+                HydrateMatch::Reuse => {
+                    if let Some(hydrated) =
+                        hydrate_existing_node(document, existing_node.clone(), target, weak_mount)
+                    {
+                        parent.children.push(hydrated);
+                    } else if let Some(fresh) = create_dom_node(document, target, weak_mount) {
+                        let _ = parent.node.replace_child(&fresh.node, existing_node);
+                        parent.children.push(fresh);
+                    }
+                }
+                HydrateMatch::Replace => {
+                    if let Some(fresh) = create_dom_node(document, target, weak_mount) {
+                        let _ = parent.node.replace_child(&fresh.node, existing_node);
+                        parent.children.push(fresh);
+                    }
+                }
+            }
+        } else if let Some(fresh) = create_dom_node(document, target, weak_mount) {
+            let _ = parent.node.append_child(&fresh.node);
+            parent.children.push(fresh);
+        }
+    }
+
+    for extra_node in existing.iter().skip(targets.len()) {
+        let _ = parent.node.remove_child(extra_node);
+    }
+}
+
+fn summarize_dom_node(node: &Node) -> SsrDomSummary {
+    match node.node_type() {
+        Node::TEXT_NODE => SsrDomSummary::Text(node.text_content().unwrap_or_default()),
+        Node::ELEMENT_NODE => {
+            if let Ok(el) = node.clone().dyn_into::<Element>() {
+                let ns = if el.namespace_uri().as_deref() == Some(VNamespace::SVG_NS) {
+                    VNamespace::Svg
+                } else {
+                    VNamespace::Html
+                };
+                let tag = match ns {
+                    VNamespace::Html => el.tag_name(),
+                    VNamespace::Svg => el.local_name(),
+                };
+                SsrDomSummary::Element { tag, ns }
+            } else {
+                SsrDomSummary::Other
+            }
+        }
+        _ => SsrDomSummary::Other,
+    }
+}
+
+fn hydrate_existing_node<A: WebApplication + 'static>(
+    document: &Document,
+    existing_node: Node,
+    target: &VNode,
+    weak_mount: &Weak<RefCell<BrowserMount<A>>>,
+) -> Option<LiveDomNode> {
+    match target {
+        VNode::Text(content) => {
+            if existing_node.text_content().as_deref() != Some(content.as_str()) {
+                existing_node.set_text_content(Some(content));
+            }
+            Some(LiveDomNode {
+                node: existing_node,
+                ns: VNamespace::Html,
+                handler_flags: VHandlerFlags::default(),
+                guards: Vec::new(),
+                resize_observer: None,
+                children: Vec::new(),
+            })
+        }
+        VNode::RawSvg {
+            draki_id,
+            markup,
+            attrs,
+            style,
+            handlers,
+            ..
+        } => {
+            let el = existing_node.clone().dyn_into::<Element>().ok()?;
+            let eff = raw_svg_effective_attrs(draki_id, attrs, style);
+            sync_hydrated_attrs(&el, VNamespace::Html, &eff, |_| false);
+            if el.child_nodes().length() == 0 && !markup.is_empty() || el.inner_html() != *markup {
+                el.set_inner_html(markup);
+            }
+            let guards = attach_element_guards(&el, *handlers, weak_mount);
+            let resize_observer = if handlers.resize {
+                attach_resize_observer(&el, weak_mount)
+            } else {
+                None
+            };
+            Some(LiveDomNode {
+                node: existing_node,
+                ns: VNamespace::Html,
+                handler_flags: *handlers,
+                guards,
+                resize_observer,
+                children: Vec::new(),
+            })
+        }
+        VNode::Element(vel) => {
+            let el = existing_node.clone().dyn_into::<Element>().ok()?;
+            sync_hydrated_attrs(&el, vel.ns, &vel.attrs, |name| {
+                is_live_form_prop_attr(vel, name)
+            });
+
+            let mut live = LiveDomNode {
+                node: existing_node,
+                ns: vel.ns,
+                handler_flags: vel.handlers,
+                guards: Vec::new(),
+                resize_observer: None,
+                children: Vec::new(),
+            };
+
+            if let Some(raw_html) = &vel.raw_html {
+                if el.inner_html() != *raw_html {
+                    el.set_inner_html(raw_html);
+                }
+            } else if vel.tag != "textarea" && !vel.is_void {
+                hydrate_dom_children(document, &mut live, &vel.children, weak_mount);
+            }
+
+            if let Some(val) = &vel.input_value {
+                sync_input_value(&el, val);
+            }
+            if let Some(checked) = vel.input_checked {
+                sync_input_checked(&el, checked);
+            }
+
+            live.guards = attach_element_guards(&el, vel.handlers, weak_mount);
+            live.resize_observer = if vel.handlers.resize {
+                attach_resize_observer(&el, weak_mount)
+            } else {
+                None
+            };
+            Some(live)
+        }
+        VNode::Fragment(_) => None,
+    }
+}
+
+fn sync_hydrated_attrs<F>(
+    el: &Element,
+    ns: VNamespace,
+    target_attrs: &BTreeMap<String, String>,
+    skip_attr: F,
+) where
+    F: Fn(&str) -> bool,
+{
+    let existing_names = el.get_attribute_names();
+    for idx in 0..existing_names.length() {
+        let Some(name) = existing_names.get(idx).as_string() else {
+            continue;
+        };
+        if skip_attr(&name) {
+            continue;
+        }
+        if !target_attrs.contains_key(&name) {
+            let _ = el.remove_attribute(&name);
+        }
+    }
+    for (k, v) in target_attrs {
+        if skip_attr(k) {
+            continue;
+        }
+        if el.get_attribute(k).as_deref() != Some(v.as_str()) {
+            set_dom_attr(el, ns, k, v);
+        }
+    }
+}
+
 /// Creates a live DOM node and attaches its initial RAII event listeners.
 fn create_dom_node<A: WebApplication + 'static>(
     document: &Document,
@@ -355,6 +579,7 @@ fn create_dom_node<A: WebApplication + 'static>(
                 ns: VNamespace::Html,
                 handler_flags: VHandlerFlags::default(),
                 guards: Vec::new(),
+                resize_observer: None,
                 children: Vec::new(),
             })
         }
@@ -373,11 +598,17 @@ fn create_dom_node<A: WebApplication + 'static>(
             }
             el.set_inner_html(markup);
             let guards = attach_element_guards(&el, *handlers, weak_mount);
+            let resize_observer = if handlers.resize {
+                attach_resize_observer(&el, weak_mount)
+            } else {
+                None
+            };
             Some(LiveDomNode {
                 node: el.into(),
                 ns: VNamespace::Html,
                 handler_flags: *handlers,
                 guards,
+                resize_observer,
                 children: Vec::new(),
             })
         }
@@ -433,11 +664,17 @@ fn create_dom_element<A: WebApplication + 'static>(
     }
 
     let guards = attach_element_guards(&el, vel.handlers, weak_mount);
+    let resize_observer = if vel.handlers.resize {
+        attach_resize_observer(&el, weak_mount)
+    } else {
+        None
+    };
     Some(LiveDomNode {
         node: el.into(),
         ns: vel.ns,
         handler_flags: vel.handlers,
         guards,
+        resize_observer,
         children,
     })
 }
@@ -558,8 +795,16 @@ fn apply_dom_patches<A: WebApplication + 'static>(
                     && target.handler_flags != *handlers
                     && let Ok(el) = target.node.clone().dyn_into::<Element>()
                 {
+                    let prev_resize = target.handler_flags.resize;
                     target.guards.clear();
                     target.guards = attach_element_guards(&el, *handlers, weak_mount);
+                    if prev_resize != handlers.resize {
+                        target.resize_observer = if handlers.resize {
+                            attach_resize_observer(&el, weak_mount)
+                        } else {
+                            None
+                        };
+                    }
                     target.handler_flags = *handlers;
                 }
             }
@@ -809,7 +1054,8 @@ fn attach_element_guards<A: WebApplication + 'static>(
         });
     }
     if flags.scroll {
-        binder.on("scroll", |ev, ctrl, id| {
+        let mut last_scroll_offset: Option<i32> = None;
+        binder.on("scroll", move |ev, ctrl, id| {
             ev.current_target()
                 .and_then(|t| t.dyn_into::<HtmlElement>().ok())
                 .is_some_and(|el| {
@@ -823,11 +1069,132 @@ fn attach_element_guards<A: WebApplication + 'static>(
                     } else {
                         el.scroll_top() as f32
                     };
+                    let rounded = offset.round() as i32;
+                    if last_scroll_offset == Some(rounded) {
+                        return false;
+                    }
+                    last_scroll_offset = Some(rounded);
                     ctrl.scroll(id, offset)
                 })
         });
     }
     guards
+}
+
+fn attach_resize_observer<A: WebApplication + 'static>(
+    el: &Element,
+    weak_mount: &Weak<RefCell<BrowserMount<A>>>,
+) -> Option<ResizeObserverGuard> {
+    let window = web_sys::window()?;
+    let ctor = js_sys::Reflect::get(&window, &JsValue::from_str("ResizeObserver"))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+
+    let alive = Rc::new(Cell::new(true));
+    let last_dims: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
+
+    let cb_alive = Rc::clone(&alive);
+    let cb_dims = Rc::clone(&last_dims);
+    let cb_el = el.clone();
+    let cb_weak = Weak::clone(weak_mount);
+
+    let closure = Closure::wrap(Box::new(move |entries: js_sys::Array| {
+        if !cb_alive.get() {
+            return;
+        }
+        let Some((width, height)) = extract_resize_dimensions(&entries, &cb_el) else {
+            return;
+        };
+        dispatch_resize_if_changed(&cb_el, &cb_dims, &cb_weak, width, height);
+    }) as Box<dyn FnMut(js_sys::Array)>);
+
+    let args = js_sys::Array::of1(closure.as_ref());
+    let observer = js_sys::Reflect::construct(&ctor, &args).ok()?;
+    let observe_fn = js_sys::Reflect::get(&observer, &JsValue::from_str("observe"))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+    observe_fn.call1(&observer, el.as_ref()).ok()?;
+
+    let init_alive = Rc::clone(&alive);
+    let init_dims = Rc::clone(&last_dims);
+    let init_el = el.clone();
+    let init_weak = Weak::clone(weak_mount);
+    wasm_bindgen_futures::spawn_local(async move {
+        if !init_alive.get() {
+            return;
+        }
+        let cw = init_el.client_width();
+        let ch = init_el.client_height();
+        if cw > 0 && ch > 0 {
+            dispatch_resize_if_changed(&init_el, &init_dims, &init_weak, cw as f32, ch as f32);
+        }
+    });
+
+    Some(ResizeObserverGuard {
+        observer,
+        alive,
+        _closure: closure,
+    })
+}
+
+fn extract_resize_dimensions(entries: &js_sys::Array, el: &Element) -> Option<(f32, f32)> {
+    let len = entries.length();
+    if len > 0 {
+        let last = entries.get(len - 1);
+        if let Ok(rect) = js_sys::Reflect::get(&last, &JsValue::from_str("contentRect"))
+            && let (Ok(w_val), Ok(h_val)) = (
+                js_sys::Reflect::get(&rect, &JsValue::from_str("width")),
+                js_sys::Reflect::get(&rect, &JsValue::from_str("height")),
+            )
+            && let (Some(w), Some(h)) = (w_val.as_f64(), h_val.as_f64())
+        {
+            let (wf, hf) = (w as f32, h as f32);
+            if wf.is_finite() && hf.is_finite() {
+                return Some((wf, hf));
+            }
+        }
+    }
+    let cw = el.client_width();
+    let ch = el.client_height();
+    if cw > 0 || ch > 0 {
+        Some((cw as f32, ch as f32))
+    } else {
+        None
+    }
+}
+
+fn dispatch_resize_if_changed<A: WebApplication + 'static>(
+    el: &Element,
+    last_dims: &Cell<Option<(i32, i32)>>,
+    weak_mount: &Weak<RefCell<BrowserMount<A>>>,
+    width: f32,
+    height: f32,
+) {
+    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+        return;
+    }
+    let key = (width.round() as i32, height.round() as i32);
+    if last_dims.get() == Some(key) {
+        return;
+    }
+    let Some(id) = el.get_attribute("data-draki-id") else {
+        return;
+    };
+    let Some(m) = weak_mount.upgrade() else {
+        return;
+    };
+    let dispatched = {
+        let Ok(mut inner) = m.try_borrow_mut() else {
+            return;
+        };
+        last_dims.set(Some(key));
+        inner.controller.resize(&id, width, height)
+    };
+    if dispatched {
+        BrowserMount::sync_dom(&m, false);
+    }
 }
 
 /// Mounts a [`WebController`] into the browser DOM and registers history, theme, and shortcut listeners.

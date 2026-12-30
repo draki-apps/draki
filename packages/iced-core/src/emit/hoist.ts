@@ -1,4 +1,4 @@
-import type { IrExpr, IrNode } from "@draki/core";
+import type { IrExpr, IrNode, IrValue, LocalStateOp } from "@draki/core";
 import { exprUsesLoopIndex, exprUsesLoopItem, exprUsesOpVar } from "./expr.ts";
 
 export interface HoistedBinding {
@@ -58,6 +58,9 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
 
   function visitExpr(expr: IrExpr): void {
     switch (expr.kind) {
+      case "state":
+        if (expr.key_expr) visitExpr(expr.key_expr);
+        break;
       case "method_call":
       case "op_call":
         for (const a of expr.args) visitExpr(a);
@@ -74,57 +77,91 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     }
   }
 
+  function visitLocalOp(op: LocalStateOp): void {
+    if ("key_expr" in op && op.key_expr) visitExpr(op.key_expr);
+    if (op.op === "push_from" && op.source_key_expr) visitExpr(op.source_key_expr);
+    if (op.op === "set_expr") visitExpr(op.expr);
+    if (op.op === "remove_at" && op.index_expr) visitExpr(op.index_expr);
+    if (op.op === "set_struct_field") visitExpr(op.value);
+    if (op.op === "push_struct") {
+      for (const v of Object.values(op.fields)) visitExpr(v);
+    }
+    if (op.op === "update_struct_at") {
+      visitExpr(op.index);
+      for (const v of Object.values(op.fields)) visitExpr(v);
+    }
+    if (op.op === "toggle_struct_at") visitExpr(op.index);
+    if (op.op === "clipboard_write" && op.value.kind === "state" && op.value.key_expr) {
+      visitExpr(op.value.key_expr);
+    }
+    if (op.op === "plugin_effect") {
+      for (const a of op.args) {
+        if (a.kind === "state" && a.key_expr) visitExpr(a.key_expr);
+      }
+    }
+  }
+
+  function visitValue(val: IrValue): void {
+    if (val.kind === "expr") {
+      visitExpr(val.expr);
+    } else if (val.kind === "state") {
+      if (val.key_expr) visitExpr(val.key_expr);
+    } else if (val.kind === "local_setter") {
+      if (val.key_expr) visitExpr(val.key_expr);
+    } else if (val.kind === "node") {
+      visitNode(val.node);
+    } else if (val.kind === "local_action") {
+      for (const op of val.ops) visitLocalOp(op);
+    } else if (val.kind === "contract_action") {
+      if (val.args) {
+        for (const a of val.args) visitExpr(a);
+      }
+    } else if (val.kind === "combined_action") {
+      for (const act of val.actions) {
+        if (act.kind === "contract_action" && act.args) {
+          for (const a of act.args) visitExpr(a);
+        } else if (act.kind === "local_action") {
+          for (const op of act.ops) visitLocalOp(op);
+        }
+      }
+    } else if (val.kind === "chart_spec") {
+      if (val.data_expr) visitExpr(val.data_expr);
+      if (val.labels_expr) visitExpr(val.labels_expr);
+      for (const s of val.series) {
+        if (s.values_expr) visitExpr(s.values_expr);
+        if (s.x_values_expr) visitExpr(s.x_values_expr);
+        if (s.size_values_expr) visitExpr(s.size_values_expr);
+      }
+    } else if (val.kind === "table_spec") {
+      for (const col of val.columns) {
+        if (col.header_node) visitNode(col.header_node);
+        if (col.cell) visitNode(col.cell);
+        if (col.static_cells) {
+          for (const c of col.static_cells) visitNode(c);
+        }
+      }
+    } else if (val.kind === "pane_grid_spec") {
+      for (const pane of val.panes) visitNode(pane.body);
+    }
+  }
+
   function visitNode(n: IrNode): void {
     for (const val of Object.values(n.props)) {
-      if (val.kind === "expr") {
-        visitExpr(val.expr);
-      } else if (val.kind === "node") {
-        visitNode(val.node);
-      } else if (val.kind === "local_action") {
-        for (const op of val.ops) {
-          if (op.op === "set_expr") visitExpr(op.expr);
-        }
-      } else if (val.kind === "contract_action") {
-        if (val.args) {
-          for (const a of val.args) visitExpr(a);
-        }
-      } else if (val.kind === "combined_action") {
-        for (const act of val.actions) {
-          if (act.kind === "contract_action" && act.args) {
-            for (const a of act.args) visitExpr(a);
-          } else if (act.kind === "local_action") {
-            for (const op of act.ops) {
-              if (op.op === "set_expr") visitExpr(op.expr);
-            }
-          }
-        }
-      } else if (val.kind === "chart_spec") {
-        if (val.data_expr) visitExpr(val.data_expr);
-        if (val.labels_expr) visitExpr(val.labels_expr);
-        for (const s of val.series) {
-          if (s.values_expr) visitExpr(s.values_expr);
-          if (s.x_values_expr) visitExpr(s.x_values_expr);
-          if (s.size_values_expr) visitExpr(s.size_values_expr);
-        }
-      } else if (val.kind === "table_spec") {
-        for (const col of val.columns) {
-          if (col.header_node) visitNode(col.header_node);
-          if (col.cell) visitNode(col.cell);
-          if (col.static_cells) {
-            for (const c of col.static_cells) visitNode(c);
-          }
-        }
-      } else if (val.kind === "pane_grid_spec") {
-        for (const pane of val.panes) visitNode(pane.body);
-      }
+      visitValue(val);
     }
     if (n.data_styles) {
       for (const rule of n.data_styles) {
-        if (rule.cond.kind === "expr") visitExpr(rule.cond.expr);
+        visitValue(rule.cond);
+      }
+    }
+    if (n.dynamic_styles) {
+      for (const val of Object.values(n.dynamic_styles)) {
+        visitValue(val);
       }
     }
     for (const child of n.children) {
       if (child.kind === "expr") visitExpr(child.expr);
+      else if (child.kind === "state" && child.key_expr) visitExpr(child.key_expr);
       else if (child.kind === "node") visitNode(child.node);
     }
   }

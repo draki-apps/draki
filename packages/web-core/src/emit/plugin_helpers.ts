@@ -18,7 +18,12 @@ import {
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import {
+  emitIrExpr,
+  emitKeyStringExpr,
+  lookupScopedStateDecl,
+  statePathExpr,
+} from "./expr.ts";
 import {
   emitAsStrExpr,
   emitBoolExpr,
@@ -29,9 +34,7 @@ import {
   assertIdent,
   escapeRustString,
   formatFloat,
-  lookupScopedStateDecl,
   loopItemExpr,
-  statePathExpr,
 } from "./primitives.ts";
 import { emitSingleOrColNode } from "./widgets_basic.ts";
 
@@ -42,7 +45,7 @@ function emitWebStringList(val: IrValue | undefined, ctx: EmitViewContext): stri
     return `vec![${items}]`;
   }
   if (val.kind === "state") {
-    return `${statePathExpr(val.path, ctx, val.source, val.index_var)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
+    return `${statePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
   }
   if (val.kind === "loop_item") {
     return `${loopItemExpr(val.var_name, val.path)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
@@ -62,9 +65,12 @@ function emitWebItemsSlice(val: IrValue, ctx: EmitViewContext): string {
     return `&[${items}]`;
   }
   if (val.kind === "state") {
-    const code = statePathExpr(val.path, ctx, val.source, val.index_var);
-    const scoped = lookupScopedStateDecl(val.path, ctx, val.source, val.index_var);
-    if (scoped?.kind === "string_list" && scoped.initial.length === 0) {
+    const code = statePathExpr(val.path, ctx, val.source, val.index_var, val.key_expr);
+    const scoped = lookupScopedStateDecl(val.path, ctx, val.source, val.index_var, val.key_expr);
+    if (
+      (scoped?.kind === "string_list" || scoped?.kind === "struct_list") &&
+      scoped.initial.length === 0
+    ) {
       return code;
     }
     return `&${code}`;
@@ -177,6 +183,18 @@ export function createWebEmitHelpers(
       if (isUnitActionValue(val)) {
         const msgExpr = emitAppMessageExpr(val, tag, propName, ctx);
         return `{ let __draki_msg = ${msgExpr}; move |_: ${eventType}| __draki_msg.clone() }`;
+      }
+      if (val.kind === "local_setter" && val.key_expr) {
+        const keyInit = emitKeyStringExpr(val.key_expr, ctx);
+        const msgExpr = emitPayloadAppMessageExpr(
+          val,
+          tag,
+          propName,
+          ctx,
+          payloadExpr,
+          "__draki_key.clone()",
+        );
+        return `{ let __draki_key: String = ${keyInit}; move |${eventParam}: ${eventType}| ${msgExpr} }`;
       }
       const msgExpr = emitPayloadAppMessageExpr(val, tag, propName, ctx, payloadExpr);
       return `move |${eventParam}: ${eventType}| ${msgExpr}`;

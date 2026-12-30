@@ -7,6 +7,12 @@ import {
 } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
 import {
+  emitDynamicFixedLength,
+  emitDynamicPixels,
+  emitTextDynamicStyleInfo,
+  wrapWithPreludeLets,
+} from "./dynamic_style.ts";
+import {
   emitPayloadMessageClosure,
   emitTextChildren,
   emitUnitMessageExpr,
@@ -190,8 +196,10 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     ? `iced::widget::rich_text(vec![${spans.join(", ")}])`
     : `iced::widget::rich_text::<(), _, _, _>(vec![${spans.join(", ")}])`;
 
+  const dyn = node.dynamic_styles;
   const size = readNumber(node.props, "size", "RichText");
-  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+  if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
 
   const lineHeight = readNumber(node.props, "line_height", "RichText");
   if (lineHeight !== undefined) expr += `.line_height(${formatFloat(lineHeight)})`;
@@ -208,8 +216,32 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     : undefined;
   const darkColor =
     rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
+  const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style");
+  const preludeLets: string[] = [];
 
-  if (darkColor) {
+  if (!darkColor && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
+    const colorOptExpr = color
+      ? `${dynText.colorExpr}.or(Some(${emitColor(color)}))`
+      : dynText.colorExpr;
+    expr += `.color_maybe(${colorOptExpr})`;
+  } else if (dynText.hasAny) {
+    preludeLets.push(...dynText.lets);
+    const needsTheme = Boolean(darkColor) || dynText.hasOpacity;
+    const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
+    const lines: string[] = [];
+    if (darkColor) {
+      const lightOpt = color ? `Some(${emitColor(color)})` : "None";
+      lines.push(
+        `let mut style = iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } };`,
+      );
+    } else if (color) {
+      lines.push(`let mut style = iced::widget::text::Style { color: Some(${emitColor(color)}) };`);
+    } else {
+      lines.push("let mut style = iced::widget::text::Style::default();");
+    }
+    lines.push(...dynText.stmts, "style");
+    expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+  } else if (darkColor) {
     const lightOpt = color ? `Some(${emitColor(color)})` : "None";
     expr += `.style(|theme: &iced::Theme| iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } })`;
   } else if (color) {
@@ -217,10 +249,12 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
   }
 
   const width = readLength(node.props, "width", "RichText");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
 
   const height = readLength(node.props, "height", "RichText");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
 
   const alignX = readString(node.props, "align_x", "RichText");
   if (alignX) expr += `.align_x(${emitTextAlign(alignX, "RichText")})`;
@@ -234,7 +268,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     expr += `.on_link_click(move |__draki_link_idx: usize| match __draki_link_idx { ${arms}, _ => ${noop} })`;
   }
 
-  return expr;
+  return wrapWithPreludeLets(expr, preludeLets);
 }
 
 /**
@@ -248,8 +282,10 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
   if (readBool(node.props, "strikethrough", "Text") === true) spanExpr += ".strikethrough(true)";
 
   let expr = `iced::widget::rich_text::<(), _, _, _>(vec![${spanExpr}])`;
+  const dyn = node.dynamic_styles;
   const size = readNumber(node.props, "size", "Text");
-  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+  if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
   const lineHeight = readNumber(node.props, "line_height", "Text");
   if (lineHeight !== undefined) expr += `.line_height(${formatFloat(lineHeight)})`;
   const wrapping = readString(node.props, "wrapping", "Text");
@@ -261,7 +297,32 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
   const rawDarkColor = node.dark?.props ? readColor(node.dark.props, "color", "Text") : undefined;
   const darkColor =
     rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
-  if (darkColor) {
+  const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style");
+  const preludeLets: string[] = [];
+
+  if (!darkColor && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
+    const colorOptExpr = color
+      ? `${dynText.colorExpr}.or(Some(${emitColor(color)}))`
+      : dynText.colorExpr;
+    expr += `.color_maybe(${colorOptExpr})`;
+  } else if (dynText.hasAny) {
+    preludeLets.push(...dynText.lets);
+    const needsTheme = Boolean(darkColor) || dynText.hasOpacity;
+    const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
+    const lines: string[] = [];
+    if (darkColor) {
+      const lightOpt = color ? `Some(${emitColor(color)})` : "None";
+      lines.push(
+        `let mut style = iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } };`,
+      );
+    } else if (color) {
+      lines.push(`let mut style = iced::widget::text::Style { color: Some(${emitColor(color)}) };`);
+    } else {
+      lines.push("let mut style = iced::widget::text::Style::default();");
+    }
+    lines.push(...dynText.stmts, "style");
+    expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+  } else if (darkColor) {
     const lightOpt = color ? `Some(${emitColor(color)})` : "None";
     expr += `.style(|theme: &iced::Theme| iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } })`;
   } else if (color) {
@@ -269,13 +330,15 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
   }
 
   const width = readLength(node.props, "width", "Text");
-  if (width) expr += `.width(${emitLength(width)})`;
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
   const height = readLength(node.props, "height", "Text");
-  if (height) expr += `.height(${emitLength(height)})`;
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
   const alignX = readString(node.props, "align_x", "Text");
   if (alignX) expr += `.align_x(${emitHorizontalAlign(alignX, "Text")})`;
   const alignY = readString(node.props, "align_y", "Text");
   if (alignY) expr += `.align_y(${emitVerticalAlign(alignY, "Text")})`;
 
-  return expr;
+  return wrapWithPreludeLets(expr, preludeLets);
 }

@@ -87,17 +87,35 @@ impl<M> RenderedTree<M> {
     }
 }
 
-struct RenderCtx<M> {
+/// Internal metadata linking rendered combobox DOM elements back to their logical combobox root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ComboboxBinding {
+    pub root_draki_id: String,
+    pub logical_key: String,
+    pub disabled: bool,
+    pub role: ComboboxElementRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ComboboxElementRole {
+    Root,
+    Input,
+    Option(String),
+}
+
+struct RenderCtx<'a, M> {
     next_id: usize,
     #[cfg(feature = "chart")]
     theme: ThemeMode,
     css_rules: Vec<String>,
     elements: Vec<RenderedElement>,
     handlers: BTreeMap<String, WebHandlers<M>>,
+    combobox_queries: Option<&'a BTreeMap<String, String>>,
+    combobox_bindings: BTreeMap<String, ComboboxBinding>,
 }
 
-impl<M> RenderCtx<M> {
-    fn new(theme: ThemeMode) -> Self {
+impl<'a, M> RenderCtx<'a, M> {
+    fn new(theme: ThemeMode, combobox_queries: Option<&'a BTreeMap<String, String>>) -> Self {
         #[cfg(not(feature = "chart"))]
         let _ = theme;
         Self {
@@ -107,6 +125,8 @@ impl<M> RenderCtx<M> {
             css_rules: Vec::new(),
             elements: Vec::new(),
             handlers: BTreeMap::new(),
+            combobox_queries,
+            combobox_bindings: BTreeMap::new(),
         }
     }
 
@@ -197,10 +217,24 @@ pub fn render_tree_with_theme<M: Clone>(
 pub fn render_tree_full<M: Clone>(
     node: &WebNode<M>,
     theme: ThemeMode,
+    #[cfg(feature = "motion")] motion: Option<&mut crate::motion::WebMotionManager>,
+    lottie: Option<&mut WebLottieManager>,
+) -> RenderedTree<M> {
+    #[cfg(feature = "motion")]
+    let (tree, _) = render_tree_for_controller(node, theme, motion, lottie, None);
+    #[cfg(not(feature = "motion"))]
+    let (tree, _) = render_tree_for_controller(node, theme, lottie, None);
+    tree
+}
+
+pub(crate) fn render_tree_for_controller<M: Clone>(
+    node: &WebNode<M>,
+    theme: ThemeMode,
     #[cfg(feature = "motion")] mut motion: Option<&mut crate::motion::WebMotionManager>,
     mut lottie: Option<&mut WebLottieManager>,
-) -> RenderedTree<M> {
-    let mut ctx = RenderCtx::new(theme);
+    combobox_queries: Option<&BTreeMap<String, String>>,
+) -> (RenderedTree<M>, BTreeMap<String, ComboboxBinding>) {
+    let mut ctx = RenderCtx::new(theme, combobox_queries);
     #[cfg(feature = "motion")]
     if let Some(mgr) = motion.as_deref_mut() {
         mgr.begin_render();
@@ -232,13 +266,16 @@ pub fn render_tree_full<M: Clone>(
     let vdom = root_vnode.into_iter().collect::<Vec<_>>();
     let html = serialize_vnodes_to_html(&vdom);
 
-    RenderedTree {
-        html,
-        scoped_css: ctx.css_rules.join("\n"),
-        elements: ctx.elements,
-        handlers: ctx.handlers,
-        vdom,
-    }
+    (
+        RenderedTree {
+            html,
+            scoped_css: ctx.css_rules.join("\n"),
+            elements: ctx.elements,
+            handlers: ctx.handlers,
+            vdom,
+        },
+        ctx.combobox_bindings,
+    )
 }
 
 /// Wraps a rendered tree in a complete HTML5 document with base reset and theme variables.
@@ -279,7 +316,7 @@ pub fn render_document_html<M>(
 
 fn build_vnode<M: Clone>(
     node: &WebNode<M>,
-    ctx: &mut RenderCtx<M>,
+    ctx: &mut RenderCtx<'_, M>,
     #[cfg(feature = "motion")] mut motion: Option<&mut crate::motion::WebMotionManager>,
     mut lottie: Option<&mut WebLottieManager>,
     extra_style: Option<&WebStyle>,
@@ -566,6 +603,123 @@ fn build_vnode<M: Clone>(
             el.input_value = Some(selected.clone().unwrap_or_default());
             Some(VNode::Element(el))
         }
+        WebNodeKind::ComboBox {
+            options,
+            selected,
+            placeholder,
+            disabled,
+        } => Some(build_combobox_vnode(
+            &meta,
+            options,
+            selected.as_deref(),
+            placeholder,
+            *disabled,
+            ctx,
+        )),
+        WebNodeKind::Tooltip {
+            trigger,
+            content,
+            position,
+            delay_ms,
+        } => {
+            let pos = crate::node::normalize_tooltip_position(position);
+            let delay_str = delay_ms.to_string();
+            let extra = [
+                ("data-widget", "tooltip"),
+                ("data-tooltip-position", pos),
+                ("data-tooltip-delay-ms", delay_str.as_str()),
+            ];
+            let mut wrapper_style = WebStyle::new()
+                .position("relative")
+                .display("inline-flex");
+            wrapper_style.merge_from(&merged_style);
+            let wrapper_meta = NodeBuildMeta {
+                style: &wrapper_style,
+                ..meta
+            };
+            ctx.push_element(&draki_id, "div", node, &extra, String::new());
+
+            let mut wrapper_children = Vec::with_capacity(2);
+            #[cfg(feature = "motion")]
+            let built_trigger = build_vnode(
+                trigger,
+                ctx,
+                motion.as_deref_mut(),
+                lottie.as_deref_mut(),
+                None,
+                None,
+            );
+            #[cfg(not(feature = "motion"))]
+            let built_trigger = build_vnode(trigger, ctx, lottie.as_deref_mut(), None, None);
+            if let Some(t) = built_trigger {
+                wrapper_children.push(t);
+            }
+
+            let popover_draki_id = format!("{draki_id}__tooltip_content");
+            let pos_css = match pos {
+                "bottom" => "top: calc(100% + 6px); left: 50%; transform: translateX(-50%);",
+                "left" => "right: calc(100% + 6px); top: 50%; transform: translateY(-50%);",
+                "right" => "left: calc(100% + 6px); top: 50%; transform: translateY(-50%);",
+                _ => "bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);",
+            };
+            let popover_style = format!(
+                "position: absolute; z-index: 9999; {pos_css} pointer-events: none; opacity: 0; visibility: hidden; width: max-content; max-width: 320px; transition: opacity 120ms ease {delay_ms}ms, visibility 0s linear {delay_ms}ms"
+            );
+            let mut popover_meta_attrs = BTreeMap::new();
+            popover_meta_attrs.insert("role".to_string(), "tooltip".to_string());
+            popover_meta_attrs.insert("data-draki-tooltip-content".to_string(), "true".to_string());
+            popover_meta_attrs.insert("data-tooltip-position".to_string(), pos.to_string());
+            ctx.elements.push(RenderedElement {
+                draki_id: popover_draki_id.clone(),
+                tag: "div".to_string(),
+                id: None,
+                test_id: None,
+                classes: Vec::new(),
+                attrs: popover_meta_attrs.clone(),
+                text_content: String::new(),
+            });
+
+            #[cfg(feature = "motion")]
+            let built_content = build_vnode(
+                content,
+                ctx,
+                motion.as_deref_mut(),
+                lottie.as_deref_mut(),
+                None,
+                None,
+            );
+            #[cfg(not(feature = "motion"))]
+            let built_content = build_vnode(content, ctx, lottie.as_deref_mut(), None, None);
+
+            let mut popover_attrs = popover_meta_attrs;
+            popover_attrs.insert("data-draki-id".to_string(), popover_draki_id.clone());
+            popover_attrs.insert("style".to_string(), popover_style);
+
+            wrapper_children.push(VNode::Element(VElement {
+                tag: "div".to_string(),
+                ns: VNamespace::Html,
+                draki_id: Some(popover_draki_id),
+                key: Some("tooltip-content".to_string()),
+                attrs: popover_attrs,
+                input_value: None,
+                input_checked: None,
+                is_void: false,
+                raw_html: None,
+                handlers: VHandlerFlags::default(),
+                children: built_content.into_iter().collect(),
+            }));
+
+            ctx.css_rules.push(format!(
+                "[data-draki-id=\"{draki_id}\"]:hover > [data-draki-tooltip-content=\"true\"], [data-draki-id=\"{draki_id}\"]:focus-within > [data-draki-tooltip-content=\"true\"] {{ opacity: 1; visibility: visible; }}"
+            ));
+
+            Some(VNode::Element(build_html_element(
+                "div",
+                &wrapper_meta,
+                &extra,
+                wrapper_children,
+            )))
+        }
         WebNodeKind::Radio {
             name,
             value,
@@ -766,12 +920,262 @@ struct NodeBuildMeta<'a, M> {
     handlers: VHandlerFlags,
 }
 
+fn build_combobox_vnode<M>(
+    meta: &NodeBuildMeta<'_, M>,
+    options: &[String],
+    selected: Option<&str>,
+    placeholder: &str,
+    disabled: bool,
+    ctx: &mut RenderCtx<'_, M>,
+) -> VNode {
+    let logical_key = meta
+        .node
+        .id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| meta.node.test_id.as_deref().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            meta.node
+                .attrs
+                .get("data-testid")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(meta.draki_id)
+        .to_string();
+
+    let effective_disabled = disabled
+        || meta.node.attrs.contains_key("disabled")
+        || meta
+            .node
+            .attrs
+            .get("aria-disabled")
+            .map(String::as_str)
+            == Some("true");
+
+    let active_query = ctx
+        .combobox_queries
+        .and_then(|map| map.get(&logical_key))
+        .map(String::as_str);
+    let input_val = active_query.unwrap_or_else(|| selected.unwrap_or(""));
+    let filter_query = active_query.unwrap_or("");
+    let show_all = filter_query.is_empty() || selected == Some(filter_query);
+    let filter_lower = if show_all {
+        String::new()
+    } else {
+        filter_query.to_lowercase()
+    };
+    let filtered_options: Vec<&String> = if show_all {
+        options.iter().collect()
+    } else {
+        options
+            .iter()
+            .filter(|opt| opt.to_lowercase().contains(&filter_lower))
+            .collect()
+    };
+
+    let input_draki_id = format!("{}__cb_input", meta.draki_id);
+    let listbox_id = format!("{}__cb_listbox", meta.draki_id);
+    let expanded = if !effective_disabled && !filtered_options.is_empty() {
+        "true"
+    } else {
+        "false"
+    };
+
+    ctx.combobox_bindings.insert(
+        meta.draki_id.to_string(),
+        ComboboxBinding {
+            root_draki_id: meta.draki_id.to_string(),
+            logical_key: logical_key.clone(),
+            disabled: effective_disabled,
+            role: ComboboxElementRole::Root,
+        },
+    );
+    ctx.combobox_bindings.insert(
+        input_draki_id.clone(),
+        ComboboxBinding {
+            root_draki_id: meta.draki_id.to_string(),
+            logical_key: logical_key.clone(),
+            disabled: effective_disabled,
+            role: ComboboxElementRole::Input,
+        },
+    );
+
+    let mut root_extra = vec![
+        ("data-widget", "combobox"),
+        ("role", "combobox"),
+        ("aria-haspopup", "listbox"),
+        ("aria-expanded", expanded),
+        ("aria-controls", listbox_id.as_str()),
+    ];
+    if effective_disabled {
+        root_extra.push(("aria-disabled", "true"));
+    }
+
+    let mut root_style = WebStyle::new()
+        .display("flex")
+        .flex_direction("column")
+        .gap(4.0);
+    root_style.merge_from(meta.style);
+
+    ctx.push_element(meta.draki_id, "div", meta.node, &root_extra, String::new());
+
+    let mut input_meta_attrs = BTreeMap::new();
+    input_meta_attrs.insert("type".to_string(), "text".to_string());
+    input_meta_attrs.insert("data-combobox-input".to_string(), "true".to_string());
+    input_meta_attrs.insert("role".to_string(), "searchbox".to_string());
+    input_meta_attrs.insert("placeholder".to_string(), placeholder.to_string());
+    input_meta_attrs.insert("value".to_string(), input_val.to_string());
+    input_meta_attrs.insert("aria-autocomplete".to_string(), "list".to_string());
+    input_meta_attrs.insert("aria-controls".to_string(), listbox_id.clone());
+    if effective_disabled {
+        input_meta_attrs.insert("disabled".to_string(), "true".to_string());
+        input_meta_attrs.insert("aria-disabled".to_string(), "true".to_string());
+    }
+    ctx.elements.push(RenderedElement {
+        draki_id: input_draki_id.clone(),
+        tag: "input".to_string(),
+        id: None,
+        test_id: None,
+        classes: Vec::new(),
+        attrs: input_meta_attrs.clone(),
+        text_content: input_val.to_string(),
+    });
+
+    let mut input_attrs = input_meta_attrs;
+    input_attrs.insert("data-draki-id".to_string(), input_draki_id.clone());
+    let input_vnode = VNode::Element(VElement {
+        tag: "input".to_string(),
+        ns: VNamespace::Html,
+        draki_id: Some(input_draki_id),
+        key: Some(format!("cb-input:{logical_key}")),
+        attrs: input_attrs,
+        input_value: Some(input_val.to_string()),
+        input_checked: None,
+        is_void: true,
+        raw_html: None,
+        handlers: VHandlerFlags {
+            input: !effective_disabled,
+            submit: !effective_disabled && meta.handlers.submit,
+            key_down: !effective_disabled && meta.handlers.key_down,
+            ..VHandlerFlags::default()
+        },
+        children: Vec::new(),
+    });
+
+    let mut listbox_meta_attrs = BTreeMap::new();
+    listbox_meta_attrs.insert("role".to_string(), "listbox".to_string());
+    listbox_meta_attrs.insert("data-combobox-listbox".to_string(), "true".to_string());
+    ctx.elements.push(RenderedElement {
+        draki_id: listbox_id.clone(),
+        tag: "div".to_string(),
+        id: Some(listbox_id.clone()),
+        test_id: None,
+        classes: Vec::new(),
+        attrs: listbox_meta_attrs.clone(),
+        text_content: String::new(),
+    });
+
+    let mut option_vnodes = Vec::with_capacity(filtered_options.len());
+    for (idx, opt) in filtered_options.iter().enumerate() {
+        let opt_draki_id = format!("{}__cb_opt_{idx}", meta.draki_id);
+        let is_selected = selected == Some(opt.as_str());
+        ctx.combobox_bindings.insert(
+            opt_draki_id.clone(),
+            ComboboxBinding {
+                root_draki_id: meta.draki_id.to_string(),
+                logical_key: logical_key.clone(),
+                disabled: effective_disabled,
+                role: ComboboxElementRole::Option((*opt).clone()),
+            },
+        );
+
+        let mut opt_meta_attrs = BTreeMap::new();
+        opt_meta_attrs.insert("type".to_string(), "button".to_string());
+        opt_meta_attrs.insert("role".to_string(), "option".to_string());
+        opt_meta_attrs.insert("data-combobox-option".to_string(), (*opt).clone());
+        opt_meta_attrs.insert(
+            "aria-selected".to_string(),
+            if is_selected { "true" } else { "false" }.to_string(),
+        );
+        if effective_disabled {
+            opt_meta_attrs.insert("disabled".to_string(), "true".to_string());
+            opt_meta_attrs.insert("aria-disabled".to_string(), "true".to_string());
+        }
+        ctx.elements.push(RenderedElement {
+            draki_id: opt_draki_id.clone(),
+            tag: "button".to_string(),
+            id: None,
+            test_id: None,
+            classes: Vec::new(),
+            attrs: opt_meta_attrs.clone(),
+            text_content: (*opt).clone(),
+        });
+
+        let mut opt_attrs = opt_meta_attrs;
+        opt_attrs.insert("data-draki-id".to_string(), opt_draki_id.clone());
+        option_vnodes.push(VNode::Element(VElement {
+            tag: "button".to_string(),
+            ns: VNamespace::Html,
+            draki_id: Some(opt_draki_id),
+            key: Some(format!("cb-opt:{opt}")),
+            attrs: opt_attrs,
+            input_value: None,
+            input_checked: None,
+            is_void: false,
+            raw_html: None,
+            handlers: VHandlerFlags {
+                click: !effective_disabled,
+                ..VHandlerFlags::default()
+            },
+            children: vec![VNode::Text((*opt).clone())],
+        }));
+    }
+
+    let mut listbox_attrs = listbox_meta_attrs;
+    listbox_attrs.insert("data-draki-id".to_string(), listbox_id.clone());
+    listbox_attrs.insert("id".to_string(), listbox_id.clone());
+    let listbox_vnode = VNode::Element(VElement {
+        tag: "div".to_string(),
+        ns: VNamespace::Html,
+        draki_id: Some(listbox_id.clone()),
+        key: Some(format!("cb-listbox:{logical_key}")),
+        attrs: listbox_attrs,
+        input_value: None,
+        input_checked: None,
+        is_void: false,
+        raw_html: None,
+        handlers: VHandlerFlags::default(),
+        children: option_vnodes,
+    });
+
+    let root_meta = NodeBuildMeta {
+        draki_id: meta.draki_id,
+        key: meta.key.clone(),
+        node: meta.node,
+        style: &root_style,
+        handlers: VHandlerFlags {
+            input: false,
+            select: false,
+            submit: false,
+            key_down: false,
+            ..meta.handlers
+        },
+    };
+    VNode::Element(build_html_element(
+        "div",
+        &root_meta,
+        &root_extra,
+        vec![input_vnode, listbox_vnode],
+    ))
+}
+
 fn build_qr_code_vnode<M>(
     meta: &NodeBuildMeta<'_, M>,
     payload: &str,
     cell_size: Option<f32>,
     total_size: Option<f32>,
-    ctx: &mut RenderCtx<M>,
+    ctx: &mut RenderCtx<'_, M>,
 ) -> VNode {
     let mut extra = Vec::new();
     if !meta.node.attrs.contains_key("data-widget") {
@@ -886,7 +1290,7 @@ fn build_lottie_vnode<M>(
     meta: &NodeBuildMeta<'_, M>,
     spec: &crate::lottie::WebLottieSpec,
     frame_idx: usize,
-    ctx: &mut RenderCtx<M>,
+    ctx: &mut RenderCtx<'_, M>,
 ) -> VNode {
     let frame_str = frame_idx.to_string();
     let mut extra = vec![("data-lottie-frame", frame_str.as_str())];

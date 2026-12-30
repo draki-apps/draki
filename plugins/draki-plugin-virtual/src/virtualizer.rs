@@ -184,6 +184,22 @@ impl Virtualizer {
         self.clamp_scroll_offset();
     }
 
+    /// Seeds a batch of initial measured item sizes without triggering intermediate O(N) layout
+    /// recomputations or scroll-offset adjustments.
+    pub(crate) fn seed_measured_sizes(&mut self, sizes: impl IntoIterator<Item = (usize, f32)>) {
+        let count = self.options.count;
+        let mut min_dirty: Option<usize> = None;
+        for (index, size) in sizes {
+            if index < count && size.is_finite() && size > 0.0 {
+                self.measured_sizes.insert(index, size);
+                min_dirty = Some(min_dirty.map_or(index, |cur| cur.min(index)));
+            }
+        }
+        if let Some(idx) = min_dirty {
+            self.dirty_from = self.dirty_from.min(idx);
+        }
+    }
+
     /// Returns the total scrollable size of all virtual items plus start/end padding.
     pub fn get_total_size(&mut self) -> f32 {
         let count = self.options.count;

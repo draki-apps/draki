@@ -182,6 +182,7 @@ export function emitGpuiButton(
       node.props.border_color ||
       node.dark?.props ||
       (node.data_styles && node.data_styles.length > 0) ||
+      (node.dynamic_styles && Object.keys(node.dynamic_styles).length > 0) ||
       variant === "glass" ||
       variant === "subtle",
   );

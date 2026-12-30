@@ -32,6 +32,7 @@ import {
   createViewHoistPool,
   emitGpuiNode,
   emitImagePoolConstants,
+  emitLottiePoolConstants,
   emitOwnedTextChildren,
   emitSvgPoolConstants,
 } from "./emit.ts";
@@ -47,6 +48,7 @@ import {
   emitGpuiMotionTrackConstants,
 } from "./motion_emit.ts";
 import { emitGpuiUnitShortcutChecks } from "./shortcuts_emit.ts";
+import { emitDynamicHexColorHelper } from "./style_emit.ts";
 
 function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/");
@@ -382,8 +384,10 @@ interface Collector {
   viewFns: string[];
   svgPool: Map<string, string>;
   imagePool: Map<string, string>;
+  lottiePool: Map<string, string>;
   motionCurves: Map<string, string>;
   motionTracks: Map<string, string>;
+  dynamicColorUsed: { value: boolean };
 }
 
 function emitUnit(
@@ -429,8 +433,14 @@ function emitUnit(
         : undefined;
 
   const hoistPool = createViewHoistPool(ir.root);
+  const uiStateModPath = combinedFields
+    ? combinedFields.uiModName
+    : isAutoState
+      ? moduleName
+      : undefined;
   const viewCtx = {
     ...(combinedFields ? combinedFields.ctxFields : {}),
+    ...(uiStateModPath ? { uiStateModPath } : {}),
     mode: {
       kind: modeKind,
       pages,
@@ -440,8 +450,10 @@ function emitUnit(
     },
     svgPool: col.svgPool,
     imagePool: col.imagePool,
+    lottiePool: col.lottiePool,
     motionCurves: col.motionCurves,
     motionTracks: col.motionTracks,
+    dynamicColorUsed: col.dynamicColorUsed,
     hoistPool,
     autoMessages,
     idCounter: new ViewIdCounter(moduleName),
@@ -1298,8 +1310,10 @@ export function generateGpuiAppRs(
     viewFns: [],
     svgPool: new Map<string, string>(),
     imagePool: new Map<string, string>(),
+    lottiePool: new Map<string, string>(),
     motionCurves: new Map<string, string>(),
     motionTracks: new Map<string, string>(),
+    dynamicColorUsed: { value: false },
   };
 
   // 1. Parallel slots
@@ -2140,8 +2154,10 @@ export function generateGpuiAppRs(
 
   const svgConsts = emitSvgPoolConstants(col.svgPool);
   const imageConsts = emitImagePoolConstants(col.imagePool);
+  const lottieConsts = emitLottiePoolConstants(col.lottiePool);
   const motionConsts = emitGpuiMotionCurveConstants(col.motionCurves);
   const motionTrackConsts = emitGpuiMotionTrackConstants(col.motionTracks);
+  const hexColorHelperLines = col.dynamicColorUsed.value ? emitDynamicHexColorHelper() : [];
   const allIrRoots = [
     ...tree.layouts.map((l) => l.ir.root),
     ...tree.pages.map((p) => p.ir.root),
@@ -2232,10 +2248,14 @@ export function generateGpuiAppRs(
     ...(svgConsts.length > 0 ? [""] : []),
     ...imageConsts,
     ...(imageConsts.length > 0 ? [""] : []),
+    ...lottieConsts,
+    ...(lottieConsts.length > 0 ? [""] : []),
     ...motionConsts,
     ...(motionConsts.length > 0 ? [""] : []),
     ...motionTrackConsts,
     ...(motionTrackConsts.length > 0 ? [""] : []),
+    ...hexColorHelperLines,
+    ...(hexColorHelperLines.length > 0 ? [""] : []),
     ...emitGpuiEffectRuntime(),
     "",
     ...col.modDecls,
