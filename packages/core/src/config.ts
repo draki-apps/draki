@@ -2,9 +2,11 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { evaluateModuleWithEsbuild } from "./esbuild_eval.ts";
 import { tryPrepareMdxProject } from "./mdx_hook.ts";
+import { getCompilerPlugins, withCompilerPluginsAsync } from "./plugin.ts";
 import { prepareCompilerPluginsForProject } from "./plugin_loader.ts";
 import { discoverAndEvaluateAppTree } from "./router.ts";
 import { prepareStylePluginForProject } from "./style/loader.ts";
+import { resolveEngineCapabilities } from "./target.ts";
 import {
   StaticEvalError,
   type BuildResult,
@@ -64,18 +66,28 @@ export async function buildProject(
     ...(config.css ? { cssPath: config.css } : {}),
     ...(config.stylePlugin ? { stylePlugin: config.stylePlugin } : {}),
   });
-  await prepareCompilerPluginsForProject(absProjectDir, {
-    ...(config.plugins ? { plugins: config.plugins } : {}),
-    engines: targets.map((t) => t.name),
-  });
-
-  const tree = await discoverAndEvaluateAppTree(absAppDir);
   const writtenFiles: GeneratedFile[] = [];
+  const preRegisteredPlugins = getCompilerPlugins();
 
   for (const target of targets) {
-    const files = await target.emitAppRouter(tree, {
-      projectDir: absProjectDir,
-      ...(config.devtools ? { devtools: true } : {}),
+    const targetCapabilities = resolveEngineCapabilities(target.name, target.capabilities);
+    const files = await withCompilerPluginsAsync(preRegisteredPlugins, async () => {
+      await prepareCompilerPluginsForProject(absProjectDir, {
+        ...(config.plugins ? { plugins: config.plugins } : {}),
+        engine: target.name,
+        engines: [target.name],
+        capabilities: targetCapabilities,
+      });
+
+      const tree = await discoverAndEvaluateAppTree(absAppDir, {
+        engine: target.name,
+        capabilities: targetCapabilities,
+      });
+
+      return target.emitAppRouter(tree, {
+        projectDir: absProjectDir,
+        ...(config.devtools ? { devtools: true } : {}),
+      });
     });
     for (const file of files) {
       await writeGeneratedFile(file);

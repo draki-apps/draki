@@ -121,6 +121,26 @@ pub fn num_lte(a: f64, b: f64) -> bool {
     a <= b
 }
 
+pub fn num_add(a: f64, b: f64) -> f64 {
+    a + b
+}
+
+pub fn num_sub(a: f64, b: f64) -> f64 {
+    a - b
+}
+
+pub fn num_mul(a: f64, b: f64) -> f64 {
+    a * b
+}
+
+pub fn num_div(a: f64, b: f64) -> f64 {
+    if b == 0.0 { 0.0 } else { a / b }
+}
+
+pub fn num_rem(a: f64, b: f64) -> f64 {
+    if b == 0.0 { 0.0 } else { a % b }
+}
+
 // ---------------------------------------------------------------------------
 // Collections (Map / Filter / Reduce / Find / Reverse / Count)
 // ---------------------------------------------------------------------------
@@ -225,5 +245,19 @@ mod tests {
         assert!(opt_str_eq(get(["a".to_string()], 0), "a"));
         assert_eq!(unwrap_or_str(None::<String>, "Direct"), "Direct");
         assert_eq!(num_fmt(14.0, "px"), "14px");
+    }
+
+    #[test]
+    fn numeric_arithmetic_and_zero_divisor_guards() {
+        assert_eq!(num_add(3.5, 2.5), 6.0);
+        assert_eq!(num_add(-4.0, 1.5), -2.5);
+        assert_eq!(num_sub(10.0, 3.5), 6.5);
+        assert_eq!(num_mul(4.0, -2.5), -10.0);
+        assert_eq!(num_div(15.0, 4.0), 3.75);
+        assert_eq!(num_div(15.0, 0.0), 0.0);
+        assert_eq!(num_div(-15.0, -0.0), 0.0);
+        assert_eq!(num_rem(10.0, 3.0), 1.0);
+        assert_eq!(num_rem(10.0, 0.0), 0.0);
+        assert_eq!(num_rem(10.0, -0.0), 0.0);
     }
 }

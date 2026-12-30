@@ -307,8 +307,10 @@ function formatColorHexOrRgba(c: IrChartColor): string {
 
 function summarizeExpr(expr: IrExpr): string {
   switch (expr.kind) {
-    case "state":
-      return `${expr.source ?? "state"}.${expr.path.join(".")}`;
+    case "state": {
+      const base = `${expr.source ?? "state"}.${expr.path.join(".")}`;
+      return expr.index_var ? `${base}[${expr.index_var}]` : base;
+    }
     case "loop_item":
       return expr.path.length > 0 ? `${expr.var_name}.${expr.path.join(".")}` : expr.var_name;
     case "loop_index":
@@ -369,8 +371,10 @@ function summarizeIrValue(key: string, val: IrValue): string {
     }
     case "shadow":
       return `rgba(${val.r}, ${val.g}, ${val.b}, ${val.a}) ${val.offset_x}px ${val.offset_y}px ${val.blur_radius}px`;
-    case "state":
-      return `${val.source ?? "state"}.${val.path.join(".")}`;
+    case "state": {
+      const base = `${val.source ?? "state"}.${val.path.join(".")}`;
+      return val.index_var ? `${base}[${val.index_var}]` : base;
+    }
     case "loop_item":
       return val.path.length > 0 ? `${val.var_name}.${val.path.join(".")}` : val.var_name;
     case "loop_index":

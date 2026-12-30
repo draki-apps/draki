@@ -500,7 +500,7 @@ defineFeatureSuite<DevToolsTsWorld>(
           throw new Error("boom");
         }
         try {
-          <Boom />;
+          validateAndLowerNode(<Boom />);
         } catch {
           world.throwCaught = true;
         }

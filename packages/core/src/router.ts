@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { generateContractTs, parseRustContract } from "./contract.ts";
 import { evaluatePageFile } from "./eval.ts";
+import type { EngineCapabilities } from "./target.ts";
 import {
   comparePrefixSpecificity,
   compareRouteSpecificity,
@@ -147,13 +148,28 @@ const BOUNDARY_SPECS: readonly BoundarySpec[] = [
   { stem: "error", kind: "error", snakePrefix: "error", pascalPrefix: "Error" },
 ];
 
+export interface DiscoverAppTreeOptions {
+  /** Active target engine name injected into compile-time page/layout evaluation. */
+  engine?: string;
+  /** Optional capability overrides for `engine`. */
+  capabilities?: Readonly<Partial<EngineCapabilities>>;
+  /** Optional compile-time esbuild `define` constants for dead-branch pruning. */
+  define?: Readonly<Record<string, string>>;
+}
+
 export async function discoverAndEvaluateAppTree(
   appDir: string,
+  options: DiscoverAppTreeOptions = {},
 ): Promise<AppIrTree> {
   const absAppDir = resolve(appDir);
   if (!(await isDir(absAppDir))) {
     throw new StaticEvalError(`App directory does not exist: ${absAppDir}`);
   }
+  const targetEvalOpts = {
+    ...(options.engine !== undefined ? { engine: options.engine } : {}),
+    ...(options.capabilities !== undefined ? { capabilities: options.capabilities } : {}),
+    ...(options.define !== undefined ? { define: options.define } : {}),
+  };
 
   const layouts: LayoutIrEntry[] = [];
   const pages: PageIrEntry[] = [];
@@ -183,6 +199,7 @@ export async function discoverAndEvaluateAppTree(
         entry: defaultEntry,
         kind: "page",
         params: baseParams,
+        ...targetEvalOpts,
       });
 
       fallback = {
@@ -214,6 +231,7 @@ export async function discoverAndEvaluateAppTree(
           entry: pageEntry,
           kind: "page",
           params,
+          ...targetEvalOpts,
         });
 
         slotPages.push({
@@ -329,6 +347,7 @@ export async function discoverAndEvaluateAppTree(
         kind: "layout",
         params: layoutParams,
         slotNames,
+        ...targetEvalOpts,
       });
 
       const layoutIndex = layouts.length;
@@ -396,6 +415,7 @@ export async function discoverAndEvaluateAppTree(
         entry: boundaryEntry,
         kind: "page",
         params,
+        ...targetEvalOpts,
       });
 
       const entry: RouteBoundaryEntry = {
@@ -436,6 +456,7 @@ export async function discoverAndEvaluateAppTree(
         entry: pageEntry,
         kind: "page",
         params,
+        ...targetEvalOpts,
       });
 
       pages.push({

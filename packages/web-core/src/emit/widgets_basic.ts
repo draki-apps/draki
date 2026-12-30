@@ -7,7 +7,7 @@ import {
   type ResolvedMotionPose,
 } from "@draki/core";
 import { applyWebStyles } from "../style_emit.ts";
-import { emitAppMessageExpr } from "./actions.ts";
+import { emitAppMessageExpr, emitWebValueCallback } from "./actions.ts";
 import {
   allocWidgetIdExpr,
   type EmitViewContext,
@@ -23,6 +23,7 @@ import {
   assertIdent,
   escapeRustString,
   formatFloat,
+  loopItemExpr,
   readBool,
   readNumber,
   readString,
@@ -65,8 +66,10 @@ export function emitForVecExpr(
   emitNode: NodeEmitter,
 ): string {
   const each = node.props.each;
-  if (!each || (each.kind !== "state" && each.kind !== "expr")) {
-    throw new StaticEvalError(`<For> requires each={state.items} or a computed expression.`);
+  if (!each || (each.kind !== "state" && each.kind !== "expr" && each.kind !== "loop_item")) {
+    throw new StaticEvalError(
+      `<For> requires each={state.items}, a nested loop item list, or a computed expression.`,
+    );
   }
   const bodyChild = node.children[0];
   if (!bodyChild || bodyChild.kind !== "node") {
@@ -82,19 +85,32 @@ export function emitForVecExpr(
       : each.expr.kind === "method_call" || each.expr.kind === "op_call"
         ? `${exprCode}.into_iter()`
         : `(${exprCode}).into_iter()`
-    : `${statePathExpr(each.path, ctx, each.source)}.iter()`;
+    : each.kind === "loop_item"
+      ? `${loopItemExpr(each.var_name, each.path)}.iter()`
+      : `${statePathExpr(each.path, ctx, each.source, each.index_var)}.iter()`;
 
   const depth = ctx.loopIndexVars?.length ?? 0;
-  const idxVar = depth === 0 ? "index" : `index_${depth}`;
+  const itemVar = assertIdent(
+    readString(node.props, "item_var", "For") ?? (depth === 0 ? "item" : `item_${depth}`),
+    "loop item",
+  );
+  const idxVar = assertIdent(
+    readString(node.props, "index_var", "For") ?? (depth === 0 ? "index" : `index_${depth}`),
+    "loop index",
+  );
+  const thisItemOwned = isOwned && !isHoisted;
+  const nextOwnedByVar = new Map(ctx.loopItemOwnedByVar ?? []);
+  nextOwnedByVar.set(itemVar, thisItemOwned);
   const innerCtx: EmitViewContext = {
     ...ctx,
     loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
-    loopItemOwned: isOwned && !isHoisted,
+    loopItemOwned: thisItemOwned,
     loopItemLocalBorrow: isOwned && isHoisted,
+    loopItemOwnedByVar: nextOwnedByVar,
   };
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
 
-  return `{ let mut __draki_items: Vec<draki_web_core::WebNode<AppMessage>> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, item) in (${iterExpr}).enumerate() { __draki_items.push(${bodyExpr}); } __draki_items }`;
+  return `{ let mut __draki_items: Vec<draki_web_core::WebNode<AppMessage>> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, ${itemVar}) in (${iterExpr}).enumerate() { __draki_items.push(${bodyExpr}); } __draki_items }`;
 }
 
 export function emitChildrenVecExpr(
@@ -210,7 +226,22 @@ export function emitScrollArea(
   emitNode: NodeEmitter,
 ): string {
   const inner = emitSingleOrColNode(node.children, "ScrollArea", ctx, emitNode);
-  return applyWebStyles(`draki_web_core::scroll_area(${inner})`, node, ctx);
+  let base = `draki_web_core::scroll_area(${inner})`;
+  const onScroll = node.props.on_scroll;
+  if (onScroll) {
+    let payloadExpr = "__v";
+    if (onScroll.kind === "local_setter") {
+      const decl = ctx.autoMessages?.decls.find((d) => d.id === onScroll.field);
+      if (decl?.kind === "int") {
+        payloadExpr = "__v.round() as i32";
+      } else if (decl?.kind === "string") {
+        payloadExpr = "__v.to_string()";
+      }
+    }
+    const cb = emitWebValueCallback(onScroll, "ScrollArea", "onScroll", ctx, "f32", payloadExpr);
+    base += `.on_scroll(${cb})`;
+  }
+  return applyWebStyles(base, node, ctx);
 }
 
 export function emitSpacer(node: IrNode, ctx: EmitViewContext): string {

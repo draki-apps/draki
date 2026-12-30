@@ -24,6 +24,11 @@ export type ViewMode =
       stateModPath?: string;
     };
 
+export interface LoopVarInfo {
+  owned: boolean;
+  localBorrow: boolean;
+}
+
 export interface EmitViewContext {
   dataReceiver?: string;
   uiReceiver?: string;
@@ -43,6 +48,8 @@ export interface EmitViewContext {
   loopItemOwned?: boolean;
   /** True when loop `item` borrows a function-local hoisted Vec (`let __draki_cN`) so text widgets must clone it. */
   loopItemLocalBorrow?: boolean;
+  /** Per-variable borrow/ownership tracking for nested `<For>` loops (`item`, `item_1`, ...). */
+  loopVars?: ReadonlyMap<string, LoopVarInfo>;
   /** Enable embedded DevTools element wrappers and live chart instrumentation. */
   devtools?: boolean;
   /** True when the app declares any in-app keyboard shortcuts (wires TextEditor Escape capture). */

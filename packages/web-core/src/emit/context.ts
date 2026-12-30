@@ -47,6 +47,7 @@ export interface EmitViewContext {
   mode: ViewMode;
   svgPool?: Map<string, string>;
   imagePool?: Map<string, string>;
+  lottiePool?: Map<string, string>;
   motionCurves?: Map<string, string>;
   motionTracks?: Map<string, string>;
   hoistPool?: ViewHoistPool;
@@ -55,7 +56,16 @@ export interface EmitViewContext {
   loopIndexVars?: string[];
   loopItemOwned?: boolean;
   loopItemLocalBorrow?: boolean;
+  loopItemOwnedByVar?: ReadonlyMap<string, boolean>;
   devtools?: boolean;
+}
+
+export function isLoopItemOwned(varName: string, ctx: EmitViewContext): boolean {
+  if (ctx.loopItemOwnedByVar) {
+    const owned = ctx.loopItemOwnedByVar.get(varName);
+    if (owned !== undefined) return owned;
+  }
+  return Boolean(ctx.loopItemOwned);
 }
 
 export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;

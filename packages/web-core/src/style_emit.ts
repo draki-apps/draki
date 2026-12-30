@@ -323,7 +323,7 @@ function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): str
   const rhs = escapeRustString(value);
   switch (cond.kind) {
     case "state":
-      return `AsRef::<str>::as_ref(&${statePathExpr(cond.path, ctx, cond.source)}) == ${rhs}`;
+      return `AsRef::<str>::as_ref(&${statePathExpr(cond.path, ctx, cond.source, cond.index_var)}) == ${rhs}`;
     case "expr":
       return `AsRef::<str>::as_ref(&${emitIrExpr(cond.expr, ctx)}) == ${rhs}`;
     case "loop_item":
@@ -343,10 +343,37 @@ function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): str
   }
 }
 
+const A11Y_ARIA_BRIDGE: Readonly<Record<string, string>> = {
+  "data-a11y-label": "label",
+  "data-a11y-description": "description",
+  "data-a11y-live": "live",
+  "data-a11y-atomic": "atomic",
+  "data-a11y-expanded": "expanded",
+  "data-a11y-checked": "checked",
+  "data-a11y-selected": "selected",
+  "data-a11y-disabled": "disabled",
+  "data-a11y-invalid": "invalid",
+  "data-a11y-required": "required",
+  "data-a11y-hidden": "hidden",
+  "data-a11y-modal": "modal",
+  "data-a11y-level": "level",
+};
+
+function isInternalA11yAuditSentinel(key: string): boolean {
+  return (
+    key.startsWith("data-a11y-role-") ||
+    key.startsWith("data-a11y-level-") ||
+    (key.startsWith("data-a11y-") && (key.endsWith("-false") || key.endsWith("-dynamic"))) ||
+    key === "data-a11y-tabindex-negative" ||
+    key === "data-a11y-tabindex-focusable"
+  );
+}
+
 /** Emits DOM attribute forwarding chains (`id`, `testId`, `role`, `aria-*`, `data-*`, `title`, `tabindex`). */
 export function emitDomAttrChains(node: IrNode, ctx: EmitViewContext): string[] {
   const chains: string[] = [];
   const props = node.props;
+  const merged: Record<string, IrValue> = { ...(node.attrs ?? {}), ...props };
 
   if (ctx.devtools && node.debug?.id) {
     chains.push(`.data("draki-node-id", ${escapeRustString(node.debug.id)})`);
@@ -355,12 +382,12 @@ export function emitDomAttrChains(node: IrNode, ctx: EmitViewContext): string[] 
   if (props.id) {
     chains.push(`.id(${emitAttrValueExpr(props.id, ctx)})`);
   }
-  const testIdVal = props.test_id ?? props.testId;
+  const testIdVal = props.test_id ?? props.testId ?? merged["data-testid"];
   if (testIdVal) {
     chains.push(`.test_id(${emitAttrValueExpr(testIdVal, ctx)})`);
   }
-  if (props.role) {
-    chains.push(`.role(${emitAttrValueExpr(props.role, ctx)})`);
+  if (merged.role) {
+    chains.push(`.role(${emitAttrValueExpr(merged.role, ctx)})`);
   }
   const explicitAriaLabel = props.aria_label ?? props.ariaLabel;
   if (explicitAriaLabel) {
@@ -373,22 +400,32 @@ export function emitDomAttrChains(node: IrNode, ctx: EmitViewContext): string[] 
     chains.push(`.attr("tabindex", ${emitAttrValueExpr(props.tab_index, ctx)})`);
   }
 
-  const hasExplicitRole = Boolean(props.role);
-  const hasExplicitAriaLabel = Boolean(
-    explicitAriaLabel || props["aria-label"],
-  );
+  const hasExplicitRole = Boolean(merged.role);
+  const hasExplicitAriaLabel = Boolean(explicitAriaLabel || merged["aria-label"]);
+  const hasExplicitTabIndex = Boolean(props.tab_index || merged.tabindex);
 
-  for (const key of Object.keys(props).sort()) {
-    const val = props[key];
+  for (const key of Object.keys(merged).sort()) {
+    const val = merged[key];
     if (!val) continue;
     if (key.startsWith("aria-")) {
       chains.push(`.aria(${escapeRustString(key)}, ${emitAttrValueExpr(val, ctx)})`);
     } else if (key.startsWith("data-")) {
-      chains.push(`.data(${escapeRustString(key)}, ${emitAttrValueExpr(val, ctx)})`);
+      if (key === "data-testid" || isInternalA11yAuditSentinel(key)) {
+        continue;
+      }
+      const expr = emitAttrValueExpr(val, ctx);
+      chains.push(`.data(${escapeRustString(key)}, ${expr})`);
       if (key === "data-a11y-role" && !hasExplicitRole) {
-        chains.push(`.role(${emitAttrValueExpr(val, ctx)})`);
-      } else if (key === "data-a11y-label" && !hasExplicitAriaLabel) {
-        chains.push(`.aria("label", ${emitAttrValueExpr(val, ctx)})`);
+        chains.push(`.role(${expr})`);
+      } else if (key === "data-a11y-tabindex" && !hasExplicitTabIndex) {
+        chains.push(`.attr("tabindex", ${expr})`);
+      } else if (key in A11Y_ARIA_BRIDGE) {
+        const ariaName = A11Y_ARIA_BRIDGE[key]!;
+        const hasExplicit =
+          ariaName === "label" ? hasExplicitAriaLabel : Boolean(merged[`aria-${ariaName}`]);
+        if (!hasExplicit) {
+          chains.push(`.aria(${escapeRustString(ariaName)}, ${expr})`);
+        }
       }
     }
   }
@@ -470,7 +507,8 @@ export function applyWebStyles(
     const v = dataVars[i]!;
     const rLight = buildWebStyleExpr(emitVisualStyleMethods(r.props, node.tag, node.props));
     const rDark = buildWebStyleExpr(emitVisualStyleMethods(r.dark_props, node.tag, node.props));
-    const hasExplicitDataProp = `data-${r.attr}` in node.props;
+    const hasExplicitDataProp =
+      `data-${r.attr}` in node.props || Boolean(node.attrs && `data-${r.attr}` in node.attrs);
 
     if (!hasExplicitDataProp) {
       dataStmts.push(

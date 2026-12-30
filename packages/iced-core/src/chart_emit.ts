@@ -168,6 +168,7 @@ function emitNumericVecExpr(
 function isUnitChartAction(val: IrValue): boolean {
   return (
     val.kind === "router_action" ||
+    val.kind === "route_action" ||
     val.kind === "theme_action" ||
     val.kind === "local_action" ||
     val.kind === "combined_action" ||

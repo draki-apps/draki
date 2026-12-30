@@ -123,6 +123,8 @@ export interface EmitContext {
 
 export interface DrakiTarget {
   name: string;
+  /** Optional compile-time capability flags overriding built-in defaults for this engine. */
+  capabilities?: Readonly<Partial<import("../target.ts").EngineCapabilities>>;
   emitAppRouter(
     tree: AppIrTree,
     ctx: EmitContext,

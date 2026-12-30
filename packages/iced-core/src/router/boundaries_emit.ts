@@ -215,8 +215,8 @@ export function emitBoundaryCallExpr(
   if (col.devtools) callArgs.push("devtools_hub");
 
   const mapClosure = hasMsg
-    ? `|event| match event { RouteEvent::Local(msg) => AppMessage::${entry.appMsgVariant}(msg), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`
-    : `|event| match event { RouteEvent::Local(never) => match never {}, RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`;
+    ? `|event| event.into_app_message(AppMessage::${entry.appMsgVariant})`
+    : "|event| event.into_app_message(|never| match never {})";
 
   return `${entry.viewFnName}(${callArgs.join(", ")}).map(${mapClosure})`;
 }

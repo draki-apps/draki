@@ -7,6 +7,7 @@ import type {
   Alignment,
   DrakiChild,
   LengthInput,
+  RawComponentNode,
   RawFragment,
   RawHNode,
 } from "../types.ts";
@@ -16,7 +17,7 @@ export type TooltipPosition = "top" | "bottom" | "left" | "right" | "follow";
 
 export interface TooltipProps extends BaseStyleSugarProps {
   /** Tooltip label text (automatically styled as a rounded card) or custom widget node. */
-  content: StrInput | RawHNode | RawFragment;
+  content: StrInput | RawHNode | RawFragment | RawComponentNode;
   position?: TooltipPosition;
   gap?: number;
   /** Hover delay in milliseconds before showing the tooltip. */
@@ -57,6 +58,8 @@ export const Image = definePrimitive<ImageProps>({
 export interface MarkdownProps extends BaseStyleSugarProps {
   /** Static Markdown text (compiler automatically manages parsed items). */
   content?: string;
+  /** Static or dynamic Markdown source string parsed on demand across Iced, GPUI, and Web. */
+  source?: StrInput;
   /** Or bind manually to a parsed markdown items field on Rust state. */
   items?: unknown;
   /** Optional handler receiving clicked link URI (`String`). */
@@ -65,7 +68,7 @@ export interface MarkdownProps extends BaseStyleSugarProps {
 
 export const Markdown = definePrimitive<MarkdownProps>({
   tag: "Markdown",
-  allowedProps: new Set(["content", "items", "on_link_click", "size"]),
+  allowedProps: new Set(["content", "source", "items", "on_link_click", "size"]),
   allowWidgetChild: false,
 });
 
@@ -228,6 +231,7 @@ export interface ComboBoxProps extends BaseStyleSugarProps {
   /** Currently selected string value. */
   value?: StrInput;
   placeholder?: StrInput;
+  disabled?: BoolInput;
   /** Handler receiving the selected `String`. */
   onSelect?: EventHandler;
   onChange?: EventHandler;
@@ -242,6 +246,7 @@ export const ComboBox = definePrimitive<ComboBoxProps>({
     "state",
     "value",
     "placeholder",
+    "disabled",
     "on_select",
     "on_change",
     "on_query_change",
@@ -252,8 +257,8 @@ export const ComboBox = definePrimitive<ComboBoxProps>({
 });
 
 export interface TableColumnDef<TRow = any> {
-  header: string | RawHNode | RawFragment;
-  render: (row: TRow) => RawHNode | RawFragment;
+  header: string | RawHNode | RawFragment | RawComponentNode;
+  render: (row: TRow) => RawHNode | RawFragment | RawComponentNode;
   width?: LengthInput;
   alignX?: Alignment;
   alignY?: Alignment;
@@ -286,7 +291,7 @@ export const Table = definePrimitive<TableProps<any>>({
 
 export interface PaneDef {
   title?: string;
-  content: RawHNode | RawFragment;
+  content: RawHNode | RawFragment | RawComponentNode;
 }
 
 export interface PaneGridProps extends BaseStyleSugarProps {

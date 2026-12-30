@@ -10,6 +10,18 @@ export interface ContractEnum {
   variants: ContractEnumVariant[];
 }
 
+export interface ContractStructField {
+  name: string;
+  rustType: string;
+  tsType: string;
+  enumName?: string;
+}
+
+export interface ContractStruct {
+  name: string;
+  fields: ContractStructField[];
+}
+
 export interface ContractField {
   name: string;
   rustType: string;
@@ -65,6 +77,7 @@ export interface RustContractSpec {
   /** True when the Rust module defines `pub fn new(...)` (e.g. for dynamic route params). */
   hasNewConstructor?: boolean;
   enums: ContractEnum[];
+  structs?: ContractStruct[];
   fields: ContractField[];
   methods: ContractMethod[];
 }

@@ -119,8 +119,8 @@ export function emitSlotFallback(
   );
 
   const mapClosure = unit.hasMsg
-    ? `|event| match event { RouteEvent::Local(msg) => AppMessage::${fb.appMsgVariant}(msg), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`
-    : `|event| match event { RouteEvent::Local(()) => unreachable!(), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`;
+    ? `|event| event.into_app_message(AppMessage::${fb.appMsgVariant})`
+    : "|event| event.into_app_message(|()| unreachable!())";
 
   const fbCallTail = col.devtools
     ? "router, theme_mode, anim, devtools_hub"

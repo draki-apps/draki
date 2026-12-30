@@ -10,6 +10,7 @@ import {
 import { validateAndLowerNode } from "./guard.ts";
 import { withComponentFrame } from "./jsx-runtime.ts";
 import { resetLambdaVarCounter } from "./ops.ts";
+import { createTargetInfo, type EngineCapabilities } from "./target.ts";
 import {
   StaticEvalError,
   DRAKI_HNODE_SYMBOL,
@@ -32,6 +33,10 @@ export interface EvaluatePageOptions {
   params?: string[];
   /** Named parallel slots owned by this layout (in addition to "children"). */
   slotNames?: string[];
+  /** Active target engine name injected into `useEngine()` / `lowerProps` / `__DRAKI_ENGINE__`. */
+  engine?: string;
+  /** Optional target capability overrides merged over built-in defaults for `engine`. */
+  capabilities?: Readonly<Partial<EngineCapabilities>>;
   /** Optional compile-time `define` constants forwarded to esbuild for dead-branch pruning. */
   define?: Readonly<Record<string, string>>;
 }
@@ -65,10 +70,16 @@ export async function evaluatePageFile(
   // builds/evals produce deterministic `__u0`, `__u1`, ... identifiers.
   resetLambdaVarCounter();
 
+  const resolvedTarget = createTargetInfo(options.engine, options.capabilities);
+  const mergedDefine: Record<string, string> = {
+    __DRAKI_ENGINE__: JSON.stringify(resolvedTarget.engine),
+    ...(options.define ?? {}),
+  };
+
   const { module: mod } = await evaluateModuleWithEsbuild<{ default?: unknown }>({
     entry: absEntry,
     guardBranching: true,
-    ...(options.define ? { define: options.define } : {}),
+    define: mergedDefine,
   });
 
   if (typeof mod.default !== "function") {
@@ -81,7 +92,11 @@ export async function evaluatePageFile(
   const entryDir = dirname(absEntry);
 
   const { root, localStates, windowTitle, shortcuts } = runWithEvalContext(
-    { allowedParams: options.params },
+    {
+      allowedParams: options.params,
+      engine: resolvedTarget.engine,
+      capabilities: resolvedTarget.capabilities,
+    },
     ({ params, localStates: collector }) =>
       withEvalEntryDir(entryDir, () => {
         const props: Record<string, unknown> = { params };

@@ -6,6 +6,7 @@ import {
   type LocalActionBinding,
   type NumExpr,
   type NumInput,
+  type NumberSetter,
 } from "@draki/core";
 import type { ScrollAlignment, ScrollBehavior, ScrollToOptions } from "./virtualizer.ts";
 
@@ -50,6 +51,8 @@ export interface VirtualizerConfig {
 export interface UseVirtualizerHandle {
   readonly id: string;
   readonly scrollOffset: NumExpr;
+  /** Internal reactive `useUiState` setter bound directly to virtual scroll containers' `onScroll`. */
+  readonly scrollOffsetSetter: NumberSetter;
   readonly setScrollOffset: (offset: NumInput) => LocalActionBinding;
   readonly scrollToIndex: (index: NumInput, opts?: ScrollToOptions) => LocalActionBinding;
   readonly scrollToOffset: (offset: NumInput, opts?: ScrollToOptions) => LocalActionBinding;
@@ -162,6 +165,7 @@ export function useVirtualizer(options: UseVirtualizerOptions): UseVirtualizerHa
   return {
     id: rawId,
     scrollOffset,
+    scrollOffsetSetter: setScrollOffsetState,
     config,
     setScrollOffset(offset: NumInput): LocalActionBinding {
       if (typeof offset === "number") {

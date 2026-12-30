@@ -10,6 +10,7 @@ import { applyGpuiStyles } from "../style_emit.ts";
 import { emitAppMessageExpr, emitGpuiClickClosure } from "./actions.ts";
 import {
   allocElementIdExpr,
+  allocInputKeyExpr,
   emitDevToolsDivExpr,
   type EmitViewContext,
   type NodeEmitter,
@@ -24,6 +25,7 @@ import {
   assertIdent,
   escapeRustString,
   formatFloat,
+  loopItemExpr,
   readBool,
   readLength,
   readNumber,
@@ -69,8 +71,10 @@ export function emitForVecExpr(
   emitNode: NodeEmitter,
 ): string {
   const each = node.props.each;
-  if (!each || (each.kind !== "state" && each.kind !== "expr")) {
-    throw new StaticEvalError(`<For> requires each={state.items} or a computed expression.`);
+  if (!each || (each.kind !== "state" && each.kind !== "expr" && each.kind !== "loop_item")) {
+    throw new StaticEvalError(
+      `<For> requires each={state.items}, a loop item list, or a computed expression.`,
+    );
   }
   const bodyChild = node.children[0];
   if (!bodyChild || bodyChild.kind !== "node") {
@@ -86,19 +90,33 @@ export function emitForVecExpr(
       : each.expr.kind === "method_call" || each.expr.kind === "op_call"
         ? `${exprCode}.into_iter()`
         : `(${exprCode}).into_iter()`
-    : `${statePathExpr(each.path, ctx, each.source)}.iter()`;
+    : each.kind === "loop_item"
+      ? `${loopItemExpr(each.var_name, each.path)}.iter()`
+      : `${statePathExpr(each.path, ctx, each.source, each.index_var)}.iter()`;
 
   const depth = ctx.loopIndexVars?.length ?? 0;
-  const idxVar = depth === 0 ? "index" : `index_${depth}`;
+  const itemVar = assertIdent(
+    readString(node.props, "item_var", "For") ?? (depth === 0 ? "item" : `item_${depth}`),
+    "loop item",
+  );
+  const idxVar = assertIdent(
+    readString(node.props, "index_var", "For") ?? (depth === 0 ? "index" : `index_${depth}`),
+    "loop index",
+  );
+  const ownedThisLoop = isOwned && !isHoisted;
+  const nextOwnedVars = new Map(ctx.loopItemOwnedVars ?? []);
+  nextOwnedVars.set(itemVar, ownedThisLoop);
   const innerCtx: EmitViewContext = {
     ...ctx,
     loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
-    loopItemOwned: isOwned && !isHoisted,
+    loopItemVars: [...(ctx.loopItemVars ?? []), itemVar],
+    loopItemOwned: ownedThisLoop,
     loopItemLocalBorrow: isOwned && isHoisted,
+    loopItemOwnedVars: nextOwnedVars,
   };
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
 
-  return `{ let mut __draki_items: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, item) in (${iterExpr}).enumerate() { __draki_items.push((${bodyExpr}).into_any_element()); } __draki_items }`;
+  return `{ let mut __draki_items: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, ${itemVar}) in (${iterExpr}).enumerate() { __draki_items.push((${bodyExpr}).into_any_element()); } __draki_items }`;
 }
 
 export function appendGpuiChildren(
@@ -214,9 +232,12 @@ export function emitScrollArea(
 ): string {
   const explicitId = readString(node.props, "id", "ScrollArea");
   const idExpr = allocElementIdExpr("scroll", explicitId, ctx, node.debug?.id);
-  let base = `gpui::div().id(${idExpr}).overflow_y_scroll().flex().flex_col()`;
+  const keyExpr = allocInputKeyExpr("scroll", explicitId, ctx);
+  const rawIdExpr = explicitId ? `Some(${escapeRustString(explicitId)})` : "None";
+  let base = `gpui::div().id(${idExpr}).track_scroll(&__draki_scroll_handle).overflow_y_scroll().flex().flex_col()`;
   base += appendGpuiChildren(node.children, "ScrollArea", ctx, emitNode);
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "column" })}.into_any_element()`;
+  const styled = applyGpuiStyles(base, node, ctx, { axisMode: "column" });
+  return `{ let __draki_scroll_handle = inputs.ensure_scroll_handle(${keyExpr}, ${rawIdExpr}); ${styled}.into_any_element() }`;
 }
 
 export function emitSpacer(node: IrNode): string {

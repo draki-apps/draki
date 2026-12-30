@@ -1,4 +1,4 @@
-//! Persistent widget state bridge (`InputHost`, `TextBuffer`) for GPUI generated views.
+//! Persistent widget state bridge (`InputHost`, `TextBuffer`, `element_tooltip`) for GPUI generated views.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -6,14 +6,44 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
-use gpui::{AppContext as _, Context, Entity, Subscription, Window};
+use gpui::{
+    AnyView, App, AppContext as _, Context, Entity, IntoElement, ScrollHandle, Subscription,
+    Window, point, px,
+};
+use gpui_component::IndexPath;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::select::{SearchableVec, SelectEvent, SelectState};
+use gpui_component::slider::{SliderEvent, SliderState, SliderValue};
+use gpui_component::tooltip::Tooltip;
 
 /// Callback invoked when a single-line or multi-line input value changes.
 pub type InputChangeCallback<A> = Box<dyn Fn(&mut A, String, &mut Window, &mut Context<A>)>;
 
 /// Callback invoked when Enter is pressed inside a single-line input.
 pub type InputSubmitCallback<A> = Box<dyn Fn(&mut A, &mut Window, &mut Context<A>)>;
+
+/// Callback invoked when a native slider value changes.
+pub type SliderChangeCallback<A> = Box<dyn Fn(&mut A, f32, &mut Window, &mut Context<A>)>;
+
+/// Callback invoked when a native dropdown select or combobox value is confirmed.
+pub type SelectConfirmCallback<A> = Box<dyn Fn(&mut A, String, &mut Window, &mut Context<A>)>;
+
+/// Wraps a custom GPUI element builder into a reusable tooltip factory compatible with
+/// `gpui::StatefulInteractiveElement::tooltip`.
+///
+/// Internally shares `builder` via `Rc` so non-`Copy` captures (such as `String` or `Entity<A>`)
+/// can be moved into a single closure and reused across repeated hovers without manual cloning.
+pub fn element_tooltip<E, F>(builder: F) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static
+where
+    E: IntoElement,
+    F: Fn(&mut Window, &mut App) -> E + 'static,
+{
+    let builder = Rc::new(builder);
+    move |window, cx| {
+        let builder = Rc::clone(&builder);
+        Tooltip::element(move |window, cx| builder(window, cx)).build(window, cx)
+    }
+}
 
 /// Headless-testable plain text buffer backing `<TextEditor>` state in GPUI apps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,6 +109,71 @@ impl SyncTracker {
     }
 }
 
+const SLIDER_SYNC_EPSILON: f32 = 1e-5;
+
+fn slider_f32_eq(a: f32, b: f32) -> bool {
+    if a.is_nan() && b.is_nan() {
+        return true;
+    }
+    if a.is_nan() || b.is_nan() {
+        return false;
+    }
+    if a.is_infinite() || b.is_infinite() {
+        return a == b;
+    }
+    (a - b).abs() <= SLIDER_SYNC_EPSILON
+}
+
+#[derive(Debug, Default)]
+struct SliderSyncTracker {
+    last_synced: f32,
+}
+
+impl SliderSyncTracker {
+    fn new(initial: f32) -> Self {
+        Self {
+            last_synced: initial,
+        }
+    }
+
+    fn take_programmatic_sync(&mut self, value: f32) -> bool {
+        if slider_f32_eq(self.last_synced, value) {
+            return false;
+        }
+        self.last_synced = value;
+        true
+    }
+
+    fn record_user_change(&mut self, value: f32) {
+        self.last_synced = value;
+    }
+}
+
+#[derive(Debug, Default)]
+struct SelectSyncTracker {
+    last_synced: Option<String>,
+}
+
+impl SelectSyncTracker {
+    fn new(initial: Option<&str>) -> Self {
+        Self {
+            last_synced: initial.map(str::to_string),
+        }
+    }
+
+    fn take_programmatic_sync(&mut self, selected: Option<&str>) -> bool {
+        if self.last_synced.as_deref() == selected {
+            return false;
+        }
+        self.last_synced = selected.map(str::to_string);
+        true
+    }
+
+    fn record_user_change(&mut self, selected: Option<String>) {
+        self.last_synced = selected;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InputPropDiff {
     value: bool,
@@ -101,6 +196,33 @@ struct TextareaPropDiff {
 impl TextareaPropDiff {
     fn any(self) -> bool {
         self.value || self.placeholder
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SliderPropDiff {
+    min: bool,
+    max: bool,
+    step: bool,
+    value: bool,
+}
+
+impl SliderPropDiff {
+    fn any(self) -> bool {
+        self.min || self.max || self.step || self.value
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectPropDiff {
+    options: bool,
+    selected: bool,
+    searchable: bool,
+}
+
+impl SelectPropDiff {
+    fn any(self) -> bool {
+        self.options || self.selected || self.searchable
     }
 }
 
@@ -160,6 +282,30 @@ impl<A> TextareaCallbacks<A> {
     fn new(on_change: Option<InputChangeCallback<A>>) -> Self {
         Self {
             on_change: on_change.map(Rc::new),
+        }
+    }
+}
+
+struct SliderCallbacks<A> {
+    on_change: Option<Rc<SliderChangeCallback<A>>>,
+}
+
+impl<A> SliderCallbacks<A> {
+    fn new(on_change: Option<SliderChangeCallback<A>>) -> Self {
+        Self {
+            on_change: on_change.map(Rc::new),
+        }
+    }
+}
+
+struct SelectCallbacks<A> {
+    on_select: Option<Rc<SelectConfirmCallback<A>>>,
+}
+
+impl<A> SelectCallbacks<A> {
+    fn new(on_select: Option<SelectConfirmCallback<A>>) -> Self {
+        Self {
+            on_select: on_select.map(Rc::new),
         }
     }
 }
@@ -224,35 +370,140 @@ impl<E, S> TextareaRecord<E, S> {
     }
 }
 
-struct KeyedInputStore<I, T, S> {
+struct SliderRecord<E, S> {
+    entity: E,
+    sync: Rc<RefCell<SliderSyncTracker>>,
+    last_seen_frame: u64,
+    last_min: f32,
+    last_max: f32,
+    last_step: f32,
+    callbacks: Rc<dyn Any>,
+    _subscription: S,
+}
+
+impl<E, S> SliderRecord<E, S> {
+    fn compute_prop_diff(&mut self, min: f32, max: f32, step: f32, value: f32) -> SliderPropDiff {
+        let min_changed = if !slider_f32_eq(self.last_min, min) {
+            self.last_min = min;
+            true
+        } else {
+            false
+        };
+        let max_changed = if !slider_f32_eq(self.last_max, max) {
+            self.last_max = max;
+            true
+        } else {
+            false
+        };
+        let step_changed = if !slider_f32_eq(self.last_step, step) {
+            self.last_step = step;
+            true
+        } else {
+            false
+        };
+        let value_changed = { self.sync.borrow_mut().take_programmatic_sync(value) };
+        SliderPropDiff {
+            min: min_changed,
+            max: max_changed,
+            step: step_changed,
+            value: value_changed,
+        }
+    }
+}
+
+struct SelectRecord<E, S> {
+    entity: E,
+    sync: Rc<RefCell<SelectSyncTracker>>,
+    last_seen_frame: u64,
+    last_options: Vec<String>,
+    last_searchable: bool,
+    callbacks: Rc<dyn Any>,
+    _subscription: S,
+}
+
+impl<E, S> SelectRecord<E, S> {
+    fn compute_prop_diff(
+        &mut self,
+        options: &[String],
+        selected: Option<&str>,
+        searchable: bool,
+    ) -> SelectPropDiff {
+        let options_changed = if self.last_options.as_slice() != options {
+            self.last_options = options.to_vec();
+            true
+        } else {
+            false
+        };
+        let selected_changed = { self.sync.borrow_mut().take_programmatic_sync(selected) };
+        let searchable_changed = if self.last_searchable != searchable {
+            self.last_searchable = searchable;
+            true
+        } else {
+            false
+        };
+        SelectPropDiff {
+            options: options_changed,
+            selected: selected_changed,
+            searchable: searchable_changed,
+        }
+    }
+}
+
+struct ScrollRecord<H> {
+    handle: H,
+    last_seen_frame: u64,
+    raw_id: Option<String>,
+}
+
+struct KeyedInputStore<I, T, L, D, H, S> {
     frame_seq: u64,
     inputs: HashMap<String, InputRecord<I, S>>,
     textareas: HashMap<String, TextareaRecord<T, S>>,
+    sliders: HashMap<String, SliderRecord<L, S>>,
+    selects: HashMap<String, SelectRecord<D, S>>,
+    scroll_handles: HashMap<String, ScrollRecord<H>>,
+    focus_aliases: HashMap<String, String>,
+    scroll_aliases: HashMap<String, String>,
     frame_tracking: bool,
     touched_inputs: HashSet<String>,
     touched_textareas: HashSet<String>,
+    touched_sliders: HashSet<String>,
+    touched_selects: HashSet<String>,
+    touched_scroll_handles: HashSet<String>,
 }
 
-impl<I, T, S> Default for KeyedInputStore<I, T, S> {
+impl<I, T, L, D, H, S> Default for KeyedInputStore<I, T, L, D, H, S> {
     fn default() -> Self {
         Self {
             frame_seq: 0,
             inputs: HashMap::new(),
             textareas: HashMap::new(),
+            sliders: HashMap::new(),
+            selects: HashMap::new(),
+            scroll_handles: HashMap::new(),
+            focus_aliases: HashMap::new(),
+            scroll_aliases: HashMap::new(),
             frame_tracking: false,
             touched_inputs: HashSet::new(),
             touched_textareas: HashSet::new(),
+            touched_sliders: HashSet::new(),
+            touched_selects: HashSet::new(),
+            touched_scroll_handles: HashSet::new(),
         }
     }
 }
 
-impl<I, T, S> KeyedInputStore<I, T, S> {
+impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
     fn len(&self) -> usize {
-        self.inputs.len() + self.textareas.len()
+        self.inputs.len()
+            + self.textareas.len()
+            + self.sliders.len()
+            + self.selects.len()
+            + self.scroll_handles.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.inputs.is_empty() && self.textareas.is_empty()
+        self.len() == 0
     }
 
     fn mark_input_touched(&mut self, key: &str) {
@@ -273,10 +524,93 @@ impl<I, T, S> KeyedInputStore<I, T, S> {
         }
     }
 
+    fn mark_slider_touched(&mut self, key: &str) {
+        if self.frame_tracking {
+            self.touched_sliders.insert(key.to_string());
+        }
+        if let Some(entry) = self.sliders.get_mut(key) {
+            entry.last_seen_frame = self.frame_seq;
+        }
+    }
+
+    fn mark_select_touched(&mut self, key: &str) {
+        if self.frame_tracking {
+            self.touched_selects.insert(key.to_string());
+        }
+        if let Some(entry) = self.selects.get_mut(key) {
+            entry.last_seen_frame = self.frame_seq;
+        }
+    }
+
+    fn mark_scroll_handle_touched(&mut self, key: &str) {
+        if self.frame_tracking {
+            self.touched_scroll_handles.insert(key.to_string());
+        }
+        if let Some(entry) = self.scroll_handles.get_mut(key) {
+            entry.last_seen_frame = self.frame_seq;
+        }
+    }
+
+    fn register_focus_alias(&mut self, raw_id: &str, key: &str) {
+        if !raw_id.is_empty() && raw_id != key {
+            self.focus_aliases
+                .insert(raw_id.to_string(), key.to_string());
+        }
+    }
+
+    fn register_scroll_alias(&mut self, raw_id: &str, key: &str) {
+        if !raw_id.is_empty() && raw_id != key {
+            self.scroll_aliases
+                .insert(raw_id.to_string(), key.to_string());
+        }
+    }
+
+    fn resolve_focus_key<'a>(&'a self, id_or_key: &'a str) -> &'a str {
+        if self.inputs.contains_key(id_or_key)
+            || self.textareas.contains_key(id_or_key)
+            || self.selects.contains_key(id_or_key)
+        {
+            return id_or_key;
+        }
+        self.focus_aliases
+            .get(id_or_key)
+            .map(String::as_str)
+            .unwrap_or(id_or_key)
+    }
+
+    fn resolve_scroll_key<'a>(&'a self, id_or_key: &'a str) -> &'a str {
+        if self.scroll_handles.contains_key(id_or_key) {
+            return id_or_key;
+        }
+        self.scroll_aliases
+            .get(id_or_key)
+            .or_else(|| self.focus_aliases.get(id_or_key))
+            .map(String::as_str)
+            .unwrap_or(id_or_key)
+    }
+
+    fn get_active_scroll_handle(&self, id_or_key: &str) -> Option<&H> {
+        let key = self.resolve_scroll_key(id_or_key);
+        let entry = self.scroll_handles.get(key)?;
+        (entry.last_seen_frame == self.frame_seq).then_some(&entry.handle)
+    }
+
+    fn prune_stale_aliases(&mut self) {
+        self.focus_aliases.retain(|_, key| {
+            self.inputs.contains_key(key)
+                || self.textareas.contains_key(key)
+                || self.selects.contains_key(key)
+                || self.sliders.contains_key(key)
+        });
+        self.scroll_aliases
+            .retain(|_, key| self.scroll_handles.contains_key(key));
+    }
+
     fn has_focused_entry(
         &self,
         is_input_focused: impl Fn(&I) -> bool,
         is_textarea_focused: impl Fn(&T) -> bool,
+        is_select_focused: impl Fn(&D) -> bool,
     ) -> bool {
         let active_frame = self.frame_seq;
         self.inputs
@@ -285,41 +619,76 @@ impl<I, T, S> KeyedInputStore<I, T, S> {
             || self.textareas.values().any(|entry| {
                 entry.last_seen_frame == active_frame && is_textarea_focused(&entry.entity)
             })
+            || self.selects.values().any(|entry| {
+                entry.last_seen_frame == active_frame
+                    && entry.last_searchable
+                    && is_select_focused(&entry.entity)
+            })
     }
 
     fn remove(&mut self, key: &str) -> bool {
         let removed_input = self.inputs.remove(key).is_some();
         let removed_textarea = self.textareas.remove(key).is_some();
+        let removed_slider = self.sliders.remove(key).is_some();
+        let removed_select = self.selects.remove(key).is_some();
+        let removed_scroll = self.scroll_handles.remove(key).is_some();
         self.touched_inputs.remove(key);
         self.touched_textareas.remove(key);
-        removed_input || removed_textarea
+        self.touched_sliders.remove(key);
+        self.touched_selects.remove(key);
+        self.touched_scroll_handles.remove(key);
+        self.prune_stale_aliases();
+        removed_input || removed_textarea || removed_slider || removed_select || removed_scroll
     }
 
     fn retain_keys(&mut self, active: &HashSet<String>) {
         self.inputs.retain(|k, _| active.contains(k));
         self.textareas.retain(|k, _| active.contains(k));
+        self.sliders.retain(|k, _| active.contains(k));
+        self.selects.retain(|k, _| active.contains(k));
+        self.scroll_handles.retain(|k, _| active.contains(k));
         if self.frame_tracking {
             self.touched_inputs.retain(|k| active.contains(k));
             self.touched_textareas.retain(|k| active.contains(k));
+            self.touched_sliders.retain(|k| active.contains(k));
+            self.touched_selects.retain(|k| active.contains(k));
+            self.touched_scroll_handles.retain(|k| active.contains(k));
         }
+        self.prune_stale_aliases();
     }
 
     fn clear_prefix(&mut self, prefix: &str) -> usize {
         let before = self.len();
         self.inputs.retain(|k, _| !k.starts_with(prefix));
         self.textareas.retain(|k, _| !k.starts_with(prefix));
+        self.sliders.retain(|k, _| !k.starts_with(prefix));
+        self.selects.retain(|k, _| !k.starts_with(prefix));
+        self.scroll_handles.retain(|k, _| !k.starts_with(prefix));
         if self.frame_tracking {
             self.touched_inputs.retain(|k| !k.starts_with(prefix));
             self.touched_textareas.retain(|k| !k.starts_with(prefix));
+            self.touched_sliders.retain(|k| !k.starts_with(prefix));
+            self.touched_selects.retain(|k| !k.starts_with(prefix));
+            self.touched_scroll_handles
+                .retain(|k| !k.starts_with(prefix));
         }
+        self.prune_stale_aliases();
         before - self.len()
     }
 
     fn clear(&mut self) {
         self.inputs.clear();
         self.textareas.clear();
+        self.sliders.clear();
+        self.selects.clear();
+        self.scroll_handles.clear();
+        self.focus_aliases.clear();
+        self.scroll_aliases.clear();
         self.touched_inputs.clear();
         self.touched_textareas.clear();
+        self.touched_sliders.clear();
+        self.touched_selects.clear();
+        self.touched_scroll_handles.clear();
         self.frame_tracking = false;
     }
 
@@ -328,6 +697,9 @@ impl<I, T, S> KeyedInputStore<I, T, S> {
         self.frame_tracking = true;
         self.touched_inputs.clear();
         self.touched_textareas.clear();
+        self.touched_sliders.clear();
+        self.touched_selects.clear();
+        self.touched_scroll_handles.clear();
     }
 
     fn end_frame(&mut self) -> usize {
@@ -337,18 +709,36 @@ impl<I, T, S> KeyedInputStore<I, T, S> {
         let before = self.len();
         let touched_inputs = std::mem::take(&mut self.touched_inputs);
         let touched_textareas = std::mem::take(&mut self.touched_textareas);
+        let touched_sliders = std::mem::take(&mut self.touched_sliders);
+        let touched_selects = std::mem::take(&mut self.touched_selects);
+        let touched_scroll_handles = std::mem::take(&mut self.touched_scroll_handles);
         self.inputs.retain(|k, _| touched_inputs.contains(k));
         self.textareas.retain(|k, _| touched_textareas.contains(k));
+        self.sliders.retain(|k, _| touched_sliders.contains(k));
+        self.selects.retain(|k, _| touched_selects.contains(k));
+        self.scroll_handles
+            .retain(|k, _| touched_scroll_handles.contains(k));
         self.frame_tracking = false;
+        self.prune_stale_aliases();
         before - self.len()
     }
 }
 
-/// Manages persistent `gpui-component` [`InputState`] and [`TextareaState`] entities
-/// across render frames while synchronizing programmatic Rust state updates cleanly.
+type GpuiWidgetStore = KeyedInputStore<
+    Entity<InputState>,
+    Entity<TextareaState>,
+    Entity<SliderState>,
+    Entity<SelectState<SearchableVec<String>>>,
+    ScrollHandle,
+    Subscription,
+>;
+
+/// Manages persistent `gpui-component` widget state entities ([`InputState`], [`TextareaState`],
+/// [`SliderState`], [`SelectState`]) and GPUI [`ScrollHandle`] instances across render frames
+/// while synchronizing programmatic Rust state updates cleanly.
 #[derive(Default)]
 pub struct InputHost {
-    store: KeyedInputStore<Entity<InputState>, Entity<TextareaState>, Subscription>,
+    store: GpuiWidgetStore,
 }
 
 impl fmt::Debug for InputHost {
@@ -356,6 +746,9 @@ impl fmt::Debug for InputHost {
         f.debug_struct("InputHost")
             .field("inputs", &self.store.inputs.len())
             .field("textareas", &self.store.textareas.len())
+            .field("sliders", &self.store.sliders.len())
+            .field("selects", &self.store.selects.len())
+            .field("scroll_handles", &self.store.scroll_handles.len())
             .finish()
     }
 }
@@ -389,8 +782,9 @@ impl InputHost {
         Self::default()
     }
 
-    /// Returns `true` if any mounted `InputHost` input/textarea or any other GPUI text input
-    /// surface (dialogs, sheets, Inspector editors, `NumberInput`, `TimeField`) currently holds focus.
+    /// Returns `true` if any mounted `InputHost` input/textarea/searchable-select or any other GPUI
+    /// text input surface (dialogs, sheets, Inspector editors, `NumberInput`, `TimeField`) currently
+    /// holds focus.
     ///
     /// Uses `window.context_stack()` alongside `self.store` rather than
     /// `gpui_component::WindowExt::has_focused_input`, because `WindowExt` requires `(&mut Window, &mut App)`
@@ -400,20 +794,21 @@ impl InputHost {
         self.store.has_focused_entry(
             |entity| entity.read(cx).focus_handle(cx).is_focused(window),
             |entity| entity.read(cx).focus_handle(cx).is_focused(window),
+            |entity| entity.read(cx).focus_handle(cx).is_focused(window),
         ) || has_focused_text_context(window, cx)
     }
 
-    /// Returns the total number of cached input and textarea entities.
+    /// Returns the total number of cached widget entities and scroll handles.
     pub fn len(&self) -> usize {
         self.store.len()
     }
 
-    /// Returns `true` if no input or textarea entities are cached.
+    /// Returns `true` if no widget entities or scroll handles are cached.
     pub fn is_empty(&self) -> bool {
         self.store.is_empty()
     }
 
-    /// Drops any cached input or textarea entry matching `key`, releasing its entity and subscription.
+    /// Drops any cached entry matching `key`, releasing its entity/handle and subscription.
     pub fn remove(&mut self, key: &str) -> bool {
         self.store.remove(key)
     }
@@ -428,7 +823,7 @@ impl InputHost {
         self.store.clear_prefix(prefix)
     }
 
-    /// Drops all cached inputs and textareas.
+    /// Drops all cached widget states, scroll handles, and aliases.
     pub fn clear(&mut self) {
         self.store.clear();
     }
@@ -444,6 +839,141 @@ impl InputHost {
     pub fn end_frame(&mut self) -> usize {
         self.store.end_frame()
     }
+
+    /// Registers a mapping from an author-supplied raw TSX `id` (e.g. `"email"`) to a scoped
+    /// `InputHost` key (e.g. `"page_login_email"`) so [`Self::focus_by_id`] resolves either form.
+    ///
+    /// Stale aliases are pruned automatically when the target key is removed or swept by
+    /// [`Self::end_frame`].
+    pub fn register_focus_alias(&mut self, raw_id: &str, key: &str) {
+        self.store.register_focus_alias(raw_id, key);
+    }
+
+    /// Focuses a hosted [`InputState`], [`TextareaState`], or [`SelectState`] by either its
+    /// raw TSX `id` alias or its scoped `InputHost` key.
+    ///
+    /// Returns `true` if a mounted widget matched `id_or_key` and received focus.
+    pub fn focus_by_id(&self, id_or_key: &str, window: &mut Window, cx: &mut App) -> bool {
+        use gpui::Focusable as _;
+        let key = self.store.resolve_focus_key(id_or_key);
+        let active_frame = self.store.frame_seq;
+        if let Some(entry) = self.store.inputs.get(key)
+            && entry.last_seen_frame == active_frame
+        {
+            let handle = entry.entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            return true;
+        }
+        if let Some(entry) = self.store.textareas.get(key)
+            && entry.last_seen_frame == active_frame
+        {
+            let handle = entry.entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            return true;
+        }
+        if let Some(entry) = self.store.selects.get(key)
+            && entry.last_seen_frame == active_frame
+        {
+            let handle = entry.entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Advances keyboard focus to the next focusable element in `window`.
+    pub fn focus_next(window: &mut Window, cx: &mut App) {
+        window.focus_next(cx);
+    }
+
+    /// Moves keyboard focus to the previous focusable element in `window`.
+    pub fn focus_previous(window: &mut Window, cx: &mut App) {
+        window.focus_prev(cx);
+    }
+
+    /// Returns (or lazily creates) a persistent [`ScrollHandle`] for `key`, optionally binding a
+    /// raw TSX `id` alias (`raw_id -> key`) for [`Self::snap_to_end`] and scroll offset queries.
+    pub fn ensure_scroll_handle(&mut self, key: &str, raw_id: Option<&str>) -> ScrollHandle {
+        self.store.mark_scroll_handle_touched(key);
+        let normalized_raw_id = raw_id.filter(|id| !id.is_empty() && *id != key);
+        let active_frame = self.store.frame_seq;
+
+        if let Some(entry) = self.store.scroll_handles.get_mut(key) {
+            entry.last_seen_frame = active_frame;
+            let prev_alias = if entry.raw_id.as_deref() != normalized_raw_id {
+                std::mem::replace(&mut entry.raw_id, normalized_raw_id.map(str::to_string))
+            } else {
+                None
+            };
+            let handle = entry.handle.clone();
+            if let Some(old) = prev_alias
+                && self.store.scroll_aliases.get(&old).map(String::as_str) == Some(key)
+            {
+                self.store.scroll_aliases.remove(&old);
+            }
+            if let Some(alias) = normalized_raw_id {
+                self.store.register_scroll_alias(alias, key);
+            }
+            return handle;
+        }
+
+        if let Some(alias) = normalized_raw_id {
+            self.store.register_scroll_alias(alias, key);
+        }
+        let handle = ScrollHandle::new();
+        self.store.scroll_handles.insert(
+            key.to_string(),
+            ScrollRecord {
+                handle: handle.clone(),
+                last_seen_frame: active_frame,
+                raw_id: normalized_raw_id.map(str::to_string),
+            },
+        );
+        handle
+    }
+
+    /// Scrolls the active [`ScrollHandle`] matching `id_or_key` (either a raw TSX `id` or scoped
+    /// `InputHost` key) to its bottom edge. Returns `true` if a matching handle was found.
+    pub fn snap_to_end(&self, id_or_key: &str) -> bool {
+        let Some(handle) = self.store.get_active_scroll_handle(id_or_key) else {
+            return false;
+        };
+        handle.scroll_to_bottom();
+        true
+    }
+
+    /// Returns the vertical scroll offset in logical pixels (non-negative distance scrolled down
+    /// from the top: `(-handle.offset().y.as_f32()).max(0.0)`), or `0.0` if no active handle
+    /// matches `key` (or its raw `id` alias).
+    pub fn scroll_offset_y(&self, key: &str) -> f32 {
+        self.store
+            .get_active_scroll_handle(key)
+            .map(|handle| (-handle.offset().y.as_f32()).max(0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Returns the horizontal scroll offset in logical pixels (non-negative distance scrolled right
+    /// from the start: `(-handle.offset().x.as_f32()).max(0.0)`), or `0.0` if no active handle
+    /// matches `key` (or its raw `id` alias).
+    pub fn scroll_offset_x(&self, key: &str) -> f32 {
+        self.store
+            .get_active_scroll_handle(key)
+            .map(|handle| (-handle.offset().x.as_f32()).max(0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Programmatically sets the scroll offset `(x, y)` in non-negative logical pixels from the
+    /// top-left origin on the active [`ScrollHandle`] matching `id_or_key`.
+    pub fn set_scroll_offset(&self, id_or_key: &str, x: f32, y: f32) -> bool {
+        let Some(handle) = self.store.get_active_scroll_handle(id_or_key) else {
+            return false;
+        };
+        let clamped_x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        let clamped_y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        handle.set_offset(point(px(-clamped_x), px(-clamped_y)));
+        true
+    }
+
     /// Returns (or lazily creates and subscribes to) a single-line [`InputState`] entity.
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_input<A: 'static>(
@@ -616,6 +1146,191 @@ impl InputHost {
         );
         entity
     }
+
+    /// Returns (or lazily creates and subscribes to) a native draggable [`SliderState`] entity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_slider<A: 'static>(
+        &mut self,
+        key: &str,
+        min: f32,
+        max: f32,
+        step: f32,
+        value: f32,
+        window: &mut Window,
+        cx: &mut Context<A>,
+        on_change: Option<SliderChangeCallback<A>>,
+    ) -> Entity<SliderState> {
+        self.store.mark_slider_touched(key);
+
+        let next_callbacks = SliderCallbacks::new(on_change);
+        let active_frame = self.store.frame_seq;
+        if let Some(entry) = self.store.sliders.get_mut(key)
+            && let Some(slot) = entry
+                .callbacks
+                .downcast_ref::<CallbackSlot<SliderCallbacks<A>>>()
+        {
+            entry.last_seen_frame = active_frame;
+            slot.replace(next_callbacks);
+            let prev_max = entry.last_max;
+            let diff = entry.compute_prop_diff(min, max, step, value);
+            if diff.any() {
+                entry.entity.update(cx, |state, cx| {
+                    if diff.min && diff.max && min > prev_max {
+                        state.set_max(max, window, cx);
+                        state.set_min(min, window, cx);
+                    } else {
+                        if diff.min {
+                            state.set_min(min, window, cx);
+                        }
+                        if diff.max {
+                            state.set_max(max, window, cx);
+                        }
+                    }
+                    if diff.step {
+                        state.set_step(step, window, cx);
+                    }
+                    if diff.value {
+                        state.set_value(SliderValue::Single(value), window, cx);
+                    }
+                });
+            }
+            return entry.entity.clone();
+        }
+
+        let entity = cx.new(|_| {
+            SliderState::new()
+                .min(min)
+                .max(max)
+                .step(step)
+                .default_value(SliderValue::Single(value))
+        });
+        let sync = Rc::new(RefCell::new(SliderSyncTracker::new(value)));
+        let synced_cb = Rc::clone(&sync);
+        let callbacks_slot = Rc::new(CallbackSlot::new(next_callbacks));
+        let callbacks_cb = Rc::clone(&callbacks_slot);
+
+        let subscription = cx.subscribe_in(
+            &entity,
+            window,
+            move |app, _slider, event: &SliderEvent, window, cx| {
+                if let SliderEvent::Change(val) = event {
+                    let current = val.end();
+                    {
+                        synced_cb.borrow_mut().record_user_change(current);
+                    }
+                    let cb = callbacks_cb.read_with(|cbs| cbs.on_change.clone());
+                    if let Some(cb) = cb {
+                        cb(app, current, window, cx);
+                    }
+                }
+            },
+        );
+        self.store.sliders.insert(
+            key.to_string(),
+            SliderRecord {
+                entity: entity.clone(),
+                sync,
+                last_seen_frame: active_frame,
+                last_min: min,
+                last_max: max,
+                last_step: step,
+                callbacks: callbacks_slot,
+                _subscription: subscription,
+            },
+        );
+        entity
+    }
+
+    /// Returns (or lazily creates and subscribes to) a native dropdown [`SelectState`] entity.
+    ///
+    /// Pass `searchable: false` for `<Select>` and `searchable: true` for `<ComboBox>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_select<A: 'static>(
+        &mut self,
+        key: &str,
+        options: &[String],
+        selected: Option<&str>,
+        searchable: bool,
+        window: &mut Window,
+        cx: &mut Context<A>,
+        on_select: Option<SelectConfirmCallback<A>>,
+    ) -> Entity<SelectState<SearchableVec<String>>> {
+        self.store.mark_select_touched(key);
+
+        let next_callbacks = SelectCallbacks::new(on_select);
+        let active_frame = self.store.frame_seq;
+        if let Some(entry) = self.store.selects.get_mut(key)
+            && entry.last_searchable == searchable
+            && let Some(slot) = entry
+                .callbacks
+                .downcast_ref::<CallbackSlot<SelectCallbacks<A>>>()
+        {
+            entry.last_seen_frame = active_frame;
+            slot.replace(next_callbacks);
+            let diff = entry.compute_prop_diff(options, selected, searchable);
+            if diff.any() {
+                let next_items = diff.options.then(|| SearchableVec::new(options.to_vec()));
+                let next_selected = selected.map(str::to_string);
+                entry.entity.update(cx, |state, cx| {
+                    if let Some(items) = next_items {
+                        state.set_items(items, window, cx);
+                    }
+                    // Re-apply selection whenever either `selected` or `options` changed so
+                    // async-loaded option lists immediately resolve a pending selected value.
+                    match next_selected.as_ref() {
+                        Some(val) => state.set_selected_value(val, window, cx),
+                        None => state.set_selected_index(None, window, cx),
+                    }
+                });
+            }
+            return entry.entity.clone();
+        }
+
+        let initial_index = selected.and_then(|sel| {
+            options
+                .iter()
+                .position(|opt| opt == sel)
+                .map(|row| IndexPath::default().row(row))
+        });
+        let items = SearchableVec::new(options.to_vec());
+        let entity =
+            cx.new(|cx| SelectState::new(items, initial_index, window, cx).searchable(searchable));
+        let sync = Rc::new(RefCell::new(SelectSyncTracker::new(selected)));
+        let synced_cb = Rc::clone(&sync);
+        let callbacks_slot = Rc::new(CallbackSlot::new(next_callbacks));
+        let callbacks_cb = Rc::clone(&callbacks_slot);
+
+        let subscription = cx.subscribe_in(
+            &entity,
+            window,
+            move |app, _select, event: &SelectEvent<SearchableVec<String>>, window, cx| {
+                let SelectEvent::Confirm(confirmed) = event;
+                {
+                    synced_cb
+                        .borrow_mut()
+                        .record_user_change(confirmed.clone());
+                }
+                let value = confirmed.clone().unwrap_or_default();
+                let cb = callbacks_cb.read_with(|cbs| cbs.on_select.clone());
+                if let Some(cb) = cb {
+                    cb(app, value, window, cx);
+                }
+            },
+        );
+        self.store.selects.insert(
+            key.to_string(),
+            SelectRecord {
+                entity: entity.clone(),
+                sync,
+                last_seen_frame: active_frame,
+                last_options: options.to_vec(),
+                last_searchable: searchable,
+                callbacks: callbacks_slot,
+                _subscription: subscription,
+            },
+        );
+        entity
+    }
 }
 
 #[cfg(test)]
@@ -631,8 +1346,10 @@ mod tests {
         }
     }
 
+    type DummyStore = KeyedInputStore<DropCounter, DropCounter, DropCounter, DropCounter, DropCounter, ()>;
+
     fn insert_dummy_input(
-        store: &mut KeyedInputStore<DropCounter, DropCounter, ()>,
+        store: &mut DummyStore,
         key: &str,
         value: &str,
         placeholder: &str,
@@ -655,7 +1372,7 @@ mod tests {
     }
 
     fn insert_dummy_textarea(
-        store: &mut KeyedInputStore<DropCounter, DropCounter, ()>,
+        store: &mut DummyStore,
         key: &str,
         value: &str,
         placeholder: &str,
@@ -671,6 +1388,74 @@ mod tests {
                 last_placeholder: placeholder.to_string(),
                 callbacks: Rc::new(CallbackSlot::new(())),
                 _subscription: (),
+            },
+        );
+    }
+
+    fn insert_dummy_slider(
+        store: &mut DummyStore,
+        key: &str,
+        min: f32,
+        max: f32,
+        step: f32,
+        value: f32,
+        drops: &Rc<Cell<usize>>,
+    ) {
+        store.mark_slider_touched(key);
+        store.sliders.insert(
+            key.to_string(),
+            SliderRecord {
+                entity: DropCounter(Rc::clone(drops)),
+                sync: Rc::new(RefCell::new(SliderSyncTracker::new(value))),
+                last_seen_frame: store.frame_seq,
+                last_min: min,
+                last_max: max,
+                last_step: step,
+                callbacks: Rc::new(CallbackSlot::new(())),
+                _subscription: (),
+            },
+        );
+    }
+
+    fn insert_dummy_select(
+        store: &mut DummyStore,
+        key: &str,
+        options: &[&str],
+        selected: Option<&str>,
+        searchable: bool,
+        drops: &Rc<Cell<usize>>,
+    ) {
+        store.mark_select_touched(key);
+        store.selects.insert(
+            key.to_string(),
+            SelectRecord {
+                entity: DropCounter(Rc::clone(drops)),
+                sync: Rc::new(RefCell::new(SelectSyncTracker::new(selected))),
+                last_seen_frame: store.frame_seq,
+                last_options: options.iter().map(|s| (*s).to_string()).collect(),
+                last_searchable: searchable,
+                callbacks: Rc::new(CallbackSlot::new(())),
+                _subscription: (),
+            },
+        );
+    }
+
+    fn insert_dummy_scroll(
+        store: &mut DummyStore,
+        key: &str,
+        raw_id: Option<&str>,
+        drops: &Rc<Cell<usize>>,
+    ) {
+        store.mark_scroll_handle_touched(key);
+        if let Some(alias) = raw_id {
+            store.register_scroll_alias(alias, key);
+        }
+        store.scroll_handles.insert(
+            key.to_string(),
+            ScrollRecord {
+                handle: DropCounter(Rc::clone(drops)),
+                last_seen_frame: store.frame_seq,
+                raw_id: raw_id.map(str::to_string),
             },
         );
     }
@@ -703,9 +1488,114 @@ mod tests {
     }
 
     #[test]
+    fn slider_sync_tracker_and_prop_diff_suppress_echo_within_tolerance() {
+        let mut tracker = SliderSyncTracker::new(50.0);
+        assert!(!tracker.take_programmatic_sync(50.0));
+        assert!(!tracker.take_programmatic_sync(50.0 + 5e-6));
+
+        tracker.record_user_change(72.5);
+        assert!(!tracker.take_programmatic_sync(72.5));
+        assert!(!tracker.take_programmatic_sync(72.5 - 1e-6));
+        assert!(tracker.take_programmatic_sync(72.51));
+        assert!(!tracker.take_programmatic_sync(72.51));
+
+        let drops = Rc::new(Cell::new(0));
+        let mut store = DummyStore::default();
+        insert_dummy_slider(&mut store, "vol", 0.0, 100.0, 1.0, 40.0, &drops);
+        let slider = store.sliders.get_mut("vol").unwrap();
+
+        let unchanged = slider.compute_prop_diff(0.0, 100.0, 1.0, 40.0 + 1e-6);
+        assert!(!unchanged.any());
+
+        let range_change = slider.compute_prop_diff(10.0, 200.0, 5.0, 40.0);
+        assert!(range_change.any());
+        assert_eq!(
+            range_change,
+            SliderPropDiff {
+                min: true,
+                max: true,
+                step: true,
+                value: false,
+            }
+        );
+
+        let value_change = slider.compute_prop_diff(10.0, 200.0, 5.0, 85.0);
+        assert_eq!(
+            value_change,
+            SliderPropDiff {
+                min: false,
+                max: false,
+                step: false,
+                value: true,
+            }
+        );
+        assert!(!slider.compute_prop_diff(10.0, 200.0, 5.0, 85.0).any());
+    }
+
+    #[test]
+    fn select_sync_tracker_and_prop_diff_handle_options_selected_and_echo() {
+        let mut tracker = SelectSyncTracker::new(Some("Rust"));
+        assert!(!tracker.take_programmatic_sync(Some("Rust")));
+
+        tracker.record_user_change(Some("Go".to_string()));
+        assert!(!tracker.take_programmatic_sync(Some("Go")));
+
+        assert!(tracker.take_programmatic_sync(Some("TypeScript")));
+        assert!(!tracker.take_programmatic_sync(Some("TypeScript")));
+
+        assert!(tracker.take_programmatic_sync(None));
+        assert!(!tracker.take_programmatic_sync(None));
+
+        let drops = Rc::new(Cell::new(0));
+        let mut store = DummyStore::default();
+        insert_dummy_select(
+            &mut store,
+            "lang",
+            &["Rust", "Go"],
+            Some("Rust"),
+            false,
+            &drops,
+        );
+        let select = store.selects.get_mut("lang").unwrap();
+
+        let opts_initial = vec!["Rust".to_string(), "Go".to_string()];
+        assert!(
+            !select
+                .compute_prop_diff(&opts_initial, Some("Rust"), false)
+                .any()
+        );
+
+        let opts_next = vec!["Rust".to_string(), "Go".to_string(), "Zig".to_string()];
+        let diff_opts = select.compute_prop_diff(&opts_next, Some("Rust"), false);
+        assert_eq!(
+            diff_opts,
+            SelectPropDiff {
+                options: true,
+                selected: false,
+                searchable: false,
+            }
+        );
+
+        let diff_sel_and_mode = select.compute_prop_diff(&opts_next, Some("Zig"), true);
+        assert_eq!(
+            diff_sel_and_mode,
+            SelectPropDiff {
+                options: false,
+                selected: true,
+                searchable: true,
+            }
+        );
+        assert!(
+            !select
+                .compute_prop_diff(&opts_next, Some("Zig"), true)
+                .any()
+        );
+    }
+
+    #[test]
     fn prop_diffs_trigger_only_when_value_placeholder_or_masked_changes() {
         let drops = Rc::new(Cell::new(0));
-        let mut store = KeyedInputStore::<DropCounter, DropCounter, ()>::default();
+        let mut store = DummyStore::default();
         insert_dummy_input(&mut store, "pw", "secret", "Enter password", true, &drops);
         insert_dummy_textarea(&mut store, "notes", "hello", "Write notes", &drops);
 
@@ -819,7 +1709,7 @@ mod tests {
     #[test]
     fn keyed_store_prunes_via_remove_retain_prefix_and_frame_sweep_dropping_entities() {
         let drops = Rc::new(Cell::new(0));
-        let mut store = KeyedInputStore::<DropCounter, DropCounter, ()>::default();
+        let mut store = DummyStore::default();
         assert!(store.is_empty());
         assert_eq!(store.end_frame(), 0);
 
@@ -880,6 +1770,111 @@ mod tests {
     }
 
     #[test]
+    fn keyed_store_sweeps_sliders_selects_scroll_handles_and_stale_aliases() {
+        let drops = Rc::new(Cell::new(0));
+        let mut store = DummyStore::default();
+
+        store.begin_frame();
+        insert_dummy_slider(&mut store, "page_home_vol", 0.0, 100.0, 1.0, 50.0, &drops);
+        insert_dummy_slider(&mut store, "page_home_gain", 0.0, 10.0, 0.5, 2.0, &drops);
+        insert_dummy_select(
+            &mut store,
+            "page_home_country",
+            &["US", "JP"],
+            Some("US"),
+            true,
+            &drops,
+        );
+        insert_dummy_select(
+            &mut store,
+            "page_home_theme",
+            &["Light", "Dark"],
+            Some("Dark"),
+            false,
+            &drops,
+        );
+        insert_dummy_scroll(&mut store, "page_home_feed", Some("feed"), &drops);
+        insert_dummy_scroll(&mut store, "page_home_sidebar", Some("sidebar"), &drops);
+        store.register_focus_alias("country", "page_home_country");
+        store.register_focus_alias("theme", "page_home_theme");
+        assert_eq!(store.end_frame(), 0);
+        assert_eq!(store.len(), 6);
+        assert_eq!(store.resolve_focus_key("country"), "page_home_country");
+        assert_eq!(
+            store.resolve_focus_key("page_home_country"),
+            "page_home_country"
+        );
+        assert_eq!(store.resolve_scroll_key("feed"), "page_home_feed");
+        assert!(store.get_active_scroll_handle("feed").is_some());
+        assert!(store.get_active_scroll_handle("page_home_feed").is_some());
+
+        // Frame 2: keep only vol, country, and feed; sweep gain, theme, and sidebar + their aliases.
+        store.begin_frame();
+        store.mark_slider_touched("page_home_vol");
+        store.mark_select_touched("page_home_country");
+        store.mark_scroll_handle_touched("page_home_feed");
+        assert!(store.get_active_scroll_handle("feed").is_some());
+        assert!(store.get_active_scroll_handle("sidebar").is_none());
+
+        assert_eq!(store.end_frame(), 3);
+        assert_eq!(drops.get(), 3);
+        assert_eq!(store.len(), 3);
+        assert!(store.sliders.contains_key("page_home_vol"));
+        assert!(!store.sliders.contains_key("page_home_gain"));
+        assert!(store.selects.contains_key("page_home_country"));
+        assert!(!store.selects.contains_key("page_home_theme"));
+        assert!(store.scroll_handles.contains_key("page_home_feed"));
+        assert!(!store.scroll_handles.contains_key("page_home_sidebar"));
+        assert_eq!(store.focus_aliases.get("country").map(String::as_str), Some("page_home_country"));
+        assert!(!store.focus_aliases.contains_key("theme"));
+        assert_eq!(store.scroll_aliases.get("feed").map(String::as_str), Some("page_home_feed"));
+        assert!(!store.scroll_aliases.contains_key("sidebar"));
+    }
+
+    #[test]
+    fn input_host_scroll_handles_support_raw_id_aliases_offsets_snap_and_frame_pruning() {
+        let mut host = InputHost::new();
+        host.begin_frame();
+        let feed = host.ensure_scroll_handle("page_chat_feed", Some("feed"));
+        assert_eq!(host.len(), 1);
+        assert_eq!(host.end_frame(), 0);
+
+        // Initial offset is (0, 0).
+        assert_eq!(host.scroll_offset_x("feed"), 0.0);
+        assert_eq!(host.scroll_offset_y("feed"), 0.0);
+        assert_eq!(host.scroll_offset_y("page_chat_feed"), 0.0);
+        assert_eq!(host.scroll_offset_y("missing"), 0.0);
+
+        // Programmatic scroll updates both raw_id and scoped key lookups.
+        assert!(host.set_scroll_offset("feed", 24.5, 320.0));
+        assert!(!host.set_scroll_offset("missing", 10.0, 10.0));
+        assert_eq!(host.scroll_offset_x("feed"), 24.5);
+        assert_eq!(host.scroll_offset_y("feed"), 320.0);
+        assert_eq!(host.scroll_offset_y("page_chat_feed"), 320.0);
+        assert_eq!(feed.offset(), point(px(-24.5), px(-320.0)));
+
+        // snap_to_end works via both raw_id and scoped key.
+        assert!(host.snap_to_end("feed"));
+        assert!(host.snap_to_end("page_chat_feed"));
+        assert!(!host.snap_to_end("unknown"));
+
+        // Re-ensuring with a new alias cleans up the old alias cleanly.
+        host.begin_frame();
+        let feed_same = host.ensure_scroll_handle("page_chat_feed", Some("messages"));
+        assert_eq!(host.end_frame(), 0);
+        assert_eq!(feed_same.offset(), point(px(-24.5), px(-320.0)));
+        assert!(host.snap_to_end("messages"));
+        assert!(!host.snap_to_end("feed"));
+
+        // Untouched scroll handle and alias are swept on next end_frame.
+        host.begin_frame();
+        assert_eq!(host.end_frame(), 1);
+        assert!(host.is_empty());
+        assert!(!host.snap_to_end("messages"));
+        assert_eq!(host.scroll_offset_y("messages"), 0.0);
+    }
+
+    #[test]
     fn frame_seq_filters_stale_entries_before_end_frame_and_prunes_unmounted_entries() {
         struct Probe {
             focused: Rc<Cell<bool>>,
@@ -892,120 +1887,152 @@ mod tests {
             }
         }
 
+        type ProbeStore = KeyedInputStore<Probe, Probe, (), Probe, (), ()>;
+
         let drops = Rc::new(Cell::new(0));
-        let mut store = KeyedInputStore::<Probe, Probe, ()>::default();
+        let mut store = ProbeStore::default();
 
         let search_focused = Rc::new(Cell::new(false));
         let notes_focused = Rc::new(Cell::new(false));
         let dialog_focused = Rc::new(Cell::new(false));
+        let combo_focused = Rc::new(Cell::new(false));
+        let plain_select_focused = Rc::new(Cell::new(true));
 
-        let insert_input =
-            |store: &mut KeyedInputStore<Probe, Probe, ()>, key: &str, focused: &Rc<Cell<bool>>| {
-                store.mark_input_touched(key);
-                store.inputs.insert(
+        let insert_input = |store: &mut ProbeStore, key: &str, focused: &Rc<Cell<bool>>| {
+            store.mark_input_touched(key);
+            store.inputs.insert(
+                key.to_string(),
+                InputRecord {
+                    entity: Probe {
+                        focused: Rc::clone(focused),
+                        drops: Rc::clone(&drops),
+                    },
+                    sync: Rc::new(RefCell::new(SyncTracker::new(""))),
+                    last_seen_frame: store.frame_seq,
+                    last_placeholder: String::new(),
+                    last_masked: false,
+                    callbacks: Rc::new(CallbackSlot::new(())),
+                    _subscription: (),
+                },
+            );
+        };
+        let insert_textarea = |store: &mut ProbeStore, key: &str, focused: &Rc<Cell<bool>>| {
+            store.mark_textarea_touched(key);
+            store.textareas.insert(
+                key.to_string(),
+                TextareaRecord {
+                    entity: Probe {
+                        focused: Rc::clone(focused),
+                        drops: Rc::clone(&drops),
+                    },
+                    sync: Rc::new(RefCell::new(SyncTracker::new(""))),
+                    last_seen_frame: store.frame_seq,
+                    last_placeholder: String::new(),
+                    callbacks: Rc::new(CallbackSlot::new(())),
+                    _subscription: (),
+                },
+            );
+        };
+        let insert_select =
+            |store: &mut ProbeStore, key: &str, searchable: bool, focused: &Rc<Cell<bool>>| {
+                store.mark_select_touched(key);
+                store.selects.insert(
                     key.to_string(),
-                    InputRecord {
+                    SelectRecord {
                         entity: Probe {
                             focused: Rc::clone(focused),
                             drops: Rc::clone(&drops),
                         },
-                        sync: Rc::new(RefCell::new(SyncTracker::new(""))),
+                        sync: Rc::new(RefCell::new(SelectSyncTracker::new(None))),
                         last_seen_frame: store.frame_seq,
-                        last_placeholder: String::new(),
-                        last_masked: false,
+                        last_options: Vec::new(),
+                        last_searchable: searchable,
                         callbacks: Rc::new(CallbackSlot::new(())),
                         _subscription: (),
                     },
                 );
             };
-        let insert_textarea =
-            |store: &mut KeyedInputStore<Probe, Probe, ()>, key: &str, focused: &Rc<Cell<bool>>| {
-                store.mark_textarea_touched(key);
-                store.textareas.insert(
-                    key.to_string(),
-                    TextareaRecord {
-                        entity: Probe {
-                            focused: Rc::clone(focused),
-                            drops: Rc::clone(&drops),
-                        },
-                        sync: Rc::new(RefCell::new(SyncTracker::new(""))),
-                        last_seen_frame: store.frame_seq,
-                        last_placeholder: String::new(),
-                        callbacks: Rc::new(CallbackSlot::new(())),
-                        _subscription: (),
-                    },
-                );
-            };
 
-        // Frame 0: both entries belong to active frame_seq == 0.
+        let check_focused = |store: &ProbeStore| {
+            store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get(), |p| p.focused.get())
+        };
+
+        // Frame 0: entries belong to active frame_seq == 0.
         assert_eq!(store.frame_seq, 0);
         insert_input(&mut store, "search", &search_focused);
         insert_textarea(&mut store, "notes", &notes_focused);
+        insert_select(&mut store, "combo", true, &combo_focused);
+        insert_select(&mut store, "plain_select", false, &plain_select_focused);
         assert_eq!(store.inputs["search"].last_seen_frame, 0);
         assert_eq!(store.textareas["notes"].last_seen_frame, 0);
 
-        assert!(!store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        // Non-searchable select does not report text input focus even when focused.
+        assert!(!check_focused(&store));
+        combo_focused.set(true);
+        assert!(check_focused(&store));
+        combo_focused.set(false);
+        assert!(!check_focused(&store));
+
         search_focused.set(true);
-        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert!(check_focused(&store));
         search_focused.set(false);
         notes_focused.set(true);
-        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert!(check_focused(&store));
 
         // Frame 1 begins: untouched entries remain cached until end_frame() but are immediately
         // excluded by last_seen_frame != frame_seq.
         store.begin_frame();
         assert_eq!(store.frame_seq, 1);
-        assert_eq!(store.len(), 2);
-        assert!(!store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert_eq!(store.len(), 4);
+        assert!(!check_focused(&store));
 
         // Re-touching "search" advances its last_seen_frame to 1 while "notes" stays stale at 0.
         store.mark_input_touched("search");
         assert_eq!(store.inputs["search"].last_seen_frame, 1);
         assert_eq!(store.textareas["notes"].last_seen_frame, 0);
-        assert!(!store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert!(!check_focused(&store));
 
         search_focused.set(true);
-        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert!(check_focused(&store));
         search_focused.set(false);
 
         // Newly inserted entries in frame 1 immediately receive last_seen_frame == 1.
         insert_textarea(&mut store, "dialog/body", &dialog_focused);
         assert_eq!(store.textareas["dialog/body"].last_seen_frame, 1);
         dialog_focused.set(true);
-        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert!(check_focused(&store));
 
-        // Completing frame 1 prunes only unmounted "notes" and preserves active entries.
-        assert_eq!(store.end_frame(), 1);
-        assert_eq!(drops.get(), 1);
+        // Completing frame 1 prunes unmounted "notes", "combo", and "plain_select".
+        assert_eq!(store.end_frame(), 3);
+        assert_eq!(drops.get(), 3);
         assert_eq!(store.len(), 2);
         assert!(!store.textareas.contains_key("notes"));
         assert!(store.inputs.contains_key("search"));
         assert!(store.textareas.contains_key("dialog/body"));
-        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert!(check_focused(&store));
 
         // Verify frame_seq wrapping across u64::MAX -> 0 preserves focus tracking and pruning.
         store.frame_seq = u64::MAX;
         store.begin_frame();
         assert_eq!(store.frame_seq, 0);
-        assert!(!store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert!(!check_focused(&store));
         store.mark_textarea_touched("dialog/body");
         assert_eq!(store.textareas["dialog/body"].last_seen_frame, 0);
-        assert!(store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get()));
+        assert!(check_focused(&store));
         assert_eq!(store.end_frame(), 1);
-        assert_eq!(drops.get(), 2);
+        assert_eq!(drops.get(), 4);
         assert!(!store.inputs.contains_key("search"));
         assert!(store.textareas.contains_key("dialog/body"));
     }
 
     #[test]
     fn consecutive_begin_frame_without_end_frame_tracks_remounts_and_excludes_unmounted_focus() {
-        let mut store = KeyedInputStore::<Rc<Cell<bool>>, Rc<Cell<bool>>, ()>::default();
+        type BoolStore = KeyedInputStore<Rc<Cell<bool>>, Rc<Cell<bool>>, (), (), (), ()>;
+        let mut store = BoolStore::default();
         let search_focused = Rc::new(Cell::new(true));
         let editor_focused = Rc::new(Cell::new(true));
 
-        let insert_input = |store: &mut KeyedInputStore<Rc<Cell<bool>>, Rc<Cell<bool>>, ()>,
-                            key: &str,
-                            focused: &Rc<Cell<bool>>| {
+        let insert_input = |store: &mut BoolStore, key: &str, focused: &Rc<Cell<bool>>| {
             store.mark_input_touched(key);
             store.inputs.insert(
                 key.to_string(),
@@ -1020,9 +2047,7 @@ mod tests {
                 },
             );
         };
-        let insert_textarea = |store: &mut KeyedInputStore<Rc<Cell<bool>>, Rc<Cell<bool>>, ()>,
-                               key: &str,
-                               focused: &Rc<Cell<bool>>| {
+        let insert_textarea = |store: &mut BoolStore, key: &str, focused: &Rc<Cell<bool>>| {
             store.mark_textarea_touched(key);
             store.textareas.insert(
                 key.to_string(),
@@ -1037,44 +2062,48 @@ mod tests {
             );
         };
 
+        let check_focused = |store: &BoolStore| {
+            store.has_focused_entry(|f| f.get(), |f| f.get(), |_| false)
+        };
+
         // Frame 1: mount both inputs, omit end_frame() (e.g. interrupted render pass).
         store.begin_frame();
         assert_eq!(store.frame_seq, 1);
         insert_input(&mut store, "search", &search_focused);
         insert_textarea(&mut store, "editor", &editor_focused);
-        assert!(store.has_focused_entry(|f| f.get(), |f| f.get()));
+        assert!(check_focused(&store));
 
         // Frame 2 begins without a prior end_frame(): both prior entries remain cached but must
         // not report focus until re-touched in frame 2.
         store.begin_frame();
         assert_eq!(store.frame_seq, 2);
         assert_eq!(store.len(), 2);
-        assert!(!store.has_focused_entry(|f| f.get(), |f| f.get()));
+        assert!(!check_focused(&store));
 
         // Re-touch only "editor" (leaving "search" unmounted even though its probe says focused).
         store.mark_textarea_touched("editor");
         assert_eq!(store.inputs["search"].last_seen_frame, 1);
         assert_eq!(store.textareas["editor"].last_seen_frame, 2);
-        assert!(store.has_focused_entry(|f| f.get(), |f| f.get()));
+        assert!(check_focused(&store));
 
         editor_focused.set(false);
-        assert!(!store.has_focused_entry(|f| f.get(), |f| f.get()));
+        assert!(!check_focused(&store));
 
         // Frame 3 begins (still without end_frame()): "search" remounts while "editor" unmounts.
         store.begin_frame();
         assert_eq!(store.frame_seq, 3);
-        assert!(!store.has_focused_entry(|f| f.get(), |f| f.get()));
+        assert!(!check_focused(&store));
         store.mark_input_touched("search");
         assert_eq!(store.inputs["search"].last_seen_frame, 3);
         assert_eq!(store.textareas["editor"].last_seen_frame, 2);
-        assert!(store.has_focused_entry(|f| f.get(), |f| f.get()));
+        assert!(check_focused(&store));
 
         // Now end_frame() sweeps "editor" and keeps only frame-3's remounted "search".
         assert_eq!(store.end_frame(), 1);
         assert_eq!(store.len(), 1);
         assert!(store.inputs.contains_key("search"));
         assert!(!store.textareas.contains_key("editor"));
-        assert!(store.has_focused_entry(|f| f.get(), |f| f.get()));
+        assert!(check_focused(&store));
     }
 
     #[test]
@@ -1112,5 +2141,148 @@ mod tests {
                 "expected `{raw}` NOT to be treated as a text input context"
             );
         }
+    }
+
+    #[test]
+    fn gpui_headless_hosts_slider_select_focus_and_element_tooltip() {
+        use gpui::{
+            Focusable as _, InteractiveElement as _, ParentElement as _, Render,
+            StatefulInteractiveElement as _, TestAppContext, div,
+        };
+        use gpui_component::select::Select;
+        use gpui_component::slider::Slider;
+
+        struct TestApp {
+            host: InputHost,
+            slider_val: f32,
+            slider_events: Vec<f32>,
+            options: Vec<String>,
+            selected: Option<String>,
+            select_events: Vec<String>,
+            searchable: bool,
+        }
+
+        impl Render for TestApp {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.host.begin_frame();
+                let input_state = self.host.ensure_input(
+                    "page_test_name",
+                    "Ada",
+                    "Name",
+                    false,
+                    window,
+                    cx,
+                    None,
+                    None,
+                );
+                self.host.register_focus_alias("name", "page_test_name");
+
+                let slider_state = self.host.ensure_slider(
+                    "page_test_volume",
+                    0.0,
+                    100.0,
+                    5.0,
+                    self.slider_val,
+                    window,
+                    cx,
+                    Some(Box::new(|app, v, _, _| {
+                        app.slider_val = v;
+                        app.slider_events.push(v);
+                    })),
+                );
+                let select_state = self.host.ensure_select(
+                    "page_test_lang",
+                    &self.options,
+                    self.selected.as_deref(),
+                    self.searchable,
+                    window,
+                    cx,
+                    Some(Box::new(|app, v, _, _| {
+                        app.selected = Some(v.clone());
+                        app.select_events.push(v);
+                    })),
+                );
+                self.host.register_focus_alias("lang", "page_test_lang");
+                let scroll_handle = self
+                    .host
+                    .ensure_scroll_handle("page_test_list", Some("list"));
+                self.host.end_frame();
+
+                let tip_label = String::from("Custom rich tooltip");
+                div()
+                    .id("root-box")
+                    .track_scroll(&scroll_handle)
+                    .tooltip(element_tooltip(move |_w, _cx| div().child(tip_label.clone())))
+                    .child(gpui_component::input::Input::new(&input_state))
+                    .child(Slider::new(&slider_state))
+                    .child(Select::new(&select_state))
+                    .child(crate::DrakiQrCode::new("https://draki.dev", true).total_size(140.0))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let (view, visual_cx) = cx.add_window_view(|_, _| TestApp {
+            host: InputHost::new(),
+            slider_val: 25.0,
+            slider_events: Vec::new(),
+            options: vec!["Rust".into(), "TypeScript".into()],
+            selected: Some("Rust".into()),
+            select_events: Vec::new(),
+            searchable: false,
+        });
+
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|window, app| {
+            // Focus by raw alias & scoped key, plus focus_next / focus_previous.
+            view.update(app, |this, cx| {
+                assert_eq!(this.host.len(), 4);
+                assert!(this.host.focus_by_id("name", window, cx));
+                assert!(this.host.has_focused_input(window, cx));
+                assert!(this.host.focus_by_id("lang", window, cx));
+                let select_entity = this.host.store.selects["page_test_lang"].entity.clone();
+                assert!(select_entity.read(cx).focus_handle(cx).is_focused(window));
+                assert!(!this.host.focus_by_id("nonexistent", window, cx));
+
+                InputHost::focus_next(window, cx);
+                InputHost::focus_previous(window, cx);
+
+                // Programmatic slider prop sync updates SliderState without echoing callback.
+                this.slider_val = 60.0;
+                this.options.push("Zig".into());
+                this.selected = Some("Zig".into());
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_window, app| {
+            view.update(app, |this, cx| {
+                let slider_entity = this.host.store.sliders["page_test_volume"].entity.clone();
+                assert_eq!(slider_entity.read(cx).value(), SliderValue::Single(60.0));
+                assert!(this.slider_events.is_empty());
+
+                let select_entity = this.host.store.selects["page_test_lang"].entity.clone();
+                assert_eq!(
+                    select_entity.read(cx).selected_value().map(String::as_str),
+                    Some("Zig")
+                );
+                assert!(this.select_events.is_empty());
+
+                // Toggling searchable=true recreates the select state in combobox mode and
+                // reports text-input focus when focused.
+                this.searchable = true;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|window, app| {
+            view.update(app, |this, cx| {
+                assert!(this.host.focus_by_id("lang", window, cx));
+                assert!(this.host.has_focused_input(window, cx));
+            });
+        });
     }
 }

@@ -1,35 +1,84 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
 import {
+  Column,
+  Container,
+  DRAKI_COMPONENT_SYMBOL,
   Link,
   Row,
+  Show,
   Spacer,
+  StaticEvalError,
   Text,
+  batch,
+  createContext,
+  useContext,
+  useUiState,
+  type BatchableAction,
   type BoolInput,
   type DrakiChild,
   type EventHandler,
+  type RawComponentNode,
+  type StrExpr,
+  type StringSetter,
 } from "@draki/core";
 import { GpuiButton, GpuiTab, GpuiTabBar } from "@draki/gpui-core";
 import { cn } from "./utils.ts";
 
+interface KitTabsContextValue {
+  readonly active: StrExpr;
+  readonly setActive?: StringSetter | ((value: string) => BatchableAction);
+}
+
+const KitTabsContext = createContext<KitTabsContextValue | null>(null);
+
+function isComponentOf(node: unknown, target: unknown): node is RawComponentNode {
+  return (
+    typeof node === "object" &&
+    node !== null &&
+    (node as Record<symbol, unknown>)[DRAKI_COMPONENT_SYMBOL] === true &&
+    (node as RawComponentNode).type === target
+  );
+}
+
+function flattenChildList(children: DrakiChild, out: unknown[] = []): unknown[] {
+  if (children === null || children === undefined || typeof children === "boolean") return out;
+  if (Array.isArray(children)) {
+    for (const c of children) flattenChildList(c, out);
+    return out;
+  }
+  out.push(children);
+  return out;
+}
+
 export interface KitTabsProps {
+  id?: string;
+  variant?: "pill" | "segmented" | "underline" | "outline";
+  defaultValue?: string;
+  value?: StrExpr;
+  onValueChange?: StringSetter | ((value: string) => BatchableAction);
+  className?: string;
+  children?: DrakiChild;
+}
+
+export interface KitTabsListProps {
   id?: string;
   variant?: "pill" | "segmented" | "underline" | "outline";
   className?: string;
   children?: DrakiChild;
 }
 
-/** Recessed iOS 26 Liquid Glass pill track for segmented mode controls. */
-export function KitTabs({
+export function KitTabsList({
   id,
   variant = "segmented",
   className,
   children,
-}: KitTabsProps) {
+}: KitTabsListProps) {
   return (
     <GpuiTabBar
       id={id}
       variant={variant}
+      role="tablist"
       class={cn(
         "p-0.5 gap-0.5 rounded-full bg-[#101213]/7 border border-[#151618]/6 dark:bg-white/11 dark:border-white/10",
         className,
@@ -40,7 +89,82 @@ export function KitTabs({
   );
 }
 
+/** Recessed iOS 26 Liquid Glass pill track for segmented mode controls. */
+export function KitTabs({
+  id,
+  variant = "segmented",
+  defaultValue,
+  value,
+  onValueChange,
+  className,
+  children,
+}: KitTabsProps) {
+  if (defaultValue === undefined && value === undefined) {
+    return (
+      <GpuiTabBar
+        id={id}
+        variant={variant}
+        class={cn(
+          "p-0.5 gap-0.5 rounded-full bg-[#101213]/7 border border-[#151618]/6 dark:bg-white/11 dark:border-white/10",
+          className,
+        )}
+      >
+        {children}
+      </GpuiTabBar>
+    );
+  }
+
+  let active: StrExpr;
+  let setActive: KitTabsContextValue["setActive"];
+  if (value !== undefined) {
+    active = value;
+    setActive = onValueChange;
+  } else {
+    const [tabState, setTabState] = useUiState(defaultValue!, "tab");
+    active = tabState;
+    setActive = onValueChange ?? setTabState;
+  }
+
+  const flat = flattenChildList(children);
+  const hasList = flat.some((c) => isComponentOf(c, KitTabsList));
+  const hasContent = flat.some((c) => isComponentOf(c, KitTabContent));
+
+  if (hasList) {
+    return (
+      <KitTabsContext.Provider value={{ active, setActive }}>
+        <Column class={cn("w-full gap-2", className)}>{children}</Column>
+      </KitTabsContext.Provider>
+    );
+  }
+
+  if (hasContent) {
+    const triggers = flat.filter((c) => isComponentOf(c, KitTabTrigger)) as DrakiChild[];
+    const rest = flat.filter((c) => !isComponentOf(c, KitTabTrigger)) as DrakiChild[];
+    return (
+      <KitTabsContext.Provider value={{ active, setActive }}>
+        <Column class={cn("w-full gap-2", className)}>
+          {triggers.length > 0 ? (
+            <KitTabsList id={id} variant={variant}>
+              {triggers}
+            </KitTabsList>
+          ) : null}
+          {rest}
+        </Column>
+      </KitTabsContext.Provider>
+    );
+  }
+
+  return (
+    <KitTabsContext.Provider value={{ active, setActive }}>
+      <KitTabsList id={id} variant={variant} className={className}>
+        {children}
+      </KitTabsList>
+    </KitTabsContext.Provider>
+  );
+}
+
 export interface KitTabTriggerProps {
+  value?: string;
   active?: BoolInput;
   disabled?: BoolInput;
   onClick?: EventHandler;
@@ -51,18 +175,35 @@ export interface KitTabTriggerProps {
 
 /** Interactive tab trigger with lifted monochrome Liquid Glass lens active state. */
 export function KitTabTrigger({
-  active = false,
+  value,
+  active,
   disabled,
   onClick,
   className,
   children,
   "data-testid": testId,
 }: KitTabTriggerProps) {
+  const tabsCtx = useContext(KitTabsContext);
+  const resolvedActive: BoolInput =
+    active !== undefined
+      ? active
+      : tabsCtx && value !== undefined
+        ? tabsCtx.active.eq(value)
+        : false;
+  const selectAction =
+    tabsCtx?.setActive && value !== undefined ? tabsCtx.setActive(value) : undefined;
+  const resolvedOnClick: EventHandler | undefined =
+    selectAction && onClick
+      ? batch(selectAction, onClick as BatchableAction)
+      : ((selectAction ?? onClick) as EventHandler | undefined);
+
   return (
     <GpuiTab
+      role="tab"
+      aria-selected={resolvedActive}
       disabled={disabled}
-      onClick={onClick}
-      data-active={active}
+      onClick={resolvedOnClick}
+      data-active={resolvedActive}
       data-testid={testId}
       class={cn(
         "px-3.5 py-1 rounded-full text-xs font-medium transition-colors duration-200",
@@ -73,6 +214,35 @@ export function KitTabTrigger({
     >
       {children}
     </GpuiTab>
+  );
+}
+
+export interface KitTabContentProps {
+  value: string;
+  className?: string;
+  children?: DrakiChild;
+  "data-testid"?: string;
+}
+
+export function KitTabContent({
+  value,
+  className,
+  children,
+  "data-testid": testId,
+}: KitTabContentProps) {
+  const tabsCtx = useContext(KitTabsContext);
+  if (!tabsCtx) {
+    throw new StaticEvalError(
+      `<KitTabContent value="${value}"> must be rendered inside <KitTabs defaultValue="..." /> or <KitTabs value={...} />.`,
+      { tag: "KitTabContent" },
+    );
+  }
+  return (
+    <Show when={tabsCtx.active.eq(value)}>
+      <Container role="tabpanel" class={cn("w-full", className)} data-testid={testId}>
+        {children}
+      </Container>
+    </Show>
   );
 }
 

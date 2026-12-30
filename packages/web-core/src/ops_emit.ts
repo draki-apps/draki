@@ -1,5 +1,5 @@
 import { toSnakeCase, type IrExpr, type LocalStateDecl } from "@draki/core";
-import type { EmitViewContext } from "./emit/context.ts";
+import { isLoopItemOwned, type EmitViewContext } from "./emit/context.ts";
 import {
   assertIdent,
   formatF64,
@@ -36,6 +36,11 @@ export const COPY_RETURN_OPS: ReadonlySet<string> = new Set([
   "num_gte",
   "num_lt",
   "num_lte",
+  "num_add",
+  "num_sub",
+  "num_mul",
+  "num_div",
+  "num_rem",
   "any",
   "all",
   "count",
@@ -75,7 +80,7 @@ export function emitOpVarExpr(
 function isBorrowedScalar(arg: IrExpr, ctx: EmitViewContext): boolean {
   return (
     (arg.kind === "op_var" && (!arg.path || arg.path.length === 0)) ||
-    (arg.kind === "loop_item" && !ctx.loopItemOwned && arg.path.length === 0)
+    (arg.kind === "loop_item" && !isLoopItemOwned(arg.var_name, ctx) && arg.path.length === 0)
   );
 }
 
@@ -85,11 +90,11 @@ function emitRefArg(
   cb: OpEmitCallbacks,
 ): string {
   if (arg.kind === "state") {
-    return `&${statePathExpr(arg.path, ctx, arg.source)}`;
+    return `&${statePathExpr(arg.path, ctx, arg.source, arg.index_var)}`;
   }
   if (arg.kind === "loop_item") {
     const code = loopItemExpr(arg.var_name, arg.path);
-    return ctx.loopItemOwned || arg.path.length > 0 ? `&${code}` : code;
+    return isLoopItemOwned(arg.var_name, ctx) || arg.path.length > 0 ? `&${code}` : code;
   }
   if (arg.kind === "op_var") {
     return emitOpVarExpr(arg, true);
@@ -115,7 +120,7 @@ function emitF32Arg(
 ): string {
   if (arg.kind === "literal_number") return formatFloat(arg.value);
   if (arg.kind === "state" && cb.lookupDecl(arg.path, ctx, arg.source)?.kind === "float") {
-    return statePathExpr(arg.path, ctx, arg.source);
+    return statePathExpr(arg.path, ctx, arg.source, arg.index_var);
   }
   const code = cb.emitExpr(arg, ctx);
   return isBorrowedScalar(arg, ctx) ? `(*${code}) as f32` : `(${code}) as f32`;
@@ -147,16 +152,32 @@ function emitPredLambdaArg(
   return cb.emitExpr(arg, ctx);
 }
 
+function emitMapLambdaArg(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string {
+  if (arg.kind === "op_lambda") {
+    const params = arg.params.map((p) => assertIdent(p, "op lambda param"));
+    const bodyCode = cb.emitExpr(arg.body, ctx);
+    if (arg.body.kind === "op_var") {
+      return `|${params.join(", ")}| ${bodyCode}.clone()`;
+    }
+    return `|${params.join(", ")}| ${bodyCode}`;
+  }
+  return cb.emitExpr(arg, ctx);
+}
+
 function emitOptRefArg(
   arg: IrExpr,
   ctx: EmitViewContext,
   cb: OpEmitCallbacks,
 ): string {
-  if (arg.kind === "state") return `&${statePathExpr(arg.path, ctx, arg.source)}`;
+  if (arg.kind === "state") return `&${statePathExpr(arg.path, ctx, arg.source, arg.index_var)}`;
   if (arg.kind === "op_var") return emitOpVarExpr(arg, true);
   if (arg.kind === "loop_item") {
     const code = loopItemExpr(arg.var_name, arg.path);
-    return ctx.loopItemOwned || arg.path.length > 0 ? `&${code}` : code;
+    return isLoopItemOwned(arg.var_name, ctx) || arg.path.length > 0 ? `&${code}` : code;
   }
   const code = cb.emitExpr(arg, ctx);
   return `&${code}`;
@@ -167,7 +188,7 @@ function emitOptValArg(
   ctx: EmitViewContext,
   cb: OpEmitCallbacks,
 ): string {
-  if (arg.kind === "state") return `${statePathExpr(arg.path, ctx, arg.source)}.as_ref()`;
+  if (arg.kind === "state") return `${statePathExpr(arg.path, ctx, arg.source, arg.index_var)}.as_ref()`;
   if (arg.kind === "op_var") return `${emitOpVarExpr(arg, false)}.as_ref()`;
   if (arg.kind === "loop_item") return `${loopItemExpr(arg.var_name, arg.path)}.as_ref()`;
   const code = cb.emitExpr(arg, ctx);
@@ -210,6 +231,11 @@ function emitOpCallArgs(
     case "num_gte":
     case "num_lt":
     case "num_lte":
+    case "num_add":
+    case "num_sub":
+    case "num_mul":
+    case "num_div":
+    case "num_rem":
       return args.map((a) => emitF64Arg(a, ctx, cb));
     case "num_fmt":
       return [emitF32Arg(args[0]!, ctx, cb), emitRefArg(args[1]!, ctx, cb)];
@@ -234,7 +260,7 @@ function emitOpCallArgs(
     case "count":
       return [emitRefArg(args[0]!, ctx, cb), emitPredLambdaArg(args[1]!, ctx, cb)];
     case "map":
-      return [emitRefArg(args[0]!, ctx, cb), cb.emitExpr(args[1]!, ctx)];
+      return [emitRefArg(args[0]!, ctx, cb), emitMapLambdaArg(args[1]!, ctx, cb)];
     case "reduce":
       return [
         emitRefArg(args[0]!, ctx, cb),
@@ -263,6 +289,8 @@ export function exprUsesLoopIndex(expr: IrExpr): boolean {
   switch (expr.kind) {
     case "loop_index":
       return true;
+    case "state":
+      return Boolean(expr.index_var);
     case "method_call":
     case "op_call":
       return expr.args.some((a) => exprUsesLoopIndex(a));

@@ -18,7 +18,12 @@ import {
   type ChildNodeValidator,
   type ValidationContext,
 } from "./prop_helpers.ts";
-import { describeInvalidValue, isRawHNode } from "./source_guard.ts";
+import {
+  describeInvalidValue,
+  isRawComponentNode,
+  isRawFragment,
+  isRawHNode,
+} from "./source_guard.ts";
 
 export {
   DARK_VISUAL_PROPS,
@@ -194,6 +199,9 @@ export function lowerExplicitProp(
       if (canonicalKey === "each" && binding?.kind === "expr") {
         return { kind: "expr", expr: binding.expr };
       }
+      if (canonicalKey === "each" && binding?.kind === "loop_item") {
+        return { kind: "loop_item", var_name: binding.varName, path: binding.path };
+      }
       const msg =
         canonicalKey === "each"
           ? `<For each={...}> must receive a symbolic state array or computed expression, got ${describeInvalidValue(value)}.`
@@ -210,6 +218,7 @@ export function lowerExplicitProp(
       return { kind: "string", value };
     case "placeholder":
     case "label":
+    case "source":
     case "highlight_theme": {
       if (typeof value === "string") return { kind: "string", value };
       const binding = extractBinding(value);
@@ -257,6 +266,7 @@ export function lowerExplicitProp(
     case "on_point_click":
     case "on_resize":
     case "on_drag":
+    case "on_scroll":
     case "on_release":
     case "on_double_click":
     case "on_right_press":
@@ -322,7 +332,9 @@ export function lowerExplicitProp(
       }
       return { kind: "number", value };
     case "fallback":
-      if (isRawHNode(value)) return { kind: "node", node: validateNode(value, ctx) };
+      if (isRawHNode(value) || isRawComponentNode(value) || isRawFragment(value)) {
+        return { kind: "node", node: validateNode(value, ctx) };
+      }
       throw new StaticEvalError(`<Show fallback={...}> must receive a primitive H-Tree node, got ${describeInvalidValue(value)}.`, {
         tag,
         prop: rawKey,

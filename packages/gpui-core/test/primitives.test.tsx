@@ -16,10 +16,12 @@ import {
   createContractAction,
   createContractModelProxy,
   createStateProxy,
+  definePrimitive,
   runWithEvalContext,
   setActiveStylePlugin,
   useUiState,
   validateAndLowerNode,
+  withCompilerPlugins,
   type ListExpr,
 } from "@draki/core";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
@@ -960,5 +962,74 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
       return;
     }
     assert.equal(fmt.status, 0, `generated GPUI i18n module failed rustfmt:\n${fmt.stderr ?? ""}`);
+  });
+
+  test("GPUI EngineEmitHelpers exposes emitLoopChild, emitFloatExpr, emitItemsSliceExpr, and allocScrollHandleKey for virtualizer plugins", () => {
+    const VirtualProbe = definePrimitive<{
+      id?: string;
+      items: unknown;
+      rowHeight?: number;
+      body?: unknown;
+    }>({
+      tag: "VirtualProbe",
+      allowedProps: new Set(["id", "items", "row_height", "body"]),
+      lowerProps(rawProps, props, ctx) {
+        if (rawProps.id !== undefined) props.id = ctx.lowerValue("id", rawProps.id);
+        if (rawProps.items !== undefined) props.items = ctx.lowerValue("items", rawProps.items);
+        if (rawProps.rowHeight !== undefined) {
+          props.row_height = ctx.lowerValue("rowHeight", rawProps.rowHeight);
+        }
+        if (rawProps.body !== undefined) {
+          props.body = { kind: "node", node: ctx.lowerChildNode(rawProps.body) };
+        }
+        return new Set(["id", "items", "rowHeight", "body"]);
+      },
+    });
+
+    const state = createStateProxy<{ rows: Array<{ label: string }>; rowH: number }>();
+    const ir = validateAndLowerNode(
+      <VirtualProbe
+        id="probe-list"
+        items={state.rows}
+        rowHeight={44}
+        body={<GpuiBadge>Row</GpuiBadge>}
+      />,
+    );
+
+    const emitted = withCompilerPlugins(
+      [
+        {
+          name: "virtual-probe",
+          supportedEngines: ["gpui"],
+          emitters: {
+            gpui(node, helpers) {
+              if (node.tag !== "VirtualProbe") return undefined;
+              const scrollKey = helpers.allocScrollHandleKey!("probe-list");
+              const itemsSlice = helpers.emitItemsSliceExpr!(node.props.items!);
+              const rowH = helpers.emitFloatExpr!(node.props.row_height, "40.0_f32");
+              const bodyNode = (node.props.body as { kind: "node"; node: typeof node }).node;
+              const rowExpr = helpers.emitLoopChild!(bodyNode, {
+                indexVar: "__v_idx",
+                itemOwned: false,
+              });
+              const elId = helpers.allocElementId("vlist", "probe-list");
+              return `{ let __h = inputs.ensure_scroll_handle(${scrollKey}, Some("probe-list")); let __items = ${itemsSlice}; let __h_px = ${rowH}; gpui::div().id(${elId}).track_scroll(&__h).child((|__v_idx: usize| ${rowExpr})(0)).into_any_element() }`;
+            },
+          },
+        },
+      ],
+      () =>
+        emitGpuiNode(ir, {
+          mode: { kind: "routed_page", pages: [] },
+          unitScope: "page_home",
+          idCounter: new ViewIdCounter("page_home"),
+        }),
+    );
+
+    assert.ok(emitted.includes('inputs.ensure_scroll_handle("page_home_probe-list", Some("probe-list"))'));
+    assert.ok(emitted.includes("&(state.rows)[..]"));
+    assert.ok(emitted.includes("44.0_f32"));
+    assert.ok(emitted.includes('.track_scroll(&__h)'));
+    assert.ok(emitted.includes('child("Row")'));
   });
 });

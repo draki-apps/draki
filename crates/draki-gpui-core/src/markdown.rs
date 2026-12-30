@@ -1,7 +1,7 @@
 //! Markdown rendering helpers backed by `gpui_component::text::TextView` and a lightweight block AST.
 
 use gpui::{Div, ElementId, FontWeight, ParentElement, SharedString, Styled, div, px};
-use gpui_component::text::TextView;
+use gpui_component::text::{TextView, TextViewStyle};
 
 use crate::color::rgba_f32;
 
@@ -20,6 +20,37 @@ pub enum MarkdownBlock {
 /// Renders Markdown using `gpui_component::text::TextView::markdown` with mouse selection enabled.
 pub fn render_markdown(id: impl Into<ElementId>, source: impl Into<SharedString>) -> TextView {
     TextView::markdown(id, source).selectable(true)
+}
+
+const DEFAULT_MARKDOWN_FONT_SIZE: f32 = 14.0;
+
+fn resolve_markdown_font_size(font_size: f32) -> f32 {
+    if font_size.is_finite() && font_size > 0.0 {
+        font_size
+    } else {
+        DEFAULT_MARKDOWN_FONT_SIZE
+    }
+}
+
+/// Renders Markdown using `gpui_component::text::TextView::markdown` with mouse selection enabled
+/// and an explicit base font size (scaling body text and headings together).
+///
+/// The returned [`TextView`] supports chaining `.selectable(...)`, `.on_link_click(...)`,
+/// `.style(...)`, and standard [`gpui::Styled`] modifiers.
+pub fn render_markdown_with_size(
+    id: impl Into<ElementId>,
+    source: impl Into<SharedString>,
+    font_size: f32,
+) -> TextView {
+    let clamped = resolve_markdown_font_size(font_size);
+    let style = TextViewStyle {
+        heading_base_font_size: px(clamped),
+        ..Default::default()
+    };
+    TextView::markdown(id, source)
+        .selectable(true)
+        .text_size(px(clamped))
+        .style(style)
 }
 
 /// Parses a Markdown document into structured [`MarkdownBlock`] items.
@@ -351,5 +382,14 @@ unclosed();";
                 },
             ]
         );
+    }
+
+    #[test]
+    fn markdown_font_size_guards_invalid_values() {
+        assert_eq!(resolve_markdown_font_size(16.0), 16.0);
+        assert_eq!(resolve_markdown_font_size(0.5), 0.5);
+        for bad in [0.0, -0.0, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(resolve_markdown_font_size(bad), DEFAULT_MARKDOWN_FONT_SIZE);
+        }
     }
 }

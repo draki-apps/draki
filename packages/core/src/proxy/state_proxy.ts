@@ -66,13 +66,15 @@ export function createLoopItemProxy<T = Record<string, unknown>>(
 
 export function createStateProxy<T = Record<string, unknown>>(
   path: string[] = [],
-  options?: { source?: StateSource },
+  options?: { source?: StateSource; index_var?: string },
 ): T {
   const source = options?.source;
+  const indexVar = options?.index_var;
   const binding: StateBinding = {
     kind: "state",
     path,
     ...(source ? { source } : {}),
+    ...(indexVar ? { index_var: indexVar } : {}),
   };
 
   return new Proxy(Object.create(null), {
@@ -93,7 +95,15 @@ export function createStateProxy<T = Record<string, unknown>>(
         );
       }
       if (prop === "then" || typeof prop === "symbol") return undefined;
-      return createStateProxy([...path, prop], source ? { source } : undefined);
+      return createStateProxy(
+        [...path, prop],
+        source || indexVar
+          ? {
+              ...(source ? { source } : {}),
+              ...(indexVar ? { index_var: indexVar } : {}),
+            }
+          : undefined,
+      );
     },
     set(_target, prop) {
       throw new StaticEvalError(

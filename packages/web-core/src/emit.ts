@@ -37,7 +37,6 @@ import {
   emitComboBox,
   emitImage,
   emitInput,
-  emitLottie,
   emitMarkdown,
   emitMouseArea,
   emitPaneGrid,
@@ -52,6 +51,7 @@ import {
   emitTextEditor,
   emitTooltip,
 } from "./emit/widgets_controls.ts";
+import { emitLottie, emitLottiePoolConstants } from "./lottie_emit.ts";
 import {
   emitWebAnchor,
   emitWebCanvas,
@@ -65,6 +65,7 @@ export {
   collectReferencedImageAssets,
   createViewHoistPool,
   emitImagePoolConstants,
+  emitLottiePoolConstants,
   emitMotionCurveConstants,
   emitMotionTrackConstants,
   emitOwnedTextChildren,

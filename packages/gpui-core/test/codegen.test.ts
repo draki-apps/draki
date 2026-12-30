@@ -4,6 +4,7 @@ import { after, before, describe, test } from "node:test";
 import {
   Button,
   Column,
+  ComboBox,
   Container,
   Divider,
   For,
@@ -15,6 +16,7 @@ import {
   MouseArea,
   PaneGrid,
   Progress,
+  QrCode,
   Radio,
   Row,
   ScrollArea,
@@ -35,6 +37,9 @@ import {
   createContractAction,
   createContractModelProxy,
   dialog,
+  focus,
+  focusNext,
+  focusPrevious,
   navigate,
   notify,
   opener,
@@ -42,6 +47,7 @@ import {
   runWithEvalContext,
   screenshot,
   setActiveStylePlugin,
+  snapToEnd,
   useMarkdown,
   useParams,
   useRoute,
@@ -54,11 +60,15 @@ import {
   validateAndLowerNode,
   windows,
   type AppIrTree,
+  type BoolExpr,
+  type ListExpr,
+  type NumExpr,
   type RustContractSpec,
+  type StrExpr,
 } from "@draki/core";
 import { jsx, jsxs } from "@draki/core/jsx-runtime";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
-import { generateGpuiAppRs, gpui, gpuiTarget } from "../src/index.ts";
+import { GpuiMarkdown, generateGpuiAppRs, gpui, gpuiTarget } from "../src/index.ts";
 
 function assertValidRustSyntax(code: string): void {
   const res = spawnSync("rustfmt", ["--edition", "2024"], {
@@ -4833,5 +4843,460 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.notEqual(keys[0], keys[1], `expected distinct InputHost keys across routes, got ${JSON.stringify(keys)}`);
     assert.ok(keys[0]!.includes("page_home"));
     assert.ok(keys[1]!.includes("page_forms"));
+  });
+
+  test("emits real native GPUI Slider, Select, ComboBox, Radio, DrakiQrCode, custom Tooltip + delay, Markdown size + onLinkClick, ScrollArea track_scroll, focus aliases, and Focus/SnapToEnd effects", () => {
+    const pageEval = runWithEvalContext({}, (ctx) => {
+      const [email, setEmail] = useUiState("", "email");
+      const [volume, setVolume] = useUiState(42, "volume");
+      const [themeChoice, setThemeChoice] = useUiState("Paper", "themeChoice");
+      const [lang, setLang] = useUiState("Rust", "lang");
+      const [clickedUrl, setClickedUrl] = useUiState("", "clickedUrl");
+      const [showDetails] = useUiState(true, "showDetails");
+      const preview = useMarkdown("# Welcome\n\n[Docs](https://draki.dev)", "preview");
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          class: "w-full h-full p-4 gap-3",
+          children: [
+            jsx(Input, {
+              id: "email-field",
+              value: email,
+              placeholder: "you@example.com",
+              onChange: setEmail,
+            }),
+            jsx(Slider, {
+              min: 0,
+              max: 100,
+              step: 5,
+              value: volume,
+              onChange: setVolume,
+              class: "w-full",
+            }),
+            jsx(Select, {
+              options: ["Paper", "Obsidian", "Nord"],
+              value: themeChoice,
+              placeholder: "Choose theme",
+              onChange: setThemeChoice,
+            }),
+            jsx(ComboBox, {
+              options: ["Rust", "TypeScript", "Zig"],
+              value: lang,
+              placeholder: "Search language...",
+              onSelect: setLang,
+            }),
+            jsx(Radio, {
+              label: "Paper",
+              value: "Paper",
+              selected: themeChoice,
+              onSelect: setThemeChoice,
+            }),
+            jsx(QrCode, {
+              value: "https://draki.dev",
+              cellSize: 6,
+            }),
+            jsx(QrCode, {
+              value: email,
+              totalSize: 200,
+            }),
+            jsx(Tooltip, {
+              content: "Plain tip",
+              delay: 300,
+              children: jsx(Text, { children: "Hover plain" }),
+            }),
+            jsx(Tooltip, {
+              delay: 150,
+              content: jsxs(Column, {
+                class: "p-2 gap-1",
+                children: [
+                  jsx(Text, { class: "font-mono text-xs", children: ["Email: ", email] }),
+                  jsx(Show, {
+                    when: showDetails,
+                    children: jsx(Text, { children: "Verified" }),
+                  }),
+                ],
+              }),
+              children: jsx(Text, { children: "Hover custom" }),
+            }),
+            jsx(Markdown, {
+              items: preview,
+              onLinkClick: setClickedUrl,
+              style: { fontSize: 16 },
+            }),
+            jsx(GpuiMarkdown, {
+              id: "gpui-md",
+              source: "# Inline",
+              onLinkClick: setClickedUrl,
+              style: { fontSize: 15 },
+            }),
+            jsx(ScrollArea, {
+              id: "chat-feed",
+              class: "w-full h-48",
+              children: jsx(Text, { children: clickedUrl }),
+            }),
+            jsxs(Row, {
+              class: "gap-2",
+              children: [
+                jsx(Button, { onClick: focus("email-field"), children: "Focus Email" }),
+                jsx(Button, { onClick: focusNext(), children: "Next" }),
+                jsx(Button, { onClick: focusPrevious(), children: "Prev" }),
+                jsx(Button, { onClick: snapToEnd("chat-feed"), children: "Bottom" }),
+              ],
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-native/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-native/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-native/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+
+    // Real native widgets (no fake stubs)
+    assert.ok(code.includes("inputs.ensure_slider("));
+    assert.ok(code.includes("gpui_component::slider::Slider::new(&__draki_slider_state)"));
+    assert.ok(!code.includes("slider_dec"));
+    assert.ok(!code.includes("slider_inc"));
+
+    assert.ok(code.includes("inputs.ensure_select("));
+    assert.ok(code.includes("gpui_component::select::Select::new(&__draki_select_state)"));
+    assert.match(
+      code,
+      /inputs\.ensure_select\([^;]+,\s*false,\s*window,\s*cx,[^;]+\);[\s\S]*?\.placeholder\("Choose theme"\)/,
+    );
+    assert.match(
+      code,
+      /inputs\.ensure_select\([^;]+,\s*true,\s*window,\s*cx,[^;]+\);[\s\S]*?\.placeholder\("Search language\.\.\."\)/,
+    );
+
+    assert.ok(code.includes("gpui_component::radio::Radio::new("));
+    assert.ok(code.includes('.label("Paper")'));
+
+    assert.ok(code.includes("draki_gpui_core::DrakiQrCode::new("));
+    assert.ok(code.includes(".cell_size(6.0_f32)"));
+    assert.ok(code.includes(".total_size(200.0_f32)"));
+    assert.ok(!code.includes('format!("QR: {}"'));
+
+    // String + custom element Tooltip + delay
+    assert.ok(code.includes("gpui_component::tooltip::Tooltip::new(__tip.clone()).build(window, cx)"));
+    assert.ok(code.includes("draki_gpui_core::element_tooltip(move |window, cx|"));
+    assert.ok(code.includes(".tooltip_show_delay(std::time::Duration::from_millis(300u64))"));
+    assert.ok(code.includes(".tooltip_show_delay(std::time::Duration::from_millis(150u64))"));
+    assert.ok(code.includes("gpui_component::ActiveTheme::theme(cx).mono_font_family.clone()"));
+
+    // Markdown size + on_link_click anchored directly to render_markdown_with_size calls
+    assert.match(
+      code,
+      /draki_gpui_core::render_markdown_with_size\([^,]+,\s*[^,]+,\s*16\.0_f32\)/,
+    );
+    assert.match(
+      code,
+      /draki_gpui_core::render_markdown_with_size\([^,]+,\s*"# Inline",\s*15\.0_f32\)/,
+    );
+    assert.ok(code.includes(".on_link_click("));
+
+    // Focus alias on explicit Input id + ScrollArea track_scroll
+    assert.ok(code.includes('inputs.register_focus_alias("email-field", "page_home_email-field")'));
+    assert.ok(
+      code.includes('inputs.ensure_scroll_handle("page_home_chat-feed", Some("chat-feed"))'),
+    );
+    assert.ok(code.includes(".track_scroll(&__draki_scroll_handle)"));
+
+    // GpuiEffect focus / snap_to_end anchored to page_home update arms + runtime handlers
+    const pageStart = code.indexOf("mod page_home {");
+    const routeStart = code.indexOf("pub enum Route {");
+    assert.ok(pageStart !== -1 && routeStart > pageStart, "expected mod page_home section");
+    const pageMod = code.slice(pageStart, routeStart);
+    assert.ok(pageMod.includes('super::GpuiEffect::Focus("email-field".to_string())'));
+    assert.ok(pageMod.includes("super::GpuiEffect::FocusNext"));
+    assert.ok(pageMod.includes("super::GpuiEffect::FocusPrevious"));
+    assert.ok(pageMod.includes('super::GpuiEffect::SnapToEnd("chat-feed".to_string())'));
+    assert.ok(code.includes("self.inputs.focus_by_id(&id, win, cx);"));
+    assert.ok(code.includes("draki_gpui_core::InputHost::focus_next(win, cx);"));
+    assert.ok(code.includes("draki_gpui_core::InputHost::focus_previous(win, cx);"));
+    assert.ok(code.includes("self.inputs.snap_to_end(&id);"));
+  });
+
+  test("emits nested <For> (item_1/index_1 + loop_item each), Vec<Struct>, per-item HashMap useUiState, dynamic set_expr, composable AppMessage::Batch, and NumExpr arithmetic", () => {
+    const contract: RustContractSpec = {
+      rsPath: "/tmp/draki-gpui-reusability/app/page.rs",
+      genTsPath: "/tmp/draki-gpui-reusability/app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      structs: [
+        {
+          name: "Meta",
+          fields: [{ name: "owner", rustType: "String", tsType: "string" }],
+        },
+        {
+          name: "Project",
+          fields: [
+            { name: "id", rustType: "usize", tsType: "number" },
+            { name: "title", rustType: "String", tsType: "string" },
+            { name: "active", rustType: "bool", tsType: "boolean" },
+            { name: "tags", rustType: "Vec<String>", tsType: "readonly string[]" },
+            { name: "meta", rustType: "Meta", tsType: "Meta" },
+          ],
+        },
+      ],
+      fields: [
+        { name: "projects", rustType: "Vec<Project>", tsType: "readonly Project[]", autoSet: false, autoToggle: false },
+        { name: "limit", rustType: "i32", tsType: "number", autoSet: false, autoToggle: false },
+        { name: "name", rustType: "String", tsType: "string", autoSet: false, autoToggle: false },
+      ],
+      methods: [{ name: "save", kind: "action", params: [] }],
+    };
+
+    interface MetaExpr {
+      readonly owner: StrExpr;
+    }
+    interface ProjectExpr {
+      readonly id: NumExpr;
+      readonly title: StrExpr;
+      readonly active: BoolExpr;
+      readonly tags: ListExpr<string>;
+      readonly meta: MetaExpr;
+    }
+    interface Model {
+      readonly projects: ListExpr<ProjectExpr>;
+      readonly limit: NumExpr;
+      readonly name: StrExpr;
+    }
+
+    const pageEval = runWithEvalContext({}, (ctx) => {
+      const model = createContractModelProxy<Model>({
+        structs: {
+          Meta: { owner: "str" },
+          Project: {
+            id: "num",
+            title: "str",
+            active: "bool",
+            tags: "list_str",
+            meta: { struct: "Meta" },
+          },
+        },
+        fields: {
+          projects: { listStruct: "Project" },
+          limit: "num",
+          name: "str",
+        },
+      });
+      const save = createContractAction<[]>("Save");
+      const route = useRoute();
+      const theme = useTheme();
+      const [open, setOpen] = useUiState(false, "open");
+      const [count, setCount] = useUiState(1, "count");
+      const [title, setTitle] = useUiState("", "title");
+
+      const scoreExpr = count.add(model.limit).mul(2).sub(1).div(3).rem(5);
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          class: "w-full p-4 gap-3",
+          children: [
+            jsx(Text, { children: ["Score: ", scoreExpr] }),
+            jsxs(Row, {
+              class: "gap-2",
+              children: [
+                jsx(Button, { onClick: setOpen(open.not()), children: "Flip" }),
+                jsx(Button, { onClick: setCount(count.add(model.limit)), children: "Sum" }),
+                jsx(Button, { onClick: setTitle(model.name), children: "CopyName" }),
+                jsx(Button, {
+                  onClick: batch(
+                    undefined,
+                    false,
+                    setOpen(false),
+                    setTitle.clear,
+                    save,
+                    route.push("/settings"),
+                    route.clearError,
+                    theme.toggle,
+                  ),
+                  children: "ComposableBatch",
+                }),
+              ],
+            }),
+            model.projects.each((p, idx) => {
+              const [expanded, setExpanded] = useUiState(false, "expanded");
+              const [note, setNote] = useUiState("", "note");
+              const [rowScore, setRowScore] = useUiState(0, "rowScore");
+              const [rowTags, setRowTags] = useUiState(["init"] as const, "rowTags");
+              return jsx(Container, {
+                "data-expanded": expanded,
+                class: "p-2 data-[expanded]:bg-zinc-100",
+                children: jsxs(Column, {
+                  class: "gap-1",
+                  children: [
+                    jsxs(Row, {
+                      class: "gap-2",
+                      children: [
+                        jsx(Text, { children: [idx, ": ", p.title, " by ", p.meta.owner] }),
+                        jsx(Button, { onClick: setExpanded.toggle, children: "ToggleRow" }),
+                        jsx(Button, { onClick: setRowScore.inc(2), children: "IncRow" }),
+                        jsx(Button, { onClick: setNote(p.title), children: "CopyTitle" }),
+                        jsx(Button, {
+                          onClick: batch(setTitle(p.title), setCount(idx)),
+                          children: "SelectRow",
+                        }),
+                        jsx(Button, {
+                          onClick: batch(
+                            setRowTags.push(note),
+                            setRowTags.removeAt(0),
+                            setRowTags.clear,
+                          ),
+                          children: "MutateRowTags",
+                        }),
+                      ],
+                    }),
+                    jsx(Input, { value: note, onChange: setNote, placeholder: "Row note" }),
+                    jsx(Show, {
+                      when: expanded,
+                      children: jsxs(Column, {
+                        children: [
+                          jsx(Text, { children: ["Score: ", rowScore, " Note: ", note] }),
+                          p.tags.each((tag, tagIdx) => {
+                            const [tagSelected, setTagSelected] = useUiState(false, "tagSelected");
+                            return jsxs(Row, {
+                              children: [
+                                jsx(Button, {
+                                  onClick: setTagSelected.toggle,
+                                  "data-selected": tagSelected,
+                                  class: "px-2 py-1 data-[selected]:bg-blue-600",
+                                  children: [tagIdx, ":", tag],
+                                }),
+                              ],
+                            });
+                          }),
+                        ],
+                      }),
+                    }),
+                  ],
+                }),
+              });
+            }),
+          ],
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const settingsRoot = validateAndLowerNode(jsx(Text, { children: "Settings" }));
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-reusability/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-reusability/app/page.tsx",
+            rsPath: contract.rsPath,
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            contract,
+            ir: pageEval,
+          },
+          {
+            segments: [{ kind: "static", name: "settings" }],
+            tsxPath: "/tmp/draki-gpui-reusability/app/settings/page.tsx",
+            variantName: "Settings",
+            moduleName: "page_settings",
+            appMsgVariant: "PageSettings",
+            viewFnName: "view_page_settings",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/settings/page.tsx",
+              root: settingsRoot,
+            },
+          },
+        ],
+      },
+      "/tmp/draki-gpui-reusability/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+
+    // NumExpr arithmetic ops
+    assert.ok(code.includes("draki_ops::num_add("));
+    assert.ok(code.includes("draki_ops::num_sub("));
+    assert.ok(code.includes("draki_ops::num_mul("));
+    assert.ok(code.includes("draki_ops::num_div("));
+    assert.ok(code.includes("draki_ops::num_rem("));
+
+    // Loop-scoped per-item HashMap state declarations + reads + mutations
+    assert.ok(code.includes("pub expanded: std::collections::HashMap<usize, bool>,"));
+    assert.ok(code.includes("pub note: std::collections::HashMap<usize, String>,"));
+    assert.ok(code.includes("pub row_score: std::collections::HashMap<usize, i32>,"));
+    assert.ok(code.includes("pub row_tags: std::collections::HashMap<usize, Vec<String>>,"));
+    assert.ok(code.includes("pub tag_selected: std::collections::HashMap<usize, bool>,"));
+    assert.ok(code.includes("state.ui.expanded.get(&index).copied().unwrap_or(false)"));
+    assert.ok(code.includes('state.ui.note.get(&index).map(|s| s.as_str()).unwrap_or("")'));
+    assert.ok(code.includes("state.ui.tag_selected.get(&index_1).copied().unwrap_or(false)"));
+    assert.ok(code.includes("self.expanded.entry(v).or_insert(false)"));
+    assert.ok(code.includes("self.note.insert(v0, v1);"));
+
+    // Nested <For> unique loop variables & loop_item iteration
+    assert.ok(code.includes("for (index, item) in (state.data.projects.iter()).enumerate()"));
+    assert.ok(code.includes("for (index_1, item_1) in (item.tags.iter()).enumerate()"));
+    assert.ok(code.includes("item.title"));
+    assert.ok(code.includes("item.meta.owner"));
+
+    // Dynamic set_expr variants + call sites
+    assert.ok(code.includes("SetOpen(bool)"));
+    assert.ok(code.includes("SetCount(i32)"));
+    assert.ok(code.includes("SetTitle(String)"));
+    assert.ok(code.includes("BatchTitle(String, i32)"));
+
+    // Composable AppMessage::Batch with route + router + theme + local + contract actions
+    assert.ok(code.includes("Batch(Vec<AppMessage>),"));
+    assert.ok(code.includes("fn contains_theme_msg(&self) -> bool"));
+    assert.ok(code.includes("AppMessage::Batch(msgs) => {"));
+    assert.ok(code.includes("AppMessage::Batch(vec!["));
+    assert.ok(code.includes('RouterMessage::Push(Location::parse("/settings"))'));
+    assert.ok(code.includes("RouterMessage::ClearError"));
+    assert.ok(code.includes("ThemeMessage::Toggle"));
   });
 });

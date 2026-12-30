@@ -14,8 +14,9 @@ use draki_runtime::{
 use draki_runtime::shortcut::ShortcutKeyEvent;
 
 use crate::error::WebError;
+use crate::lottie::WebLottieManager;
 use crate::node::{WebKeyEvent, WebNode, WebPointerEvent};
-use crate::render::{RenderedElement, RenderedTree, render_document_html, render_tree_with_theme};
+use crate::render::{RenderedElement, RenderedTree, render_document_html, render_tree_full};
 
 /// Canonical engine identifier for the Draki Web rendering engine.
 pub const WEB_ENGINE_NAME: &str = "web";
@@ -57,6 +58,10 @@ pub enum WebEffect<M> {
     ClipboardRead(Box<dyn FnOnce(Option<String>) -> M>),
     Navigate(String),
     SetTitle(String),
+    Focus(String),
+    FocusNext,
+    FocusPrevious,
+    SnapToEnd(String),
     PluginEffect {
         event: PluginEvent,
         on_result: Option<Box<dyn FnOnce(Option<String>) -> M>>,
@@ -75,6 +80,10 @@ impl<M: 'static> WebEffect<M> {
             Self::ClipboardRead(cb) => WebEffect::ClipboardRead(Box::new(move |v| f(cb(v)))),
             Self::Navigate(url) => WebEffect::Navigate(url),
             Self::SetTitle(title) => WebEffect::SetTitle(title),
+            Self::Focus(id) => WebEffect::Focus(id),
+            Self::FocusNext => WebEffect::FocusNext,
+            Self::FocusPrevious => WebEffect::FocusPrevious,
+            Self::SnapToEnd(id) => WebEffect::SnapToEnd(id),
             Self::PluginEffect { event, on_result } => WebEffect::PluginEffect {
                 event,
                 on_result: on_result.map(|cb| -> Box<dyn FnOnce(Option<String>) -> U> {
@@ -87,6 +96,24 @@ impl<M: 'static> WebEffect<M> {
             }
         }
     }
+}
+
+/// Queued headless focus operation replayed right after `render()` refreshes the element tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeadlessFocusOp {
+    Focus(String),
+    FocusNext,
+    FocusPrevious,
+}
+
+/// Queued post-patch browser DOM command executed by `dom.rs` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingDomEffect {
+    Focus(String),
+    FocusNext,
+    FocusPrevious,
+    SnapToEnd(String),
 }
 
 /// Trait implemented by Draki-generated and custom Web applications.
@@ -204,7 +231,13 @@ pub struct WebController<A: WebApplication> {
     rendered: RenderedTree<A::Message>,
     #[cfg(feature = "motion")]
     motion: crate::motion::WebMotionManager,
+    lottie: WebLottieManager,
     clipboard: Option<String>,
+    focused_id: Option<String>,
+    snapped_to_end: Vec<String>,
+    pending_headless_focus: VecDeque<HeadlessFocusOp>,
+    #[cfg(target_arch = "wasm32")]
+    pending_dom_effects: VecDeque<PendingDomEffect>,
     current_title: String,
     last_app_title: String,
     title_overridden_in_turn: bool,
@@ -247,7 +280,13 @@ impl<A: WebApplication> WebController<A> {
             rendered: RenderedTree::default(),
             #[cfg(feature = "motion")]
             motion: crate::motion::WebMotionManager::new(),
+            lottie: WebLottieManager::new(),
             clipboard: None,
+            focused_id: None,
+            snapped_to_end: Vec::new(),
+            pending_headless_focus: VecDeque::new(),
+            #[cfg(target_arch = "wasm32")]
+            pending_dom_effects: VecDeque::new(),
             current_title: initial_title,
             last_app_title: app_title,
             title_overridden_in_turn: false,
@@ -280,6 +319,23 @@ impl<A: WebApplication> WebController<A> {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn render_revision(&self) -> u64 {
         self.render_revision
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn take_pending_dom_effects(&mut self) -> Vec<PendingDomEffect> {
+        self.pending_dom_effects.drain(..).collect()
+    }
+
+    pub fn focused_id(&self) -> Option<&str> {
+        self.focused_id.as_deref()
+    }
+
+    pub fn last_snapped_to_end(&self) -> Option<&str> {
+        self.snapped_to_end.last().map(String::as_str)
+    }
+
+    pub fn snapped_to_end(&self) -> &[String] {
+        &self.snapped_to_end
     }
 
     pub fn current_url(&self) -> Option<String> {
@@ -333,12 +389,12 @@ impl<A: WebApplication> WebController<A> {
 
     #[cfg(feature = "motion")]
     pub fn has_active_animations(&self) -> bool {
-        self.motion.has_active_animations()
+        self.motion.has_active_animations() || self.lottie.has_active_animations()
     }
 
     #[cfg(not(feature = "motion"))]
     pub fn has_active_animations(&self) -> bool {
-        false
+        self.lottie.has_active_animations()
     }
 
     /// Boots lifecycle plugins, triggers `on_mount`, and performs the initial render.
@@ -371,12 +427,15 @@ impl<A: WebApplication> WebController<A> {
         let theme = self.app.theme_mode();
         #[cfg(feature = "motion")]
         {
-            self.rendered = render_tree_with_theme(&node, theme, Some(&mut self.motion));
+            self.rendered =
+                render_tree_full(&node, theme, Some(&mut self.motion), Some(&mut self.lottie));
         }
         #[cfg(not(feature = "motion"))]
         {
-            self.rendered = render_tree_with_theme(&node, theme);
+            self.rendered = render_tree_full(&node, theme, Some(&mut self.lottie));
         }
+
+        self.apply_pending_headless_focus();
 
         self.has_rendered = true;
         self.render_revision = self.render_revision.wrapping_add(1);
@@ -512,26 +571,26 @@ impl<A: WebApplication> WebController<A> {
         true
     }
 
-    /// Advances active motion controllers by `dt_secs` and re-renders if any animation ticked
-    /// or any queued async/host command was processed.
+    /// Advances active motion and Lottie animations by `dt_secs` and re-renders if any animation
+    /// updated visual state or any queued async/host command was processed.
     pub fn tick(&mut self, dt_secs: f32) -> bool {
         let pumped = self.pump_channels_changed();
+        let (lottie_active, lottie_changed) = self.lottie.tick(dt_secs);
         #[cfg(feature = "motion")]
         {
             let had_active = self.motion.has_active_animations();
-            let active = self.motion.tick(dt_secs);
-            if had_active || active || pumped {
+            let motion_active = self.motion.tick(dt_secs);
+            if had_active || motion_active || lottie_changed || pumped {
                 self.render();
             }
-            active
+            motion_active || lottie_active
         }
         #[cfg(not(feature = "motion"))]
         {
-            let _ = dt_secs;
-            if pumped {
+            if lottie_changed || pumped {
                 self.render();
             }
-            false
+            lottie_active
         }
     }
 
@@ -873,6 +932,55 @@ impl<A: WebApplication> WebController<A> {
             .map(|el| el.draki_id.clone())
     }
 
+    fn apply_pending_headless_focus(&mut self) {
+        while let Some(op) = self.pending_headless_focus.pop_front() {
+            match op {
+                HeadlessFocusOp::Focus(id) => {
+                    self.focused_id = Some(id);
+                }
+                HeadlessFocusOp::FocusNext => {
+                    self.cycle_headless_focus(true);
+                }
+                HeadlessFocusOp::FocusPrevious => {
+                    self.cycle_headless_focus(false);
+                }
+            }
+        }
+    }
+
+    fn cycle_headless_focus(&mut self, forward: bool) {
+        let focusables: Vec<&RenderedElement> = self
+            .rendered
+            .elements
+            .iter()
+            .filter(|el| is_focusable_element(el))
+            .collect();
+        if focusables.is_empty() {
+            self.focused_id = None;
+            return;
+        }
+        let current_idx = self.focused_id.as_deref().and_then(|cur| {
+            focusables.iter().position(|el| {
+                el.id.as_deref() == Some(cur)
+                    || el.test_id.as_deref() == Some(cur)
+                    || el.draki_id == cur
+            })
+        });
+        let next_idx = match (current_idx, forward) {
+            (Some(i), true) => (i + 1) % focusables.len(),
+            (Some(i), false) => (i + focusables.len() - 1) % focusables.len(),
+            (None, true) => 0,
+            (None, false) => focusables.len() - 1,
+        };
+        let target = focusables[next_idx];
+        let label = target
+            .id
+            .as_deref()
+            .or(target.test_id.as_deref())
+            .unwrap_or(target.draki_id.as_str());
+        self.focused_id = Some(label.to_string());
+    }
+
     fn emit_web_event(&self, event: &WebEvent) {
         for listener in &self.listeners {
             listener.on_web_event(event);
@@ -994,6 +1102,34 @@ impl<A: WebApplication> WebController<A> {
                     self.emit_web_event(&WebEvent::TitleChanged(title));
                 }
             }
+            WebEffect::Focus(id) => {
+                self.focused_id = Some(id.clone());
+                self.pending_headless_focus
+                    .push_back(HeadlessFocusOp::Focus(id.clone()));
+                #[cfg(target_arch = "wasm32")]
+                self.pending_dom_effects
+                    .push_back(PendingDomEffect::Focus(id));
+            }
+            WebEffect::FocusNext => {
+                self.pending_headless_focus
+                    .push_back(HeadlessFocusOp::FocusNext);
+                #[cfg(target_arch = "wasm32")]
+                self.pending_dom_effects
+                    .push_back(PendingDomEffect::FocusNext);
+            }
+            WebEffect::FocusPrevious => {
+                self.pending_headless_focus
+                    .push_back(HeadlessFocusOp::FocusPrevious);
+                #[cfg(target_arch = "wasm32")]
+                self.pending_dom_effects
+                    .push_back(PendingDomEffect::FocusPrevious);
+            }
+            WebEffect::SnapToEnd(id) => {
+                self.snapped_to_end.push(id.clone());
+                #[cfg(target_arch = "wasm32")]
+                self.pending_dom_effects
+                    .push_back(PendingDomEffect::SnapToEnd(id));
+            }
             WebEffect::PluginEffect { event, on_result } => {
                 if let Some(cb) = on_result {
                     let capacity = self.config.event_capacity.max(1);
@@ -1044,6 +1180,32 @@ impl<A: WebApplication> Drop for WebController<A> {
 
 fn is_plugin_result_kind(kind: &str) -> bool {
     kind == "result" || kind == "pong" || kind.ends_with("_result")
+}
+
+fn is_focusable_element(el: &RenderedElement) -> bool {
+    if el.attrs.contains_key("disabled")
+        || el.attrs.get("aria-disabled").map(String::as_str) == Some("true")
+    {
+        return false;
+    }
+    if let Some(tab) = el.attrs.get("tabindex")
+        && let Ok(val) = tab.trim().parse::<i32>()
+    {
+        return val >= 0;
+    }
+    if el
+        .attrs
+        .get("contenteditable")
+        .is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    match el.tag.as_str() {
+        "button" | "textarea" | "select" => true,
+        "input" => el.attrs.get("type").map(String::as_str) != Some("hidden"),
+        "a" => el.attrs.contains_key("href"),
+        _ => false,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1319,6 +1481,18 @@ impl<A: WebApplication> WebTestDriver<A> {
 
     pub fn has_active_animations(&self) -> bool {
         self.controller.has_active_animations()
+    }
+
+    pub fn focused_id(&self) -> Option<&str> {
+        self.controller.focused_id()
+    }
+
+    pub fn last_snapped_to_end(&self) -> Option<&str> {
+        self.controller.last_snapped_to_end()
+    }
+
+    pub fn snapped_to_end(&self) -> &[String] {
+        self.controller.snapped_to_end()
     }
 
     pub fn html(&self) -> &str {

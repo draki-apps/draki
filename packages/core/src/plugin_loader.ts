@@ -8,6 +8,7 @@ import {
   type CompilerPlugin,
   type CompilerPluginModule,
 } from "./plugin.ts";
+import { resolveEngineCapabilities, type EngineCapabilities } from "./target.ts";
 import { isDrakiPackageName } from "./style/loader.ts";
 import { StaticEvalError } from "./types.ts";
 
@@ -107,8 +108,12 @@ export function clearCompilerPluginCache(): void {
 export interface PrepareCompilerPluginsOptions {
   /** Optional explicit plugin names configured in `draki.json`. */
   plugins?: readonly string[];
+  /** Primary active target engine name passed to `createCompilerPlugin({ engine, capabilities })`. */
+  engine?: string;
   /** Active target engine name(s) used to validate plugin engine compatibility. */
   engines?: readonly string[];
+  /** Optional capability overrides for the active target engine. */
+  capabilities?: Readonly<Partial<EngineCapabilities>>;
 }
 
 /**
@@ -122,8 +127,27 @@ export async function prepareCompilerPluginsForProject(
 ): Promise<CompilerPlugin[]> {
   const absProjectDir = resolve(projectDir);
   const explicitKey = options.plugins ? [...options.plugins].sort().join(",") : "";
-  const enginesKey = options.engines ? [...options.engines].sort().join(",") : "";
-  const cacheKey = `${absProjectDir}::${explicitKey}::${enginesKey}`;
+  const rawEngines = [
+    ...(options.engine && options.engine.trim().length > 0 ? [options.engine.trim()] : []),
+    ...(options.engines ?? []).map((e) => e.trim()).filter(Boolean),
+  ];
+  const targetEngines = Array.from(new Set(rawEngines));
+  const primaryEngine =
+    options.engine && options.engine.trim().length > 0
+      ? options.engine.trim()
+      : targetEngines.length === 1
+        ? targetEngines[0]
+        : undefined;
+  const resolvedCapabilities = primaryEngine
+    ? resolveEngineCapabilities(primaryEngine, options.capabilities)
+    : options.capabilities
+      ? Object.freeze({ ...options.capabilities })
+      : undefined;
+  const enginesKey = [...targetEngines].sort().join(",");
+  const capsKey = resolvedCapabilities
+    ? JSON.stringify(Object.entries(resolvedCapabilities).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+    : "";
+  const cacheKey = `${absProjectDir}::${explicitKey}::${primaryEngine ?? ""}::${enginesKey}::${capsKey}`;
 
   if (COMPILER_PLUGIN_CACHE.has(cacheKey)) {
     const cached = COMPILER_PLUGIN_CACHE.get(cacheKey)!;
@@ -146,7 +170,6 @@ export async function prepareCompilerPluginsForProject(
     }
   }
 
-  const targetEngines = options.engines?.filter((e) => e.trim().length > 0) ?? [];
   const loaded: CompilerPlugin[] = [];
   for (const name of depNames) {
     if (!isDrakiPackageName(name)) continue;
@@ -174,7 +197,12 @@ export async function prepareCompilerPluginsForProject(
         `Compiler plugin "${name}" (${entryPath}) must export createCompilerPlugin().`,
       );
     }
-    const plugin = await mod.createCompilerPlugin({ projectDir: absProjectDir });
+    const plugin = await mod.createCompilerPlugin({
+      projectDir: absProjectDir,
+      ...(primaryEngine ? { engine: primaryEngine } : {}),
+      ...(targetEngines.length > 0 ? { engines: targetEngines } : {}),
+      ...(resolvedCapabilities ? { capabilities: resolvedCapabilities } : {}),
+    });
     if (targetEngines.length > 0) {
       const unsupported = targetEngines.find((e) => !pluginSupportsEngine(plugin, e));
       if (unsupported) {

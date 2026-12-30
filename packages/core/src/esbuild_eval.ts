@@ -398,7 +398,7 @@ function unwrapEsbuildFailure(err: unknown, entryPath: string): never {
 export async function bundleWithEsbuild(
   options: EsbuildBundleOptions,
 ): Promise<BundledPageArtifact> {
-  const absEntry = resolve(options.entry);
+  const absEntry = canonicalOrResolved(options.entry);
   if (!isFile(absEntry)) {
     throw new StaticEvalError(`Entry module not found: "${absEntry}".`);
   }

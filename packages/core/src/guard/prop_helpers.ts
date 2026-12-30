@@ -8,12 +8,18 @@ import {
   type IrValue,
   type StateSource,
 } from "../types.ts";
-import { describeInvalidValue, isRawHNode } from "./source_guard.ts";
+import {
+  describeInvalidValue,
+  isRawComponentNode,
+  isRawFragment,
+  isRawHNode,
+} from "./source_guard.ts";
 
 export interface ValidationContext {
   allowSlot: boolean;
   allowedSlots: Set<string>;
   seenSlots: Map<string, number>;
+  loopDepth?: number;
 }
 
 export type ChildNodeValidator = (raw: unknown, ctx: ValidationContext) => IrNode;
@@ -41,6 +47,7 @@ export const PROP_ALIASES: Record<string, string> = {
   onSliceClick: "on_point_click",
   onResize: "on_resize",
   onDrag: "on_drag",
+  onScroll: "on_scroll",
   paddingX: "padding_x",
   paddingY: "padding_y",
   separatorX: "separator_x",
@@ -96,11 +103,13 @@ export const REMOVED_FLAT_STYLE_ALIASES = new Set([
 export function stateBindingToIr(binding: {
   path: string[];
   source?: StateSource;
+  index_var?: string;
 }): IrValue {
   return {
     kind: "state",
     path: binding.path,
     ...(binding.source ? { source: binding.source } : {}),
+    ...(binding.index_var ? { index_var: binding.index_var } : {}),
   };
 }
 
@@ -171,7 +180,9 @@ export function lowerContentProp(
   validateNode: ChildNodeValidator,
 ): IrValue {
   if (tag === "Tooltip") {
-    if (isRawHNode(value)) return { kind: "node", node: validateNode(value, ctx) };
+    if (isRawHNode(value) || isRawComponentNode(value) || isRawFragment(value)) {
+      return { kind: "node", node: validateNode(value, ctx) };
+    }
     if (typeof value === "string") return { kind: "string", value };
     const binding = extractBinding(value);
     if (binding?.kind === "state" && binding.path.length > 0) {

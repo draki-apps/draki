@@ -10,6 +10,7 @@ import {
   type MotionTransition,
   type MotionVariants,
   type PrimitiveSpec,
+  type RawComponentNode,
   type RawFragment,
   type RawHNode,
 } from "./types.ts";
@@ -19,8 +20,10 @@ export interface BaseStyleSugarProps {
   className?: string;
   /** Standard React-like inline CSS properties lowered by `@draki/core`'s built-in Attribute Transform. */
   style?: DrakiStyleObject;
+  role?: StrInput;
   children?: DrakiChild;
   [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 export const INTERACTIVE_STYLE_PROPS: ReadonlySet<string> = new Set([
@@ -45,7 +48,7 @@ export function definePrimitive<TProps>(spec: PrimitiveSpec) {
 
 export interface ShowProps {
   when: BoolInput;
-  fallback?: RawHNode | RawFragment;
+  fallback?: RawHNode | RawFragment | RawComponentNode;
   children?: DrakiChild;
 }
 
@@ -84,7 +87,7 @@ export const Motion = definePrimitive<MotionProps>(MOTION_PRIMITIVE_SPEC);
 
 export interface ForProps<T = unknown> {
   each: ListInput<T>;
-  children: (item: T, index: number) => RawHNode | RawFragment;
+  children: (item: T, index: number) => RawHNode | RawFragment | RawComponentNode;
 }
 
 /** Target-agnostic compile-time list rendering primitive (`<For each={state.items}>{(item) => ...}</For>`). */

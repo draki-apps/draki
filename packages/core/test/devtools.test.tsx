@@ -233,7 +233,7 @@ describe("@draki/core DevTools metadata & manifest collector", () => {
       );
     }
 
-    assert.throws(() => <BrokenComponent />, /boom/);
+    assert.throws(() => validateAndLowerNode(<BrokenComponent />), /boom/);
 
     const ir = validateAndLowerNode(<RootView />);
     assert.deepEqual(ir.debug?.componentStack, ["RootView"]);

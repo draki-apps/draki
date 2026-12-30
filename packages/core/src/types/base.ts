@@ -4,11 +4,17 @@ export const DRAKI_BINDING_SYMBOL = Symbol.for("draki.binding");
 export const DRAKI_PRIMITIVE_SYMBOL = Symbol.for("draki.primitive");
 export const DRAKI_HNODE_SYMBOL = Symbol.for("draki.hnode");
 export const DRAKI_FRAGMENT_SYMBOL = Symbol.for("draki.fragment");
+export const DRAKI_COMPONENT_SYMBOL = Symbol.for("draki.component");
+export const DRAKI_CONTEXT_PROVIDER_SYMBOL = Symbol.for("draki.context.provider");
 
 export type PrimitiveTag = string;
 
 export interface PrimitiveLowerContext {
   readonly tag: string;
+  /** Active target engine identifier during compile-time lowering (e.g. `"iced"`, `"gpui"`, `"web"`, or `"unknown"`). */
+  readonly engine: string;
+  /** Resolved compile-time capability flags for the active target engine. */
+  readonly capabilities: Readonly<import("../target.ts").EngineCapabilities>;
   lowerValue(rawKey: string, value: unknown): import("./ir.ts").IrValue;
   lowerEventHandler(rawKey: string, value: unknown): import("./ir.ts").IrValue;
   lowerBool(rawKey: string, value: unknown): import("./ir.ts").IrValue;
@@ -256,9 +262,23 @@ export interface RawFragment {
   children: unknown[];
 }
 
+export interface RawComponentNode {
+  [DRAKI_COMPONENT_SYMBOL]: true;
+  $$typeof: typeof DRAKI_COMPONENT_SYMBOL;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type: ((props: any) => unknown) & {
+    displayName?: string;
+    [DRAKI_CONTEXT_PROVIDER_SYMBOL]?: unknown;
+  };
+  props: Record<string, unknown>;
+  name: string;
+  debug?: IrDebugMeta;
+}
+
 export type DrakiChild =
   | RawHNode
   | RawFragment
+  | RawComponentNode
   | { $$typeof?: symbol }
   | BoolExpr
   | StrExpr<any>

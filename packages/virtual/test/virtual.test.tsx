@@ -2,28 +2,48 @@
 /** @jsxImportSource @draki/core */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   Button,
   Column,
+  For,
   StaticEvalError,
   Text,
+  createContractModelProxy,
   createStateProxy,
+  getCompilerPlugins,
   renderIrToXml,
   runWithEvalContext,
   useUiState,
   validateAndLowerNode,
+  withCompilerPlugins,
+  type AppIrTree,
+  type EngineEmitHelpers,
+  type IrDocument,
   type IrNode,
+  type RustContractSpec,
 } from "@draki/core";
 import {
+  VIRTUAL_PLUGIN_NAME,
   VirtualGrid,
   VirtualList,
   VirtualTable,
+  createCompilerPlugin,
   createVirtualizer,
   defaultRangeExtractor,
+  emitGpuiVirtualNode,
+  emitIcedVirtualNode,
+  emitWebVirtualNode,
+  registerVirtualPlugin,
   stickyRangeExtractor,
   useVirtualizer,
+  virtualCompilerPlugin,
 } from "../src/index.ts";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const expectRangeError =
   (pattern: RegExp) =>
@@ -973,22 +993,47 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       return c.node;
     };
 
-    // 0: Symbolic VirtualList lowers to ScrollArea -> Container -> Column -> For
+    // 0: Symbolic VirtualList lowers to plugin-owned VirtualList IR node with virtual_spec + <For>
     const symList = getChildNode(ir, 0);
-    assert.equal(symList.tag, "ScrollArea");
+    assert.equal(symList.tag, "VirtualList");
     assert.deepEqual(symList.props.id, { kind: "string", value: "rows-list" });
+    assert.deepEqual(symList.props.virtual_spec, {
+      kind: "plugin_data",
+      plugin: "virtual",
+      type: "virtual_list",
+      data: {
+        id: "rows-list",
+        estimateSize: 44,
+        overscan: 2,
+        horizontal: false,
+        gap: 6,
+        paddingStart: 8,
+        paddingEnd: 12,
+        lanes: 1,
+        viewportSize: 400,
+        stickyIndices: [],
+      },
+    });
+    assert.deepEqual(symList.props.items, { kind: "state", path: ["rows"] });
+    assert.deepEqual(symList.props.scroll_offset, {
+      kind: "state",
+      path: ["virtual_rows_h_list_scroll_offset"],
+      source: "ui",
+    });
+    assert.deepEqual(symList.props.on_scroll, {
+      kind: "local_setter",
+      field: "virtual_rows_h_list_scroll_offset",
+      valueKind: "number",
+    });
     assert.ok(symList.debug?.dataAttrs?.includes("virtual-id"));
     assert.ok(symList.debug?.dataAttrs?.includes("virtual-kind"));
     assert.ok(symList.debug?.dataAttrs?.includes("virtual-overscan"));
-    const symViewport = getChildNode(symList, 0);
-    assert.equal(symViewport.tag, "Container");
-    const symTrack = getChildNode(symViewport, 0);
-    assert.equal(symTrack.tag, "Column");
-    assert.deepEqual(symTrack.props.spacing, { kind: "number", value: 6 });
-    assert.equal(getChildNode(symTrack, 0).tag, "For");
+    assert.deepEqual(symList.attrs?.["data-virtual-id"], { kind: "string", value: "rows-list" });
+    assert.equal(getChildNode(symList, 0).tag, "For");
 
     // 1: 100,000-item static VirtualList windows to sticky[0] + exact 49_999..=50_010
     const staticList = getChildNode(ir, 1);
+    assert.equal(staticList.tag, "ScrollArea");
     const staticTrack = getChildNode(getChildNode(staticList, 0), 0);
     const staticLabels = staticTrack.children.map((c) => {
       assert.equal(c.kind, "node");
@@ -1001,9 +1046,14 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       ...Array.from({ length: 12 }, (_, k) => `Row #${49_999 + k}`),
     ]);
 
-    // 2: Horizontal VirtualList uses Row track
+    // 2: Horizontal symbolic VirtualList lowers to VirtualList with horizontal: true and auto-allocated scroll state
     const horizList = getChildNode(ir, 2);
-    assert.equal(getChildNode(getChildNode(horizList, 0), 0).tag, "Row");
+    assert.equal(horizList.tag, "VirtualList");
+    assert.equal(horizList.props.virtual_spec?.kind, "plugin_data");
+    assert.equal((horizList.props.virtual_spec.data as { horizontal: boolean }).horizontal, true);
+    assert.equal(horizList.props.scroll_offset?.kind, "state");
+    assert.equal(horizList.props.on_scroll?.kind, "local_setter");
+    assert.equal(getChildNode(horizList, 0).tag, "For");
 
     // 3: Static VirtualGrid verifies exact shortest-lane item distribution (["A", "D"] vs ["B", "C"])
     const grid = getChildNode(ir, 3);
@@ -1022,15 +1072,30 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.deepEqual(extractLaneTexts(getChildNode(gridTrack, 0)), ["A", "D"]);
     assert.deepEqual(extractLaneTexts(getChildNode(gridTrack, 1)), ["B", "C"]);
 
-    // 4: VirtualTable with stickyHeader={false} places header inside ScrollArea track above <For>
+    // 4: Symbolic VirtualTable with stickyHeader={false} lowers to VirtualTable with header prop + <For>
     const tableWrapper = getChildNode(ir, 4);
-    assert.equal(tableWrapper.tag, "Container");
+    assert.equal(tableWrapper.tag, "VirtualTable");
     assert.deepEqual(tableWrapper.props.radius, { kind: "number", value: 8 });
-    const bodyScroll = getChildNode(tableWrapper, 0);
-    assert.equal(bodyScroll.tag, "ScrollArea");
-    const bodyTrack = getChildNode(getChildNode(bodyScroll, 0), 0);
-    assert.equal(bodyTrack.tag, "Column");
-    const headerRow = getChildNode(bodyTrack, 0);
+    assert.deepEqual(tableWrapper.props.virtual_spec, {
+      kind: "plugin_data",
+      plugin: "virtual",
+      type: "virtual_table",
+      data: {
+        id: "users-table",
+        estimateSize: 36,
+        overscan: 2,
+        horizontal: false,
+        gap: 0,
+        paddingStart: 0,
+        paddingEnd: 0,
+        lanes: 1,
+        viewportSize: 360,
+        stickyIndices: [],
+        stickyHeader: false,
+      },
+    });
+    assert.ok(tableWrapper.props.header && tableWrapper.props.header.kind === "node");
+    const headerRow = tableWrapper.props.header.node;
     assert.equal(headerRow.tag, "Row");
     assert.equal(headerRow.children.length, 3);
     assert.deepEqual(getChildNode(headerRow, 0).props.width, {
@@ -1042,7 +1107,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       kind: "length",
       mode: "fill",
     });
-    const bodyFor = getChildNode(bodyTrack, 1);
+    const bodyFor = getChildNode(tableWrapper, 0);
     assert.equal(bodyFor.tag, "For");
     // Verify cell[0] auto-wrapped bare binding in <Text>, cell[1] did NOT double-wrap <Text>, cell[2] null is empty
     const bodyRowTemplate = getChildNode(bodyFor, 0);
@@ -1050,12 +1115,27 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.equal(getChildNode(getChildNode(bodyRowTemplate, 1), 0).tag, "Text");
     assert.equal(getChildNode(bodyRowTemplate, 2).children.length, 0);
 
-    // 5: Symbolic VirtualGrid lowers to wrapped Row -> For
+    // 5: Symbolic VirtualGrid lowers to VirtualGrid with lanes: 3 + <For>
     const symGrid = getChildNode(ir, 5);
-    const symGridTrack = getChildNode(getChildNode(symGrid, 0), 0);
-    assert.equal(symGridTrack.tag, "Row");
-    assert.deepEqual(symGridTrack.props.wrap, { kind: "boolean", value: true });
-    assert.equal(getChildNode(symGridTrack, 0).tag, "For");
+    assert.equal(symGrid.tag, "VirtualGrid");
+    assert.deepEqual(symGrid.props.virtual_spec, {
+      kind: "plugin_data",
+      plugin: "virtual",
+      type: "virtual_grid",
+      data: {
+        id: "symbolic-grid",
+        estimateSize: 120,
+        overscan: 1,
+        horizontal: false,
+        gap: 8,
+        paddingStart: 0,
+        paddingEnd: 0,
+        lanes: 3,
+        viewportSize: 300,
+        stickyIndices: [],
+      },
+    });
+    assert.equal(getChildNode(symGrid, 0).tag, "For");
 
     // 6: Static 1000-row VirtualTable windows to exact rows Item 99..=Item 105
     const staticTable = getChildNode(ir, 6);
@@ -1080,8 +1160,9 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
 
     // Canonical XML serialization succeeds cleanly across all lowered virtual components
     const xml = renderIrToXml(ir);
-    assert.match(xml, /<ScrollArea[^>]*id="rows-list"/);
-    assert.match(xml, /<ScrollArea[^>]*id="users-table"/);
+    assert.match(xml, /<VirtualList[^>]*id="rows-list"/);
+    assert.match(xml, /<VirtualGrid[^>]*id="symbolic-grid"/);
+    assert.match(xml, /<VirtualTable[^>]*id="users-table"/);
     assert.match(xml, /<For each="self\.rows"/);
     assert.match(xml, /<Text bind="item\.name" \/>/);
   });
@@ -1332,5 +1413,392 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     for (const row of ['"Row 0"', '"Row 1"', '"Row 2"']) {
       assert.ok(gpuiRust.includes(row), `GPUI output missing ${row}`);
     }
+  });
+
+  test("registers @draki/virtual compiler plugin and emits runtime-virtualized Rust for Iced, GPUI, and Web", async (t: TestContext) => {
+    // 1. Verify package manifest declares compilerPlugin and engineCrates for iced, gpui, and web.
+    const pkg = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf8")) as {
+      draki: {
+        engines: string[];
+        compilerPlugin: string;
+        crates: Record<string, string>;
+        engineCrates: Record<string, Record<string, { version: string; features: string[] }>>;
+      };
+    };
+    assert.equal(pkg.draki.compilerPlugin, "./src/index.ts");
+    assert.deepEqual(pkg.draki.engines, ["iced", "gpui", "web"]);
+    assert.equal(pkg.draki.crates["draki-plugin-virtual"], "0.1");
+    assert.deepEqual(pkg.draki.engineCrates.iced?.["draki-plugin-virtual"]?.features, ["iced"]);
+    assert.deepEqual(pkg.draki.engineCrates.gpui?.["draki-plugin-virtual"]?.features, ["gpui"]);
+    assert.deepEqual(pkg.draki.engineCrates.web?.["draki-plugin-virtual"]?.features, ["web"]);
+
+    // 2. Verify auto-registration and createCompilerPlugin contract.
+    assert.ok(getCompilerPlugins().some((p) => p.name === VIRTUAL_PLUGIN_NAME));
+    const freshPlugin = createCompilerPlugin();
+    assert.equal(freshPlugin.name, "@draki/virtual");
+    assert.deepEqual(freshPlugin.supportedEngines, ["iced", "gpui", "web"]);
+    const unregister = registerVirtualPlugin();
+    try {
+      unregister();
+      assert.equal(
+        getCompilerPlugins().some((p) => p.name === VIRTUAL_PLUGIN_NAME),
+        false,
+      );
+    } finally {
+      registerVirtualPlugin();
+    }
+    assert.equal(
+      getCompilerPlugins().some((p) => p.name === VIRTUAL_PLUGIN_NAME),
+      true,
+    );
+
+    // Unknown tags return undefined cleanly on all 3 emitters.
+    const unknownNode: IrNode = { tag: "UnrelatedWidget", props: {}, children: [] };
+    assert.equal(emitIcedVirtualNode(unknownNode, {} as EngineEmitHelpers), undefined);
+    assert.equal(emitGpuiVirtualNode(unknownNode, {} as EngineEmitHelpers), undefined);
+    assert.equal(emitWebVirtualNode(unknownNode, {} as EngineEmitHelpers), undefined);
+
+    // 3. Emit full runtime-virtualized Rust across Iced, GPUI, and Web for VirtualList (vertical + horizontal),
+    //    VirtualGrid, VirtualTable (sticky & non-sticky), and both int & float scroll offset states.
+    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+      import("../../iced-core/src/index.ts"),
+      import("../../gpui-core/src/index.ts"),
+      import("../../web-core/src/index.ts"),
+    ]);
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [
+        { name: "rows", rustType: "Vec<RowItem>", tsType: "readonly { name: string; role: string }[]" },
+        { name: "cards", rustType: "Vec<String>", tsType: "readonly string[]" },
+      ],
+      methods: [],
+    };
+
+    interface RowItem {
+      name: string;
+      role: string;
+    }
+
+    const doc: IrDocument = runWithEvalContext({}, (ctx) => {
+      const model = createContractModelProxy<{ rows: readonly RowItem[]; cards: readonly string[] }>(
+        contract,
+      );
+      const feedVirt = useVirtualizer({
+        id: "feed-list",
+        count: 100_000,
+        estimateSize: 44,
+        overscan: 3,
+        gap: 6,
+        paddingStart: 8,
+        paddingEnd: 12,
+        stickyIndices: [0, 50],
+      });
+      const floatVirt = useVirtualizer({
+        id: "float-strip",
+        count: 500,
+        estimateSize: 120,
+        horizontal: true,
+        initialOffset: 0.5,
+      });
+
+      const root = validateAndLowerNode(
+        <Column style={{ width: "100%", height: "100%", gap: 12 }}>
+          <VirtualList
+            virtualizer={feedVirt}
+            items={model.rows}
+            height={420}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          <VirtualList
+            virtualizer={floatVirt}
+            items={model.cards}
+            width={640}
+            height={140}
+            renderItem={(card) => <Text>{card}</Text>}
+          />
+          <VirtualGrid
+            id="cards-grid"
+            items={model.cards}
+            lanes={3}
+            estimateSize={110}
+            gap={10}
+            overscan={2}
+            height={360}
+          >
+            {(card) => <Text>{card}</Text>}
+          </VirtualGrid>
+          <VirtualTable
+            id="sticky-table"
+            items={model.rows}
+            estimateRowHeight={38}
+            headerHeight={42}
+            stickyHeader={true}
+            height={400}
+            style={{ backgroundColor: "#111827", borderRadius: 8 }}
+            columns={[
+              { id: "name", header: "Name", width: 200, cell: (r) => r.name },
+              { id: "role", header: "Role", cell: (r) => <Text>{r.role}</Text> },
+            ]}
+          />
+          <VirtualTable
+            id="plain-table"
+            items={model.rows}
+            estimateRowHeight={36}
+            headerHeight={36}
+            stickyHeader={false}
+            columns={[
+              { id: "name", header: "Name", cell: (r) => r.name },
+            ]}
+          />
+        </Column>,
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/virtual-runtime/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/virtual-runtime/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_home",
+          params: [],
+          layoutIndices: [],
+          contract,
+          ir: doc,
+        },
+      ],
+    };
+
+    const assertRustfmtValid = (code: string, label: string) => {
+      const res = spawnSync("rustfmt", ["--edition", "2024", "--emit", "stdout"], {
+        input: code,
+        encoding: "utf8",
+      });
+      if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(`rustfmt not installed; skipped syntax validation for ${label}`);
+        return;
+      }
+      assert.equal(res.status, 0, `${label} failed rustfmt:\n${res.stderr ?? ""}\n--- CODE ---\n${code}`);
+    };
+
+    // --- ICED ---
+    const icedFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      iced({ outDir: "out", format: false }).emitAppRouter(tree, { projectDir: "/virtual-runtime" }),
+    );
+    const icedRust = String(icedFiles[0]!.content);
+    assertRustfmtValid(icedRust, "Iced runtime virtual page");
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("feed-list"), &state.data.rows,'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("float-strip"), &state.data.cards,'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_grid(Some("cards-grid"), &state.data.cards,'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_table(Some("sticky-table"), Some(iced::Element::from('), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_table(Some("plain-table"), None,'), icedRust);
+    assert.ok(icedRust.includes(".with_viewport_size(420.0_f32)"), icedRust);
+    assert.ok(icedRust.includes(".with_overscan(3)"), icedRust);
+    assert.ok(icedRust.includes(".with_gap(6.0_f32)"), icedRust);
+    assert.ok(icedRust.includes(".with_padding(8.0_f32, 12.0_f32)"), icedRust);
+    assert.ok(icedRust.includes(".with_sticky_indices(vec![0, 50])"), icedRust);
+    assert.ok(icedRust.includes(".with_horizontal(true)"), icedRust);
+    assert.ok(icedRust.includes(".with_lanes(3)"), icedRust);
+    assert.ok(icedRust.includes("f32::round(__scroll_offset) as i32"), icedRust);
+    assert.ok(icedRust.includes("SetVirtualFloatHStripScrollOffset(__scroll_offset)"), icedRust);
+
+    // --- GPUI ---
+    const gpuiFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      gpui({ outDir: "out", format: false }).emitAppRouter(tree, { projectDir: "/virtual-runtime" }),
+    );
+    const gpuiRust = String(gpuiFiles[0]!.content);
+    assertRustfmtValid(gpuiRust, "GPUI runtime virtual page");
+    assert.ok(gpuiRust.includes('inputs.ensure_scroll_handle("page_home_feed-list", Some("feed-list"))'), gpuiRust);
+    assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_list("feed-list", &__draki_vscroll, &(state.data.rows)[..],'), gpuiRust);
+    assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_list("float-strip", &__draki_vscroll, &(state.data.cards)[..],'), gpuiRust);
+    assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_grid("cards-grid", &__draki_vscroll, &(state.data.cards)[..],'), gpuiRust);
+    assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_table("sticky-table", &__draki_vscroll, Some('), gpuiRust);
+    assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_table("plain-table", &__draki_vscroll, None,'), gpuiRust);
+    assert.ok(gpuiRust.includes(".with_sticky_indices(vec![0, 50])"), gpuiRust);
+    assert.ok(gpuiRust.includes(".with_lanes(3)"), gpuiRust);
+    assert.ok(gpuiRust.includes(".with_horizontal(true)"), gpuiRust);
+
+    // --- WEB ---
+    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
+      generateWebAppRs(tree, "/virtual-runtime/out"),
+    );
+    assertRustfmtValid(webRust, "Web runtime virtual page");
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("feed-list", &state.data.rows,'), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("float-strip", &state.data.cards,'), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_grid("cards-grid", &state.data.cards,'), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_table("sticky-table", Some('), webRust);
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_table("plain-table", None,'), webRust);
+    assert.ok(webRust.includes(".with_viewport_size(358.0_f32)"), webRust);
+    assert.ok(webRust.includes(".with_viewport_size(0.0_f32)"), webRust);
+    assert.ok(webRust.includes("move |__scroll_offset: f32|"), webRust);
+    assert.ok(webRust.includes("f32::round(__scroll_offset) as i32"), webRust);
+    assert.ok(webRust.includes("SetVirtualFloatHStripScrollOffset(__scroll_offset)"), webRust);
+  });
+
+  test("uses upgraded Wave-2 EngineEmitHelpers hooks and nested <For> loop variable names when provided", () => {
+    const state = createStateProxy<{ groups: { items: string[] }[] }>();
+    const ir = runWithEvalContext({}, () =>
+      validateAndLowerNode(
+        <For each={state.groups}>
+          {(group) => (
+            <VirtualList id="nested-list" items={group.items} estimateSize={32} height={240}>
+              {(entry) => <Text>{entry}</Text>}
+            </VirtualList>
+          )}
+        </For>,
+      ),
+    );
+
+    const nestedListNode = ir.children[0]?.kind === "node" ? ir.children[0].node : undefined;
+    assert.ok(nestedListNode && nestedListNode.tag === "VirtualList");
+
+    const calls: string[] = [];
+    const mockHelpers: EngineEmitHelpers = {
+      engine: "gpui",
+      isRoutedPage: true,
+      devtools: false,
+      emitChild: () => "CHILD_FALLBACK",
+      emitLoopChild: (_node, opts) => {
+        calls.push(
+          `emitLoopChild:${opts.itemVar}:${opts.indexVar}:${opts.itemOwned}:${opts.itemLocalBorrow}`,
+        );
+        return "LOOP_BODY";
+      },
+      emitSingleChild: () => "SINGLE",
+      emitStringRefExpr: () => '""',
+      emitOwnedStringExpr: () => '"".to_string()',
+      emitBoolExpr: () => "false",
+      emitFloatExpr: () => "CUSTOM_OFFSET_F32",
+      emitStringListExpr: () => "Vec::new()",
+      emitItemsSliceExpr: () => "&item.items",
+      emitExpr: () => "EXPR",
+      emitLength: () => undefined,
+      isUnitAction: () => false,
+      getLocalSetterDecl: () => ({ id: "s0", kind: "float", initial: 0 }),
+      emitUnitAction: () => "MSG",
+      emitEventCallback: ({ eventParam, payloadExpr }) => `move |${eventParam}: f32| Msg(${payloadExpr})`,
+      allocElementId: (_prefix, explicitId) => `("${explicitId}", index)`,
+      allocScrollHandleKey: (explicitId) => `&format!("page_{}_{}", "${explicitId}", index)`,
+    };
+
+    const gpuiExpr = emitGpuiVirtualNode(nestedListNode, mockHelpers);
+    assert.ok(gpuiExpr);
+    assert.ok(gpuiExpr.includes('inputs.ensure_scroll_handle(&format!("page_{}_{}", "nested-list", index), Some("nested-list"))'), gpuiExpr);
+    assert.ok(gpuiExpr.includes('draki_plugin_virtual::gpui::virtual_list(("nested-list", index), &__draki_vscroll, &item.items,'), gpuiExpr);
+    assert.ok(gpuiExpr.includes(".with_scroll_offset(CUSTOM_OFFSET_F32)"), gpuiExpr);
+    assert.ok(gpuiExpr.includes("|item_1, index_1| LOOP_BODY"), gpuiExpr);
+    assert.deepEqual(calls, ["emitLoopChild:item_1:index_1:false:true"]);
+
+    calls.length = 0;
+    const icedExpr = emitIcedVirtualNode(nestedListNode, { ...mockHelpers, engine: "iced" });
+    assert.ok(icedExpr?.includes('draki_plugin_virtual::iced::virtual_list(Some("nested-list"), &item.items,'));
+    assert.ok(icedExpr?.includes(".with_scroll_offset(CUSTOM_OFFSET_F32)"));
+    assert.ok(icedExpr?.includes("|item_1, index_1| iced::Element::from(LOOP_BODY)"));
+    assert.ok(icedExpr?.includes("move |__scroll_offset: f32| Msg(__scroll_offset)"));
+    assert.deepEqual(calls, ["emitLoopChild:item_1:index_1:false:true"]);
+
+    calls.length = 0;
+    const webExpr = emitWebVirtualNode(nestedListNode, { ...mockHelpers, engine: "web" });
+    assert.ok(webExpr?.includes('draki_plugin_virtual::web::virtual_list("nested-list", &item.items,'));
+    assert.ok(webExpr?.includes(".with_scroll_offset(CUSTOM_OFFSET_F32)"));
+    assert.ok(webExpr?.includes("|item_1, index_1| LOOP_BODY"));
+    assert.ok(webExpr?.includes("move |__scroll_offset: f32| Msg(__scroll_offset)"));
+    assert.deepEqual(calls, ["emitLoopChild:item_1:index_1:false:true"]);
+  });
+
+  test("emits valid Iced, GPUI, and Web Rust for standalone useUiState string[] virtual lists with auto-allocated scroll state", async (t: TestContext) => {
+    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+      import("../../iced-core/src/index.ts"),
+      import("../../gpui-core/src/index.ts"),
+      import("../../web-core/src/index.ts"),
+    ]);
+
+    const doc: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [items] = useUiState(["Alpha", "Beta", "Gamma"], "items");
+      const root = validateAndLowerNode(
+        <VirtualList id="ui-only-list" items={items} estimateSize={36} height={280}>
+          {(label) => <Text>{label}</Text>}
+        </VirtualList>,
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/virtual-ui-only/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/virtual-ui-only/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_home",
+          params: [],
+          layoutIndices: [],
+          ir: doc,
+        },
+      ],
+    };
+
+    const assertRustfmtValid = (code: string, label: string) => {
+      const res = spawnSync("rustfmt", ["--edition", "2024", "--emit", "stdout"], {
+        input: code,
+        encoding: "utf8",
+      });
+      if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(`rustfmt not installed; skipped syntax validation for ${label}`);
+        return;
+      }
+      assert.equal(res.status, 0, `${label} failed rustfmt:\n${res.stderr ?? ""}\n--- CODE ---\n${code}`);
+    };
+
+    const icedFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      iced({ outDir: "out", format: false }).emitAppRouter(tree, { projectDir: "/virtual-ui-only" }),
+    );
+    const icedRust = String(icedFiles[0]!.content);
+    assertRustfmtValid(icedRust, "Iced ui-only virtual list");
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("ui-only-list"), &state.items,'), icedRust);
+    assert.ok(icedRust.includes(".with_scroll_offset((state.s0) as f32)"), icedRust);
+
+    const gpuiFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      gpui({ outDir: "out", format: false }).emitAppRouter(tree, { projectDir: "/virtual-ui-only" }),
+    );
+    const gpuiRust = String(gpuiFiles[0]!.content);
+    assertRustfmtValid(gpuiRust, "GPUI ui-only virtual list");
+    assert.ok(gpuiRust.includes('inputs.ensure_scroll_handle("page_home_ui-only-list", Some("ui-only-list"))'), gpuiRust);
+    assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_list("ui-only-list", &__draki_vscroll, &(state.items)[..],'), gpuiRust);
+
+    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
+      generateWebAppRs(tree, "/virtual-ui-only/out"),
+    );
+    assertRustfmtValid(webRust, "Web ui-only virtual list");
+    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("ui-only-list", &state.items,'), webRust);
+    assert.ok(webRust.includes(".with_scroll_offset((state.s0) as f32)"), webRust);
   });
 });

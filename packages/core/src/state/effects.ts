@@ -5,8 +5,12 @@ import {
   StaticEvalError,
   DRAKI_BINDING_SYMBOL,
   type CombinedActionBinding,
+  type CombinedActionItem,
   type ContractActionBinding,
   type LocalActionBinding,
+  type RouteActionBinding,
+  type RouterActionBinding,
+  type ThemeActionBinding,
 } from "../types.ts";
 import { lowerEffectArg, makeAction, type StringSetter } from "./types.ts";
 
@@ -237,12 +241,18 @@ export type BatchableAction =
   | LocalActionBinding
   | ContractActionBinding
   | CombinedActionBinding
-  | ContractActionFn<[]>;
+  | RouteActionBinding
+  | RouterActionBinding
+  | ThemeActionBinding
+  | ContractActionFn<[]>
+  | undefined
+  | null
+  | false;
 
 /**
- * Combine multiple declarative state/contract actions into a single atomic Rust
- * message handler.
- * Example: `onClick={batch(actions.createFile(draft), setDraft.clear, setOpen(false))}`
+ * Combine multiple declarative state/contract/route/theme actions into a single atomic Rust
+ * message handler. `undefined`, `null`, and `false` entries are ignored for ergonomic composition.
+ * Example: `onClick={batch(actions.createFile(draft), setDraft.clear, setOpen(false), route.push("/home"))}`
  */
 export function batch(...actions: readonly LocalActionBinding[]): LocalActionBinding;
 export function batch(
@@ -251,18 +261,23 @@ export function batch(
 export function batch(
   ...actions: readonly BatchableAction[]
 ): LocalActionBinding | CombinedActionBinding {
-  const flat: Array<ContractActionBinding | LocalActionBinding> = [];
+  const flat: CombinedActionItem[] = [];
   for (const act of actions) {
+    if (act === undefined || act === null || act === false) continue;
     const binding = extractBinding(act);
-    if (binding?.kind === "local_action") {
-      flat.push(binding);
-    } else if (binding?.kind === "contract_action") {
+    if (
+      binding?.kind === "local_action" ||
+      binding?.kind === "contract_action" ||
+      binding?.kind === "route_action" ||
+      binding?.kind === "router_action" ||
+      binding?.kind === "theme_action"
+    ) {
       flat.push(binding);
     } else if (binding?.kind === "combined_action") {
       flat.push(...binding.actions);
     } else {
       throw new StaticEvalError(
-        `batch(...) only accepts declarative state actions (useUiState), contract actions (actions.*), or nested batch(...) actions.`,
+        `batch(...) only accepts declarative state actions (useUiState), contract actions (actions.*), route/router actions, theme actions, or nested batch(...) actions.`,
       );
     }
   }
@@ -270,7 +285,7 @@ export function batch(
     throw new StaticEvalError(`batch() requires at least one state or contract action.`);
   }
 
-  const coalesced: Array<ContractActionBinding | LocalActionBinding> = [];
+  const coalesced: CombinedActionItem[] = [];
   for (const item of flat) {
     if (item.kind === "local_action") {
       const prev = coalesced[coalesced.length - 1];

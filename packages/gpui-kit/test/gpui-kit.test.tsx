@@ -44,8 +44,10 @@ import {
   KitResizableSplit,
   KitSidebarItem,
   KitSwitch,
+  KitTabContent,
   KitTabTrigger,
   KitTabs,
+  KitTabsList,
 } from "../src/index.tsx";
 
 describe("@draki/gpui-kit Liquid Glass + Typora component kit", () => {
@@ -338,5 +340,87 @@ describe("@draki/gpui-kit Liquid Glass + Typora component kit", () => {
       assert.deepEqual(divider.node.props.orientation, { kind: "string", value: "vertical" });
       assert.deepEqual(divider.node.props.thickness, { kind: "number", value: 2 });
     }
+  });
+
+  test("supports Context-aware KitTabs / KitTabTrigger / KitTabContent and emits valid GPUI Rust", () => {
+    const pageIr = runWithEvalContext({}, (ctx) => {
+      const root = validateAndLowerNode(
+        <Column class="w-full gap-4">
+          <KitTabs defaultValue="write">
+            <KitTabsList>
+              <KitTabTrigger value="write" data-testid="kit-write">
+                Write
+              </KitTabTrigger>
+              <KitTabTrigger value="preview" data-testid="kit-preview">
+                Preview
+              </KitTabTrigger>
+            </KitTabsList>
+            <KitTabContent value="write">
+              <Text>Editor Pane</Text>
+            </KitTabContent>
+            <KitTabContent value="preview">
+              <Text>Preview Pane</Text>
+            </KitTabContent>
+          </KitTabs>
+
+          <KitTabs defaultValue="a">
+            <KitTabTrigger value="a">A</KitTabTrigger>
+            <KitTabTrigger value="b">B</KitTabTrigger>
+            <KitTabContent value="a">
+              <Text>Tab A Body</Text>
+            </KitTabContent>
+          </KitTabs>
+        </Column>,
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    assert.equal(pageIr.local_states.length, 2);
+    assert.notEqual(pageIr.local_states[0]!.id, pageIr.local_states[1]!.id);
+
+    const rust = formatRustCode(
+      generateGpuiAppRs(
+        {
+          appDir: "/tmp/gpui-kit-ctx/app",
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "/tmp/gpui-kit-ctx/app/page.tsx",
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [],
+              ir: pageIr,
+            },
+          ],
+        },
+        "/tmp/gpui-kit-ctx/src/generated",
+      ),
+    );
+    assert.ok(rust.includes('"Editor Pane"'));
+    assert.ok(rust.includes('"Preview Pane"'));
+    assert.ok(rust.includes('"Tab A Body"'));
+
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () =>
+          validateAndLowerNode(
+            <KitTabContent value="orphan">
+              <Text>Orphan</Text>
+            </KitTabContent>,
+          ),
+        ),
+      /must be rendered inside <KitTabs/,
+    );
   });
 });

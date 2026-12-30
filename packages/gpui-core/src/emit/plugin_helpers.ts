@@ -1,4 +1,5 @@
 import {
+  DEFAULT_ENGINE_CAPABILITIES,
   StaticEvalError,
   type EngineEmitHelpers,
   type IrChild,
@@ -6,22 +7,32 @@ import {
   type IrNode,
   type IrValue,
 } from "@draki/core";
-import { emitAppMessageExpr, emitPayloadAppMessageExpr } from "./actions.ts";
-import { allocElementIdExpr, type EmitViewContext, type NodeEmitter } from "./context.ts";
+import {
+  emitAppMessageExpr,
+  emitPayloadAppMessageExpr,
+  isUnitActionValue,
+} from "./actions.ts";
+import {
+  allocElementIdExpr,
+  allocInputKeyExpr,
+  type EmitViewContext,
+  type NodeEmitter,
+} from "./context.ts";
 import { emitIrExpr } from "./expr.ts";
-import { emitAsStrExpr, emitBoolExpr, emitOwnedStringExpr } from "./messages.ts";
-import { assertIdent, escapeRustString, formatFloat, statePathExpr } from "./primitives.ts";
+import {
+  emitAsStrExpr,
+  emitBoolExpr,
+  emitFloatValueExpr,
+  emitOwnedStringExpr,
+} from "./messages.ts";
+import {
+  assertIdent,
+  escapeRustString,
+  formatFloat,
+  loopItemExpr,
+  statePathExpr,
+} from "./primitives.ts";
 import { emitSingleOrColElement } from "./widgets_basic.ts";
-
-function isUnitActionValue(val: IrValue): boolean {
-  return (
-    val.kind === "theme_action" ||
-    val.kind === "local_action" ||
-    val.kind === "combined_action" ||
-    (val.kind === "contract_action" &&
-      ((val.args && val.args.length > 0) || !val.acceptsPayload))
-  );
-}
 
 function emitGpuiStringList(val: IrValue | undefined, ctx: EmitViewContext): string {
   if (!val) return "Vec::new()";
@@ -30,7 +41,10 @@ function emitGpuiStringList(val: IrValue | undefined, ctx: EmitViewContext): str
     return `vec![${items}]`;
   }
   if (val.kind === "state") {
-    return `${statePathExpr(val.path, ctx, val.source)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
+    return `${statePathExpr(val.path, ctx, val.source, val.index_var)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
+  }
+  if (val.kind === "loop_item") {
+    return `${loopItemExpr(val.var_name, val.path)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
   }
   if (val.kind === "expr") {
     const exprCode = emitIrExpr(val.expr, ctx);
@@ -39,16 +53,65 @@ function emitGpuiStringList(val: IrValue | undefined, ctx: EmitViewContext): str
   throw new StaticEvalError(`Expected string[] literal, state list, or list expression, got "${val.kind}".`);
 }
 
+function emitGpuiItemsSlice(val: IrValue, ctx: EmitViewContext): string {
+  if (val.kind === "state") {
+    return `&(${statePathExpr(val.path, ctx, val.source, val.index_var)})[..]`;
+  }
+  if (val.kind === "loop_item") {
+    return `&(${loopItemExpr(val.var_name, val.path)})[..]`;
+  }
+  if (val.kind === "expr") {
+    return `&(${emitIrExpr(val.expr, ctx)})[..]`;
+  }
+  if (val.kind === "string_list") {
+    const items = val.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
+    return `&[${items}][..]`;
+  }
+  throw new StaticEvalError(
+    `Expected symbolic list state, loop item, expression, or string[] literal, got "${val.kind}".`,
+  );
+}
+
 export function createGpuiEmitHelpers(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): EngineEmitHelpers {
   return {
     engine: "gpui",
+    capabilities: DEFAULT_ENGINE_CAPABILITIES.gpui,
     isRoutedPage: ctx.mode.kind === "routed_page",
     devtools: Boolean(ctx.devtools),
     emitChild(node: IrNode): string {
       return emitNode(node, ctx);
+    },
+    emitLoopChild(
+      node: IrNode,
+      options: {
+        indexVar: string;
+        itemVar?: string;
+        itemOwned?: boolean;
+        itemLocalBorrow?: boolean;
+      },
+    ): string {
+      const idxVar = assertIdent(options.indexVar, "loop index");
+      const idxMatch = /^index_(\d+)$/.exec(idxVar);
+      const itemVar = options.itemVar
+        ? assertIdent(options.itemVar, "loop item")
+        : idxMatch
+          ? `item_${idxMatch[1]}`
+          : "item";
+      const itemOwned = Boolean(options.itemOwned);
+      const nextOwnedVars = new Map(ctx.loopItemOwnedVars ?? []);
+      nextOwnedVars.set(itemVar, itemOwned);
+      const innerCtx: EmitViewContext = {
+        ...ctx,
+        loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
+        loopItemVars: [...(ctx.loopItemVars ?? []), itemVar],
+        loopItemOwned: itemOwned,
+        loopItemLocalBorrow: Boolean(options.itemLocalBorrow),
+        loopItemOwnedVars: nextOwnedVars,
+      };
+      return emitNode(node, innerCtx);
     },
     emitSingleChild(children: readonly IrChild[], tag: string): string {
       return emitSingleOrColElement([...children], tag, ctx, emitNode);
@@ -66,8 +129,14 @@ export function createGpuiEmitHelpers(
       if (!val) return fallback;
       return emitBoolExpr(val, ctx, "bool");
     },
+    emitFloatExpr(val: IrValue | undefined, fallback = "0.0_f32"): string {
+      return emitFloatValueExpr(val, ctx, fallback);
+    },
     emitStringListExpr(val: IrValue | undefined): string {
       return emitGpuiStringList(val, ctx);
+    },
+    emitItemsSliceExpr(val: IrValue): string {
+      return emitGpuiItemsSlice(val, ctx);
     },
     emitExpr(expr: IrExpr): string {
       return emitIrExpr(expr, ctx);
@@ -94,6 +163,9 @@ export function createGpuiEmitHelpers(
     },
     allocElementId(prefix: string, explicitId?: string, debugNodeId?: string): string {
       return allocElementIdExpr(prefix, explicitId, ctx, debugNodeId);
+    },
+    allocScrollHandleKey(explicitId?: string): string {
+      return allocInputKeyExpr("scroll", explicitId, ctx);
     },
   };
 }

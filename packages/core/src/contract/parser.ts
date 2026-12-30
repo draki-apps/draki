@@ -5,6 +5,7 @@ import {
   type ContractField,
   type ContractMethod,
   type ContractParam,
+  type ContractStruct,
   type RustContractSpec,
 } from "../types.ts";
 
@@ -477,16 +478,28 @@ function recordUseTree(prefix: string, tree: string, out: Map<string, string>): 
   if (alias && alias !== "_" && !alias.includes("*")) out.set(alias, full);
 }
 
-function expandType(rustType: string, useMap: ReadonlyMap<string, string>, enums: ReadonlySet<string>): string {
+function expandType(
+  rustType: string,
+  useMap: ReadonlyMap<string, string>,
+  localTypes: ReadonlySet<string>,
+): string {
   if (useMap.size === 0) return rustType;
   return rustType.replace(
     /(?<![A-Za-z0-9_':])([A-Za-z_][A-Za-z0-9_]*)((?:::[A-Za-z_][A-Za-z0-9_]*)*)/g,
     (full, head: string, tail: string) =>
-      enums.has(full) || (!tail && enums.has(head)) ? full : useMap.has(head) ? `${useMap.get(head)!}${tail}` : full,
+      localTypes.has(full) || (!tail && localTypes.has(head))
+        ? full
+        : useMap.has(head)
+          ? `${useMap.get(head)!}${tail}`
+          : full,
   );
 }
 
-function rustTypeToTs(rustType: string, enums: ReadonlySet<string>): { tsType: string; enumName?: string } {
+function rustTypeToTs(
+  rustType: string,
+  enums: ReadonlySet<string>,
+  structs: ReadonlySet<string> = new Set(),
+): { tsType: string; enumName?: string } {
   const norm = normType(rustType);
   if (!norm || norm === "()") return { tsType: "void" };
   const deref = norm.replace(/^&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?(?:mut\s+)?/, "").trim();
@@ -497,19 +510,36 @@ function rustTypeToTs(rustType: string, enums: ReadonlySet<string>): { tsType: s
     return { tsType: "string" };
   }
   if (RUST_NUMS.has(deref)) return { tsType: "number" };
+  if (structs.has(norm)) return { tsType: norm };
+  if (structs.has(deref)) return { tsType: deref };
   const vecM = norm.match(/^(?:std::vec::)?Vec<([\s\S]+)>$/) ?? norm.match(/^&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?\[([\s\S]+)\]$/);
   if (vecM) {
-    const inner = rustTypeToTs(vecM[1]!, enums);
+    const inner = rustTypeToTs(vecM[1]!, enums, structs);
     if (inner.tsType === "string" || inner.tsType === "number" || inner.tsType === "boolean") {
       return { tsType: `readonly ${inner.tsType}[]` };
     }
     if (inner.enumName) return { tsType: `readonly ${inner.enumName}[]` };
+    if (structs.has(inner.tsType)) return { tsType: `readonly ${inner.tsType}[]` };
   }
   return { tsType: "unknown" };
 }
 
 interface RawField { name: string; rustType: string; autoSet: boolean; autoToggle: boolean; }
+interface RawPlainStruct { name: string; rawFields: Array<{ name: string; rustType: string }>; }
 interface RawMethod { name: string; receiver: "ref" | "mut"; params: Array<{ name: string; rustType: string }>; returnRustType?: string; thenMethod?: string; onMount?: boolean; }
+
+function parsePlainStructFields(body: string): Array<{ name: string; rustType: string }> {
+  const fields: Array<{ name: string; rustType: string }> = [];
+  for (const part of splitTopLevel(body)) {
+    const { next } = parseLeadingAttrs(part, 0);
+    const rest = part.slice(next).trim();
+    if (!rest) continue;
+    const pm = rest.match(STRUCT_FIELD_RE);
+    if (!pm) continue;
+    fields.push({ name: pm[1]!, rustType: normType(pm[2]!) });
+  }
+  return fields;
+}
 
 function parseStructFields(body: string, rsPath: string): RawField[] {
   const fields: RawField[] = [];
@@ -693,6 +723,7 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
   const cleaned = stripRustComments(await readFile(rsPath, "utf8"));
   const useMap = new Map<string, string>();
   const enums: ContractEnum[] = [];
+  const rawStructs: RawPlainStruct[] = [];
   let sawDrakiModel = false;
   let structName: string | undefined;
   let rawFields: RawField[] = [];
@@ -791,6 +822,27 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
       structName = sm[1]!;
       rawFields = parseStructFields(cleaned.slice(b + 1, e), rsPath);
       i = e + 1;
+    } else if (sm && !hasModelAttr) {
+      const afterGenerics = skipOptionalGenerics(cleaned, i + sm[0].length);
+      if (
+        afterGenerics !== -1 &&
+        cleaned[afterGenerics] !== "(" &&
+        cleaned[afterGenerics] !== ";"
+      ) {
+        const b = findHeaderBodyDelim(cleaned, afterGenerics, "{;");
+        if (b !== -1 && cleaned[b] === "{") {
+          const e = matchDelim(cleaned, b, "{", "}");
+          if (e !== -1) {
+            rawStructs.push({
+              name: sm[1]!,
+              rawFields: parsePlainStructFields(cleaned.slice(b + 1, e)),
+            });
+            i = e + 1;
+            continue;
+          }
+        }
+      }
+      i = skipItemBody(cleaned, i);
     } else if (/^(?:unsafe\s+)?impl\b/.test(rest)) {
       const b = findHeaderBodyDelim(cleaned, i, "{;");
       if (b === -1 || cleaned[b] !== "{") { i = b === -1 ? cleaned.length : b + 1; continue; }
@@ -811,7 +863,19 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
   if (!sawDrakiModel) return null;
   if (!structName) throw new StaticEvalError(`Found #[draki_model] in ${rsPath}, but no paired \`pub struct\` declaration.`);
   const enumNames = new Set(enums.map((e) => e.name));
-  const resolveType = (raw: string) => { const rustType = expandType(raw, useMap, enumNames); return { rustType, ...rustTypeToTs(rustType, enumNames) }; };
+  const structNames = new Set(rawStructs.map((s) => s.name));
+  const localTypes = new Set([...enumNames, ...structNames]);
+  const resolveType = (raw: string) => {
+    const rustType = expandType(raw, useMap, localTypes);
+    return { rustType, ...rustTypeToTs(rustType, enumNames, structNames) };
+  };
+  const structs: ContractStruct[] = rawStructs.map((s) => ({
+    name: s.name,
+    fields: s.rawFields.map((f) => {
+      const { rustType, tsType, enumName } = resolveType(f.rustType);
+      return { name: f.name, rustType, tsType, ...(enumName ? { enumName } : {}) };
+    }),
+  }));
   const fields: ContractField[] = rawFields.map((f) => {
     const { rustType, tsType, enumName } = resolveType(f.rustType);
     return { name: f.name, rustType, tsType, autoSet: f.autoSet, autoToggle: f.autoToggle, ...(enumName ? { enumName } : {}) };
@@ -835,7 +899,7 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
     if (m.onMount && params.length > 0) {
       throw new StaticEvalError(`Method "${m.name}" in ${rsPath} uses #[draki(on_mount)] and must take no parameters beyond &mut self.`);
     }
-    const retRust = m.returnRustType ? expandType(m.returnRustType, useMap, enumNames) : undefined;
+    const retRust = m.returnRustType ? expandType(m.returnRustType, useMap, localTypes) : undefined;
     if (m.thenMethod) {
       return {
         name: m.name,
@@ -916,6 +980,7 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
     messageName: "Message",
     ...(hasNewConstructor ? { hasNewConstructor: true } : {}),
     enums,
+    ...(structs.length > 0 ? { structs } : {}),
     fields,
     methods,
   };

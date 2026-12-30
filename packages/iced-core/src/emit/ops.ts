@@ -2,7 +2,10 @@ import { toSnakeCase, type IrExpr, type LocalStateDecl } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
 import {
   assertIdent,
+  emitStateValueExpr,
   formatFloat,
+  getLoopVarInfo,
+  isScopedLocalState,
   loopItemExpr,
   statePathExpr,
   type StateSource,
@@ -35,6 +38,11 @@ export const COPY_RETURN_OPS: ReadonlySet<string> = new Set([
   "num_gte",
   "num_lt",
   "num_lte",
+  "num_add",
+  "num_sub",
+  "num_mul",
+  "num_div",
+  "num_rem",
   "any",
   "all",
   "count",
@@ -74,7 +82,9 @@ export function emitOpVarExpr(
 function isBorrowedScalar(arg: IrExpr, ctx: EmitViewContext): boolean {
   return (
     (arg.kind === "op_var" && (!arg.path || arg.path.length === 0)) ||
-    (arg.kind === "loop_item" && !ctx.loopItemOwned && arg.path.length === 0)
+    (arg.kind === "loop_item" &&
+      !getLoopVarInfo(arg.var_name, ctx).owned &&
+      arg.path.length === 0)
   );
 }
 
@@ -88,6 +98,9 @@ function emitRefArg(
   cb: OpEmitCallbacks,
 ): string {
   if (arg.kind === "state") {
+    if (isScopedLocalState(arg.path, ctx, arg.source, arg.index_var)) {
+      return emitStateValueExpr(arg.path, ctx, arg.source, arg.index_var);
+    }
     const decl = cb.lookupDecl(arg.path, ctx, arg.source);
     if (decl?.kind === "text_editor") {
       if (ctx.autoMessages && arg.path.length === 1) {
@@ -100,7 +113,7 @@ function emitRefArg(
   }
   if (arg.kind === "loop_item") {
     const code = loopItemExpr(arg.var_name, arg.path);
-    return ctx.loopItemOwned || arg.path.length > 0 ? `&${code}` : code;
+    return getLoopVarInfo(arg.var_name, ctx).owned || arg.path.length > 0 ? `&${code}` : code;
   }
   if (arg.kind === "op_var") {
     return emitOpVarExpr(arg, true);
@@ -126,7 +139,7 @@ function emitF32Arg(
 ): string {
   if (arg.kind === "literal_number") return formatFloat(arg.value);
   if (arg.kind === "state" && cb.lookupDecl(arg.path, ctx, arg.source)?.kind === "float") {
-    return statePathExpr(arg.path, ctx, arg.source);
+    return cb.emitExpr(arg, ctx);
   }
   const code = cb.emitExpr(arg, ctx);
   return isBorrowedScalar(arg, ctx) ? `(*${code}) as f32` : `(${code}) as f32`;
@@ -158,6 +171,40 @@ function emitPredLambdaArg(
   return cb.emitExpr(arg, ctx);
 }
 
+function emitMapLambdaArg(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string {
+  if (arg.kind === "op_lambda") {
+    const params = arg.params.map((p) => assertIdent(p, "op lambda param"));
+    const body = arg.body;
+    let bodyCode: string;
+    if (body.kind === "op_var") {
+      bodyCode =
+        body.path && body.path.length > 0
+          ? `${emitOpVarExpr(body, false)}.clone()`
+          : `Clone::clone(${emitOpVarExpr(body, false)})`;
+    } else if (body.kind === "state") {
+      const decl = cb.lookupDecl(body.path, ctx, body.source);
+      const scoped = isScopedLocalState(body.path, ctx, body.source, body.index_var);
+      if (decl && (decl.kind === "bool" || decl.kind === "int" || decl.kind === "float")) {
+        bodyCode = cb.emitExpr(body, ctx);
+      } else if (scoped?.kind === "string") {
+        bodyCode = `${cb.emitExpr(body, ctx)}.to_string()`;
+      } else if (scoped?.kind === "string_list") {
+        bodyCode = `${cb.emitExpr(body, ctx)}.to_vec()`;
+      } else {
+        bodyCode = `${cb.emitExpr(body, ctx)}.clone()`;
+      }
+    } else {
+      bodyCode = cb.emitExpr(body, ctx);
+    }
+    return `|${params.join(", ")}| ${bodyCode}`;
+  }
+  return cb.emitExpr(arg, ctx);
+}
+
 function emitOptRefArg(
   arg: IrExpr,
   ctx: EmitViewContext,
@@ -167,7 +214,7 @@ function emitOptRefArg(
   if (arg.kind === "op_var") return emitOpVarExpr(arg, true);
   if (arg.kind === "loop_item") {
     const code = loopItemExpr(arg.var_name, arg.path);
-    return ctx.loopItemOwned || arg.path.length > 0 ? `&${code}` : code;
+    return getLoopVarInfo(arg.var_name, ctx).owned || arg.path.length > 0 ? `&${code}` : code;
   }
   const code = cb.emitExpr(arg, ctx);
   return `&${code}`;
@@ -214,6 +261,11 @@ function emitOpCallArgs(
     case "num_gte":
     case "num_lt":
     case "num_lte":
+    case "num_add":
+    case "num_sub":
+    case "num_mul":
+    case "num_div":
+    case "num_rem":
       return args.map((a) => emitF64Arg(a, ctx, cb));
     case "num_fmt":
       return [emitF32Arg(args[0]!, ctx, cb), emitRefArg(args[1]!, ctx, cb)];
@@ -238,7 +290,7 @@ function emitOpCallArgs(
     case "count":
       return [emitRefArg(args[0]!, ctx, cb), emitPredLambdaArg(args[1]!, ctx, cb)];
     case "map":
-      return [emitRefArg(args[0]!, ctx, cb), cb.emitExpr(args[1]!, ctx)];
+      return [emitRefArg(args[0]!, ctx, cb), emitMapLambdaArg(args[1]!, ctx, cb)];
     case "reduce":
       return [
         emitRefArg(args[0]!, ctx, cb),
@@ -263,29 +315,34 @@ export function emitOpCall(
   return ctx.hoistPool?.isEligible(expr) ? ctx.hoistPool.intern(expr, build) : build();
 }
 
-export function exprUsesLoopIndex(expr: IrExpr): boolean {
+export function exprUsesLoopIndex(expr: IrExpr, targetVar?: string): boolean {
   switch (expr.kind) {
     case "loop_index":
-      return true;
+      return targetVar === undefined || expr.var_name === targetVar;
+    case "state":
+      return (
+        expr.index_var !== undefined &&
+        (targetVar === undefined || expr.index_var === targetVar)
+      );
     case "method_call":
     case "op_call":
-      return expr.args.some((a) => exprUsesLoopIndex(a));
+      return expr.args.some((a) => exprUsesLoopIndex(a, targetVar));
     case "op_lambda":
-      return exprUsesLoopIndex(expr.body);
+      return exprUsesLoopIndex(expr.body, targetVar);
     default:
       return false;
   }
 }
 
-export function exprUsesLoopItem(expr: IrExpr): boolean {
+export function exprUsesLoopItem(expr: IrExpr, targetVar?: string): boolean {
   switch (expr.kind) {
     case "loop_item":
-      return true;
+      return targetVar === undefined || expr.var_name === targetVar;
     case "method_call":
     case "op_call":
-      return expr.args.some((a) => exprUsesLoopItem(a));
+      return expr.args.some((a) => exprUsesLoopItem(a, targetVar));
     case "op_lambda":
-      return exprUsesLoopItem(expr.body);
+      return exprUsesLoopItem(expr.body, targetVar);
     default:
       return false;
   }

@@ -29,28 +29,128 @@ import {
   type UiStateExpr,
 } from "./state.ts";
 import {
+  createTargetInfo,
+  type DrakiTargetInfo,
+  type EngineCapabilities,
+} from "./target.ts";
+import {
   StaticEvalError,
+  DRAKI_CONTEXT_PROVIDER_SYMBOL,
+  type DrakiChild,
   type IrChild,
+  type RawComponentNode,
   type SymbolicParams,
   type SymbolicRoute,
   type SymbolicSearchParams,
   type SymbolicTheme,
 } from "./types.ts";
 
+export interface ComponentScopeFrame {
+  readonly prefix: string;
+  readonly localUsedNames: Set<string>;
+}
+
 export interface EvalAmbientContext {
   params: Record<string, string>;
   route: SymbolicRoute;
   searchParams: SymbolicSearchParams;
   theme: SymbolicTheme;
+  target: DrakiTargetInfo;
   localStates: LocalStateCollector;
+  componentScopeStack: ComponentScopeFrame[];
+  loopIndexVarStack: string[];
+  activeLoopIndexVar?: string;
+}
+
+export interface DrakiContextProviderProps<T> {
+  value: T;
+  children?: DrakiChild;
+}
+
+export interface DrakiContext<T> {
+  readonly defaultValue: T;
+  readonly Provider: ((props: DrakiContextProviderProps<T>) => RawComponentNode) & {
+    readonly [DRAKI_CONTEXT_PROVIDER_SYMBOL]: DrakiContext<T>;
+    displayName?: string;
+  };
+  displayName?: string;
 }
 
 const EVAL_CONTEXT_STACK_KEY = Symbol.for("draki.evalContextStack");
-const evalGlobalStore = globalThis as Record<symbol, EvalAmbientContext[] | undefined>;
-const contextStack: EvalAmbientContext[] = (evalGlobalStore[EVAL_CONTEXT_STACK_KEY] ??= []);
+const CONTEXT_VALUES_MAP_KEY = Symbol.for("draki.contextValueStacks");
+const evalGlobalStore = globalThis as Record<
+  symbol,
+  EvalAmbientContext[] | Map<DrakiContext<unknown>, unknown[]> | undefined
+>;
+const contextStack: EvalAmbientContext[] = ((evalGlobalStore[EVAL_CONTEXT_STACK_KEY] as
+  | EvalAmbientContext[]
+  | undefined) ??= []);
+const contextValueStacks: Map<DrakiContext<unknown>, unknown[]> = ((evalGlobalStore[
+  CONTEXT_VALUES_MAP_KEY
+] as Map<DrakiContext<unknown>, unknown[]> | undefined) ??= new Map());
+
+/**
+ * Creates a compile-time Draki context whose `<Ctx.Provider value={...}>` flows
+ * values top-down to descendant components calling `useContext(Ctx)` with zero runtime overhead.
+ */
+export function createContext<T>(defaultValue: T): DrakiContext<T> {
+  const ctx = {
+    defaultValue,
+    Provider: undefined as unknown as DrakiContext<T>["Provider"],
+  } as {
+    defaultValue: T;
+    Provider: DrakiContext<T>["Provider"];
+    displayName?: string;
+  };
+
+  const Provider = ((_props: DrakiContextProviderProps<T>): RawComponentNode => {
+    throw new StaticEvalError(
+      `<Context.Provider> must be rendered via JSX and lowered by @draki/core.`,
+    );
+  }) as unknown as DrakiContext<T>["Provider"];
+  Object.defineProperty(Provider, DRAKI_CONTEXT_PROVIDER_SYMBOL, {
+    value: ctx,
+    enumerable: false,
+    configurable: false,
+  });
+  Provider.displayName = "Context.Provider";
+  ctx.Provider = Provider;
+  return ctx;
+}
+
+/** Reads the nearest enclosing `<Ctx.Provider value={...}>` value, or `ctx.defaultValue`. */
+export function useContext<T>(ctx: DrakiContext<T>): T {
+  const stack = contextValueStacks.get(ctx as DrakiContext<unknown>);
+  if (stack && stack.length > 0) {
+    return stack[stack.length - 1] as T;
+  }
+  return ctx.defaultValue;
+}
+
+export function withContextValue<T, R>(ctx: DrakiContext<T>, value: T, fn: () => R): R {
+  const key = ctx as DrakiContext<unknown>;
+  let stack = contextValueStacks.get(key);
+  if (!stack) {
+    stack = [];
+    contextValueStacks.set(key, stack);
+  }
+  stack.push(value);
+  try {
+    return fn();
+  } finally {
+    stack.pop();
+    if (stack.length === 0) {
+      contextValueStacks.delete(key);
+    }
+  }
+}
 
 export function runWithEvalContext<T>(
-  options: { allowedParams?: readonly string[] },
+  options: {
+    allowedParams?: readonly string[];
+    engine?: string;
+    capabilities?: Readonly<Partial<EngineCapabilities>>;
+  },
   fn: (ctx: EvalAmbientContext) => T,
 ): T {
   const ctx: EvalAmbientContext = {
@@ -58,7 +158,10 @@ export function runWithEvalContext<T>(
     route: createRouteProxy(),
     searchParams: createSearchParamsProxy(),
     theme: createThemeProxy(),
+    target: createTargetInfo(options.engine, options.capabilities),
     localStates: new LocalStateCollector(),
+    componentScopeStack: [],
+    loopIndexVarStack: [],
   };
   contextStack.push(ctx);
   try {
@@ -68,8 +171,55 @@ export function runWithEvalContext<T>(
   }
 }
 
+export function getActiveEvalContext(): EvalAmbientContext | undefined {
+  return contextStack[contextStack.length - 1];
+}
+
+const DEFAULT_FALLBACK_TARGET = createTargetInfo("unknown");
+
+/** Returns the active compile-time target engine & capabilities (or `"unknown"` outside eval). */
+export function getActiveTargetInfo(): DrakiTargetInfo {
+  return contextStack[contextStack.length - 1]?.target ?? DEFAULT_FALLBACK_TARGET;
+}
+
 export function getActiveLocalStateCollector(): LocalStateCollector | undefined {
   return contextStack[contextStack.length - 1]?.localStates;
+}
+
+export function getActiveLoopIndexVar(): string | undefined {
+  return contextStack[contextStack.length - 1]?.activeLoopIndexVar;
+}
+
+export function withLoopIndexVar<T>(indexVar: string, fn: () => T): T {
+  const top = contextStack[contextStack.length - 1];
+  if (!top) return fn();
+  top.loopIndexVarStack.push(indexVar);
+  top.activeLoopIndexVar = indexVar;
+  try {
+    return fn();
+  } finally {
+    top.loopIndexVarStack.pop();
+    top.activeLoopIndexVar =
+      top.loopIndexVarStack.length > 0
+        ? top.loopIndexVarStack[top.loopIndexVarStack.length - 1]
+        : undefined;
+  }
+}
+
+export function withComponentScope<T>(componentName: string, fn: () => T): T {
+  const top = contextStack[contextStack.length - 1];
+  if (!top) return fn();
+  const prefix = top.localStates.allocateComponentScopePrefix(componentName);
+  const frame: ComponentScopeFrame = {
+    prefix,
+    localUsedNames: new Set(),
+  };
+  top.componentScopeStack.push(frame);
+  try {
+    return fn();
+  } finally {
+    top.componentScopeStack.pop();
+  }
 }
 
 function currentEvalContext(hookName: string): EvalAmbientContext {
@@ -101,17 +251,45 @@ export function useUiState<T extends boolean | number | string | readonly string
   initial: T,
   name?: string,
 ): [BoolExpr | NumExpr | StrExpr | ListExpr<string>, StateSetter<T>] {
-  return currentEvalContext("useUiState").localStates.addUiState(initial, name);
+  const ctx = currentEvalContext("useUiState");
+  const scope =
+    ctx.componentScopeStack.length > 0
+      ? ctx.componentScopeStack[ctx.componentScopeStack.length - 1]
+      : undefined;
+  return ctx.localStates.addUiState(initial, name, {
+    ...(scope ? { scope } : {}),
+    ...(ctx.activeLoopIndexVar ? { loopIndexVar: ctx.activeLoopIndexVar } : {}),
+  });
 }
 
 /** Allocate a controlled `iced::widget::text_editor::Content` state field. */
 export function useTextEditor(initial = "", name?: string): string {
-  return currentEvalContext("useTextEditor").localStates.addTextEditor(initial, name);
+  const ctx = currentEvalContext("useTextEditor");
+  if (ctx.activeLoopIndexVar) {
+    throw new StaticEvalError(
+      `useTextEditor() cannot be called inside a <For> loop (loop index "${ctx.activeLoopIndexVar}"). Hoist editor state outside <For> or bind an explicit model field.`,
+    );
+  }
+  const scope =
+    ctx.componentScopeStack.length > 0
+      ? ctx.componentScopeStack[ctx.componentScopeStack.length - 1]
+      : undefined;
+  return ctx.localStates.addTextEditor(initial, name, scope);
 }
 
 /** Allocate a controlled `Vec<iced::widget::markdown::Item>` state field. */
 export function useMarkdown(initial = "", name?: string): unknown {
-  return currentEvalContext("useMarkdown").localStates.addMarkdown(initial, name);
+  const ctx = currentEvalContext("useMarkdown");
+  if (ctx.activeLoopIndexVar) {
+    throw new StaticEvalError(
+      `useMarkdown() cannot be called inside a <For> loop (loop index "${ctx.activeLoopIndexVar}"). Hoist markdown state outside <For> or bind an explicit model field.`,
+    );
+  }
+  const scope =
+    ctx.componentScopeStack.length > 0
+      ? ctx.componentScopeStack[ctx.componentScopeStack.length - 1]
+      : undefined;
+  return ctx.localStates.addMarkdown(initial, name, scope);
 }
 
 /** Compile-time zero-overhead route reader (equivalent to Next.js navigation hooks). */
@@ -142,6 +320,20 @@ export function useTheme(): SymbolicTheme {
 }
 
 /**
+ * Compile-time target engine & capability reader.
+ * Enables multi-engine components and plugins to specialize for native widgets
+ * on engines that support them and fall back cleanly on other engines with zero runtime cost.
+ */
+export function useEngine(): DrakiTargetInfo {
+  return currentEvalContext("useEngine").target;
+}
+
+/** Alias for {@link useEngine}. */
+export function useTarget(): DrakiTargetInfo {
+  return currentEvalContext("useTarget").target;
+}
+
+/**
  * Declarative dynamic window title hook (compiled into `App::title(&self) -> String`).
  * Accepts static strings/numbers, `params.<name>`, `useUiState()` values, `route.pathname`, or `theme.current`.
  */
@@ -157,6 +349,11 @@ export function useWindowTitle(
     }
     const binding = extractBinding(part);
     if (binding?.kind === "state" && binding.path.length > 0) {
+      if (binding.index_var) {
+        throw new StaticEvalError(
+          `useWindowTitle() cannot reference loop-scoped useUiState("${binding.path.join(".")}") inside <For>.`,
+        );
+      }
       lowered.push({
         kind: "state",
         path: binding.path,

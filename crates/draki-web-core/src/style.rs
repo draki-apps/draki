@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 /// RGBA color value serialized to CSS `rgb(...)` / `rgba(...)` or hex notation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WebColor {
     pub r: u8,
     pub g: u8,
@@ -800,7 +800,7 @@ fn format_px(v: f32) -> String {
     }
 }
 
-fn trim_float(v: f32) -> String {
+pub(crate) fn trim_float(v: f32) -> String {
     if !v.is_finite() {
         return "0".to_string();
     }

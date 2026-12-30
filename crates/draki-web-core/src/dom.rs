@@ -1,4 +1,4 @@
-//! Live browser DOM mounting, RAII event listener management, and animation frame driver (`wasm32`).
+//! Live browser DOM mounting, incremental VDOM patcher, RAII event listeners, and RAF driver (`wasm32`).
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -10,12 +10,19 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     Document, Element, Event, EventTarget, HtmlElement, HtmlInputElement, HtmlSelectElement,
-    HtmlTextAreaElement, KeyboardEvent, PointerEvent, Window,
+    HtmlTextAreaElement, KeyboardEvent, Node, PointerEvent, Window,
 };
 
 use crate::error::WebError;
-use crate::node::{WebHandlers, WebKeyEvent, WebPointerEvent};
-use crate::runtime::{WebApplication, WebController};
+use crate::node::{WebKeyEvent, WebPointerEvent};
+use crate::runtime::{PendingDomEffect, WebApplication, WebController};
+use crate::vdom::{
+    DomPatch, VElement, VHandlerFlags, VNamespace, VNode, diff_vdom, flatten_vnodes,
+    is_live_form_prop_attr, raw_svg_effective_attrs,
+};
+
+const FOCUSABLE_SELECTOR: &str = "button:not([disabled]), input:not([disabled]):not([type=\"hidden\"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex=\"-1\"]), [contenteditable=\"\"], [contenteditable=\"true\"]";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 thread_local! {
     static ACTIVE_MOUNT: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
@@ -56,41 +63,48 @@ impl Drop for EventListenerGuard {
     }
 }
 
-#[derive(Clone, Copy)]
-struct HandlerBindingFlags {
-    click: bool,
-    input: bool,
-    submit: bool,
-    toggle: bool,
-    slide: bool,
-    select: bool,
-    mouse_enter: bool,
-    mouse_leave: bool,
-    key_down: bool,
-    pointer_down: bool,
-    pointer_move: bool,
-    pointer_up: bool,
-    scroll: bool,
+/// Live DOM node slot mirroring `node.childNodes` alongside per-node RAII event listener guards.
+///
+/// Dropping a `LiveDomNode` recursively drops all attached `EventListenerGuard`s in its subtree.
+struct LiveDomNode {
+    node: Node,
+    ns: VNamespace,
+    handler_flags: VHandlerFlags,
+    guards: Vec<EventListenerGuard>,
+    children: Vec<LiveDomNode>,
 }
 
-impl HandlerBindingFlags {
-    fn from_handlers<M>(h: &WebHandlers<M>) -> Self {
+impl LiveDomNode {
+    fn root(root: Element) -> Self {
         Self {
-            click: h.on_click.is_some(),
-            input: h.on_input.is_some(),
-            submit: h.on_submit.is_some(),
-            toggle: h.on_toggle.is_some(),
-            slide: h.on_slide.is_some(),
-            select: h.on_select.is_some(),
-            mouse_enter: h.on_mouse_enter.is_some(),
-            mouse_leave: h.on_mouse_leave.is_some(),
-            key_down: h.on_key_down.is_some() || h.on_key_down_many.is_some(),
-            pointer_down: h.on_pointer_down.is_some() || h.on_pointer_down_many.is_some(),
-            pointer_move: h.on_pointer_move.is_some() || h.on_pointer_move_many.is_some(),
-            pointer_up: h.on_pointer_up.is_some() || h.on_pointer_up_many.is_some(),
-            scroll: h.on_scroll.is_some(),
+            node: root.into(),
+            ns: VNamespace::Html,
+            handler_flags: VHandlerFlags::default(),
+            guards: Vec::new(),
+            children: Vec::new(),
         }
     }
+
+    fn get_mut(&mut self, path: &[usize]) -> Option<&mut Self> {
+        let mut cursor = self;
+        for &idx in path {
+            cursor = cursor.children.get_mut(idx)?;
+        }
+        Some(cursor)
+    }
+
+    fn get(&self, path: &[usize]) -> Option<&Self> {
+        let mut cursor = self;
+        for &idx in path {
+            cursor = cursor.children.get(idx)?;
+        }
+        Some(cursor)
+    }
+}
+
+enum DomUpdateOp {
+    InitialMount(Vec<VNode>),
+    Patch(Vec<DomPatch>),
 }
 
 struct DomSyncPlan {
@@ -98,46 +112,15 @@ struct DomSyncPlan {
     document: Document,
     root: Element,
     style_el: Element,
-    html: String,
-    css: String,
-    title: String,
-    theme: ThemeMode,
+    update_op: DomUpdateOp,
+    next_vdom: Vec<VNode>,
+    css_update: Option<String>,
+    title_update: Option<String>,
+    theme_update: Option<ThemeMode>,
     location_sync: Option<(String, bool)>,
-    bindings: Vec<(String, HandlerBindingFlags)>,
+    pending_dom_effects: Vec<PendingDomEffect>,
     needs_raf: bool,
     stale_raf_id: Option<i32>,
-}
-
-struct ElementKey {
-    attr: &'static str,
-    value: String,
-}
-
-impl ElementKey {
-    fn from_element(el: &Element) -> Option<Self> {
-        for attr in ["id", "data-testid", "data-draki-id"] {
-            if let Some(value) = el.get_attribute(attr)
-                && !value.is_empty()
-            {
-                return Some(Self { attr, value });
-            }
-        }
-        None
-    }
-
-    fn selector(&self) -> String {
-        format!("[{}=\"{}\"]", self.attr, escape_css_attr_value(&self.value))
-    }
-}
-
-struct FocusSnapshot {
-    key: ElementKey,
-    selection: Option<(u32, u32)>,
-}
-
-struct DomSnapshot {
-    focus: Option<FocusSnapshot>,
-    scroll_positions: Vec<(ElementKey, i32, i32)>,
 }
 
 struct BrowserMount<A: WebApplication + 'static> {
@@ -146,7 +129,11 @@ struct BrowserMount<A: WebApplication + 'static> {
     root: Element,
     style_el: Element,
     controller: WebController<A>,
-    node_guards: Vec<EventListenerGuard>,
+    live_tree: Option<LiveDomNode>,
+    mounted_vdom: Option<Vec<VNode>>,
+    last_css: Option<String>,
+    last_title: Option<String>,
+    last_theme: Option<ThemeMode>,
     window_guards: Vec<EventListenerGuard>,
     last_synced_url: Option<String>,
     raf_id: Option<i32>,
@@ -159,7 +146,7 @@ impl<A: WebApplication + 'static> Drop for BrowserMount<A> {
         if let Some(id) = self.raf_id.take() {
             let _ = self.window.cancel_animation_frame(id);
         }
-        self.node_guards.clear();
+        self.live_tree = None;
         self.window_guards.clear();
         self.raf_closure = None;
         self.controller.shutdown();
@@ -168,12 +155,12 @@ impl<A: WebApplication + 'static> Drop for BrowserMount<A> {
 
 impl<A: WebApplication + 'static> BrowserMount<A> {
     fn sync_dom(mount: &Rc<RefCell<Self>>, force_render: bool) {
-        let (plan, old_guards) = {
+        let (plan, mut live_tree) = {
             let mut inner = mount.borrow_mut();
             if force_render || !inner.controller.is_rendered() {
                 inner.controller.render();
             }
-            let old_guards = std::mem::take(&mut inner.node_guards);
+
             let sync_history = inner.controller.config().sync_browser_history;
             let use_hash = inner.controller.config().use_hash_routing;
             let location_sync = if sync_history
@@ -185,6 +172,7 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
             } else {
                 None
             };
+
             let needs_raf = inner.controller.has_active_animations();
             let stale_raf_id = if needs_raf {
                 None
@@ -192,38 +180,74 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
                 inner.last_raf_ts = None;
                 inner.raf_id.take()
             };
-            let rendered = inner.controller.rendered();
-            let bindings = rendered
-                .handlers
-                .iter()
-                .map(|(id, h)| (id.clone(), HandlerBindingFlags::from_handlers(h)))
-                .collect();
+
+            let title = inner.controller.title().to_string();
+            let title_update = if inner.last_title.as_deref() != Some(title.as_str()) {
+                inner.last_title = Some(title.clone());
+                Some(title)
+            } else {
+                None
+            };
+
+            let theme = inner.controller.app().theme_mode();
+            let theme_update = if inner.last_theme != Some(theme) {
+                inner.last_theme = Some(theme);
+                Some(theme)
+            } else {
+                None
+            };
+
+            let (next_vdom, css) = {
+                let rendered = inner.controller.rendered();
+                (rendered.vdom.clone(), rendered.scoped_css.clone())
+            };
+            let css_update = if inner.last_css.as_deref() != Some(css.as_str()) {
+                inner.last_css = Some(css.clone());
+                Some(css)
+            } else {
+                None
+            };
+
+            let update_op = match &inner.mounted_vdom {
+                Some(prev) => DomUpdateOp::Patch(diff_vdom(prev, &next_vdom)),
+                None => DomUpdateOp::InitialMount(next_vdom.clone()),
+            };
+
+            let pending_dom_effects = inner.controller.take_pending_dom_effects();
+            let live_tree = inner
+                .live_tree
+                .take()
+                .unwrap_or_else(|| LiveDomNode::root(inner.root.clone()));
+
             let plan = DomSyncPlan {
                 window: inner.window.clone(),
                 document: inner.document.clone(),
                 root: inner.root.clone(),
                 style_el: inner.style_el.clone(),
-                html: rendered.html.clone(),
-                css: rendered.scoped_css.clone(),
-                title: inner.controller.title().to_string(),
-                theme: inner.controller.app().theme_mode(),
+                update_op,
+                next_vdom,
+                css_update,
+                title_update,
+                theme_update,
                 location_sync,
-                bindings,
+                pending_dom_effects,
                 needs_raf,
                 stale_raf_id,
             };
-            (plan, old_guards)
+            (plan, live_tree)
         };
 
-        drop(old_guards);
         if let Some(id) = plan.stale_raf_id {
             let _ = plan.window.cancel_animation_frame(id);
         }
 
-        let snapshot = capture_dom_snapshot(&plan.document, &plan.root);
-        plan.document.set_title(&plan.title);
-        if let Some(doc_el) = plan.document.document_element() {
-            let theme_str = match plan.theme {
+        if let Some(ref title) = plan.title_update {
+            plan.document.set_title(title);
+        }
+        if let Some(theme) = plan.theme_update
+            && let Some(doc_el) = plan.document.document_element()
+        {
+            let theme_str = match theme {
                 ThemeMode::Dark => "dark",
                 ThemeMode::Light => "light",
             };
@@ -232,16 +256,35 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
         if let Some((ref url, use_hash)) = plan.location_sync {
             sync_browser_location(&plan.window, url, use_hash, false);
         }
-        plan.style_el.set_text_content(Some(&plan.css));
-        plan.root.set_inner_html(&plan.html);
-        restore_dom_snapshot(&plan.root, snapshot);
+        if let Some(ref css) = plan.css_update {
+            plan.style_el.set_text_content(Some(css));
+        }
 
         let weak = Rc::downgrade(mount);
-        let new_guards = attach_node_guards(&plan.root, &plan.bindings, &weak);
+        match &plan.update_op {
+            DomUpdateOp::InitialMount(vnodes) => {
+                live_tree.children.clear();
+                plan.root.set_text_content(Some(""));
+                for vnode in flatten_vnodes(vnodes) {
+                    if let Some(child) = create_dom_node(&plan.document, vnode, &weak) {
+                        let _ = live_tree.node.append_child(&child.node);
+                        live_tree.children.push(child);
+                    }
+                }
+            }
+            DomUpdateOp::Patch(patches) => {
+                apply_dom_patches(&plan.document, &mut live_tree, patches, &weak);
+            }
+        }
 
         {
             let mut inner = mount.borrow_mut();
-            inner.node_guards = new_guards;
+            inner.live_tree = Some(live_tree);
+            inner.mounted_vdom = Some(plan.next_vdom);
+        }
+
+        if !plan.pending_dom_effects.is_empty() {
+            execute_dom_effects(&plan.document, &plan.root, &plan.pending_dom_effects);
         }
 
         if plan.needs_raf {
@@ -261,7 +304,7 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
                     let Some(live) = weak.upgrade() else {
                         return;
                     };
-                    let changed = {
+                    let (changed, keep_raf) = {
                         let mut s = live.borrow_mut();
                         s.raf_id = None;
                         let dt = s
@@ -269,11 +312,18 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
                             .replace(ts)
                             .map_or(1.0 / 60.0, |prev| ((ts - prev) / 1000.0).clamp(0.0, 0.1) as f32);
                         let rev = s.controller.render_revision();
-                        s.controller.tick(dt);
-                        s.controller.render_revision() != rev
+                        let active = s.controller.tick(dt);
+                        let changed = s.controller.render_revision() != rev;
+                        let keep_raf = active || s.controller.has_active_animations();
+                        if !keep_raf {
+                            s.last_raf_ts = None;
+                        }
+                        (changed, keep_raf)
                     };
                     if changed {
                         BrowserMount::sync_dom(&live, false);
+                    } else if keep_raf {
+                        BrowserMount::schedule_raf(&live);
                     }
                 }) as Box<dyn FnMut(f64)>));
             }
@@ -291,16 +341,357 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
     }
 }
 
-fn attach_node_guards<A: WebApplication + 'static>(
-    root: &Element,
-    bindings: &[(String, HandlerBindingFlags)],
+/// Creates a live DOM node and attaches its initial RAII event listeners.
+fn create_dom_node<A: WebApplication + 'static>(
+    document: &Document,
+    vnode: &VNode,
+    weak_mount: &Weak<RefCell<BrowserMount<A>>>,
+) -> Option<LiveDomNode> {
+    match vnode {
+        VNode::Text(content) => {
+            let text_node: Node = document.create_text_node(content).into();
+            Some(LiveDomNode {
+                node: text_node,
+                ns: VNamespace::Html,
+                handler_flags: VHandlerFlags::default(),
+                guards: Vec::new(),
+                children: Vec::new(),
+            })
+        }
+        VNode::RawSvg {
+            draki_id,
+            markup,
+            attrs,
+            style,
+            handlers,
+            ..
+        } => {
+            let el = document.create_element("div").ok()?;
+            let eff = raw_svg_effective_attrs(draki_id, attrs, style);
+            for (k, v) in &eff {
+                set_dom_attr(&el, VNamespace::Html, k, v);
+            }
+            el.set_inner_html(markup);
+            let guards = attach_element_guards(&el, *handlers, weak_mount);
+            Some(LiveDomNode {
+                node: el.into(),
+                ns: VNamespace::Html,
+                handler_flags: *handlers,
+                guards,
+                children: Vec::new(),
+            })
+        }
+        VNode::Element(vel) => create_dom_element(document, vel, weak_mount),
+        VNode::Fragment(children) => {
+            // `diff_vdom` and `InitialMount` flatten fragments before calling `create_dom_node`,
+            // so this branch is purely defensive for hand-constructed patches.
+            flatten_vnodes(children)
+                .into_iter()
+                .next()
+                .and_then(|first| create_dom_node(document, first, weak_mount))
+        }
+    }
+}
+
+fn create_dom_element<A: WebApplication + 'static>(
+    document: &Document,
+    vel: &VElement,
+    weak_mount: &Weak<RefCell<BrowserMount<A>>>,
+) -> Option<LiveDomNode> {
+    let el = match vel.ns {
+        VNamespace::Html => document.create_element(&vel.tag).ok()?,
+        VNamespace::Svg => document
+            .create_element_ns(Some(VNamespace::SVG_NS), &vel.tag)
+            .ok()?,
+    };
+
+    for (k, v) in &vel.attrs {
+        if is_live_form_prop_attr(vel, k) {
+            continue;
+        }
+        set_dom_attr(&el, vel.ns, k, v);
+    }
+
+    let mut children = Vec::new();
+    if let Some(raw_html) = &vel.raw_html {
+        el.set_inner_html(raw_html);
+    } else {
+        for child_vnode in flatten_vnodes(&vel.children) {
+            if let Some(child_live) = create_dom_node(document, child_vnode, weak_mount) {
+                let _ = el.append_child(&child_live.node);
+                children.push(child_live);
+            }
+        }
+    }
+
+    // Apply live form properties after attributes (`min`/`max`/`step`) and `<option>` children.
+    if let Some(val) = &vel.input_value {
+        sync_input_value(&el, val);
+    }
+    if let Some(checked) = vel.input_checked {
+        sync_input_checked(&el, checked);
+    }
+
+    let guards = attach_element_guards(&el, vel.handlers, weak_mount);
+    Some(LiveDomNode {
+        node: el.into(),
+        ns: vel.ns,
+        handler_flags: vel.handlers,
+        guards,
+        children,
+    })
+}
+
+/// Applies incremental [`DomPatch`] operations directly to the live DOM tree without destroying
+/// unchanged nodes, IME composition, scroll positions, CSS transitions, or unaffected listeners.
+fn apply_dom_patches<A: WebApplication + 'static>(
+    document: &Document,
+    live_root: &mut LiveDomNode,
+    patches: &[DomPatch],
+    weak_mount: &Weak<RefCell<BrowserMount<A>>>,
+) {
+    for patch in patches {
+        match patch {
+            DomPatch::SetText { path, text } => {
+                if let Some(target) = live_root.get(path) {
+                    target.node.set_text_content(Some(text));
+                }
+            }
+            DomPatch::ReplaceNode { path, node } => {
+                let Some((&last_idx, parent_path)) = path.split_last() else {
+                    continue;
+                };
+                let Some(parent) = live_root.get_mut(parent_path) else {
+                    continue;
+                };
+                if last_idx >= parent.children.len() {
+                    continue;
+                }
+                if let Some(new_live) = create_dom_node(document, node, weak_mount) {
+                    let old_node = parent.children[last_idx].node.clone();
+                    let _ = parent.node.replace_child(&new_live.node, &old_node);
+                    let dropped = std::mem::replace(&mut parent.children[last_idx], new_live);
+                    drop(dropped);
+                }
+            }
+            DomPatch::InsertChild {
+                parent_path,
+                index,
+                node,
+            } => {
+                let Some(parent) = live_root.get_mut(parent_path) else {
+                    continue;
+                };
+                let Some(new_live) = create_dom_node(document, node, weak_mount) else {
+                    continue;
+                };
+                let insert_idx = (*index).min(parent.children.len());
+                let ref_node = parent.children.get(insert_idx).map(|c| &c.node);
+                let _ = parent.node.insert_before(&new_live.node, ref_node);
+                parent.children.insert(insert_idx, new_live);
+            }
+            DomPatch::RemoveChild { parent_path, index } => {
+                let Some(parent) = live_root.get_mut(parent_path) else {
+                    continue;
+                };
+                if *index < parent.children.len() {
+                    let removed = parent.children.remove(*index);
+                    let _ = parent.node.remove_child(&removed.node);
+                    drop(removed);
+                }
+            }
+            DomPatch::MoveChild {
+                parent_path,
+                from,
+                to,
+            } => {
+                let Some(parent) = live_root.get_mut(parent_path) else {
+                    continue;
+                };
+                if *from >= parent.children.len() || *from == *to {
+                    continue;
+                }
+                let moved = parent.children.remove(*from);
+                let target_idx = (*to).min(parent.children.len());
+                let ref_node = parent.children.get(target_idx).map(|c| &c.node);
+                let _ = parent.node.insert_before(&moved.node, ref_node);
+                parent.children.insert(target_idx, moved);
+            }
+            DomPatch::SetAttr { path, name, value } => {
+                if let Some(target) = live_root.get(path)
+                    && let Ok(el) = target.node.clone().dyn_into::<Element>()
+                {
+                    set_dom_attr(&el, target.ns, name, value);
+                }
+            }
+            DomPatch::RemoveAttr { path, name } => {
+                if let Some(target) = live_root.get(path)
+                    && let Ok(el) = target.node.clone().dyn_into::<Element>()
+                {
+                    let _ = el.remove_attribute(name);
+                }
+            }
+            DomPatch::SetInputValue { path, value } => {
+                if let Some(target) = live_root.get(path)
+                    && let Ok(el) = target.node.clone().dyn_into::<Element>()
+                {
+                    sync_input_value(&el, value);
+                }
+            }
+            DomPatch::SetInputChecked { path, checked } => {
+                if let Some(target) = live_root.get(path)
+                    && let Ok(el) = target.node.clone().dyn_into::<Element>()
+                {
+                    sync_input_checked(&el, *checked);
+                }
+            }
+            DomPatch::SetInnerHtml { path, html } => {
+                if let Some(target) = live_root.get_mut(path)
+                    && let Ok(el) = target.node.clone().dyn_into::<Element>()
+                {
+                    target.children.clear();
+                    el.set_inner_html(html);
+                }
+            }
+            DomPatch::UpdateHandlers { path, handlers } => {
+                if let Some(target) = live_root.get_mut(path)
+                    && target.handler_flags != *handlers
+                    && let Ok(el) = target.node.clone().dyn_into::<Element>()
+                {
+                    target.guards.clear();
+                    target.guards = attach_element_guards(&el, *handlers, weak_mount);
+                    target.handler_flags = *handlers;
+                }
+            }
+        }
+    }
+}
+
+fn set_dom_attr(el: &Element, ns: VNamespace, name: &str, value: &str) {
+    if ns == VNamespace::Svg && name == "xlink:href" {
+        let _ = el.set_attribute_ns(Some(XLINK_NS), name, value);
+    } else {
+        let _ = el.set_attribute(name, value);
+    }
+}
+
+fn sync_input_value(el: &Element, target_value: &str) {
+    if let Ok(input) = el.clone().dyn_into::<HtmlInputElement>() {
+        if input.value() != target_value {
+            input.set_value(target_value);
+        }
+    } else if let Ok(area) = el.clone().dyn_into::<HtmlTextAreaElement>() {
+        if area.value() != target_value {
+            area.set_value(target_value);
+        }
+    } else if let Ok(sel) = el.clone().dyn_into::<HtmlSelectElement>()
+        && sel.value() != target_value
+    {
+        sel.set_value(target_value);
+    }
+}
+
+fn sync_input_checked(el: &Element, checked: bool) {
+    if let Ok(input) = el.clone().dyn_into::<HtmlInputElement>()
+        && input.checked() != checked
+    {
+        input.set_checked(checked);
+    }
+}
+
+fn execute_dom_effects(document: &Document, root: &Element, effects: &[PendingDomEffect]) {
+    for effect in effects {
+        match effect {
+            PendingDomEffect::Focus(id) => {
+                if let Some(el) = find_target_element(root, id)
+                    && let Ok(html_el) = el.dyn_into::<HtmlElement>()
+                {
+                    let _ = html_el.focus();
+                }
+            }
+            PendingDomEffect::FocusNext => cycle_browser_focus(document, root, true),
+            PendingDomEffect::FocusPrevious => cycle_browser_focus(document, root, false),
+            PendingDomEffect::SnapToEnd(id) => {
+                if let Some(el) = find_target_element(root, id) {
+                    el.set_scroll_top(el.scroll_height());
+                }
+            }
+        }
+    }
+}
+
+fn find_target_element(root: &Element, id: &str) -> Option<Element> {
+    let escaped = escape_css_attr_value(id);
+    for attr in ["id", "data-testid", "data-draki-id"] {
+        let selector = format!("[{attr}=\"{escaped}\"]");
+        if let Ok(Some(el)) = root.query_selector(&selector) {
+            return Some(el);
+        }
+    }
+    None
+}
+
+fn cycle_browser_focus(document: &Document, root: &Element, forward: bool) {
+    let Ok(nodes) = root.query_selector_all(FOCUSABLE_SELECTOR) else {
+        return;
+    };
+    let mut focusables: Vec<HtmlElement> = Vec::new();
+    for idx in 0..nodes.length() {
+        let Some(el) = nodes.item(idx).and_then(|n| n.dyn_into::<Element>().ok()) else {
+            continue;
+        };
+        if el.get_attribute("aria-disabled").as_deref() == Some("true")
+            || el
+                .get_attribute("tabindex")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .is_some_and(|t| t < 0)
+        {
+            continue;
+        }
+        if let Ok(html_el) = el.dyn_into::<HtmlElement>() {
+            focusables.push(html_el);
+        }
+    }
+    if focusables.is_empty() {
+        return;
+    }
+
+    let active_node: Option<Node> = document.active_element().map(Into::into);
+    let current_idx = active_node.as_ref().and_then(|active| {
+        focusables.iter().position(|el| {
+            let node: &Node = el.as_ref();
+            node.is_same_node(Some(active))
+        })
+    });
+    let next_idx = match (current_idx, forward) {
+        (Some(i), true) => (i + 1) % focusables.len(),
+        (Some(i), false) => (i + focusables.len() - 1) % focusables.len(),
+        (None, true) => 0,
+        (None, false) => focusables.len() - 1,
+    };
+    let _ = focusables[next_idx].focus();
+}
+
+fn current_target_draki_id(ev: &Event) -> Option<String> {
+    ev.current_target()?
+        .dyn_into::<Element>()
+        .ok()?
+        .get_attribute("data-draki-id")
+}
+
+fn attach_element_guards<A: WebApplication + 'static>(
+    el: &Element,
+    flags: VHandlerFlags,
     weak_mount: &Weak<RefCell<BrowserMount<A>>>,
 ) -> Vec<EventListenerGuard> {
+    if !flags.any() {
+        return Vec::new();
+    }
+
     struct NodeBinder<'a, A: WebApplication + 'static> {
         guards: &'a mut Vec<EventListenerGuard>,
         target: EventTarget,
         weak_mount: &'a Weak<RefCell<BrowserMount<A>>>,
-        draki_id: &'a str,
     }
 
     impl<A: WebApplication + 'static> NodeBinder<'_, A> {
@@ -309,9 +700,11 @@ fn attach_node_guards<A: WebApplication + 'static>(
             F: FnMut(&Event, &mut WebController<A>, &str) -> bool + 'static,
         {
             let weak = Weak::clone(self.weak_mount);
-            let id = self.draki_id.to_string();
             if let Ok(guard) =
                 EventListenerGuard::attach(self.target.clone(), event_type, move |ev| {
+                    let Some(id) = current_target_draki_id(&ev) else {
+                        return;
+                    };
                     let Some(m) = weak.upgrade() else {
                         return;
                     };
@@ -327,108 +720,112 @@ fn attach_node_guards<A: WebApplication + 'static>(
     }
 
     let mut guards = Vec::new();
-    for (draki_id, flags) in bindings {
-        let escaped_id = escape_css_attr_value(draki_id);
-        let selector = format!("[data-draki-id=\"{escaped_id}\"]");
-        let Ok(Some(el)) = root.query_selector(&selector) else {
-            continue;
-        };
-        let mut binder = NodeBinder {
-            guards: &mut guards,
-            target: el.into(),
-            weak_mount,
-            draki_id,
-        };
+    let mut binder = NodeBinder {
+        guards: &mut guards,
+        target: el.clone().into(),
+        weak_mount,
+    };
 
-        if flags.click {
-            binder.on("click", |ev, ctrl, id| {
-                ev.prevent_default();
-                ctrl.click(id)
-            });
-        }
-        if flags.input || flags.slide {
-            let has_slide = flags.slide;
-            binder.on("input", move |ev, ctrl, id| {
-                let Some(val) = extract_string_value(ev) else {
-                    return false;
-                };
-                let slide = if has_slide {
-                    val.parse::<f32>().ok()
-                } else {
-                    None
-                };
-                ctrl.dispatch_input_event(id, val, slide)
-            });
-        }
-        if flags.submit || flags.key_down {
-            let has_submit = flags.submit;
-            binder.on("keydown", move |ev, ctrl, id| {
-                let Ok(kev) = ev.clone().dyn_into::<KeyboardEvent>() else {
-                    return false;
-                };
-                let submit = has_submit && !kev.is_composing() && kev.key() == "Enter";
-                if submit {
-                    kev.prevent_default();
-                }
-                let event = WebKeyEvent {
-                    key: kev.key(),
-                    ctrl: kev.ctrl_key(),
-                    alt: kev.alt_key(),
-                    shift: kev.shift_key(),
-                    meta: kev.meta_key(),
-                };
-                ctrl.dispatch_keydown_event(id, submit, event)
-            });
-        }
-        if flags.toggle {
-            binder.on("change", |ev, ctrl, id| {
-                ev.current_target()
-                    .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
-                    .is_some_and(|input| ctrl.toggle(id, input.checked()))
-            });
-        }
-        if flags.select {
-            binder.on("change", |ev, ctrl, id| {
-                extract_string_value(ev).is_some_and(|val| ctrl.select(id, val))
-            });
-        }
-        if flags.mouse_enter {
-            binder.on("mouseenter", |_, ctrl, id| ctrl.mouse_enter(id));
-        }
-        if flags.mouse_leave {
-            binder.on("mouseleave", |_, ctrl, id| ctrl.mouse_leave(id));
-        }
-        if flags.pointer_down {
-            binder.on("pointerdown", |ev, ctrl, id| {
-                ev.clone()
-                    .dyn_into::<PointerEvent>()
-                    .ok()
-                    .is_some_and(|pev| ctrl.pointer_down(id, pointer_event_payload(&pev)))
-            });
-        }
-        if flags.pointer_move {
-            binder.on("pointermove", |ev, ctrl, id| {
-                ev.clone()
-                    .dyn_into::<PointerEvent>()
-                    .ok()
-                    .is_some_and(|pev| ctrl.pointer_move(id, pointer_event_payload(&pev)))
-            });
-        }
-        if flags.pointer_up {
-            binder.on("pointerup", |ev, ctrl, id| {
-                ev.clone()
-                    .dyn_into::<PointerEvent>()
-                    .ok()
-                    .is_some_and(|pev| ctrl.pointer_up(id, pointer_event_payload(&pev)))
-            });
-        }
-        if flags.scroll {
-            binder.on("scroll", |ev, ctrl, id| {
-                ev.current_target()
-                    .and_then(|t| t.dyn_into::<HtmlElement>().ok())
-                    .is_some_and(|el| ctrl.scroll(id, el.scroll_top() as f32))
-            });
-        }
+    if flags.click {
+        binder.on("click", |ev, ctrl, id| {
+            ev.prevent_default();
+            ctrl.click(id)
+        });
+    }
+    if flags.input || flags.slide {
+        let has_slide = flags.slide;
+        binder.on("input", move |ev, ctrl, id| {
+            let Some(val) = extract_string_value(ev) else {
+                return false;
+            };
+            let slide = if has_slide {
+                val.parse::<f32>().ok()
+            } else {
+                None
+            };
+            ctrl.dispatch_input_event(id, val, slide)
+        });
+    }
+    if flags.submit || flags.key_down {
+        let has_submit = flags.submit;
+        binder.on("keydown", move |ev, ctrl, id| {
+            let Ok(kev) = ev.clone().dyn_into::<KeyboardEvent>() else {
+                return false;
+            };
+            let submit = has_submit && !kev.is_composing() && kev.key() == "Enter";
+            if submit {
+                kev.prevent_default();
+            }
+            let event = WebKeyEvent {
+                key: kev.key(),
+                ctrl: kev.ctrl_key(),
+                alt: kev.alt_key(),
+                shift: kev.shift_key(),
+                meta: kev.meta_key(),
+            };
+            ctrl.dispatch_keydown_event(id, submit, event)
+        });
+    }
+    if flags.toggle {
+        binder.on("change", |ev, ctrl, id| {
+            ev.current_target()
+                .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+                .is_some_and(|input| ctrl.toggle(id, input.checked()))
+        });
+    }
+    if flags.select {
+        binder.on("change", |ev, ctrl, id| {
+            extract_string_value(ev).is_some_and(|val| ctrl.select(id, val))
+        });
+    }
+    if flags.mouse_enter {
+        binder.on("mouseenter", |_, ctrl, id| ctrl.mouse_enter(id));
+    }
+    if flags.mouse_leave {
+        binder.on("mouseleave", |_, ctrl, id| ctrl.mouse_leave(id));
+    }
+    if flags.pointer_down {
+        binder.on("pointerdown", |ev, ctrl, id| {
+            ev.clone()
+                .dyn_into::<PointerEvent>()
+                .ok()
+                .is_some_and(|pev| ctrl.pointer_down(id, pointer_event_payload(&pev)))
+        });
+    }
+    if flags.pointer_move {
+        binder.on("pointermove", |ev, ctrl, id| {
+            ev.clone()
+                .dyn_into::<PointerEvent>()
+                .ok()
+                .is_some_and(|pev| ctrl.pointer_move(id, pointer_event_payload(&pev)))
+        });
+    }
+    if flags.pointer_up {
+        binder.on("pointerup", |ev, ctrl, id| {
+            ev.clone()
+                .dyn_into::<PointerEvent>()
+                .ok()
+                .is_some_and(|pev| ctrl.pointer_up(id, pointer_event_payload(&pev)))
+        });
+    }
+    if flags.scroll {
+        binder.on("scroll", |ev, ctrl, id| {
+            ev.current_target()
+                .and_then(|t| t.dyn_into::<HtmlElement>().ok())
+                .is_some_and(|el| {
+                    let horizontal = el
+                        .get_attribute("data-virtual-orientation")
+                        .as_deref()
+                        == Some("horizontal")
+                        || el.get_attribute("data-scroll-axis").as_deref() == Some("horizontal");
+                    let offset = if horizontal {
+                        el.scroll_left() as f32
+                    } else {
+                        el.scroll_top() as f32
+                    };
+                    ctrl.scroll(id, offset)
+                })
+        });
     }
     guards
 }
@@ -485,10 +882,14 @@ pub fn mount_web_app<A: WebApplication + 'static>(
     let mount = Rc::new(RefCell::new(BrowserMount {
         window: window.clone(),
         document: document.clone(),
-        root,
+        root: root.clone(),
         style_el,
         controller,
-        node_guards: Vec::new(),
+        live_tree: Some(LiveDomNode::root(root)),
+        mounted_vdom: None,
+        last_css: None,
+        last_title: None,
+        last_theme: None,
         window_guards: Vec::new(),
         last_synced_url: Some(initial_url.clone()),
         raf_id: None,
@@ -684,76 +1085,6 @@ fn browser_clipboard() -> Option<web_sys::Clipboard> {
     let navigator = window.navigator();
     let val = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard")).ok()?;
     val.dyn_into::<web_sys::Clipboard>().ok()
-}
-
-fn capture_dom_snapshot(document: &Document, root: &Element) -> DomSnapshot {
-    let focus = document.active_element().and_then(|active| {
-        if !root.contains(Some(active.as_ref())) {
-            return None;
-        }
-        let key = ElementKey::from_element(&active)?;
-        let selection = if let Ok(input) = active.clone().dyn_into::<HtmlInputElement>() {
-            input
-                .selection_start()
-                .ok()
-                .flatten()
-                .zip(input.selection_end().ok().flatten())
-        } else if let Ok(area) = active.dyn_into::<HtmlTextAreaElement>() {
-            area.selection_start()
-                .ok()
-                .flatten()
-                .zip(area.selection_end().ok().flatten())
-        } else {
-            None
-        };
-        Some(FocusSnapshot { key, selection })
-    });
-
-    let mut scroll_positions = Vec::new();
-    if let Ok(nodes) = root.query_selector_all("[data-draki-id]") {
-        for idx in 0..nodes.length() {
-            let Some(el) = nodes.item(idx).and_then(|n| n.dyn_into::<Element>().ok()) else {
-                continue;
-            };
-            let top = el.scroll_top();
-            let left = el.scroll_left();
-            if (top != 0 || left != 0)
-                && let Some(key) = ElementKey::from_element(&el)
-            {
-                scroll_positions.push((key, top, left));
-            }
-        }
-    }
-
-    DomSnapshot {
-        focus,
-        scroll_positions,
-    }
-}
-
-fn restore_dom_snapshot(root: &Element, snapshot: DomSnapshot) {
-    if let Some(focus) = snapshot.focus
-        && let Ok(Some(el)) = root.query_selector(&focus.key.selector())
-    {
-        if let Ok(html_el) = el.clone().dyn_into::<HtmlElement>() {
-            let _ = html_el.focus();
-        }
-        if let Some((start, end)) = focus.selection {
-            if let Ok(input) = el.clone().dyn_into::<HtmlInputElement>() {
-                let _ = input.set_selection_range(start, end);
-            } else if let Ok(area) = el.dyn_into::<HtmlTextAreaElement>() {
-                let _ = area.set_selection_range(start, end);
-            }
-        }
-    }
-
-    // Restore scroll offsets after focus so default focus scroll-into-view does not clobber them.
-    for (key, top, left) in snapshot.scroll_positions {
-        if let Ok(Some(el)) = root.query_selector(&key.selector()) {
-            el.set_scroll_top(top);
-            el.set_scroll_left(left);
-        }
-    }
 }
 
 fn is_focused_in_input(document: &Document) -> bool {

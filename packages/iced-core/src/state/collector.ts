@@ -17,11 +17,101 @@ import {
 
 export { escapeRustString, formatFloat };
 
-function formatSetterTemplate(template: string): string {
+function formatSetterTemplate(template: string, varName = "v"): string {
   return template
     .split("{}")
     .map((part) => part.replace(/\{/g, "{{").replace(/\}/g, "}}"))
-    .join("{v}");
+    .join(`{${varName}}`);
+}
+
+export interface LocalActionRuntimeSpec {
+  indexVars: string[];
+  setExprOps: Array<Extract<LocalStateOp, { op: "set_expr" }>>;
+}
+
+export function collectLocalActionRuntimeSpec(
+  ops: readonly LocalStateOp[],
+): LocalActionRuntimeSpec {
+  const indexVars: string[] = [];
+  const seenIdx = new Set<string>();
+  const addIdx = (name?: string) => {
+    if (!name) return;
+    assertIdent(name, "loop index");
+    if (!seenIdx.has(name)) {
+      seenIdx.add(name);
+      indexVars.push(name);
+    }
+  };
+  const setExprOps: Array<Extract<LocalStateOp, { op: "set_expr" }>> = [];
+
+  for (const op of ops) {
+    if (op.op === "remove_at") {
+      addIdx(op.scope_index_var);
+      addIdx(op.index_var);
+    } else if (op.op === "push_from") {
+      addIdx(op.index_var);
+      addIdx(op.source_index_var);
+    } else if (op.op === "set_expr") {
+      addIdx(op.index_var);
+      setExprOps.push(op);
+    } else if (op.op === "clipboard_write") {
+      if (op.value.kind === "state") addIdx(op.value.index_var);
+    } else if (op.op === "plugin_effect") {
+      for (const arg of op.args) {
+        if (arg.kind === "state") addIdx(arg.index_var);
+      }
+    } else if ("index_var" in op) {
+      addIdx(op.index_var);
+    }
+  }
+
+  return { indexVars, setExprOps };
+}
+
+function normalizeOpForDedup(
+  op: LocalStateOp,
+  idxSlot: ReadonlyMap<string, string>,
+  nextSetExprSlot: () => string,
+): unknown {
+  const normIdx = (v?: string) => (v !== undefined ? (idxSlot.get(v) ?? v) : undefined);
+  const normEffectArg = (a: EffectArgExpr): unknown =>
+    a.kind === "state" && a.index_var !== undefined
+      ? { ...a, index_var: normIdx(a.index_var) }
+      : a;
+  switch (op.op) {
+    case "set_expr":
+      return {
+        op: "set_expr",
+        field: op.field,
+        value_kind: op.value_kind,
+        expr: nextSetExprSlot(),
+        ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
+      };
+    case "remove_at":
+      return {
+        ...op,
+        ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
+        ...(op.scope_index_var !== undefined
+          ? { scope_index_var: normIdx(op.scope_index_var) }
+          : {}),
+      };
+    case "push_from":
+      return {
+        ...op,
+        ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
+        ...(op.source_index_var !== undefined
+          ? { source_index_var: normIdx(op.source_index_var) }
+          : {}),
+      };
+    case "clipboard_write":
+      return { ...op, value: normEffectArg(op.value) };
+    case "plugin_effect":
+      return { ...op, args: op.args.map(normEffectArg) };
+    default:
+      return "index_var" in op && op.index_var !== undefined
+        ? { ...op, index_var: normIdx(op.index_var) }
+        : op;
+  }
 }
 
 export interface EmittedMsgVariant {
@@ -84,7 +174,7 @@ export class AutoMessageCollector {
     return name;
   }
 
-  private getDecl(field: string): LocalStateDecl {
+  public getDecl(field: string): LocalStateDecl {
     const ident = assertIdent(field, "state field");
     const decl = this.declMap.get(ident);
     if (!decl) {
@@ -93,7 +183,10 @@ export class AutoMessageCollector {
     return decl;
   }
 
-  private emitEffectArgExpr(arg: EffectArgExpr): string {
+  private emitEffectArgExpr(
+    arg: EffectArgExpr,
+    idxParamMap?: ReadonlyMap<string, string>,
+  ): string {
     switch (arg.kind) {
       case "string":
         return `${escapeRustString(arg.value)}.to_string()`;
@@ -104,6 +197,36 @@ export class AutoMessageCollector {
       case "state": {
         const field = assertIdent(arg.field, "state field");
         const decl = this.getDecl(field);
+        const isScoped =
+          arg.index_var !== undefined &&
+          "scoped_by_index" in decl &&
+          decl.scoped_by_index === true;
+        if (isScoped) {
+          const idxParam = idxParamMap?.get(arg.index_var!);
+          if (!idxParam) {
+            throw new StaticEvalError(
+              `Missing index parameter for scoped state "${field}" in effect argument.`,
+            );
+          }
+          if (decl.kind === "string") {
+            return `self.${field}.get(&${idxParam}).cloned().unwrap_or_else(|| ${escapeRustString(decl.initial)}.to_string())`;
+          }
+          if (decl.kind === "string_list") {
+            const items = decl.initial
+              .map((s) => `${escapeRustString(s)}.to_string()`)
+              .join(", ");
+            return `self.${field}.get(&${idxParam}).cloned().unwrap_or_else(|| vec![${items}])`;
+          }
+          if (decl.kind === "bool") {
+            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${decl.initial})`;
+          }
+          if (decl.kind === "int") {
+            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${Math.round(decl.initial)}_i32)`;
+          }
+          if (decl.kind === "float") {
+            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${formatFloat(decl.initial)})`;
+          }
+        }
         if (decl.kind === "string" || decl.kind === "string_list") {
           return `self.${field}.clone()`;
         }
@@ -121,7 +244,10 @@ export class AutoMessageCollector {
     }
   }
 
-  private emitEffectArgAsString(arg: EffectArgExpr): string {
+  private emitEffectArgAsString(
+    arg: EffectArgExpr,
+    idxParamMap?: ReadonlyMap<string, string>,
+  ): string {
     switch (arg.kind) {
       case "string":
         return `${escapeRustString(arg.value)}.to_string()`;
@@ -132,6 +258,33 @@ export class AutoMessageCollector {
       case "state": {
         const field = assertIdent(arg.field, "state field");
         const decl = this.getDecl(field);
+        const isScoped =
+          arg.index_var !== undefined &&
+          "scoped_by_index" in decl &&
+          decl.scoped_by_index === true;
+        if (isScoped) {
+          const idxParam = idxParamMap?.get(arg.index_var!);
+          if (!idxParam) {
+            throw new StaticEvalError(
+              `Missing index parameter for scoped state "${field}" in effect argument.`,
+            );
+          }
+          if (decl.kind === "string") {
+            return `self.${field}.get(&${idxParam}).cloned().unwrap_or_else(|| ${escapeRustString(decl.initial)}.to_string())`;
+          }
+          if (decl.kind === "string_list") {
+            return `self.${field}.get(&${idxParam}).map(|v| v.join(",")).unwrap_or_else(|| ${escapeRustString(decl.initial.join(","))}.to_string())`;
+          }
+          if (decl.kind === "bool") {
+            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${decl.initial}).to_string()`;
+          }
+          if (decl.kind === "int") {
+            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${Math.round(decl.initial)}_i32).to_string()`;
+          }
+          if (decl.kind === "float") {
+            return `self.${field}.get(&${idxParam}).copied().unwrap_or(${formatFloat(decl.initial)}).to_string()`;
+          }
+        }
         switch (decl.kind) {
           case "string":
             return `self.${field}.clone()`;
@@ -216,21 +369,62 @@ export class AutoMessageCollector {
   }
 
   public registerAction(ops: readonly LocalStateOp[]): string {
-    const key = `action:${JSON.stringify(ops)}`;
+    const spec = collectLocalActionRuntimeSpec(ops);
+    const totalPayloads = spec.indexVars.length + spec.setExprOps.length;
+    const idxSlot = new Map<string, string>();
+    const idxParamMap = new Map<string, string>();
+    spec.indexVars.forEach((varName, i) => {
+      idxSlot.set(varName, `$idx${i}`);
+      idxParamMap.set(varName, totalPayloads === 1 ? "v" : `v${i}`);
+    });
+    let dedupSetExprIdx = 0;
+    const normalizedOps = ops.map((op) =>
+      normalizeOpForDedup(op, idxSlot, () => `$arg${dedupSetExprIdx++}`),
+    );
+    const key = `action:${JSON.stringify(normalizedOps)}`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
+    const payloadTypes: string[] = [];
+    for (let i = 0; i < spec.indexVars.length; i++) {
+      payloadTypes.push("usize");
+    }
+    for (const setOp of spec.setExprOps) {
+      const decl = this.getDecl(setOp.field);
+      if (decl.kind === "bool") payloadTypes.push("bool");
+      else if (decl.kind === "int") payloadTypes.push("i32");
+      else if (decl.kind === "float") payloadTypes.push("f32");
+      else if (decl.kind === "string") payloadTypes.push("String");
+      else {
+        throw new StaticEvalError(
+          `Dynamic setter on state field "${decl.id}" (${decl.kind}) is not supported.`,
+        );
+      }
+    }
+
+    let nextSetExprOffset = 0;
     const preferred = preferredActionVariantName(ops, this.variants.length);
     const variantName = this.allocateVariantName(preferred);
     const bodyLines: string[] = [];
     const taskExprs: string[] = [];
     const cb = {
       getDecl: (f: string) => this.getDecl(f),
-      emitEffectArgExpr: (a: EffectArgExpr) => this.emitEffectArgExpr(a),
-      emitEffectArgAsString: (a: EffectArgExpr) => this.emitEffectArgAsString(a),
+      emitEffectArgExpr: (a: EffectArgExpr) => this.emitEffectArgExpr(a, idxParamMap),
+      emitEffectArgAsString: (a: EffectArgExpr) => this.emitEffectArgAsString(a, idxParamMap),
       ensureClipboardReadVariant: (f: string) => this.ensureClipboardReadVariant(f),
       ensurePluginResultVariant: (f: string) => this.ensurePluginResultVariant(f),
       ensurePluginDispatchVariant: () => this.ensurePluginDispatchVariant(),
+      resolveIndexParam: (indexVar: string) => {
+        const param = idxParamMap.get(indexVar);
+        if (!param) {
+          throw new StaticEvalError(`Unresolved loop index parameter "${indexVar}".`);
+        }
+        return param;
+      },
+      nextSetExprParam: () => {
+        const slot = spec.indexVars.length + nextSetExprOffset++;
+        return totalPayloads === 1 ? "v" : `v${slot}`;
+      },
       messageType: this.messageType,
       markAsync: () => {
         this.hasAsyncOps = true;
@@ -241,43 +435,79 @@ export class AutoMessageCollector {
       bodyLines.push(...emitted.bodyLines);
       if (emitted.taskExpr) taskExprs.push(emitted.taskExpr);
     }
-    this.variants.push({ variantName, bodyLines, taskExprs });
+    this.variants.push({
+      variantName,
+      ...(payloadTypes.length === 1
+        ? { payloadType: payloadTypes[0]! }
+        : payloadTypes.length > 1
+          ? { payloadTypes }
+          : {}),
+      bodyLines,
+      taskExprs,
+    });
     this.dedupKeyToVariant.set(key, variantName);
     return variantName;
   }
 
-  public registerSetter(field: string, formatTemplate?: string): string {
+  public registerSetter(
+    field: string,
+    formatTemplate?: string,
+    scoped = false,
+  ): string {
     const fieldIdent = assertIdent(field, "state field");
+    const decl = this.getDecl(fieldIdent);
+    const isScoped =
+      scoped || ("scoped_by_index" in decl && decl.scoped_by_index === true);
     const hasTemplate = formatTemplate !== undefined;
+    const scopeTag = isScoped ? ":scoped" : "";
     const key = hasTemplate
-      ? `setter:${fieldIdent}:fmt:${formatTemplate}`
-      : `setter:${fieldIdent}:raw`;
+      ? `setter:${fieldIdent}${scopeTag}:fmt:${formatTemplate}`
+      : `setter:${fieldIdent}${scopeTag}:raw`;
     const existing = this.dedupKeyToVariant.get(key);
     if (existing) return existing;
 
-    const decl = this.getDecl(fieldIdent);
-    let payloadType: string;
+    let valueType: string;
     let bodyLines: string[];
+    const valVar = isScoped ? "v1" : "v";
 
     if (decl.kind === "bool") {
-      payloadType = "bool";
-      bodyLines = [`self.${fieldIdent} = v;`];
+      valueType = "bool";
+      bodyLines = isScoped
+        ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
+        : [`self.${fieldIdent} = ${valVar};`];
     } else if (decl.kind === "float") {
-      payloadType = "f32";
-      bodyLines = [`self.${fieldIdent} = v;`];
+      valueType = "f32";
+      bodyLines = isScoped
+        ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
+        : [`self.${fieldIdent} = ${valVar};`];
     } else if (decl.kind === "int") {
-      payloadType = "i32";
-      bodyLines = [`self.${fieldIdent} = v;`];
+      valueType = "i32";
+      bodyLines = isScoped
+        ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
+        : [`self.${fieldIdent} = ${valVar};`];
     } else if (decl.kind === "string") {
-      payloadType = "String";
+      valueType = "String";
       if (hasTemplate) {
-        bodyLines = formatTemplate.includes("{}")
-          ? [
-              `self.${fieldIdent} = format!(${escapeRustString(formatSetterTemplate(formatTemplate))});`,
-            ]
-          : ["let _ = v;", `self.${fieldIdent} = ${escapeRustString(formatTemplate)}.to_string();`];
+        if (formatTemplate.includes("{}")) {
+          const fmtExpr = `format!(${escapeRustString(formatSetterTemplate(formatTemplate, valVar))})`;
+          bodyLines = isScoped
+            ? [`self.${fieldIdent}.insert(v0, ${fmtExpr});`]
+            : [`self.${fieldIdent} = ${fmtExpr};`];
+        } else {
+          bodyLines = isScoped
+            ? [
+                `let _ = ${valVar};`,
+                `self.${fieldIdent}.insert(v0, ${escapeRustString(formatTemplate)}.to_string());`,
+              ]
+            : [
+                `let _ = ${valVar};`,
+                `self.${fieldIdent} = ${escapeRustString(formatTemplate)}.to_string();`,
+              ];
+        }
       } else {
-        bodyLines = [`self.${fieldIdent} = v;`];
+        bodyLines = isScoped
+          ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
+          : [`self.${fieldIdent} = ${valVar};`];
       }
     } else {
       throw new StaticEvalError(
@@ -288,7 +518,12 @@ export class AutoMessageCollector {
     const variantName = this.allocateVariantName(
       hasTemplate ? `Format_${fieldIdent}` : `Set_${fieldIdent}`,
     );
-    this.variants.push({ variantName, payloadType, bodyLines, taskExprs: [] });
+    this.variants.push({
+      variantName,
+      ...(isScoped ? { payloadTypes: ["usize", valueType] } : { payloadType: valueType }),
+      bodyLines,
+      taskExprs: [],
+    });
     this.dedupKeyToVariant.set(key, variantName);
     return variantName;
   }

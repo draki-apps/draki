@@ -1,4 +1,4 @@
-import { getActiveLocalStateCollector } from "../context.ts";
+import { getActiveLocalStateCollector, getActiveLoopIndexVar } from "../context.ts";
 import { createLoopItemProxy, extractBinding } from "../proxy.ts";
 import {
   StaticEvalError,
@@ -9,7 +9,12 @@ import {
   type IrValue,
 } from "../types.ts";
 import type { ChildNodeValidator, ValidationContext } from "./prop_helpers.ts";
-import { describeInvalidValue, isRawHNode } from "./source_guard.ts";
+import {
+  describeInvalidValue,
+  isRawComponentNode,
+  isRawFragment,
+  isRawHNode,
+} from "./source_guard.ts";
 
 function normalizeTableLength(
   value: unknown,
@@ -93,7 +98,7 @@ export function lowerTableSpec(
 
     if (typeof c.header === "string") {
       irCol.header_text = c.header;
-    } else if (isRawHNode(c.header)) {
+    } else if (isRawHNode(c.header) || isRawComponentNode(c.header) || isRawFragment(c.header)) {
       irCol.header_node = validateNode(c.header, ctx);
     } else {
       throw new StaticEvalError(
@@ -187,6 +192,13 @@ export function lowerPaneGridSpec(
 
   const localStates = getActiveLocalStateCollector();
   if (localStates && !("state" in props)) {
+    const loopIdx = getActiveLoopIndexVar();
+    if (loopIdx !== undefined) {
+      throw new StaticEvalError(
+        `Auto-managed <PaneGrid> cannot allocate internal pane state inside a <For> loop (loop index "${loopIdx}"). Hoist state outside <For> or bind explicit per-item model state.`,
+        { tag: "PaneGrid" },
+      );
+    }
     const id = localStates.allocateWidgetField({
       kind: "pane_grid",
       axis,

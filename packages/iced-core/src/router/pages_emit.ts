@@ -219,8 +219,8 @@ export function emitPagesCode(
     );
 
     const mapClosure = unit.hasMsg
-      ? `|event| match event { RouteEvent::Local(msg) => AppMessage::${page.appMsgVariant}(msg), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`
-      : `|event| match event { RouteEvent::Local(()) => unreachable!(), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`;
+      ? `|event| event.into_app_message(AppMessage::${page.appMsgVariant})`
+      : "|event| event.into_app_message(|()| unreachable!())";
 
     const pageCallArgs: string[] = [];
     if (unit.hasState) pageCallArgs.push("state");

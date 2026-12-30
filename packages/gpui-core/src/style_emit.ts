@@ -93,6 +93,7 @@ export function emitLayoutAndTextMethods(
   props: Record<string, IrValue>,
   tag: PrimitiveTag,
   axisMode: StyleEmitOptions["axisMode"] = "none",
+  inAppCx = false,
 ): string[] {
   const methods: string[] = [];
 
@@ -167,7 +168,10 @@ export function emitLayoutAndTextMethods(
 
   const family = readString(props, "font_family", tag);
   if (family === "__monospace__") {
-    methods.push(".font_family(gpui_component::ActiveTheme::theme(&**cx).mono_font_family.clone())");
+    const themeArg = inAppCx ? "cx" : "&**cx";
+    methods.push(
+      `.font_family(gpui_component::ActiveTheme::theme(${themeArg}).mono_font_family.clone())`,
+    );
   } else if (family) {
     methods.push(`.font_family(${escapeRustString(family)})`);
   }
@@ -239,6 +243,12 @@ export function emitVisualMethods(
 }
 
 function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): string {
+  if (ctx.tooltipCaptures) {
+    const outerExpr = emitDataStyleCondExpr(rule, { ...ctx, tooltipCaptures: undefined });
+    const name = `__draki_tt_${ctx.tooltipCaptures.length}`;
+    ctx.tooltipCaptures.push({ name, init: outerExpr });
+    return name;
+  }
   const { cond, attr, value } = rule;
   if (value === undefined) {
     if (cond.kind === "param") {
@@ -259,7 +269,7 @@ function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): str
   const rhs = escapeRustString(value);
   switch (cond.kind) {
     case "state":
-      return `AsRef::<str>::as_ref(&${statePathExpr(cond.path, ctx, cond.source)}) == ${rhs}`;
+      return `AsRef::<str>::as_ref(&${statePathExpr(cond.path, ctx, cond.source, cond.index_var)}) == ${rhs}`;
     case "expr":
       return `AsRef::<str>::as_ref(&${emitIrExpr(cond.expr, ctx)}) == ${rhs}`;
     case "loop_item":
@@ -325,7 +335,12 @@ export function applyGpuiStyles(
   ctx: EmitViewContext,
   opts: StyleEmitOptions = {},
 ): string {
-  const layoutChain = emitLayoutAndTextMethods(node.props, node.tag, opts.axisMode).join("");
+  const layoutChain = emitLayoutAndTextMethods(
+    node.props,
+    node.tag,
+    opts.axisMode,
+    Boolean(ctx.inAppCx),
+  ).join("");
   const lightVisual = emitVisualMethods(node.props, node.tag).join("");
   const darkDiff = diffDarkProps(node.props, node.dark?.props);
   const darkVisual = emitVisualMethods(darkDiff, node.tag).join("");

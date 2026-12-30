@@ -162,12 +162,14 @@ export const Button = definePrimitive<ButtonProps>({
 
 export interface ScrollAreaProps extends BaseStyleSugarProps {
   id?: string;
+  onScroll?: EventHandler;
 }
 
 export const ScrollArea = definePrimitive<ScrollAreaProps>({
   tag: "ScrollArea",
   allowedProps: new Set([
     "id",
+    "on_scroll",
     "width",
     "height",
     "bg",

@@ -1,7 +1,7 @@
 export type StateSource = "data" | "ui";
 
 export type IrExpr =
-  | { kind: "state"; path: string[]; source?: StateSource }
+  | { kind: "state"; path: string[]; source?: StateSource; index_var?: string }
   | { kind: "loop_item"; var_name: string; path: string[] }
   | { kind: "loop_index"; var_name: string }
   | { kind: "param"; name: string }

@@ -1,3 +1,10 @@
+import {
+  getActiveTargetInfo,
+  withComponentScope,
+  withContextValue,
+  withLoopIndexVar,
+  type DrakiContext,
+} from "./context.ts";
 import { lowerChartSpec } from "./guard/chart_lower.ts";
 import { lowerPaneGridSpec, lowerTableSpec } from "./guard/complex_widgets.ts";
 import { flattenRichTextChildren } from "./guard/rich_text.ts";
@@ -14,6 +21,8 @@ import {
 import {
   assertNoDynamicStateBranching,
   describeInvalidValue,
+  isPromiseLike,
+  isRawComponentNode,
   isRawFragment,
   isRawHNode,
 } from "./guard/source_guard.ts";
@@ -30,6 +39,7 @@ import {
 import { isReactElementLike, tryLowerReactIconElement } from "./svg.ts";
 import {
   StaticEvalError,
+  DRAKI_CONTEXT_PROVIDER_SYMBOL,
   type DrakiBinding,
   type InteractionState,
   type IrChild,
@@ -38,6 +48,7 @@ import {
   type IrNode,
   type IrValue,
   type PrimitiveLowerContext,
+  type RawComponentNode,
 } from "./types.ts";
 
 export { assertNoDynamicStateBranching };
@@ -86,10 +97,12 @@ function lowerDataAttrValue(tag: string, rawKey: string, value: unknown): IrValu
         kind: "state",
         path: binding.path,
         ...(binding.source ? { source: binding.source } : {}),
+        ...(binding.index_var ? { index_var: binding.index_var } : {}),
       };
     }
     if (binding.kind === "expr") return { kind: "expr", expr: binding.expr };
     if (binding.kind === "loop_item") return { kind: "loop_item", var_name: binding.varName, path: binding.path };
+    if (binding.kind === "loop_index") return { kind: "loop_index", var_name: binding.varName };
     if (binding.kind === "param") return { kind: "param", name: binding.name };
     if (DATA_PASSTHROUGH_BINDINGS.has(binding.kind)) return binding as IrValue;
   }
@@ -166,7 +179,42 @@ function lowerBindingChild(binding: DrakiBinding, tag: string, allowStateChild: 
     kind: "state",
     path: binding.path,
     ...(binding.source ? { source: binding.source } : {}),
+    ...(binding.index_var ? { index_var: binding.index_var } : {}),
   };
+}
+
+function getContextProviderTarget(node: RawComponentNode): DrakiContext<unknown> | null {
+  const ctx = node.type[DRAKI_CONTEXT_PROVIDER_SYMBOL];
+  return ctx ? (ctx as DrakiContext<unknown>) : null;
+}
+
+function invokeComponentNode(node: RawComponentNode): unknown {
+  const ownerStack = node.debug?.componentStack ?? [];
+  const nextStack = [...ownerStack, node.name];
+  const evaluated = withComponentScope(node.name, () =>
+    withComponentStack(nextStack, () => node.type(node.props)),
+  );
+  if (isPromiseLike(evaluated)) {
+    throw new StaticEvalError(
+      `Component <${node.name}> returned a Promise. Async components are forbidden in compile-time TSX evaluation.`,
+      { tag: node.name },
+    );
+  }
+  if (isReactElementLike(evaluated)) {
+    const loweredSvg = tryLowerReactIconElement(evaluated);
+    if (loweredSvg) {
+      loweredSvg.debug = {
+        componentStack: nextStack,
+        ...(node.debug?.source ? { source: { ...node.debug.source } } : {}),
+      };
+      return loweredSvg;
+    }
+    throw new StaticEvalError(
+      `Component <${node.name}> returned a non-SVG React element. Only static SVG icon libraries (e.g. react-icons, lucide-react) can be lowered to native primitives.`,
+      { tag: node.name },
+    );
+  }
+  return evaluated;
 }
 
 function flattenChildren(rawChildren: unknown[], out: unknown[] = []): unknown[] {
@@ -177,6 +225,111 @@ function flattenChildren(rawChildren: unknown[], out: unknown[] = []): unknown[]
     out.push(child);
   }
   return out;
+}
+
+function lowerChildItems(
+  rawItems: unknown[],
+  tag: string,
+  allowWidgetChild: boolean,
+  allowStateChild: boolean,
+  ctx: ValidationContext,
+  out: IrChild[],
+): void {
+  for (const child of flattenChildren(rawItems)) {
+    if (isRawComponentNode(child)) {
+      const providerCtx = getContextProviderTarget(child);
+      if (providerCtx) {
+        const providerChildren =
+          child.props.children === undefined || child.props.children === null
+            ? []
+            : Array.isArray(child.props.children)
+              ? child.props.children
+              : [child.props.children];
+        withContextValue(providerCtx, child.props.value, () => {
+          lowerChildItems(providerChildren, tag, allowWidgetChild, allowStateChild, ctx, out);
+        });
+        continue;
+      }
+      const expanded = invokeComponentNode(child);
+      lowerChildItems([expanded], tag, allowWidgetChild, allowStateChild, ctx, out);
+      continue;
+    }
+    if (typeof child === "string" || typeof child === "number") {
+      if (typeof child === "number" && !Number.isFinite(child)) {
+        throw new StaticEvalError(`Invalid non-finite number child inside <${tag}>.`, { tag });
+      }
+      out.push({ kind: "text", value: String(child) });
+      continue;
+    }
+    const binding = extractBinding(child);
+    if (binding) {
+      out.push(lowerBindingChild(binding, tag, allowStateChild));
+      continue;
+    }
+    if (isRawHNode(child)) {
+      if (!allowWidgetChild) {
+        throw new StaticEvalError(
+          `<${tag}> cannot contain nested widget node <${child.tag}>; only strings, numbers, and state bindings are supported.`,
+          { tag },
+        );
+      }
+      out.push({ kind: "node", node: validateNodeInner(child, ctx) });
+      continue;
+    }
+    if (isReactElementLike(child)) {
+      const lowered = tryLowerReactIconElement(child);
+      if (lowered) {
+        if (!allowWidgetChild) {
+          throw new StaticEvalError(`<${tag}> cannot contain nested icon/SVG node.`, { tag });
+        }
+        out.push({ kind: "node", node: validateNodeInner(lowered, ctx) });
+        continue;
+      }
+    }
+    throw new StaticEvalError(
+      `Invalid child inside <${tag}>: found ${describeInvalidValue(child)}. Only primitive nodes, text literals, and symbolic state bindings are allowed.`,
+      { tag },
+    );
+  }
+}
+
+function validateSingleFromRawList(rawItems: unknown[], ctx: ValidationContext): IrNode {
+  const flat = flattenChildren(rawItems);
+  if (flat.length === 1) {
+    return validateNodeInner(flat[0], ctx);
+  }
+  const nodes: IrNode[] = [];
+  for (const item of flat) {
+    if (isRawComponentNode(item)) {
+      const providerCtx = getContextProviderTarget(item);
+      if (providerCtx) {
+        const providerChildren =
+          item.props.children === undefined || item.props.children === null
+            ? []
+            : Array.isArray(item.props.children)
+              ? item.props.children
+              : [item.props.children];
+        const inner = withContextValue(providerCtx, item.props.value, () =>
+          validateSingleFromRawList(providerChildren, ctx),
+        );
+        nodes.push(inner);
+        continue;
+      }
+      const expanded = invokeComponentNode(item);
+      const subFlat = flattenChildren([expanded]);
+      for (const sub of subFlat) {
+        nodes.push(validateNodeInner(sub, ctx));
+      }
+      continue;
+    }
+    nodes.push(validateNodeInner(item, ctx));
+  }
+  if (nodes.length === 1) {
+    return nodes[0]!;
+  }
+  throw new StaticEvalError(
+    `Expected a single primitive H-Tree node, got ${nodes.length} nodes.`,
+  );
 }
 
 export interface ValidateOptions {
@@ -241,6 +394,24 @@ function buildDebugMeta(
 }
 
 function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
+  if (isRawComponentNode(raw)) {
+    const providerCtx = getContextProviderTarget(raw);
+    if (providerCtx) {
+      const providerChildren =
+        raw.props.children === undefined || raw.props.children === null
+          ? []
+          : Array.isArray(raw.props.children)
+            ? raw.props.children
+            : [raw.props.children];
+      return withContextValue(providerCtx, raw.props.value, () =>
+        validateSingleFromRawList(providerChildren, ctx),
+      );
+    }
+    return validateNodeInner(invokeComponentNode(raw), ctx);
+  }
+  if (isRawFragment(raw)) {
+    return validateSingleFromRawList(raw.children, ctx);
+  }
   if (!isRawHNode(raw) && isReactElementLike(raw)) {
     const lowered = tryLowerReactIconElement(raw);
     if (lowered) return validateNodeInner(lowered, ctx);
@@ -279,11 +450,14 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     if (trimmed.length > 0) classParts.push(trimmed);
   }
   const dataAttrs: Record<string, IrValue> = {};
+  const attrs: Record<string, IrValue> = {};
   for (const [rawKey, value] of Object.entries(rawProps)) {
     if (!rawKey.startsWith("data-") || value === undefined) continue;
     const attr = rawKey.slice(5);
     if (attr.length === 0) throw new StaticEvalError(`Empty data attribute name "data-" on <${tag}>.`, { tag, prop: rawKey });
-    dataAttrs[attr] = lowerDataAttrValue(tag, rawKey, value);
+    const lowered = lowerDataAttrValue(tag, rawKey, value);
+    dataAttrs[attr] = lowered;
+    attrs[rawKey] = lowered;
   }
 
   // 2. Transform `class` / `className` (via installed StylePlugin) and inline `style={{ ... }}`
@@ -373,8 +547,11 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
   } else {
     let pluginConsumedKeys: ReadonlySet<string> | undefined;
     if (spec.lowerProps) {
+      const activeTarget = getActiveTargetInfo();
       const lowerCtx: PrimitiveLowerContext = {
         tag,
+        engine: activeTarget.engine,
+        capabilities: activeTarget.capabilities,
         lowerValue(rawKey: string, value: unknown): IrValue {
           if (typeof value === "string") return { kind: "string", value };
           if (typeof value === "number" && Number.isFinite(value)) {
@@ -424,16 +601,43 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
         rawKey === "class" ||
         rawKey === "className" ||
         rawKey === "style" ||
-        rawKey.startsWith("data-") ||
-        pluginConsumedKeys?.has(rawKey)
+        rawKey.startsWith("data-")
       ) {
+        continue;
+      }
+      if (pluginConsumedKeys?.has(rawKey)) {
+        if (rawKey.startsWith("aria-") && rawKey in props) {
+          attrs[rawKey] = props[rawKey]!;
+        } else if (rawKey === "ariaLabel" && "aria-label" in props) {
+          attrs["aria-label"] = props["aria-label"]!;
+        } else if (rawKey === "role" && "role" in props) {
+          attrs.role = props.role!;
+        }
+        continue;
+      }
+      if (rawKey.startsWith("aria-")) {
+        if (rawKey.length === 5) {
+          throw new StaticEvalError(`Empty aria attribute name "aria-" on <${tag}>.`, {
+            tag,
+            prop: rawKey,
+          });
+        }
+        attrs[rawKey] = lowerDataAttrValue(tag, rawKey, value);
+        continue;
+      }
+      if (rawKey === "role" && !spec.allowedProps.has("role")) {
+        attrs.role = lowerDataAttrValue(tag, rawKey, value);
         continue;
       }
       if (tag === "Table" && (rawKey === "rows" || rawKey === "columns")) continue;
       if (tag === "PaneGrid" && rawKey === "panes") continue;
       if (tag === "Chart" && CHART_SKIP_PROPS.has(rawKey)) continue;
       const canonicalKey = PROP_ALIASES[rawKey] ?? rawKey;
-      props[canonicalKey] = lowerExplicitProp(spec, rawKey, canonicalKey, value, ctx, validateNodeInner);
+      const loweredProp = lowerExplicitProp(spec, rawKey, canonicalKey, value, ctx, validateNodeInner);
+      props[canonicalKey] = loweredProp;
+      if (rawKey === "role") {
+        attrs.role = loweredProp;
+      }
     }
     if (tag === "Table") {
       props.table_spec = withComponentStack(raw.debug?.componentStack, () =>
@@ -455,18 +659,30 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     if (flatForChildren.length !== 1 || typeof flatForChildren[0] !== "function") {
       throw new StaticEvalError(`<For> expects a single render function child: <For each={state.items}>{(item) => ...}</For>.`, { tag: "For" });
     }
-    const rendered = withComponentStack(raw.debug?.componentStack, () =>
-      (flatForChildren[0] as (item: unknown, index: number) => unknown)(
-        createLoopItemProxy("item"),
-        createLoopIndexProxy("index"),
-      ),
-    );
+    const depth = ctx.loopDepth ?? 0;
+    const itemVar = depth === 0 ? "item" : `item_${depth}`;
+    const indexVar = depth === 0 ? "index" : `index_${depth}`;
+    if (depth > 0) {
+      props.item_var = { kind: "string", value: itemVar };
+      props.index_var = { kind: "string", value: indexVar };
+    }
+    const childCtx: ValidationContext = { ...ctx, loopDepth: depth + 1 };
+    const bodyNode = withLoopIndexVar(indexVar, () => {
+      const rendered = withComponentStack(raw.debug?.componentStack, () =>
+        (flatForChildren[0] as (item: unknown, index: number) => unknown)(
+          createLoopItemProxy(itemVar),
+          createLoopIndexProxy(indexVar),
+        ),
+      );
+      return validateNodeInner(rendered, childCtx);
+    });
     const testId = dataAttrs.testid?.kind === "string" ? dataAttrs.testid.value : undefined;
     const forDebug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs), testId);
     return {
       tag: "For",
       props,
-      children: [{ kind: "node", node: validateNodeInner(rendered, ctx) }],
+      ...(Object.keys(attrs).length > 0 ? { attrs } : {}),
+      children: [{ kind: "node", node: bodyNode }],
       ...(forDebug ? { debug: forDebug } : {}),
     };
   }
@@ -475,42 +691,13 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
   const children: IrChild[] = [];
   const allowWidgetChild = spec.allowWidgetChild ?? true;
   const allowStateChild = spec.allowStateChild ?? false;
-
-  for (const child of flattenChildren(rawChildren)) {
-    if (typeof child === "string" || typeof child === "number") {
-      if (typeof child === "number" && !Number.isFinite(child)) {
-        throw new StaticEvalError(`Invalid non-finite number child inside <${tag}>.`, { tag });
-      }
-      children.push({ kind: "text", value: String(child) });
-      continue;
-    }
-    const binding = extractBinding(child);
-    if (binding) { children.push(lowerBindingChild(binding, tag, allowStateChild)); continue; }
-    if (isRawHNode(child)) {
-      if (!allowWidgetChild) {
-        throw new StaticEvalError(`<${tag}> cannot contain nested widget node <${child.tag}>; only strings, numbers, and state bindings are supported.`, { tag });
-      }
-      children.push({ kind: "node", node: validateNodeInner(child, ctx) });
-      continue;
-    }
-    if (isReactElementLike(child)) {
-      const lowered = tryLowerReactIconElement(child);
-      if (lowered) {
-        if (!allowWidgetChild) throw new StaticEvalError(`<${tag}> cannot contain nested icon/SVG node.`, { tag });
-        children.push({ kind: "node", node: validateNodeInner(lowered, ctx) });
-        continue;
-      }
-    }
-    throw new StaticEvalError(
-      `Invalid child inside <${tag}>: found ${describeInvalidValue(child)}. Only primitive nodes, text literals, and symbolic state bindings are allowed.`,
-      { tag },
-    );
-  }
+  lowerChildItems(rawChildren, tag, allowWidgetChild, allowStateChild, ctx, children);
 
   if (pendingStagger) applyStaggerToMotionChildren(children, pendingStagger);
 
   const finalChildren = tag === "RichText" ? flattenRichTextChildren(children) : children;
   const node: IrNode = { tag, props, children: finalChildren };
+  if (Object.keys(attrs).length > 0) node.attrs = attrs;
   if (Object.keys(states).length > 0) node.states = states;
   const hasDarkProps = Object.keys(darkProps).length > 0;
   const hasDarkStates = Object.keys(darkStates).length > 0;

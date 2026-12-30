@@ -87,7 +87,7 @@ function emitOptionalU32Expr(val: IrValue | undefined, ctx: EmitViewContext): st
   if (!val) return "None";
   if (val.kind === "number") return `Some(${Math.max(0, Math.round(val.value))}u32)`;
   if (val.kind === "state") {
-    return `Some(((${statePathExpr(val.path, ctx, val.source)}) as f64).max(0.0).round() as u32)`;
+    return `Some(((${statePathExpr(val.path, ctx, val.source, val.index_var)}) as f64).max(0.0).round() as u32)`;
   }
   if (val.kind === "expr") {
     return `Some(((${emitIrExpr(val.expr, ctx)}) as f64).max(0.0).round() as u32)`;

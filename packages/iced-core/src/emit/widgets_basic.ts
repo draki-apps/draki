@@ -2,6 +2,7 @@ import {
   StaticEvalError,
   type IrChild,
   type IrNode,
+  type IrValue,
   type PrimitiveTag,
 } from "@draki/core";
 import {
@@ -16,12 +17,16 @@ import {
   wrapWithDataConds,
 } from "./data_style.ts";
 import { emitIrExpr, exprUsesLoopIndex, exprUsesLoopItem } from "./expr.ts";
-import { emitShowCondition, emitTextChildren } from "./messages.ts";
 import {
-  colorsEqual, emitColor, emitFontStruct, emitHorizontalAlign, emitLength, emitPadding,
-  emitTextAlign, emitTextWrapping, emitVerticalAlign, escapeRustString, formatFloat,
-  formatIntOrFloat, readBool, readColor, readLength, readNumber, readPadding, readString,
-  statePathExpr,
+  emitPayloadMessageClosure,
+  emitShowCondition,
+  emitTextChildren,
+} from "./messages.ts";
+import {
+  assertIdent, colorsEqual, emitColor, emitFontStruct, emitHorizontalAlign, emitLength,
+  emitPadding, emitStateValueExpr, emitTextAlign, emitTextWrapping, emitVerticalAlign,
+  escapeRustString, formatFloat, formatIntOrFloat, getLoopVarInfo, loopItemExpr, readBool,
+  readColor, readLength, readNumber, readPadding, readString,
 } from "./primitives.ts";
 import {
   emitInput, emitProgress, emitRadio, emitSelect, emitSlider, emitToggleControl,
@@ -57,63 +62,107 @@ export function emitSingleOrColumnChildren(
   return expr;
 }
 
-function scanLoopUsage(node: IrNode): { usesIndex: boolean; usesItem: boolean } {
+function scanLoopUsage(
+  node: IrNode,
+  itemVar: string,
+  indexVar: string,
+): { usesIndex: boolean; usesItem: boolean } {
   let usesIndex = false;
   let usesItem = false;
 
-  function scanLocalAction(val: Extract<IrNode["props"][string], { kind: "local_action" }>): void {
-    if (val.ops.some((op) => op.op === "remove_at" && op.index_var !== undefined)) {
-      usesIndex = true;
+  function scanLocalAction(val: Extract<IrValue, { kind: "local_action" }>): void {
+    for (const op of val.ops) {
+      if ("index_var" in op && op.index_var === indexVar) usesIndex = true;
+      if ("source_index_var" in op && op.source_index_var === indexVar) usesIndex = true;
+      if ("scope_index_var" in op && op.scope_index_var === indexVar) usesIndex = true;
+      if (op.op === "set_expr") {
+        if (exprUsesLoopIndex(op.expr, indexVar)) usesIndex = true;
+        if (exprUsesLoopItem(op.expr, itemVar)) usesItem = true;
+      } else if (op.op === "clipboard_write") {
+        if (op.value.kind === "state" && op.value.index_var === indexVar) usesIndex = true;
+      } else if (op.op === "plugin_effect") {
+        if (op.args.some((a) => a.kind === "state" && a.index_var === indexVar)) {
+          usesIndex = true;
+        }
+      }
     }
   }
 
-  function scanContractAction(
-    val: Extract<IrNode["props"][string], { kind: "contract_action" }>,
-  ): void {
+  function scanContractAction(val: Extract<IrValue, { kind: "contract_action" }>): void {
     if (val.args) {
       for (const arg of val.args) {
-        if (exprUsesLoopIndex(arg)) usesIndex = true;
-        if (exprUsesLoopItem(arg)) usesItem = true;
+        if (exprUsesLoopIndex(arg, indexVar)) usesIndex = true;
+        if (exprUsesLoopItem(arg, itemVar)) usesItem = true;
+      }
+    }
+  }
+
+  function scanValue(val: IrValue): void {
+    if (val.kind === "loop_index") {
+      if (val.var_name === indexVar) usesIndex = true;
+    } else if (val.kind === "loop_item") {
+      if (val.var_name === itemVar) usesItem = true;
+    } else if (val.kind === "state") {
+      if (val.index_var === indexVar) usesIndex = true;
+    } else if (val.kind === "local_setter") {
+      if (val.index_var === indexVar) usesIndex = true;
+    } else if (val.kind === "expr") {
+      if (exprUsesLoopIndex(val.expr, indexVar)) usesIndex = true;
+      if (exprUsesLoopItem(val.expr, itemVar)) usesItem = true;
+    } else if (val.kind === "local_action") {
+      scanLocalAction(val);
+    } else if (val.kind === "contract_action") {
+      scanContractAction(val);
+    } else if (val.kind === "combined_action") {
+      for (const act of val.actions) {
+        if (act.kind === "local_action") scanLocalAction(act);
+        else if (act.kind === "contract_action") scanContractAction(act);
+      }
+    } else if (val.kind === "node") {
+      visit(val.node);
+    } else if (val.kind === "table_spec") {
+      for (const col of val.columns) {
+        if (col.header_node) visit(col.header_node);
+        if (col.cell) visit(col.cell);
+        if (col.static_cells) {
+          for (const cell of col.static_cells) visit(cell);
+        }
+      }
+    } else if (val.kind === "pane_grid_spec") {
+      for (const pane of val.panes) visit(pane.body);
+    } else if (val.kind === "chart_spec") {
+      const exprs = [
+        val.data_expr,
+        val.labels_expr,
+        ...val.series.flatMap((s) => [s.values_expr, s.x_values_expr, s.size_values_expr]),
+      ];
+      for (const e of exprs) {
+        if (!e) continue;
+        if (exprUsesLoopIndex(e, indexVar)) usesIndex = true;
+        if (exprUsesLoopItem(e, itemVar)) usesItem = true;
       }
     }
   }
 
   function visit(n: IrNode): void {
     for (const val of Object.values(n.props)) {
-      if (val.kind === "loop_index") usesIndex = true;
-      else if (val.kind === "loop_item") usesItem = true;
-      else if (val.kind === "expr") {
-        if (exprUsesLoopIndex(val.expr)) usesIndex = true;
-        if (exprUsesLoopItem(val.expr)) usesItem = true;
-      } else if (val.kind === "local_action") {
-        scanLocalAction(val);
-      } else if (val.kind === "contract_action") {
-        scanContractAction(val);
-      } else if (val.kind === "combined_action") {
-        for (const act of val.actions) {
-          if (act.kind === "local_action") scanLocalAction(act);
-          else scanContractAction(act);
-        }
-      } else if (val.kind === "node") {
-        visit(val.node);
-      }
+      scanValue(val);
     }
     if (n.data_styles) {
       for (const rule of n.data_styles) {
-        if (rule.cond.kind === "loop_index") usesIndex = true;
-        else if (rule.cond.kind === "loop_item") usesItem = true;
-        else if (rule.cond.kind === "expr") {
-          if (exprUsesLoopIndex(rule.cond.expr)) usesIndex = true;
-          if (exprUsesLoopItem(rule.cond.expr)) usesItem = true;
-        }
+        scanValue(rule.cond);
       }
     }
     for (const child of n.children) {
-      if (child.kind === "loop_index") usesIndex = true;
-      else if (child.kind === "loop_item") usesItem = true;
-      else if (child.kind === "expr") {
-        if (exprUsesLoopIndex(child.expr)) usesIndex = true;
-        if (exprUsesLoopItem(child.expr)) usesItem = true;
+      if (child.kind === "loop_index") {
+        if (child.var_name === indexVar) usesIndex = true;
+      } else if (child.kind === "loop_item") {
+        if (child.var_name === itemVar) usesItem = true;
+      } else if (child.kind === "state") {
+        if (child.index_var === indexVar) usesIndex = true;
+      } else if (child.kind === "expr") {
+        if (exprUsesLoopIndex(child.expr, indexVar)) usesIndex = true;
+        if (exprUsesLoopItem(child.expr, itemVar)) usesItem = true;
       } else if (child.kind === "node") {
         visit(child.node);
       }
@@ -130,33 +179,62 @@ export function emitForIterExpr(
   emitNode: NodeEmitter,
 ): string {
   const each = node.props.each;
-  if (!each || (each.kind !== "state" && each.kind !== "expr")) {
-    throw new StaticEvalError(`<For> requires each={state.items} or a computed expression.`);
+  if (
+    !each ||
+    (each.kind !== "state" && each.kind !== "expr" && each.kind !== "loop_item")
+  ) {
+    throw new StaticEvalError(
+      `<For> requires each={state.items}, a nested loop list, or a computed expression.`,
+    );
   }
   const bodyChild = node.children[0];
   if (!bodyChild || bodyChild.kind !== "node") {
     throw new StaticEvalError(`<For> requires a body widget node.`);
   }
-  const isOwned = each.kind === "expr";
-  const exprCode = isOwned ? emitIrExpr(each.expr, ctx) : "";
-  const isHoisted = isOwned && Boolean(ctx.hoistPool?.isHoistedIdent(exprCode));
-  const iterPrefix = isOwned
-    ? isHoisted
+  const itemVar = assertIdent(
+    readString(node.props, "item_var", "For") ?? "item",
+    "loop variable",
+  );
+  const indexVar = assertIdent(
+    readString(node.props, "index_var", "For") ?? "index",
+    "loop index",
+  );
+
+  let iterPrefix: string;
+  let itemOwned = false;
+  let itemLocalBorrow = false;
+
+  if (each.kind === "expr") {
+    const exprCode = emitIrExpr(each.expr, ctx);
+    const isHoisted = Boolean(ctx.hoistPool?.isHoistedIdent(exprCode));
+    iterPrefix = isHoisted
       ? `${exprCode}.iter()`
       : each.expr.kind === "method_call" || each.expr.kind === "op_call"
         ? `${exprCode}.into_iter()`
-        : `(${exprCode}).into_iter()`
-    : `${statePathExpr(each.path, ctx, each.source)}.iter()`;
-  const innerCtx = isOwned
-    ? isHoisted
-      ? { ...ctx, loopItemOwned: false, loopItemLocalBorrow: true }
-      : { ...ctx, loopItemOwned: true, loopItemLocalBorrow: false }
-    : ctx;
+        : `(${exprCode}).into_iter()`;
+    itemOwned = !isHoisted;
+    itemLocalBorrow = isHoisted;
+  } else if (each.kind === "loop_item") {
+    iterPrefix = `${loopItemExpr(each.var_name, each.path)}.iter()`;
+    const parentInfo = getLoopVarInfo(each.var_name, ctx);
+    itemLocalBorrow = parentInfo.owned || parentInfo.localBorrow;
+  } else {
+    iterPrefix = `${emitStateValueExpr(each.path, ctx, each.source, each.index_var)}.iter()`;
+  }
+
+  const nextLoopVars = new Map(ctx.loopVars);
+  nextLoopVars.set(itemVar, { owned: itemOwned, localBorrow: itemLocalBorrow });
+  const innerCtx: EmitViewContext = {
+    ...ctx,
+    loopItemOwned: itemOwned,
+    loopItemLocalBorrow: itemLocalBorrow,
+    loopVars: nextLoopVars,
+  };
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
-  const { usesIndex, usesItem } = scanLoopUsage(bodyChild.node);
-  const itemPat = usesItem ? "item" : "_item";
+  const { usesIndex, usesItem } = scanLoopUsage(bodyChild.node, itemVar, indexVar);
+  const itemPat = usesItem ? itemVar : `_${itemVar}`;
   if (usesIndex) {
-    return `${iterPrefix}.enumerate().map(|(index, ${itemPat})| iced::Element::from(${bodyExpr}))`;
+    return `${iterPrefix}.enumerate().map(|(${indexVar}, ${itemPat})| iced::Element::from(${bodyExpr}))`;
   }
   return `${iterPrefix}.map(|${itemPat}| iced::Element::from(${bodyExpr}))`;
 }
@@ -375,6 +453,19 @@ export function emitScrollArea(
   let expr = `iced::widget::scrollable(${content})`;
   const widgetId = readString(node.props, "id", "ScrollArea");
   if (widgetId) expr += `.id(iced::widget::Id::new(${escapeRustString(widgetId)}))`;
+  const onScroll = node.props.on_scroll;
+  if (onScroll) {
+    let argExpr = "vp.absolute_offset().y";
+    if (onScroll.kind === "local_setter") {
+      const decl = ctx.autoMessages?.decls.find((d) => d.id === onScroll.field);
+      if (decl?.kind === "int") {
+        argExpr = "vp.absolute_offset().y as i32";
+      } else if (decl?.kind === "string") {
+        argExpr = "vp.absolute_offset().y.to_string()";
+      }
+    }
+    expr += `.on_scroll(${emitPayloadMessageClosure(onScroll, "ScrollArea", "onScroll", ctx, argExpr, "vp")})`;
+  }
   const width = readLength(node.props, "width", "ScrollArea");
   if (width) expr += `.width(${emitLength(width)})`;
   const height = readLength(node.props, "height", "ScrollArea");

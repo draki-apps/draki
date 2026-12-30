@@ -1,4 +1,4 @@
-import { isRawFragment, isRawHNode } from "./guard/source_guard.ts";
+import { isRawComponentNode, isRawFragment, isRawHNode } from "./guard/source_guard.ts";
 import { getComponentStackSnapshot } from "./jsx-runtime.ts";
 import { extractBinding } from "./proxy.ts";
 import { isReactElementLike, tryLowerReactIconElement } from "./svg.ts";
@@ -8,6 +8,7 @@ import {
   DRAKI_HNODE_SYMBOL,
   type IrExpr,
   type PrimitiveSpec,
+  type RawComponentNode,
   type RawFragment,
   type RawHNode,
   type DrakiBinding,
@@ -16,7 +17,20 @@ import {
 
 export const DRAKI_EXPR_KIND_SYMBOL = Symbol.for("draki.expr-kind");
 
-export type ListElemKind = "str" | "num" | "bool";
+export type StructFieldKind =
+  | "str"
+  | "num"
+  | "bool"
+  | "list_str"
+  | "list_num"
+  | "list_bool"
+  | "raw"
+  | { struct: StructSchema }
+  | { listStruct: StructSchema };
+
+export type StructSchema = Readonly<Record<string, StructFieldKind>>;
+
+export type ListElemKind = "str" | "num" | "bool" | { struct: StructSchema };
 export type ExprSource = DrakiBinding | IrExpr;
 
 export type BoolInput = boolean | BoolExpr;
@@ -32,7 +46,11 @@ export type ExprOf<T> = [T] extends [boolean]
       ? NumExpr
       : [T] extends [readonly (infer U)[]]
         ? ListExpr<U>
-        : StrExpr;
+        : [T] extends [BoolExpr | StrExpr<any> | NumExpr | ListExpr<any> | OptionExpr<any>]
+          ? T
+          : T extends object
+            ? { readonly [K in keyof T]: ExprOf<T[K]> }
+            : StrExpr;
 
 export type UnwrapExpr<E> = E extends BoolExpr | boolean
   ? boolean
@@ -79,6 +97,11 @@ export interface NumExpr {
   gte(other: NumInput): BoolExpr;
   lt(other: NumInput): BoolExpr;
   lte(other: NumInput): BoolExpr;
+  add(other: NumInput): NumExpr;
+  sub(other: NumInput): NumExpr;
+  mul(other: NumInput): NumExpr;
+  div(other: NumInput): NumExpr;
+  rem(other: NumInput): NumExpr;
   format(suffix?: StrInput): StrExpr;
   wrapText(prefix: StrInput, suffix: StrInput): StrExpr;
 }
@@ -99,7 +122,9 @@ export interface ListExpr<T = string> {
   len(): NumExpr;
   isEmpty(): BoolExpr;
   get(idx: NumInput): OptionExpr<T>;
-  each(render: (item: ExprOf<T>, idx: NumExpr) => RawHNode | RawFragment): RawHNode;
+  each(
+    render: (item: ExprOf<T>, idx: NumExpr) => RawHNode | RawFragment | RawComponentNode,
+  ): RawHNode;
 }
 
 export interface OptionExpr<T = string> {
@@ -157,8 +182,8 @@ function makeRawNode(
   };
 }
 
-function toSingleFallbackNode(val: unknown): RawHNode {
-  if (isRawHNode(val)) return val;
+function toSingleFallbackNode(val: unknown): RawHNode | RawComponentNode {
+  if (isRawHNode(val) || isRawComponentNode(val)) return val;
   if (isReactElementLike(val)) {
     const lowered = tryLowerReactIconElement(val);
     if (lowered) return lowered;
@@ -228,6 +253,7 @@ export function toIrExpr(value: unknown): IrExpr {
         kind: "state",
         path: binding.path,
         ...(binding.source ? { source: binding.source } : {}),
+        ...(binding.index_var ? { index_var: binding.index_var } : {}),
       };
     case "loop_item":
       return { kind: "loop_item", var_name: binding.varName, path: binding.path };
@@ -258,9 +284,82 @@ export function toIrExpr(value: unknown): IrExpr {
   }
 }
 
-function makeElemExpr(src: ExprSource, elemKind: ListElemKind): BoolExpr | NumExpr | StrExpr {
+function extendStructSourcePath(src: ExprSource, field: string): ExprSource {
+  if (src.kind === "op_var") {
+    return { kind: "op_var", name: src.name, path: [...(src.path ?? []), field] };
+  }
+  if (src.kind === "loop_item") {
+    const varName = "varName" in src ? src.varName : src.var_name;
+    return { kind: "loop_item", varName, path: [...src.path, field] };
+  }
+  if (src.kind === "state") {
+    return {
+      kind: "state",
+      path: [...src.path, field],
+      ...(src.source ? { source: src.source } : {}),
+      ...(src.index_var ? { index_var: src.index_var } : {}),
+    };
+  }
+  if (src.kind === "expr") {
+    return extendStructSourcePath(src.expr, field);
+  }
+  throw new StaticEvalError(
+    `Cannot access struct field ".${field}" on expression kind "${src.kind}".`,
+  );
+}
+
+function wrapStructField(childSrc: ExprSource, fieldKind?: StructFieldKind): unknown {
+  if (fieldKind === "bool") return makeBoolExpr(childSrc);
+  if (fieldKind === "num") return makeNumExpr(childSrc);
+  if (fieldKind === "str") return makeStrExpr(childSrc);
+  if (fieldKind === "list_str") return makeListExpr(childSrc, "str");
+  if (fieldKind === "list_num") return makeListExpr(childSrc, "num");
+  if (fieldKind === "list_bool") return makeListExpr(childSrc, "bool");
+  if (fieldKind && typeof fieldKind === "object") {
+    if ("struct" in fieldKind) return makeStructExpr(childSrc, fieldKind.struct);
+    if ("listStruct" in fieldKind) {
+      return makeListExpr(childSrc, { struct: fieldKind.listStruct });
+    }
+  }
+  return Object.freeze({
+    [DRAKI_BINDING_SYMBOL]: normalizeBinding(childSrc),
+  });
+}
+
+export function makeStructExpr<T extends object = Record<string, unknown>>(
+  source: ExprSource,
+  schema: StructSchema,
+): T {
+  const binding = normalizeBinding(source);
+  return new Proxy(Object.create(null), {
+    get(_target, prop) {
+      if (prop === DRAKI_BINDING_SYMBOL) return binding;
+      if (prop === DRAKI_EXPR_KIND_SYMBOL) return "struct";
+      if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
+        return () => {
+          throw new StaticEvalError(
+            `Illegal compile-time JS coercion on symbolic StructExpr. Access a concrete struct field (e.g. item.title) instead.`,
+          );
+        };
+      }
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      const childSrc = extendStructSourcePath(source, prop);
+      return wrapStructField(childSrc, schema[prop]);
+    },
+    set(_target, prop) {
+      throw new StaticEvalError(
+        `Cannot mutate symbolic struct field ".${String(prop)}" during view evaluation.`,
+      );
+    },
+  }) as T;
+}
+
+function makeElemExpr(src: ExprSource, elemKind: ListElemKind): unknown {
   if (elemKind === "bool") return makeBoolExpr(src);
   if (elemKind === "num") return makeNumExpr(src);
+  if (typeof elemKind === "object" && "struct" in elemKind) {
+    return makeStructExpr(src, elemKind.struct);
+  }
   return makeStrExpr(src);
 }
 
@@ -334,6 +433,11 @@ export function makeNumExpr(source: ExprSource): NumExpr {
     gte: (other) => makeBoolExpr(opCall("num_gte", [self, other])),
     lt: (other) => makeBoolExpr(opCall("num_lt", [self, other])),
     lte: (other) => makeBoolExpr(opCall("num_lte", [self, other])),
+    add: (other) => makeNumExpr(opCall("num_add", [self, other])),
+    sub: (other) => makeNumExpr(opCall("num_sub", [self, other])),
+    mul: (other) => makeNumExpr(opCall("num_mul", [self, other])),
+    div: (other) => makeNumExpr(opCall("num_div", [self, other])),
+    rem: (other) => makeNumExpr(opCall("num_rem", [self, other])),
     format: (suffix = "") => makeStrExpr(opCall("num_fmt", [self, suffix])),
     wrapText: (prefix, suffix) => makeStrExpr(opCall("str_fmt", [prefix, self, suffix])),
   };

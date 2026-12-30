@@ -8,7 +8,7 @@ import {
   type PrimitiveTag,
 } from "@draki/core";
 import { STRING_RETURN_OPS } from "../ops_emit.ts";
-import type { EmitViewContext } from "./context.ts";
+import { isLoopItemOwned, type EmitViewContext } from "./context.ts";
 import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
 import {
   assertIdent,
@@ -17,6 +17,29 @@ import {
   loopItemExpr,
   statePathExpr,
 } from "./primitives.ts";
+
+function captureTooltipValue(
+  ctx: EmitViewContext,
+  initExpr: string,
+  cloneOnUse: boolean,
+): string {
+  const captures = ctx.tooltipCaptures!;
+  const name = `__draki_tt_${captures.length}`;
+  captures.push({ name, init: initExpr });
+  return cloneOnUse ? `${name}.clone()` : name;
+}
+
+function isStaticOrCopyThemeValue(val: IrValue): boolean {
+  return (
+    val.kind === "string" ||
+    val.kind === "boolean" ||
+    val.kind === "number" ||
+    val.kind === "theme_is_dark" ||
+    val.kind === "theme_is_light" ||
+    val.kind === "theme_is_system" ||
+    val.kind === "theme_name"
+  );
+}
 
 export function emitRouteTextExpr(
   child: Extract<
@@ -55,10 +78,24 @@ export function emitOwnedTextChildren(
   ctx: EmitViewContext,
 ): string {
   if (children.length === 0) return `""`;
+  if (ctx.tooltipCaptures) {
+    const needsCapture = children.some(
+      (c) => c.kind !== "text" && c.kind !== "theme_name" && c.kind !== "loop_index",
+    );
+    if (needsCapture) {
+      const outerExpr = emitOwnedTextChildren(children, tag, {
+        ...ctx,
+        tooltipCaptures: undefined,
+      });
+      return captureTooltipValue(ctx, `(${outerExpr}).to_string()`, true);
+    }
+  }
   if (children.length === 1) {
     const only = children[0]!;
     if (only.kind === "text") return escapeRustString(only.value);
-    if (only.kind === "state") return `${statePathExpr(only.path, ctx, only.source)}.to_string()`;
+    if (only.kind === "state") {
+      return `${statePathExpr(only.path, ctx, only.source, only.index_var)}.to_string()`;
+    }
     if (only.kind === "loop_item") {
       return `${loopItemExpr(only.var_name, only.path)}.to_string()`;
     }
@@ -98,7 +135,7 @@ export function emitOwnedTextChildren(
       fmtStr += child.value.replace(/\{/g, "{{").replace(/\}/g, "}}");
     } else if (child.kind === "state") {
       fmtStr += "{}";
-      args.push(statePathExpr(child.path, ctx, child.source));
+      args.push(statePathExpr(child.path, ctx, child.source, child.index_var));
     } else if (child.kind === "loop_item") {
       fmtStr += "{}";
       args.push(loopItemExpr(child.var_name, child.path));
@@ -132,9 +169,21 @@ export function emitBoolExpr(
   ctx: EmitViewContext,
   propName: string,
 ): string {
+  if (ctx.tooltipCaptures && !isStaticOrCopyThemeValue(val)) {
+    const outerExpr = emitBoolExpr(val, { ...ctx, tooltipCaptures: undefined }, propName);
+    return captureTooltipValue(ctx, outerExpr, false);
+  }
   if (val.kind === "expr") return emitIrBoolExpr(val.expr, ctx);
   if (val.kind === "state") {
-    return emitIrBoolExpr({ kind: "state", path: val.path, source: val.source }, ctx);
+    return emitIrBoolExpr(
+      {
+        kind: "state",
+        path: val.path,
+        ...(val.source ? { source: val.source } : {}),
+        ...(val.index_var ? { index_var: val.index_var } : {}),
+      },
+      ctx,
+    );
   }
   if (val.kind === "loop_item") {
     return emitIrBoolExpr({ kind: "loop_item", var_name: val.var_name, path: val.path }, ctx);
@@ -188,14 +237,22 @@ export function emitAsStrExpr(
   fallback = `""`,
 ): string {
   if (!val) return fallback;
+  if (ctx.tooltipCaptures && !isStaticOrCopyThemeValue(val)) {
+    const outerExpr = emitAsStrExpr(val, { ...ctx, tooltipCaptures: undefined }, fallback);
+    const varName = captureTooltipValue(ctx, `(${outerExpr}).to_string()`, false);
+    return `${varName}.as_str()`;
+  }
   if (val.kind === "string") return escapeRustString(val.value);
   if (val.kind === "state") {
-    const code = statePathExpr(val.path, ctx, val.source);
+    const code = statePathExpr(val.path, ctx, val.source, val.index_var);
     const decl =
       val.source !== "data" && val.path.length === 1 && ctx.autoMessages
         ? ctx.autoMessages.decls.find((d) => d.id === val.path[0])
         : undefined;
     if (decl?.kind === "text_editor") return `${code}.text()`;
+    if (decl && "scoped_by_index" in decl && decl.scoped_by_index && decl.kind === "string") {
+      return code;
+    }
     return `AsRef::<str>::as_ref(&${code})`;
   }
   if (val.kind === "loop_item") {
@@ -227,6 +284,10 @@ export function emitOwnedStringExpr(
 ): string {
   if (!val) return fallback;
   if (val.kind === "string") return escapeRustString(val.value);
+  if (ctx.tooltipCaptures && !isStaticOrCopyThemeValue(val)) {
+    const outerExpr = emitOwnedStringExpr(val, { ...ctx, tooltipCaptures: undefined }, fallback);
+    return captureTooltipValue(ctx, `(${outerExpr}).to_string()`, true);
+  }
   return `${emitAsStrExpr(val, ctx, fallback)}.to_string()`;
 }
 
@@ -236,9 +297,23 @@ export function emitFloatValueExpr(
   fallback = "0.0_f32",
 ): string {
   if (!val) return fallback;
+  if (ctx.tooltipCaptures && val.kind !== "number" && val.kind !== "loop_index") {
+    const outerExpr = emitFloatValueExpr(val, { ...ctx, tooltipCaptures: undefined }, fallback);
+    return captureTooltipValue(ctx, outerExpr, false);
+  }
   if (val.kind === "number") return formatFloat(val.value);
-  if (val.kind === "state") return `(${statePathExpr(val.path, ctx, val.source)}) as f32`;
-  if (val.kind === "loop_item") return `(${loopItemExpr(val.var_name, val.path)}) as f32`;
+  if (val.kind === "state") {
+    return `(${statePathExpr(val.path, ctx, val.source, val.index_var)}) as f32`;
+  }
+  if (val.kind === "loop_item") {
+    const code = loopItemExpr(val.var_name, val.path);
+    return !isLoopItemOwned(val.var_name, ctx) && val.path.length === 0
+      ? `(*${code}) as f32`
+      : `(${code}) as f32`;
+  }
+  if (val.kind === "loop_index") {
+    return `(${assertIdent(val.var_name, "loop index")}) as f32`;
+  }
   if (val.kind === "expr") return `(${emitIrExpr(val.expr, ctx)}) as f32`;
   throw new StaticEvalError(`Expected numeric value or state binding, got "${val.kind}".`);
 }

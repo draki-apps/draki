@@ -1,0 +1,318 @@
+//! Integration tests for the Iced 0.14 virtual list, grid, and table adapters,
+//! including real layout spacer verification and `WheelScrolled` -> `on_scroll` dispatch.
+
+use std::cell::RefCell;
+
+use draki_plugin_virtual::VirtualWindowConfig;
+use draki_plugin_virtual::iced::{virtual_grid, virtual_list, virtual_table};
+use iced::advanced::layout::Limits;
+use iced::advanced::renderer::Headless;
+use iced::advanced::widget::Tree;
+use iced::advanced::{Layout, Shell, clipboard};
+use iced::widget::{Space, text};
+use iced::{Element, Font, Length, Pixels, Point, Rectangle, Size};
+
+#[derive(Debug, Clone, PartialEq)]
+enum Msg {
+    Scrolled(f32),
+}
+
+fn headless_renderer() -> iced::Renderer {
+    iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        Font::DEFAULT,
+        Pixels(16.0),
+        Some("tiny-skia"),
+    ))
+    .expect("headless tiny-skia renderer")
+}
+
+#[test]
+fn iced_virtual_list_windows_10k_items_verifies_payloads_spacers_and_scroll_callback() {
+    let renderer = headless_renderer();
+    let items: Vec<String> = (0..10_000).map(|i| format!("Row #{i}")).collect();
+
+    // Render at top with stale cfg.count=0 (must sync to items.len() = 10,000).
+    let top_rendered = RefCell::new(Vec::new());
+    let mut top_el: Element<'_, Msg> = virtual_list(
+        Some("orders-list"),
+        &items,
+        VirtualWindowConfig::new(0, 40.0)
+            .with_viewport_size(600.0)
+            .with_overscan(2)
+            .with_scroll_offset(0.0),
+        Msg::Scrolled,
+        |item, idx| {
+            assert_eq!(item, &items[idx]);
+            top_rendered.borrow_mut().push(idx);
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(40.0))
+                .into()
+        },
+    );
+    assert_eq!(top_rendered.into_inner(), (0..=16).collect::<Vec<_>>());
+
+    // Tree structure at offset 0: Scrollable -> Column([items_col(17), trailing_spacer]).
+    let mut top_tree = Tree::new(&top_el);
+    assert_eq!(top_tree.children[0].children.len(), 2);
+    assert_eq!(top_tree.children[0].children[0].children.len(), 17);
+    let size = top_el.as_widget().size();
+    assert_eq!(size.width, Length::Fill);
+    assert_eq!(size.height, Length::Fill);
+
+    // Lay out in a 300x600 viewport -> scrollable content track height == 400,000px exact.
+    let viewport = Rectangle::with_size(Size::new(300.0, 600.0));
+    let limits = Limits::new(Size::ZERO, viewport.size());
+    let top_node = top_el
+        .as_widget_mut()
+        .layout(&mut top_tree, &renderer, &limits);
+    assert_eq!(top_node.bounds().size(), Size::new(300.0, 600.0));
+    assert_eq!(top_node.children()[0].bounds().height, 400_000.0);
+
+    // Dispatch a real mouse wheel scroll event -> fires Msg::Scrolled(offset.y).
+    let mut msgs = Vec::new();
+    let mut cb = clipboard::Null;
+    let wheel_down = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -120.0 },
+    });
+    let mut shell = Shell::new(&mut msgs);
+    top_el.as_widget_mut().update(
+        &mut top_tree,
+        &wheel_down,
+        Layout::new(&top_node),
+        iced::mouse::Cursor::Available(Point::new(50.0, 50.0)),
+        &renderer,
+        &mut cb,
+        &mut shell,
+        &viewport,
+    );
+    assert_eq!(msgs, vec![Msg::Scrolled(120.0)]);
+
+    // Scroll to middle (200,000px) -> exact window 4998..=5016 (19 items) with both spacers.
+    let mid_rendered = RefCell::new(Vec::new());
+    let mut mid_el: Element<'_, Msg> = virtual_list(
+        Some("orders-list"),
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(600.0)
+            .with_overscan(2)
+            .with_scroll_offset(200_000.0),
+        Msg::Scrolled,
+        |item, idx| {
+            assert_eq!(item, &items[idx]);
+            mid_rendered.borrow_mut().push(idx);
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(40.0))
+                .into()
+        },
+    );
+    assert_eq!(mid_rendered.into_inner(), (4_998..=5_016).collect::<Vec<_>>());
+    let mut mid_tree = Tree::new(&mid_el);
+    // Scrollable -> Column([leading_spacer, items_col(19), trailing_spacer]).
+    assert_eq!(mid_tree.children[0].children.len(), 3);
+    assert_eq!(mid_tree.children[0].children[1].children.len(), 19);
+    let mid_node = mid_el
+        .as_widget_mut()
+        .layout(&mut mid_tree, &renderer, &limits);
+    assert_eq!(mid_node.children()[0].bounds().height, 400_000.0);
+}
+
+#[test]
+fn iced_virtual_list_horizontal_layout_scroll_and_sticky_variants() {
+    let renderer = headless_renderer();
+    let items: Vec<usize> = (0..1_000).collect();
+
+    // Horizontal layout preserves 100,000px total track width and emits offset.x on horizontal wheel.
+    let h_rendered = RefCell::new(Vec::new());
+    let mut h_el: Element<'_, Msg> = virtual_list(
+        Some("horizontal-strip"),
+        &items,
+        VirtualWindowConfig::new(items.len(), 100.0)
+            .with_viewport_size(300.0)
+            .with_overscan(1)
+            .with_horizontal(true)
+            .with_scroll_offset(0.0),
+        Msg::Scrolled,
+        |item, idx| {
+            assert_eq!(*item, idx);
+            h_rendered.borrow_mut().push(idx);
+            Space::new()
+                .width(Length::Fixed(100.0))
+                .height(Length::Fixed(40.0))
+                .into()
+        },
+    );
+    assert_eq!(h_rendered.into_inner(), vec![0, 1, 2, 3]);
+
+    let mut h_tree = Tree::new(&h_el);
+    let viewport = Rectangle::with_size(Size::new(300.0, 200.0));
+    let limits = Limits::new(Size::ZERO, viewport.size());
+    let h_node = h_el
+        .as_widget_mut()
+        .layout(&mut h_tree, &renderer, &limits);
+    assert_eq!(h_node.children()[0].bounds().width, 100_000.0);
+
+    let mut msgs = Vec::new();
+    let mut cb = clipboard::Null;
+    let wheel_right = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: -150.0, y: 0.0 },
+    });
+    let mut shell = Shell::new(&mut msgs);
+    h_el.as_widget_mut().update(
+        &mut h_tree,
+        &wheel_right,
+        Layout::new(&h_node),
+        iced::mouse::Cursor::Available(Point::new(50.0, 50.0)),
+        &renderer,
+        &mut cb,
+        &mut shell,
+        &viewport,
+    );
+    assert_eq!(msgs, vec![Msg::Scrolled(150.0)]);
+
+    // Horizontal + sticky header pins scrolled-past sticky index in a leading sibling container.
+    let mut h_sticky_indices = Vec::new();
+    let h_sticky_el: Element<'_, Msg> = virtual_list(
+        None,
+        &items,
+        VirtualWindowConfig::new(items.len(), 100.0)
+            .with_viewport_size(500.0)
+            .with_overscan(1)
+            .with_horizontal(true)
+            .with_sticky_indices(vec![0])
+            .with_scroll_offset(2_000.0),
+        Msg::Scrolled,
+        |_item, idx| {
+            h_sticky_indices.push(idx);
+            text(format!("Col {idx}")).into()
+        },
+    );
+    assert_eq!(h_sticky_indices, vec![19, 20, 21, 22, 23, 24, 25, 0]);
+    let h_sticky_tree = Tree::new(&h_sticky_el);
+    assert_eq!(h_sticky_tree.children.len(), 2);
+    assert_eq!(h_sticky_tree.children[0].children.len(), 1);
+
+    // Vertical + sticky header pins scrolled-past sticky index above scrollable track.
+    let mut v_sticky_indices = Vec::new();
+    let v_sticky_el: Element<'_, Msg> = virtual_list(
+        None,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(200.0)
+            .with_overscan(1)
+            .with_sticky_indices(vec![0])
+            .with_scroll_offset(4_000.0),
+        Msg::Scrolled,
+        |_item, idx| {
+            v_sticky_indices.push(idx);
+            text(format!("Row {idx}")).into()
+        },
+    );
+    assert_eq!(v_sticky_indices, vec![99, 100, 101, 102, 103, 104, 105, 0]);
+    let v_sticky_tree = Tree::new(&v_sticky_el);
+    assert_eq!(v_sticky_tree.children.len(), 2);
+    assert_eq!(v_sticky_tree.children[0].children.len(), 1);
+}
+
+#[test]
+fn iced_virtual_grid_table_and_empty_edge_cases() {
+    let items: Vec<usize> = (0..10_000).collect();
+
+    // Multi-lane grid: stride = 128px, offset = 12,800px (row 100), viewport = 600px
+    // -> visible rows 100..=104, overscan 1 -> rows 99..=105 across 4 lanes (28 items, lane-grouped).
+    let mut grid_indices = Vec::new();
+    let grid_el: Element<'_, Msg> = virtual_grid(
+        Some("photo-grid"),
+        &items,
+        VirtualWindowConfig::new(items.len(), 120.0)
+            .with_lanes(4)
+            .with_gap(8.0)
+            .with_viewport_size(600.0)
+            .with_overscan(1)
+            .with_sticky_indices(vec![0])
+            .with_scroll_offset(12_800.0),
+        Msg::Scrolled,
+        |item, idx| {
+            assert_eq!(*item, idx);
+            grid_indices.push(idx);
+            text(format!("Card {idx}")).into()
+        },
+    );
+    let expected_grid: Vec<usize> = (0..4)
+        .flat_map(|lane| (99..=105).map(move |row| row * 4 + lane))
+        .chain(std::iter::once(0))
+        .collect();
+    assert_eq!(grid_indices, expected_grid);
+    let grid_tree = Tree::new(&grid_el);
+    // Outer sticky wrapper Column([sticky_col(1), scrollable(row of 4 lanes)]).
+    assert_eq!(grid_tree.children.len(), 2);
+    assert_eq!(grid_tree.children[0].children.len(), 1);
+    assert_eq!(grid_tree.children[1].children[0].children.len(), 4);
+
+    // Table with sticky header mounts [header, body] as 2 children in root Column.
+    let mut table_indices = Vec::new();
+    let table_el: Element<'_, Msg> = virtual_table(
+        Some("users-table"),
+        Some(text("ID | Name").into()),
+        &items,
+        VirtualWindowConfig::new(items.len(), 36.0)
+            .with_viewport_size(540.0)
+            .with_overscan(2)
+            .with_scroll_offset(36_000.0),
+        Msg::Scrolled,
+        |item, idx| {
+            assert_eq!(*item, idx);
+            table_indices.push(idx);
+            text(format!("User {idx}")).into()
+        },
+    );
+    assert_eq!(table_indices, (998..=1_016).collect::<Vec<_>>());
+    let table_tree = Tree::new(&table_el);
+    assert_eq!(table_tree.children.len(), 2);
+
+    // Table without header returns Scrollable directly (1 child).
+    let mut headless_indices = Vec::new();
+    let headless_table: Element<'_, Msg> = virtual_table(
+        Some("users-table-headless"),
+        None,
+        &items,
+        VirtualWindowConfig::new(items.len(), 36.0)
+            .with_viewport_size(180.0)
+            .with_overscan(0)
+            .with_scroll_offset(0.0),
+        Msg::Scrolled,
+        |_item, idx| {
+            headless_indices.push(idx);
+            text(format!("User {idx}")).into()
+        },
+    );
+    assert_eq!(headless_indices, vec![0, 1, 2, 3, 4]);
+    let headless_tree = Tree::new(&headless_table);
+    assert_eq!(headless_tree.children.len(), 1);
+
+    // Empty slices invoke render callback 0 times across list, grid, and table even with bad config.
+    let empty: Vec<usize> = Vec::new();
+    let mut calls = 0usize;
+    let bad_empty_cfg = VirtualWindowConfig::new(500, -10.0)
+        .with_gap(f32::NAN)
+        .with_padding(10.0, 20.0)
+        .with_sticky_indices(vec![0]);
+    let e_list: Element<'_, Msg> = virtual_list(Some("e-l"), &empty, bad_empty_cfg.clone(), Msg::Scrolled, |_, _| {
+        calls += 1;
+        text("never").into()
+    });
+    let e_grid: Element<'_, Msg> = virtual_grid(Some("e-g"), &empty, bad_empty_cfg.clone().with_lanes(3), Msg::Scrolled, |_, _| {
+        calls += 1;
+        text("never").into()
+    });
+    let e_table: Element<'_, Msg> = virtual_table(Some("e-t"), None, &empty, bad_empty_cfg, Msg::Scrolled, |_, _| {
+        calls += 1;
+        text("never").into()
+    });
+    assert_eq!(calls, 0);
+    // Padding spacers [leading(10), trailing(20)] remain mounted on empty list track.
+    assert_eq!(Tree::new(&e_list).children[0].children.len(), 2);
+    assert_eq!(Tree::new(&e_grid).children[0].children.len(), 3);
+    assert_eq!(Tree::new(&e_table).children[0].children.len(), 2);
+}

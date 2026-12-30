@@ -16,7 +16,11 @@ import {
   type IrNode,
   type IrValue,
 } from "@draki/core";
-import { emitAppMessageExpr, emitPayloadAppMessageExpr } from "./emit/actions.ts";
+import {
+  emitAppMessageExpr,
+  emitPayloadAppMessageExpr,
+  isUnitActionValue,
+} from "./emit/actions.ts";
 import { allocElementIdExpr, type EmitViewContext } from "./emit/context.ts";
 import { emitIrExpr } from "./emit/expr.ts";
 import {
@@ -164,19 +168,8 @@ function emitNumericVecExpr(
   return "Vec::new()";
 }
 
-function isUnitChartAction(val: IrValue): boolean {
-  return (
-    val.kind === "router_action" ||
-    val.kind === "theme_action" ||
-    val.kind === "local_action" ||
-    val.kind === "combined_action" ||
-    (val.kind === "contract_action" &&
-      ((val.args && val.args.length > 0) || !val.acceptsPayload))
-  );
-}
-
 function emitGpuiChartClickClosure(val: IrValue, ctx: EmitViewContext): string {
-  if (isUnitChartAction(val)) {
+  if (isUnitActionValue(val)) {
     const msgExpr = emitAppMessageExpr(val, "Chart", "onPointClick", ctx);
     return `{ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } }`;
   }

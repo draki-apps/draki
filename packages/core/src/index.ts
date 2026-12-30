@@ -2,13 +2,17 @@
 
 export {
   StaticEvalError,
+  DRAKI_COMPONENT_SYMBOL,
   type Alignment,
   type AnimationKind,
   type AppIrTree,
   type BakedLottieAsset,
   type BuildResult,
   type CombinedActionBinding,
+  type CombinedActionItem,
   type ContractActionBinding,
+  type ContractStruct,
+  type ContractStructField,
   type EasingKind,
   type EffectArgExpr,
   type EmitContext,
@@ -61,6 +65,7 @@ export {
   type PrimitiveSpec,
   type PrimitiveTag,
   type RadiusInput,
+  type RawComponentNode,
   type RawFragment,
   type RawHNode,
   type CubicBezierTuple,
@@ -124,7 +129,10 @@ export {
   createContractModelProxy,
 } from "./contract.ts";
 export {
+  createContext,
   runWithEvalContext,
+  useContext,
+  useEngine,
   useMarkdown,
   useParams,
   usePathname,
@@ -132,11 +140,21 @@ export {
   useSearchParams,
   useShortcut,
   useShortcuts,
+  useTarget,
   useTextEditor,
   useTheme,
   useUiState,
   useWindowTitle,
+  type DrakiContext,
+  type DrakiContextProviderProps,
 } from "./context.ts";
+export {
+  DEFAULT_ENGINE_CAPABILITIES,
+  createTargetInfo,
+  resolveEngineCapabilities,
+  type DrakiTargetInfo,
+  type EngineCapabilities,
+} from "./target.ts";
 export {
   formatCanonicalShortcut,
   navigate,
@@ -179,6 +197,8 @@ export {
   type OptionExpr,
   type StrExpr,
   type StrInput,
+  type StructFieldKind,
+  type StructSchema,
 } from "./ops.ts";
 export {
   For,
@@ -291,6 +311,7 @@ export {
   collectAllTreeRoots,
   comparePrefixSpecificity,
   compareRouteSpecificity,
+  discoverAndEvaluateAppTree,
   formatRoutePattern,
   isCatchAllSegment,
   isFsSegmentPrefix,
@@ -303,6 +324,7 @@ export {
   toPascalCase,
   toSnakeCase,
   validateRouteSegments,
+  type DiscoverAppTreeOptions,
 } from "./router.ts";
 export {
   batch,
@@ -368,6 +390,7 @@ export {
   resolvePluginNodeEmitter,
   unregisterCompilerPlugin,
   withCompilerPlugins,
+  withCompilerPluginsAsync,
   type CompilerPlugin,
   type CompilerPluginInitOptions,
   type CompilerPluginModule,

@@ -29,7 +29,9 @@ import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { Float, Pin, VerticalSlider, emitNode, formatRustCode } from "../src/index.ts";
 import { emitUnitMessageExpr } from "../src/emit/actions.ts";
 import { emitIrBoolExpr } from "../src/emit/expr.ts";
+import { createViewHoistPool } from "../src/emit/hoist.ts";
 import { emitAsStrExpr, emitBoolExpr, emitFloatValueExpr } from "../src/emit/messages.ts";
+import { createIcedEmitHelpers } from "../src/emit/plugin_helpers.ts";
 import { assertIdent, escapeRustString } from "../src/emit/primitives.ts";
 import { escapeRustString as opsEscapeRustString } from "../src/state/ops_emit.ts";
 import { AutoMessageCollector, emitAutoStateModule } from "../src/state_emit.ts";
@@ -1030,5 +1032,163 @@ describe("@draki/iced-core Iced-specific primitives", () => {
       return;
     }
     assert.equal(fmt.status, 0, `generated Iced i18n module failed rustfmt:\n${fmt.stderr ?? ""}`);
+  });
+
+  test("createIcedEmitHelpers implements emitLoopChild, emitFloatExpr, emitItemsSliceExpr, and route/scoped callbacks", () => {
+    const collector = new AutoMessageCollector([
+      { id: "offset", kind: "float", initial: 0 },
+      { id: "items", kind: "string_list", initial: ["a", "b"] },
+      { id: "row_tags", kind: "string_list", initial: [], scoped_by_index: true },
+      { id: "row_tags_init", kind: "string_list", initial: ["seed"], scoped_by_index: true },
+      { id: "row_note", kind: "string", initial: "", scoped_by_index: true },
+    ]);
+    const repeatedExpr = {
+      kind: "op_call" as const,
+      op: "reverse",
+      is_list: true,
+      args: [{ kind: "state" as const, path: ["items"], source: "ui" as const }],
+    };
+    const hoistPool = createViewHoistPool({
+      tag: "Column",
+      props: {},
+      children: [
+        { kind: "expr", expr: repeatedExpr },
+        { kind: "expr", expr: repeatedExpr },
+      ],
+    });
+    const ctx = {
+      mode: {
+        kind: "routed_page" as const,
+        pages: [{ segments: [], variantName: "Home" }],
+        msgPath: "page_home::Message",
+      },
+      dataReceiver: "state.data",
+      uiReceiver: "state.ui",
+      autoMessages: collector,
+      hoistPool,
+    };
+
+    const helpers = createIcedEmitHelpers(ctx, emitNode);
+
+    // 1. emitLoopChild: borrowed vs owned vs localBorrow at depth 0 and nested depth 1
+    const itemTextNode = {
+      tag: "Text" as const,
+      props: {},
+      children: [{ kind: "loop_item" as const, var_name: "item", path: ["title"] }],
+    };
+    assert.equal(
+      helpers.emitLoopChild!(itemTextNode, { indexVar: "index" }),
+      "iced::widget::text(&item.title)",
+    );
+    assert.equal(
+      helpers.emitLoopChild!(itemTextNode, { indexVar: "index", itemOwned: true }),
+      "iced::widget::text(item.title.clone())",
+    );
+    assert.equal(
+      helpers.emitLoopChild!(itemTextNode, { indexVar: "index", itemLocalBorrow: true }),
+      "iced::widget::text(item.title.clone())",
+    );
+
+    const nestedItemTextNode = {
+      tag: "Text" as const,
+      props: {},
+      children: [{ kind: "loop_item" as const, var_name: "item_1", path: [] }],
+    };
+    assert.equal(
+      helpers.emitLoopChild!(nestedItemTextNode, { indexVar: "index_1", itemOwned: true }),
+      "iced::widget::text(item_1.clone())",
+    );
+
+    // 2. emitFloatExpr
+    assert.equal(helpers.emitFloatExpr!(undefined, "12.0_f32"), "12.0_f32");
+    assert.equal(helpers.emitFloatExpr!({ kind: "number", value: 42 }), "42.0_f32");
+    assert.equal(
+      helpers.emitFloatExpr!({ kind: "state", path: ["offset"], source: "ui" }),
+      "(state.ui.offset) as f32",
+    );
+    assert.equal(
+      helpers.emitFloatExpr!({ kind: "loop_index", var_name: "index" }),
+      "(index) as f32",
+    );
+    assert.equal(
+      helpers.emitFloatExpr!({
+        kind: "expr",
+        expr: {
+          kind: "op_call",
+          op: "num_add",
+          args: [
+            { kind: "state", path: ["offset"], source: "ui" },
+            { kind: "literal_number", value: 8 },
+          ],
+        },
+      }),
+      "(draki_ops::num_add((state.ui.offset) as f64, 8.0_f64)) as f32",
+    );
+
+    // 3. emitItemsSliceExpr: state, scoped state (empty & non-empty initial), loop_item, expr, hoisted expr, string_list
+    assert.equal(
+      helpers.emitItemsSliceExpr!({ kind: "state", path: ["items"], source: "ui" }),
+      "&state.ui.items",
+    );
+    assert.equal(
+      helpers.emitItemsSliceExpr!({
+        kind: "state",
+        path: ["row_tags"],
+        source: "ui",
+        index_var: "index",
+      }),
+      "state.ui.row_tags.get(&index).map(Vec::as_slice).unwrap_or(&[])",
+    );
+    assert.match(
+      helpers.emitItemsSliceExpr!({
+        kind: "state",
+        path: ["row_tags_init"],
+        source: "ui",
+        index_var: "index",
+      }),
+      /LazyLock<Vec<String>>[\s\S]*?state\.ui\.row_tags_init\.get\(&index\)\.map\(Vec::as_slice\)/,
+    );
+    assert.equal(
+      helpers.emitItemsSliceExpr!({ kind: "loop_item", var_name: "item", path: ["tags"] }),
+      "&item.tags",
+    );
+    assert.equal(
+      helpers.emitItemsSliceExpr!({ kind: "expr", expr: repeatedExpr }),
+      "&__draki_c0",
+    );
+    assert.equal(
+      helpers.emitItemsSliceExpr!({
+        kind: "expr",
+        expr: {
+          kind: "op_call",
+          op: "filter",
+          is_list: true,
+          args: [
+            { kind: "state", path: ["items"], source: "ui" },
+            { kind: "op_lambda", params: ["__u0"], body: { kind: "literal_bool", value: true } },
+          ],
+        },
+      }),
+      "&(draki_ops::filter(&state.ui.items, |__u0| true))",
+    );
+    assert.equal(
+      helpers.emitItemsSliceExpr!({ kind: "string_list", values: ["x", "y"] }),
+      '&["x", "y"]',
+    );
+
+    // 4. isUnitAction & emitEventCallback with route_action and scoped local_setter
+    assert.equal(helpers.isUnitAction({ kind: "route_action", action: "push", href: "/docs" }), true);
+    assert.equal(helpers.isUnitAction({ kind: "router_action", action: "clear_error" }), true);
+    assert.equal(
+      helpers.emitEventCallback({
+        val: { kind: "local_setter", field: "row_note", valueKind: "string", index_var: "index" },
+        tag: "VirtualList",
+        propName: "onSelect",
+        eventParam: "ev",
+        eventType: "String",
+        payloadExpr: "ev",
+      }),
+      "move |ev| RouteEvent::Local(page_home::Message::SetRowNote(index, ev))",
+    );
   });
 });

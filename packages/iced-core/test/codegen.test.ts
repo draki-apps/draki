@@ -3,16 +3,24 @@ import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
 import {
   Button,
+  Checkbox,
   Column,
   ComboBox,
   Container,
   For,
   Input,
+  Markdown,
+  Row,
+  ScrollArea,
+  Select,
+  Show,
   StaticEvalError,
   Text,
   TextEditor,
   batch,
+  clipboard,
   createContractAction,
+  createContractModelProxy,
   localLottie,
   navigate,
   runWithEvalContext,
@@ -25,8 +33,12 @@ import {
   useUiState,
   validateAndLowerNode,
   type AppIrTree,
+  type BoolExpr,
   type IrDocument,
+  type ListExpr,
+  type NumExpr,
   type RustContractSpec,
+  type StrExpr,
 } from "@draki/core";
 import { jsx } from "@draki/core/jsx-runtime";
 import { emitContractRustModule } from "../src/contract_emit.ts";
@@ -6220,5 +6232,547 @@ describe("@draki/iced-core codegen", () => {
     const prodCode = generateAppRouterRs(tree, "/tmp/src/generated", { devtools: false });
     assertValidRustSyntax(prodCode);
     assert.doesNotMatch(prodCode, /wrap_tracked_element\(/);
+  });
+
+  test("emits nested <For> (item/index + item_1/index_1), p.tags.each(), and Vec<Project> struct list .filter/.map/.find/.any/.count/.each", () => {
+    interface MetaExpr {
+      readonly owner: StrExpr;
+    }
+    interface ProjectExpr {
+      readonly id: NumExpr;
+      readonly title: StrExpr;
+      readonly active: BoolExpr;
+      readonly priority: StrExpr<"high" | "normal">;
+      readonly tags: ListExpr<string>;
+      readonly meta: MetaExpr;
+    }
+    interface Model {
+      readonly projects: ListExpr<ProjectExpr>;
+      readonly featured: ProjectExpr;
+    }
+
+    const model = createContractModelProxy<Model>({
+      structs: {
+        Meta: { owner: "str" },
+        Project: {
+          id: "num",
+          title: "str",
+          active: "bool",
+          priority: "str",
+          tags: "list_str",
+          meta: { struct: "Meta" },
+        },
+      },
+      fields: {
+        projects: { listStruct: "Project" },
+        featured: { struct: "Project" },
+      },
+    });
+
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Text, { children: model.projects.count((p) => p.active) }),
+            jsx(Show, {
+              when: model.projects.any((p) => p.priority.eq("high")),
+              children: jsx(Text, { children: model.featured.meta.owner }),
+            }),
+            jsx(Show, {
+              when: model.projects.find((p) => p.id.eq(1)).isSome(),
+              children: jsx(Text, { children: "Found" }),
+            }),
+            // Struct list .map() + .each()
+            jsx(Column, {
+              children: model.projects.map((p) => p.title).each((title) =>
+                jsx(Text, { children: title }),
+              ),
+            }),
+            // Borrowed outer struct list + nested p.tags.each() with unique item_1 / index_1
+            jsx(Column, {
+              children: model.projects.each((p, idx) =>
+                jsx(Column, {
+                  children: [
+                    jsx(Text, { children: p.title }),
+                    jsx(Text, { children: p.meta.owner }),
+                    jsx(Text, { children: idx }),
+                    p.tags.each((tag, tagIdx) =>
+                      jsx(Row, {
+                        children: [
+                          jsx(Text, { children: tag }),
+                          jsx(Text, { children: tagIdx }),
+                        ],
+                      }),
+                    ),
+                  ],
+                }),
+              ),
+            }),
+            // Owned filtered outer struct list + nested p.tags.each() (must clone fields & inner tags)
+            jsx(Column, {
+              children: model.projects.filter((p) => p.active).each((p) =>
+                jsx(Column, {
+                  children: [
+                    jsx(Text, { children: p.title }),
+                    p.tags.each((tag) => jsx(Text, { children: tag })),
+                  ],
+                }),
+              ),
+            }),
+          ],
+        }),
+      );
+      return { root, decls: ctx.localStates.decls };
+    });
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "ProjectsState",
+      messageName: "ProjectsMsg",
+      enums: [
+        {
+          name: "Priority",
+          variants: [
+            { name: "High", value: "high" },
+            { name: "Normal", value: "normal" },
+          ],
+        },
+      ],
+      fields: [],
+      methods: [{ name: "noop", kind: "action", params: [] }],
+    };
+
+    const code = emitSinglePageApp(
+      {
+        version: 1,
+        kind: "page",
+        source: "app/page.tsx",
+        local_states: evalRes.decls,
+        root: evalRes.root,
+      },
+      contract,
+    );
+    assertValidRustSyntax(code);
+    assert.match(code, /draki_ops::count\(\s*&state\.projects,\s*\|__u\d+\|\s*\{?\s*__u\d+\.active\s*\}?,?\s*\)/);
+    assert.match(
+      code,
+      /draki_ops::any\(\s*&state\.projects,\s*\|__u\d+\|\s*\{?\s*draki_ops::str_eq\(\s*&__u\d+\.priority,\s*"high",?\s*\)\s*\}?,?\s*\)/,
+    );
+    assert.match(
+      code,
+      /draki_ops::is_some\(\s*&draki_ops::find\(\s*&state\.projects,\s*\|__u\d+\|\s*\{?\s*draki_ops::num_eq\(\s*\(__u\d+\.id\) as f64,\s*1\.0_f64,?\s*\)\s*\}?,?\s*\),?\s*\)/,
+    );
+    assert.match(code, /state\.featured\.meta\.owner/);
+    assert.match(code, /item\.meta\.owner/);
+    assert.match(
+      code,
+      /draki_ops::map\(&state\.projects,\s*\|__u\d+\|\s*__u\d+\.title\.clone\(\)\)/,
+    );
+    assert.match(
+      code,
+      /draki_ops::filter\(&state\.projects,\s*\|__u\d+\|\s*__u\d+\.active\)\s*\.into_iter\(\)/,
+    );
+    assert.match(code, /\.enumerate\(\)\s*\.map\(\s*\|\(index,\s*item\)\|/);
+    assert.match(
+      code,
+      /item\s*\.tags\s*\.iter\(\)\s*\.enumerate\(\)\s*\.map\(\s*\|\(index_1,\s*item_1\)\|/,
+    );
+    // Owned filtered outer loop clones p.title and inner item_1 so no local borrow escapes
+    assert.match(code, /iced::widget::text\(item\.title\.clone\(\)\)/);
+    assert.match(code, /iced::widget::text\(item_1\.clone\(\)\)/);
+  });
+
+  test("emits per-item loop-scoped useUiState HashMap<usize, T>, scoped setters/ops, and dynamic set_expr (single & batched)", () => {
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [items] = useUiState(["alpha", "beta"] as const, "items");
+      const [picked, setPicked] = useUiState("", "picked");
+      const [pickedIdx, setPickedIdx] = useUiState(0, "pickedIdx");
+      const [flag, setFlag] = useUiState(false, "flag");
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Text, { children: picked }),
+            jsx(Text, { children: pickedIdx }),
+            jsx(Button, { onClick: setFlag(flag.not()), children: "Flip" }),
+            jsx(For, {
+              each: items,
+              children: (item: any, idx: any) => {
+                const [expanded, setExpanded] = useUiState(false, "expanded");
+                const [score, setScore] = useUiState(0, "score");
+                const [weight, setWeight] = useUiState(1.5, "weight");
+                const [note, setNote] = useUiState("", "note");
+                const [tags, setTags] = useUiState(["init"] as const, "tags");
+                return jsx(Column, {
+                  "data-expanded": expanded,
+                  children: [
+                    // Repeat loop-scoped op_call twice to ensure ViewHoistPool does NOT hoist it out of <For>
+                    jsx(Text, { children: note.toUpper() }),
+                    jsx(Text, { children: note.toUpper() }),
+                    jsx(Text, { children: score }),
+                    jsx(Text, { children: weight }),
+                    jsx(Checkbox, { checked: expanded, onToggle: setExpanded, label: "Open" }),
+                    jsx(Input, { value: note, onChange: setNote, placeholder: "Note" }),
+                    jsx(Select, {
+                      options: tags,
+                      value: note,
+                      onChange: setNote.format("Tag: {}"),
+                    }),
+                    jsx(Button, { onClick: setExpanded.toggle, children: "Toggle" }),
+                    jsx(Button, { onClick: setScore.inc(2), children: "Inc" }),
+                    jsx(Button, { onClick: setNote(item), children: "CopyItem" }),
+                    jsx(Button, { onClick: setNote.cycle(["a", "b"]), children: "Cycle" }),
+                    jsx(Button, { onClick: clipboard.write(note), children: "Clip" }),
+                    jsx(Button, {
+                      onClick: batch(setTags.push(note), setTags.removeAt(0), setTags.clear),
+                      children: "TagOps",
+                    }),
+                    jsx(Button, {
+                      onClick: batch(setPicked(item), setPickedIdx(idx)),
+                      children: "PickBoth",
+                    }),
+                    jsx(Show, {
+                      when: expanded,
+                      children: jsx(Column, {
+                        children: tags.each((t, tIdx) =>
+                          jsx(Row, {
+                            children: [
+                              jsx(Text, { children: t }),
+                              jsx(Button, {
+                                onClick: setTags.removeAt(tIdx),
+                                children: "DelTag",
+                              }),
+                            ],
+                          }),
+                        ),
+                      }),
+                    }),
+                  ],
+                });
+              },
+            }),
+          ],
+        }),
+      );
+      return { root, decls: ctx.localStates.decls };
+    });
+
+    const code = emitSinglePageApp({
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      local_states: evalRes.decls,
+      root: evalRes.root,
+    });
+    assertValidRustSyntax(code);
+
+    // HashMap<usize, T> struct fields for all 5 scoped kinds
+    assert.match(code, /pub expanded:\s*std::collections::HashMap<usize,\s*bool>/);
+    assert.match(code, /pub score:\s*std::collections::HashMap<usize,\s*i32>/);
+    assert.match(code, /pub weight:\s*std::collections::HashMap<usize,\s*f32>/);
+    assert.match(code, /pub note:\s*std::collections::HashMap<usize,\s*String>/);
+    assert.match(code, /pub tags:\s*std::collections::HashMap<usize,\s*Vec<String>>/);
+
+    // Scoped reads with default fallbacks
+    assert.match(code, /state\.expanded\.get\(&index\)\.copied\(\)\.unwrap_or\(false\)/);
+    assert.match(code, /state\.score\.get\(&index\)\.copied\(\)\.unwrap_or\(0_i32\)/);
+    assert.match(code, /state\.weight\.get\(&index\)\.copied\(\)\.unwrap_or\(1\.5_f32\)/);
+    assert.match(code, /state\.note\.get\(&index\)\.map\(\|s\| s\.as_str\(\)\)\.unwrap_or\(""\)/);
+
+    // Scoped setters & ops pass runtime loop index
+    assert.match(code, /SetExpanded\(usize,\s*bool\)/);
+    assert.match(code, /SetNote\(usize,\s*String\)/);
+    assert.match(code, /FormatNote\(usize,\s*String\)/);
+    assert.match(code, /ToggleExpanded\(usize\)/);
+    assert.match(code, /IncScore\(usize\)/);
+    assert.match(code, /RemoveTags\(usize,\s*usize\)/);
+    assert.match(
+      code,
+      /move \|v\|\s*\{?\s*RouteEvent::Local\(\s*page_home::Message::SetNote\(\s*index,\s*v,?\s*\),?\s*\)\s*\}?/,
+    );
+    assert.match(
+      code,
+      /move \|v\|\s*\{?\s*RouteEvent::Local\(\s*page_home::Message::SetExpanded\(\s*index,\s*v,?\s*\),?\s*\)\s*\}?/,
+    );
+
+    // Dynamic set_expr (standalone & batched)
+    assert.match(code, /SetFlag\(bool\)/);
+    assert.match(
+      code,
+      /RouteEvent::Local\(\s*page_home::Message::SetFlag\(\s*draki_ops::not\(state\.flag\),?\s*\),?\s*\)/,
+    );
+    assert.match(code, /BatchPicked\(String,\s*i32\)/);
+    assert.match(
+      code,
+      /RouteEvent::Local\(\s*page_home::Message::BatchPicked\(\s*AsRef::<str>::as_ref\(&item\)\.to_string\(\),\s*\(index\)\s*as\s*i32,?\s*\),?\s*\)/,
+    );
+
+    // Loop-scoped expression was NOT hoisted out of <For>
+    assert.doesNotMatch(code, /let __draki_c\d+\s*=\s*draki_ops::str_to_upper/);
+  });
+
+  test("emits composable batch(setOpen(false), actions.save(), route.push('/docs'), theme.toggle) across page, layout, and shortcuts", () => {
+    const saveAction = createContractAction<[]>("Save");
+    const homeEval = runWithEvalContext({}, (ctx) => {
+      const route = useRoute();
+      const theme = useTheme();
+      const [open, setOpen] = useUiState(true, "open");
+      useShortcut(
+        "CmdOrCtrl+S",
+        batch(setOpen(false), saveAction(), route.push("/docs"), theme.toggle),
+      );
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Show, { when: open, children: jsx(Text, { children: "Open" }) }),
+            jsx(Button, {
+              onClick: batch(
+                setOpen(false),
+                saveAction(),
+                route.push("/docs"),
+                route.clearError,
+                theme.toggle,
+              ),
+              children: "ApplyAll",
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root,
+      };
+    });
+
+    const layoutEval = runWithEvalContext({}, (ctx) => {
+      const route = useRoute();
+      const theme = useTheme();
+      const [drawer, setDrawer] = useUiState(true, "drawer");
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Show, { when: drawer, children: jsx(Text, { children: "Drawer" }) }),
+            jsx(Button, {
+              onClick: batch(setDrawer(false), route.push("/docs"), theme.toggle),
+              children: "LayoutGo",
+            }),
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "children" },
+              rawChildren: [],
+            },
+          ],
+        }),
+        { allowSlot: true },
+      );
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/layout.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "HomeData",
+      messageName: "HomeMsg",
+      enums: [],
+      fields: [],
+      methods: [{ name: "save", kind: "action", params: [] }],
+    };
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: layoutEval,
+        },
+      ],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [0],
+          contract,
+          ir: homeEval,
+        },
+        {
+          segments: [{ kind: "static", name: "docs" }],
+          tsxPath: "app/docs/page.tsx",
+          variantName: "Docs",
+          moduleName: "page_docs",
+          appMsgVariant: "PageDocs",
+          viewFnName: "view_page_docs",
+          params: [],
+          layoutIndices: [0],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/docs/page.tsx",
+            root: validateAndLowerNode(jsx(Text, { children: "Docs" })),
+          },
+        },
+      ],
+    };
+
+    for (const devtools of [false, true]) {
+      const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out", { devtools }));
+      assertValidRustSyntax(code);
+      assert.match(code, /pub enum RouteEvent<M>[\s\S]*?Batch\(Vec<RouteEvent<M>>\)/);
+      assert.match(code, /pub enum AppMessage[\s\S]*?Batch\(Vec<AppMessage>\)/);
+      assert.match(code, /AppMessage::Batch\(msgs\)\s*=>/);
+      assert.match(
+        code,
+        /RouteEvent::Batch\(vec!\[[\s\S]*?RouteEvent::Local\(page_home_combined::Message::Ui\([\s\S]*?RouteEvent::Local\(page_home_combined::Message::Data\([\s\S]*?RouteEvent::Router\(RouterMessage::Push\(Location::parse\("\/docs"\)\)\)[\s\S]*?RouteEvent::Router\(RouterMessage::ClearError\)[\s\S]*?RouteEvent::Theme\(ThemeMessage::Toggle\)/,
+      );
+      assert.match(
+        code,
+        /AppMessage::Batch\(vec!\[[\s\S]*?AppMessage::LayoutRoot\([\s\S]*?AppMessage::Router\(RouterMessage::Push\(Location::parse\("\/docs"\)\)\)[\s\S]*?AppMessage::Theme\(ThemeMessage::Toggle\)/,
+      );
+      assert.match(
+        code,
+        /KeyCode::KeyS[\s\S]*?RouteEvent::Batch\(vec!\[[\s\S]*?RouteEvent::Local\(page_home_combined::Message::Ui\([\s\S]*?RouteEvent::Local\(page_home_combined::Message::Data\([\s\S]*?RouteEvent::Router\(RouterMessage::Push\(Location::parse\("\/docs"\)\)\)[\s\S]*?RouteEvent::Theme\(ThemeMessage::Toggle\)/,
+      );
+      assert.match(code, /\.into_app_message\(AppMessage::PageHome\)/);
+    }
+  });
+
+  test("emits NumExpr arithmetic (num_add/sub/mul/div/rem), <ScrollArea onScroll>, and <Markdown source> parity", () => {
+    const onScrollAction = createContractAction<[]>("OnScrollPing");
+    const onScrollFloat = createContractAction<[number]>("OnScrollY", { payload: true });
+
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [a] = useUiState(10, "a");
+      const [b] = useUiState(3, "b");
+      const [intOffset, setIntOffset] = useUiState(0, "intOffset");
+      const [floatOffset, setFloatOffset] = useUiState(0.5, "floatOffset");
+      const [mdSrc, setMdSrc] = useUiState("# Title", "mdSrc");
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Text, { children: a.add(b) }),
+            jsx(Text, { children: a.sub(2) }),
+            jsx(Text, { children: a.mul(b) }),
+            jsx(Text, { children: a.div(2) }),
+            jsx(Text, { children: a.rem(b) }),
+            jsx(ScrollArea, {
+              id: "scroll-int",
+              onScroll: setIntOffset,
+              children: jsx(Text, { children: intOffset }),
+            }),
+            jsx(ScrollArea, {
+              onScroll: setFloatOffset,
+              children: jsx(Text, { children: floatOffset }),
+            }),
+            jsx(ScrollArea, {
+              onScroll: onScrollFloat,
+              children: jsx(Text, { children: "ContractFloat" }),
+            }),
+            jsx(ScrollArea, {
+              onScroll: onScrollAction,
+              children: jsx(Text, { children: "UnitScroll" }),
+            }),
+            jsx(Markdown, {
+              source: "# Static Heading\n\nBody text",
+              style: { fontSize: 15 },
+            }),
+            jsx(Markdown, {
+              source: mdSrc,
+              onLinkClick: setMdSrc,
+            }),
+          ],
+        }),
+      );
+      return { root, decls: ctx.localStates.decls };
+    });
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "ScrollData",
+      messageName: "ScrollMsg",
+      enums: [],
+      fields: [],
+      methods: [
+        { name: "on_scroll_ping", kind: "action", params: [] },
+        {
+          name: "on_scroll_y",
+          kind: "action",
+          params: [{ name: "y", rustType: "f32", tsType: "number" }],
+        },
+      ],
+    };
+
+    const code = emitSinglePageApp(
+      {
+        version: 1,
+        kind: "page",
+        source: "app/page.tsx",
+        local_states: evalRes.decls,
+        root: evalRes.root,
+      },
+      contract,
+    );
+    assertValidRustSyntax(code);
+
+    // NumExpr arithmetic
+    assert.match(code, /draki_ops::num_add\(\(state\.ui\.a\)\s*as\s*f64,\s*\(state\.ui\.b\)\s*as\s*f64\)/);
+    assert.match(code, /draki_ops::num_sub\(\(state\.ui\.a\)\s*as\s*f64,\s*2\.0_f64\)/);
+    assert.match(code, /draki_ops::num_mul\(\(state\.ui\.a\)\s*as\s*f64,\s*\(state\.ui\.b\)\s*as\s*f64\)/);
+    assert.match(code, /draki_ops::num_div\(\(state\.ui\.a\)\s*as\s*f64,\s*2\.0_f64\)/);
+    assert.match(code, /draki_ops::num_rem\(\(state\.ui\.a\)\s*as\s*f64,\s*\(state\.ui\.b\)\s*as\s*f64\)/);
+
+    // ScrollArea.onScroll (int setter casts f32 -> i32; float setter & contract action pass f32; unit action ignores vp)
+    assert.match(
+      code,
+      /\.on_scroll\(move \|vp\|[\s\S]*?SetIntOffset\(vp\.absolute_offset\(\)\.y as i32\)/,
+    );
+    assert.match(
+      code,
+      /\.on_scroll\(move \|vp\|[\s\S]*?SetFloatOffset\(vp\.absolute_offset\(\)\.y\)/,
+    );
+    assert.match(
+      code,
+      /\.on_scroll\(move \|vp\|[\s\S]*?OnScrollY\(vp\.absolute_offset\(\)\.y\)/,
+    );
+    assert.match(code, /\.on_scroll\(\{[\s\S]*?OnScrollPing[\s\S]*?move \|_\| __draki_msg\.clone\(\)/);
+
+    // Markdown.source parity + onLinkClick wiring
+    assert.match(code, /iced::widget::markdown::parse\("# Static Heading\\n\\nBody text"\)/);
+    assert.match(code, /iced::widget::markdown::parse\(AsRef::<str>::as_ref\(&state\.ui\.md_src\)\)/);
+    assert.match(
+      code,
+      /iced::widget::markdown::parse\(AsRef::<str>::as_ref\(&state\.ui\.md_src\)\)[\s\S]*?\.map\(\|v\|[\s\S]*?SetMdSrc\(v\)/,
+    );
+    assert.match(
+      code,
+      /Settings::with_text_size\(\s*15\.0_f32,\s*to_iced_theme\(theme_mode\.mode\),?\s*\)/,
+    );
   });
 });

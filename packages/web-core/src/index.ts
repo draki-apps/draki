@@ -1,5 +1,6 @@
 import { join, resolve } from "node:path";
 import {
+  DEFAULT_ENGINE_CAPABILITIES,
   collectAllTreeRoots,
   type AppIrTree,
   type DrakiTarget,
@@ -43,6 +44,7 @@ export function web(options: WebTargetOptions = {}): DrakiTarget {
 
   return {
     name: "web",
+    capabilities: DEFAULT_ENGINE_CAPABILITIES.web,
 
     emitAppRouter(tree: AppIrTree, ctx: EmitContext): GeneratedFile[] {
       const absOutDir = resolve(ctx.projectDir, options.outDir ?? "./src/generated");

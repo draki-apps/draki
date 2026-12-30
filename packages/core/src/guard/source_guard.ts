@@ -1,8 +1,10 @@
 import {
   StaticEvalError,
   DRAKI_BINDING_SYMBOL,
+  DRAKI_COMPONENT_SYMBOL,
   DRAKI_FRAGMENT_SYMBOL,
   DRAKI_HNODE_SYMBOL,
+  type RawComponentNode,
   type RawFragment,
   type RawHNode,
 } from "../types.ts";
@@ -20,6 +22,14 @@ export function isRawFragment(value: unknown): value is RawFragment {
     typeof value === "object" &&
     value !== null &&
     (value as Record<symbol, unknown>)[DRAKI_FRAGMENT_SYMBOL] === true
+  );
+}
+
+export function isRawComponentNode(value: unknown): value is RawComponentNode {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<symbol, unknown>)[DRAKI_COMPONENT_SYMBOL] === true
   );
 }
 
@@ -626,10 +636,303 @@ function skipSimpleComparisonRhs(s: string, start: number): number | null {
   return null;
 }
 
+const SHADOWABLE_AMBIENT_IDENTS = new Set(["params", "state", "model"]);
+
+interface LocalShadowScope {
+  start: number;
+  end: number;
+  shadowed: ReadonlySet<string>;
+}
+
+function findMatchingAngle(s: string, openIdx: number): number {
+  let depth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  for (let i = openIdx; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "(") parenDepth++;
+    else if (c === ")" && parenDepth > 0) parenDepth--;
+    else if (c === "[") bracketDepth++;
+    else if (c === "]" && bracketDepth > 0) bracketDepth--;
+    else if (c === "{") braceDepth++;
+    else if (c === "}" && braceDepth > 0) braceDepth--;
+    else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      if (c === "<") depth++;
+      else if (c === ">" && s[i - 1] !== "-" && s[i - 1] !== "=" && depth > 0) {
+        depth--;
+        if (depth === 0) return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function readPrevWord(s: string, endIdx: number): { word: string; start: number } | null {
+  const last = prevNonWhitespaceIndex(s, endIdx);
+  if (last < 0 || !/[\w$]/.test(s[last]!)) return null;
+  let start = last;
+  while (start > 0 && /[\w$]/.test(s[start - 1]!)) start--;
+  return { word: s.slice(start, last + 1), start };
+}
+
+function isPrecededByExportDefault(s: string, pos: number): boolean {
+  const w1 = readPrevWord(s, pos);
+  if (!w1) return false;
+  if (w1.word === "async") {
+    return isPrecededByExportDefault(s, w1.start);
+  }
+  if (w1.word !== "default") return false;
+  const w2 = readPrevWord(s, w1.start);
+  return w2?.word === "export";
+}
+
+function splitTopLevelParams(paramList: string): string[] {
+  const parts: string[] = [];
+  let p = 0;
+  let b = 0;
+  let c = 0;
+  let a = 0;
+  let start = 0;
+  for (let i = 0; i < paramList.length; i++) {
+    const ch = paramList[i]!;
+    if (ch === "(") p++;
+    else if (ch === ")" && p > 0) p--;
+    else if (ch === "[") b++;
+    else if (ch === "]" && b > 0) b--;
+    else if (ch === "{") c++;
+    else if (ch === "}" && c > 0) c--;
+    else if (p === 0 && b === 0 && c === 0) {
+      if (ch === "<") a++;
+      else if (ch === ">" && paramList[i - 1] !== "-" && paramList[i - 1] !== "=" && a > 0) a--;
+      else if (ch === "," && a === 0) {
+        parts.push(paramList.slice(start, i));
+        start = i + 1;
+      }
+    }
+  }
+  parts.push(paramList.slice(start));
+  return parts;
+}
+
+function extractDirectShadowedParams(paramList: string): Set<string> {
+  const out = new Set<string>();
+  for (const rawPart of splitTopLevelParams(paramList)) {
+    const trimmed = rawPart.trim().replace(/^\.\.\.\s*/, "");
+    if (!trimmed || trimmed.startsWith("{") || trimmed.startsWith("[")) continue;
+    const idMatch = /^([A-Za-z_$][\w$]*)\s*(?:\?|[:=]|$)/.exec(trimmed);
+    if (idMatch && SHADOWABLE_AMBIENT_IDENTS.has(idMatch[1]!)) {
+      out.add(idMatch[1]!);
+    }
+  }
+  return out;
+}
+
+function findMatchingOpenParen(s: string, closeIdx: number): number {
+  let depth = 0;
+  for (let i = closeIdx; i >= 0; i--) {
+    const c = s[i]!;
+    if (c === ")") depth++;
+    else if (c === "(") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findFunctionBodyBrace(s: string, startAfterCloseParen: number): number {
+  let p = 0;
+  let b = 0;
+  let a = 0;
+  let inReturnType = false;
+  let returnBraceDepth = 0;
+  for (let i = startAfterCloseParen; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "(") p++;
+    else if (c === ")" && p > 0) p--;
+    else if (c === "[") b++;
+    else if (c === "]" && b > 0) b--;
+    else if (p === 0 && b === 0) {
+      if (c === "<") a++;
+      else if (c === ">" && s[i - 1] !== "-" && s[i - 1] !== "=" && a > 0) a--;
+      else if (a === 0) {
+        if (c === ":" && !inReturnType) {
+          inReturnType = true;
+          continue;
+        }
+        if (c === ";") return -1;
+        if (c === "{") {
+          if (inReturnType) {
+            const prevIdx = prevNonWhitespaceIndex(s, i);
+            const prevCh = prevIdx >= 0 ? s[prevIdx]! : "";
+            // Object type literal in return type annotation (`: { a: number } {`) vs function body brace.
+            if (prevCh === ":" || prevCh === "|" || prevCh === "&" || prevCh === "<" || prevCh === "(") {
+              returnBraceDepth++;
+              continue;
+            }
+          }
+          if (returnBraceDepth === 0) return i;
+        } else if (c === "}" && returnBraceDepth > 0) {
+          returnBraceDepth--;
+        }
+      }
+    }
+  }
+  return -1;
+}
+
+function findArrowExprBodyEnd(s: string, start: number): number {
+  let p = 0;
+  let b = 0;
+  let c = 0;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "(") p++;
+    else if (ch === ")") {
+      if (p === 0) return i;
+      p--;
+    } else if (ch === "[") b++;
+    else if (ch === "]") {
+      if (b === 0) return i;
+      b--;
+    } else if (ch === "{") c++;
+    else if (ch === "}") {
+      if (c === 0) return i;
+      c--;
+    } else if (p === 0 && b === 0 && c === 0 && (ch === ";" || ch === ",")) {
+      return i;
+    }
+  }
+  return s.length;
+}
+
+function collectLocalShadowScopes(cleaned: string): LocalShadowScope[] {
+  const scopes: LocalShadowScope[] = [];
+
+  // 1. Non-default-export `function` declarations/expressions with direct `params` / `state` / `model` parameters.
+  const fnRe = /(?<![.$\w])function\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = fnRe.exec(cleaned)) !== null) {
+    if (isPrecededByExportDefault(cleaned, m.index)) continue;
+    let pos = skipWhitespace(cleaned, m.index + m[0].length);
+    if (cleaned[pos] === "*") pos = skipWhitespace(cleaned, pos + 1);
+    const nameMatch = /^[A-Za-z_$][\w$]*/.exec(cleaned.slice(pos));
+    if (nameMatch) {
+      pos = skipWhitespace(cleaned, pos + nameMatch[0].length);
+    }
+    if (cleaned[pos] === "<") {
+      const closeAngle = findMatchingAngle(cleaned, pos);
+      if (closeAngle === -1) continue;
+      pos = skipWhitespace(cleaned, closeAngle + 1);
+    }
+    if (cleaned[pos] !== "(") continue;
+    const closeParen = findMatchingBracket(cleaned, pos, "(", ")");
+    if (closeParen === -1) continue;
+    const shadowed = extractDirectShadowedParams(cleaned.slice(pos + 1, closeParen));
+    if (shadowed.size === 0) continue;
+    const bodyStart = findFunctionBodyBrace(cleaned, closeParen + 1);
+    if (bodyStart === -1) continue;
+    const bodyEnd = findMatchingBracket(cleaned, bodyStart, "{", "}");
+    if (bodyEnd === -1) continue;
+    scopes.push({ start: bodyStart, end: bodyEnd, shadowed });
+  }
+
+  // 2. Non-default-export arrow functions with direct `params` / `state` / `model` parameters.
+  for (let i = 0; i < cleaned.length - 1; i++) {
+    if (cleaned[i] !== "=" || cleaned[i + 1] !== ">") continue;
+    const prevIdx = prevNonWhitespaceIndex(cleaned, i);
+    if (prevIdx < 0) continue;
+
+    let shadowed: Set<string> | null = null;
+    let paramStart = -1;
+
+    if (cleaned[prevIdx] === ")") {
+      const openParen = findMatchingOpenParen(cleaned, prevIdx);
+      if (openParen !== -1) {
+        paramStart = openParen;
+        shadowed = extractDirectShadowedParams(cleaned.slice(openParen + 1, prevIdx));
+      }
+    } else if (/[\w$]/.test(cleaned[prevIdx]!)) {
+      let wStart = prevIdx;
+      while (wStart > 0 && /[\w$]/.test(cleaned[wStart - 1]!)) wStart--;
+      const word = cleaned.slice(wStart, prevIdx + 1);
+      const beforeWord = prevNonWhitespaceIndex(cleaned, wStart);
+      if (
+        SHADOWABLE_AMBIENT_IDENTS.has(word) &&
+        (beforeWord < 0 || (cleaned[beforeWord] !== "." && cleaned[beforeWord] !== ":"))
+      ) {
+        paramStart = wStart;
+        shadowed = new Set([word]);
+      } else {
+        // Check for typed return annotation `(...): ReturnType => ...`.
+        let depth = 0;
+        let angle = 0;
+        let scan = prevIdx;
+        while (scan >= 0) {
+          const ch = cleaned[scan]!;
+          if (ch === ")" || ch === "]" || ch === "}") depth++;
+          else if (ch === "(" || ch === "[" || ch === "{") {
+            if (depth === 0) break;
+            depth--;
+          } else if (depth === 0) {
+            if (ch === ">") angle++;
+            else if (ch === "<" && angle > 0) angle--;
+            else if (angle === 0 && ch === ":") {
+              const beforeColon = prevNonWhitespaceIndex(cleaned, scan);
+              if (beforeColon >= 0 && cleaned[beforeColon] === ")") {
+                const openParen = findMatchingOpenParen(cleaned, beforeColon);
+                if (openParen !== -1) {
+                  paramStart = openParen;
+                  shadowed = extractDirectShadowedParams(cleaned.slice(openParen + 1, beforeColon));
+                }
+              }
+              break;
+            } else if (angle === 0 && (ch === ";" || ch === "=")) {
+              break;
+            }
+          }
+          scan--;
+        }
+      }
+    }
+
+    if (!shadowed || shadowed.size === 0 || paramStart === -1) continue;
+    if (isPrecededByExportDefault(cleaned, paramStart)) continue;
+
+    const afterArrow = skipWhitespace(cleaned, i + 2);
+    if (afterArrow >= cleaned.length) continue;
+    const bodyEnd =
+      cleaned[afterArrow] === "{"
+        ? findMatchingBracket(cleaned, afterArrow, "{", "}")
+        : findArrowExprBodyEnd(cleaned, afterArrow);
+    if (bodyEnd > afterArrow) {
+      scopes.push({ start: afterArrow, end: bodyEnd, shadowed });
+    }
+  }
+
+  return scopes;
+}
+
+function isShadowedAt(
+  offset: number,
+  ident: string,
+  scopes: readonly LocalShadowScope[],
+): boolean {
+  for (const s of scopes) {
+    if (offset >= s.start && offset <= s.end && s.shadowed.has(ident)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function containsDynamicTarget(
   expr: string,
   explicitDynamicIdents: ReadonlySet<string>,
   ambientRootIdents: ReadonlySet<string>,
+  baseOffset: number,
+  shadowScopes: readonly LocalShadowScope[],
 ): boolean {
   const idRe = /[A-Za-z_$][\w$]*/g;
   let m: RegExpExecArray | null;
@@ -638,6 +941,7 @@ function containsDynamicTarget(
     const start = m.index;
     const prevIdx = prevNonWhitespaceIndex(expr, start);
     if (prevIdx >= 0 && expr[prevIdx] === ".") continue;
+    if (isShadowedAt(baseOffset + start, ident, shadowScopes)) continue;
 
     if (explicitDynamicIdents.has(ident)) return true;
     if (ambientRootIdents.has(ident)) {
@@ -671,6 +975,7 @@ export function assertNoDynamicStateBranching(
     "params",
     ...genNamespaceAliases,
   ]);
+  const shadowScopes = collectLocalShadowScopes(cleaned);
 
   // 1. Check `if (...)` conditions using balanced parentheses.
   const ifRe = /(?<![.$\w])if\s*\(/g;
@@ -680,7 +985,15 @@ export function assertNoDynamicStateBranching(
     const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
     if (closeIdx === -1) continue;
     const cond = cleaned.slice(openIdx + 1, closeIdx);
-    if (containsDynamicTarget(cond, explicitDynamicIdents, ambientRootIdents)) {
+    if (
+      containsDynamicTarget(
+        cond,
+        explicitDynamicIdents,
+        ambientRootIdents,
+        openIdx + 1,
+        shadowScopes,
+      )
+    ) {
       throw new StaticEvalError(
         `Static guard violation in ${filePath}: detected JS 'if' statement branching on symbolic state/model/params ("if (${cond.trim()})"). ` +
           `Use .branch(whenTrue, whenFalse) or <Show when={...}> instead.`,
@@ -696,7 +1009,15 @@ export function assertNoDynamicStateBranching(
     const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
     if (closeIdx === -1) continue;
     const inner = cleaned.slice(openIdx + 1, closeIdx);
-    if (containsDynamicTarget(inner, explicitDynamicIdents, ambientRootIdents)) {
+    if (
+      containsDynamicTarget(
+        inner,
+        explicitDynamicIdents,
+        ambientRootIdents,
+        openIdx + 1,
+        shadowScopes,
+      )
+    ) {
       throw new StaticEvalError(
         `Static guard violation in ${filePath}: detected JS boolean negation on symbolic state/model/params ("!(${inner.trim()})"). ` +
           `Use .not() or <Show> instead.`,
@@ -719,6 +1040,9 @@ export function assertNoDynamicStateBranching(
     // Ignore property accesses like `props.open` or `foo.model`.
     const prevIdx = prevNonWhitespaceIndex(cleaned, start);
     if (prevIdx >= 0 && cleaned[prevIdx] === ".") continue;
+
+    // Ignore local helper function parameters explicitly shadowing `params`/`state`/`model`.
+    if (isShadowedAt(start, ident, shadowScopes)) continue;
 
     const { end: chainEnd, hasMember } = scanMemberCallChain(cleaned, end);
     const eligibleForStrictChecks = isExplicit || hasMember;

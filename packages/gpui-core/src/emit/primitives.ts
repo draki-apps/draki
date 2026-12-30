@@ -146,6 +146,7 @@ export function statePathExpr(
   path: string[],
   ctx: EmitViewContext,
   source?: StateSource,
+  indexVar?: string,
 ): string {
   const segments = path.map((seg) => assertIdent(toSnakeCase(seg), "field"));
   const recv =
@@ -154,7 +155,33 @@ export function statePathExpr(
       : source === "ui"
         ? (ctx.uiReceiver ?? "state")
         : "state";
-  return `${recv}.${segments.join(".")}`;
+  const base = `${recv}.${segments.join(".")}`;
+  if (indexVar && source !== "data" && path.length === 1) {
+    const idx = assertIdent(indexVar, "loop index");
+    const decl = ctx.autoMessages?.decls.find((d) => d.id === segments[0]);
+    if (decl && "scoped_by_index" in decl && decl.scoped_by_index) {
+      switch (decl.kind) {
+        case "bool":
+          return `${base}.get(&${idx}).copied().unwrap_or(${decl.initial})`;
+        case "int":
+          return `${base}.get(&${idx}).copied().unwrap_or(${Math.round(decl.initial)})`;
+        case "float":
+          return `${base}.get(&${idx}).copied().unwrap_or(${formatFloat(decl.initial)})`;
+        case "string":
+          return `${base}.get(&${idx}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)})`;
+        case "string_list": {
+          if (decl.initial.length === 0) {
+            return `${base}.get(&${idx}).map(|v| v.as_slice()).unwrap_or(&[])`;
+          }
+          const items = decl.initial
+            .map((s) => `${escapeRustString(s)}.to_string()`)
+            .join(", ");
+          return `${base}.get(&${idx}).cloned().unwrap_or_else(|| vec![${items}])`;
+        }
+      }
+    }
+  }
+  return base;
 }
 
 export function loopItemExpr(varName: string, path: string[]): string {

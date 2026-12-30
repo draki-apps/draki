@@ -8,6 +8,7 @@ export interface StateBinding {
   kind: "state";
   path: string[];
   source?: StateSource;
+  index_var?: string;
 }
 
 export interface LoopItemBinding {
@@ -123,11 +124,11 @@ export type ThemeExprBinding =
   | ThemeActionBinding;
 
 export type LocalStateDecl =
-  | { id: string; kind: "bool"; initial: boolean }
-  | { id: string; kind: "int"; initial: number }
-  | { id: string; kind: "float"; initial: number }
-  | { id: string; kind: "string"; initial: string }
-  | { id: string; kind: "string_list"; initial: string[] }
+  | { id: string; kind: "bool"; initial: boolean; scoped_by_index?: true }
+  | { id: string; kind: "int"; initial: number; scoped_by_index?: true }
+  | { id: string; kind: "float"; initial: number; scoped_by_index?: true }
+  | { id: string; kind: "string"; initial: string; scoped_by_index?: true }
+  | { id: string; kind: "string_list"; initial: string[]; scoped_by_index?: true }
   | { id: string; kind: "markdown_items"; source: string }
   | { id: string; kind: "qr_data"; payload: string }
   | { id: string; kind: "text_editor"; initial: string }
@@ -144,29 +145,44 @@ export type EffectArgExpr =
   | { kind: "string"; value: string }
   | { kind: "number"; value: number }
   | { kind: "boolean"; value: boolean }
-  | { kind: "state"; field: string }
+  | { kind: "state"; field: string; index_var?: string }
   | { kind: "param"; name: string }
   | { kind: "route_pathname" };
 
 export type LocalStateOp =
-  | { op: "set_bool"; field: string; value: boolean }
-  | { op: "toggle"; field: string }
-  | { op: "set_number"; field: string; value: number }
-  | { op: "inc"; field: string; by: number }
-  | { op: "dec"; field: string; by: number }
-  | { op: "set_string"; field: string; value: string }
-  | { op: "cycle_string"; field: string; options: string[] }
-  | { op: "push_literal"; field: string; value: string }
+  | { op: "set_bool"; field: string; value: boolean; index_var?: string }
+  | { op: "toggle"; field: string; index_var?: string }
+  | { op: "set_number"; field: string; value: number; index_var?: string }
+  | { op: "inc"; field: string; by: number; index_var?: string }
+  | { op: "dec"; field: string; by: number; index_var?: string }
+  | { op: "set_string"; field: string; value: string; index_var?: string }
+  | { op: "cycle_string"; field: string; options: string[]; index_var?: string }
+  | { op: "push_literal"; field: string; value: string; index_var?: string }
   | {
       op: "push_from";
       field: string;
       source_field: string;
       trim: boolean;
       skip_empty: boolean;
+      index_var?: string;
+      source_index_var?: string;
     }
-  | { op: "clear_list"; field: string }
-  | { op: "remove_at"; field: string; index_var?: string; index_literal?: number }
-  | { op: "clear_string"; field: string }
+  | { op: "clear_list"; field: string; index_var?: string }
+  | {
+      op: "remove_at";
+      field: string;
+      index_var?: string;
+      index_literal?: number;
+      scope_index_var?: string;
+    }
+  | { op: "clear_string"; field: string; index_var?: string }
+  | {
+      op: "set_expr";
+      field: string;
+      value_kind: "bool" | "number" | "string";
+      expr: IrExpr;
+      index_var?: string;
+    }
   | { op: "clipboard_write"; value: EffectArgExpr }
   | { op: "clipboard_read"; target_field: string }
   | { op: "widget_focus"; target_id: string }
@@ -191,6 +207,7 @@ export interface LocalSetterBinding {
   field: string;
   valueKind: "bool" | "number" | "string" | "string_list";
   formatTemplate?: string;
+  index_var?: string;
 }
 
 export interface LocalWidgetActionBinding {
@@ -213,9 +230,16 @@ export interface ContractActionBinding {
   enumType?: string;
 }
 
+export type CombinedActionItem =
+  | ContractActionBinding
+  | LocalActionBinding
+  | RouteActionBinding
+  | RouterActionBinding
+  | ThemeActionBinding;
+
 export interface CombinedActionBinding {
   kind: "combined_action";
-  actions: Array<ContractActionBinding | LocalActionBinding>;
+  actions: CombinedActionItem[];
 }
 
 export interface IrDataStyleRule {
@@ -304,7 +328,7 @@ export type IrValue =
       offset_y: number;
       blur_radius: number;
     }
-  | { kind: "state"; path: string[]; source?: StateSource }
+  | { kind: "state"; path: string[]; source?: StateSource; index_var?: string }
   | { kind: "loop_item"; var_name: string; path: string[] }
   | { kind: "loop_index"; var_name: string }
   | { kind: "expr"; expr: IrExpr }
@@ -343,7 +367,7 @@ export type IrValue =
 export type IrChild =
   | { kind: "node"; node: IrNode }
   | { kind: "text"; value: string }
-  | { kind: "state"; path: string[]; source?: StateSource }
+  | { kind: "state"; path: string[]; source?: StateSource; index_var?: string }
   | { kind: "loop_item"; var_name: string; path: string[] }
   | { kind: "loop_index"; var_name: string }
   | { kind: "expr"; expr: IrExpr }
@@ -364,6 +388,7 @@ export interface DarkStyleOverrides {
 export interface IrNode {
   tag: PrimitiveTag;
   props: Record<string, IrValue>;
+  attrs?: Record<string, IrValue>;
   states?: Partial<Record<InteractionState, Record<string, IrValue>>>;
   dark?: DarkStyleOverrides;
   data_styles?: IrDataStyleRule[];

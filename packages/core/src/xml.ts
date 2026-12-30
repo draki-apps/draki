@@ -15,8 +15,9 @@ function toSnakeCase(segment: string): string {
     .toLowerCase();
 }
 
-function formatStatePath(path: string[]): string {
-  return `self.${path.map(toSnakeCase).join(".")}`;
+function formatStatePath(path: string[], indexVar?: string): string {
+  const base = `self.${path.map(toSnakeCase).join(".")}`;
+  return indexVar ? `${base}[${indexVar}]` : base;
 }
 
 function toHexByte(n: number): string {
@@ -94,7 +95,7 @@ function formatAttrValue(val: IrValue): string | null {
     case "shadow":
       return `rgba(${val.r},${val.g},${val.b},${val.a}) ${val.offset_x}px ${val.offset_y}px ${val.blur_radius}px`;
     case "state":
-      return formatStatePath(val.path);
+      return formatStatePath(val.path, val.index_var);
     case "loop_item":
       return val.path.length > 0
         ? `${val.var_name}.${val.path.map(toSnakeCase).join(".")}`
@@ -176,7 +177,7 @@ function renderChild(child: IrChild, indent: number): string {
     case "text":
       return `${pad}<Text value="${escapeXml(child.value)}" />`;
     case "state":
-      return `${pad}<Bind path="${escapeXml(formatStatePath(child.path))}" />`;
+      return `${pad}<Bind path="${escapeXml(formatStatePath(child.path, child.index_var))}" />`;
     case "loop_item":
       return `${pad}<LoopItem path="${escapeXml(
         child.path.length > 0
@@ -270,7 +271,7 @@ function renderNode(node: IrNode, indent: number): string {
       return `${pad}<Text${attrs.length ? " " + attrs.join(" ") : ""} />`;
     }
     if (only.kind === "state") {
-      attrs.push(`bind="${escapeXml(formatStatePath(only.path))}"`);
+      attrs.push(`bind="${escapeXml(formatStatePath(only.path, only.index_var))}"`);
       return `${pad}<Text${attrs.length ? " " + attrs.join(" ") : ""} />`;
     }
     if (only.kind === "loop_item") {

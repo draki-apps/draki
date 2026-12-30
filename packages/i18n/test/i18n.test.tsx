@@ -27,6 +27,7 @@ import { formatRustCode as formatIcedRust, generateAppRouterRs } from "../../ice
 import { createStylePlugin } from "../../tailwind/src/index.ts";
 import { escapeRustStringLiteral } from "../src/catalog.ts";
 import {
+  I18nProvider,
   Trans,
   buildFallbackChain,
   canonicalizeLocale,
@@ -38,6 +39,7 @@ import {
   getDefaultDirection,
   resolveCatalogDirection,
   useI18n,
+  useI18nContext,
   validateCatalogs,
 } from "../src/index.ts";
 
@@ -1239,5 +1241,64 @@ describe("@draki/i18n TSX evaluation and Iced + GPUI Rust codegen", () => {
         `${label} encodes i18n resolve args as JSON via __draki_json_string`,
       );
     }
+  });
+
+  test("I18nProvider and useI18nContext flow locale and translations into descendant <Trans> without prop drilling", () => {
+    function LocaleControls() {
+      const i18n = useI18nContext();
+      return (
+        <Row>
+          <Button onClick={i18n.setLocale("zh-Hans")}>ZH</Button>
+          <Text>{i18n.dir}</Text>
+        </Row>
+      );
+    }
+
+    const { ir, decls } = runWithEvalContext({}, ({ localStates }) => {
+      const root = validateAndLowerNode(
+        <I18nProvider catalog={APP_CATALOG}>
+          <Column>
+            <Trans id="app.title" />
+            <Trans id="greeting" values={{ name: "Ada" }} />
+            <LocaleControls />
+          </Column>
+        </I18nProvider>,
+      );
+      return { ir: root, decls: localStates.decls };
+    });
+
+    assert.equal(decls.length, 1);
+    assert.equal(decls[0]?.id, "locale");
+    const texts = collectNodesByTag(ir, "Text");
+    assert.equal(texts.length, 3);
+    assert.equal(texts[0]!.children[0]?.kind, "expr");
+    assert.equal(
+      evalIr(
+        (texts[1]!.children[0] as { kind: "expr"; expr: import("@draki/core").IrExpr }).expr,
+        { locale: "zh-Hans" },
+      ),
+      "你好，Ada！",
+    );
+
+    // Explicit `i18n` handle prop on I18nProvider also works
+    const explicitIr = runWithEvalContext({}, () => {
+      const i18n = useI18n(APP_CATALOG, { defaultLocale: "en", stateName: "lang" });
+      return validateAndLowerNode(
+        <I18nProvider i18n={i18n}>
+          <Trans id="nav.home" />
+        </I18nProvider>,
+      );
+    });
+    assert.equal(explicitIr.tag, "Text");
+
+    // Missing provider throws StaticEvalError
+    assert.throws(
+      () => validateAndLowerNode(<Trans id="nav.home" />),
+      (err: unknown) => err instanceof StaticEvalError && /I18nProvider/.test(err.message),
+    );
+    assert.throws(
+      () => validateAndLowerNode(<LocaleControls />),
+      (err: unknown) => err instanceof StaticEvalError && /I18nProvider/.test(err.message),
+    );
   });
 });

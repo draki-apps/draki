@@ -31,33 +31,59 @@ export function emitAutoStateModule(
 
   for (const decl of collector.decls) {
     const field = assertIdent(decl.id, "state field");
+    const isScoped = "scoped_by_index" in decl && decl.scoped_by_index === true;
     switch (decl.kind) {
       case "bool":
-        fields.push(`    pub ${field}: bool,`);
-        defaults.push(`            ${field}: ${decl.initial},`);
+        if (isScoped) {
+          fields.push(`    pub ${field}: std::collections::HashMap<usize, bool>,`);
+          defaults.push(`            ${field}: std::collections::HashMap::new(),`);
+        } else {
+          fields.push(`    pub ${field}: bool,`);
+          defaults.push(`            ${field}: ${decl.initial},`);
+        }
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "int":
-        fields.push(`    pub ${field}: i32,`);
-        defaults.push(`            ${field}: ${Math.round(decl.initial)},`);
+        if (isScoped) {
+          fields.push(`    pub ${field}: std::collections::HashMap<usize, i32>,`);
+          defaults.push(`            ${field}: std::collections::HashMap::new(),`);
+        } else {
+          fields.push(`    pub ${field}: i32,`);
+          defaults.push(`            ${field}: ${Math.round(decl.initial)},`);
+        }
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "float":
-        fields.push(`    pub ${field}: f32,`);
-        defaults.push(`            ${field}: ${formatFloat(decl.initial)},`);
+        if (isScoped) {
+          fields.push(`    pub ${field}: std::collections::HashMap<usize, f32>,`);
+          defaults.push(`            ${field}: std::collections::HashMap::new(),`);
+        } else {
+          fields.push(`    pub ${field}: f32,`);
+          defaults.push(`            ${field}: ${formatFloat(decl.initial)},`);
+        }
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "string":
-        fields.push(`    pub ${field}: String,`);
-        defaults.push(`            ${field}: ${escapeRustString(decl.initial)}.to_string(),`);
+        if (isScoped) {
+          fields.push(`    pub ${field}: std::collections::HashMap<usize, String>,`);
+          defaults.push(`            ${field}: std::collections::HashMap::new(),`);
+        } else {
+          fields.push(`    pub ${field}: String,`);
+          defaults.push(`            ${field}: ${escapeRustString(decl.initial)}.to_string(),`);
+        }
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       case "string_list": {
-        fields.push(`    pub ${field}: Vec<String>,`);
-        const items = decl.initial
-          .map((s) => `${escapeRustString(s)}.to_string()`)
-          .join(", ");
-        defaults.push(`            ${field}: vec![${items}],`);
+        if (isScoped) {
+          fields.push(`    pub ${field}: std::collections::HashMap<usize, Vec<String>>,`);
+          defaults.push(`            ${field}: std::collections::HashMap::new(),`);
+        } else {
+          fields.push(`    pub ${field}: Vec<String>,`);
+          const items = decl.initial
+            .map((s) => `${escapeRustString(s)}.to_string()`)
+            .join(", ");
+          defaults.push(`            ${field}: vec![${items}],`);
+        }
         debugFields.push(`            .field(${escapeRustString(field)}, &self.${field})`);
         break;
       }
@@ -209,6 +235,7 @@ export function emitAutoStateModule(
   }
 
   const canDeriveDefault = collector.decls.every((decl) => {
+    if ("scoped_by_index" in decl && decl.scoped_by_index) return true;
     switch (decl.kind) {
       case "bool":
         return decl.initial === false;

@@ -449,7 +449,11 @@ function getDataAttrSet(node: IrNode): ReadonlySet<string> {
 }
 
 function resolveA11yRole(node: IrNode): string | undefined {
-  const prop = node.props["data-a11y-role"];
+  const prop =
+    node.attrs?.["data-a11y-role"] ??
+    node.props["data-a11y-role"] ??
+    node.attrs?.role ??
+    node.props.role;
   if (prop?.kind === "string" && prop.value.trim().length > 0) {
     return prop.value.trim().toLowerCase();
   }
@@ -465,7 +469,11 @@ function resolveA11yBool(
   node: IrNode,
   attrName: "hidden" | "modal" | "disabled",
 ): boolean | undefined {
-  const prop = node.props[`data-a11y-${attrName}`];
+  const prop =
+    node.attrs?.[`data-a11y-${attrName}`] ??
+    node.props[`data-a11y-${attrName}`] ??
+    node.attrs?.[`aria-${attrName}`] ??
+    node.props[`aria-${attrName}`];
   if (prop) {
     if (prop.kind === "boolean") return prop.value;
     if (prop.kind === "string") {
@@ -487,7 +495,11 @@ function resolveA11yBool(
 }
 
 function resolveHeadingLevel(node: IrNode): number | undefined {
-  const prop = node.props["data-a11y-level"];
+  const prop =
+    node.attrs?.["data-a11y-level"] ??
+    node.props["data-a11y-level"] ??
+    node.attrs?.["aria-level"] ??
+    node.props["aria-level"];
   if (prop?.kind === "number") return prop.value;
   if (prop?.kind === "string") {
     const parsed = Number(prop.value.trim());
@@ -504,7 +516,7 @@ function resolveHeadingLevel(node: IrNode): number | undefined {
 }
 
 function resolveTabIndex(node: IrNode): "negative" | "focusable" | undefined {
-  const prop = node.props["data-a11y-tabindex"];
+  const prop = node.attrs?.["data-a11y-tabindex"] ?? node.props["data-a11y-tabindex"];
   if (prop?.kind === "number") return prop.value < 0 ? "negative" : "focusable";
   if (prop?.kind === "string") {
     const parsed = Number(prop.value.trim());
@@ -518,7 +530,11 @@ function resolveTabIndex(node: IrNode): "negative" | "focusable" | undefined {
 }
 
 function hasA11yLabel(node: IrNode): boolean {
-  const prop = node.props["data-a11y-label"];
+  const prop =
+    node.attrs?.["data-a11y-label"] ??
+    node.props["data-a11y-label"] ??
+    node.attrs?.["aria-label"] ??
+    node.props["aria-label"];
   if (prop) {
     if (prop.kind === "string") return prop.value.trim().length > 0;
     return true;

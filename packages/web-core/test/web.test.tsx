@@ -18,6 +18,7 @@ import {
   Image,
   Input,
   Link,
+  Lottie,
   Markdown,
   Modal,
   Motion,
@@ -44,16 +45,23 @@ import {
   Tooltip,
   batch,
   clipboard,
+  createContext,
   createContractAction,
   createContractModelProxy,
   createStateProxy,
   definePrimitive,
   dialog,
+  focus,
+  focusNext,
+  focusPrevious,
   localImage,
+  localLottie,
   notify,
   pluginEffect,
   runWithEvalContext,
   setActiveStylePlugin,
+  snapToEnd,
+  useContext,
   useMarkdown,
   useParams,
   usePathname,
@@ -93,6 +101,14 @@ import {
 import { allocWidgetIdExpr } from "../src/emit/context.ts";
 import { emitWebShortcutBindingConst } from "../src/shortcuts_emit.ts";
 import { clearRegisteredImages } from "../../core/src/images.ts";
+import { clearRegisteredLotties } from "../../core/src/lottie/bake.ts";
+import {
+  FocusTrap,
+  Landmark,
+  LiveRegion,
+  SkipLink,
+  a11yProps,
+} from "../../a11y/src/index.ts";
 
 function assertValidRustSyntax(code: string): void {
   const res = spawnSync("rustfmt", ["--edition", "2024"], {
@@ -2943,5 +2959,1038 @@ describe("@draki/web-core Web primitives, styles, plugins, and codegen", () => {
       clearRegisteredImages();
       rmSync(scratch, { recursive: true, force: true });
     }
+  });
+
+  test("forwards node.attrs (data-testid, role, aria-*, a11yProps, Landmark, LiveRegion, FocusTrap, SkipLink) cleanly and skips internal audit sentinels", () => {
+    const pageIr = runWithEvalContext({}, (ctx) => {
+      const [expanded, setExpanded] = useUiState(false, "expanded");
+      const [isDisabled, setIsDisabled] = useUiState(false, "isDisabled");
+      const [trapOpen, setTrapOpen] = useUiState(true, "trapOpen");
+      const [active, setActive] = useUiState(true, "active");
+
+      const root = validateAndLowerNode(
+        <Column class="gap-2">
+          <SkipLink targetId="main-input" label="Jump to input" />
+          <Landmark as="main" label="Main Workspace" description="Primary editing region">
+            <Container
+              data-testid="a11y-card"
+              data-active={active}
+              class="p-2 data-[active]:bg-blue-500"
+              {...a11yProps({
+                role: "heading",
+                level: 2,
+                tabIndex: -1,
+                hidden: false,
+                disabled: isDisabled,
+                invalid: true,
+                required: true,
+                selected: true,
+                checked: "mixed",
+              })}
+            >
+              <Text>Card Title</Text>
+            </Container>
+            <Container
+              data-testid="explicit-override"
+              role="region"
+              aria-label="Explicit Label"
+              {...a11yProps({
+                role: "group",
+                label: "Fallback Label",
+                tabIndex: 0,
+              })}
+            >
+              <Text>Override Check</Text>
+            </Container>
+            <Button
+              data-testid="toggle-btn"
+              onClick={batch(setExpanded.toggle, setIsDisabled.toggle, setActive.toggle)}
+              {...a11yProps({
+                label: "Toggle panel",
+                expanded,
+              })}
+            >
+              Toggle
+            </Button>
+            <Input id="main-input" value="" placeholder="Type here" />
+            <LiveRegion politeness="polite" label="Status updates">
+              <Text>Ready</Text>
+            </LiveRegion>
+            <FocusTrap id="confirm-dialog" active={trapOpen} modal label="Confirm Action">
+              <Button data-testid="close-trap" onClick={setTrapOpen(false)}>
+                Close
+              </Button>
+            </FocusTrap>
+          </Landmark>
+        </Column>,
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const generated = generateWebAppRs(
+      {
+        appDir: "/tmp/draki-web-a11y/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-web-a11y/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageIr,
+          },
+        ],
+      },
+      "/tmp/draki-web-a11y/src/generated",
+    );
+
+    assertValidRustSyntax(generated);
+    assert.ok(generated.includes('.test_id("a11y-card")'));
+    assert.ok(generated.includes('.test_id("toggle-btn")'));
+    assert.ok(generated.includes('.role("main")'));
+    assert.ok(generated.includes('.aria("label", "Main Workspace")'));
+    assert.ok(generated.includes('.aria("description", "Primary editing region")'));
+    assert.ok(generated.includes('.aria("live", "polite")'));
+    assert.ok(generated.includes('.aria("atomic", "true")'));
+    assert.ok(generated.includes('.aria("modal", "true")'));
+    assert.ok(generated.includes('.aria("level", "2")'));
+    assert.ok(generated.includes('.attr("tabindex", "-1")'));
+    assert.ok(!generated.includes("data-a11y-role-main"));
+    assert.ok(!generated.includes("data-a11y-level-2"));
+    assert.ok(!generated.includes("data-a11y-hidden-false"));
+    assert.ok(!generated.includes("data-a11y-disabled-dynamic"));
+    assert.ok(!generated.includes("data-a11y-tabindex-negative"));
+    assert.ok(!generated.includes("data-a11y-tabindex-focusable"));
+
+    runIsolatedCargoProbe({
+      probeName: "a11y-attrs",
+      generatedRs: generated,
+      testBodyRs: [
+        "#[cfg(test)]",
+        "mod tests {",
+        "    use crate::generated::App;",
+        "",
+        "    #[test]",
+        "    fn a11y_attrs_and_test_ids_render_and_bridge_to_aria() {",
+        "        let mut driver = App::into_driver().unwrap();",
+        "        let html = driver.html();",
+        '        assert!(!html.contains("data-a11y-role-"), "sentinel role flag leaked: {html}");',
+        '        assert!(!html.contains("data-a11y-level-"), "sentinel level flag leaked: {html}");',
+        '        assert!(!html.contains("-false=\\""), "sentinel -false flag leaked: {html}");',
+        '        assert!(!html.contains("-dynamic=\\""), "sentinel -dynamic flag leaked: {html}");',
+        '        assert!(!html.contains("data-a11y-tabindex-negative"), "sentinel negative flag leaked");',
+        '        assert!(!html.contains("data-a11y-tabindex-focusable"), "sentinel focusable flag leaked");',
+        "",
+        '        let card = driver.find_by_test_id("a11y-card").expect("a11y-card testid");',
+        '        assert_eq!(card.attrs.get("role").map(String::as_str), Some("heading"));',
+        '        assert_eq!(card.attrs.get("aria-level").map(String::as_str), Some("2"));',
+        '        assert_eq!(card.attrs.get("tabindex").map(String::as_str), Some("-1"));',
+        '        assert_eq!(card.attrs.get("aria-hidden").map(String::as_str), Some("false"));',
+        '        assert_eq!(card.attrs.get("aria-disabled").map(String::as_str), Some("false"));',
+        '        assert_eq!(card.attrs.get("aria-invalid").map(String::as_str), Some("true"));',
+        '        assert_eq!(card.attrs.get("aria-required").map(String::as_str), Some("true"));',
+        '        assert_eq!(card.attrs.get("aria-selected").map(String::as_str), Some("true"));',
+        '        assert_eq!(card.attrs.get("aria-checked").map(String::as_str), Some("mixed"));',
+        '        assert_eq!(card.attrs.get("data-active").map(String::as_str), Some("true"));',
+        "",
+        '        let ov = driver.find_by_test_id("explicit-override").expect("override testid");',
+        '        assert_eq!(ov.attrs.get("role").map(String::as_str), Some("region"));',
+        '        assert_eq!(ov.attrs.get("aria-label").map(String::as_str), Some("Explicit Label"));',
+        '        assert_eq!(ov.attrs.get("tabindex").map(String::as_str), Some("0"));',
+        "",
+        '        let mains = driver.find_by_role("main");',
+        "        assert_eq!(mains.len(), 1);",
+        '        assert_eq!(mains[0].attrs.get("aria-label").map(String::as_str), Some("Main Workspace"));',
+        '        assert_eq!(mains[0].attrs.get("aria-description").map(String::as_str), Some("Primary editing region"));',
+        "",
+        '        let live = driver.find_by_role("status");',
+        "        assert_eq!(live.len(), 1);",
+        '        assert_eq!(live[0].attrs.get("aria-live").map(String::as_str), Some("polite"));',
+        '        assert_eq!(live[0].attrs.get("aria-atomic").map(String::as_str), Some("true"));',
+        "",
+        '        let dialogs = driver.find_by_role("dialog");',
+        "        assert_eq!(dialogs.len(), 1);",
+        '        assert_eq!(dialogs[0].attrs.get("aria-modal").map(String::as_str), Some("true"));',
+        '        assert_eq!(dialogs[0].attrs.get("aria-label").map(String::as_str), Some("Confirm Action"));',
+        "",
+        '        let toggle = driver.find_by_test_id("toggle-btn").expect("toggle-btn");',
+        '        assert_eq!(toggle.attrs.get("aria-expanded").map(String::as_str), Some("false"));',
+        '        assert!(driver.click("toggle-btn"));',
+        '        let toggle_after = driver.find_by_test_id("toggle-btn").expect("toggle-btn");',
+        '        assert_eq!(toggle_after.attrs.get("aria-expanded").map(String::as_str), Some("true"));',
+        '        let card_after = driver.find_by_test_id("a11y-card").expect("a11y-card");',
+        '        assert_eq!(card_after.attrs.get("aria-disabled").map(String::as_str), Some("true"));',
+        "",
+        "        // SkipLink click fires WebEffect::Focus(\"main-input\")",
+        '        let skip = driver.find_by_role("link")[0].draki_id.clone();',
+        "        assert!(driver.click(&skip));",
+        '        assert_eq!(driver.focused_id(), Some("main-input"));',
+        "    }",
+        "}",
+      ].join("\n"),
+    });
+  });
+
+  test("emits real SVG <QrCode> (default & sized), baked <Lottie> with tick() progression, and <Slider disabled>", () => {
+    try {
+      const animatedBoxLottie = localLottie({
+        v: "5.7.4",
+        fr: 10,
+        ip: 0,
+        op: 10,
+        w: 100,
+        h: 100,
+        layers: [
+          {
+            ty: 4,
+            ind: 1,
+            ip: 0,
+            op: 10,
+            ks: {
+              o: { a: 0, k: 100 },
+              r: { a: 0, k: 0 },
+              p: {
+                a: 1,
+                k: [
+                  { t: 0, s: [20, 50, 0], e: [80, 50, 0] },
+                  { t: 10, s: [80, 50, 0] },
+                ],
+              },
+              a: { a: 0, k: [0, 0, 0] },
+              s: { a: 0, k: [100, 100, 100] },
+            },
+            shapes: [
+              {
+                ty: "gr",
+                it: [
+                  { ty: "rc", p: { a: 0, k: [0, 0] }, s: { a: 0, k: [24, 24] }, r: { a: 0, k: 4 } },
+                  { ty: "fl", c: { a: 0, k: [0.2, 0.5, 0.9, 1] }, o: { a: 0, k: 100 } },
+                  {
+                    ty: "st",
+                    c: { a: 0, k: [0.1, 0.2, 0.4, 1] },
+                    o: { a: 0, k: 100 },
+                    w: { a: 0, k: 2 },
+                    lc: 2,
+                    lj: 2,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+
+      const pageIr = runWithEvalContext({}, (ctx) => {
+        const [playing, setPlaying] = useUiState(true, "playing");
+        const [level, setLevel] = useUiState(50, "level");
+        const [locked, setLocked] = useUiState(true, "locked");
+
+        const root = validateAndLowerNode(
+          <Column class="gap-3">
+            <QrCode data-testid="qr-default" value="https://draki.dev" />
+            <QrCode data-testid="qr-cell" value="cell-sized" cellSize={6} />
+            <QrCode data-testid="qr-total" value="total-sized" totalSize={180} />
+            <Lottie
+              data-testid="hero-lottie"
+              src={animatedBoxLottie}
+              loop={true}
+              speed={2.0}
+              playing={playing}
+            />
+            <Button data-testid="toggle-play" onClick={setPlaying.toggle}>
+              Play/Pause
+            </Button>
+            <Button data-testid="toggle-lock" onClick={setLocked.toggle}>
+              Lock
+            </Button>
+            <Slider
+              data-testid="vol-slider"
+              min={0}
+              max={100}
+              step={5}
+              value={level}
+              disabled={locked}
+              onChange={setLevel}
+            />
+          </Column>,
+        );
+
+        return {
+          version: 1 as const,
+          kind: "page" as const,
+          source: "app/page.tsx",
+          local_states: ctx.localStates.decls,
+          root,
+        };
+      });
+
+      const generated = generateWebAppRs(
+        {
+          appDir: "/tmp/draki-web-media/app",
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "/tmp/draki-web-media/app/page.tsx",
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [],
+              ir: pageIr,
+            },
+          ],
+        },
+        "/tmp/draki-web-media/src/generated",
+      );
+
+      assertValidRustSyntax(generated);
+      assert.ok(generated.includes("const LOTTIE_ASSET_0: draki_web_core::WebLottieSpec"));
+      assert.ok(generated.includes("draki_web_core::lottie(draki_web_core::WebLottieProgram::new("));
+      assert.ok(!generated.includes("[Animation]"));
+      assert.ok(generated.includes("draki_web_core::qr_code("));
+      assert.ok(generated.includes("draki_web_core::qr_code_with_size("));
+      assert.ok(generated.includes("Some(6.0_f32), None"));
+      assert.ok(generated.includes("None, Some(180.0_f32)"));
+      assert.ok(generated.includes("draki_web_core::slider("));
+      assert.ok(generated.includes(".disabled(state.locked)"));
+
+      runIsolatedCargoProbe({
+        probeName: "qr-lottie-slider",
+        generatedRs: generated,
+        testBodyRs: [
+          "#[cfg(test)]",
+          "mod tests {",
+          "    use crate::generated::App;",
+          "",
+          "    #[test]",
+          "    fn qr_svg_lottie_frames_and_disabled_slider_render_and_animate() {",
+          "        let mut driver = App::into_driver().unwrap();",
+          "        let html = driver.html();",
+          '        assert!(!html.contains("[Animation]"), "stub should be gone");',
+          '        assert!(html.contains("shape-rendering=\\"crispEdges\\""), "real QR SVG expected: {html}");',
+          '        assert!(html.contains("width=\\"180\\""), "qr_code_with_size total_size=180 expected: {html}");',
+          "",
+          '        let qr_def = driver.find_by_test_id("qr-default").expect("qr-default");',
+          '        assert_eq!(qr_def.tag, "svg");',
+          '        assert_eq!(qr_def.attrs.get("data-widget").map(String::as_str), Some("qrcode"));',
+          '        assert_eq!(qr_def.attrs.get("data-qr-value").map(String::as_str), Some("https://draki.dev"));',
+          "",
+          '        let qr_cell = driver.find_by_test_id("qr-cell").expect("qr-cell");',
+          '        assert_eq!(qr_cell.tag, "svg");',
+          '        assert_eq!(qr_cell.attrs.get("width").map(String::as_str), Some("174"));',
+          '        assert_eq!(qr_cell.attrs.get("height").map(String::as_str), Some("174"));',
+          "",
+          '        let qr_total = driver.find_by_test_id("qr-total").expect("qr-total");',
+          '        assert_eq!(qr_total.tag, "svg");',
+          '        assert_eq!(qr_total.attrs.get("width").map(String::as_str), Some("180"));',
+          '        assert_eq!(qr_total.attrs.get("height").map(String::as_str), Some("180"));',
+          "",
+          '        let lottie0 = driver.find_by_test_id("hero-lottie").expect("hero-lottie");',
+          '        assert_eq!(lottie0.tag, "svg");',
+          '        assert_eq!(lottie0.attrs.get("data-widget").map(String::as_str), Some("lottie"));',
+          '        assert_eq!(lottie0.attrs.get("data-lottie-frame").map(String::as_str), Some("0"));',
+          '        assert!(html.contains("<path d=\\"M"), "baked Lottie <path> expected");',
+          '        assert!(driver.has_active_animations(), "playing Lottie should be active");',
+          "",
+          "        driver.tick(0.25);",
+          '        let lottie1 = driver.find_by_test_id("hero-lottie").expect("hero-lottie after tick");',
+          '        assert_eq!(lottie1.attrs.get("data-lottie-frame").map(String::as_str), Some("5"));',
+          "",
+          '        assert!(driver.click("toggle-play"));',
+          '        assert!(!driver.has_active_animations(), "paused Lottie should not be active");',
+          "",
+          '        let slider = driver.find_by_test_id("vol-slider").expect("vol-slider");',
+          '        assert_eq!(slider.attrs.get("disabled").map(String::as_str), Some("true"));',
+          '        assert!(driver.click("toggle-lock"));',
+          '        let slider_unlocked = driver.find_by_test_id("vol-slider").expect("vol-slider unlocked");',
+          '        assert!(slider_unlocked.attrs.get("disabled").is_none());',
+          "    }",
+          "}",
+        ].join("\n"),
+      });
+    } finally {
+      clearRegisteredLotties();
+    }
+  });
+
+  test("executes focus(), focusNext(), focusPrevious(), snapToEnd() WebEffects and <ScrollArea onScroll> on WebTestDriver", () => {
+    const pageIr = runWithEvalContext({}, (ctx) => {
+      const [scrollInt, setScrollInt] = useUiState(0, "scrollInt");
+      const [scrollFloat, setScrollFloat] = useUiState(0.5, "scrollFloat");
+      const [valA, setValA] = useUiState("", "valA");
+      const [valB, setValB] = useUiState("", "valB");
+
+      const root = validateAndLowerNode(
+        <Column class="gap-2">
+          <Input id="field-a" value={valA} onChange={setValA} placeholder="A" />
+          <Input id="field-b" value={valB} onChange={setValB} placeholder="B" />
+          <Button data-testid="btn-focus-a" onClick={focus("field-a")}>
+            Focus A
+          </Button>
+          <Button data-testid="btn-focus-next" onClick={focusNext()}>
+            Focus Next
+          </Button>
+          <Button data-testid="btn-focus-prev" onClick={focusPrevious()}>
+            Focus Prev
+          </Button>
+          <Button data-testid="btn-snap-end" onClick={snapToEnd("feed-scroll")}>
+            Snap End
+          </Button>
+          <ScrollArea id="feed-scroll" onScroll={setScrollInt}>
+            <Text>IntScroll={scrollInt}</Text>
+          </ScrollArea>
+          <ScrollArea id="float-scroll" onScroll={setScrollFloat}>
+            <Text>FloatScroll={scrollFloat}</Text>
+          </ScrollArea>
+        </Column>,
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const generated = generateWebAppRs(
+      {
+        appDir: "/tmp/draki-web-effects/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-web-effects/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageIr,
+          },
+        ],
+      },
+      "/tmp/draki-web-effects/src/generated",
+    );
+
+    assertValidRustSyntax(generated);
+    assert.ok(generated.includes('draki_web_core::WebEffect::Focus("field-a".to_string())'));
+    assert.ok(generated.includes("draki_web_core::WebEffect::FocusNext"));
+    assert.ok(generated.includes("draki_web_core::WebEffect::FocusPrevious"));
+    assert.ok(generated.includes('draki_web_core::WebEffect::SnapToEnd("feed-scroll".to_string())'));
+    assert.ok(generated.includes(".on_scroll("));
+    assert.ok(generated.includes("__v.round() as i32"));
+
+    runIsolatedCargoProbe({
+      probeName: "focus-scroll-effects",
+      generatedRs: generated,
+      testBodyRs: [
+        "#[cfg(test)]",
+        "mod tests {",
+        "    use crate::generated::App;",
+        "",
+        "    #[test]",
+        "    fn focus_snap_and_scroll_callbacks_work_end_to_end() {",
+        "        let mut driver = App::into_driver().unwrap();",
+        "        assert_eq!(driver.focused_id(), None);",
+        '        assert!(driver.click("btn-focus-a"));',
+        '        assert_eq!(driver.focused_id(), Some("field-a"));',
+        "",
+        '        assert!(driver.click("btn-focus-next"));',
+        '        assert_eq!(driver.focused_id(), Some("field-b"));',
+        "",
+        '        assert!(driver.click("btn-focus-prev"));',
+        '        assert_eq!(driver.focused_id(), Some("field-a"));',
+        "",
+        '        assert!(driver.click("btn-snap-end"));',
+        '        assert_eq!(driver.last_snapped_to_end(), Some("feed-scroll"));',
+        "",
+        '        assert!(driver.scroll("feed-scroll", 128.7));',
+        '        assert!(driver.text_content().contains("IntScroll=129"), "txt={}", driver.text_content());',
+        '        assert!(driver.scroll("float-scroll", 42.5));',
+        '        assert!(driver.text_content().contains("FloatScroll=42.5"), "txt={}", driver.text_content());',
+        "    }",
+        "}",
+      ].join("\n"),
+    });
+  });
+
+  test("compiles and executes reusable components, context, Vec<Struct>, nested <For>, per-item useUiState, dynamic set_expr, composable batch(), NumExpr arithmetic, and virtual plugin helpers", () => {
+    const projectDir = "/tmp/draki-web-wave2-full";
+
+    const BadgeThemeCtx = createContext("slate");
+
+    function CounterCard({ title, testPrefix }: { title: string; testPrefix: string }) {
+      const [hits, setHits] = useUiState(0, "hits");
+      const badgeTheme = useContext(BadgeThemeCtx);
+      return (
+        <Container data-testid={`${testPrefix}-card`} data-theme-badge={badgeTheme}>
+          <Text>
+            {title}:{badgeTheme}:{hits}
+          </Text>
+          <Button data-testid={`${testPrefix}-inc`} onClick={setHits.inc(1)}>
+            +1
+          </Button>
+        </Container>
+      );
+    }
+
+    const VirtualTestBox = definePrimitive<{
+      id: string;
+      items: unknown;
+      offset: unknown;
+      onScroll?: unknown;
+      children?: unknown;
+    }>({
+      tag: "VirtualTestBox",
+      allowedProps: new Set(["id", "items", "offset", "on_scroll"]),
+      lowerProps(rawProps, props, ctx) {
+        const consumed = new Set<string>();
+        props.id = ctx.lowerValue("id", rawProps.id);
+        consumed.add("id");
+        props.items = ctx.lowerValue("items", rawProps.items);
+        consumed.add("items");
+        props.offset = ctx.lowerValue("offset", rawProps.offset);
+        consumed.add("offset");
+        if (rawProps.onScroll !== undefined) {
+          props.on_scroll = ctx.lowerEventHandler("onScroll", rawProps.onScroll);
+          consumed.add("onScroll");
+        }
+        return consumed;
+      },
+    });
+
+    const mockVirtualPlugin: CompilerPlugin = {
+      name: "@mock/web-virtual-helpers",
+      emitters: {
+        web(node, helpers) {
+          if (node.tag !== "VirtualTestBox") return undefined;
+          assert.equal(typeof helpers.emitLoopChild, "function");
+          assert.equal(typeof helpers.emitFloatExpr, "function");
+          assert.equal(typeof helpers.emitItemsSliceExpr, "function");
+          const id = helpers.emitStringRefExpr(node.props.id, `"vlist"`);
+          const itemsSlice = helpers.emitItemsSliceExpr!(node.props.items!);
+          const offsetExpr = helpers.emitFloatExpr!(node.props.offset, "0.0_f32");
+          const scrollVal = node.props.on_scroll;
+          let scrollPayload = "__y";
+          if (scrollVal?.kind === "local_setter") {
+            const decl = helpers.getLocalSetterDecl(scrollVal.field);
+            if (decl?.kind === "int") scrollPayload = "__y.round() as i32";
+          }
+          const scrollCb = scrollVal
+            ? helpers.emitEventCallback({
+                val: scrollVal,
+                tag: node.tag,
+                propName: "onScroll",
+                eventParam: "__y",
+                eventType: "f32",
+                payloadExpr: scrollPayload,
+              })
+            : "move |_: f32| AppMessage::Noop";
+          const templateChild = node.children[0];
+          assert.ok(templateChild && templateChild.kind === "node");
+          const idxVar =
+            node.props.index_var?.kind === "string" ? node.props.index_var.value : "index";
+          const itemVar =
+            node.props.item_var?.kind === "string" ? node.props.item_var.value : "item";
+          const bodyExpr = helpers.emitLoopChild!(templateChild.node, {
+            indexVar: idxVar,
+            itemOwned: false,
+          });
+          return `crate::mock_virtual_list(${id}, ${itemsSlice}, ${offsetExpr}, ${scrollCb}, |${itemVar}, ${idxVar}| ${bodyExpr})`;
+        },
+      },
+    };
+
+    const contract: RustContractSpec = {
+      rsPath: `${projectDir}/app/page.rs`,
+      genTsPath: `${projectDir}/app/.draki/page.gen.ts`,
+      structName: "BoardModel",
+      messageName: "Message",
+      hasNewConstructor: false,
+      enums: [],
+      structs: [
+        {
+          name: "Project",
+          fields: [
+            { name: "name", rustType: "String", tsType: "string" },
+            { name: "active", rustType: "bool", tsType: "boolean" },
+            { name: "score", rustType: "i32", tsType: "number" },
+            { name: "tags", rustType: "Vec<String>", tsType: "readonly string[]" },
+          ],
+        },
+      ],
+      fields: [
+        { name: "commits", rustType: "i32", tsType: "number", autoSet: false, autoToggle: false },
+        {
+          name: "projects",
+          rustType: "Vec<Project>",
+          tsType: "readonly Project[]",
+          autoSet: false,
+          autoToggle: false,
+        },
+      ],
+      methods: [{ name: "bump_commits", kind: "action", params: [], onMount: false }],
+    };
+
+    const homeIr = runWithEvalContext({}, (ctx) => {
+      const route = useRoute();
+      const theme = useTheme();
+      const model = createContractModelProxy<any>({
+        structs: {
+          Project: {
+            name: "str",
+            active: "bool",
+            score: "num",
+            tags: "list_str",
+          },
+        },
+        fields: {
+          commits: "num",
+          projects: { listStruct: "Project" },
+        },
+        getters: {},
+      });
+      const bumpCommits = createContractAction("BumpCommits");
+
+      const [selectedName, setSelectedName] = useUiState("none", "selectedName");
+      const [calcVal, setCalcVal] = useUiState(10, "calcVal");
+      const [flag, setFlag] = useUiState(false, "flag");
+      const [batchClicks, setBatchClicks] = useUiState(0, "batchClicks");
+      const [vOffset, setVOffset] = useUiState(0.5, "vOffset");
+
+      const activeProjects = model.projects.filter((p: any) => p.active);
+      const projectNames = model.projects.map((p: any) => p.name);
+
+      const root = validateAndLowerNode(
+        <Column class="gap-3">
+          <BadgeThemeCtx.Provider value="emerald">
+            <CounterCard title="Alpha" testPrefix="card-a" />
+          </BadgeThemeCtx.Provider>
+          <BadgeThemeCtx.Provider value="amber">
+            <CounterCard title="Beta" testPrefix="card-b" />
+          </BadgeThemeCtx.Provider>
+
+          <Text>
+            Arith: add={calcVal.add(5)} sub={calcVal.sub(3)} mul={calcVal.mul(2)} div=
+            {calcVal.div(4)} rem={calcVal.rem(3)} div0={calcVal.div(0)}
+          </Text>
+          <Text>
+            Selected={selectedName} Calc={calcVal} Flag={flag} Commits={model.commits} Batch=
+            {batchClicks} VOff={vOffset}
+          </Text>
+          <Button data-testid="btn-calc-add" onClick={setCalcVal(calcVal.add(5))}>
+            Add5
+          </Button>
+          <Button data-testid="btn-flag-flip" onClick={setFlag(flag.not())}>
+            FlipFlag
+          </Button>
+
+          <Button
+            data-testid="btn-theme-batch"
+            onClick={batch(bumpCommits, setBatchClicks.inc(1), theme.toggle)}
+          >
+            ThemeBatch
+          </Button>
+          <Button
+            data-testid="btn-nav-batch"
+            onClick={batch(bumpCommits, setBatchClicks.inc(1), theme.setLight, route.push("/done"))}
+          >
+            NavBatch
+          </Button>
+
+          {model.projects.each((project: any, pIdx: any) => {
+            const [expanded, setExpanded] = useUiState(false, "expanded");
+            const [likes, setLikes] = useUiState(0, "likes");
+            const [rating, setRating] = useUiState(1.5, "rating");
+            const [status, setStatus] = useUiState("todo", "status");
+            const [note, setNote] = useUiState("", "note");
+            const [customTags, setCustomTags] = useUiState([] as string[], "customTags");
+
+            return (
+              <Container data-testid={project.name}>
+                <Text>
+                  Proj[{pIdx}]={project.name} Score={project.score.add(100)} Exp={expanded} Likes=
+                  {likes} Rate={rating} Status={status} Note={note}
+                </Text>
+                <Button data-testid={project.name.concat("-exp")} onClick={setExpanded.toggle}>
+                  ToggleExp
+                </Button>
+                <Button data-testid={project.name.concat("-like")} onClick={setLikes.inc(1)}>
+                  Like
+                </Button>
+                <Button data-testid={project.name.concat("-unlike")} onClick={setLikes.dec(1)}>
+                  Unlike
+                </Button>
+                <Button data-testid={project.name.concat("-rate")} onClick={setRating.inc(0.5)}>
+                  RateUp
+                </Button>
+                <Button
+                  data-testid={project.name.concat("-cycle")}
+                  onClick={setStatus.cycle(["todo", "doing", "done"])}
+                >
+                  CycleStatus
+                </Button>
+                <Button
+                  data-testid={project.name.concat("-note-copy")}
+                  onClick={clipboard.write(note)}
+                >
+                  CopyNote
+                </Button>
+                <Button
+                  data-testid={project.name.concat("-pick")}
+                  onClick={setSelectedName(project.name)}
+                >
+                  Pick
+                </Button>
+                <Input
+                  data-testid={project.name.concat("-note")}
+                  value={note}
+                  onChange={setNote}
+                  placeholder="Note"
+                />
+                <Button
+                  data-testid={project.name.concat("-add-tag")}
+                  onClick={batch(setCustomTags.push(note), setNote.clear)}
+                >
+                  AddTag
+                </Button>
+                <Button
+                  data-testid={project.name.concat("-push-lit")}
+                  onClick={setCustomTags.push("pinned")}
+                >
+                  PinTag
+                </Button>
+                <Button
+                  data-testid={project.name.concat("-clear-tags")}
+                  onClick={setCustomTags.clear}
+                >
+                  ClearTags
+                </Button>
+                {project.tags.each((tag: any, tIdx: any) => (
+                  <Text>
+                    Tag[{pIdx}.{tIdx}]={tag}
+                  </Text>
+                ))}
+                {customTags.each((ct: any, ctIdx: any) => (
+                  <Row>
+                    <Text>
+                      CTag[{pIdx}.{ctIdx}]={ct}
+                    </Text>
+                    <Button
+                      data-testid={project.name.concat("-rm-tag-").concat(ct)}
+                      onClick={setCustomTags.removeAt(ctIdx)}
+                    >
+                      Rm
+                    </Button>
+                  </Row>
+                ))}
+              </Container>
+            );
+          })}
+
+          <Text>ActiveCount={activeProjects.len()}</Text>
+          {projectNames.each((n: any) => (
+            <Text>MappedName={n}</Text>
+          ))}
+
+          <VirtualTestBox
+            id="v-projects"
+            items={model.projects}
+            offset={vOffset}
+            onScroll={setVOffset}
+          >
+            <Text>VItem</Text>
+          </VirtualTestBox>
+          <VirtualTestBox id="v-active" items={activeProjects} offset={12}>
+            <Text>VActive</Text>
+          </VirtualTestBox>
+        </Column>,
+      );
+
+      for (const ch of root.children) {
+        if (ch.kind === "node" && ch.node.tag === "VirtualTestBox") {
+          const prefix =
+            ch.node.props.id?.kind === "string" && ch.node.props.id.value === "v-active"
+              ? "VA["
+              : "V[";
+          ch.node.children = [
+            {
+              kind: "node",
+              node: {
+                tag: "Text",
+                props: {},
+                children: [
+                  { kind: "text", value: prefix },
+                  { kind: "loop_index", var_name: "index" },
+                  { kind: "text", value: "]=" },
+                  { kind: "loop_item", var_name: "item", path: ["name"] },
+                ],
+              },
+            },
+          ];
+        }
+      }
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const doneIr = runWithEvalContext({}, () => {
+      const route = useRoute();
+      const theme = useTheme();
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/done/page.tsx",
+        local_states: [],
+        root: validateAndLowerNode(
+          <Column>
+            <Text>DonePage Theme={theme.current}</Text>
+            <Button
+              data-testid="btn-stateless-batch"
+              onClick={batch(route.setLoading(true), theme.setDark)}
+            >
+              StatelessBatch
+            </Button>
+          </Column>,
+        ),
+      };
+    });
+
+    const generated = withCompilerPlugins([mockVirtualPlugin], () =>
+      generateWebAppRs(
+        {
+          appDir: `${projectDir}/app`,
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: `${projectDir}/app/page.tsx`,
+              rsPath: contract.rsPath,
+              contract,
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [],
+              ir: homeIr,
+            },
+            {
+              segments: [{ kind: "static", name: "done" }],
+              tsxPath: `${projectDir}/app/done/page.tsx`,
+              variantName: "Done",
+              moduleName: "page_done",
+              appMsgVariant: "PageDone",
+              viewFnName: "view_page_done",
+              params: [],
+              layoutIndices: [],
+              ir: doneIr,
+            },
+          ],
+        },
+        `${projectDir}/src/generated`,
+      ),
+    );
+
+    assertValidRustSyntax(generated);
+    assert.ok(generated.includes("std::collections::HashMap<usize, bool>"));
+    assert.ok(generated.includes("std::collections::HashMap<usize, i32>"));
+    assert.ok(generated.includes("std::collections::HashMap<usize, String>"));
+    assert.ok(generated.includes("std::collections::HashMap<usize, Vec<String>>"));
+    assert.ok(generated.includes("for (index_1, item_1) in (item.tags.iter()).enumerate()"));
+    assert.ok(generated.includes("AppMessage::Batch(vec!["));
+    assert.ok(generated.includes("draki_ops::num_add("));
+    assert.ok(generated.includes("draki_ops::num_sub("));
+    assert.ok(generated.includes("draki_ops::num_mul("));
+    assert.ok(generated.includes("draki_ops::num_div("));
+    assert.ok(generated.includes("draki_ops::num_rem("));
+    assert.ok(generated.includes('crate::mock_virtual_list("v-projects"'));
+    assert.ok(generated.includes('crate::mock_virtual_list("v-active"'));
+
+    runIsolatedCargoProbe({
+      probeName: "wave2-full-features",
+      generatedRs: generated,
+      extraFiles: {
+        "app/page.rs": [
+          "#[derive(Debug, Clone)]",
+          "pub struct Project {",
+          "    pub name: String,",
+          "    pub active: bool,",
+          "    pub score: i32,",
+          "    pub tags: Vec<String>,",
+          "}",
+          "",
+          "#[derive(Debug)]",
+          "pub struct BoardModel {",
+          "    pub commits: i32,",
+          "    pub projects: Vec<Project>,",
+          "}",
+          "",
+          "impl Default for BoardModel {",
+          "    fn default() -> Self {",
+          "        Self {",
+          "            commits: 0,",
+          "            projects: vec![",
+          "                Project {",
+          '                    name: "Alpha".to_string(),',
+          "                    active: true,",
+          "                    score: 10,",
+          '                    tags: vec!["rust".to_string(), "wasm".to_string()],',
+          "                },",
+          "                Project {",
+          '                    name: "Beta".to_string(),',
+          "                    active: false,",
+          "                    score: 25,",
+          '                    tags: vec!["ui".to_string()],',
+          "                },",
+          "            ],",
+          "        }",
+          "    }",
+          "}",
+          "",
+          "impl BoardModel {",
+          "    pub fn bump_commits(&mut self) { self.commits += 1; }",
+          "}",
+        ].join("\n"),
+      },
+      testBodyRs: [
+        "pub fn mock_virtual_list<T, M: 'static>(",
+        "    id: &str,",
+        "    items: &[T],",
+        "    offset: f32,",
+        "    on_scroll: impl Fn(f32) -> M + 'static,",
+        "    mut render_item: impl FnMut(&T, usize) -> draki_web_core::WebNode<M>,",
+        ") -> draki_web_core::WebNode<M> {",
+        "    let children: Vec<_> = items",
+        "        .iter()",
+        "        .enumerate()",
+        "        .map(|(i, it)| render_item(it, i))",
+        "        .collect();",
+        "    draki_web_core::scroll_area(draki_web_core::column(children))",
+        "        .id(id)",
+        '        .data("virtual-offset", format!("{offset:.1}"))',
+        "        .on_scroll(on_scroll)",
+        "}",
+        "",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    use crate::generated::App;",
+        "    use draki_web_core::draki_runtime::ThemeMode;",
+        "",
+        "    #[test]",
+        "    fn wave2_reusability_structs_nested_for_scoped_state_set_expr_batch_arith_virtual_all_work() {",
+        "        let mut driver = App::into_driver().unwrap();",
+        "        let txt = driver.text_content();",
+        "",
+        "        // Reusable components + Context",
+        '        assert!(txt.contains("Alpha:emerald:0"), "txt={txt}");',
+        '        assert!(txt.contains("Beta:amber:0"), "txt={txt}");',
+        '        assert!(driver.click("card-a-inc"));',
+        '        assert!(driver.text_content().contains("Alpha:emerald:1"));',
+        '        assert!(driver.text_content().contains("Beta:amber:0"), "card B state must stay independent");',
+        "",
+        "        // NumExpr arithmetic & zero-divisor safety",
+        '        assert!(driver.text_content().contains("Arith: add=15 sub=7 mul=20 div=2.5 rem=1 div0=0"), "txt={}", driver.text_content());',
+        "",
+        "        // Dynamic set_expr on int & bool",
+        '        assert!(driver.click("btn-calc-add"));',
+        '        assert!(driver.text_content().contains("Calc=15"));',
+        '        assert!(driver.click("btn-flag-flip"));',
+        '        assert!(driver.text_content().contains("Flag=true"));',
+        "",
+        "        // Struct list + nested <For> + mapped names + active count",
+        '        assert!(driver.text_content().contains("Proj[0]=Alpha Score=110 Exp=false Likes=0 Rate=1.5 Status=todo"));',
+        '        assert!(driver.text_content().contains("Proj[1]=Beta Score=125 Exp=false Likes=0 Rate=1.5 Status=todo"));',
+        '        assert!(driver.text_content().contains("Tag[0.0]=rust"));',
+        '        assert!(driver.text_content().contains("Tag[0.1]=wasm"));',
+        '        assert!(driver.text_content().contains("Tag[1.0]=ui"));',
+        '        assert!(driver.text_content().contains("ActiveCount=1"));',
+        '        assert!(driver.text_content().contains("MappedName=Alpha"));',
+        '        assert!(driver.text_content().contains("MappedName=Beta"));',
+        "",
+        "        // Loop-scoped per-item useUiState independence (row 0 vs row 1)",
+        '        assert!(driver.click("Alpha-exp"));',
+        '        assert!(driver.click("Alpha-like"));',
+        '        assert!(driver.click("Alpha-like"));',
+        '        assert!(driver.click("Alpha-unlike"));',
+        '        assert!(driver.click("Alpha-rate"));',
+        '        assert!(driver.click("Alpha-cycle"));',
+        '        assert!(driver.text_content().contains("Proj[0]=Alpha Score=110 Exp=true Likes=1 Rate=2 Status=doing"));',
+        '        assert!(driver.text_content().contains("Proj[1]=Beta Score=125 Exp=false Likes=0 Rate=1.5 Status=todo"));',
+        "",
+        "        // Dynamic set_expr reading struct field from <For>",
+        '        assert!(driver.click("Beta-pick"));',
+        '        assert!(driver.text_content().contains("Selected=Beta"));',
+        "",
+        "        // Loop-scoped local_setter (<Input>) + push_from + clear_string + push_literal + nested removeAt + clear_list",
+        '        assert!(driver.input("Alpha-note", "  urgent  "));',
+        '        assert!(driver.click("Alpha-note-copy"));',
+        '        assert!(driver.click("Alpha-add-tag"));',
+        '        assert!(driver.text_content().contains("CTag[0.0]=urgent"));',
+        '        assert!(driver.click("Alpha-push-lit"));',
+        '        assert!(driver.text_content().contains("CTag[0.1]=pinned"));',
+        '        assert!(driver.click("Alpha-rm-tag-urgent"));',
+        '        assert!(!driver.text_content().contains("urgent"));',
+        '        assert!(driver.text_content().contains("CTag[0.0]=pinned"));',
+        '        assert!(driver.click("Alpha-clear-tags"));',
+        '        assert!(!driver.text_content().contains("CTag[0.0]=pinned"));',
+        "",
+        "        // Virtual plugin helpers (emitItemsSliceExpr + emitFloatExpr + emitLoopChild + onScroll)",
+        '        assert!(driver.text_content().contains("V[0]=Alpha"));',
+        '        assert!(driver.text_content().contains("V[1]=Beta"));',
+        '        assert!(driver.text_content().contains("VA[0]=Alpha"));',
+        '        assert!(!driver.text_content().contains("VA[1]="), "inactive Beta must be filtered out of v-active");',
+        '        let v_active = driver.find_by_id("v-active").expect("v-active container");',
+        '        assert_eq!(v_active.attrs.get("data-virtual-offset").map(String::as_str), Some("12.0"));',
+        '        assert!(driver.scroll("v-projects", 64.5));',
+        '        assert!(driver.text_content().contains("VOff=64.5"));',
+        '        assert!(driver.html().contains("data-virtual-offset=\\"64.5\\""));',
+        "",
+        "        // Composable batch() mixing contract + UI + theme.toggle (staying on page)",
+        "        assert_eq!(driver.app().state.theme_mode, ThemeMode::Dark);",
+        '        assert!(driver.click("btn-theme-batch"));',
+        "        assert_eq!(driver.app().state.theme_mode, ThemeMode::Light);",
+        '        assert!(driver.text_content().contains("Commits=1 Batch=1"));',
+        "",
+        "        // Composable batch() mixing contract + UI + theme + route.push(\"/done\")",
+        '        assert!(driver.click("btn-nav-batch"));',
+        '        assert_eq!(driver.app().state.router.pathname(), "/done");',
+        "        assert_eq!(driver.app().state.theme_mode, ThemeMode::Light);",
+        '        assert!(driver.text_content().contains("DonePage Theme=light"));',
+        "",
+        "        // Stateless route composable batch(route.setLoading(true), theme.setDark)",
+        '        assert!(driver.click("btn-stateless-batch"));',
+        "        assert!(driver.app().state.router.is_loading());",
+        "        assert_eq!(driver.app().state.theme_mode, ThemeMode::Dark);",
+        "    }",
+        "}",
+      ].join("\n"),
+    });
   });
 });

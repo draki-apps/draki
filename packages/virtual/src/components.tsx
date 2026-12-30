@@ -8,6 +8,7 @@ import {
   ScrollArea,
   StaticEvalError,
   Text,
+  useUiState,
   type DrakiChild,
   type DrakiStyleObject,
   type ListInput,
@@ -15,6 +16,11 @@ import {
   type RawHNode,
 } from "@draki/core";
 import type { UseVirtualizerHandle } from "./hook.ts";
+import {
+  VirtualGridPrimitive,
+  VirtualListPrimitive,
+  VirtualTablePrimitive,
+} from "./primitives.ts";
 import {
   createVirtualizer,
   defaultRangeExtractor,
@@ -179,70 +185,103 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
   const width = props.width ?? "100%";
   const height = props.height ?? "100%";
   const scrollStyle: DrakiStyleObject = { width, height, ...props.style };
+  const effectiveViewport = resolveStaticViewport(
+    props.viewportSize ?? cfg?.viewportSize,
+    horizontal,
+    width,
+    height,
+  );
+
+  if (!Array.isArray(props.items)) {
+    const [scrollOffset, onScroll] = props.virtualizer
+      ? [props.virtualizer.scrollOffset, props.virtualizer.scrollOffsetSetter]
+      : useUiState(initialOffset);
+
+    return (
+      <VirtualListPrimitive
+        id={id}
+        virtualSpec={{
+          id,
+          estimateSize: nominalSize,
+          overscan,
+          horizontal,
+          gap,
+          paddingStart,
+          paddingEnd,
+          lanes: 1,
+          viewportSize: effectiveViewport,
+          stickyIndices: [...stickyIndices],
+        }}
+        items={props.items as ListInput<T>}
+        scrollOffset={scrollOffset}
+        onScroll={onScroll}
+        class={props.class}
+        className={props.className}
+        style={scrollStyle}
+        data-virtual-id={id}
+        data-virtual-kind="list"
+        data-virtual-orientation={horizontal ? "horizontal" : "vertical"}
+        data-virtual-estimate-size={nominalSize}
+        data-virtual-overscan={overscan}
+        data-virtual-gap={gap}
+        data-virtual-padding-start={paddingStart}
+        data-virtual-padding-end={paddingEnd}
+        data-virtual-scroll-margin={scrollMargin}
+        data-virtual-offset={scrollOffset}
+      >
+        <For each={props.items as ListInput<T>}>
+          {(item, index) => (
+            <Container
+              style={horizontal ? { width: nominalSize } : { width: "100%" }}
+              data-virtual-item={id}
+            >
+              {renderFn(item, index)}
+            </Container>
+          )}
+        </For>
+      </VirtualListPrimitive>
+    );
+  }
+
   const viewportStyle = resolvePaddingStyle(horizontal, paddingStart, paddingEnd);
   const trackStyle: DrakiStyleObject = {
     ...(horizontal ? { height: "100%" } : { width: "100%" }),
     ...(gap > 0 ? { gap } : {}),
   };
 
-  let staticTotalSize: number | undefined;
-  let staticCount: number | undefined;
-  let content: DrakiChild;
+  const arr = props.items as readonly T[];
+  const staticCount = arr.length;
+  const engine = createVirtualizer({
+    count: arr.length,
+    estimateSize: estimateFn,
+    overscan,
+    horizontal,
+    gap,
+    paddingStart,
+    paddingEnd,
+    scrollMargin,
+    initialOffset,
+    enabled: cfg?.enabled ?? true,
+    viewportSize: effectiveViewport > 0 ? effectiveViewport : Number.MAX_SAFE_INTEGER / 4,
+    rangeExtractor:
+      stickyIndices.length > 0 ? stickyRangeExtractor(stickyIndices) : defaultRangeExtractor,
+  });
+  const staticTotalSize = engine.getTotalSize();
 
-  if (Array.isArray(props.items)) {
-    const arr = props.items as readonly T[];
-    staticCount = arr.length;
-    const effectiveViewport = resolveStaticViewport(
-      props.viewportSize ?? cfg?.viewportSize,
-      horizontal,
-      width,
-      height,
-    );
-    const engine = createVirtualizer({
-      count: arr.length,
-      estimateSize: estimateFn,
-      overscan,
-      horizontal,
-      gap,
-      paddingStart,
-      paddingEnd,
-      scrollMargin,
-      initialOffset,
-      enabled: cfg?.enabled ?? true,
-      viewportSize: effectiveViewport > 0 ? effectiveViewport : Number.MAX_SAFE_INTEGER / 4,
-      rangeExtractor:
-        stickyIndices.length > 0 ? stickyRangeExtractor(stickyIndices) : defaultRangeExtractor,
-    });
-    staticTotalSize = engine.getTotalSize();
+  const visibleItems: VirtualItem[] = engine.getVirtualItems();
 
-    const visibleItems: VirtualItem[] = engine.getVirtualItems();
-
-    content = visibleItems.map((vi) => (
-      <Container
-        style={horizontal ? { width: vi.size } : { width: "100%" }}
-        data-virtual-item={id}
-        data-virtual-index={vi.index}
-        data-virtual-start={vi.start}
-        data-virtual-size={vi.size}
-        data-virtual-lane={vi.lane}
-      >
-        {renderFn(arr[vi.index]!, vi.index, vi)}
-      </Container>
-    ));
-  } else {
-    content = (
-      <For each={props.items as ListInput<T>}>
-        {(item, index) => (
-          <Container
-            style={horizontal ? { width: nominalSize } : { width: "100%" }}
-            data-virtual-item={id}
-          >
-            {renderFn(item, index)}
-          </Container>
-        )}
-      </For>
-    );
-  }
+  const content: DrakiChild = visibleItems.map((vi) => (
+    <Container
+      style={horizontal ? { width: vi.size } : { width: "100%" }}
+      data-virtual-item={id}
+      data-virtual-index={vi.index}
+      data-virtual-start={vi.start}
+      data-virtual-size={vi.size}
+      data-virtual-lane={vi.lane}
+    >
+      {renderFn(arr[vi.index]!, vi.index, vi)}
+    </Container>
+  ));
 
   return (
     <ScrollArea
@@ -351,84 +390,113 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
   const width = props.width ?? "100%";
   const height = props.height ?? "100%";
   const scrollStyle: DrakiStyleObject = { width, height, ...props.style };
-  const viewportStyle = resolvePaddingStyle(false, paddingStart, paddingEnd);
+  const effectiveViewport = resolveStaticViewport(
+    props.viewportSize ?? cfg?.viewportSize,
+    false,
+    width,
+    height,
+  );
 
-  let staticTotalSize: number | undefined;
-  let staticCount: number | undefined;
-  let track: RawHNode;
+  if (!Array.isArray(props.items)) {
+    const [scrollOffset, onScroll] = props.virtualizer
+      ? [props.virtualizer.scrollOffset, props.virtualizer.scrollOffsetSetter]
+      : useUiState(initialOffset);
 
-  if (Array.isArray(props.items)) {
-    const arr = props.items as readonly T[];
-    staticCount = arr.length;
-    const effectiveViewport = resolveStaticViewport(
-      props.viewportSize ?? cfg?.viewportSize,
-      false,
-      width,
-      height,
-    );
-    const engine = createVirtualizer({
-      count: arr.length,
-      estimateSize: estimateFn,
-      lanes,
-      overscan,
-      gap,
-      paddingStart,
-      paddingEnd,
-      scrollMargin,
-      initialOffset,
-      enabled: cfg?.enabled ?? true,
-      viewportSize: effectiveViewport > 0 ? effectiveViewport : Number.MAX_SAFE_INTEGER / 4,
-    });
-    staticTotalSize = engine.getTotalSize();
-
-    const visibleItems = engine.getVirtualItems();
-    const byLane: VirtualItem[][] = Array.from({ length: lanes }, () => []);
-    for (const vi of visibleItems) {
-      byLane[vi.lane]!.push(vi);
-    }
-
-    track = (
-      <Row
-        style={{ width: "100%", ...(columnGap > 0 ? { gap: columnGap } : {}) }}
-        data-virtual-track={id}
+    return (
+      <VirtualGridPrimitive
+        id={id}
+        virtualSpec={{
+          id,
+          estimateSize: nominalSize,
+          overscan,
+          horizontal: false,
+          gap,
+          paddingStart,
+          paddingEnd,
+          lanes,
+          viewportSize: effectiveViewport,
+          stickyIndices: cfg?.stickyIndices ? [...cfg.stickyIndices] : [],
+        }}
+        items={props.items as ListInput<T>}
+        scrollOffset={scrollOffset}
+        onScroll={onScroll}
+        class={props.class}
+        className={props.className}
+        style={scrollStyle}
+        data-virtual-id={id}
+        data-virtual-kind="grid"
         data-virtual-lanes={lanes}
-      >
-        {byLane.map((laneItems, laneIndex) => (
-          <Column
-            style={{ flex: 1, ...(gap > 0 ? { gap } : {}) }}
-            data-virtual-lane={laneIndex}
-          >
-            {laneItems.map((vi) => (
-              <Container
-                style={{ width: "100%" }}
-                data-virtual-item={id}
-                data-virtual-index={vi.index}
-                data-virtual-lane={vi.lane}
-                data-virtual-start={vi.start}
-                data-virtual-size={vi.size}
-              >
-                {renderFn(arr[vi.index]!, vi.index, vi)}
-              </Container>
-            ))}
-          </Column>
-        ))}
-      </Row>
-    );
-  } else {
-    track = (
-      <Row
-        style={{ width: "100%", flexWrap: "wrap", ...(gap > 0 ? { gap } : {}) }}
-        data-virtual-track={id}
-        data-virtual-lanes={lanes}
+        data-virtual-estimate-size={nominalSize}
+        data-virtual-overscan={overscan}
+        data-virtual-gap={gap}
+        data-virtual-padding-start={paddingStart}
+        data-virtual-padding-end={paddingEnd}
+        data-virtual-scroll-margin={scrollMargin}
+        data-virtual-offset={scrollOffset}
       >
         <For each={props.items as ListInput<T>}>
           {(item, index) => (
-            <Container data-virtual-item={id}>{renderFn(item, index)}</Container>
+            <Container style={{ width: "100%" }} data-virtual-item={id}>
+              {renderFn(item, index)}
+            </Container>
           )}
         </For>
-      </Row>
+      </VirtualGridPrimitive>
     );
   }
+
+  const viewportStyle = resolvePaddingStyle(false, paddingStart, paddingEnd);
+
+  const arr = props.items as readonly T[];
+  const staticCount = arr.length;
+  const engine = createVirtualizer({
+    count: arr.length,
+    estimateSize: estimateFn,
+    lanes,
+    overscan,
+    gap,
+    paddingStart,
+    paddingEnd,
+    scrollMargin,
+    initialOffset,
+    enabled: cfg?.enabled ?? true,
+    viewportSize: effectiveViewport > 0 ? effectiveViewport : Number.MAX_SAFE_INTEGER / 4,
+  });
+  const staticTotalSize = engine.getTotalSize();
+
+  const visibleItems = engine.getVirtualItems();
+  const byLane: VirtualItem[][] = Array.from({ length: lanes }, () => []);
+  for (const vi of visibleItems) {
+    byLane[vi.lane]!.push(vi);
+  }
+
+  const track: RawHNode = (
+    <Row
+      style={{ width: "100%", ...(columnGap > 0 ? { gap: columnGap } : {}) }}
+      data-virtual-track={id}
+      data-virtual-lanes={lanes}
+    >
+      {byLane.map((laneItems, laneIndex) => (
+        <Column
+          style={{ flex: 1, ...(gap > 0 ? { gap } : {}) }}
+          data-virtual-lane={laneIndex}
+        >
+          {laneItems.map((vi) => (
+            <Container
+              style={{ width: "100%" }}
+              data-virtual-item={id}
+              data-virtual-index={vi.index}
+              data-virtual-lane={vi.lane}
+              data-virtual-start={vi.start}
+              data-virtual-size={vi.size}
+            >
+              {renderFn(arr[vi.index]!, vi.index, vi)}
+            </Container>
+          ))}
+        </Column>
+      ))}
+    </Row>
+  );
 
   return (
     <ScrollArea
@@ -544,61 +612,6 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
       </Container>
     ));
 
-  let staticTotalSize: number | undefined;
-  let staticCount: number | undefined;
-  let rowsContent: DrakiChild;
-
-  if (Array.isArray(props.items)) {
-    const arr = props.items as readonly T[];
-    staticCount = arr.length;
-    const explicitBodyViewport = props.viewportSize ?? (cfg && cfg.viewportSize > 0 ? cfg.viewportSize : undefined);
-    let bodyViewport: number;
-    if (explicitBodyViewport !== undefined) {
-      bodyViewport = explicitBodyViewport;
-    } else if (typeof height === "number" && Number.isFinite(height) && height > 0) {
-      bodyViewport = stickyHeader ? Math.max(0, height - headerHeight) : height;
-    } else {
-      bodyViewport = Number.MAX_SAFE_INTEGER / 4;
-    }
-
-    const engine = createVirtualizer({
-      count: arr.length,
-      estimateSize: () => rowHeight,
-      overscan,
-      gap,
-      paddingStart,
-      paddingEnd,
-      initialOffset,
-      enabled: cfg?.enabled ?? true,
-      viewportSize: bodyViewport,
-    });
-    staticTotalSize = engine.getTotalSize();
-
-    const visibleRows: VirtualItem[] = engine.getVirtualItems();
-
-    rowsContent = visibleRows.map((vi) => (
-      <Row
-        style={{ width: "100%", height: vi.size }}
-        data-virtual-row={id}
-        data-virtual-index={vi.index}
-        data-virtual-start={vi.start}
-        data-virtual-size={vi.size}
-      >
-        {renderCells(arr[vi.index]!, vi.index, vi)}
-      </Row>
-    ));
-  } else {
-    rowsContent = (
-      <For each={props.items as ListInput<T>}>
-        {(item, index) => (
-          <Row style={{ width: "100%", height: rowHeight }} data-virtual-row={id}>
-            {renderCells(item, index)}
-          </Row>
-        )}
-      </For>
-    );
-  }
-
   const headerRow = (
     <Row
       style={{ width: "100%", height: headerHeight }}
@@ -616,6 +629,105 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
       ))}
     </Row>
   );
+
+  const explicitBodyViewport =
+    props.viewportSize ?? (cfg && cfg.viewportSize > 0 ? cfg.viewportSize : undefined);
+
+  if (!Array.isArray(props.items)) {
+    const [scrollOffset, onScroll] = props.virtualizer
+      ? [props.virtualizer.scrollOffset, props.virtualizer.scrollOffsetSetter]
+      : useUiState(initialOffset);
+
+    let bodyViewport: number;
+    if (explicitBodyViewport !== undefined) {
+      bodyViewport = explicitBodyViewport;
+    } else if (typeof height === "number" && Number.isFinite(height) && height > 0) {
+      bodyViewport = stickyHeader ? Math.max(0, height - headerHeight) : height;
+    } else {
+      bodyViewport = 0;
+    }
+
+    return (
+      <VirtualTablePrimitive
+        id={id}
+        virtualSpec={{
+          id,
+          estimateSize: rowHeight,
+          overscan,
+          horizontal: false,
+          gap,
+          paddingStart,
+          paddingEnd,
+          lanes: 1,
+          viewportSize: bodyViewport,
+          stickyIndices: cfg?.stickyIndices ? [...cfg.stickyIndices] : [],
+          stickyHeader,
+        }}
+        items={props.items as ListInput<T>}
+        scrollOffset={scrollOffset}
+        onScroll={onScroll}
+        header={headerRow}
+        class={props.class}
+        className={props.className}
+        style={{ width, height, ...props.style }}
+        data-virtual-id={id}
+        data-virtual-kind="table"
+        data-virtual-sticky-header={stickyHeader}
+        data-virtual-estimate-size={rowHeight}
+        data-virtual-overscan={overscan}
+        data-virtual-gap={gap}
+        data-virtual-padding-start={paddingStart}
+        data-virtual-padding-end={paddingEnd}
+        data-virtual-offset={scrollOffset}
+      >
+        <For each={props.items as ListInput<T>}>
+          {(item, index) => (
+            <Row style={{ width: "100%", height: rowHeight }} data-virtual-row={id}>
+              {renderCells(item, index)}
+            </Row>
+          )}
+        </For>
+      </VirtualTablePrimitive>
+    );
+  }
+
+  const arr = props.items as readonly T[];
+  const staticCount = arr.length;
+  let bodyViewport: number;
+  if (explicitBodyViewport !== undefined) {
+    bodyViewport = explicitBodyViewport;
+  } else if (typeof height === "number" && Number.isFinite(height) && height > 0) {
+    bodyViewport = stickyHeader ? Math.max(0, height - headerHeight) : height;
+  } else {
+    bodyViewport = Number.MAX_SAFE_INTEGER / 4;
+  }
+
+  const engine = createVirtualizer({
+    count: arr.length,
+    estimateSize: () => rowHeight,
+    overscan,
+    gap,
+    paddingStart,
+    paddingEnd,
+    initialOffset,
+    enabled: cfg?.enabled ?? true,
+    viewportSize: bodyViewport,
+  });
+  const staticTotalSize = engine.getTotalSize();
+
+  const visibleRows: VirtualItem[] = engine.getVirtualItems();
+
+  const rowsContent: DrakiChild = visibleRows.map((vi) => (
+    <Row
+      style={{ width: "100%", height: vi.size }}
+      data-virtual-row={id}
+      data-virtual-index={vi.index}
+      data-virtual-start={vi.start}
+      data-virtual-size={vi.size}
+    >
+      {renderCells(arr[vi.index]!, vi.index, vi)}
+    </Row>
+  ));
 
   return (
     <Container

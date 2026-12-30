@@ -62,10 +62,26 @@ export interface EmitViewContext {
   unitScope?: string;
   /** Active enclosing `<For>` loop index identifiers for disambiguating GPUI ElementIds. */
   loopIndexVars?: string[];
+  /** Active enclosing `<For>` loop item identifiers. */
+  loopItemVars?: string[];
   loopItemOwned?: boolean;
   loopItemLocalBorrow?: boolean;
+  /** Per-loop-variable ownership map so nested `<For>` loops never shadow outer item borrow modes. */
+  loopItemOwnedVars?: ReadonlyMap<string, boolean>;
+  /** True when emitting inside a GPUI `&mut gpui::App` closure (such as `element_tooltip`) rather than `&mut gpui::Context<App>`. */
+  inAppCx?: boolean;
+  /** Optional capture sink for hoisting dynamic values out of `'static` closures like `element_tooltip`. */
+  tooltipCaptures?: Array<{ name: string; init: string }>;
   /** Whether DevTools debug IDs and live style override hooks are emitted into views. */
   devtools?: boolean;
+}
+
+/** Returns whether loop variable `varName` is owned (by value) vs borrowed (`&T`) in `ctx`. */
+export function isLoopItemOwned(varName: string, ctx: EmitViewContext): boolean {
+  if (ctx.loopItemOwnedVars?.has(varName)) {
+    return ctx.loopItemOwnedVars.get(varName)!;
+  }
+  return Boolean(ctx.loopItemOwned);
 }
 
 export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;

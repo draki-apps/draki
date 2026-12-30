@@ -1,6 +1,15 @@
 import { basename } from "node:path";
 import { parseRustContract } from "./contract/parser.ts";
-import { makeBoolExpr, makeListExpr, makeNumExpr, makeStrExpr, toIrExpr } from "./ops.ts";
+import {
+  makeBoolExpr,
+  makeListExpr,
+  makeNumExpr,
+  makeStrExpr,
+  makeStructExpr,
+  toIrExpr,
+  type StructFieldKind,
+  type StructSchema,
+} from "./ops.ts";
 import { createStateProxy } from "./proxy.ts";
 import { toPascalCase } from "./router/url.ts";
 import {
@@ -14,7 +23,16 @@ import {
 
 export { parseRustContract };
 
-export type ContractExprKind = "bool" | "str" | "num" | "list_str" | "list_num" | "list_bool" | "raw";
+export type ContractExprKind =
+  | "bool"
+  | "str"
+  | "num"
+  | "list_str"
+  | "list_num"
+  | "list_bool"
+  | "raw"
+  | { struct: string }
+  | { listStruct: string };
 
 export interface ContractGetterSpec {
   kind?: ContractExprKind;
@@ -22,6 +40,7 @@ export interface ContractGetterSpec {
 }
 
 export interface ContractModelSpec {
+  structs?: Record<string, Record<string, ContractExprKind>>;
   fields?: Record<string, ContractExprKind>;
   getters?: Record<string, ContractGetterSpec>;
 }
@@ -47,8 +66,10 @@ const safeParam = (n: string) => (TS_RESERVED.has(n) ? `${n}_` : n);
 function toFluentModelType(
   rawTsType: string,
   enumNames: ReadonlySet<string>,
+  structNames: ReadonlySet<string>,
   usedTypes: Set<string>,
   enumName?: string,
+  referencedStructs?: Set<string>,
 ): { tsType: string; kind: ContractExprKind } {
   const resolvedEnum = enumName ?? (enumNames.has(rawTsType) ? rawTsType : undefined);
   if (resolvedEnum) {
@@ -67,6 +88,10 @@ function toFluentModelType(
     usedTypes.add("NumExpr");
     return { tsType: "NumExpr", kind: "num" };
   }
+  if (structNames.has(rawTsType)) {
+    referencedStructs?.add(rawTsType);
+    return { tsType: `${rawTsType}Expr`, kind: { struct: rawTsType } };
+  }
   if (rawTsType === "readonly string[]") {
     usedTypes.add("ListExpr");
     return { tsType: "ListExpr<string>", kind: "list_str" };
@@ -79,10 +104,18 @@ function toFluentModelType(
     usedTypes.add("ListExpr");
     return { tsType: "ListExpr<boolean>", kind: "list_bool" };
   }
-  const enumListMatch = rawTsType.match(/^readonly ([A-Za-z_][A-Za-z0-9_]*)\[\]$/);
-  if (enumListMatch && enumNames.has(enumListMatch[1]!)) {
-    usedTypes.add("ListExpr");
-    return { tsType: `ListExpr<${enumListMatch[1]!}>`, kind: "list_str" };
+  const namedListMatch = rawTsType.match(/^readonly ([A-Za-z_][A-Za-z0-9_]*)\[\]$/);
+  if (namedListMatch) {
+    const innerName = namedListMatch[1]!;
+    if (enumNames.has(innerName)) {
+      usedTypes.add("ListExpr");
+      return { tsType: `ListExpr<${innerName}>`, kind: "list_str" };
+    }
+    if (structNames.has(innerName)) {
+      usedTypes.add("ListExpr");
+      referencedStructs?.add(innerName);
+      return { tsType: `ListExpr<${innerName}Expr>`, kind: { listStruct: innerName } };
+    }
   }
   return { tsType: rawTsType, kind: "raw" };
 }
@@ -132,13 +165,24 @@ function toFluentInputType(
 
 export function generateContractTs(spec: RustContractSpec): string {
   const enumNames = new Set(spec.enums.map((e) => e.name));
+  const structList = spec.structs ?? [];
+  const structByName = new Map(structList.map((s) => [s.name, s]));
+  const structNames = new Set(structByName.keys());
+  const referencedStructs = new Set<string>();
   const usedTypes = new Set<string>();
   const getters = spec.methods.filter((m) => m.kind === "getter");
 
   const fieldDecls: string[] = [];
   const fieldKinds: Array<[string, ContractExprKind]> = [];
   for (const f of spec.fields) {
-    const { tsType, kind } = toFluentModelType(f.tsType, enumNames, usedTypes, f.enumName);
+    const { tsType, kind } = toFluentModelType(
+      f.tsType,
+      enumNames,
+      structNames,
+      usedTypes,
+      f.enumName,
+      referencedStructs,
+    );
     fieldDecls.push(`  readonly ${f.name}: ${tsType};`);
     fieldKinds.push([f.name, kind]);
   }
@@ -149,12 +193,53 @@ export function generateContractTs(spec: RustContractSpec): string {
     const paramsStr = g.params
       .map((p) => `${safeParam(p.name)}: ${toFluentInputType(p.tsType, enumNames, usedTypes, p.enumName)}`)
       .join(", ");
-    const { tsType, kind } = toFluentModelType(g.returnTsType ?? "unknown", enumNames, usedTypes);
+    const { tsType, kind } = toFluentModelType(
+      g.returnTsType ?? "unknown",
+      enumNames,
+      structNames,
+      usedTypes,
+      undefined,
+      referencedStructs,
+    );
     getterDecls.push(`  ${g.name}(${paramsStr}): ${tsType};`);
     getterSpecs.push([
       g.name,
       { ...(kind !== "raw" ? { kind } : {}), ...(g.isListReturn ? { isList: true } : {}) },
     ]);
+  }
+
+  // Transitively compute field declarations & schema metadata for all referenced structs.
+  const structDecls = new Map<string, string[]>();
+  const structSchemas = new Map<string, Array<[string, ContractExprKind]>>();
+  const queue = [...referencedStructs];
+  while (queue.length > 0) {
+    const sName = queue.shift()!;
+    if (structDecls.has(sName)) continue;
+    const sDef = structByName.get(sName);
+    if (!sDef) continue;
+    const decls: string[] = [];
+    const schemaEntries: Array<[string, ContractExprKind]> = [];
+    for (const sf of sDef.fields) {
+      const nestedRefs = new Set<string>();
+      const { tsType, kind } = toFluentModelType(
+        sf.tsType,
+        enumNames,
+        structNames,
+        usedTypes,
+        sf.enumName,
+        nestedRefs,
+      );
+      decls.push(`  readonly ${sf.name}: ${tsType};`);
+      schemaEntries.push([sf.name, kind]);
+      for (const nr of nestedRefs) {
+        if (!referencedStructs.has(nr)) {
+          referencedStructs.add(nr);
+          queue.push(nr);
+        }
+      }
+    }
+    structDecls.set(sName, decls);
+    structSchemas.set(sName, schemaEntries);
   }
 
   const actionEntries: string[] = [];
@@ -239,9 +324,24 @@ export function generateContractTs(spec: RustContractSpec): string {
   }
   if (spec.enums.length > 0) lines.push("");
 
+  const emittedStructs = structList.filter((s) => structDecls.has(s.name));
+  for (const s of emittedStructs) {
+    lines.push(`export interface ${s.name}Expr {`, ...structDecls.get(s.name)!, "}", "");
+  }
+
   lines.push("export interface Model {", ...fieldDecls, ...getterDecls, "}", "");
 
   const proxyBlocks: string[] = [];
+  if (emittedStructs.length > 0) {
+    const structLines = emittedStructs.map((s) => {
+      const entries = structSchemas
+        .get(s.name)!
+        .map(([fn, fk]) => `${fn}: ${JSON.stringify(fk)}`)
+        .join(", ");
+      return `    ${s.name}: { ${entries} },`;
+    });
+    proxyBlocks.push(["  structs: {", ...structLines, "  },"].join("\n"));
+  }
   if (fieldKinds.length > 0) {
     proxyBlocks.push(
       ["  fields: {", ...fieldKinds.map(([name, kind]) => `    ${name}: ${JSON.stringify(kind)},`), "  },"].join("\n"),
@@ -273,7 +373,42 @@ export function generateContractTs(spec: RustContractSpec): string {
   return lines.join("\n");
 }
 
-function wrapContractExpr<T>(expr: IrExpr, kind?: ContractExprKind): T {
+function resolveStructSchemas(
+  rawStructs?: Record<string, Record<string, ContractExprKind>>,
+): ReadonlyMap<string, StructSchema> {
+  const resolved = new Map<string, Record<string, StructFieldKind>>();
+  if (!rawStructs) return resolved;
+  for (const name of Object.keys(rawStructs)) {
+    resolved.set(name, {});
+  }
+  for (const [name, fields] of Object.entries(rawStructs)) {
+    const target = resolved.get(name)!;
+    for (const [fieldName, kind] of Object.entries(fields)) {
+      if (typeof kind === "string") {
+        target[fieldName] = kind;
+      } else if ("struct" in kind) {
+        target[fieldName] = { struct: resolved.get(kind.struct) ?? {} };
+      } else if ("listStruct" in kind) {
+        target[fieldName] = { listStruct: resolved.get(kind.listStruct) ?? {} };
+      }
+    }
+  }
+  return resolved;
+}
+
+function wrapContractExpr<T>(
+  expr: IrExpr,
+  kind?: ContractExprKind,
+  structs?: ReadonlyMap<string, StructSchema>,
+): T {
+  if (kind && typeof kind === "object") {
+    if ("struct" in kind) {
+      return makeStructExpr(expr, structs?.get(kind.struct) ?? {}) as unknown as T;
+    }
+    if ("listStruct" in kind) {
+      return makeListExpr(expr, { struct: structs?.get(kind.listStruct) ?? {} }) as unknown as T;
+    }
+  }
   switch (kind) {
     case "bool":
       return makeBoolExpr(expr) as unknown as T;
@@ -294,8 +429,20 @@ function wrapContractExpr<T>(expr: IrExpr, kind?: ContractExprKind): T {
   }
 }
 
-function wrapContractField(prop: string, kind?: ContractExprKind): unknown {
+function wrapContractField(
+  prop: string,
+  kind?: ContractExprKind,
+  structs?: ReadonlyMap<string, StructSchema>,
+): unknown {
   const binding: StateBinding = { kind: "state", path: [prop], source: "data" };
+  if (kind && typeof kind === "object") {
+    if ("struct" in kind) {
+      return makeStructExpr(binding, structs?.get(kind.struct) ?? {});
+    }
+    if ("listStruct" in kind) {
+      return makeListExpr(binding, { struct: structs?.get(kind.listStruct) ?? {} });
+    }
+  }
   switch (kind) {
     case "bool":
       return makeBoolExpr(binding);
@@ -319,6 +466,7 @@ export function createContractGetter<T = unknown>(
   args: readonly unknown[] = [],
   isList?: boolean,
   kind?: ContractExprKind,
+  structs?: ReadonlyMap<string, StructSchema>,
 ): T {
   return wrapContractExpr<T>(
     {
@@ -328,6 +476,7 @@ export function createContractGetter<T = unknown>(
       ...(isList ? { is_list: true } : {}),
     },
     kind,
+    structs,
   );
 }
 
@@ -336,6 +485,7 @@ export function createContractModelProxy<T extends object>(
 ): T {
   const fields = spec.fields ?? {};
   const getters = spec.getters ?? {};
+  const structs = resolveStructSchemas(spec.structs);
   return new Proxy(Object.create(null), {
     get(_target, prop) {
       if (prop === DRAKI_BINDING_SYMBOL) return { kind: "state", path: [], source: "data" };
@@ -349,9 +499,9 @@ export function createContractModelProxy<T extends object>(
       if (prop === "then" || typeof prop === "symbol") return undefined;
       if (Object.prototype.hasOwnProperty.call(getters, prop)) {
         const g = getters[prop]!;
-        return (...args: unknown[]) => createContractGetter(prop, args, g.isList, g.kind);
+        return (...args: unknown[]) => createContractGetter(prop, args, g.isList, g.kind, structs);
       }
-      return wrapContractField(prop, fields[prop]);
+      return wrapContractField(prop, fields[prop], structs);
     },
     set(_target, prop) {
       throw new StaticEvalError(`Cannot mutate symbolic "model.${String(prop)}" during view evaluation.`);

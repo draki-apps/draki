@@ -1,4 +1,4 @@
-import type { NumInput, StrInput } from "../ops.ts";
+import type { BoolInput, NumInput, StrInput } from "../ops.ts";
 import { extractBinding } from "../proxy.ts";
 import {
   StaticEvalError,
@@ -10,20 +10,20 @@ import {
 } from "../types.ts";
 
 export interface BoolSetter {
-  (value: boolean): LocalActionBinding;
+  (value: BoolInput): LocalActionBinding;
   readonly toggle: LocalActionBinding;
   readonly reset: LocalActionBinding;
 }
 
 export interface NumberSetter {
-  (value: number): LocalActionBinding;
+  (value: NumInput): LocalActionBinding;
   inc(by?: number): LocalActionBinding;
   dec(by?: number): LocalActionBinding;
   readonly reset: LocalActionBinding;
 }
 
 export interface StringSetter {
-  (value: string): LocalActionBinding;
+  (value: StrInput): LocalActionBinding;
   readonly clear: LocalActionBinding;
   readonly reset: LocalActionBinding;
   cycle(options: readonly string[]): LocalActionBinding;
@@ -55,7 +55,11 @@ export function lowerEffectArg(arg: unknown, label: string): EffectArgExpr {
   if (typeof arg === "boolean") return { kind: "boolean", value: arg };
   const binding = extractBinding(arg);
   if (binding?.kind === "state" && binding.path.length === 1) {
-    return { kind: "state", field: binding.path[0]! };
+    return {
+      kind: "state",
+      field: binding.path[0]!,
+      ...(binding.index_var ? { index_var: binding.index_var } : {}),
+    };
   }
   if (binding?.kind === "param") {
     return { kind: "param", name: binding.name };

@@ -280,6 +280,14 @@ pub enum WebNodeKind<M> {
     Svg {
         markup: String,
     },
+    QrCode {
+        payload: String,
+        cell_size: Option<f32>,
+        total_size: Option<f32>,
+    },
+    Lottie {
+        program: Box<crate::lottie::WebLottieProgram>,
+    },
     Canvas {
         width: Option<u32>,
         height: Option<u32>,
@@ -646,6 +654,16 @@ impl<M> WebNode<M> {
             },
             WebNodeKind::Image { src, alt } => WebNodeKind::Image { src, alt },
             WebNodeKind::Svg { markup } => WebNodeKind::Svg { markup },
+            WebNodeKind::QrCode {
+                payload,
+                cell_size,
+                total_size,
+            } => WebNodeKind::QrCode {
+                payload,
+                cell_size,
+                total_size,
+            },
+            WebNodeKind::Lottie { program } => WebNodeKind::Lottie { program },
             WebNodeKind::Canvas { width, height } => WebNodeKind::Canvas { width, height },
             WebNodeKind::Portal { target, children } => WebNodeKind::Portal {
                 target,
@@ -972,13 +990,31 @@ pub fn svg<M>(markup: impl Into<String>) -> WebNode<M> {
 }
 
 pub fn qr_code<M>(data: impl Into<String>) -> WebNode<M> {
+    qr_code_with_size(data, None, None)
+}
+
+pub fn qr_code_with_size<M>(
+    data: impl Into<String>,
+    cell_size: Option<f32>,
+    total_size: Option<f32>,
+) -> WebNode<M> {
     let payload = data.into();
-    WebNode::from_kind(WebNodeKind::Element {
-        tag: "div".to_string(),
-        children: vec![text(format!("QR: {payload}"))],
+    WebNode::from_kind(WebNodeKind::QrCode {
+        payload: payload.clone(),
+        cell_size,
+        total_size,
     })
     .data("widget", "qrcode")
     .data("qr-value", payload)
+    .role("img")
+    .aria("label", "QR code")
+}
+
+pub fn lottie<M>(program: crate::lottie::WebLottieProgram) -> WebNode<M> {
+    WebNode::from_kind(WebNodeKind::Lottie {
+        program: Box::new(program),
+    })
+    .data("widget", "lottie")
     .role("img")
 }
 

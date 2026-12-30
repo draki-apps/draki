@@ -17,8 +17,11 @@ import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
 import { STRING_RETURN_OPS } from "./ops.ts";
 import {
   assertIdent,
+  emitStateValueExpr,
   escapeRustString,
   formatFloat,
+  getLoopVarInfo,
+  isScopedLocalState,
   loopItemExpr,
   statePathExpr,
   type StateSource,
@@ -62,13 +65,19 @@ export function emitTextChildren(
   if (children.length === 1) {
     const only = children[0]!;
     if (only.kind === "text") return escapeRustString(only.value);
-    if (only.kind === "state") return `&${statePathExpr(only.path, ctx, only.source)}`;
-    if (only.kind === "loop_item") {
-      if (only.path.length === 0) {
-        const ident = loopItemExpr(only.var_name, []);
-        return ctx.loopItemOwned || ctx.loopItemLocalBorrow ? `${ident}.clone()` : ident;
+    if (only.kind === "state") {
+      if (isScopedLocalState(only.path, ctx, only.source, only.index_var)) {
+        return emitStateValueExpr(only.path, ctx, only.source, only.index_var);
       }
-      return `&${loopItemExpr(only.var_name, only.path)}`;
+      return `&${statePathExpr(only.path, ctx, only.source)}`;
+    }
+    if (only.kind === "loop_item") {
+      const info = getLoopVarInfo(only.var_name, ctx);
+      const ident = loopItemExpr(only.var_name, only.path);
+      if (info.owned || info.localBorrow) {
+        return `${ident}.clone()`;
+      }
+      return only.path.length === 0 ? ident : `&${ident}`;
     }
     if (only.kind === "loop_index") {
       return `${assertIdent(only.var_name, "loop index")}.to_string()`;
@@ -106,7 +115,7 @@ export function emitTextChildren(
       fmtStr += child.value.replace(/\{/g, "{{").replace(/\}/g, "}}");
     } else if (child.kind === "state") {
       fmtStr += "{}";
-      args.push(statePathExpr(child.path, ctx, child.source));
+      args.push(emitStateValueExpr(child.path, ctx, child.source, child.index_var));
     } else if (child.kind === "loop_item") {
       fmtStr += "{}";
       args.push(loopItemExpr(child.var_name, child.path));
@@ -142,7 +151,15 @@ export function emitBoolExpr(
 ): string {
   if (val.kind === "expr") return emitIrBoolExpr(val.expr, ctx);
   if (val.kind === "state") {
-    return emitIrBoolExpr({ kind: "state", path: val.path, source: val.source }, ctx);
+    return emitIrBoolExpr(
+      {
+        kind: "state",
+        path: val.path,
+        source: val.source,
+        ...(val.index_var ? { index_var: val.index_var } : {}),
+      },
+      ctx,
+    );
   }
   if (val.kind === "loop_item") {
     return emitIrBoolExpr({ kind: "loop_item", var_name: val.var_name, path: val.path }, ctx);
@@ -218,7 +235,12 @@ export function emitStringRefExpr(
 ): string {
   if (!val) return fallback;
   if (val.kind === "string") return escapeRustString(val.value);
-  if (val.kind === "state") return `&${statePathExpr(val.path, ctx, val.source)}`;
+  if (val.kind === "state") {
+    if (isScopedLocalState(val.path, ctx, val.source, val.index_var)) {
+      return emitStateValueExpr(val.path, ctx, val.source, val.index_var);
+    }
+    return `&${statePathExpr(val.path, ctx, val.source)}`;
+  }
   if (val.kind === "loop_item") {
     return val.path.length === 0
       ? loopItemExpr(val.var_name, [])
@@ -230,8 +252,14 @@ export function emitStringRefExpr(
 function emitStateAsStrExpr(
   path: string[],
   source: StateSource | undefined,
+  indexVar: string | undefined,
   ctx: EmitViewContext,
 ): string {
+  const scopedDecl = isScopedLocalState(path, ctx, source, indexVar);
+  if (scopedDecl && indexVar) {
+    const readExpr = emitStateValueExpr(path, ctx, source, indexVar);
+    return scopedDecl.kind === "string" ? readExpr : `AsRef::<str>::as_ref(&${readExpr})`;
+  }
   const code = statePathExpr(path, ctx, source);
   const decl =
     source !== "data" && path.length === 1 && ctx.autoMessages
@@ -250,7 +278,8 @@ function emitLoopItemAsStrExpr(
   ctx: EmitViewContext,
   allowTempBorrow: boolean,
 ): string {
-  if (!allowTempBorrow && (ctx.loopItemOwned || ctx.loopItemLocalBorrow)) {
+  const info = getLoopVarInfo(varName, ctx);
+  if (!allowTempBorrow && (info.owned || info.localBorrow)) {
     throw new StaticEvalError(
       `Cannot borrow owned or locally hoisted loop item "${varName}" as &str in an Iced widget with 'a lifetime.`,
     );
@@ -267,7 +296,7 @@ function emitIrExprAsStrExpr(
     case "literal_string":
       return escapeRustString(expr.value);
     case "state":
-      return emitStateAsStrExpr(expr.path, expr.source, ctx);
+      return emitStateAsStrExpr(expr.path, expr.source, expr.index_var, ctx);
     case "loop_item":
       return emitLoopItemAsStrExpr(expr.var_name, expr.path, ctx, allowTempBorrow);
     case "param":
@@ -295,7 +324,7 @@ export function emitAsStrExpr(
 ): string {
   if (!val) return fallback;
   if (val.kind === "string") return escapeRustString(val.value);
-  if (val.kind === "state") return emitStateAsStrExpr(val.path, val.source, ctx);
+  if (val.kind === "state") return emitStateAsStrExpr(val.path, val.source, val.index_var, ctx);
   if (val.kind === "loop_item") {
     return emitLoopItemAsStrExpr(val.var_name, val.path, ctx, allowTempBorrow);
   }
@@ -317,7 +346,9 @@ export function emitAsStrExpr(
 function isBorrowedScalarExpr(expr: IrExpr, ctx: EmitViewContext): boolean {
   return (
     (expr.kind === "op_var" && (!expr.path || expr.path.length === 0)) ||
-    (expr.kind === "loop_item" && !ctx.loopItemOwned && expr.path.length === 0)
+    (expr.kind === "loop_item" &&
+      !getLoopVarInfo(expr.var_name, ctx).owned &&
+      expr.path.length === 0)
   );
 }
 
@@ -328,10 +359,17 @@ export function emitFloatValueExpr(
 ): string {
   if (!val) return fallback;
   if (val.kind === "number") return formatFloat(val.value);
-  if (val.kind === "state") return `(${statePathExpr(val.path, ctx, val.source)}) as f32`;
+  if (val.kind === "state") {
+    return `(${emitStateValueExpr(val.path, ctx, val.source, val.index_var)}) as f32`;
+  }
+  if (val.kind === "loop_index") {
+    return `(${assertIdent(val.var_name, "loop index")}) as f32`;
+  }
   if (val.kind === "loop_item") {
     const code = loopItemExpr(val.var_name, val.path);
-    return !ctx.loopItemOwned && val.path.length === 0 ? `(*${code}) as f32` : `(${code}) as f32`;
+    return !getLoopVarInfo(val.var_name, ctx).owned && val.path.length === 0
+      ? `(*${code}) as f32`
+      : `(${code}) as f32`;
   }
   if (val.kind === "expr") {
     const code = emitIrExpr(val.expr, ctx);

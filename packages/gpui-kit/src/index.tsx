@@ -27,10 +27,14 @@ export {
   KitBreadcrumbItem,
   KitBreadcrumbSeparator,
   KitSidebarItem,
+  KitTabContent,
   KitTabTrigger,
   KitTabs,
+  KitTabsList,
   type KitSidebarItemProps,
+  type KitTabContentProps,
   type KitTabTriggerProps,
+  type KitTabsListProps,
   type KitTabsProps,
 } from "./navigation.tsx";
 export {

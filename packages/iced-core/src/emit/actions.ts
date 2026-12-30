@@ -3,14 +3,22 @@ import {
   toPascalCase,
   type IrExpr,
   type IrValue,
+  type LocalStateDecl,
+  type LocalStateOp,
   type PrimitiveTag,
 } from "@draki/core";
+import { collectLocalActionRuntimeSpec } from "../state/collector.ts";
 import type { EmitViewContext } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
-import { COPY_RETURN_OPS } from "./ops.ts";
+import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
+import { COPY_RETURN_OPS, STRING_RETURN_OPS } from "./ops.ts";
 import {
   assertIdent,
+  emitStateValueExpr,
   escapeRustString,
+  formatFloat,
+  getLoopVarInfo,
+  isScopedLocalState,
+  lookupLocalStateDecl,
   loopItemExpr,
   statePathExpr,
 } from "./primitives.ts";
@@ -70,6 +78,15 @@ function emitContractActionArg(
     return `params.${assertIdent(arg.name, "route param")}.to_string()`;
   }
   if (arg.kind === "state") {
+    const scopedDecl = isScopedLocalState(arg.path, ctx, arg.source, arg.index_var);
+    if (scopedDecl && arg.index_var) {
+      const readExpr = emitStateValueExpr(arg.path, ctx, arg.source, arg.index_var);
+      if (scopedDecl.kind === "bool" || scopedDecl.kind === "int" || scopedDecl.kind === "float") {
+        return readExpr;
+      }
+      if (scopedDecl.kind === "string") return `${readExpr}.to_string()`;
+      return `${readExpr}.to_vec()`;
+    }
     const code = statePathExpr(arg.path, ctx, arg.source);
     if (arg.source !== "data" && arg.path.length === 1 && ctx.autoMessages) {
       const decl = ctx.autoMessages.decls.find((d) => d.id === arg.path[0]);
@@ -112,6 +129,94 @@ function emitLocalContractAction(
   return ctx.dataMsgWrap ? ctx.dataMsgWrap(inner) : inner;
 }
 
+function emitSetExprValueArg(
+  op: Extract<LocalStateOp, { op: "set_expr" }>,
+  decl: LocalStateDecl,
+  ctx: EmitViewContext,
+): string {
+  const expr = op.expr;
+  if (decl.kind === "bool") {
+    return emitIrBoolExpr(expr, ctx);
+  }
+  if (decl.kind === "int") {
+    if (expr.kind === "literal_number") return `${Math.round(expr.value)}_i32`;
+    if (expr.kind === "state") {
+      const srcDecl = lookupLocalStateDecl(expr.path, ctx, expr.source);
+      const code = emitIrExpr(expr, ctx);
+      return srcDecl?.kind === "int" ? code : `(${code}) as i32`;
+    }
+    if (expr.kind === "loop_item") {
+      const code = loopItemExpr(expr.var_name, expr.path);
+      return !getLoopVarInfo(expr.var_name, ctx).owned && expr.path.length === 0
+        ? `(*${code}) as i32`
+        : `(${code}) as i32`;
+    }
+    const code = emitIrExpr(expr, ctx);
+    return expr.kind === "op_var" && (!expr.path || expr.path.length === 0)
+      ? `(*${code}) as i32`
+      : `(${code}) as i32`;
+  }
+  if (decl.kind === "float") {
+    if (expr.kind === "literal_number") return formatFloat(expr.value);
+    if (expr.kind === "state") {
+      const srcDecl = lookupLocalStateDecl(expr.path, ctx, expr.source);
+      const code = emitIrExpr(expr, ctx);
+      return srcDecl?.kind === "float" ? code : `(${code}) as f32`;
+    }
+    if (expr.kind === "loop_item") {
+      const code = loopItemExpr(expr.var_name, expr.path);
+      return !getLoopVarInfo(expr.var_name, ctx).owned && expr.path.length === 0
+        ? `(*${code}) as f32`
+        : `(${code}) as f32`;
+    }
+    const code = emitIrExpr(expr, ctx);
+    return expr.kind === "op_var" && (!expr.path || expr.path.length === 0)
+      ? `(*${code}) as f32`
+      : `(${code}) as f32`;
+  }
+  if (decl.kind === "string") {
+    if (expr.kind === "literal_string") return `${escapeRustString(expr.value)}.to_string()`;
+    if (expr.kind === "param") {
+      return `params.${assertIdent(expr.name, "route param")}.to_string()`;
+    }
+    if (
+      expr.kind === "route_pathname" ||
+      expr.kind === "route_hash" ||
+      expr.kind === "route_query" ||
+      expr.kind === "route_error_message" ||
+      expr.kind === "theme_name"
+    ) {
+      return `${emitIrExpr(expr, ctx)}.to_string()`;
+    }
+    if (expr.kind === "state") {
+      const scopedDecl = isScopedLocalState(expr.path, ctx, expr.source, expr.index_var);
+      if (scopedDecl && expr.index_var) {
+        return `${emitStateValueExpr(expr.path, ctx, expr.source, expr.index_var)}.to_string()`;
+      }
+      const srcDecl = lookupLocalStateDecl(expr.path, ctx, expr.source);
+      if (srcDecl?.kind === "text_editor" && ctx.autoMessages) {
+        const cacheField = ctx.autoMessages.markTextEditorCached(srcDecl.id);
+        return `${ctx.uiReceiver ?? "state"}.${cacheField}.clone()`;
+      }
+      const code = statePathExpr(expr.path, ctx, expr.source);
+      if (srcDecl?.kind === "string") return `${code}.clone()`;
+      return `AsRef::<str>::as_ref(&${code}).to_string()`;
+    }
+    if (expr.kind === "loop_item") {
+      return `AsRef::<str>::as_ref(&${loopItemExpr(expr.var_name, expr.path)}).to_string()`;
+    }
+    if (expr.kind === "op_call" && STRING_RETURN_OPS.has(expr.op)) {
+      const code = emitIrExpr(expr, ctx);
+      return ctx.hoistPool?.isHoistedIdent(code) ? `${code}.clone()` : code;
+    }
+    const code = emitIrExpr(expr, ctx);
+    return `AsRef::<str>::as_ref(&${code}).to_string()`;
+  }
+  throw new StaticEvalError(
+    `Dynamic setter on state field "${decl.id}" (${decl.kind}) is not supported.`,
+  );
+}
+
 function emitLocalUiAction(
   val: Extract<IrValue, { kind: "local_action" }>,
   tag: PrimitiveTag,
@@ -126,11 +231,36 @@ function emitLocalUiAction(
   const enumPath = resolveMsgEnumPath("ui", tag, propName, ctx);
   const only = val.ops.length === 1 ? val.ops[0]! : undefined;
   let variantExpr: string;
-  if (only && only.op === "remove_at" && only.index_var !== undefined) {
+  if (
+    only &&
+    only.op === "remove_at" &&
+    only.index_var !== undefined &&
+    only.scope_index_var === undefined
+  ) {
     const variant = ctx.autoMessages.registerIndexedRemove(only.field);
     variantExpr = `${variant}(${assertIdent(only.index_var, "loop index")})`;
+  } else if (only && only.op === "set_expr") {
+    const decl = ctx.autoMessages.getDecl(only.field);
+    const isScoped =
+      only.index_var !== undefined &&
+      "scoped_by_index" in decl &&
+      decl.scoped_by_index === true;
+    const variant = ctx.autoMessages.registerSetter(only.field, undefined, isScoped);
+    const valArg = emitSetExprValueArg(only, decl, ctx);
+    variantExpr = isScoped
+      ? `${variant}(${assertIdent(only.index_var!, "loop index")}, ${valArg})`
+      : `${variant}(${valArg})`;
   } else {
-    variantExpr = ctx.autoMessages.registerAction(val.ops);
+    const spec = collectLocalActionRuntimeSpec(val.ops);
+    const variant = ctx.autoMessages.registerAction(val.ops);
+    const runtimeArgs: string[] = [
+      ...spec.indexVars.map((iv) => assertIdent(iv, "loop index")),
+      ...spec.setExprOps.map((setOp) =>
+        emitSetExprValueArg(setOp, ctx.autoMessages!.getDecl(setOp.field), ctx),
+      ),
+    ];
+    variantExpr =
+      runtimeArgs.length > 0 ? `${variant}(${runtimeArgs.join(", ")})` : variant;
   }
   const inner = `${enumPath}::${variantExpr}`;
   return ctx.uiMsgWrap ? ctx.uiMsgWrap(inner) : inner;
@@ -202,25 +332,29 @@ export function emitUnitMessageExpr(
     if (val.actions.length === 0) {
       throw new StaticEvalError(`<${tag} ${propName}> combined action cannot be empty.`);
     }
-    const innerMsgs = val.actions.map((act) =>
-      act.kind === "contract_action"
-        ? emitLocalContractAction(act, tag, propName, ctx)
-        : emitLocalUiAction(act, tag, propName, ctx),
-    );
-    if (innerMsgs.length === 1) {
-      return wrapOuterLocalMessage(innerMsgs[0]!, tag, propName, ctx);
+    if (val.actions.length === 1) {
+      return emitUnitMessageExpr(val.actions[0]!, tag, propName, ctx);
     }
-    if (!ctx.batchMsgCtor) {
-      throw new StaticEvalError(
-        `<${tag} ${propName}> combines multiple actions across contract/UI state without a Batch message enum.`,
+    const allLocalOrContract = val.actions.every(
+      (act) => act.kind === "contract_action" || act.kind === "local_action",
+    );
+    if (allLocalOrContract && ctx.batchMsgCtor) {
+      const innerMsgs = val.actions.map((act) =>
+        act.kind === "contract_action"
+          ? emitLocalContractAction(act, tag, propName, ctx)
+          : emitLocalUiAction(act as Extract<IrValue, { kind: "local_action" }>, tag, propName, ctx),
+      );
+      return wrapOuterLocalMessage(
+        `${ctx.batchMsgCtor}(vec![${innerMsgs.join(", ")}])`,
+        tag,
+        propName,
+        ctx,
       );
     }
-    return wrapOuterLocalMessage(
-      `${ctx.batchMsgCtor}(vec![${innerMsgs.join(", ")}])`,
-      tag,
-      propName,
-      ctx,
-    );
+    const outerMsgs = val.actions.map((act) => emitUnitMessageExpr(act, tag, propName, ctx));
+    return ctx.mode.kind === "routed_page"
+      ? `RouteEvent::Batch(vec![${outerMsgs.join(", ")}])`
+      : `AppMessage::Batch(vec![${outerMsgs.join(", ")}])`;
   }
   throw new StaticEvalError(
     `<${tag} ${propName}> expected contract action, useUiState() action, router/route action (useRoute()), or theme action binding.`,
@@ -283,20 +417,24 @@ export function emitDirectAppMessageExpr(
     if (val.actions.length === 0) {
       throw new StaticEvalError(`<${tag} ${propName}> combined action cannot be empty.`);
     }
-    const innerMsgs = val.actions.map((act) =>
-      act.kind === "contract_action"
-        ? emitLocalContractAction(act, tag, propName, ctx)
-        : emitLocalUiAction(act, tag, propName, ctx),
+    if (val.actions.length === 1) {
+      return emitDirectAppMessageExpr(val.actions[0]!, tag, propName, ctx, appMsgVariant);
+    }
+    const allLocalOrContract = val.actions.every(
+      (act) => act.kind === "contract_action" || act.kind === "local_action",
     );
-    if (innerMsgs.length === 1) {
-      return wrapApp(innerMsgs[0]!);
-    }
-    if (!ctx.batchMsgCtor) {
-      throw new StaticEvalError(
-        `<${tag} ${propName}> combines multiple actions across contract/UI state without a Batch message enum.`,
+    if (allLocalOrContract && ctx.batchMsgCtor) {
+      const innerMsgs = val.actions.map((act) =>
+        act.kind === "contract_action"
+          ? emitLocalContractAction(act, tag, propName, ctx)
+          : emitLocalUiAction(act as Extract<IrValue, { kind: "local_action" }>, tag, propName, ctx),
       );
+      return wrapApp(`${ctx.batchMsgCtor}(vec![${innerMsgs.join(", ")}])`);
     }
-    return wrapApp(`${ctx.batchMsgCtor}(vec![${innerMsgs.join(", ")}])`);
+    const appMsgs = val.actions.map((act) =>
+      emitDirectAppMessageExpr(act, tag, propName, ctx, appMsgVariant),
+    );
+    return `AppMessage::Batch(vec![${appMsgs.join(", ")}])`;
   }
   throw new StaticEvalError(
     `<${tag} ${propName}> expected contract action, useUiState() action, router/route action (useRoute()), or theme action binding.`,
@@ -309,6 +447,7 @@ export function emitPayloadMessageClosure(
   propName: string,
   ctx: EmitViewContext,
   argExpr = "v",
+  paramName = "v",
 ): string {
   if (
     val.kind === "router_action" ||
@@ -319,12 +458,21 @@ export function emitPayloadMessageClosure(
     (val.kind === "contract_action" &&
       ((val.args && val.args.length > 0) || !val.acceptsPayload))
   ) {
-    return `|_| ${emitUnitMessageExpr(val, tag, propName, ctx)}`;
+    const unitMsg = emitUnitMessageExpr(val, tag, propName, ctx);
+    if (
+      val.kind === "router_action" ||
+      val.kind === "theme_action" ||
+      val.kind === "route_action"
+    ) {
+      return `|_| ${unitMsg}`;
+    }
+    return `{ let __draki_msg = ${unitMsg}; move |_| __draki_msg.clone() }`;
   }
 
   let variant: string;
   let enumPath: string;
   let wrap: ((inner: string) => string) | undefined;
+  let scopedIndexIdent: string | undefined;
 
   if (val.kind === "local_setter") {
     if (!ctx.autoMessages) {
@@ -332,7 +480,11 @@ export function emitPayloadMessageClosure(
         `<${tag} ${propName}> uses useUiState() setter outside an auto-state module.`,
       );
     }
-    variant = ctx.autoMessages.registerSetter(val.field, val.formatTemplate);
+    const isScoped = val.index_var !== undefined;
+    variant = ctx.autoMessages.registerSetter(val.field, val.formatTemplate, isScoped);
+    if (isScoped) {
+      scopedIndexIdent = assertIdent(val.index_var!, "loop index");
+    }
     enumPath = resolveMsgEnumPath("ui", tag, propName, ctx);
     wrap = ctx.uiMsgWrap;
   } else if (val.kind === "local_widget_action") {
@@ -359,7 +511,10 @@ export function emitPayloadMessageClosure(
     );
   }
 
-  const raw = `${enumPath}::${variant}(${argExpr})`;
+  const payloadArgs = scopedIndexIdent ? `${scopedIndexIdent}, ${argExpr}` : argExpr;
+  const raw = `${enumPath}::${variant}(${payloadArgs})`;
   const inner = wrap ? wrap(raw) : raw;
-  return `|v| ${wrapOuterLocalMessage(inner, tag, propName, ctx)}`;
+  const outer = wrapOuterLocalMessage(inner, tag, propName, ctx);
+  const movePrefix = scopedIndexIdent || paramName !== "v" ? "move " : "";
+  return `${movePrefix}|${paramName}| ${outer}`;
 }

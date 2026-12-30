@@ -1,4 +1,7 @@
-//! Headless TanStack-style virtualizer engine and Draki runtime plugin.
+//! Headless TanStack-style virtualizer engine, windowed layout helpers, and Draki runtime plugin.
+//!
+//! Enable the optional `iced`, `gpui`, or `web` feature to access thin native rendering adapters
+//! backed by the same deterministic pure-Rust [`Virtualizer`] and [`compute_virtual_window`].
 
 mod commands;
 mod error;
@@ -6,6 +9,16 @@ mod options;
 mod plugin;
 mod range;
 mod virtualizer;
+pub mod window;
+
+#[cfg(feature = "iced")]
+pub mod iced;
+
+#[cfg(feature = "gpui")]
+pub mod gpui;
+
+#[cfg(feature = "web")]
+pub mod web;
 
 pub use error::VirtualError;
 pub use options::{
@@ -18,3 +31,7 @@ pub use plugin::{
 };
 pub use range::{DefaultRangeExtractor, RangeExtractor, StickyRangeExtractor, VirtualRange};
 pub use virtualizer::Virtualizer;
+pub use window::{
+    DEFAULT_ESTIMATE_SIZE, DEFAULT_VIEWPORT_SIZE, VirtualLaneSlice, VirtualWindowConfig,
+    VirtualWindowSlice, compute_virtual_window,
+};

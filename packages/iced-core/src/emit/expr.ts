@@ -15,8 +15,12 @@ import {
 } from "./ops.ts";
 import {
   assertIdent,
+  emitStateValueExpr,
   escapeRustString,
   formatFloat,
+  getLoopVarInfo,
+  isScopedLocalState,
+  lookupLocalStateDecl,
   loopItemExpr,
   statePathExpr,
   type StateSource,
@@ -29,8 +33,7 @@ function lookupStateDecl(
   ctx: EmitViewContext,
   source?: StateSource,
 ): LocalStateDecl | undefined {
-  if (source === "data" || path.length !== 1 || !ctx.autoMessages) return undefined;
-  return ctx.autoMessages.decls.find((d) => d.id === path[0]);
+  return lookupLocalStateDecl(path, ctx, source);
 }
 
 function emitRouteExpr(
@@ -99,7 +102,7 @@ function emitRouteExpr(
 export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
   switch (expr.kind) {
     case "state":
-      return statePathExpr(expr.path, ctx, expr.source);
+      return emitStateValueExpr(expr.path, ctx, expr.source, expr.index_var);
     case "loop_item":
       return loopItemExpr(expr.var_name, expr.path);
     case "loop_index":
@@ -152,6 +155,9 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
 
 function emitCallArg(arg: IrExpr, ctx: EmitViewContext): string {
   if (arg.kind === "state") {
+    if (isScopedLocalState(arg.path, ctx, arg.source, arg.index_var)) {
+      return emitStateValueExpr(arg.path, ctx, arg.source, arg.index_var);
+    }
     const code = statePathExpr(arg.path, ctx, arg.source);
     const decl = lookupStateDecl(arg.path, ctx, arg.source);
     if (decl?.kind === "text_editor") {
@@ -166,7 +172,7 @@ function emitCallArg(arg: IrExpr, ctx: EmitViewContext): string {
   }
   if (arg.kind === "loop_item") {
     const code = loopItemExpr(arg.var_name, arg.path);
-    return ctx.loopItemOwned || arg.path.length > 0 ? `&${code}` : code;
+    return getLoopVarInfo(arg.var_name, ctx).owned || arg.path.length > 0 ? `&${code}` : code;
   }
   if (arg.kind === "op_var") return emitOpVarExpr(arg, true);
   return emitIrExpr(arg, ctx);
@@ -181,7 +187,7 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
     case "literal_number":
       return String(expr.value !== 0);
     case "state": {
-      const code = statePathExpr(expr.path, ctx, expr.source);
+      const code = emitStateValueExpr(expr.path, ctx, expr.source, expr.index_var);
       const decl = lookupStateDecl(expr.path, ctx, expr.source);
       if (decl?.kind === "string" || decl?.kind === "string_list") {
         return `!${code}.is_empty()`;
@@ -202,7 +208,9 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
     }
     case "loop_item": {
       const code = loopItemExpr(expr.var_name, expr.path);
-      return !ctx.loopItemOwned && expr.path.length === 0 ? `*${code}` : code;
+      return !getLoopVarInfo(expr.var_name, ctx).owned && expr.path.length === 0
+        ? `*${code}`
+        : code;
     }
     default:
       return emitIrExpr(expr, ctx);

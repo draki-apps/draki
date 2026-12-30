@@ -35,8 +35,35 @@
       "gpui",
       "web"
     ],
+    "compilerPlugin": "./src/index.ts",
     "crates": {
       "draki-plugin-virtual": "0.1"
+    },
+    "engineCrates": {
+      "iced": {
+        "draki-plugin-virtual": {
+          "version": "0.1",
+          "features": [
+            "iced"
+          ]
+        }
+      },
+      "gpui": {
+        "draki-plugin-virtual": {
+          "version": "0.1",
+          "features": [
+            "gpui"
+          ]
+        }
+      },
+      "web": {
+        "draki-plugin-virtual": {
+          "version": "0.1",
+          "features": [
+            "web"
+          ]
+        }
+      }
     }
   },
   "dependencies": {

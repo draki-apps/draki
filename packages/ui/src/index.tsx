@@ -33,6 +33,8 @@ export {
   UiSwitch,
 } from "./form.tsx";
 export {
+  Accordion,
+  AccordionItem,
   Breadcrumb,
   BreadcrumbItem,
   BreadcrumbSeparator,
@@ -41,8 +43,10 @@ export {
   SidebarHeader,
   SidebarItem,
   SidebarSection,
+  TabContent,
   TabTrigger,
   Tabs,
+  TabsList,
 } from "./navigation.tsx";
 export {
   AreaChart,

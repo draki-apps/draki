@@ -77,6 +77,28 @@ function emitJsonNumberLiteralExpr(value: number): string {
   return `${s.includes(".") || s.includes("e") || s.includes("E") ? s : `${s}.0`}_f64`;
 }
 
+function emitStateScalarAccess(
+  field: string,
+  decl: LocalStateDecl,
+  indexVar: string | undefined,
+  cb: OpEmitCallbacks,
+): string {
+  const isScoped =
+    indexVar !== undefined && "scoped_by_index" in decl && decl.scoped_by_index === true;
+  if (!isScoped) return `self.${field}`;
+  const idxParam = cb.resolveIndexParam(indexVar);
+  switch (decl.kind) {
+    case "bool":
+      return `self.${field}.get(&${idxParam}).copied().unwrap_or(${decl.initial})`;
+    case "int":
+      return `self.${field}.get(&${idxParam}).copied().unwrap_or(${Math.round(decl.initial)}_i32)`;
+    case "float":
+      return `self.${field}.get(&${idxParam}).copied().unwrap_or(${formatFloat(decl.initial)})`;
+    default:
+      return `self.${field}`;
+  }
+}
+
 function emitI18nJsonValueExpr(
   arg: EffectArgExpr,
   hint: I18nArgHint | undefined,
@@ -94,8 +116,12 @@ function emitI18nJsonValueExpr(
     }
     if (arg.kind === "state") {
       const field = assertIdent(arg.field, "state field");
-      if (cb.getDecl(field).kind === "bool") {
-        return { expr: `self.${field}`, nativeTypeMatchesHint: true };
+      const decl = cb.getDecl(field);
+      if (decl.kind === "bool") {
+        return {
+          expr: emitStateScalarAccess(field, decl, arg.index_var, cb),
+          nativeTypeMatchesHint: true,
+        };
       }
     }
     return {
@@ -111,11 +137,15 @@ function emitI18nJsonValueExpr(
       const field = assertIdent(arg.field, "state field");
       const decl = cb.getDecl(field);
       if (decl.kind === "int") {
-        return { expr: `self.${field}`, nativeTypeMatchesHint: true };
+        return {
+          expr: emitStateScalarAccess(field, decl, arg.index_var, cb),
+          nativeTypeMatchesHint: true,
+        };
       }
       if (decl.kind === "float") {
+        const acc = emitStateScalarAccess(field, decl, arg.index_var, cb);
         return {
-          expr: `if self.${field}.is_finite() { self.${field}.to_string() } else { super::__draki_json_string(&self.${field}.to_string()) }`,
+          expr: `if ${acc}.is_finite() { ${acc}.to_string() } else { super::__draki_json_string(&${acc}.to_string()) }`,
           nativeTypeMatchesHint: true,
         };
       }
@@ -135,11 +165,15 @@ function emitI18nJsonValueExpr(
     const field = assertIdent(arg.field, "state field");
     const decl = cb.getDecl(field);
     if (decl.kind === "bool" || decl.kind === "int") {
-      return { expr: `self.${field}`, nativeTypeMatchesHint: true };
+      return {
+        expr: emitStateScalarAccess(field, decl, arg.index_var, cb),
+        nativeTypeMatchesHint: true,
+      };
     }
     if (decl.kind === "float") {
+      const acc = emitStateScalarAccess(field, decl, arg.index_var, cb);
       return {
-        expr: `if self.${field}.is_finite() { self.${field}.to_string() } else { super::__draki_json_string(&self.${field}.to_string()) }`,
+        expr: `if ${acc}.is_finite() { ${acc}.to_string() } else { super::__draki_json_string(&${acc}.to_string()) }`,
         nativeTypeMatchesHint: true,
       };
     }
@@ -277,8 +311,26 @@ export interface OpEmitCallbacks {
   ensureClipboardReadVariant(targetField: string): string;
   ensurePluginResultVariant(targetField: string): string;
   ensurePluginDispatchVariant(): string;
+  resolveIndexParam(indexVar: string): string;
+  nextSetExprParam(): string;
   messageType: string;
   markAsync(): void;
+}
+
+function emitEntryOrInitString(field: string, idx: string, initial: string): string {
+  return initial.length === 0
+    ? `self.${field}.entry(${idx}).or_default()`
+    : `self.${field}.entry(${idx}).or_insert_with(|| ${escapeRustString(initial)}.to_string())`;
+}
+
+function emitEntryOrInitList(field: string, idx: string, initial: readonly string[]): string {
+  if (initial.length === 0) return `self.${field}.entry(${idx}).or_default()`;
+  const items = initial.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
+  return `self.${field}.entry(${idx}).or_insert_with(|| vec![${items}])`;
+}
+
+function isDeclScoped(decl: LocalStateDecl, indexVar: string | undefined): boolean {
+  return indexVar !== undefined && "scoped_by_index" in decl && decl.scoped_by_index === true;
 }
 
 export function emitSingleLocalOp(
@@ -288,41 +340,104 @@ export function emitSingleLocalOp(
   switch (op.op) {
     case "set_bool": {
       const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
+      if (isDeclScoped(decl, op.index_var)) {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        return { bodyLines: [`self.${field}.insert(${idx}, ${op.value});`] };
+      }
       return { bodyLines: [`self.${field} = ${op.value};`] };
     }
     case "toggle": {
       const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
+      if (isDeclScoped(decl, op.index_var) && decl.kind === "bool") {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        return {
+          bodyLines: [
+            "{",
+            `    let __entry = self.${field}.entry(${idx}).or_insert(${decl.initial});`,
+            "    *__entry = !*__entry;",
+            "}",
+          ],
+        };
+      }
       return { bodyLines: [`self.${field} = !self.${field};`] };
     }
     case "set_number": {
       const field = assertIdent(op.field, "state field");
       const decl = cb.getDecl(field);
       const lit = decl.kind === "float" ? formatFloat(op.value) : `${Math.round(op.value)}`;
+      if (isDeclScoped(decl, op.index_var)) {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        return { bodyLines: [`self.${field}.insert(${idx}, ${lit});`] };
+      }
       return { bodyLines: [`self.${field} = ${lit};`] };
     }
     case "inc": {
       const field = assertIdent(op.field, "state field");
       const decl = cb.getDecl(field);
       const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
+      if (isDeclScoped(decl, op.index_var) && (decl.kind === "int" || decl.kind === "float")) {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        const initLit =
+          decl.kind === "float" ? formatFloat(decl.initial) : `${Math.round(decl.initial)}`;
+        return {
+          bodyLines: [`*self.${field}.entry(${idx}).or_insert(${initLit}) += ${lit};`],
+        };
+      }
       return { bodyLines: [`self.${field} += ${lit};`] };
     }
     case "dec": {
       const field = assertIdent(op.field, "state field");
       const decl = cb.getDecl(field);
       const lit = decl.kind === "float" ? formatFloat(op.by) : `${Math.round(op.by)}`;
+      if (isDeclScoped(decl, op.index_var) && (decl.kind === "int" || decl.kind === "float")) {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        const initLit =
+          decl.kind === "float" ? formatFloat(decl.initial) : `${Math.round(decl.initial)}`;
+        return {
+          bodyLines: [`*self.${field}.entry(${idx}).or_insert(${initLit}) -= ${lit};`],
+        };
+      }
       return { bodyLines: [`self.${field} -= ${lit};`] };
     }
     case "set_string": {
       const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
+      if (isDeclScoped(decl, op.index_var)) {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        return {
+          bodyLines: [`self.${field}.insert(${idx}, ${escapeRustString(op.value)}.to_string());`],
+        };
+      }
       return { bodyLines: [`self.${field} = ${escapeRustString(op.value)}.to_string();`] };
     }
     case "clear_string": {
       const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
+      if (isDeclScoped(decl, op.index_var)) {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        return { bodyLines: [`self.${field}.insert(${idx}, String::new());`] };
+      }
       return { bodyLines: [`self.${field}.clear();`] };
     }
     case "cycle_string": {
       const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
       const list = op.options.map(escapeRustString).join(", ");
+      if (isDeclScoped(decl, op.index_var) && decl.kind === "string") {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        return {
+          bodyLines: [
+            "{",
+            `    let options: &[&str] = &[${list}];`,
+            `    let __entry = ${emitEntryOrInitString(field, idx, decl.initial)};`,
+            "    let next_idx = options.iter().position(|&s| s == __entry.as_str()).map_or(0, |i| (i + 1) % options.len());",
+            "    *__entry = options[next_idx].to_string();",
+            "}",
+          ],
+        };
+      }
       return {
         bodyLines: [
           `let options: &[&str] = &[${list}];`,
@@ -333,6 +448,15 @@ export function emitSingleLocalOp(
     }
     case "push_literal": {
       const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
+      if (isDeclScoped(decl, op.index_var) && decl.kind === "string_list") {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        return {
+          bodyLines: [
+            `${emitEntryOrInitList(field, idx, decl.initial)}.push(${escapeRustString(op.value)}.to_string());`,
+          ],
+        };
+      }
       return {
         bodyLines: [`self.${field}.push(${escapeRustString(op.value)}.to_string());`],
       };
@@ -340,40 +464,112 @@ export function emitSingleLocalOp(
     case "push_from": {
       const field = assertIdent(op.field, "state field");
       const sourceField = assertIdent(op.source_field, "state field");
-      const lines: string[] = [];
-      if (op.trim) {
-        lines.push(`let trimmed = self.${sourceField}.trim();`);
-        if (op.skip_empty) {
-          lines.push("if !trimmed.is_empty() {");
-          lines.push(`    self.${field}.push(trimmed.to_string());`);
-          lines.push("}");
+      const destDecl = cb.getDecl(field);
+      const srcDecl = cb.getDecl(sourceField);
+      const destScoped = isDeclScoped(destDecl, op.index_var) && destDecl.kind === "string_list";
+      const srcScoped = isDeclScoped(srcDecl, op.source_index_var) && srcDecl.kind === "string";
+
+      if (!destScoped && !srcScoped) {
+        const lines: string[] = [];
+        if (op.trim) {
+          lines.push(`let trimmed = self.${sourceField}.trim();`);
+          if (op.skip_empty) {
+            lines.push("if !trimmed.is_empty() {");
+            lines.push(`    self.${field}.push(trimmed.to_string());`);
+            lines.push("}");
+          } else {
+            lines.push(`self.${field}.push(trimmed.to_string());`);
+          }
         } else {
-          lines.push(`self.${field}.push(trimmed.to_string());`);
+          lines.push(`self.${field}.push(self.${sourceField}.clone());`);
+        }
+        return { bodyLines: lines };
+      }
+
+      const srcReadExpr = srcScoped
+        ? `self.${sourceField}.get(&${cb.resolveIndexParam(op.source_index_var!)}).map(|s| s.as_str()).unwrap_or(${escapeRustString(srcDecl.initial)})`
+        : `self.${sourceField}.as_str()`;
+      const pushTarget = (valIdent: string): string =>
+        destScoped
+          ? `${emitEntryOrInitList(field, cb.resolveIndexParam(op.index_var!), destDecl.initial)}.push(${valIdent});`
+          : `self.${field}.push(${valIdent});`;
+
+      const lines: string[] = ["{"];
+      if (op.trim) {
+        lines.push(`    let __src = ${srcReadExpr};`);
+        lines.push("    let trimmed = __src.trim();");
+        if (op.skip_empty) {
+          lines.push("    if !trimmed.is_empty() {");
+          lines.push("        let __val = trimmed.to_string();");
+          lines.push(`        ${pushTarget("__val")}`);
+          lines.push("    }");
+        } else {
+          lines.push("    let __val = trimmed.to_string();");
+          lines.push(`    ${pushTarget("__val")}`);
         }
       } else {
-        lines.push(`self.${field}.push(self.${sourceField}.clone());`);
+        lines.push(`    let __val = ${srcReadExpr}.to_string();`);
+        lines.push(`    ${pushTarget("__val")}`);
       }
+      lines.push("}");
       return { bodyLines: lines };
     }
     case "clear_list": {
       const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
+      if (isDeclScoped(decl, op.index_var)) {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        return { bodyLines: [`self.${field}.insert(${idx}, Vec::new());`] };
+      }
       return { bodyLines: [`self.${field}.clear();`] };
     }
     case "remove_at": {
       const field = assertIdent(op.field, "state field");
-      if (op.index_literal !== undefined) {
-        const idx = Math.max(0, Math.trunc(op.index_literal));
+      const decl = cb.getDecl(field);
+      const itemIdxExpr =
+        op.index_var !== undefined
+          ? cb.resolveIndexParam(op.index_var)
+          : op.index_literal !== undefined
+            ? `${Math.max(0, Math.trunc(op.index_literal))}`
+            : undefined;
+      if (itemIdxExpr === undefined) {
+        throw new StaticEvalError(
+          `removeAt() on "${field}" requires a literal index or loop index variable.`,
+        );
+      }
+      if (isDeclScoped(decl, op.scope_index_var) && decl.kind === "string_list") {
+        const scopeIdx = cb.resolveIndexParam(op.scope_index_var!);
+        const boundsCond = itemIdxExpr === "0" ? "!__entry.is_empty()" : `${itemIdxExpr} < __entry.len()`;
         return {
           bodyLines: [
-            `if ${idx} < self.${field}.len() {`,
-            `    self.${field}.remove(${idx});`,
+            "{",
+            `    let __entry = ${emitEntryOrInitList(field, scopeIdx, decl.initial)};`,
+            `    if ${boundsCond} {`,
+            `        __entry.remove(${itemIdxExpr});`,
+            "    }",
             "}",
           ],
         };
       }
-      throw new StaticEvalError(
-        `Indexed removeAt(idx) on "${field}" cannot be batched inside a unit action.`,
-      );
+      const boundsCond =
+        itemIdxExpr === "0" ? `!self.${field}.is_empty()` : `${itemIdxExpr} < self.${field}.len()`;
+      return {
+        bodyLines: [
+          `if ${boundsCond} {`,
+          `    self.${field}.remove(${itemIdxExpr});`,
+          "}",
+        ],
+      };
+    }
+    case "set_expr": {
+      const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
+      const valParam = cb.nextSetExprParam();
+      if (isDeclScoped(decl, op.index_var)) {
+        const idx = cb.resolveIndexParam(op.index_var!);
+        return { bodyLines: [`self.${field}.insert(${idx}, ${valParam});`] };
+      }
+      return { bodyLines: [`self.${field} = ${valParam};`] };
     }
     case "clipboard_write": {
       cb.markAsync();
@@ -449,7 +645,8 @@ export function preferredActionVariantName(
       case "cycle_string": return sanitizeVariantSeed(`Cycle_${only.field}`);
       case "set_bool":
       case "set_number":
-      case "set_string": return sanitizeVariantSeed(`Set_${only.field}`);
+      case "set_string":
+      case "set_expr": return sanitizeVariantSeed(`Set_${only.field}`);
       case "push_literal":
       case "push_from": return sanitizeVariantSeed(`Push_${only.field}`);
       case "remove_at": return sanitizeVariantSeed(`Remove_${only.field}`);

@@ -2,9 +2,10 @@ import {
   StaticEvalError,
   toSnakeCase,
   type IrValue,
+  type LocalStateDecl,
   type PrimitiveTag,
 } from "@draki/core";
-import type { EmitViewContext } from "./context.ts";
+import type { EmitViewContext, LoopVarInfo } from "./context.ts";
 
 export interface RgbaColor {
   r: number;
@@ -167,6 +168,84 @@ export function loopItemExpr(varName: string, path: string[]): string {
   if (path.length === 0) return ident;
   const segments = path.map((seg) => assertIdent(toSnakeCase(seg), "field"));
   return `${ident}.${segments.join(".")}`;
+}
+
+export function getLoopVarInfo(varName: string, ctx: EmitViewContext): LoopVarInfo {
+  const entry = ctx.loopVars?.get(varName);
+  if (entry) return entry;
+  return {
+    owned: Boolean(ctx.loopItemOwned),
+    localBorrow: Boolean(ctx.loopItemLocalBorrow),
+  };
+}
+
+export type ScopedLocalStateDecl = Extract<
+  LocalStateDecl,
+  { kind: "bool" | "int" | "float" | "string" | "string_list" }
+> & { scoped_by_index: true };
+
+export function lookupLocalStateDecl(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+): LocalStateDecl | undefined {
+  if (source === "data" || path.length !== 1 || !ctx.autoMessages) return undefined;
+  return ctx.autoMessages.decls.find((d) => d.id === path[0]);
+}
+
+export function isScopedLocalState(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+  indexVar?: string,
+): ScopedLocalStateDecl | undefined {
+  if (!indexVar) return undefined;
+  const decl = lookupLocalStateDecl(path, ctx, source);
+  if (decl && "scoped_by_index" in decl && decl.scoped_by_index) {
+    return decl as ScopedLocalStateDecl;
+  }
+  return undefined;
+}
+
+export function emitScopedStateRead(
+  base: string,
+  decl: ScopedLocalStateDecl,
+  indexVar: string,
+): string {
+  const idx = assertIdent(indexVar, "loop index");
+  switch (decl.kind) {
+    case "bool":
+      return `${base}.get(&${idx}).copied().unwrap_or(${decl.initial})`;
+    case "int":
+      return `${base}.get(&${idx}).copied().unwrap_or(${Math.round(decl.initial)}_i32)`;
+    case "float":
+      return `${base}.get(&${idx}).copied().unwrap_or(${formatFloat(decl.initial)})`;
+    case "string":
+      return `${base}.get(&${idx}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)})`;
+    case "string_list": {
+      if (decl.initial.length === 0) {
+        return `${base}.get(&${idx}).map(Vec::as_slice).unwrap_or(&[])`;
+      }
+      const items = decl.initial
+        .map((s) => `${escapeRustString(s)}.to_string()`)
+        .join(", ");
+      return `{ static __DRAKI_DEFAULT: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec![${items}]); ${base}.get(&${idx}).map(Vec::as_slice).unwrap_or(__DRAKI_DEFAULT.as_slice()) }`;
+    }
+  }
+}
+
+export function emitStateValueExpr(
+  path: string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+  indexVar?: string,
+): string {
+  const base = statePathExpr(path, ctx, source);
+  const scopedDecl = isScopedLocalState(path, ctx, source, indexVar);
+  if (scopedDecl && indexVar) {
+    return emitScopedStateRead(base, scopedDecl, indexVar);
+  }
+  return base;
 }
 
 export function readNumber(

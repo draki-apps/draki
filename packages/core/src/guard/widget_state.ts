@@ -1,5 +1,15 @@
-import { getActiveLocalStateCollector } from "../context.ts";
+import { getActiveLocalStateCollector, getActiveLoopIndexVar } from "../context.ts";
 import { StaticEvalError, type IrValue } from "../types.ts";
+
+function assertNotAutoWidgetInLoop(tag: string): void {
+  const loopIdx = getActiveLoopIndexVar();
+  if (loopIdx !== undefined) {
+    throw new StaticEvalError(
+      `Auto-managed <${tag}> cannot allocate internal widget state inside a <For> loop (loop index "${loopIdx}"). Hoist widget state outside <For> or bind explicit per-item model state.`,
+      { tag },
+    );
+  }
+}
 
 /**
  * Allocate compiler-managed internal widget state (Markdown, QrCode, ComboBox,
@@ -28,6 +38,7 @@ export function applyAutoWidgetStateAndInvariants(
 
     // Auto-managed Markdown internal `Vec<markdown::Item>` when static `content` is given.
     if (tag === "Markdown" && !("items" in props) && props.content?.kind === "string") {
+      assertNotAutoWidgetInLoop("Markdown");
       const id = localStates.allocateWidgetField({
         kind: "markdown_items",
         source: props.content.value,
@@ -38,6 +49,7 @@ export function applyAutoWidgetStateAndInvariants(
 
     // Auto-managed QrCode internal `qr_code::Data` when static `value` is given.
     if (tag === "QrCode" && !("data" in props) && props.value?.kind === "string") {
+      assertNotAutoWidgetInLoop("QrCode");
       const id = localStates.allocateWidgetField({
         kind: "qr_data",
         payload: props.value.value,
@@ -48,6 +60,7 @@ export function applyAutoWidgetStateAndInvariants(
 
     // Auto-managed ComboBox internal `combo_box::State<String>` when `options` string[] is given.
     if (tag === "ComboBox" && !("state" in props) && props.options?.kind === "string_list") {
+      assertNotAutoWidgetInLoop("ComboBox");
       const id = localStates.allocateWidgetField({
         kind: "combo_box",
         options: props.options.values,
@@ -61,6 +74,7 @@ export function applyAutoWidgetStateAndInvariants(
     if (tag === "TextEditor") {
       let editorField: string | undefined;
       if (!("content" in props) && props.initial_value?.kind === "string") {
+        assertNotAutoWidgetInLoop("TextEditor");
         editorField = localStates.allocateWidgetField({
           kind: "text_editor",
           initial: props.initial_value.value,

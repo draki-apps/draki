@@ -20,6 +20,8 @@ import { Column,
   Text,
 } from "@draki/core";
 import {
+  Accordion,
+  AccordionItem,
   Alert,
   AreaChart,
   Badge,
@@ -48,8 +50,10 @@ import {
   SidebarItem,
   SidebarSection,
   Sparkline,
+  TabContent,
   TabTrigger,
   Tabs,
+  TabsList,
   UiCheckbox,
   UiInput,
   UiProgress,
@@ -497,5 +501,77 @@ describe("@draki/ui shadcn component library", () => {
         assert.ok(progressClassOnly.node.props.color.b > progressClassOnly.node.props.color.r);
       }
     }
+  });
+
+  test("supports Context-aware Tabs/TabTrigger/TabContent and scoped-state Accordion/AccordionItem", () => {
+    const { ir, decls } = runWithEvalContext({}, ({ localStates }) => {
+      const root = validateAndLowerNode(
+        <Column class="w-full gap-4">
+          <Tabs defaultValue="overview">
+            <TabsList>
+              <TabTrigger value="overview" data-testid="tab-overview">
+                Overview
+              </TabTrigger>
+              <TabTrigger value="settings" data-testid="tab-settings">
+                Settings
+              </TabTrigger>
+            </TabsList>
+            <TabContent value="overview" data-testid="panel-overview">
+              <Text>Overview panel</Text>
+            </TabContent>
+            <TabContent value="settings" data-testid="panel-settings">
+              <Text>Settings panel</Text>
+            </TabContent>
+          </Tabs>
+
+          <Tabs defaultValue="a">
+            <TabTrigger value="a">A</TabTrigger>
+            <TabTrigger value="b">B</TabTrigger>
+            <TabContent value="a">
+              <Text>Flat Tab A</Text>
+            </TabContent>
+          </Tabs>
+
+          <Accordion>
+            <AccordionItem title="FAQ 1" defaultOpen>
+              <Text>Answer 1</Text>
+            </AccordionItem>
+            <AccordionItem title="FAQ 2">
+              <Text>Answer 2</Text>
+            </AccordionItem>
+          </Accordion>
+
+          <Accordion type="single" defaultValue="sec1">
+            <AccordionItem value="sec1" title="Section 1">
+              <Text>Body 1</Text>
+            </AccordionItem>
+            <AccordionItem value="sec2" title="Section 2">
+              <Text>Body 2</Text>
+            </AccordionItem>
+          </Accordion>
+        </Column>,
+      );
+      return { ir: root, decls: localStates.decls };
+    });
+
+    assert.equal(ir.tag, "Column");
+    assert.equal(ir.children.length, 4);
+    // Two Tabs instances allocate two distinct tab fields, two independent AccordionItems allocate two distinct open fields, and single Accordion allocates one accordion field
+    assert.equal(decls.length, 5);
+    const ids = new Set(decls.map((d) => d.id));
+    assert.equal(ids.size, 5, "all component-scoped state fields must be unique");
+
+    // TabContent outside Tabs throws StaticEvalError
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () =>
+          validateAndLowerNode(
+            <TabContent value="orphan">
+              <Text>Orphan</Text>
+            </TabContent>,
+          ),
+        ),
+      /must be rendered inside <Tabs/,
+    );
   });
 });

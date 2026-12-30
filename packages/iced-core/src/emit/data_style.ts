@@ -14,8 +14,10 @@ import {
   emitColor,
   emitRadius,
   emitShadow,
+  emitStateValueExpr,
   escapeRustString,
   formatFloat,
+  isScopedLocalState,
   loopItemExpr,
   readColor,
   readGradient,
@@ -57,8 +59,16 @@ function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): str
 
   const rhs = escapeRustString(value);
   switch (cond.kind) {
-    case "state":
+    case "state": {
+      const scopedDecl = isScopedLocalState(cond.path, ctx, cond.source, cond.index_var);
+      if (scopedDecl && cond.index_var) {
+        const readExpr = emitStateValueExpr(cond.path, ctx, cond.source, cond.index_var);
+        return scopedDecl.kind === "string"
+          ? `${readExpr} == ${rhs}`
+          : `AsRef::<str>::as_ref(&${readExpr}) == ${rhs}`;
+      }
       return `AsRef::<str>::as_ref(&${statePathExpr(cond.path, ctx, cond.source)}) == ${rhs}`;
+    }
     case "expr": {
       const code = emitIrExpr(cond.expr, ctx);
       return `AsRef::<str>::as_ref(&${code}) == ${rhs}`;

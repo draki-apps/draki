@@ -1,15 +1,19 @@
 import {
+  DRAKI_EXPR_KIND_SYMBOL,
   makeBoolExpr,
   makeListExpr,
   makeNumExpr,
   makeStrExpr,
+  toIrExpr,
   type BoolExpr,
+  type BoolInput,
   type ListExpr,
   type NumExpr,
   type NumInput,
   type StrExpr,
   type StrInput,
 } from "./ops.ts";
+import type { ComponentScopeFrame } from "./context.ts";
 import { createStateProxy, extractBinding } from "./proxy.ts";
 import {
   batch,
@@ -83,6 +87,11 @@ export {
   type StringSetter,
 };
 
+export interface AllocUiStateOptions {
+  scope?: ComponentScopeFrame;
+  loopIndexVar?: string;
+}
+
 export class LocalStateCollector {
   public readonly decls: LocalStateDecl[] = [];
   public readonly shortcuts: IrShortcutDecl[] = [];
@@ -90,10 +99,40 @@ export class LocalStateCollector {
   private readonly usedNames = new Set<string>();
   private stateCounter = 0;
   private widgetCounter = 0;
+  private componentScopeCounter = 0;
 
-  public allocateFieldName(preferred?: string): string {
+  public allocateComponentScopePrefix(componentName: string): string {
+    const cleaned = componentName
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+      .replace(/[^A-Za-z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .toLowerCase();
+    const base = cleaned && /^[a-z]/.test(cleaned) ? cleaned : "c";
+    return `${base}_${this.componentScopeCounter++}`;
+  }
+
+  public allocateFieldName(preferred?: string, scope?: ComponentScopeFrame): string {
     if (preferred !== undefined) {
       const snake = toSnakeFieldName(preferred);
+      if (scope) {
+        if (scope.localUsedNames.has(snake)) {
+          throw new StaticEvalError(
+            `Duplicate useUiState field name "${preferred}" (resolved to "${snake}").`,
+          );
+        }
+        scope.localUsedNames.add(snake);
+        if (!this.usedNames.has(snake)) {
+          this.usedNames.add(snake);
+          return snake;
+        }
+        let candidate = `${scope.prefix}_${snake}`;
+        let suffix = 1;
+        while (this.usedNames.has(candidate)) {
+          candidate = `${scope.prefix}_${snake}_${suffix++}`;
+        }
+        this.usedNames.add(candidate);
+        return candidate;
+      }
       if (this.usedNames.has(snake)) {
         throw new StaticEvalError(
           `Duplicate useUiState field name "${preferred}" (resolved to "${snake}").`,
@@ -139,29 +178,56 @@ export class LocalStateCollector {
   private allocState<T extends boolean | number | string | readonly string[]>(
     initial: T,
     name?: string,
+    options?: AllocUiStateOptions,
   ): [T, StateSetter<T>] {
-    const id = this.allocateFieldName(name);
-    const stateProxy = createStateProxy<T>([id], { source: "ui" });
+    const id = this.allocateFieldName(name, options?.scope);
+    const indexVar = options?.loopIndexVar;
+    const idxTag = indexVar ? { index_var: indexVar } : {};
+    const scopedDeclTag = indexVar ? { scoped_by_index: true as const } : {};
+    const stateProxy = createStateProxy<T>([id], {
+      source: "ui",
+      ...(indexVar ? { index_var: indexVar } : {}),
+    });
+
+    const getSymbolicExprKind = (val: unknown): unknown =>
+      typeof val === "object" && val !== null
+        ? (val as Record<symbol, unknown>)[DRAKI_EXPR_KIND_SYMBOL]
+        : undefined;
 
     if (typeof initial === "boolean") {
-      this.decls.push({ id, kind: "bool", initial });
+      this.decls.push({ id, kind: "bool", initial, ...scopedDeclTag });
       const baseBinding: LocalSetterBinding = {
         kind: "local_setter",
         field: id,
         valueKind: "bool",
+        ...idxTag,
       };
-      const fn = ((value: boolean) => {
-        if (typeof value !== "boolean") {
-          throw new StaticEvalError(`Boolean state setter expects a static boolean literal.`);
+      const fn = ((value: BoolInput) => {
+        if (typeof value === "boolean") {
+          return makeAction([{ op: "set_bool", field: id, value, ...idxTag }]);
         }
-        return makeAction([{ op: "set_bool", field: id, value }]);
+        const binding = extractBinding(value);
+        if (binding) {
+          const kind = getSymbolicExprKind(value);
+          if (kind !== undefined && kind !== "bool") {
+            throw new StaticEvalError(
+              `Boolean state setter expects a boolean literal or symbolic boolean expression, got "${String(kind)}" expression.`,
+            );
+          }
+          return makeAction([
+            { op: "set_expr", field: id, value_kind: "bool", expr: toIrExpr(value), ...idxTag },
+          ]);
+        }
+        throw new StaticEvalError(
+          `Boolean state setter expects a boolean literal or symbolic boolean expression.`,
+        );
       }) as unknown as BoolSetter & Record<symbol, unknown>;
       fn[DRAKI_BINDING_SYMBOL] = baseBinding;
       Object.defineProperty(fn, "toggle", {
-        get: () => makeAction([{ op: "toggle", field: id }]),
+        get: () => makeAction([{ op: "toggle", field: id, ...idxTag }]),
       });
       Object.defineProperty(fn, "reset", {
-        get: () => makeAction([{ op: "set_bool", field: id, value: initial }]),
+        get: () => makeAction([{ op: "set_bool", field: id, value: initial, ...idxTag }]),
       });
       return [stateProxy, fn as unknown as StateSetter<T>];
     }
@@ -171,56 +237,89 @@ export class LocalStateCollector {
         throw new StaticEvalError(`useUiState() numeric initial value must be finite.`);
       }
       const isInt = Number.isInteger(initial);
-      this.decls.push({ id, kind: isInt ? "int" : "float", initial });
+      this.decls.push({ id, kind: isInt ? "int" : "float", initial, ...scopedDeclTag });
       const baseBinding: LocalSetterBinding = {
         kind: "local_setter",
         field: id,
         valueKind: "number",
+        ...idxTag,
       };
-      const fn = ((value: number) => {
-        if (typeof value !== "number" || !Number.isFinite(value)) {
-          throw new StaticEvalError(`Numeric state setter expects a static finite number.`);
+      const fn = ((value: NumInput) => {
+        if (typeof value === "number") {
+          if (!Number.isFinite(value)) {
+            throw new StaticEvalError(`Numeric state setter expects a finite number.`);
+          }
+          return makeAction([{ op: "set_number", field: id, value, ...idxTag }]);
         }
-        return makeAction([{ op: "set_number", field: id, value }]);
+        const binding = extractBinding(value);
+        if (binding) {
+          const kind = getSymbolicExprKind(value);
+          if (kind !== undefined && kind !== "num") {
+            throw new StaticEvalError(
+              `Numeric state setter expects a finite number or symbolic numeric expression, got "${String(kind)}" expression.`,
+            );
+          }
+          return makeAction([
+            { op: "set_expr", field: id, value_kind: "number", expr: toIrExpr(value), ...idxTag },
+          ]);
+        }
+        throw new StaticEvalError(
+          `Numeric state setter expects a finite number or symbolic numeric expression.`,
+        );
       }) as unknown as NumberSetter & Record<symbol, unknown>;
       fn[DRAKI_BINDING_SYMBOL] = baseBinding;
       fn.inc = (by = 1) => {
         if (typeof by !== "number" || !Number.isFinite(by)) {
           throw new StaticEvalError(`inc(by) expects a finite number.`);
         }
-        return makeAction([{ op: "inc", field: id, by }]);
+        return makeAction([{ op: "inc", field: id, by, ...idxTag }]);
       };
       fn.dec = (by = 1) => {
         if (typeof by !== "number" || !Number.isFinite(by)) {
           throw new StaticEvalError(`dec(by) expects a finite number.`);
         }
-        return makeAction([{ op: "dec", field: id, by }]);
+        return makeAction([{ op: "dec", field: id, by, ...idxTag }]);
       };
       Object.defineProperty(fn, "reset", {
-        get: () => makeAction([{ op: "set_number", field: id, value: initial }]),
+        get: () => makeAction([{ op: "set_number", field: id, value: initial, ...idxTag }]),
       });
       return [stateProxy, fn as unknown as StateSetter<T>];
     }
 
     if (typeof initial === "string") {
-      this.decls.push({ id, kind: "string", initial });
+      this.decls.push({ id, kind: "string", initial, ...scopedDeclTag });
       const baseBinding: LocalSetterBinding = {
         kind: "local_setter",
         field: id,
         valueKind: "string",
+        ...idxTag,
       };
-      const fn = ((value: string) => {
-        if (typeof value !== "string") {
-          throw new StaticEvalError(`String state setter expects a static string literal.`);
+      const fn = ((value: StrInput) => {
+        if (typeof value === "string") {
+          return makeAction([{ op: "set_string", field: id, value, ...idxTag }]);
         }
-        return makeAction([{ op: "set_string", field: id, value }]);
+        const binding = extractBinding(value);
+        if (binding) {
+          const kind = getSymbolicExprKind(value);
+          if (kind !== undefined && kind !== "str") {
+            throw new StaticEvalError(
+              `String state setter expects a string literal or symbolic string expression, got "${String(kind)}" expression.`,
+            );
+          }
+          return makeAction([
+            { op: "set_expr", field: id, value_kind: "string", expr: toIrExpr(value), ...idxTag },
+          ]);
+        }
+        throw new StaticEvalError(
+          `String state setter expects a string literal or symbolic string expression.`,
+        );
       }) as unknown as StringSetter & Record<symbol, unknown>;
       fn[DRAKI_BINDING_SYMBOL] = baseBinding;
       Object.defineProperty(fn, "clear", {
-        get: () => makeAction([{ op: "clear_string", field: id }]),
+        get: () => makeAction([{ op: "clear_string", field: id, ...idxTag }]),
       });
       Object.defineProperty(fn, "reset", {
-        get: () => makeAction([{ op: "set_string", field: id, value: initial }]),
+        get: () => makeAction([{ op: "set_string", field: id, value: initial, ...idxTag }]),
       });
       fn.cycle = (options: readonly string[]) => {
         if (
@@ -230,7 +329,7 @@ export class LocalStateCollector {
         ) {
           throw new StaticEvalError(`cycle(options) requires a non-empty string[] literal.`);
         }
-        return makeAction([{ op: "cycle_string", field: id, options: [...options] }]);
+        return makeAction([{ op: "cycle_string", field: id, options: [...options], ...idxTag }]);
       };
       fn.format = (template: string) => {
         if (typeof template !== "string" || !template.includes("{}")) {
@@ -243,6 +342,7 @@ export class LocalStateCollector {
           field: id,
           valueKind: "string",
           formatTemplate: template,
+          ...idxTag,
         });
       };
       return [stateProxy, fn as unknown as StateSetter<T>];
@@ -250,21 +350,25 @@ export class LocalStateCollector {
 
     if (Array.isArray(initial) && initial.every((x) => typeof x === "string")) {
       const copy = [...initial];
-      this.decls.push({ id, kind: "string_list", initial: copy });
+      this.decls.push({ id, kind: "string_list", initial: copy, ...scopedDeclTag });
+      const scopeRemoveTag = indexVar ? { scope_index_var: indexVar } : {};
       const setter: StringListSetter = {
         push(value: StrInput): LocalActionBinding {
           if (typeof value === "string") {
-            return makeAction([{ op: "push_literal", field: id, value }]);
+            return makeAction([{ op: "push_literal", field: id, value, ...idxTag }]);
           }
           const binding = extractBinding(value);
           if (binding?.kind === "state" && binding.path.length === 1) {
+            const stateB = binding as StateBinding;
             return makeAction([
               {
                 op: "push_from",
                 field: id,
-                source_field: (binding as StateBinding).path[0]!,
+                source_field: stateB.path[0]!,
                 trim: true,
                 skip_empty: true,
+                ...idxTag,
+                ...(stateB.index_var ? { source_index_var: stateB.index_var } : {}),
               },
             ]);
           }
@@ -274,23 +378,29 @@ export class LocalStateCollector {
         },
         removeAt(index: NumInput): LocalActionBinding {
           if (typeof index === "number" && Number.isInteger(index) && index >= 0) {
-            return makeAction([{ op: "remove_at", field: id, index_literal: index }]);
+            return makeAction([
+              { op: "remove_at", field: id, index_literal: index, ...scopeRemoveTag },
+            ]);
           }
           const binding = extractBinding(index);
           if (binding?.kind === "loop_index") {
-            return makeAction([{ op: "remove_at", field: id, index_var: binding.varName }]);
+            return makeAction([
+              { op: "remove_at", field: id, index_var: binding.varName, ...scopeRemoveTag },
+            ]);
           }
           throw new StaticEvalError(
             `setList.removeAt(index) expects a non-negative integer or a loop index from items.map((item, idx) => ...) / <For>.`,
           );
         },
         get clear(): LocalActionBinding {
-          return makeAction([{ op: "clear_list", field: id }]);
+          return makeAction([{ op: "clear_list", field: id, ...idxTag }]);
         },
         get reset(): LocalActionBinding {
           return makeAction([
-            { op: "clear_list", field: id },
-            ...copy.map((v): LocalStateOp => ({ op: "push_literal", field: id, value: v })),
+            { op: "clear_list", field: id, ...idxTag },
+            ...copy.map(
+              (v): LocalStateOp => ({ op: "push_literal", field: id, value: v, ...idxTag }),
+            ),
           ]);
         },
       };
@@ -302,19 +412,37 @@ export class LocalStateCollector {
     );
   }
 
-  public addUiState(initial: boolean, name?: string): [BoolExpr, BoolSetter];
-  public addUiState(initial: number, name?: string): [NumExpr, NumberSetter];
-  public addUiState(initial: string, name?: string): [StrExpr, StringSetter];
-  public addUiState(initial: readonly string[], name?: string): [ListExpr<string>, StringListSetter];
+  public addUiState(
+    initial: boolean,
+    name?: string,
+    options?: AllocUiStateOptions,
+  ): [BoolExpr, BoolSetter];
+  public addUiState(
+    initial: number,
+    name?: string,
+    options?: AllocUiStateOptions,
+  ): [NumExpr, NumberSetter];
+  public addUiState(
+    initial: string,
+    name?: string,
+    options?: AllocUiStateOptions,
+  ): [StrExpr, StringSetter];
+  public addUiState(
+    initial: readonly string[],
+    name?: string,
+    options?: AllocUiStateOptions,
+  ): [ListExpr<string>, StringListSetter];
   public addUiState<T extends boolean | number | string | readonly string[]>(
     initial: T,
     name?: string,
+    options?: AllocUiStateOptions,
   ): [UiStateExpr<T>, StateSetter<T>];
   public addUiState<T extends boolean | number | string | readonly string[]>(
     initial: T,
     name?: string,
+    options?: AllocUiStateOptions,
   ): [BoolExpr | NumExpr | StrExpr | ListExpr<string>, StateSetter<T>] {
-    const [rawState, setter] = this.allocState(initial, name);
+    const [rawState, setter] = this.allocState(initial, name, options);
     const binding = extractBinding(rawState)!;
     if (typeof initial === "boolean") return [makeBoolExpr(binding), setter];
     if (typeof initial === "number") return [makeNumExpr(binding), setter];
@@ -325,14 +453,14 @@ export class LocalStateCollector {
     );
   }
 
-  public addTextEditor(initial = "", name?: string): string {
-    const id = this.allocateFieldName(name);
+  public addTextEditor(initial = "", name?: string, scope?: ComponentScopeFrame): string {
+    const id = this.allocateFieldName(name, scope);
     this.decls.push({ id, kind: "text_editor", initial });
     return createStateProxy<string>([id], { source: "ui" });
   }
 
-  public addMarkdown(initial = "", name?: string): unknown {
-    const id = this.allocateFieldName(name);
+  public addMarkdown(initial = "", name?: string, scope?: ComponentScopeFrame): unknown {
+    const id = this.allocateFieldName(name, scope);
     this.decls.push({ id, kind: "markdown_items", source: initial });
     return createStateProxy([id], { source: "ui" });
   }

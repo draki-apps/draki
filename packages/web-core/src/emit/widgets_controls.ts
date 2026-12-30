@@ -26,6 +26,7 @@ import {
 import {
   escapeRustString,
   formatFloat,
+  loopItemExpr,
   readNumber,
   readString,
   statePathExpr,
@@ -138,7 +139,13 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
     const cb = emitWebValueCallback(onChange, "Slider", "onChange", ctx, "f32", payloadExpr);
     base += `.on_slide(${cb})`;
   }
-  return applyWebStyles(base, node, ctx, { interactive: true });
+  const disabledExpr = node.props.disabled
+    ? emitBoolExpr(node.props.disabled, ctx, "disabled")
+    : undefined;
+  if (disabledExpr) {
+    base += `.disabled(${disabledExpr})`;
+  }
+  return applyWebStyles(base, node, ctx, { interactive: true, disabledExpr });
 }
 
 export function emitProgress(node: IrNode, ctx: EmitViewContext): string {
@@ -162,7 +169,10 @@ export function emitStringVecExpr(val: IrValue | undefined, ctx: EmitViewContext
     return `vec![${val.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`;
   }
   if (val.kind === "state") {
-    return `${statePathExpr(val.path, ctx, val.source)}.iter().map(ToString::to_string).collect::<Vec<String>>()`;
+    return `${statePathExpr(val.path, ctx, val.source, val.index_var)}.iter().map(ToString::to_string).collect::<Vec<String>>()`;
+  }
+  if (val.kind === "loop_item") {
+    return `${loopItemExpr(val.var_name, val.path)}.iter().map(ToString::to_string).collect::<Vec<String>>()`;
   }
   if (val.kind === "expr") {
     const code = emitIrExpr(val.expr, ctx);
@@ -257,11 +267,14 @@ export function emitTable(
   if (spec.rows_state) {
     const depth = ctx.loopIndexVars?.length ?? 0;
     const idxVar = depth === 0 ? "index" : `index_${depth}`;
+    const nextOwnedByVar = new Map(ctx.loopItemOwnedByVar ?? []);
+    nextOwnedByVar.set("row", false);
     const innerCtx: EmitViewContext = {
       ...ctx,
       loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
       loopItemOwned: false,
       loopItemLocalBorrow: false,
+      loopItemOwnedByVar: nextOwnedByVar,
     };
     const cellExprs = spec.columns.map((col) =>
       col.cell ? emitNode(col.cell, innerCtx) : "draki_web_core::empty()",
@@ -314,7 +327,7 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
   if (node.props.source) {
     sourceExpr = emitAsStrExpr(node.props.source, ctx);
   } else if (node.props.items?.kind === "state") {
-    sourceExpr = `AsRef::<str>::as_ref(&${statePathExpr(node.props.items.path, ctx, node.props.items.source)})`;
+    sourceExpr = `AsRef::<str>::as_ref(&${statePathExpr(node.props.items.path, ctx, node.props.items.source, node.props.items.index_var)})`;
   } else if (node.props.content?.kind === "string") {
     sourceExpr = escapeRustString(node.props.content.value);
   } else {
@@ -368,7 +381,13 @@ export function emitQrCode(node: IrNode, ctx: EmitViewContext): string {
   const payload = node.props.data
     ? emitOwnedStringExpr(node.props.data, ctx)
     : emitOwnedStringExpr(node.props.value, ctx);
-  return applyWebStyles(`draki_web_core::qr_code(${payload})`, node, ctx);
+  const cellSize = readNumber(node.props, "cell_size", "QrCode");
+  const totalSize = readNumber(node.props, "total_size", "QrCode");
+  const base =
+    cellSize !== undefined || totalSize !== undefined
+      ? `draki_web_core::qr_code_with_size(${payload}, ${cellSize !== undefined ? `Some(${formatFloat(cellSize)})` : "None"}, ${totalSize !== undefined ? `Some(${formatFloat(totalSize)})` : "None"})`
+      : `draki_web_core::qr_code(${payload})`;
+  return applyWebStyles(base, node, ctx);
 }
 
 const SAFE_IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -462,10 +481,4 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   if (!xml) throw new StaticEvalError(`<Svg> requires static "content" SVG XML string.`);
   const markupExpr = internSvg(xml, ctx);
   return applyWebStyles(`draki_web_core::svg(${markupExpr})`, node, ctx);
-}
-
-export function emitLottie(node: IrNode, ctx: EmitViewContext): string {
-  const base =
-    'draki_web_core::web_html("div", vec![draki_web_core::text("[Animation]")]).data("widget", "lottie")';
-  return applyWebStyles(base, node, ctx);
 }

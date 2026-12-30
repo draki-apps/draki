@@ -203,8 +203,8 @@ export function emitParallelSlotCode(
     );
 
     const mapClosure = unit.hasMsg
-      ? `|event| match event { RouteEvent::Local(msg) => AppMessage::${page.appMsgVariant}(msg), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`
-      : `|event| match event { RouteEvent::Local(()) => unreachable!(), RouteEvent::Router(router_msg) => AppMessage::Router(router_msg), RouteEvent::Theme(theme_msg) => AppMessage::Theme(theme_msg), RouteEvent::Noop => AppMessage::Noop }`;
+      ? `|event| event.into_app_message(AppMessage::${page.appMsgVariant})`
+      : "|event| event.into_app_message(|()| unreachable!())";
 
     const ownedParamFields = page.params
       .map((p) => `${assertIdent(p, "route param")}: ${paramLocalIdent(p)}.as_str()`)

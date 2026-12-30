@@ -1,4 +1,5 @@
 import {
+  DEFAULT_ENGINE_CAPABILITIES,
   StaticEvalError,
   type EngineEmitHelpers,
   type IrChild,
@@ -11,10 +12,27 @@ import {
   emitPayloadAppMessageExpr,
   isUnitActionValue,
 } from "./actions.ts";
-import { allocWidgetIdExpr, type EmitViewContext, type NodeEmitter } from "./context.ts";
+import {
+  allocWidgetIdExpr,
+  isLoopItemOwned,
+  type EmitViewContext,
+  type NodeEmitter,
+} from "./context.ts";
 import { emitIrExpr } from "./expr.ts";
-import { emitAsStrExpr, emitBoolExpr, emitOwnedStringExpr } from "./messages.ts";
-import { assertIdent, escapeRustString, formatFloat, statePathExpr } from "./primitives.ts";
+import {
+  emitAsStrExpr,
+  emitBoolExpr,
+  emitFloatValueExpr,
+  emitOwnedStringExpr,
+} from "./messages.ts";
+import {
+  assertIdent,
+  escapeRustString,
+  formatFloat,
+  lookupScopedStateDecl,
+  loopItemExpr,
+  statePathExpr,
+} from "./primitives.ts";
 import { emitSingleOrColNode } from "./widgets_basic.ts";
 
 function emitWebStringList(val: IrValue | undefined, ctx: EmitViewContext): string {
@@ -24,7 +42,10 @@ function emitWebStringList(val: IrValue | undefined, ctx: EmitViewContext): stri
     return `vec![${items}]`;
   }
   if (val.kind === "state") {
-    return `${statePathExpr(val.path, ctx, val.source)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
+    return `${statePathExpr(val.path, ctx, val.source, val.index_var)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
+  }
+  if (val.kind === "loop_item") {
+    return `${loopItemExpr(val.var_name, val.path)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
   }
   if (val.kind === "expr") {
     const exprCode = emitIrExpr(val.expr, ctx);
@@ -35,6 +56,32 @@ function emitWebStringList(val: IrValue | undefined, ctx: EmitViewContext): stri
   );
 }
 
+function emitWebItemsSlice(val: IrValue, ctx: EmitViewContext): string {
+  if (val.kind === "string_list") {
+    const items = val.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
+    return `&[${items}]`;
+  }
+  if (val.kind === "state") {
+    const code = statePathExpr(val.path, ctx, val.source, val.index_var);
+    const scoped = lookupScopedStateDecl(val.path, ctx, val.source, val.index_var);
+    if (scoped?.kind === "string_list" && scoped.initial.length === 0) {
+      return code;
+    }
+    return `&${code}`;
+  }
+  if (val.kind === "loop_item") {
+    const code = loopItemExpr(val.var_name, val.path);
+    return isLoopItemOwned(val.var_name, ctx) || val.path.length > 0 ? `&${code}` : code;
+  }
+  if (val.kind === "expr") {
+    const code = emitIrExpr(val.expr, ctx);
+    return ctx.hoistPool?.isHoistedIdent(code) ? `&${code}` : `&(${code})`;
+  }
+  throw new StaticEvalError(
+    `Expected list state, loop item list, string[] literal, or list expression for items slice, got "${val.kind}".`,
+  );
+}
+
 /** Creates the engine emit helper facade passed to external Draki compiler plugins targeting `"web"`. */
 export function createWebEmitHelpers(
   ctx: EmitViewContext,
@@ -42,10 +89,39 @@ export function createWebEmitHelpers(
 ): EngineEmitHelpers {
   return {
     engine: "web",
+    capabilities: DEFAULT_ENGINE_CAPABILITIES.web,
     isRoutedPage: ctx.mode.kind === "routed_page",
     devtools: Boolean(ctx.devtools),
     emitChild(node: IrNode): string {
       return emitNode(node, ctx);
+    },
+    emitLoopChild(
+      node: IrNode,
+      options: {
+        indexVar: string;
+        itemVar?: string;
+        itemOwned?: boolean;
+        itemLocalBorrow?: boolean;
+      },
+    ): string {
+      const idxVar = assertIdent(options.indexVar, "loop index");
+      const itemOwned = options.itemOwned ?? false;
+      const depthMatch = idxVar.match(/^index_(\d+)$/);
+      const itemVar = options.itemVar
+        ? assertIdent(options.itemVar, "loop item")
+        : depthMatch
+          ? `item_${depthMatch[1]}`
+          : "item";
+      const nextOwnedByVar = new Map(ctx.loopItemOwnedByVar ?? []);
+      nextOwnedByVar.set(itemVar, itemOwned);
+      const loopCtx: EmitViewContext = {
+        ...ctx,
+        loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
+        loopItemOwned: itemOwned,
+        loopItemLocalBorrow: options.itemLocalBorrow ?? false,
+        loopItemOwnedByVar: nextOwnedByVar,
+      };
+      return emitNode(node, loopCtx);
     },
     emitSingleChild(children: readonly IrChild[], tag: string): string {
       return emitSingleOrColNode([...children], tag, ctx, emitNode);
@@ -65,8 +141,14 @@ export function createWebEmitHelpers(
       if (!val) return fallback;
       return emitBoolExpr(val, ctx, "bool");
     },
+    emitFloatExpr(val: IrValue | undefined, fallback = "0.0_f32"): string {
+      return emitFloatValueExpr(val, ctx, fallback);
+    },
     emitStringListExpr(val: IrValue | undefined): string {
       return emitWebStringList(val, ctx);
+    },
+    emitItemsSliceExpr(val: IrValue): string {
+      return emitWebItemsSlice(val, ctx);
     },
     emitExpr(expr: IrExpr): string {
       return emitIrExpr(expr, ctx);

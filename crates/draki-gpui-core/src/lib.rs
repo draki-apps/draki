@@ -10,6 +10,7 @@ pub mod inspector;
 pub mod markdown;
 #[cfg(feature = "motion")]
 pub mod motion;
+pub mod qrcode;
 #[cfg(feature = "devtools")]
 pub mod recorder;
 pub mod shortcut;
@@ -35,12 +36,19 @@ pub use draki_runtime::{
 };
 pub use gpui;
 pub use gpui_component;
-pub use markdown::{MarkdownBlock, parse_markdown_blocks, render_markdown, render_markdown_blocks};
+pub use markdown::{
+    MarkdownBlock, parse_markdown_blocks, render_markdown, render_markdown_blocks,
+    render_markdown_with_size,
+};
+pub use qrcode::{DrakiQrCode, encode_qr_matrix};
 pub use theme::{
     apply_theme, from_gpui_theme_mode, from_window_appearance, sync_system_theme,
     to_gpui_theme_mode,
 };
-pub use widgets::{InputChangeCallback, InputHost, InputSubmitCallback, TextBuffer};
+pub use widgets::{
+    InputChangeCallback, InputHost, InputSubmitCallback, SelectConfirmCallback,
+    SliderChangeCallback, TextBuffer, element_tooltip,
+};
 
 #[cfg(test)]
 #[allow(dead_code)]

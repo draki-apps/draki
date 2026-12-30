@@ -9,7 +9,7 @@ import {
   type PrimitiveTag,
 } from "@draki/core";
 import { STRING_RETURN_OPS } from "../ops_emit.ts";
-import type { EmitViewContext } from "./context.ts";
+import { isLoopItemOwned, type EmitViewContext } from "./context.ts";
 import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
 import {
   assertIdent,
@@ -49,7 +49,9 @@ export function emitOwnedTextChildren(
   if (children.length === 1) {
     const only = children[0]!;
     if (only.kind === "text") return escapeRustString(only.value);
-    if (only.kind === "state") return `${statePathExpr(only.path, ctx, only.source)}.to_string()`;
+    if (only.kind === "state") {
+      return `${statePathExpr(only.path, ctx, only.source, only.index_var)}.to_string()`;
+    }
     if (only.kind === "loop_item") {
       return `${loopItemExpr(only.var_name, only.path)}.to_string()`;
     }
@@ -89,7 +91,7 @@ export function emitOwnedTextChildren(
       fmtStr += child.value.replace(/\{/g, "{{").replace(/\}/g, "}}");
     } else if (child.kind === "state") {
       fmtStr += "{}";
-      args.push(statePathExpr(child.path, ctx, child.source));
+      args.push(statePathExpr(child.path, ctx, child.source, child.index_var));
     } else if (child.kind === "loop_item") {
       fmtStr += "{}";
       args.push(loopItemExpr(child.var_name, child.path));
@@ -125,7 +127,15 @@ export function emitBoolExpr(
 ): string {
   if (val.kind === "expr") return emitIrBoolExpr(val.expr, ctx);
   if (val.kind === "state") {
-    return emitIrBoolExpr({ kind: "state", path: val.path, source: val.source }, ctx);
+    return emitIrBoolExpr(
+      {
+        kind: "state",
+        path: val.path,
+        source: val.source,
+        ...(val.index_var ? { index_var: val.index_var } : {}),
+      },
+      ctx,
+    );
   }
   if (val.kind === "loop_item") {
     return emitIrBoolExpr({ kind: "loop_item", var_name: val.var_name, path: val.path }, ctx);
@@ -180,7 +190,7 @@ export function emitAsStrExpr(
   if (!val) return fallback;
   if (val.kind === "string") return escapeRustString(val.value);
   if (val.kind === "state") {
-    return `AsRef::<str>::as_ref(&${statePathExpr(val.path, ctx, val.source)})`;
+    return `AsRef::<str>::as_ref(&${statePathExpr(val.path, ctx, val.source, val.index_var)})`;
   }
   if (val.kind === "loop_item") {
     return `AsRef::<str>::as_ref(&${loopItemExpr(val.var_name, val.path)})`;
@@ -245,7 +255,7 @@ export function emitAttrValueExpr(val: IrValue, ctx: EmitViewContext): string {
     case "theme_is_system":
       return `format!("{}", ${emitBoolExpr(val, ctx, "attr")})`;
     case "state":
-      return `${statePathExpr(val.path, ctx, val.source)}.to_string()`;
+      return `${statePathExpr(val.path, ctx, val.source, val.index_var)}.to_string()`;
     case "loop_item":
       return `${loopItemExpr(val.var_name, val.path)}.to_string()`;
     case "expr": {
@@ -270,7 +280,7 @@ export function emitAttrValueExpr(val: IrValue, ctx: EmitViewContext): string {
 function isBorrowedScalarExpr(expr: IrExpr, ctx: EmitViewContext): boolean {
   return (
     (expr.kind === "op_var" && (!expr.path || expr.path.length === 0)) ||
-    (expr.kind === "loop_item" && !ctx.loopItemOwned && expr.path.length === 0)
+    (expr.kind === "loop_item" && !isLoopItemOwned(expr.var_name, ctx) && expr.path.length === 0)
   );
 }
 
@@ -281,10 +291,15 @@ export function emitFloatValueExpr(
 ): string {
   if (!val) return fallback;
   if (val.kind === "number") return formatFloat(val.value);
-  if (val.kind === "state") return `(${statePathExpr(val.path, ctx, val.source)}) as f32`;
+  if (val.kind === "loop_index") return `(${assertIdent(val.var_name, "loop index")}) as f32`;
+  if (val.kind === "state") {
+    return `(${statePathExpr(val.path, ctx, val.source, val.index_var)}) as f32`;
+  }
   if (val.kind === "loop_item") {
     const code = loopItemExpr(val.var_name, val.path);
-    return !ctx.loopItemOwned && val.path.length === 0 ? `(*${code}) as f32` : `(${code}) as f32`;
+    return !isLoopItemOwned(val.var_name, ctx) && val.path.length === 0
+      ? `(*${code}) as f32`
+      : `(${code}) as f32`;
   }
   if (val.kind === "expr") {
     const code = emitIrExpr(val.expr, ctx);

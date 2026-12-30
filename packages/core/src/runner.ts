@@ -465,6 +465,7 @@ async function runBuild(rest: string[]): Promise<void> {
 async function runEval(rest: string[]): Promise<void> {
   let entry: string | undefined;
   let kind: "page" | "layout" = "page";
+  let engine: string | undefined;
   let xml = false;
 
   for (let i = 0; i < rest.length; i++) {
@@ -479,6 +480,8 @@ async function runEval(rest: string[]): Promise<void> {
         );
       }
       kind = k;
+    } else if (flag === "--engine" && rest[i + 1]) {
+      engine = rest[++i];
     } else if (flag === "--xml") {
       xml = true;
     }
@@ -496,9 +499,15 @@ async function runEval(rest: string[]): Promise<void> {
     await tryPrepareMdxProject(projectDir);
   }
   await prepareStylePluginForProject(projectDir);
-  await prepareCompilerPluginsForProject(projectDir);
+  await prepareCompilerPluginsForProject(projectDir, {
+    ...(engine ? { engine, engines: [engine] } : {}),
+  });
 
-  const doc = await evaluatePageFile({ entry, kind });
+  const doc = await evaluatePageFile({
+    entry,
+    kind,
+    ...(engine ? { engine } : {}),
+  });
   console.log(xml ? renderIrToXml(doc.root) : JSON.stringify(doc, null, 2));
 }
 

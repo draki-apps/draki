@@ -79,6 +79,10 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
         visitExpr(val.expr);
       } else if (val.kind === "node") {
         visitNode(val.node);
+      } else if (val.kind === "local_action") {
+        for (const op of val.ops) {
+          if (op.op === "set_expr") visitExpr(op.expr);
+        }
       } else if (val.kind === "contract_action") {
         if (val.args) {
           for (const a of val.args) visitExpr(a);
@@ -87,6 +91,10 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
         for (const act of val.actions) {
           if (act.kind === "contract_action" && act.args) {
             for (const a of act.args) visitExpr(a);
+          } else if (act.kind === "local_action") {
+            for (const op of act.ops) {
+              if (op.op === "set_expr") visitExpr(op.expr);
+            }
           }
         }
       } else if (val.kind === "chart_spec") {
@@ -107,6 +115,12 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
         }
       } else if (val.kind === "pane_grid_spec") {
         for (const pane of val.panes) visitNode(pane.body);
+      }
+    }
+    if (n.attrs) {
+      for (const [k, val] of Object.entries(n.attrs)) {
+        if (k in n.props) continue;
+        if (val.kind === "expr") visitExpr(val.expr);
       }
     }
     if (n.data_styles) {

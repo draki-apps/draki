@@ -1,5 +1,6 @@
 import { join, resolve } from "node:path";
 import {
+  DEFAULT_ENGINE_CAPABILITIES,
   collectAllTreeRoots,
   type AppIrTree,
   type DrakiTarget,
@@ -56,6 +57,7 @@ export function gpui(options: GpuiTargetOptions): DrakiTarget {
 
   return {
     name: "gpui",
+    capabilities: DEFAULT_ENGINE_CAPABILITIES.gpui,
 
     emitAppRouter(tree: AppIrTree, ctx: EmitContext): GeneratedFile[] {
       const absOutDir = resolve(ctx.projectDir, options.outDir);

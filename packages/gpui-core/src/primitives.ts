@@ -245,6 +245,8 @@ export interface GpuiMarkdownProps extends BaseStyleSugarProps {
   /** Optional `useMarkdown()` state binding. */
   items?: unknown;
   selectable?: boolean;
+  /** Optional handler receiving clicked link URI (`String`). */
+  onLinkClick?: EventHandler;
 }
 
 /** Native `gpui_component::text::TextView::markdown` rich Markdown viewer. */
@@ -255,6 +257,7 @@ export const GpuiMarkdown = definePrimitive<GpuiMarkdownProps>({
     "source",
     "items",
     "selectable",
+    "on_link_click",
     "size",
     "padding",
     "width",

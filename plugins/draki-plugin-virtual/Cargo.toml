@@ -10,12 +10,34 @@ description = "Virtual list and windowed viewport range calculator plugin for Dr
 keywords = ["draki", "virtual-list", "scrolling", "gui", "plugin"]
 categories = ["gui", "data-structures"]
 
+[features]
+default = []
+iced = ["dep:iced"]
+gpui = ["dep:gpui", "dep:draki-gpui-core"]
+web = ["dep:draki-web-core"]
+
 [dependencies]
 derive_more = { version = "2", features = ["debug"] }
+draki-gpui-core = { version = "0.1.0", path = "../../crates/draki-gpui-core", optional = true }
 draki-runtime.workspace = true
+draki-web-core = { workspace = true, optional = true }
+gpui = { version = "=0.3.0", optional = true }
+iced = { version = "0.14", features = ["advanced"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
+
+[[test]]
+name = "iced_adapter"
+required-features = ["iced"]
+
+[[test]]
+name = "gpui_adapter"
+required-features = ["gpui"]
+
+[[test]]
+name = "web_adapter"
+required-features = ["web"]

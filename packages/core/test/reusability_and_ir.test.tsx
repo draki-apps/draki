@@ -1,0 +1,1091 @@
+/** @jsxRuntime automatic */
+/** @jsxImportSource @draki/core */
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, test } from "node:test";
+import { generateContractTs, parseRustContract } from "../src/contract.ts";
+import { assertNoDynamicStateBranching } from "../src/guard.ts";
+import {
+  Button,
+  Column,
+  ComboBox,
+  Container,
+  For,
+  Markdown,
+  PaneGrid,
+  QrCode,
+  Row,
+  ScrollArea,
+  Show,
+  StaticEvalError,
+  Table,
+  Text,
+  TextEditor,
+  Tooltip,
+  batch,
+  createContext,
+  createContractAction,
+  createContractModelProxy,
+  createStateProxy,
+  renderIrToXml,
+  runWithEvalContext,
+  setActiveStylePlugin,
+  useContext,
+  useMarkdown,
+  useRoute,
+  useShortcut,
+  useTextEditor,
+  useTheme,
+  useUiState,
+  useWindowTitle,
+  validateAndLowerNode,
+  type BoolExpr,
+  type DrakiChild,
+  type IrNode,
+  type ListExpr,
+  type NumExpr,
+  type StrExpr,
+  type StrInput,
+} from "../src/index.ts";
+import { resetLambdaVarCounter, toIrExpr } from "../src/ops.ts";
+import { mockStylePlugin } from "./mock_style_plugin.ts";
+
+function findNodes(node: IrNode, predicate: (n: IrNode) => boolean, out: IrNode[] = []): IrNode[] {
+  if (predicate(node)) out.push(node);
+  for (const child of node.children) {
+    if (child.kind === "node") findNodes(child.node, predicate, out);
+  }
+  for (const val of Object.values(node.props)) {
+    if (val.kind === "node") findNodes(val.node, predicate, out);
+    else if (val.kind === "table_spec") {
+      for (const col of val.columns) {
+        if (col.header_node) findNodes(col.header_node, predicate, out);
+        if (col.cell) findNodes(col.cell, predicate, out);
+        if (col.static_cells) {
+          for (const sc of col.static_cells) findNodes(sc, predicate, out);
+        }
+      }
+    } else if (val.kind === "pane_grid_spec") {
+      for (const pane of val.panes) findNodes(pane.body, predicate, out);
+    }
+  }
+  return out;
+}
+
+describe("@draki/core Wave 1: Context, scoped state, loop state, dynamic setters, struct lists, nested For, arithmetic, attrs", () => {
+  before(() => {
+    setActiveStylePlugin(mockStylePlugin);
+  });
+
+  after(() => {
+    setActiveStylePlugin(null);
+  });
+
+  test("createContext / useContext flows top-down through lazy JSX expansion, nested providers, fallbacks, For, Tooltip, Table, and unwinds on throw", () => {
+    const LabelCtx = createContext<string | undefined>("default-val");
+
+    function Reader() {
+      const value = useContext(LabelCtx);
+      return <Text>{value === undefined ? "explicit-undef" : value}</Text>;
+    }
+
+    function ThrowingChild(): never {
+      throw new Error("ctx-boom");
+    }
+
+    function MaybeNull({ show }: { show: boolean }) {
+      return show ? <Reader /> : null;
+    }
+
+    function FragmentChild() {
+      return (
+        <>
+          <Reader />
+          <Reader />
+        </>
+      );
+    }
+
+    // Default value outside any Provider
+    const defaultIr = validateAndLowerNode(<Reader />);
+    assert.deepEqual(defaultIr.children, [{ kind: "text", value: "default-val" }]);
+
+    // Nested providers, explicit undefined override, Fragment children, Show fallback, For, Tooltip, Table
+    const state = createStateProxy<{ open: boolean; items: string[] }>();
+    const ir = validateAndLowerNode(
+      <Column>
+        <Reader />
+        <LabelCtx.Provider value="outer">
+          <Reader />
+          <LabelCtx.Provider value="inner">
+            <FragmentChild />
+          </LabelCtx.Provider>
+          <LabelCtx.Provider value={undefined}>
+            <Reader />
+          </LabelCtx.Provider>
+          <MaybeNull show={false} />
+          <MaybeNull show={true} />
+          <Show when={state.open} fallback={<Reader />}>
+            <Reader />
+          </Show>
+          <For each={state.items}>{() => <Reader />}</For>
+          <Tooltip content={<Reader />}>
+            <Reader />
+          </Tooltip>
+          <Table
+            rows={[{ id: 1 }]}
+            columns={[{ header: <Reader />, render: () => <Reader /> }]}
+          />
+        </LabelCtx.Provider>
+        <Reader />
+      </Column>,
+    );
+
+    const texts = findNodes(ir, (n) => n.tag === "Text").map((n) =>
+      n.children.map((c) => (c.kind === "text" ? c.value : "?")).join(""),
+    );
+    assert.deepEqual(texts, [
+      "default-val",
+      "outer",
+      "inner",
+      "inner",
+      "explicit-undef",
+      "outer",
+      "outer", // Show child
+      "outer", // Show fallback
+      "outer", // For body
+      "outer", // Tooltip trigger
+      "outer", // Tooltip content
+      "outer", // Table header
+      "outer", // Table cell
+      "default-val",
+    ]);
+
+    // Exception inside Provider unwinds context stack cleanly
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          <LabelCtx.Provider value="leaked">
+            <ThrowingChild />
+          </LabelCtx.Provider>,
+        ),
+      /ctx-boom/,
+    );
+    const afterThrowIr = validateAndLowerNode(<Reader />);
+    assert.deepEqual(afterThrowIr.children, [{ kind: "text", value: "default-val" }]);
+
+    // Async component is still rejected during lazy expansion
+    async function AsyncBad() {
+      return <Text>Async</Text>;
+    }
+    assert.throws(
+      () => validateAndLowerNode(<AsyncBad />),
+      (err: unknown) => err instanceof StaticEvalError && /returned a Promise/.test(err.message),
+    );
+  });
+
+  test("component-scoped useUiState / useTextEditor / useMarkdown isolates repeated components while preserving root names & same-component duplicate errors", () => {
+    function AccordionPanel({ title, children }: { title: string; children?: DrakiChild }) {
+      const [open, setOpen] = useUiState(false, "open");
+      return (
+        <Column>
+          <Button onClick={setOpen.toggle}>{title}</Button>
+          <Show when={open}>{children}</Show>
+        </Column>
+      );
+    }
+
+    function RichNote() {
+      const editor = useTextEditor("hi", "notes");
+      const preview = useMarkdown("# hi", "preview");
+      return (
+        <Column>
+          <TextEditor content={editor} />
+          <Markdown items={preview} />
+        </Column>
+      );
+    }
+
+    // Root depth 0 keeps exact unprefixed names; repeated child components allocate distinct snake_case fields
+    const { decls, ir } = runWithEvalContext({}, ({ localStates }) => {
+      const [open] = useUiState(true, "open");
+      const [modalOpen] = useUiState(false, "modalOpen");
+      const root = validateAndLowerNode(
+        <Column>
+          <Show when={open}>
+            <Text>Root open</Text>
+          </Show>
+          <Show when={modalOpen}>
+            <Text>Modal open</Text>
+          </Show>
+          <AccordionPanel title="First">
+            <Text>Body 1</Text>
+          </AccordionPanel>
+          <AccordionPanel title="Second">
+            <Text>Body 2</Text>
+          </AccordionPanel>
+          <RichNote />
+          <RichNote />
+        </Column>,
+      );
+      return { decls: localStates.decls, ir: root };
+    });
+
+    assert.equal(decls[0]?.id, "open");
+    assert.equal(decls[1]?.id, "modal_open");
+
+    const accordionIds = decls.slice(2, 4).map((d) => d.id);
+    assert.equal(accordionIds.length, 2);
+    assert.notEqual(accordionIds[0], accordionIds[1]);
+    for (const id of accordionIds) {
+      assert.match(id, /^[a-z][a-z0-9_]*_open$/);
+      assert.notEqual(id, "open");
+    }
+
+    // Verify each AccordionPanel button toggles its own distinct field
+    const buttons = findNodes(ir, (n) => n.tag === "Button");
+    assert.equal(buttons.length, 2);
+    assert.deepEqual(buttons[0]?.props.on_press, {
+      kind: "local_action",
+      ops: [{ op: "toggle", field: accordionIds[0]! }],
+    });
+    assert.deepEqual(buttons[1]?.props.on_press, {
+      kind: "local_action",
+      ops: [{ op: "toggle", field: accordionIds[1]! }],
+    });
+
+    // RichNote instances get distinct editor & markdown fields
+    const editorDecls = decls.filter((d) => d.kind === "text_editor");
+    const mdDecls = decls.filter((d) => d.kind === "markdown_items");
+    assert.equal(editorDecls.length, 2);
+    assert.notEqual(editorDecls[0]!.id, editorDecls[1]!.id);
+    assert.equal(mdDecls.length, 2);
+    assert.notEqual(mdDecls[0]!.id, mdDecls[1]!.id);
+
+    // Duplicate explicit name at root depth 0 still throws StaticEvalError
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () => {
+          useUiState(false, "dup");
+          useUiState(true, "dup");
+        }),
+      (err: unknown) => err instanceof StaticEvalError && /Duplicate useUiState field name/.test(err.message),
+    );
+
+    // Duplicate explicit name inside the SAME child component invocation still throws StaticEvalError
+    function BadDuplicateChild() {
+      useUiState(false, "sameField");
+      useUiState(true, "sameField");
+      return <Text>bad</Text>;
+    }
+    assert.throws(
+      () => runWithEvalContext({}, () => validateAndLowerNode(<BadDuplicateChild />)),
+      (err: unknown) => err instanceof StaticEvalError && /Duplicate useUiState field name/.test(err.message),
+    );
+  });
+
+  test("loop-scoped per-item useUiState inside <For> tags decls, state bindings, setters, and ops with index_var and guards auto-managed widgets", () => {
+    function ExpandableRow({ label }: { label: StrInput }) {
+      const [expanded, setExpanded] = useUiState(false, "expanded");
+      const [score, setScore] = useUiState(0, "score");
+      const [note, setNote] = useUiState("", "note");
+      const [tags, setTags] = useUiState(["init"] as const, "tags");
+      return (
+        <Column data-expanded={expanded}>
+          <Button onClick={setExpanded.toggle}>{label}</Button>
+          <Button onClick={setScore.inc(2)}>Inc</Button>
+          <Button onClick={setNote(label)}>CopyLabel</Button>
+          <Button onClick={batch(setTags.push(note), setTags.removeAt(0), setTags.clear)}>
+            Tags
+          </Button>
+          <Show when={expanded}>
+            <Text>{note}</Text>
+          </Show>
+        </Column>
+      );
+    }
+
+    const { ir, decls } = runWithEvalContext({}, ({ localStates }) => {
+      const [items] = useUiState(["A", "B"] as const, "items");
+      const root = validateAndLowerNode(
+        <Column>
+          <For each={items}>{(item) => <ExpandableRow label={item} />}</For>
+        </Column>,
+      );
+      return { ir: root, decls: localStates.decls };
+    });
+
+    assert.equal(decls[0]?.id, "items");
+    assert.equal("scoped_by_index" in decls[0]!, false);
+
+    const expandedDecl = decls.find((d) => d.id === "expanded");
+    assert.deepEqual(expandedDecl, {
+      id: "expanded",
+      kind: "bool",
+      initial: false,
+      scoped_by_index: true,
+    });
+    const scoreDecl = decls.find((d) => d.id === "score");
+    assert.deepEqual(scoreDecl, {
+      id: "score",
+      kind: "int",
+      initial: 0,
+      scoped_by_index: true,
+    });
+    const noteDecl = decls.find((d) => d.id === "note");
+    assert.deepEqual(noteDecl, {
+      id: "note",
+      kind: "string",
+      initial: "",
+      scoped_by_index: true,
+    });
+    const tagsDecl = decls.find((d) => d.id === "tags");
+    assert.deepEqual(tagsDecl, {
+      id: "tags",
+      kind: "string_list",
+      initial: ["init"],
+      scoped_by_index: true,
+    });
+
+    const buttons = findNodes(ir, (n) => n.tag === "Button");
+    assert.deepEqual(buttons[0]?.props.on_press, {
+      kind: "local_action",
+      ops: [{ op: "toggle", field: "expanded", index_var: "index" }],
+    });
+    assert.deepEqual(buttons[1]?.props.on_press, {
+      kind: "local_action",
+      ops: [{ op: "inc", field: "score", by: 2, index_var: "index" }],
+    });
+    assert.deepEqual(buttons[2]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_expr",
+          field: "note",
+          value_kind: "string",
+          expr: { kind: "loop_item", var_name: "item", path: [] },
+          index_var: "index",
+        },
+      ],
+    });
+    assert.deepEqual(buttons[3]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "push_from",
+          field: "tags",
+          source_field: "note",
+          trim: true,
+          skip_empty: true,
+          index_var: "index",
+          source_index_var: "index",
+        },
+        {
+          op: "remove_at",
+          field: "tags",
+          index_literal: 0,
+          scope_index_var: "index",
+        },
+        {
+          op: "clear_list",
+          field: "tags",
+          index_var: "index",
+        },
+      ],
+    });
+
+    const showNode = findNodes(ir, (n) => n.tag === "Show")[0]!;
+    assert.deepEqual(showNode.props.when, {
+      kind: "state",
+      path: ["expanded"],
+      source: "ui",
+      index_var: "index",
+    });
+
+    const rowCol = findNodes(ir, (n) => n.attrs?.["data-expanded"] !== undefined)[0]!;
+    assert.deepEqual(rowCol.attrs?.["data-expanded"], {
+      kind: "state",
+      path: ["expanded"],
+      source: "ui",
+      index_var: "index",
+    });
+
+    const xml = renderIrToXml(ir);
+    assert.match(xml, /self\.expanded\[index\]/);
+    assert.match(xml, /self\.note\[index\]/);
+
+    // Auto-managed stateful widgets & useTextEditor/useMarkdown inside <For> fail fast
+    const state = createStateProxy<{ rows: string[] }>();
+    const forbiddenInsideFor: Array<[string, () => unknown]> = [
+      ["TextEditor", () => <TextEditor initialValue="x" />],
+      ["ComboBox", () => <ComboBox options={["a", "b"]} />],
+      ["Markdown", () => <Markdown content="# hi" />],
+      ["QrCode", () => <QrCode value="https://example.com" />],
+      [
+        "PaneGrid",
+        () => <PaneGrid panes={[{ content: <Text>A</Text> }, { content: <Text>B</Text> }]} />,
+      ],
+    ];
+    for (const [label, makeWidget] of forbiddenInsideFor) {
+      assert.throws(
+        () =>
+          runWithEvalContext({}, () =>
+            validateAndLowerNode(<For each={state.rows}>{() => makeWidget() as DrakiChild as any}</For>),
+          ),
+        (err: unknown) =>
+          err instanceof StaticEvalError &&
+          err.message.includes(label) &&
+          /inside a <For> loop/.test(err.message),
+        `Expected auto-managed ${label} inside <For> to throw`,
+      );
+    }
+
+    function EditorInLoop() {
+      useTextEditor("x", "ed");
+      return <Text>x</Text>;
+    }
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () =>
+          validateAndLowerNode(<For each={state.rows}>{() => <EditorInLoop />}</For>),
+        ),
+      (err: unknown) => err instanceof StaticEvalError && /useTextEditor\(\) cannot be called inside a <For>/.test(err.message),
+    );
+
+    function MarkdownInLoop() {
+      useMarkdown("x", "md");
+      return <Text>x</Text>;
+    }
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () =>
+          validateAndLowerNode(<For each={state.rows}>{() => <MarkdownInLoop />}</For>),
+        ),
+      (err: unknown) => err instanceof StaticEvalError && /useMarkdown\(\) cannot be called inside a <For>/.test(err.message),
+    );
+
+    // Shortcuts and windowTitle reject loop-scoped state
+    function ShortcutInLoop() {
+      const [flag, setFlag] = useUiState(false, "loopFlag");
+      useShortcut("CmdOrCtrl+K", setFlag.toggle, { when: flag });
+      return <Text>x</Text>;
+    }
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () =>
+          validateAndLowerNode(<For each={state.rows}>{() => <ShortcutInLoop />}</For>),
+        ),
+      (err: unknown) => err instanceof StaticEvalError && /loop-scoped state/.test(err.message),
+    );
+
+    function TitleInLoop() {
+      const [lbl] = useUiState("x", "loopLbl");
+      useWindowTitle(lbl);
+      return <Text>x</Text>;
+    }
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () =>
+          validateAndLowerNode(<For each={state.rows}>{() => <TitleInLoop />}</For>),
+        ),
+      (err: unknown) => err instanceof StaticEvalError && /useWindowTitle\(\) cannot reference loop-scoped/.test(err.message),
+    );
+  });
+
+  test("dynamic useUiState setters emit set_expr while static literals keep set_bool/set_number/set_string, and composable batch() supports route/theme/undefined", () => {
+    const model = createContractModelProxy<{ name: StrExpr; limit: NumExpr }>({
+      fields: { name: "str", limit: "num" },
+    });
+    const save = createContractAction<[]>("Save");
+
+    const ir = runWithEvalContext({}, () => {
+      const route = useRoute();
+      const theme = useTheme();
+      const [open, setOpen] = useUiState(false, "open");
+      const [count, setCount] = useUiState(1, "count");
+      const [title, setTitle] = useUiState("", "title");
+      const [items] = useUiState(["alpha", "beta"] as const, "items");
+
+      // Mismatched dynamic setter kinds throw StaticEvalError
+      assert.throws(() => setOpen(title as unknown as boolean), StaticEvalError);
+      assert.throws(() => setCount(title as unknown as number), StaticEvalError);
+      assert.throws(() => setTitle(count as unknown as string), StaticEvalError);
+
+      // Empty or all-falsy batch throws
+      assert.throws(() => batch(undefined, false, null), StaticEvalError);
+
+      return validateAndLowerNode(
+        <Column>
+          <Button onClick={setOpen(true)}>StaticBool</Button>
+          <Button onClick={setOpen(open.not())}>DynBool</Button>
+          <Button onClick={setCount(42)}>StaticNum</Button>
+          <Button onClick={setCount(count.add(model.limit))}>DynNum</Button>
+          <Button onClick={setTitle("hello")}>StaticStr</Button>
+          <Button onClick={setTitle(model.name)}>DynStr</Button>
+          <Button
+            onClick={batch(
+              undefined,
+              false,
+              null,
+              setOpen(false),
+              setTitle.clear,
+              save,
+              route.push("/home"),
+              route.clearError,
+              theme.toggle,
+            )}
+          >
+            ComposableBatch
+          </Button>
+          <For each={items}>
+            {(item, idx) => (
+              <Button onClick={batch(setTitle(item), setCount(idx))}>Pick</Button>
+            )}
+          </For>
+        </Column>,
+      );
+    });
+
+    const buttons = findNodes(ir, (n) => n.tag === "Button");
+    assert.deepEqual(buttons[0]?.props.on_press, {
+      kind: "local_action",
+      ops: [{ op: "set_bool", field: "open", value: true }],
+    });
+    assert.deepEqual(buttons[1]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_expr",
+          field: "open",
+          value_kind: "bool",
+          expr: {
+            kind: "op_call",
+            op: "not",
+            args: [{ kind: "state", path: ["open"], source: "ui" }],
+          },
+        },
+      ],
+    });
+    assert.deepEqual(buttons[2]?.props.on_press, {
+      kind: "local_action",
+      ops: [{ op: "set_number", field: "count", value: 42 }],
+    });
+    assert.deepEqual(buttons[3]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_expr",
+          field: "count",
+          value_kind: "number",
+          expr: {
+            kind: "op_call",
+            op: "num_add",
+            args: [
+              { kind: "state", path: ["count"], source: "ui" },
+              { kind: "state", path: ["limit"], source: "data" },
+            ],
+          },
+        },
+      ],
+    });
+    assert.deepEqual(buttons[4]?.props.on_press, {
+      kind: "local_action",
+      ops: [{ op: "set_string", field: "title", value: "hello" }],
+    });
+    assert.deepEqual(buttons[5]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_expr",
+          field: "title",
+          value_kind: "string",
+          expr: { kind: "state", path: ["name"], source: "data" },
+        },
+      ],
+    });
+
+    assert.deepEqual(buttons[6]?.props.on_press, {
+      kind: "combined_action",
+      actions: [
+        {
+          kind: "local_action",
+          ops: [
+            { op: "set_bool", field: "open", value: false },
+            { op: "clear_string", field: "title" },
+          ],
+        },
+        { kind: "contract_action", variant: "Save" },
+        { kind: "route_action", action: "push", href: "/home" },
+        { kind: "router_action", action: "clear_error" },
+        { kind: "theme_action", action: "toggle" },
+      ],
+    });
+
+    assert.deepEqual(buttons[7]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_expr",
+          field: "title",
+          value_kind: "string",
+          expr: { kind: "loop_item", var_name: "item", path: [] },
+        },
+        {
+          op: "set_expr",
+          field: "count",
+          value_kind: "number",
+          expr: { kind: "loop_index", var_name: "index" },
+        },
+      ],
+    });
+  });
+
+  test("parses Rust struct contracts (Vec<Project>), generates ProjectExpr & structs proxy metadata, and supports filter/map/find/each + nested loops", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "draki-struct-contract-"));
+    try {
+      const rsPath = join(dir, "page.rs");
+      const genPath = join(dir, ".draki/page.gen.ts");
+      await writeFile(
+        rsPath,
+        `use draki_contract::{draki_actions, draki_enum, draki_model};
+
+#[draki_enum]
+pub enum Priority {
+    High,
+    Normal,
+}
+
+#[derive(Clone, Debug)]
+pub struct Meta {
+    pub owner: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Project {
+    pub id: usize,
+    pub title: String,
+    pub active: bool,
+    pub priority: Priority,
+    pub tags: Vec<String>,
+    pub meta: Meta,
+}
+
+#[draki_model]
+pub struct State {
+    pub projects: Vec<Project>,
+    pub featured: Project,
+}
+
+#[draki_actions]
+impl State {
+    pub fn active_projects(&self) -> Vec<Project> {
+        self.projects.iter().filter(|p| p.active).cloned().collect()
+    }
+}
+`,
+        "utf8",
+      );
+
+      const spec = await parseRustContract(rsPath, genPath);
+      assert.ok(spec);
+      assert.equal(spec.structs?.length, 2);
+      const projectStruct = spec.structs?.find((s) => s.name === "Project");
+      assert.ok(projectStruct);
+      assert.deepEqual(
+        projectStruct.fields.map((f) => [f.name, f.tsType]),
+        [
+          ["id", "number"],
+          ["title", "string"],
+          ["active", "boolean"],
+          ["priority", "Priority"],
+          ["tags", "readonly string[]"],
+          ["meta", "Meta"],
+        ],
+      );
+
+      const generated = generateContractTs(spec);
+      assert.ok(generated.includes("export interface MetaExpr {"));
+      assert.ok(generated.includes("export interface ProjectExpr {"));
+      assert.ok(generated.includes("readonly id: NumExpr;"));
+      assert.ok(generated.includes("readonly title: StrExpr;"));
+      assert.ok(generated.includes("readonly active: BoolExpr;"));
+      assert.ok(generated.includes("readonly priority: StrExpr<Priority>;"));
+      assert.ok(generated.includes("readonly tags: ListExpr<string>;"));
+      assert.ok(generated.includes("readonly meta: MetaExpr;"));
+      assert.ok(generated.includes("readonly projects: ListExpr<ProjectExpr>;"));
+      assert.ok(generated.includes("readonly featured: ProjectExpr;"));
+      assert.ok(generated.includes("active_projects(): ListExpr<ProjectExpr>;"));
+      assert.ok(generated.includes("structs: {"));
+
+      // Exercise the generated proxy schema directly
+      interface MetaExpr {
+        readonly owner: StrExpr;
+      }
+      interface ProjectExpr {
+        readonly id: NumExpr;
+        readonly title: StrExpr;
+        readonly active: BoolExpr;
+        readonly priority: StrExpr<"high" | "normal">;
+        readonly tags: ListExpr<string>;
+        readonly meta: MetaExpr;
+      }
+      interface Model {
+        readonly projects: ListExpr<ProjectExpr>;
+        readonly featured: ProjectExpr;
+      }
+
+      resetLambdaVarCounter();
+      const model = createContractModelProxy<Model>({
+        structs: {
+          Meta: { owner: "str" },
+          Project: {
+            id: "num",
+            title: "str",
+            active: "bool",
+            priority: "str",
+            tags: "list_str",
+            meta: { struct: "Meta" },
+          },
+        },
+        fields: {
+          projects: { listStruct: "Project" },
+          featured: { struct: "Project" },
+        },
+      });
+
+      const filtered = model.projects.filter((p) =>
+        p.active.and(p.title.containsCi("draki")),
+      );
+      assert.deepEqual(toIrExpr(filtered), {
+        kind: "op_call",
+        op: "filter",
+        is_list: true,
+        args: [
+          { kind: "state", path: ["projects"], source: "data" },
+          {
+            kind: "op_lambda",
+            params: ["__u0"],
+            body: {
+              kind: "op_call",
+              op: "and",
+              args: [
+                { kind: "op_var", name: "__u0", path: ["active"] },
+                {
+                  kind: "op_call",
+                  op: "str_contains_ci",
+                  args: [
+                    { kind: "op_var", name: "__u0", path: ["title"] },
+                    { kind: "literal_string", value: "draki" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      const titles = model.projects.map((p) => p.title);
+      assert.deepEqual(toIrExpr(titles), {
+        kind: "op_call",
+        op: "map",
+        is_list: true,
+        args: [
+          { kind: "state", path: ["projects"], source: "data" },
+          {
+            kind: "op_lambda",
+            params: ["__u1"],
+            body: { kind: "op_var", name: "__u1", path: ["title"] },
+          },
+        ],
+      });
+
+      const projectsRef = { kind: "state", path: ["projects"], source: "data" } as const;
+
+      const hasFirst = model.projects.find((p) => p.id.eq(1)).isSome();
+      assert.deepEqual(toIrExpr(hasFirst), {
+        kind: "op_call",
+        op: "is_some",
+        args: [
+          {
+            kind: "op_call",
+            op: "find",
+            args: [
+              projectsRef,
+              {
+                kind: "op_lambda",
+                params: ["__u2"],
+                body: {
+                  kind: "op_call",
+                  op: "num_eq",
+                  args: [
+                    { kind: "op_var", name: "__u2", path: ["id"] },
+                    { kind: "literal_number", value: 1 },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const anyHigh = model.projects.any((p) => p.priority.eq("high"));
+      assert.deepEqual(toIrExpr(anyHigh), {
+        kind: "op_call",
+        op: "any",
+        args: [
+          projectsRef,
+          {
+            kind: "op_lambda",
+            params: ["__u3"],
+            body: {
+              kind: "op_call",
+              op: "str_eq",
+              args: [
+                { kind: "op_var", name: "__u3", path: ["priority"] },
+                { kind: "literal_string", value: "high" },
+              ],
+            },
+          },
+        ],
+      });
+      const allActive = model.projects.all((p) => p.active);
+      assert.deepEqual(toIrExpr(allActive), {
+        kind: "op_call",
+        op: "all",
+        args: [
+          projectsRef,
+          {
+            kind: "op_lambda",
+            params: ["__u4"],
+            body: { kind: "op_var", name: "__u4", path: ["active"] },
+          },
+        ],
+      });
+      const activeCount = model.projects.count((p) => p.active);
+      assert.deepEqual(toIrExpr(activeCount), {
+        kind: "op_call",
+        op: "count",
+        args: [
+          projectsRef,
+          {
+            kind: "op_lambda",
+            params: ["__u5"],
+            body: { kind: "op_var", name: "__u5", path: ["active"] },
+          },
+        ],
+      });
+      const firstOpt = model.projects.get(0).isNone();
+      assert.deepEqual(toIrExpr(firstOpt), {
+        kind: "op_call",
+        op: "is_none",
+        args: [
+          {
+            kind: "op_call",
+            op: "get",
+            args: [projectsRef, { kind: "literal_number", value: 0 }],
+          },
+        ],
+      });
+      assert.deepEqual(toIrExpr(model.featured.meta.owner), {
+        kind: "state",
+        path: ["featured", "meta", "owner"],
+        source: "data",
+      });
+
+      // Struct list `.each()` with nested `p.tags.each()` and per-item loop state!
+      const { ir, decls } = runWithEvalContext({}, ({ localStates }) => {
+        const root = validateAndLowerNode(
+          <Column>
+            {model.projects.each((p, idx) => (
+              <Column>
+                <Text>{p.title}</Text>
+                <Text>{p.meta.owner}</Text>
+                <Text>{idx}</Text>
+                {p.tags.each((tag, tagIdx) => {
+                  const [selected, setSelected] = useUiState(false, "tagSelected");
+                  return (
+                    <Row>
+                      <Button onClick={setSelected.toggle} data-selected={selected}>
+                        {tag}
+                      </Button>
+                      <Text>{tagIdx}</Text>
+                    </Row>
+                  );
+                })}
+              </Column>
+            ))}
+          </Column>,
+        );
+        return { ir: root, decls: localStates.decls };
+      });
+
+      const forNodes = findNodes(ir, (n) => n.tag === "For");
+      assert.equal(forNodes.length, 2);
+      // Outer For keeps depth-0 backwards compatibility (no item_var/index_var props)
+      assert.equal(forNodes[0]!.props.item_var, undefined);
+      assert.equal(forNodes[0]!.props.index_var, undefined);
+      // Inner For gets unique item_1 / index_1 loop variables and loop_item each
+      assert.deepEqual(forNodes[1]!.props.each, {
+        kind: "loop_item",
+        var_name: "item",
+        path: ["tags"],
+      });
+      assert.deepEqual(forNodes[1]!.props.item_var, { kind: "string", value: "item_1" });
+      assert.deepEqual(forNodes[1]!.props.index_var, { kind: "string", value: "index_1" });
+
+      // Per-item state inside nested For is tagged with index_1
+      assert.deepEqual(decls, [
+        { id: "tag_selected", kind: "bool", initial: false, scoped_by_index: true },
+      ]);
+      const innerBtn = findNodes(forNodes[1]!, (n) => n.tag === "Button")[0]!;
+      assert.deepEqual(innerBtn.props.on_press, {
+        kind: "local_action",
+        ops: [{ op: "toggle", field: "tag_selected", index_var: "index_1" }],
+      });
+      assert.deepEqual(innerBtn.children, [
+        { kind: "loop_item", var_name: "item_1", path: [] },
+      ]);
+      const innerTexts = findNodes(forNodes[1]!, (n) => n.tag === "Text");
+      assert.deepEqual(innerTexts[0]!.children, [{ kind: "loop_index", var_name: "index_1" }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("NumExpr arithmetic (.add, .sub, .mul, .div, .rem) lowers to draki_ops calls", () => {
+    const model = createContractModelProxy<{ a: NumExpr; b: NumExpr }>({
+      fields: { a: "num", b: "num" },
+    });
+
+    assert.deepEqual(toIrExpr(model.a.add(5)), {
+      kind: "op_call",
+      op: "num_add",
+      args: [
+        { kind: "state", path: ["a"], source: "data" },
+        { kind: "literal_number", value: 5 },
+      ],
+    });
+    assert.deepEqual(toIrExpr(model.a.sub(model.b)), {
+      kind: "op_call",
+      op: "num_sub",
+      args: [
+        { kind: "state", path: ["a"], source: "data" },
+        { kind: "state", path: ["b"], source: "data" },
+      ],
+    });
+    assert.deepEqual(toIrExpr(model.a.mul(2).div(3).rem(4)), {
+      kind: "op_call",
+      op: "num_rem",
+      args: [
+        {
+          kind: "op_call",
+          op: "num_div",
+          args: [
+            {
+              kind: "op_call",
+              op: "num_mul",
+              args: [
+                { kind: "state", path: ["a"], source: "data" },
+                { kind: "literal_number", value: 2 },
+              ],
+            },
+            { kind: "literal_number", value: 3 },
+          ],
+        },
+        { kind: "literal_number", value: 4 },
+      ],
+    });
+  });
+
+  test("preserves data-* / aria-* / role in IrNode.attrs, supports <ScrollArea onScroll>, and avoids source_guard false positives on local helper params", () => {
+    const onScrollAction = createContractAction<[]>("OnScroll");
+
+    const ir = runWithEvalContext({}, () => {
+      const [active] = useUiState(true, "active");
+      return validateAndLowerNode(
+        <ScrollArea
+          id="feed"
+          onScroll={onScrollAction}
+          role="region"
+          aria-label="Activity feed"
+          data-testid="feed-scroll"
+          data-active={active}
+        >
+          <Button
+            role="tab"
+            aria-selected={active}
+            aria-controls="panel-1"
+            data-testid="tab-btn"
+            data-a11y-role="tab"
+            data-a11y-label="Overview"
+          >
+            Overview
+          </Button>
+        </ScrollArea>,
+      );
+    });
+
+    assert.equal(ir.tag, "ScrollArea");
+    assert.deepEqual(ir.props.on_scroll, { kind: "contract_action", variant: "OnScroll" });
+    assert.deepEqual(ir.attrs, {
+      "data-testid": { kind: "string", value: "feed-scroll" },
+      "data-active": { kind: "state", path: ["active"], source: "ui" },
+      role: { kind: "string", value: "region" },
+      "aria-label": { kind: "string", value: "Activity feed" },
+    });
+    assert.equal(ir.debug?.testId, "feed-scroll");
+    assert.deepEqual(ir.debug?.dataAttrs, ["testid", "active"]);
+
+    const btn = ir.children[0];
+    assert.equal(btn?.kind, "node");
+    if (btn?.kind === "node") {
+      assert.deepEqual(btn.node.attrs, {
+        "data-testid": { kind: "string", value: "tab-btn" },
+        "data-a11y-role": { kind: "string", value: "tab" },
+        "data-a11y-label": { kind: "string", value: "Overview" },
+        role: { kind: "string", value: "tab" },
+        "aria-selected": { kind: "state", path: ["active"], source: "ui" },
+        "aria-controls": { kind: "string", value: "panel-1" },
+      });
+    }
+
+    // Empty `aria-` attribute throws cleanly
+    assert.throws(
+      () => validateAndLowerNode(<Container {...({ "aria-": "bad" } as Record<string, unknown>)} />),
+      (err: unknown) => err instanceof StaticEvalError && /Empty aria attribute name/.test(err.message),
+    );
+
+    // source_guard allows local helper functions with direct params/state/model parameters
+    assert.doesNotThrow(() =>
+      assertNoDynamicStateBranching(
+        `function buildSearchUrl(params: { q?: string; page?: number }): string {
+  if (params.q) return "/search?q=" + params.q;
+  return params.page ? "/p/" + params.page : "/";
+}
+const summarizeState = (state: { ready?: boolean }): string =>
+  state.ready ? "ready" : "pending";
+const formatModel = (model: { name?: string }) => !model.name || model.name ? "ok" : "none";
+export default function Page() {
+  const url = buildSearchUrl({ q: "rust" });
+  const label = summarizeState({ ready: true });
+  return <Text>{url} {label} {formatModel({})}</Text>;
+}`,
+        "helper-params.tsx",
+      ),
+    );
+
+    // source_guard STILL rejects default export component destructuring `{ state }` / `{ params }`
+    assert.throws(
+      () =>
+        assertNoDynamicStateBranching(
+          `export default function Page({ params }: { params: { id: string } }) {
+  if (params.id) return <Text>Yes</Text>;
+  return <Text>No</Text>;
+}`,
+          "bad-default.tsx",
+        ),
+      StaticEvalError,
+    );
+  });
+});

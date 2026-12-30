@@ -14,9 +14,11 @@ import {
   emitFontStruct,
   emitLength,
   emitPadding,
+  emitStateValueExpr,
   escapeRustString,
   formatFloat,
   formatIntOrFloat,
+  isScopedLocalState,
   readLength,
   readNumber,
   readPadding,
@@ -162,7 +164,9 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
     selectedExpr = node.props.value ? `Some(${emitAsStrExpr(node.props.value, ctx)})` : "None";
     handlerExpr = emitPayloadMessageClosure(handlerProp, "Select", "onChange", ctx, "v.to_string()");
   } else if (opts.kind === "state") {
-    optionsExpr = `&${statePathExpr(opts.path, ctx, opts.source)}[..]`;
+    optionsExpr = isScopedLocalState(opts.path, ctx, opts.source, opts.index_var)
+      ? emitStateValueExpr(opts.path, ctx, opts.source, opts.index_var)
+      : `&${statePathExpr(opts.path, ctx, opts.source)}[..]`;
     selectedExpr = node.props.value
       ? `Some(${emitAsStrExpr(node.props.value, ctx)}.to_string())`
       : "None";

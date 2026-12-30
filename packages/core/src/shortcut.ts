@@ -269,6 +269,13 @@ function assertNoLoopScopedIrExpr(
   boundVars: ReadonlySet<string>,
 ): void {
   switch (expr.kind) {
+    case "state":
+      if (expr.index_var !== undefined) {
+        throw new StaticEvalError(
+          `useShortcut("${keysLabel}") ${contextLabel} cannot reference loop-scoped state "${expr.path.join(".")}" (index "${expr.index_var}") because shortcuts are registered at page/layout scope outside <For> loops.`,
+        );
+      }
+      return;
     case "loop_item":
       throw new StaticEvalError(
         `useShortcut("${keysLabel}") ${contextLabel} cannot reference loop-scoped item "${expr.var_name}" because shortcuts are registered at page/layout scope outside <For> loops.`,
@@ -317,10 +324,24 @@ function validateShortcutAction(action: ShortcutActionIrValue, keysLabel: string
   }
   if (action.kind === "local_action") {
     for (const op of action.ops) {
-      if (op.op === "remove_at" && op.index_var !== undefined) {
+      if (op.op === "remove_at" && (op.index_var !== undefined || op.scope_index_var !== undefined)) {
+        const badIdx = op.index_var ?? op.scope_index_var!;
         throw new StaticEvalError(
-          `useShortcut("${keysLabel}") action cannot use loop-scoped index "${op.index_var}" in removeAt() because shortcuts are registered at page/layout scope outside <For> loops.`,
+          `useShortcut("${keysLabel}") action cannot use loop-scoped index "${badIdx}" in removeAt() because shortcuts are registered at page/layout scope outside <For> loops.`,
         );
+      }
+      if ("index_var" in op && op.index_var !== undefined) {
+        throw new StaticEvalError(
+          `useShortcut("${keysLabel}") action cannot use loop-scoped state "${op.field}" (index "${op.index_var}") because shortcuts are registered at page/layout scope outside <For> loops.`,
+        );
+      }
+      if (op.op === "push_from" && op.source_index_var !== undefined) {
+        throw new StaticEvalError(
+          `useShortcut("${keysLabel}") action cannot use loop-scoped state "${op.source_field}" (index "${op.source_index_var}") because shortcuts are registered at page/layout scope outside <For> loops.`,
+        );
+      }
+      if (op.op === "set_expr") {
+        assertNoLoopScopedIrExpr(op.expr, keysLabel, "action", EMPTY_BOUND_VARS);
       }
     }
     return;
@@ -388,6 +409,11 @@ export function lowerShortcutWhen(
   }
 
   if (binding.kind === "state") {
+    if (binding.index_var !== undefined) {
+      throw new StaticEvalError(
+        `useShortcut("${keysLabel}", ..., { when }) cannot reference loop-scoped state "${binding.path.join(".")}" (index "${binding.index_var}") because shortcuts are registered at page/layout scope outside <For> loops.`,
+      );
+    }
     if (binding.path.length === 0) {
       throw new StaticEvalError(
         `useShortcut("${keysLabel}", ..., { when }) cannot bind root state directly; pass a boolean field or expression.`,

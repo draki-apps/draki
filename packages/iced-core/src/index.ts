@@ -1,5 +1,6 @@
 import { join, resolve } from "node:path";
 import {
+  DEFAULT_ENGINE_CAPABILITIES,
   collectAllTreeRoots,
   type AppIrTree,
   type DrakiTarget,
@@ -49,6 +50,7 @@ export function iced(options: IcedTargetOptions): DrakiTarget {
 
   return {
     name: "iced",
+    capabilities: DEFAULT_ENGINE_CAPABILITIES.iced,
 
     emitAppRouter(tree: AppIrTree, ctx: EmitContext): GeneratedFile[] {
       const absOutDir = resolve(ctx.projectDir, options.outDir);

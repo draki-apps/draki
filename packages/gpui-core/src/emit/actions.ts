@@ -3,17 +3,31 @@ import {
   toPascalCase,
   type IrExpr,
   type IrValue,
+  type LocalStateOp,
   type PrimitiveTag,
 } from "@draki/core";
-import { COPY_RETURN_OPS } from "../ops_emit.ts";
-import type { EmitViewContext } from "./context.ts";
-import { emitIrExpr } from "./expr.ts";
+import { COPY_RETURN_OPS, STRING_RETURN_OPS } from "../ops_emit.ts";
+import { isLoopItemOwned, type EmitViewContext } from "./context.ts";
+import { emitIrBoolExpr, emitIrExpr } from "./expr.ts";
 import {
   assertIdent,
   escapeRustString,
   loopItemExpr,
   statePathExpr,
 } from "./primitives.ts";
+
+/** Returns `true` when `val` is a unit action (does not expect an event payload argument). */
+export function isUnitActionValue(val: IrValue): boolean {
+  return (
+    val.kind === "router_action" ||
+    val.kind === "theme_action" ||
+    val.kind === "route_action" ||
+    val.kind === "local_action" ||
+    val.kind === "combined_action" ||
+    (val.kind === "contract_action" &&
+      ((val.args && val.args.length > 0) || !val.acceptsPayload))
+  );
+}
 
 function resolveMsgEnumPath(
   kind: "data" | "ui" | "default",
@@ -60,8 +74,11 @@ function emitContractActionArg(
     return `${prefix}${assertIdent(enumType, "contract enum")}::${assertIdent(toPascalCase(arg.value), "contract enum variant")}`;
   }
   if (arg.kind === "literal_string") return `${escapeRustString(arg.value)}.to_string()`;
+  if (arg.kind === "param") {
+    return `params.${assertIdent(arg.name, "route param")}.to_string()`;
+  }
   if (arg.kind === "state") {
-    const code = statePathExpr(arg.path, ctx, arg.source);
+    const code = statePathExpr(arg.path, ctx, arg.source, arg.index_var);
     if (arg.source !== "data" && arg.path.length === 1 && ctx.autoMessages) {
       const decl = ctx.autoMessages.decls.find((d) => d.id === arg.path[0]);
       if (decl?.kind === "bool" || decl?.kind === "int" || decl?.kind === "float") {
@@ -69,6 +86,12 @@ function emitContractActionArg(
       }
       if (decl?.kind === "text_editor") {
         return `${code}.text().to_string()`;
+      }
+      if (decl && "scoped_by_index" in decl && decl.scoped_by_index && arg.index_var) {
+        if (decl.kind === "string") return `${code}.to_string()`;
+        if (decl.kind === "string_list") {
+          return decl.initial.length === 0 ? `${code}.to_vec()` : code;
+        }
       }
     }
     return `${code}.clone()`;
@@ -84,6 +107,37 @@ function emitContractActionArg(
     return `${code}.clone()`;
   }
   return code;
+}
+
+function emitSetExprArg(
+  op: Extract<LocalStateOp, { op: "set_expr" }>,
+  ctx: EmitViewContext,
+): string {
+  const decl = ctx.autoMessages?.decls.find((d) => d.id === op.field);
+  const targetKind = decl?.kind ?? (op.value_kind === "number" ? "int" : op.value_kind);
+  if (targetKind === "bool") {
+    return emitIrBoolExpr(op.expr, ctx);
+  }
+  if (targetKind === "int" || targetKind === "float") {
+    const rustTy = targetKind === "float" ? "f32" : "i32";
+    const code = emitIrExpr(op.expr, ctx);
+    const deref =
+      op.expr.kind === "loop_item" &&
+      !isLoopItemOwned(op.expr.var_name, ctx) &&
+      op.expr.path.length === 0
+        ? `(*${code})`
+        : `(${code})`;
+    return `${deref} as ${rustTy}`;
+  }
+  const code = emitIrExpr(op.expr, ctx);
+  if (
+    op.expr.kind === "op_call" &&
+    STRING_RETURN_OPS.has(op.expr.op) &&
+    !ctx.hoistPool?.isHoistedIdent(code)
+  ) {
+    return code;
+  }
+  return `(${code}).to_string()`;
 }
 
 function emitLocalContractAction(
@@ -114,14 +168,13 @@ function emitLocalUiAction(
     );
   }
   const enumPath = resolveMsgEnumPath("ui", tag, propName, ctx);
-  const only = val.ops.length === 1 ? val.ops[0]! : undefined;
-  let variantExpr: string;
-  if (only && only.op === "remove_at" && only.index_var !== undefined) {
-    const variant = ctx.autoMessages.registerIndexedRemove(only.field);
-    variantExpr = `${variant}(${assertIdent(only.index_var, "loop index")})`;
-  } else {
-    variantExpr = ctx.autoMessages.registerAction(val.ops);
-  }
+  const info = ctx.autoMessages.registerActionWithParams(val.ops);
+  const callArgs: string[] = [
+    ...info.indexVars.map((v) => assertIdent(v, "loop index")),
+    ...info.setExprOps.map((se) => emitSetExprArg(se, ctx)),
+  ];
+  const variantExpr =
+    callArgs.length > 0 ? `${info.variantName}(${callArgs.join(", ")})` : info.variantName;
   const inner = `${enumPath}::${variantExpr}`;
   return ctx.uiMsgWrap ? ctx.uiMsgWrap(inner) : inner;
 }
@@ -181,25 +234,27 @@ export function emitAppMessageExpr(
     if (val.actions.length === 0) {
       throw new StaticEvalError(`<${tag} ${propName}> combined action cannot be empty.`);
     }
-    const innerMsgs = val.actions.map((act) =>
-      act.kind === "contract_action"
-        ? emitLocalContractAction(act, tag, propName, ctx)
-        : emitLocalUiAction(act, tag, propName, ctx),
-    );
-    if (innerMsgs.length === 1) {
-      return wrapAppMessage(innerMsgs[0]!, tag, propName, ctx);
+    if (val.actions.length === 1) {
+      return emitAppMessageExpr(val.actions[0]!, tag, propName, ctx);
     }
-    if (!ctx.batchMsgCtor) {
-      throw new StaticEvalError(
-        `<${tag} ${propName}> combines actions across contract/UI state without a Batch message enum.`,
+    const allUnitLocal = val.actions.every(
+      (act) => act.kind === "contract_action" || act.kind === "local_action",
+    );
+    if (allUnitLocal && ctx.batchMsgCtor) {
+      const innerMsgs = val.actions.map((act) =>
+        act.kind === "contract_action"
+          ? emitLocalContractAction(act, tag, propName, ctx)
+          : emitLocalUiAction(act as Extract<IrValue, { kind: "local_action" }>, tag, propName, ctx),
+      );
+      return wrapAppMessage(
+        `${ctx.batchMsgCtor}(vec![${innerMsgs.join(", ")}])`,
+        tag,
+        propName,
+        ctx,
       );
     }
-    return wrapAppMessage(
-      `${ctx.batchMsgCtor}(vec![${innerMsgs.join(", ")}])`,
-      tag,
-      propName,
-      ctx,
-    );
+    const appMsgs = val.actions.map((act) => emitAppMessageExpr(act, tag, propName, ctx));
+    return `AppMessage::Batch(vec![${appMsgs.join(", ")}])`;
   }
   throw new StaticEvalError(
     `<${tag} ${propName}> expected contract action, useUiState() action, router/route action (useRoute()), or theme action binding.`,
@@ -214,21 +269,14 @@ export function emitPayloadAppMessageExpr(
   ctx: EmitViewContext,
   payloadExpr: string,
 ): string {
-  if (
-    val.kind === "router_action" ||
-    val.kind === "theme_action" ||
-    val.kind === "route_action" ||
-    val.kind === "local_action" ||
-    val.kind === "combined_action" ||
-    (val.kind === "contract_action" &&
-      ((val.args && val.args.length > 0) || !val.acceptsPayload))
-  ) {
+  if (isUnitActionValue(val)) {
     return emitAppMessageExpr(val, tag, propName, ctx);
   }
 
   let variant: string;
   let enumPath: string;
   let wrap: ((inner: string) => string) | undefined;
+  let argList = payloadExpr;
 
   if (val.kind === "local_setter") {
     if (!ctx.autoMessages) {
@@ -236,9 +284,16 @@ export function emitPayloadAppMessageExpr(
         `<${tag} ${propName}> uses useUiState() setter outside an auto-state module.`,
       );
     }
-    variant = ctx.autoMessages.registerSetter(val.field, val.formatTemplate);
+    const decl = ctx.autoMessages.decls.find((d) => d.id === val.field);
+    const isScoped = Boolean(
+      val.index_var && decl && "scoped_by_index" in decl && decl.scoped_by_index,
+    );
+    variant = ctx.autoMessages.registerSetter(val.field, val.formatTemplate, isScoped);
     enumPath = resolveMsgEnumPath("ui", tag, propName, ctx);
     wrap = ctx.uiMsgWrap;
+    if (isScoped && val.index_var) {
+      argList = `${assertIdent(val.index_var, "loop index")}, ${payloadExpr}`;
+    }
   } else if (val.kind === "local_widget_action") {
     if (!ctx.autoMessages) {
       throw new StaticEvalError(
@@ -263,7 +318,7 @@ export function emitPayloadAppMessageExpr(
     );
   }
 
-  const raw = `${enumPath}::${variant}(${payloadExpr})`;
+  const raw = `${enumPath}::${variant}(${argList})`;
   const inner = wrap ? wrap(raw) : raw;
   return wrapAppMessage(inner, tag, propName, ctx);
 }

@@ -1,16 +1,19 @@
-//! Pure-Rust virtual DOM renderer producing HTML, scoped CSS, and queryable event trees.
+//! Pure-Rust virtual DOM renderer producing `VNode` trees, HTML, scoped CSS, and queryable event trees.
 
 use std::collections::{BTreeMap, HashSet};
 
 use draki_runtime::ThemeMode;
 
+use crate::lottie::{WebLottieManager, build_lottie_frame_vnodes, lottie_view_box_dims};
 use crate::node::{WebHandlers, WebNode, WebNodeKind, WebTextSpan};
+use crate::qr::encode_qr_svg_data;
 use crate::sanitize::{
     is_url_attr, sanitize_attr_name, sanitize_html_tag, sanitize_raw_html, sanitize_srcset,
     sanitize_svg_markup, sanitize_url_list,
 };
 pub(crate) use crate::sanitize::sanitize_url;
-use crate::style::WebStyle;
+use crate::style::{WebStyle, trim_float};
+use crate::vdom::{VElement, VHandlerFlags, VNamespace, VNode, serialize_vnodes_to_html};
 
 /// Flattened metadata snapshot of a rendered element used by tests and DOM reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,13 +27,14 @@ pub struct RenderedElement {
     pub text_content: String,
 }
 
-/// Rendered output of a [`WebNode`] tree: HTML markup, scoped CSS rules, element index,
-/// and interactive event handlers keyed by `data-draki-id`.
+/// Rendered output of a [`WebNode`] tree: structured [`VNode`] tree, HTML markup, scoped CSS rules,
+/// element index, and interactive event handlers keyed by `data-draki-id`.
 pub struct RenderedTree<M> {
     pub html: String,
     pub scoped_css: String,
     pub elements: Vec<RenderedElement>,
     pub handlers: BTreeMap<String, WebHandlers<M>>,
+    pub vdom: Vec<VNode>,
 }
 
 impl<M> Default for RenderedTree<M> {
@@ -40,6 +44,7 @@ impl<M> Default for RenderedTree<M> {
             scoped_css: String::new(),
             elements: Vec::new(),
             handlers: BTreeMap::new(),
+            vdom: Vec::new(),
         }
     }
 }
@@ -157,7 +162,7 @@ impl<M> RenderCtx<M> {
     }
 }
 
-/// Renders a [`WebNode`] tree to HTML, scoped CSS, and a handler lookup table using [`ThemeMode::Dark`].
+/// Renders a [`WebNode`] tree to VDOM, HTML, scoped CSS, and a handler lookup table using [`ThemeMode::Dark`].
 pub fn render_tree<M: Clone>(
     node: &WebNode<M>,
     #[cfg(feature = "motion")] motion: Option<&mut crate::motion::WebMotionManager>,
@@ -176,28 +181,63 @@ pub fn render_tree<M: Clone>(
 pub fn render_tree_with_theme<M: Clone>(
     node: &WebNode<M>,
     theme: ThemeMode,
+    #[cfg(feature = "motion")] motion: Option<&mut crate::motion::WebMotionManager>,
+) -> RenderedTree<M> {
+    #[cfg(feature = "motion")]
+    {
+        render_tree_full(node, theme, motion, None)
+    }
+    #[cfg(not(feature = "motion"))]
+    {
+        render_tree_full(node, theme, None)
+    }
+}
+
+/// Renders a [`WebNode`] tree with full motion and baked Lottie playback manager integration.
+pub fn render_tree_full<M: Clone>(
+    node: &WebNode<M>,
+    theme: ThemeMode,
     #[cfg(feature = "motion")] mut motion: Option<&mut crate::motion::WebMotionManager>,
+    mut lottie: Option<&mut WebLottieManager>,
 ) -> RenderedTree<M> {
     let mut ctx = RenderCtx::new(theme);
     #[cfg(feature = "motion")]
-    let html = {
-        if let Some(mgr) = motion.as_deref_mut() {
-            mgr.begin_render();
-        }
-        let out = render_node(node, &mut ctx, motion.as_deref_mut(), None);
-        if let Some(mgr) = motion {
-            mgr.end_render();
-        }
-        out
-    };
+    if let Some(mgr) = motion.as_deref_mut() {
+        mgr.begin_render();
+    }
+    if let Some(mgr) = lottie.as_deref_mut() {
+        mgr.begin_render();
+    }
+
+    #[cfg(feature = "motion")]
+    let root_vnode = build_vnode(
+        node,
+        &mut ctx,
+        motion.as_deref_mut(),
+        lottie.as_deref_mut(),
+        None,
+        None,
+    );
     #[cfg(not(feature = "motion"))]
-    let html = render_node(node, &mut ctx, None);
+    let root_vnode = build_vnode(node, &mut ctx, lottie.as_deref_mut(), None, None);
+
+    #[cfg(feature = "motion")]
+    if let Some(mgr) = motion {
+        mgr.end_render();
+    }
+    if let Some(mgr) = lottie {
+        mgr.end_render();
+    }
+
+    let vdom = root_vnode.into_iter().collect::<Vec<_>>();
+    let html = serialize_vnodes_to_html(&vdom);
 
     RenderedTree {
         html,
         scoped_css: ctx.css_rules.join("\n"),
         elements: ctx.elements,
         handlers: ctx.handlers,
+        vdom,
     }
 }
 
@@ -237,17 +277,28 @@ pub fn render_document_html<M>(
     )
 }
 
-fn render_node<M: Clone>(
+fn build_vnode<M: Clone>(
     node: &WebNode<M>,
     ctx: &mut RenderCtx<M>,
     #[cfg(feature = "motion")] mut motion: Option<&mut crate::motion::WebMotionManager>,
+    mut lottie: Option<&mut WebLottieManager>,
     extra_style: Option<&WebStyle>,
-) -> String {
+    fallback_key: Option<&str>,
+) -> Option<VNode> {
     let draki_id = ctx.alloc_id(node.id.as_deref());
     let mut merged_style = node.style.clone();
     if let Some(extra) = extra_style {
         merged_style.merge_from(extra);
     }
+    let key = resolve_reconcile_key(node, fallback_key);
+    let handlers = VHandlerFlags::from_handlers(&node.handlers);
+    let meta = NodeBuildMeta {
+        draki_id: &draki_id,
+        key,
+        node,
+        style: &merged_style,
+        handlers,
+    };
 
     ctx.push_pseudo_rules(
         &draki_id,
@@ -256,69 +307,92 @@ fn render_node<M: Clone>(
         node.focus_style.as_ref(),
     );
 
-    if has_any_handler(&node.handlers) {
+    if handlers.any() {
         ctx.handlers.insert(draki_id.clone(), node.handlers.clone());
     }
 
     match &node.kind {
-        WebNodeKind::Empty => String::new(),
+        WebNodeKind::Empty => None,
         WebNodeKind::Fragment(children) => {
-            let mut out = String::new();
+            let mut vchildren = Vec::with_capacity(children.len());
             for child in children {
                 #[cfg(feature = "motion")]
-                let piece = render_node(child, ctx, motion.as_deref_mut(), None);
+                let built = build_vnode(
+                    child,
+                    ctx,
+                    motion.as_deref_mut(),
+                    lottie.as_deref_mut(),
+                    None,
+                    None,
+                );
                 #[cfg(not(feature = "motion"))]
-                let piece = render_node(child, ctx, None);
-                out.push_str(&piece);
+                let built = build_vnode(child, ctx, lottie.as_deref_mut(), None, None);
+                if let Some(vn) = built {
+                    vchildren.push(vn);
+                }
             }
-            out
+            Some(VNode::Fragment(vchildren))
         }
         WebNodeKind::Text(content) => {
             ctx.push_element(&draki_id, "span", node, &[], content.clone());
-            let open = format_open_tag("span", &draki_id, node, &merged_style, &[]);
-            format!("{open}{}</span>", escape_html(content))
+            Some(VNode::Element(build_html_element(
+                "span",
+                &meta,
+                &[],
+                vec![VNode::Text(content.clone())],
+            )))
         }
         WebNodeKind::RichText(spans) => {
-            let mut inner = String::new();
             let mut plain = String::new();
+            let mut vspans = Vec::with_capacity(spans.len());
             for span in spans {
                 plain.push_str(&span.text);
-                inner.push_str(&render_text_span(span));
+                vspans.push(build_text_span_vnode(span));
             }
             ctx.push_element(&draki_id, "p", node, &[], plain);
-            let open = format_open_tag("p", &draki_id, node, &merged_style, &[]);
-            format!("{open}{inner}</p>")
+            Some(VNode::Element(build_html_element("p", &meta, &[], vspans)))
         }
         WebNodeKind::RawHtml { tag, html } => {
             let safe_tag = sanitize_html_tag(tag);
-            let is_void = matches!(safe_tag.as_str(), "hr" | "br" | "img" | "input");
+            let is_void = is_void_html_tag(&safe_tag);
             let safe_html = sanitize_raw_html(html);
             ctx.push_element(&draki_id, &safe_tag, node, &[], String::new());
-            let open = format_open_tag(&safe_tag, &draki_id, node, &merged_style, &[]);
-            if is_void {
-                open
-            } else {
-                format!("{open}{safe_html}</{safe_tag}>")
+            let mut el = build_html_element(&safe_tag, &meta, &[], Vec::new());
+            el.is_void = is_void;
+            if !is_void {
+                el.raw_html = Some(safe_html);
             }
+            Some(VNode::Element(el))
         }
         WebNodeKind::Element { tag, children } => {
             let safe_tag = sanitize_html_tag(tag);
-            let is_void = matches!(safe_tag.as_str(), "hr" | "br" | "img" | "input");
+            let is_void = is_void_html_tag(&safe_tag);
             ctx.push_element(&draki_id, &safe_tag, node, &[], String::new());
-            let open = format_open_tag(&safe_tag, &draki_id, node, &merged_style, &[]);
-            if is_void {
-                open
+            let vchildren = if is_void {
+                Vec::new()
             } else {
-                let mut inner = String::new();
+                let mut out = Vec::with_capacity(children.len());
                 for child in children {
                     #[cfg(feature = "motion")]
-                    let piece = render_node(child, ctx, motion.as_deref_mut(), None);
+                    let built = build_vnode(
+                        child,
+                        ctx,
+                        motion.as_deref_mut(),
+                        lottie.as_deref_mut(),
+                        None,
+                        None,
+                    );
                     #[cfg(not(feature = "motion"))]
-                    let piece = render_node(child, ctx, None);
-                    inner.push_str(&piece);
+                    let built = build_vnode(child, ctx, lottie.as_deref_mut(), None, None);
+                    if let Some(vn) = built {
+                        out.push(vn);
+                    }
                 }
-                format!("{open}{inner}</{safe_tag}>")
-            }
+                out
+            };
+            let mut el = build_html_element(&safe_tag, &meta, &[], vchildren);
+            el.is_void = is_void;
+            Some(VNode::Element(el))
         }
         WebNodeKind::Input {
             input_type,
@@ -335,7 +409,10 @@ fn render_node<M: Clone>(
                 extra.push(("disabled", "true"));
             }
             ctx.push_element(&draki_id, "input", node, &extra, value.clone());
-            format_open_tag("input", &draki_id, node, &merged_style, &extra)
+            let mut el = build_html_element("input", &meta, &extra, Vec::new());
+            el.is_void = true;
+            el.input_value = Some(value.clone());
+            Some(VNode::Element(el))
         }
         WebNodeKind::TextArea {
             value,
@@ -352,8 +429,9 @@ fn render_node<M: Clone>(
                 extra.push(("disabled", "true"));
             }
             ctx.push_element(&draki_id, "textarea", node, &extra, value.clone());
-            let open = format_open_tag("textarea", &draki_id, node, &merged_style, &extra);
-            format!("{open}{}</textarea>", escape_html(value))
+            let mut el = build_html_element("textarea", &meta, &extra, Vec::new());
+            el.input_value = Some(value.clone());
+            Some(VNode::Element(el))
         }
         WebNodeKind::Checkbox {
             checked,
@@ -378,11 +456,14 @@ fn render_node<M: Clone>(
                 extra.push(("disabled", "true"));
             }
             ctx.push_element(&draki_id, "input", node, &extra, label.clone());
-            let open = format_open_tag("input", &draki_id, node, &merged_style, &extra);
+            let mut input_el = build_html_element("input", &meta, &extra, Vec::new());
+            input_el.is_void = true;
+            input_el.input_checked = Some(*checked);
             if label.is_empty() {
-                open
+                Some(VNode::Element(input_el))
             } else {
-                format!("<label>{open}<span>{}</span></label>", escape_html(label))
+                input_el.key = None;
+                Some(wrap_labeled_input(input_el, label, meta.key))
             }
         }
         WebNodeKind::Slider {
@@ -407,15 +488,22 @@ fn render_node<M: Clone>(
                 extra.push(("disabled", "true"));
             }
             ctx.push_element(&draki_id, "input", node, &extra, val_s.clone());
-            format_open_tag("input", &draki_id, node, &merged_style, &extra)
+            let mut el = build_html_element("input", &meta, &extra, Vec::new());
+            el.is_void = true;
+            el.input_value = Some(val_s);
+            Some(VNode::Element(el))
         }
         WebNodeKind::Progress { value, max } => {
             let val_s = value.to_string();
             let max_s = max.to_string();
             let extra = [("value", val_s.as_str()), ("max", max_s.as_str())];
             ctx.push_element(&draki_id, "progress", node, &extra, val_s.clone());
-            let open = format_open_tag("progress", &draki_id, node, &merged_style, &extra);
-            format!("{open}</progress>")
+            Some(VNode::Element(build_html_element(
+                "progress",
+                &meta,
+                &extra,
+                Vec::new(),
+            )))
         }
         WebNodeKind::Select {
             options,
@@ -434,27 +522,49 @@ fn render_node<M: Clone>(
                 &extra,
                 selected.clone().unwrap_or_default(),
             );
-            let open = format_open_tag("select", &draki_id, node, &merged_style, &extra);
-            let mut inner = String::new();
+            let mut option_nodes = Vec::with_capacity(options.len() + 1);
             if selected.is_none() && !placeholder.is_empty() {
-                inner.push_str(&format!(
-                    "<option value=\"\" disabled selected>{}</option>",
-                    escape_html(placeholder)
-                ));
+                let mut attrs = BTreeMap::new();
+                attrs.insert("value".to_string(), String::new());
+                attrs.insert("disabled".to_string(), String::new());
+                attrs.insert("selected".to_string(), String::new());
+                option_nodes.push(VNode::Element(VElement {
+                    tag: "option".to_string(),
+                    ns: VNamespace::Html,
+                    draki_id: None,
+                    key: Some("placeholder".to_string()),
+                    attrs,
+                    input_value: None,
+                    input_checked: None,
+                    is_void: false,
+                    raw_html: None,
+                    handlers: VHandlerFlags::default(),
+                    children: vec![VNode::Text(placeholder.clone())],
+                }));
             }
             for opt in options {
-                let sel = if selected.as_deref() == Some(opt.as_str()) {
-                    " selected"
-                } else {
-                    ""
-                };
-                inner.push_str(&format!(
-                    "<option value=\"{}\"{sel}>{}</option>",
-                    escape_attr(opt),
-                    escape_html(opt)
-                ));
+                let mut attrs = BTreeMap::new();
+                attrs.insert("value".to_string(), opt.clone());
+                if selected.as_deref() == Some(opt.as_str()) {
+                    attrs.insert("selected".to_string(), String::new());
+                }
+                option_nodes.push(VNode::Element(VElement {
+                    tag: "option".to_string(),
+                    ns: VNamespace::Html,
+                    draki_id: None,
+                    key: Some(format!("opt:{opt}")),
+                    attrs,
+                    input_value: None,
+                    input_checked: None,
+                    is_void: false,
+                    raw_html: None,
+                    handlers: VHandlerFlags::default(),
+                    children: vec![VNode::Text(opt.clone())],
+                }));
             }
-            format!("{open}{inner}</select>")
+            let mut el = build_html_element("select", &meta, &extra, option_nodes);
+            el.input_value = Some(selected.clone().unwrap_or_default());
+            Some(VNode::Element(el))
         }
         WebNodeKind::Radio {
             name,
@@ -475,8 +585,11 @@ fn render_node<M: Clone>(
                 extra.push(("disabled", "true"));
             }
             ctx.push_element(&draki_id, "input", node, &extra, label.clone());
-            let open = format_open_tag("input", &draki_id, node, &merged_style, &extra);
-            format!("<label>{open}<span>{}</span></label>", escape_html(label))
+            let mut input_el = build_html_element("input", &meta, &extra, Vec::new());
+            input_el.key = None;
+            input_el.is_void = true;
+            input_el.input_checked = Some(*checked);
+            Some(wrap_labeled_input(input_el, label, meta.key))
         }
         WebNodeKind::Image { src, alt } => {
             let safe_src = sanitize_url(src, true);
@@ -486,14 +599,54 @@ fn render_node<M: Clone>(
             }
             extra.push(("alt", alt.as_str()));
             ctx.push_element(&draki_id, "img", node, &extra, alt.clone());
-            format_open_tag("img", &draki_id, node, &merged_style, &extra)
+            let mut el = build_html_element("img", &meta, &extra, Vec::new());
+            el.is_void = true;
+            Some(VNode::Element(el))
         }
         WebNodeKind::Svg { markup } => {
             let safe_svg = sanitize_svg_markup(markup);
             let extra = [("data-draki-svg", "true")];
             ctx.push_element(&draki_id, "div", node, &extra, String::new());
-            let open = format_open_tag("div", &draki_id, node, &merged_style, &extra);
-            format!("{open}{safe_svg}</div>")
+            let attrs = build_raw_svg_wrapper_attrs(node, &extra);
+            let key = meta.key;
+            Some(VNode::RawSvg {
+                draki_id,
+                key,
+                markup: safe_svg,
+                attrs,
+                style: merged_style.to_inline_css(),
+                handlers,
+            })
+        }
+        WebNodeKind::QrCode {
+            payload,
+            cell_size,
+            total_size,
+        } => Some(build_qr_code_vnode(
+            &meta,
+            payload,
+            *cell_size,
+            *total_size,
+            ctx,
+        )),
+        WebNodeKind::Lottie { program } => {
+            let state_key = if program.key.is_empty() {
+                draki_id.as_str()
+            } else {
+                program.key.as_str()
+            };
+            let frame_idx = if let Some(mgr) = lottie.as_deref_mut() {
+                mgr.evaluate(state_key, program)
+            } else {
+                program.resolve_frame(0.0).0
+            };
+            let lottie_meta = NodeBuildMeta {
+                key: meta
+                    .key
+                    .or_else(|| (!program.key.is_empty()).then(|| format!("lottie:{}", program.key))),
+                ..meta
+            };
+            Some(build_lottie_vnode(&lottie_meta, program.spec, frame_idx, ctx))
         }
         WebNodeKind::Canvas { width, height } => {
             let w_s = width.map(|w| w.to_string());
@@ -506,22 +659,39 @@ fn render_node<M: Clone>(
                 extra.push(("height", h));
             }
             ctx.push_element(&draki_id, "canvas", node, &extra, String::new());
-            let open = format_open_tag("canvas", &draki_id, node, &merged_style, &extra);
-            format!("{open}</canvas>")
+            Some(VNode::Element(build_html_element(
+                "canvas",
+                &meta,
+                &extra,
+                Vec::new(),
+            )))
         }
         WebNodeKind::Portal { target, children } => {
             let extra = [("data-draki-portal", target.as_str())];
             ctx.push_element(&draki_id, "div", node, &extra, String::new());
-            let open = format_open_tag("div", &draki_id, node, &merged_style, &extra);
-            let mut inner = String::new();
+            let mut vchildren = Vec::with_capacity(children.len());
             for child in children {
                 #[cfg(feature = "motion")]
-                let piece = render_node(child, ctx, motion.as_deref_mut(), None);
+                let built = build_vnode(
+                    child,
+                    ctx,
+                    motion.as_deref_mut(),
+                    lottie.as_deref_mut(),
+                    None,
+                    None,
+                );
                 #[cfg(not(feature = "motion"))]
-                let piece = render_node(child, ctx, None);
-                inner.push_str(&piece);
+                let built = build_vnode(child, ctx, lottie.as_deref_mut(), None, None);
+                if let Some(vn) = built {
+                    vchildren.push(vn);
+                }
             }
-            format!("{open}{inner}</div>")
+            Some(VNode::Element(build_html_element(
+                "div",
+                &meta,
+                &extra,
+                vchildren,
+            )))
         }
         #[cfg(feature = "motion")]
         WebNodeKind::Motion { spec, child } => {
@@ -539,11 +709,19 @@ fn render_node<M: Clone>(
                 )
             };
             if !mounted {
-                return String::new();
+                return None;
             }
             let mut combined = merged_style;
             combined.merge_from(&motion_style);
-            render_node(child, ctx, motion, Some(&combined))
+            let motion_key = format!("motion:{}", spec.key);
+            build_vnode(
+                child,
+                ctx,
+                motion,
+                lottie,
+                Some(&combined),
+                Some(&motion_key),
+            )
         }
         #[cfg(feature = "chart")]
         WebNodeKind::Chart {
@@ -566,13 +744,236 @@ fn render_node<M: Clone>(
                 .unwrap_or_default();
             let extra = [("data-draki-chart", "true")];
             ctx.push_element(&draki_id, "div", node, &extra, chart_label);
-            let open = format_open_tag("div", &draki_id, node, &merged_style, &extra);
-            format!("{open}{svg_markup}</div>")
+            let attrs = build_raw_svg_wrapper_attrs(node, &extra);
+            let key = meta.key;
+            Some(VNode::RawSvg {
+                draki_id,
+                key,
+                markup: svg_markup,
+                attrs,
+                style: merged_style.to_inline_css(),
+                handlers,
+            })
         }
     }
 }
 
-fn render_text_span(span: &WebTextSpan) -> String {
+struct NodeBuildMeta<'a, M> {
+    draki_id: &'a str,
+    key: Option<String>,
+    node: &'a WebNode<M>,
+    style: &'a WebStyle,
+    handlers: VHandlerFlags,
+}
+
+fn build_qr_code_vnode<M>(
+    meta: &NodeBuildMeta<'_, M>,
+    payload: &str,
+    cell_size: Option<f32>,
+    total_size: Option<f32>,
+    ctx: &mut RenderCtx<M>,
+) -> VNode {
+    let mut extra = Vec::new();
+    if !meta.node.attrs.contains_key("data-widget") {
+        extra.push(("data-widget", "qrcode"));
+    }
+    if !meta.node.attrs.contains_key("data-qr-value") {
+        extra.push(("data-qr-value", payload));
+    }
+    if !meta.node.attrs.contains_key("role") {
+        extra.push(("role", "img"));
+    }
+    if !meta.node.attrs.contains_key("aria-label") {
+        extra.push(("aria-label", "QR code"));
+    }
+
+    if let Some(qr) = encode_qr_svg_data(payload, cell_size, total_size) {
+        let vb = qr.view_box_size.to_string();
+        let view_box = format!("0 0 {vb} {vb}");
+        let px = trim_float(qr.pixel_size);
+        extra.push(("viewBox", view_box.as_str()));
+        extra.push(("width", px.as_str()));
+        extra.push(("height", px.as_str()));
+        ctx.push_element(meta.draki_id, "svg", meta.node, &extra, String::new());
+        let mut attrs = build_element_attrs("svg", meta.draki_id, meta.node, meta.style, &extra);
+        attrs.insert("xmlns".to_string(), VNamespace::SVG_NS.to_string());
+        attrs.insert("viewBox".to_string(), view_box);
+        attrs.insert("width".to_string(), px.clone());
+        attrs.insert("height".to_string(), px);
+        attrs.insert("shape-rendering".to_string(), "crispEdges".to_string());
+
+        let mut bg_attrs = BTreeMap::new();
+        bg_attrs.insert("width".to_string(), vb.clone());
+        bg_attrs.insert("height".to_string(), vb);
+        bg_attrs.insert("fill".to_string(), "#ffffff".to_string());
+
+        let mut path_attrs = BTreeMap::new();
+        path_attrs.insert("d".to_string(), qr.path_d);
+        path_attrs.insert("fill".to_string(), "#000000".to_string());
+
+        VNode::Element(VElement {
+            tag: "svg".to_string(),
+            ns: VNamespace::Svg,
+            draki_id: Some(meta.draki_id.to_string()),
+            key: meta.key.clone(),
+            attrs,
+            input_value: None,
+            input_checked: None,
+            is_void: false,
+            raw_html: None,
+            handlers: meta.handlers,
+            children: vec![
+                VNode::Element(VElement {
+                    tag: "rect".to_string(),
+                    ns: VNamespace::Svg,
+                    draki_id: None,
+                    key: None,
+                    attrs: bg_attrs,
+                    input_value: None,
+                    input_checked: None,
+                    is_void: false,
+                    raw_html: None,
+                    handlers: VHandlerFlags::default(),
+                    children: Vec::new(),
+                }),
+                VNode::Element(VElement {
+                    tag: "path".to_string(),
+                    ns: VNamespace::Svg,
+                    draki_id: None,
+                    key: None,
+                    attrs: path_attrs,
+                    input_value: None,
+                    input_checked: None,
+                    is_void: false,
+                    raw_html: None,
+                    handlers: VHandlerFlags::default(),
+                    children: Vec::new(),
+                }),
+            ],
+        })
+    } else {
+        extra.push(("data-qr-fallback", "true"));
+        let fallback_text = "QR payload exceeds capacity".to_string();
+        ctx.push_element(
+            meta.draki_id,
+            "div",
+            meta.node,
+            &extra,
+            fallback_text.clone(),
+        );
+        VNode::Element(build_html_element(
+            "div",
+            meta,
+            &extra,
+            vec![VNode::Element(VElement {
+                tag: "span".to_string(),
+                ns: VNamespace::Html,
+                draki_id: None,
+                key: None,
+                attrs: BTreeMap::new(),
+                input_value: None,
+                input_checked: None,
+                is_void: false,
+                raw_html: None,
+                handlers: VHandlerFlags::default(),
+                children: vec![VNode::Text(fallback_text)],
+            })],
+        ))
+    }
+}
+
+fn build_lottie_vnode<M>(
+    meta: &NodeBuildMeta<'_, M>,
+    spec: &crate::lottie::WebLottieSpec,
+    frame_idx: usize,
+    ctx: &mut RenderCtx<M>,
+) -> VNode {
+    let frame_str = frame_idx.to_string();
+    let mut extra = vec![("data-lottie-frame", frame_str.as_str())];
+    if !meta.node.attrs.contains_key("data-widget") {
+        extra.push(("data-widget", "lottie"));
+    }
+    if !meta.node.attrs.contains_key("role") {
+        extra.push(("role", "img"));
+    }
+    ctx.push_element(meta.draki_id, "svg", meta.node, &extra, String::new());
+
+    let (w, h) = lottie_view_box_dims(spec);
+    let mut attrs = build_element_attrs("svg", meta.draki_id, meta.node, meta.style, &extra);
+    attrs.insert("xmlns".to_string(), VNamespace::SVG_NS.to_string());
+    attrs.insert(
+        "viewBox".to_string(),
+        format!("0 0 {} {}", trim_float(w), trim_float(h)),
+    );
+
+    VNode::Element(VElement {
+        tag: "svg".to_string(),
+        ns: VNamespace::Svg,
+        draki_id: Some(meta.draki_id.to_string()),
+        key: meta.key.clone(),
+        attrs,
+        input_value: None,
+        input_checked: None,
+        is_void: false,
+        raw_html: None,
+        handlers: meta.handlers,
+        children: build_lottie_frame_vnodes(spec, frame_idx),
+    })
+}
+
+fn build_html_element<M>(
+    tag: &str,
+    meta: &NodeBuildMeta<'_, M>,
+    extra: &[(&str, &str)],
+    children: Vec<VNode>,
+) -> VElement {
+    VElement {
+        tag: tag.to_string(),
+        ns: VNamespace::Html,
+        draki_id: Some(meta.draki_id.to_string()),
+        key: meta.key.clone(),
+        attrs: build_element_attrs(tag, meta.draki_id, meta.node, meta.style, extra),
+        input_value: None,
+        input_checked: None,
+        is_void: false,
+        raw_html: None,
+        handlers: meta.handlers,
+        children,
+    }
+}
+
+fn wrap_labeled_input(input_el: VElement, label: &str, key: Option<String>) -> VNode {
+    VNode::Element(VElement {
+        tag: "label".to_string(),
+        ns: VNamespace::Html,
+        draki_id: None,
+        key: key.map(|k| format!("label:{k}")),
+        attrs: BTreeMap::new(),
+        input_value: None,
+        input_checked: None,
+        is_void: false,
+        raw_html: None,
+        handlers: VHandlerFlags::default(),
+        children: vec![
+            VNode::Element(input_el),
+            VNode::Element(VElement {
+                tag: "span".to_string(),
+                ns: VNamespace::Html,
+                draki_id: None,
+                key: None,
+                attrs: BTreeMap::new(),
+                input_value: None,
+                input_checked: None,
+                is_void: false,
+                raw_html: None,
+                handlers: VHandlerFlags::default(),
+                children: vec![VNode::Text(label.to_string())],
+            }),
+        ],
+    })
+}
+
+fn build_text_span_vnode(span: &WebTextSpan) -> VNode {
     let mut style = span.style.clone();
     if span.bold {
         style = style.font_weight(700);
@@ -580,8 +981,8 @@ fn render_text_span(span: &WebTextSpan) -> String {
     if span.italic {
         style = style.italic(true);
     }
-    if let Some(color) = &span.color {
-        style = style.text_color(color.clone());
+    if let Some(color) = span.color {
+        style = style.text_color(color);
     }
     if span.underline && span.strikethrough {
         style = style.text_decoration("underline line-through");
@@ -592,15 +993,92 @@ fn render_text_span(span: &WebTextSpan) -> String {
     }
     let tag = if span.code { "code" } else { "span" };
     let css = style.to_inline_css();
-    if css.is_empty() {
-        format!("<{tag}>{}</{tag}>", escape_html(&span.text))
-    } else {
-        format!(
-            "<{tag} style=\"{}\">{}</{tag}>",
-            escape_attr(&css),
-            escape_html(&span.text)
-        )
+    let mut attrs = BTreeMap::new();
+    if !css.is_empty() {
+        attrs.insert("style".to_string(), css);
     }
+    VNode::Element(VElement {
+        tag: tag.to_string(),
+        ns: VNamespace::Html,
+        draki_id: None,
+        key: None,
+        attrs,
+        input_value: None,
+        input_checked: None,
+        is_void: false,
+        raw_html: None,
+        handlers: VHandlerFlags::default(),
+        children: vec![VNode::Text(span.text.clone())],
+    })
+}
+
+fn build_element_attrs<M>(
+    tag: &str,
+    draki_id: &str,
+    node: &WebNode<M>,
+    style: &WebStyle,
+    extra: &[(&str, &str)],
+) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("data-draki-id".to_string(), draki_id.to_string());
+    if let Some(id) = &node.id {
+        attrs.insert("id".to_string(), id.clone());
+    }
+    if !node.classes.is_empty() {
+        attrs.insert("class".to_string(), node.classes.join(" "));
+    }
+    let inline_css = style.to_inline_css();
+    if !inline_css.is_empty() {
+        attrs.insert("style".to_string(), inline_css);
+    }
+    for (k, v) in collect_safe_attrs(tag, &node.attrs, extra) {
+        attrs.insert(k, v);
+    }
+    attrs
+}
+
+fn build_raw_svg_wrapper_attrs<M>(
+    node: &WebNode<M>,
+    extra: &[(&str, &str)],
+) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    if let Some(id) = &node.id {
+        attrs.insert("id".to_string(), id.clone());
+    }
+    if !node.classes.is_empty() {
+        attrs.insert("class".to_string(), node.classes.join(" "));
+    }
+    for (k, v) in collect_safe_attrs("div", &node.attrs, extra) {
+        attrs.insert(k, v);
+    }
+    attrs
+}
+
+fn resolve_reconcile_key<M>(node: &WebNode<M>, fallback_key: Option<&str>) -> Option<String> {
+    if let Some(id) = node.id.as_deref().filter(|s| !s.is_empty()) {
+        return Some(format!("id:{id}"));
+    }
+    if let Some(test_id) = node
+        .test_id
+        .as_deref()
+        .or_else(|| node.attrs.get("data-testid").map(String::as_str))
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("testid:{test_id}"));
+    }
+    if let Some(data_key) = node
+        .attrs
+        .get("data-key")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("key:{data_key}"));
+    }
+    fallback_key.map(str::to_string)
+}
+
+fn is_void_html_tag(tag: &str) -> bool {
+    matches!(tag, "hr" | "br" | "img" | "input")
 }
 
 fn sanitized_element_attrs(
@@ -660,54 +1138,6 @@ fn collect_safe_attrs(
         push_attr(k, v);
     }
     out
-}
-
-fn format_open_tag<M>(
-    tag: &str,
-    draki_id: &str,
-    node: &WebNode<M>,
-    style: &WebStyle,
-    extra: &[(&str, &str)],
-) -> String {
-    let mut out = format!("<{tag} data-draki-id=\"{}\"", escape_attr(draki_id));
-    if let Some(id) = &node.id {
-        out.push_str(&format!(" id=\"{}\"", escape_attr(id)));
-    }
-    if !node.classes.is_empty() {
-        out.push_str(&format!(
-            " class=\"{}\"",
-            escape_attr(&node.classes.join(" "))
-        ));
-    }
-    let inline_css = style.to_inline_css();
-    if !inline_css.is_empty() {
-        out.push_str(&format!(" style=\"{}\"", escape_attr(&inline_css)));
-    }
-    for (k, v) in collect_safe_attrs(tag, &node.attrs, extra) {
-        out.push_str(&format!(" {k}=\"{}\"", escape_attr(&v)));
-    }
-    out.push('>');
-    out
-}
-
-fn has_any_handler<M>(h: &WebHandlers<M>) -> bool {
-    h.on_click.is_some()
-        || h.on_input.is_some()
-        || h.on_submit.is_some()
-        || h.on_toggle.is_some()
-        || h.on_slide.is_some()
-        || h.on_select.is_some()
-        || h.on_mouse_enter.is_some()
-        || h.on_mouse_leave.is_some()
-        || h.on_pointer_down.is_some()
-        || h.on_pointer_move.is_some()
-        || h.on_pointer_up.is_some()
-        || h.on_key_down.is_some()
-        || h.on_pointer_down_many.is_some()
-        || h.on_pointer_move_many.is_some()
-        || h.on_pointer_up_many.is_some()
-        || h.on_key_down_many.is_some()
-        || h.on_scroll.is_some()
 }
 
 pub(crate) fn escape_html(input: &str) -> String {

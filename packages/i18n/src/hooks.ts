@@ -2,12 +2,16 @@ import {
   StaticEvalError,
   Text,
   batch,
+  createContext,
   pluginEffect,
+  useContext,
   useUiState,
   type BoolExpr,
+  type DrakiChild,
   type EffectArgInput,
   type IrExpr,
   type LocalActionBinding,
+  type RawComponentNode,
   type RawHNode,
   type StrExpr,
   type StrInput,
@@ -88,10 +92,27 @@ export interface TransProps<
   TLocale extends string = string,
   TKey extends string = string,
 > extends Omit<TextProps, "children"> {
-  readonly i18n: I18nHandle<TLocale, TKey>;
+  readonly i18n?: I18nHandle<TLocale, TKey>;
   readonly id: TKey;
   readonly values?: I18nParams;
 }
+
+export type I18nProviderProps<
+  TLocale extends string = string,
+  TKey extends string = string,
+> =
+  | {
+      readonly i18n: I18nHandle<TLocale, TKey>;
+      readonly catalog?: undefined;
+      readonly children?: DrakiChild;
+    }
+  | ({
+      readonly i18n?: undefined;
+      readonly catalog: CatalogDefinition<TLocale, TKey>;
+      readonly children?: DrakiChild;
+    } & UseI18nOptions<TLocale>);
+
+const I18nContext = createContext<I18nHandle<any, any> | null>(null);
 
 function normalizeStaticLocaleArg(value: StrInput): StrInput {
   return typeof value === "string" ? canonicalizeLocale(value) : value;
@@ -568,16 +589,62 @@ export function useI18n<TLocale extends string, TKey extends string>(
 }
 
 /**
- * Declarative translated text component built purely on `@draki/core`'s `<Text>`.
+ * Provides an `I18nHandle` to descendant components (`useI18nContext()` and `<Trans id="..." />`)
+ * using compile-time `@draki/core` Context. Accepts either an existing `i18n` handle or a `catalog`
+ * (automatically calling `useI18n(catalog, ...)`).
  */
-export function Trans<TLocale extends string, TKey extends string>({
+export function I18nProvider<TLocale extends string, TKey extends string>(
+  props: I18nProviderProps<TLocale, TKey>,
+): RawComponentNode {
+  const handle =
+    props.i18n !== undefined
+      ? props.i18n
+      : useI18n(props.catalog, {
+          ...(props.defaultLocale !== undefined ? { defaultLocale: props.defaultLocale } : {}),
+          ...(props.stateName !== undefined ? { stateName: props.stateName } : {}),
+          ...(props.directionOverrides !== undefined
+            ? { directionOverrides: props.directionOverrides }
+            : {}),
+        });
+  return jsx(I18nContext.Provider, {
+    value: handle,
+    children: props.children,
+  }) as RawComponentNode;
+}
+
+/** Reads the nearest enclosing `<I18nProvider>` handle. */
+export function useI18nContext<
+  TLocale extends string = string,
+  TKey extends string = string,
+>(): I18nHandle<TLocale, TKey> {
+  const ctx = useContext(I18nContext);
+  if (!ctx) {
+    throw new StaticEvalError(
+      `useI18nContext() must be called inside an <I18nProvider>.`,
+    );
+  }
+  return ctx as I18nHandle<TLocale, TKey>;
+}
+
+/**
+ * Declarative translated text component built purely on `@draki/core`'s `<Text>`.
+ * Uses the explicit `i18n` prop when provided, or reads from the enclosing `<I18nProvider>`.
+ */
+export function Trans<TLocale extends string = string, TKey extends string = string>({
   i18n,
   id,
   values,
   ...textProps
 }: TransProps<TLocale, TKey>): RawHNode {
+  const resolved = i18n ?? (useContext(I18nContext) as I18nHandle<TLocale, TKey> | null);
+  if (!resolved) {
+    throw new StaticEvalError(
+      `<Trans id="${id}"> requires an "i18n" prop or an enclosing <I18nProvider>.`,
+      { tag: "Trans" },
+    );
+  }
   return jsx(Text, {
     ...textProps,
-    children: i18n.t(id, values),
-  });
+    children: resolved.t(id, values),
+  }) as RawHNode;
 }

@@ -105,6 +105,7 @@ export interface SliderProps extends BaseStyleSugarProps {
   max?: number;
   step?: number;
   value: NumInput;
+  disabled?: BoolInput;
   onChange?: EventHandler;
 }
 
@@ -115,6 +116,7 @@ export const Slider = definePrimitive<SliderProps>({
     "max",
     "step",
     "value",
+    "disabled",
     "on_change",
     "width",
     "height",
@@ -155,6 +157,7 @@ export interface SelectProps extends BaseStyleSugarProps {
   options: ListInput<string>;
   value?: StrInput;
   placeholder?: StrInput;
+  disabled?: BoolInput;
   onChange?: EventHandler;
   onSelect?: EventHandler;
 }
@@ -165,6 +168,7 @@ export const Select = definePrimitive<SelectProps>({
     "options",
     "value",
     "placeholder",
+    "disabled",
     "on_change",
     "on_select",
     "width",
@@ -177,6 +181,7 @@ export interface RadioProps extends BaseStyleSugarProps {
   label: StrInput;
   value: StrInput;
   selected?: StrInput;
+  disabled?: BoolInput;
   onSelect?: EventHandler;
   onChange?: EventHandler;
   /** Native radio circle diameter in logical pixels. */
@@ -191,6 +196,7 @@ export const Radio = definePrimitive<RadioProps>({
     "label",
     "value",
     "selected",
+    "disabled",
     "on_select",
     "on_change",
     "size",

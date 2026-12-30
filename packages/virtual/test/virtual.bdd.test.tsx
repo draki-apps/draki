@@ -420,34 +420,94 @@ function executeStep(world: VirtualBddWorld, step: BddStep): void {
     case "VirtualList, VirtualGrid, and VirtualTable lower to canonical ScrollArea, Container, Column, Row, and For IR nodes with data-virtual-* metadata": {
       const root = world.loweredIr!;
       assert.equal(root.tag, "Column");
-      // 0: VirtualList -> ScrollArea -> Container -> Column -> For
+
+      // 0: Dynamic VirtualList lowers to plugin-owned VirtualList IR node with virtual_spec, scroll state, and <For> child
       const listNode = getChildNode(root, 0);
-      assert.equal(listNode.tag, "ScrollArea");
+      assert.equal(listNode.tag, "VirtualList");
+      assert.deepEqual(listNode.props.id, { kind: "string", value: "feed" });
+      assert.deepEqual(listNode.props.virtual_spec, {
+        kind: "plugin_data",
+        plugin: "virtual",
+        type: "virtual_list",
+        data: {
+          id: "feed",
+          estimateSize: 50,
+          overscan: 1,
+          horizontal: false,
+          gap: 4,
+          paddingStart: 0,
+          paddingEnd: 0,
+          lanes: 1,
+          viewportSize: 300,
+          stickyIndices: [],
+        },
+      });
+      assert.deepEqual(listNode.props.items, { kind: "state", path: ["rows"] });
+      assert.deepEqual(listNode.props.scroll_offset, {
+        kind: "state",
+        path: ["virtual_feed_scroll_offset"],
+        source: "ui",
+      });
+      assert.deepEqual(listNode.props.on_scroll, {
+        kind: "local_setter",
+        field: "virtual_feed_scroll_offset",
+        valueKind: "number",
+      });
       assert.ok(listNode.debug?.dataAttrs?.includes("virtual-id"));
       assert.ok(listNode.debug?.dataAttrs?.includes("virtual-kind"));
-      const listViewport = getChildNode(listNode, 0);
-      assert.equal(listViewport.tag, "Container");
-      const listTrack = getChildNode(listViewport, 0);
-      assert.equal(listTrack.tag, "Column");
-      assert.equal(getChildNode(listTrack, 0).tag, "For");
+      assert.deepEqual(listNode.attrs?.["data-virtual-id"], { kind: "string", value: "feed" });
+      assert.equal(getChildNode(listNode, 0).tag, "For");
 
-      // 1: VirtualGrid -> ScrollArea with virtual-* metadata
+      // 1: Dynamic VirtualGrid lowers to plugin-owned VirtualGrid IR node with lanes + virtual-* metadata + <For>
       const gridNode = getChildNode(root, 1);
-      assert.equal(gridNode.tag, "ScrollArea");
+      assert.equal(gridNode.tag, "VirtualGrid");
+      assert.deepEqual(gridNode.props.virtual_spec, {
+        kind: "plugin_data",
+        plugin: "virtual",
+        type: "virtual_grid",
+        data: {
+          id: "cards-grid",
+          estimateSize: 120,
+          overscan: 1,
+          horizontal: false,
+          gap: 8,
+          paddingStart: 0,
+          paddingEnd: 0,
+          lanes: 3,
+          viewportSize: 300,
+          stickyIndices: [],
+        },
+      });
       assert.ok(gridNode.debug?.dataAttrs?.includes("virtual-id"));
       assert.ok(gridNode.debug?.dataAttrs?.includes("virtual-lanes"));
+      assert.equal(getChildNode(gridNode, 0).tag, "For");
 
-      // 2: VirtualTable -> Container -> Column containing Row header + ScrollArea body
+      // 2: Dynamic VirtualTable lowers to plugin-owned VirtualTable IR node with Row header + virtual-* metadata + <For>
       const tableNode = getChildNode(root, 2);
-      assert.equal(tableNode.tag, "Container");
+      assert.equal(tableNode.tag, "VirtualTable");
+      assert.deepEqual(tableNode.props.virtual_spec, {
+        kind: "plugin_data",
+        plugin: "virtual",
+        type: "virtual_table",
+        data: {
+          id: "users-table",
+          estimateSize: 36,
+          overscan: 2,
+          horizontal: false,
+          gap: 0,
+          paddingStart: 0,
+          paddingEnd: 0,
+          lanes: 1,
+          viewportSize: 320,
+          stickyIndices: [],
+          stickyHeader: true,
+        },
+      });
       assert.ok(tableNode.debug?.dataAttrs?.includes("virtual-id"));
       assert.ok(tableNode.debug?.dataAttrs?.includes("virtual-kind"));
-      const tableCol = getChildNode(tableNode, 0);
-      assert.equal(tableCol.tag, "Column");
-      const headerRow = getChildNode(tableCol, 0);
-      assert.equal(headerRow.tag, "Row");
-      const tableScroll = getChildNode(tableCol, 1);
-      assert.equal(tableScroll.tag, "ScrollArea");
+      assert.ok(tableNode.props.header && tableNode.props.header.kind === "node");
+      assert.equal(tableNode.props.header.node.tag, "Row");
+      assert.equal(getChildNode(tableNode, 0).tag, "For");
       return;
     }
 
