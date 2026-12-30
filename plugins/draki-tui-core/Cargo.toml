@@ -3,11 +3,17 @@ name = "draki-tui-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Ratatui terminal UI rendering runtime and widget adapters for Draki"
+keywords = ["draki", "tui", "ratatui", "terminal", "cli"]
+categories = ["command-line-interface", "gui"]
 
 [dependencies]
 crossterm = "0.28"
 derive_more = { version = "2", features = ["display"] }
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 flume = "0.12"
 ratatui = "0.29"
 scopeguard = "1"

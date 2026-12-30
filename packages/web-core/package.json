@@ -1,14 +1,40 @@
 {
   "name": "@draki/web-core",
   "version": "0.1.0",
+  "description": "Web/DOM and WebAssembly Rust code generator and TSX primitives for Draki",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/web-core"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "web",
+    "wasm",
+    "dom",
+    "tsx"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./primitives": "./src/primitives.ts"
   },
   "draki": {
     "engine": "web",
-    "targets": ["wasm"],
+    "targets": [
+      "wasm"
+    ],
     "crates": {
       "draki-web-core": "0.1"
     }

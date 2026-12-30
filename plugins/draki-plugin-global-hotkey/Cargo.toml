@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Global OS keyboard shortcut registration and event dispatch plugin for Draki"
+keywords = ["draki", "hotkey", "shortcut", "desktop", "plugin"]
+categories = ["os", "gui"]
 
 [dependencies]
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 flume = { version = "0.12", default-features = false, features = ["select"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

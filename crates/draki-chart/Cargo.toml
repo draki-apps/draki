@@ -3,9 +3,15 @@ name = "draki-chart"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Engine-agnostic pure-Rust chart scene graph, scales, hit-testing, and SVG export for Draki"
+keywords = ["draki", "chart", "visualization", "svg", "gui"]
+categories = ["visualization", "gui"]
 
 [dependencies]
-draki-runtime = { path = "../draki-runtime" }
+draki-runtime.workspace = true
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }

@@ -1,14 +1,42 @@
 {
   "name": "@draki/tui-core",
   "version": "0.1.0",
+  "description": "Ratatui terminal UI Rust code generator and TSX primitives for Draki",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/tui-core"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "tui",
+    "ratatui",
+    "terminal",
+    "tsx"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./primitives": "./src/primitives.ts"
   },
   "draki": {
     "engine": "tui",
-    "targets": ["macos", "linux", "windows"],
+    "targets": [
+      "macos",
+      "linux",
+      "windows"
+    ],
     "crates": {
       "draki-tui-core": "0.1"
     }

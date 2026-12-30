@@ -1,12 +1,40 @@
 {
   "name": "@draki/dnd",
   "version": "0.1.0",
+  "description": "Drag-and-drop TSX primitives and compiler plugin for Draki (Iced, GPUI, and Web engines)",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/dnd"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "dnd",
+    "drag-and-drop",
+    "sortable",
+    "tsx"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "web"],
+    "engines": [
+      "iced",
+      "gpui",
+      "web"
+    ],
     "compilerPlugin": "./src/index.ts",
     "crates": {
       "draki-plugin-dnd": "0.1"
@@ -15,19 +43,25 @@
       "iced": {
         "draki-plugin-dnd": {
           "version": "0.1",
-          "features": ["iced"]
+          "features": [
+            "iced"
+          ]
         }
       },
       "gpui": {
         "draki-plugin-dnd": {
           "version": "0.1",
-          "features": ["gpui"]
+          "features": [
+            "gpui"
+          ]
         }
       },
       "web": {
         "draki-plugin-dnd": {
           "version": "0.1",
-          "features": ["web"]
+          "features": [
+            "web"
+          ]
         }
       }
     }

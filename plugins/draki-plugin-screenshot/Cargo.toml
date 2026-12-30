@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Cross-platform display and window screenshot capture plugin for Draki"
+keywords = ["draki", "screenshot", "capture", "desktop", "plugin"]
+categories = ["os", "gui"]
 
 [dependencies]
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

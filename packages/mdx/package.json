@@ -1,7 +1,31 @@
 {
   "name": "@draki/mdx",
   "version": "0.1.0",
+  "description": "Compile-time MDX compiler, Shiki highlighter, and prose components for Draki",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/mdx"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "mdx",
+    "markdown",
+    "shiki",
+    "tsx"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./compiler": "./src/compiler.ts",
@@ -11,7 +35,12 @@
     "./types": "./src/mdx.d.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "tui", "web"],
+    "engines": [
+      "iced",
+      "gpui",
+      "tui",
+      "web"
+    ],
     "crates": {}
   },
   "dependencies": {

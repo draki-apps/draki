@@ -3,6 +3,12 @@ name = "draki-ops"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Zero-dependency borrow-friendly Rust view derivation operators mapped 1-to-1 from Draki TypeScript expressions"
+keywords = ["draki", "operators", "expressions", "gui", "view"]
+categories = ["gui", "development-tools"]
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }

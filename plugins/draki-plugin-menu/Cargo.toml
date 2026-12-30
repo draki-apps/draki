@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Native OS application menu bar and context menu plugin for Draki"
+keywords = ["draki", "menu", "desktop", "gui", "plugin"]
+categories = ["gui", "os"]
 
 [dependencies]
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 flume = { version = "0.12", default-features = false, features = ["select"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

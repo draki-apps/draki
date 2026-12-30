@@ -1,12 +1,41 @@
 {
   "name": "@draki/virtual",
   "version": "0.1.0",
+  "description": "Virtualized list and windowing TSX primitives for Draki",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/virtual"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "virtual",
+    "virtual-list",
+    "tsx",
+    "rust"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
   "draki": {
-    "engines": ["iced", "gpui", "tui", "web"],
+    "engines": [
+      "iced",
+      "gpui",
+      "tui",
+      "web"
+    ],
     "crates": {
       "draki-plugin-virtual": "0.1"
     }

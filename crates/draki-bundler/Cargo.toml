@@ -4,12 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Cross-platform desktop application bundler and updater manifest generator for Draki"
+keywords = ["draki", "bundler", "packaging", "desktop", "gui"]
+categories = ["development-tools", "gui"]
 
 [dependencies]
 ar = "0.9"
 aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 derive_more = { version = "2", features = ["display"] }
-draki-runtime = { path = "../draki-runtime" }
+draki-runtime.workspace = true
 flate2 = "1"
 fstool = { version = "0.6", default-features = false, features = ["hfs-plus"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico"] }

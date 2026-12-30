@@ -1,0 +1,51 @@
+{
+  "name": "draki",
+  "version": "0.1.0",
+  "description": "Draki — compile-time TSX-to-Native declarative routing and view framework for Rust UI engines (Iced, GPUI, Ratatui TUI, Web/WASM)",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/draki"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "tsx",
+    "rust",
+    "native-ui",
+    "iced",
+    "gpui",
+    "tui",
+    "wasm"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./jsx-runtime": "./src/jsx-runtime.ts",
+    "./jsx-dev-runtime": "./src/jsx-dev-runtime.ts",
+    "./eval": "./src/eval.ts",
+    "./runner": "./src/runner.ts"
+  },
+  "draki": {
+    "engines": ["iced", "gpui", "tui", "web"],
+    "crates": {
+      "draki": "0.1",
+      "draki-contract": "0.1",
+      "draki-ops": "0.1",
+      "draki-runtime": "0.1"
+    }
+  },
+  "dependencies": {
+    "@draki/core": "workspace:*"
+  }
+}

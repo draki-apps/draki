@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Custom URL scheme and deep-link routing plugin for Draki applications"
+keywords = ["draki", "deep-link", "url-scheme", "desktop", "plugin"]
+categories = ["os", "gui"]
 
 [dependencies]
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "OS keychain and secure credential storage plugin for Draki applications"
+keywords = ["draki", "keychain", "secrets", "credentials", "security"]
+categories = ["os", "cryptography"]
 
 [dependencies]
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 thiserror = "2"
 zeroize = "1"
 

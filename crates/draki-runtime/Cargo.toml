@@ -3,6 +3,12 @@ name = "draki-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Target-agnostic Rust core runtime (router, theme, lifecycle, plugins, shortcuts, clock) for Draki"
+keywords = ["draki", "runtime", "router", "gui", "framework"]
+categories = ["gui", "development-tools"]
 
 [dependencies]
 derive_more = { version = "2", features = ["debug", "display"] }

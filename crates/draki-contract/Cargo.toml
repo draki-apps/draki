@@ -3,6 +3,12 @@ name = "draki-contract"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Zero-dependency proc-macros (#[draki_model], #[draki_actions], #[draki_enum]) for GUI-free Draki ViewModels"
+keywords = ["draki", "proc-macro", "gui", "contract", "mvvm"]
+categories = ["development-tools", "gui"]
 
 [lib]
 proc-macro = true

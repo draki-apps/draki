@@ -1,7 +1,31 @@
 {
   "name": "@draki/gpui-core",
   "version": "0.1.0",
+  "description": "GPUI 0.3 + gpui-component Rust code generator and TSX primitives for Draki",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/gpui-core"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "gpui",
+    "tsx",
+    "rust",
+    "native-ui"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./primitives": "./src/primitives.ts"

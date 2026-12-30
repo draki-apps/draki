@@ -1,7 +1,31 @@
 {
   "name": "@draki/gpui-kit",
   "version": "0.1.0",
+  "description": "Liquid Glass and editorial TSX component kit built on @draki/gpui-core",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://draki-apps.github.io/draki/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draki-apps/draki.git",
+    "directory": "packages/gpui-kit"
+  },
+  "bugs": {
+    "url": "https://github.com/draki-apps/draki/issues"
+  },
+  "keywords": [
+    "draki",
+    "gpui",
+    "ui-kit",
+    "components",
+    "tsx"
+  ],
+  "files": [
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./src/index.tsx"
   },

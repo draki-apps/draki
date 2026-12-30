@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Virtual list and windowed viewport range calculator plugin for Draki"
+keywords = ["draki", "virtual-list", "scrolling", "gui", "plugin"]
+categories = ["gui", "data-structures"]
 
 [dependencies]
 derive_more = { version = "2", features = ["debug"] }
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

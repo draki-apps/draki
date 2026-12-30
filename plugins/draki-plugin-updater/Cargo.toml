@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Signed application update verification and installation plugin for Draki"
+keywords = ["draki", "updater", "auto-update", "desktop", "plugin"]
+categories = ["os", "development-tools"]
 
 [features]
 default = []
@@ -13,7 +18,7 @@ native-installer = ["updater-plus/native-installer"]
 
 [dependencies]
 aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
-draki-runtime = { path = "../../crates/draki-runtime" }
+draki-runtime.workspace = true
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

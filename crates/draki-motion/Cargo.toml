@@ -3,9 +3,15 @@ name = "draki-motion"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Engine-agnostic spring physics, decay, FLIP layout tracking, and keyframe animation kernel for Draki"
+keywords = ["draki", "animation", "spring", "motion", "gui"]
+categories = ["gui", "rendering"]
 
 [dependencies]
-draki-runtime = { path = "../draki-runtime" }
+draki-runtime.workspace = true
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
