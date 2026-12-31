@@ -593,6 +593,12 @@ impl DrakiConfig {
                         ..PluginBundleMetadata::default()
                     });
                 }
+                "secret-store" => {
+                    merged.merge_from(PluginBundleMetadata {
+                        entitlements: vec!["keychain-access-groups".to_string()],
+                        ..PluginBundleMetadata::default()
+                    });
+                }
                 _ => {}
             }
         }
@@ -834,6 +840,7 @@ fn merge_bundle_config(
                 updater: UpdaterBundleConfig {
                     enabled: o.updater.enabled.or(b.updater.enabled),
                     pub_date: o.updater.pub_date.or(b.updater.pub_date),
+                    flat_asset_urls: o.updater.flat_asset_urls.or(b.updater.flat_asset_urls),
                     signing: if o.updater.signing.private_key.is_some() {
                         o.updater.signing
                     } else {

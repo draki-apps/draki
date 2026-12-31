@@ -47,50 +47,30 @@ pub fn build_engine_cfg_env(engine: Engine, ambient: &AmbientRustflags) -> (Stri
     )
 }
 
-/// Locates `@draki/core`'s `runner.ts` starting from `project_dir` and walking up ancestors.
+/// Locates `@draki/core`'s runner (`src/runner.ts` in monorepo dev or `dist/runner.js` in
+/// published npm packages) starting from `project_dir` and walking up ancestors.
 pub fn find_runner_script(project_dir: &Path) -> Result<PathBuf> {
     let abs = resolve_abs_dir(project_dir);
     for ancestor in abs.ancestors() {
-        let installed = ancestor
-            .join("node_modules")
-            .join("@draki")
-            .join("core")
-            .join("src")
-            .join("runner.ts");
-        if installed.is_file() {
-            return Ok(installed);
-        }
-
-        let umbrella = ancestor
-            .join("node_modules")
-            .join("draki")
-            .join("src")
-            .join("runner.ts");
-        if umbrella.is_file() {
-            return Ok(umbrella);
-        }
-
-        let workspace_pkg = ancestor
-            .join("packages")
-            .join("core")
-            .join("src")
-            .join("runner.ts");
-        if workspace_pkg.is_file() {
-            return Ok(workspace_pkg);
-        }
-
-        let workspace_umbrella = ancestor
-            .join("packages")
-            .join("draki")
-            .join("src")
-            .join("runner.ts");
-        if workspace_umbrella.is_file() {
-            return Ok(workspace_umbrella);
+        let candidates = [
+            ancestor.join("node_modules").join("@draki").join("core").join("src").join("runner.ts"),
+            ancestor.join("node_modules").join("@draki").join("core").join("dist").join("runner.js"),
+            ancestor.join("node_modules").join("draki").join("src").join("runner.ts"),
+            ancestor.join("node_modules").join("draki").join("dist").join("runner.js"),
+            ancestor.join("packages").join("core").join("src").join("runner.ts"),
+            ancestor.join("packages").join("core").join("dist").join("runner.js"),
+            ancestor.join("packages").join("draki").join("src").join("runner.ts"),
+            ancestor.join("packages").join("draki").join("dist").join("runner.js"),
+        ];
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
 
     bail!(
-        "could not locate `@draki/core/src/runner.ts` from {}. Ensure `@draki/core` is installed.",
+        "could not locate `@draki/core` runner (`dist/runner.js` or `src/runner.ts`) from {}. Ensure `@draki/core` (or `draki`) is installed.",
         abs.display()
     );
 }
@@ -129,13 +109,20 @@ pub fn resolve_local_program(project_dir: &Path, program: &str) -> String {
         .unwrap_or_else(|| program.to_string())
 }
 
-/// Invokes `packages/core/src/runner.ts` via `tsx` (or the detected package manager fallback).
+/// Invokes `@draki/core`'s runner directly via `node` for compiled `dist/runner.js`
+/// or via `tsx` (or detected package manager fallback) for monorepo `src/runner.ts`.
 pub fn invoke_ts_runner(project_dir: &Path, runner_args: &[String]) -> Result<()> {
     let abs_project = resolve_abs_dir(project_dir);
     let runner_path = find_runner_script(&abs_project)?;
     let runner_str = runner_path.to_string_lossy().into_owned();
+    let is_compiled_js = runner_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"));
 
-    let (program, mut args) = if let Some(tsx_bin) = find_local_tsx(&abs_project) {
+    let (program, mut args) = if is_compiled_js {
+        (resolve_local_program(&abs_project, "node"), vec![runner_str])
+    } else if let Some(tsx_bin) = find_local_tsx(&abs_project) {
         (tsx_bin.to_string_lossy().into_owned(), vec![runner_str])
     } else {
         match detect_package_manager(&abs_project) {
@@ -1000,6 +987,16 @@ fn main() {
         assert_eq!(
             fs::canonicalize(find_runner_script(workspace.path()).unwrap()).unwrap(),
             fs::canonicalize(&workspace_runner).unwrap()
+        );
+
+        let published = tempfile::tempdir().expect("temp");
+        let dist_dir = published.path().join("node_modules/@draki/core/dist");
+        fs::create_dir_all(&dist_dir).unwrap();
+        let dist_runner = dist_dir.join("runner.js");
+        fs::write(&dist_runner, "export {}\n").unwrap();
+        assert_eq!(
+            fs::canonicalize(find_runner_script(published.path()).unwrap()).unwrap(),
+            fs::canonicalize(&dist_runner).unwrap()
         );
     }
 }

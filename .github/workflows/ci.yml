@@ -34,6 +34,8 @@ jobs:
           components: rustfmt, clippy
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
+      - name: Verify workspace version alignment
+        run: pnpm check:versions
       - name: Build npm packages
         run: pnpm build:packages
       - name: Run TypeScript static typecheck

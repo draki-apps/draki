@@ -156,13 +156,30 @@ fn write_file(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
 }
 
+fn draki_crate_version_req() -> String {
+    let major = env!("CARGO_PKG_VERSION_MAJOR");
+    let minor = env!("CARGO_PKG_VERSION_MINOR");
+    if major == "0" {
+        format!("{major}.{minor}")
+    } else {
+        major.to_string()
+    }
+}
+
+fn draki_npm_version_req() -> String {
+    format!("^{}", env!("CARGO_PKG_VERSION"))
+}
+
 fn render_cargo_toml(pkg_name: &str, engine: Engine) -> String {
+    let crate_ver = draki_crate_version_req();
     let engine_deps = match engine {
-        Engine::Iced => {
-            "iced = { version = \"0.14\", features = [\"svg\", \"image\"] }\ndraki-iced-core = \"0.1\""
+        Engine::Iced => format!(
+            "iced = {{ version = \"0.14\", features = [\"svg\", \"image\", \"advanced\"] }}\ndraki-iced-core = \"{crate_ver}\""
+        ),
+        Engine::Gpui => {
+            format!("gpui = \"=0.3.0\"\ngpui-component = \"1.1\"\ndraki-gpui-core = \"{crate_ver}\"")
         }
-        Engine::Gpui => "gpui = \"=0.3.0\"\ngpui-component = \"1.1\"\ndraki-gpui-core = \"0.1\"",
-        Engine::Web => "draki-web-core = \"0.1\"",
+        Engine::Web => format!("draki-web-core = \"{crate_ver}\""),
     };
 
     let lib_section = if engine == Engine::Web {
@@ -184,15 +201,16 @@ edition = "2024"
 {lib_section}
 [dependencies]
 {engine_deps}
-draki-contract = "0.1"
-draki-ops = "0.1"
-draki-runtime = "0.1"
+draki-contract = "{crate_ver}"
+draki-ops = "{crate_ver}"
+draki-runtime = "{crate_ver}"
 {wasm_target_section}"#
     )
 }
 
 fn render_package_json(pkg_name: &str, engine: Engine) -> String {
     let engine_pkg = engine.package_name();
+    let npm_ver = draki_npm_version_req();
     format!(
         r#"{{
   "name": "{pkg_name}-ui",
@@ -203,9 +221,9 @@ fn render_package_json(pkg_name: &str, engine: Engine) -> String {
     "dev": "draki dev"
   }},
   "dependencies": {{
-    "@draki/core": "^0.1.0",
-    "@draki/tailwind": "^0.1.0",
-    "{engine_pkg}": "^0.1.0"
+    "@draki/core": "{npm_ver}",
+    "@draki/tailwind": "{npm_ver}",
+    "{engine_pkg}": "{npm_ver}"
   }},
   "devDependencies": {{
     "tsx": "^4.19.3",

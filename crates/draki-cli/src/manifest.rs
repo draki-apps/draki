@@ -214,7 +214,9 @@ pub struct CargoAddAction {
     pub source: CrateSource,
     pub features_to_add: Vec<String>,
     pub no_default_features: bool,
+    pub enable_default_features: bool,
     pub optional: bool,
+    pub clear_optional: bool,
     pub is_update_existing: bool,
     pub rename: Option<String>,
 }
@@ -261,9 +263,13 @@ impl CargoAddAction {
         }
         if self.no_default_features {
             args.push("--no-default-features".to_string());
+        } else if self.enable_default_features {
+            args.push("--default-features".to_string());
         }
         if self.optional {
             args.push("--optional".to_string());
+        } else if self.clear_optional {
+            args.push("--no-optional".to_string());
         }
         args.push("--".to_string());
         args.push(self.package_spec());
@@ -626,6 +632,38 @@ pub fn plan_crate_sync_with(
     Ok(actions)
 }
 
+fn versions_equivalent(want: &str, have: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let trimmed = s.trim();
+        trimmed.strip_prefix('^').unwrap_or(trimmed)
+    }
+    let w = norm(want);
+    let h = norm(have);
+    if w == h {
+        return true;
+    }
+    // Treat Cargo caret-equivalent shorthand like `"0.2"` and `"0.2.0"` as equivalent
+    // so `draki sync` does not trigger redundant `cargo add` churn.
+    let mut w_parts = w.split('.');
+    let mut h_parts = h.split('.');
+    match (
+        w_parts.next(),
+        w_parts.next(),
+        w_parts.next(),
+        h_parts.next(),
+        h_parts.next(),
+        h_parts.next(),
+    ) {
+        (Some(wmaj), Some(wmin), None, Some(hmaj), Some(hmin), Some("0"))
+        | (Some(wmaj), Some(wmin), Some("0"), Some(hmaj), Some(hmin), None)
+            if w_parts.next().is_none() && h_parts.next().is_none() =>
+        {
+            wmaj == hmaj && wmin == hmin
+        }
+        _ => false,
+    }
+}
+
 fn plan_update_existing(
     crate_name: &str,
     existing: &ExistingCrateDep,
@@ -640,7 +678,7 @@ fn plan_update_existing(
     let registry_dep = existing.path.is_none() && existing.git.is_none() && !existing.workspace;
     let version_mismatch = registry_dep
         && match (&req.version, &existing.version) {
-            (Some(want), Some(have)) => want != have,
+            (Some(want), Some(have)) => !versions_equivalent(want, have),
             (Some(_), None) => true,
             _ => false,
         };
@@ -684,7 +722,9 @@ fn plan_update_existing(
         source,
         features_to_add: missing_features,
         no_default_features: default_features_mismatch && req.no_default_features(),
+        enable_default_features: default_features_mismatch && !req.no_default_features(),
         optional: optional_mismatch && req.all_optional,
+        clear_optional: optional_mismatch && !req.all_optional,
         is_update_existing: !version_mismatch,
         rename: existing.rename.clone(),
     })
@@ -719,7 +759,9 @@ fn plan_add_missing(
         source,
         features_to_add: req.features.iter().cloned().collect(),
         no_default_features: req.no_default_features(),
+        enable_default_features: false,
         optional: req.all_optional,
+        clear_optional: false,
         is_update_existing: false,
         rename: None,
     }

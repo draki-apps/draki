@@ -21,11 +21,6 @@
           "jsonpath": "$.workspace.dependencies.*.version"
         },
         {
-          "type": "toml",
-          "path": "Cargo.toml",
-          "jsonpath": "$.workspace.dependencies[\"draki-gpui-core\"].version"
-        },
-        {
           "type": "json",
           "path": "packages/a11y/package.json",
           "jsonpath": "$.version"
