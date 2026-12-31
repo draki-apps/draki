@@ -657,8 +657,27 @@ impl DevToolsWorld {
                 let server = self.server.take().expect("server");
                 drop(server);
                 let addr = SocketAddr::from(([127, 0, 0, 1], self.http_port));
+                let mut closed = false;
+                for _ in 0..10 {
+                    match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                        Err(_) => {
+                            closed = true;
+                            break;
+                        }
+                        Ok(stream) => {
+                            // Guard against macOS loopback TCP self-connect when the OS allocates
+                            // the just-released ephemeral port as the client socket's local port.
+                            if stream.local_addr().ok() == stream.peer_addr().ok() {
+                                drop(stream);
+                                continue;
+                            }
+                            drop(stream);
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
                 assert!(
-                    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
+                    closed,
                     "expected server socket on port {} to be closed after Drop",
                     self.http_port
                 );

@@ -377,6 +377,7 @@ pub(crate) fn sign_path(path: &Path, options: &BundleOptions) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn collect_codesign_targets(app_dir: &Path) -> Vec<PathBuf> {
     let mut targets = Vec::new();
     collect_signable(app_dir, &mut targets);
@@ -392,6 +393,7 @@ pub(crate) fn collect_codesign_targets(app_dir: &Path) -> Vec<PathBuf> {
     targets
 }
 
+#[cfg(target_os = "macos")]
 fn collect_signable(path: &Path, out: &mut Vec<PathBuf>) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
