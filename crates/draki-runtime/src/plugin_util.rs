@@ -3,6 +3,7 @@
 //! Plugins should delegate JSON payload handling, application-id checks, Unix
 //! directory hardening, and background event pumps here instead of copying them.
 
+#[cfg(unix)]
 use std::path::Path;
 
 const CORRELATION_KEYS: &[&str] = &["correlationId", "requestId", "correlation_id", "request_id"];
