@@ -5,6 +5,7 @@ import {
 } from "../primitives.ts";
 import type { BoolInput } from "../ops.ts";
 import type { BoolSetter, NumberSetter, StringSetter } from "../state.ts";
+import type { AllowedStyleIrProps } from "../style/plugin.ts";
 import type {
   CombinedActionBinding,
   ContractActionBinding,
@@ -28,15 +29,141 @@ export type EventHandler =
   | NumberSetter
   | StringSetter;
 
-export interface ContainerProps extends BaseStyleSugarProps {}
+const CONTAINER_ALLOWED_PROPS = [
+  "padding",
+  "width",
+  "height",
+  "max_width",
+  "max_height",
+  "align_x",
+  "align_y",
+  "bg",
+  "gradient",
+  "color",
+  "border_color",
+  "border_width",
+  "border_left",
+  "border_right",
+  "border_top",
+  "border_bottom",
+  "radius",
+  "shadow",
+  "clip",
+  "animate",
+  "transition",
+  "duration",
+  "ease",
+] as const;
 
-export interface ColumnProps extends BaseStyleSugarProps {}
+const COLUMN_ALLOWED_PROPS = [
+  "spacing",
+  "padding",
+  "width",
+  "height",
+  "max_width",
+  "align_x",
+  "clip",
+  "animate",
+] as const;
 
-export interface RowProps extends BaseStyleSugarProps {}
+const ROW_ALLOWED_PROPS = [
+  "spacing",
+  "padding",
+  "width",
+  "height",
+  "align_y",
+  "clip",
+  "wrap",
+  "animate",
+] as const;
 
-export interface TextProps extends BaseStyleSugarProps {}
+const TEXT_ALLOWED_PROPS = [
+  "size",
+  "line_height",
+  "wrapping",
+  "weight",
+  "font_family",
+  "font_style",
+  "underline",
+  "strikethrough",
+  "color",
+  "width",
+  "height",
+  "align_x",
+  "align_y",
+  "animate",
+  "transition",
+  "duration",
+  "ease",
+] as const;
 
-export interface ButtonProps extends BaseStyleSugarProps {
+const BUTTON_ALLOWED_PROPS = [
+  "on_press",
+  "disabled",
+  "padding",
+  "width",
+  "height",
+  "bg",
+  "gradient",
+  "color",
+  "border_color",
+  "border_width",
+  "border_left",
+  "border_right",
+  "border_top",
+  "border_bottom",
+  "radius",
+  "shadow",
+  "size",
+  "weight",
+  "font_family",
+  "font_style",
+  "clip",
+  "animate",
+  "transition",
+  "duration",
+  "ease",
+] as const;
+
+const SCROLL_AREA_ALLOWED_PROPS = [
+  "id",
+  "on_scroll",
+  "width",
+  "height",
+  "bg",
+  "border_color",
+  "border_width",
+  "border_left",
+  "border_right",
+  "border_top",
+  "border_bottom",
+  "radius",
+] as const;
+
+const SPACER_ALLOWED_PROPS = ["width", "height"] as const;
+
+const DIVIDER_ALLOWED_PROPS = ["orientation", "thickness"] as const;
+
+const STACK_ALLOWED_PROPS = ["width", "height", "clip"] as const;
+
+const GRID_ALLOWED_PROPS = ["columns", "fluid", "spacing", "width", "height"] as const;
+
+const OPAQUE_ALLOWED_PROPS = [] as const;
+
+export interface ContainerProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof CONTAINER_ALLOWED_PROPS>, "align_x"> {}
+
+export interface ColumnProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof COLUMN_ALLOWED_PROPS>, "align_x"> {}
+
+export interface RowProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof ROW_ALLOWED_PROPS>, "align_y"> {}
+
+export interface TextProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof TEXT_ALLOWED_PROPS>> {}
+
+export interface ButtonProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof BUTTON_ALLOWED_PROPS>> {
   onClick?: EventHandler;
   onPress?: EventHandler;
   disabled?: BoolInput;
@@ -44,172 +171,78 @@ export interface ButtonProps extends BaseStyleSugarProps {
 
 export const Container = definePrimitive<ContainerProps>({
   tag: "Container",
-  allowedProps: new Set([
-    "padding",
-    "width",
-    "height",
-    "max_width",
-    "max_height",
-    "align_x",
-    "align_y",
-    "bg",
-    "gradient",
-    "color",
-    "border_color",
-    "border_width",
-    "border_left",
-    "border_right",
-    "border_top",
-    "border_bottom",
-    "radius",
-    "shadow",
-    "clip",
-    "animate",
-    "transition",
-    "duration",
-    "ease",
-  ]),
+  allowedProps: new Set(CONTAINER_ALLOWED_PROPS),
   crossAxisProp: "align_x",
 });
 
 export const Column = definePrimitive<ColumnProps>({
   tag: "Column",
-  allowedProps: new Set([
-    "spacing",
-    "padding",
-    "width",
-    "height",
-    "max_width",
-    "align_x",
-    "clip",
-    "animate",
-  ]),
+  allowedProps: new Set(COLUMN_ALLOWED_PROPS),
   crossAxisProp: "align_x",
 });
 
 export const Row = definePrimitive<RowProps>({
   tag: "Row",
-  allowedProps: new Set([
-    "spacing",
-    "padding",
-    "width",
-    "height",
-    "align_y",
-    "clip",
-    "wrap",
-    "animate",
-  ]),
+  allowedProps: new Set(ROW_ALLOWED_PROPS),
   crossAxisProp: "align_y",
 });
 
 export const Text = definePrimitive<TextProps>({
   tag: "Text",
-  allowedProps: new Set([
-    "size",
-    "line_height",
-    "wrapping",
-    "weight",
-    "font_family",
-    "font_style",
-    "underline",
-    "strikethrough",
-    "color",
-    "width",
-    "height",
-    "align_x",
-    "align_y",
-    "animate",
-    "transition",
-    "duration",
-    "ease",
-  ]),
+  allowedProps: new Set(TEXT_ALLOWED_PROPS),
   allowStateChild: true,
   allowWidgetChild: false,
 });
 
 export const Button = definePrimitive<ButtonProps>({
   tag: "Button",
-  allowedProps: new Set([
-    "on_press",
-    "disabled",
-    "padding",
-    "width",
-    "height",
-    "bg",
-    "gradient",
-    "color",
-    "border_color",
-    "border_width",
-    "border_left",
-    "border_right",
-    "border_top",
-    "border_bottom",
-    "radius",
-    "shadow",
-    "size",
-    "weight",
-    "font_family",
-    "font_style",
-    "clip",
-    "animate",
-    "transition",
-    "duration",
-    "ease",
-  ]),
+  allowedProps: new Set(BUTTON_ALLOWED_PROPS),
   interactiveStyleProps: INTERACTIVE_STYLE_PROPS,
   allowStateChild: true,
 });
 
-export interface ScrollAreaProps extends BaseStyleSugarProps {
+export interface ScrollAreaProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof SCROLL_AREA_ALLOWED_PROPS>> {
   id?: string;
   onScroll?: EventHandler;
 }
 
 export const ScrollArea = definePrimitive<ScrollAreaProps>({
   tag: "ScrollArea",
-  allowedProps: new Set([
-    "id",
-    "on_scroll",
-    "width",
-    "height",
-    "bg",
-    "border_color",
-    "border_width",
-    "border_left",
-    "border_right",
-    "border_top",
-    "border_bottom",
-    "radius",
-  ]),
+  allowedProps: new Set(SCROLL_AREA_ALLOWED_PROPS),
 });
 
-export interface SpacerProps extends BaseStyleSugarProps {}
+export interface SpacerProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof SPACER_ALLOWED_PROPS>> {}
 
 export const Spacer = definePrimitive<SpacerProps>({
   tag: "Spacer",
-  allowedProps: new Set(["width", "height"]),
+  allowedProps: new Set(SPACER_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface DividerProps extends BaseStyleSugarProps {
+export interface DividerProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof DIVIDER_ALLOWED_PROPS>> {
   orientation?: "horizontal" | "vertical";
   thickness?: number;
 }
 
 export const Divider = definePrimitive<DividerProps>({
   tag: "Divider",
-  allowedProps: new Set(["orientation", "thickness"]),
+  allowedProps: new Set(DIVIDER_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface StackProps extends BaseStyleSugarProps {}
+export interface StackProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof STACK_ALLOWED_PROPS>> {}
 
 export const Stack = definePrimitive<StackProps>({
   tag: "Stack",
-  allowedProps: new Set(["width", "height", "clip"]),
+  allowedProps: new Set(STACK_ALLOWED_PROPS),
 });
 
-export interface GridProps extends BaseStyleSugarProps {
+export interface GridProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof GRID_ALLOWED_PROPS>> {
   /** Fixed number of columns (default: 3). Mutually exclusive with `fluid`. */
   columns?: number;
   /** Responsive max cell width in px (auto-computes column count). */
@@ -218,10 +251,11 @@ export interface GridProps extends BaseStyleSugarProps {
 
 export const Grid = definePrimitive<GridProps>({
   tag: "Grid",
-  allowedProps: new Set(["columns", "fluid", "spacing", "width", "height"]),
+  allowedProps: new Set(GRID_ALLOWED_PROPS),
 });
 
-export interface OpaqueProps extends BaseStyleSugarProps {}
+export interface OpaqueProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof OPAQUE_ALLOWED_PROPS>> {}
 
 /**
  * Hit-test barrier inside `<Stack>` overlays/modals: captures mouse presses
@@ -229,5 +263,5 @@ export interface OpaqueProps extends BaseStyleSugarProps {}
  */
 export const Opaque = definePrimitive<OpaqueProps>({
   tag: "Opaque",
-  allowedProps: new Set([]),
+  allowedProps: new Set(OPAQUE_ALLOWED_PROPS),
 });

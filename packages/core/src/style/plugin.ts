@@ -1,6 +1,21 @@
-import type { FontRef } from "../fonts.ts";
-import type { NumInput, StrInput } from "../ops.ts";
 import type { InteractionState } from "../types.ts";
+
+export type {
+  AllowedStyleIrProps,
+  CrossAxisIrProp,
+  CssStyleIrProp,
+  DarkVisualIrProp,
+  DrakiCssVarsStyle,
+  DrakiLayoutStyle,
+  DrakiMotionStyle,
+  DrakiStateStyleFor,
+  DrakiStyleFor,
+  DrakiStyleObject,
+  DrakiTextStyle,
+  DrakiTransformStyle,
+  DrakiVisualStyle,
+  StyleKeysForIrProps,
+} from "./style_types.ts";
 
 /** A single normalized CSS declaration (`property: value`). */
 export interface CssDeclaration {
@@ -57,73 +72,6 @@ export interface StylePlugin {
 /** Module contract exported by a package declaring `"draki": { "stylePlugin": "..." }`. */
 export interface StylePluginModule {
   createStylePlugin(options?: StylePluginInitOptions): Promise<StylePlugin> | StylePlugin;
-}
-
-/** Standard React-like inline CSS style object accepted by `@draki/core` primitives without plugins. */
-export interface DrakiStyleObject {
-  width?: NumInput | string;
-  height?: NumInput | string;
-  minWidth?: NumInput | string;
-  maxWidth?: NumInput | string;
-  minHeight?: NumInput | string;
-  maxHeight?: NumInput | string;
-  padding?: NumInput | string;
-  paddingTop?: number | string;
-  paddingRight?: number | string;
-  paddingBottom?: number | string;
-  paddingLeft?: number | string;
-  paddingInline?: number | string;
-  paddingBlock?: number | string;
-  gap?: NumInput | string;
-  flex?: number | string;
-  flexGrow?: number | string;
-  flexWrap?: "nowrap" | "wrap";
-  alignItems?: "flex-start" | "start" | "center" | "flex-end" | "end";
-  justifyContent?: "flex-start" | "start" | "center" | "flex-end" | "end";
-  alignContent?: "flex-start" | "start" | "center" | "flex-end" | "end";
-  overflow?: "visible" | "hidden" | "clip";
-  cursor?: string;
-  backgroundColor?: StrInput;
-  backgroundImage?: string;
-  color?: StrInput;
-  border?: string;
-  borderWidth?: NumInput | string;
-  borderTopWidth?: number | string;
-  borderRightWidth?: number | string;
-  borderBottomWidth?: number | string;
-  borderLeftWidth?: number | string;
-  borderColor?: StrInput;
-  borderRadius?: NumInput | string;
-  borderTopLeftRadius?: number | string;
-  borderTopRightRadius?: number | string;
-  borderBottomRightRadius?: number | string;
-  borderBottomLeftRadius?: number | string;
-  boxShadow?: string;
-  opacity?: NumInput | string;
-  fontSize?: NumInput | string;
-  lineHeight?: number | string;
-  fontWeight?: number | string;
-  fontFamily?: string | FontRef;
-  fontStyle?: "normal" | "italic";
-  textAlign?: "left" | "start" | "center" | "right" | "end";
-  textDecoration?: string;
-  textDecorationLine?: string;
-  whiteSpace?: "normal" | "nowrap";
-  wordBreak?: "normal" | "break-all" | "break-word";
-  overflowWrap?: "normal" | "break-word" | "anywhere";
-  animation?: string;
-  transition?: string;
-  transitionProperty?: string;
-  transitionDuration?: number | string;
-  transitionTimingFunction?: string;
-  scale?: NumInput;
-  scaleX?: NumInput;
-  scaleY?: NumInput;
-  rotate?: NumInput;
-  translateX?: NumInput;
-  translateY?: NumInput;
-  transform?: StrInput;
-  [customProp: `--${string}`]: string | number | undefined;
 }
 
 const ACTIVE_STYLE_PLUGIN_KEY = Symbol.for("draki.style.activePlugin");

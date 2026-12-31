@@ -10,11 +10,14 @@ import {
   Text,
   useId,
   useUiState,
+  type ColumnProps,
+  type ContainerProps,
   type DrakiChild,
   type DrakiElement,
-  type DrakiStyleObject,
   type EventHandler,
   type ListInput,
+  type RowProps,
+  type ScrollAreaProps,
 } from "@draki/core";
 import type { UseVirtualizerHandle } from "./hook.ts";
 import {
@@ -24,6 +27,7 @@ import {
   VirtualTablePrimitive,
   isDrakiBinding,
   normalizeStaticMeasuredSizes,
+  type VirtualHostPrimitiveProps,
 } from "./primitives.ts";
 import {
   createVirtualizer,
@@ -143,8 +147,10 @@ function resolvePaddingStyle(
   horizontal: boolean,
   paddingStart: number,
   paddingEnd: number,
-): DrakiStyleObject {
-  const style: DrakiStyleObject = horizontal ? { height: "100%" } : { width: "100%" };
+): NonNullable<ContainerProps["style"]> {
+  const style: NonNullable<ContainerProps["style"]> = horizontal
+    ? { height: "100%" }
+    : { width: "100%" };
   if (paddingStart > 0) {
     if (horizontal) style.paddingLeft = paddingStart;
     else style.paddingTop = paddingStart;
@@ -194,7 +200,7 @@ export interface VirtualListProps<T> {
   height?: number | string;
   class?: string;
   className?: string;
-  style?: DrakiStyleObject;
+  style?: ScrollAreaProps["style"];
   renderItem?: RenderItemFn<T>;
   children?: RenderItemFn<T>;
 }
@@ -255,7 +261,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
 
   const width = props.width ?? "100%";
   const height = props.height ?? "100%";
-  const scrollStyle: DrakiStyleObject = { width, height, ...props.style };
+  const scrollStyle: NonNullable<ScrollAreaProps["style"]> = { width, height, ...props.style };
   const effectiveViewport = resolveStaticViewport(
     props.viewportSize ?? cfg?.viewportSize,
     horizontal,
@@ -330,7 +336,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
   }
 
   const viewportStyle = resolvePaddingStyle(horizontal, paddingStart, paddingEnd);
-  const trackStyle: DrakiStyleObject = {
+  const trackStyle: NonNullable<RowProps["style"]> & NonNullable<ColumnProps["style"]> = {
     ...(horizontal ? { height: "100%" } : { width: "100%" }),
     ...(gap > 0 ? { gap } : {}),
   };
@@ -433,7 +439,7 @@ export interface VirtualGridProps<T> {
   height?: number | string;
   class?: string;
   className?: string;
-  style?: DrakiStyleObject;
+  style?: ScrollAreaProps["style"];
   renderItem?: RenderItemFn<T>;
   children?: RenderItemFn<T>;
 }
@@ -498,7 +504,7 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): DrakiElement {
 
   const width = props.width ?? "100%";
   const height = props.height ?? "100%";
-  const scrollStyle: DrakiStyleObject = { width, height, ...props.style };
+  const scrollStyle: NonNullable<ScrollAreaProps["style"]> = { width, height, ...props.style };
   const effectiveViewport = resolveStaticViewport(
     props.viewportSize ?? cfg?.viewportSize,
     false,
@@ -681,7 +687,7 @@ export interface VirtualTableProps<T> {
   height?: number | string;
   class?: string;
   className?: string;
-  style?: DrakiStyleObject;
+  style?: VirtualHostPrimitiveProps["style"];
 }
 
 export function VirtualTable<T>(props: VirtualTableProps<T>): DrakiElement {
@@ -751,7 +757,7 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): DrakiElement {
   const height = props.height ?? "100%";
   const viewportStyle = resolvePaddingStyle(false, paddingStart, paddingEnd);
 
-  const columnStyle = (col: VirtualTableColumn<T>): DrakiStyleObject =>
+  const columnStyle = (col: VirtualTableColumn<T>): NonNullable<ContainerProps["style"]> =>
     col.width !== undefined ? { width: col.width } : { flex: 1 };
 
   const renderCells = (item: T, index: number, meta?: VirtualItem): DrakiElement[] =>

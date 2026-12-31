@@ -1,8 +1,12 @@
 import type { LottieRef } from "../lottie/bake.ts";
 import type { BoolInput } from "../ops.ts";
 import { definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
+import type { AllowedStyleIrProps } from "../style/plugin.ts";
 
-export interface LottieProps extends BaseStyleSugarProps {
+const LOTTIE_ALLOWED_PROPS = ["src", "width", "height", "loop", "speed", "playing"] as const;
+
+export interface LottieProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof LOTTIE_ALLOWED_PROPS>> {
   /** Compile-time `localLottie(...)` reference, `.json` path, or inline Bodymovin JSON object. */
   src: string | LottieRef | Record<string, unknown>;
   /** Loop animation continuously (default: `true`). */
@@ -20,6 +24,6 @@ export interface LottieProps extends BaseStyleSugarProps {
  */
 export const Lottie = definePrimitive<LottieProps>({
   tag: "Lottie",
-  allowedProps: new Set(["src", "width", "height", "loop", "speed", "playing"]),
+  allowedProps: new Set(LOTTIE_ALLOWED_PROPS),
   allowWidgetChild: false,
 });

@@ -10,7 +10,7 @@ import {
   type PrimitiveLowerContext,
   type StrInput,
 } from "@draki/core";
-import { withDndBoxProps } from "./box_props.ts";
+import { withDndBoxProps, type DndBoxStyleIrProp } from "./box_props.ts";
 import type {
   AutoScrollOptions,
   DndCollisionName,
@@ -307,7 +307,7 @@ function lowerDraggableSharedProps(
   return consumed;
 }
 
-export interface DndContextProps extends BaseStyleSugarProps {
+export interface DndContextProps extends BaseStyleSugarProps<DndBoxStyleIrProp> {
   /** Optional unique arena identifier (defaults to `"default"`). */
   id?: StrInput;
   /** Activation sensors (defaults to `[pointerSensor(), keyboardSensor()]`). */
@@ -422,7 +422,7 @@ export const DndContext = definePrimitive<DndContextProps>({
   },
 });
 
-export interface DraggableProps extends BaseStyleSugarProps {
+export interface DraggableProps extends BaseStyleSugarProps<DndBoxStyleIrProp> {
   /** Unique draggable identifier (static string, state binding, loop item, or expression). */
   id: StrInput;
   disabled?: BoolInput;
@@ -443,7 +443,7 @@ export const Draggable = definePrimitive<DraggableProps>({
   lowerProps: lowerDraggableSharedProps,
 });
 
-export interface DragHandleProps extends BaseStyleSugarProps {
+export interface DragHandleProps extends BaseStyleSugarProps<DndBoxStyleIrProp> {
   disabled?: BoolInput;
   children?: DrakiChild;
 }
@@ -462,7 +462,7 @@ export const DragHandle = definePrimitive<DragHandleProps>({
   },
 });
 
-export interface DroppableProps extends BaseStyleSugarProps {
+export interface DroppableProps extends BaseStyleSugarProps<DndBoxStyleIrProp> {
   /** Unique droppable target identifier. */
   id: StrInput;
   disabled?: BoolInput;
@@ -511,7 +511,7 @@ export const Droppable = definePrimitive<DroppableProps>({
   },
 });
 
-export interface SortableContextProps extends BaseStyleSugarProps {
+export interface SortableContextProps extends BaseStyleSugarProps<DndBoxStyleIrProp> {
   /** Optional sortable container id (defaults to `"sortable"`). */
   id?: StrInput;
   /** Ordered list of item ids participating in this sortable container. */
@@ -600,7 +600,7 @@ export const SortableItem = definePrimitive<SortableItemProps>({
   lowerProps: lowerDraggableSharedProps,
 });
 
-export interface DragOverlayProps extends BaseStyleSugarProps {
+export interface DragOverlayProps extends BaseStyleSugarProps<DndBoxStyleIrProp> {
   children?: DrakiChild;
 }
 

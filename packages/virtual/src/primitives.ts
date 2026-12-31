@@ -1,6 +1,7 @@
 import {
   StaticEvalError,
   definePrimitive,
+  type AllowedStyleIrProps,
   type BaseStyleSugarProps,
   type DrakiChild,
   type DrakiElement,
@@ -95,7 +96,7 @@ export function normalizeStaticMeasuredSizes(
   return normalized;
 }
 
-const VIRTUAL_BOX_STYLE_PROPS: readonly string[] = [
+const VIRTUAL_BOX_STYLE_PROPS = [
   "width",
   "height",
   "max_width",
@@ -113,7 +114,9 @@ const VIRTUAL_BOX_STYLE_PROPS: readonly string[] = [
   "radius",
   "shadow",
   "clip",
-];
+] as const;
+
+export type VirtualBoxStyleIrProp = AllowedStyleIrProps<typeof VIRTUAL_BOX_STYLE_PROPS>;
 
 const VIRTUAL_LIST_ALLOWED_PROPS = new Set<string>([
   "id",
@@ -364,7 +367,8 @@ function lowerVirtualHostProps(
   return consumed;
 }
 
-export interface VirtualHostPrimitiveProps<T = unknown> extends BaseStyleSugarProps {
+export interface VirtualHostPrimitiveProps<T = unknown>
+  extends BaseStyleSugarProps<VirtualBoxStyleIrProp> {
   id: string;
   virtualSpec: VirtualSpecData;
   items: ListInput<T>;

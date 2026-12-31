@@ -10,6 +10,7 @@ import {
   type PrimitiveSpec,
   type PrimitiveTag,
 } from "../types.ts";
+import { CSS_STYLE_IR_PROP_NAMES } from "./style_types.ts";
 import { parseCssColor } from "./color.ts";
 import type {
   CompiledStyleRule,
@@ -37,43 +38,7 @@ import {
  * Passing any of these as flat JSX props (e.g. `<Text color="..." />`, `<Container bg="..." />`)
  * is rejected unless explicitly whitelisted in `spec.semanticProps`.
  */
-export const CSS_STYLE_IR_PROPS: ReadonlySet<string> = new Set([
-  "bg",
-  "gradient",
-  "color",
-  "border_color",
-  "border_width",
-  "border_left",
-  "border_right",
-  "border_top",
-  "border_bottom",
-  "radius",
-  "shadow",
-  "opacity",
-  "padding",
-  "width",
-  "height",
-  "max_width",
-  "max_height",
-  "spacing",
-  "align_x",
-  "align_y",
-  "clip",
-  "wrap",
-  "cursor",
-  "size",
-  "line_height",
-  "wrapping",
-  "weight",
-  "font_family",
-  "font_style",
-  "underline",
-  "strikethrough",
-  "animate",
-  "transition",
-  "duration",
-  "ease",
-]);
+export const CSS_STYLE_IR_PROPS: ReadonlySet<string> = new Set(CSS_STYLE_IR_PROP_NAMES);
 
 const VALID_CURSORS = new Set([
   "idle",

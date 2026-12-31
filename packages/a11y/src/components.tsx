@@ -10,9 +10,10 @@ import {
   focus,
   useId,
   type BoolInput,
+  type ButtonProps,
+  type ContainerProps,
   type DrakiChild,
   type DrakiElement,
-  type DrakiStyleObject,
   type StrInput,
 } from "@draki/core";
 import { a11y, type AnnouncementPoliteness } from "./effects.ts";
@@ -41,7 +42,7 @@ export interface LandmarkProps {
   description?: StrInput;
   class?: string;
   className?: string;
-  style?: DrakiStyleObject;
+  style?: ContainerProps["style"];
   children?: DrakiChild;
 }
 
@@ -81,7 +82,7 @@ export interface FocusTrapProps {
   modal?: boolean;
   class?: string;
   className?: string;
-  style?: DrakiStyleObject;
+  style?: ContainerProps["style"];
   children?: DrakiChild;
 }
 
@@ -139,7 +140,7 @@ export interface LiveRegionProps {
   label?: StrInput;
   class?: string;
   className?: string;
-  style?: DrakiStyleObject;
+  style?: ContainerProps["style"];
   children?: DrakiChild;
 }
 
@@ -176,7 +177,7 @@ export function LiveRegion({
 export interface VisuallyHiddenProps {
   class?: string;
   className?: string;
-  style?: DrakiStyleObject;
+  style?: ContainerProps["style"];
   children?: DrakiChild;
 }
 
@@ -189,7 +190,7 @@ export function VisuallyHidden({
   style,
   children,
 }: VisuallyHiddenProps): DrakiElement {
-  const mergedStyle: DrakiStyleObject = {
+  const mergedStyle: NonNullable<ContainerProps["style"]> = {
     width: 1,
     height: 1,
     overflow: "hidden",
@@ -212,7 +213,7 @@ export interface SkipLinkProps {
   label?: string;
   class?: string;
   className?: string;
-  style?: DrakiStyleObject;
+  style?: ButtonProps["style"];
 }
 
 export function SkipLink({

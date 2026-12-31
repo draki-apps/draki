@@ -5,19 +5,21 @@ import {
   type RawHNode,
 } from "./types.ts";
 
+export const SVG_ALLOWED_PROPS = [
+  "content",
+  "width",
+  "height",
+  "color",
+  "opacity",
+  "animate",
+  "transition",
+  "duration",
+  "ease",
+] as const;
+
 export const SVG_PRIMITIVE_SPEC: PrimitiveSpec = {
   tag: "Svg",
-  allowedProps: new Set([
-    "content",
-    "width",
-    "height",
-    "color",
-    "opacity",
-    "animate",
-    "transition",
-    "duration",
-    "ease",
-  ]),
+  allowedProps: new Set(SVG_ALLOWED_PROPS),
   allowStateChild: false,
   allowWidgetChild: false,
 };

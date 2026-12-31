@@ -28,6 +28,7 @@ import {
   Show,
   Stack,
   StaticEvalError,
+  Svg,
   Table,
   Text,
   TextEditor,
@@ -339,8 +340,18 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
       (err) => err instanceof StaticEvalError && /Invalid CSS width/.test(err.message),
     );
     assert.throws(
-      () => validateAndLowerNode(<Container style={{ opacity: 1.5 }} />),
+      () => validateAndLowerNode(<Svg content="<svg />" style={{ opacity: 1.5 }} />),
       (err) => err instanceof StaticEvalError && /Invalid CSS opacity/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          // @ts-expect-error Container only accepts dynamic NumExpr opacity, not static numbers
+          <Container style={{ opacity: 0.5 }} />,
+        ),
+      (err) =>
+        err instanceof StaticEvalError &&
+        /Unsupported style attribute "opacity".*on <Container>/.test(err.message),
     );
     assert.throws(
       () =>

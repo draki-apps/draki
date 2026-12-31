@@ -1,5 +1,6 @@
 import type { ListInput } from "../ops.ts";
 import { definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
+import type { AllowedStyleIrProps } from "../style/plugin.ts";
 import type { EventHandler } from "./layout.ts";
 import type {
   IrChartAxisScale,
@@ -96,7 +97,10 @@ export interface ChartSeriesDef {
   curve?: ChartCurveMode;
 }
 
-export interface ChartProps extends BaseStyleSugarProps {
+const CHART_ALLOWED_PROPS = ["width", "height", "on_point_click"] as const;
+
+export interface ChartProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof CHART_ALLOWED_PROPS>> {
   chartType?: ChartType;
   /** Optional static record array or dynamic Rust `Vec<Struct>` binding. */
   data?: ListInput<Record<string, unknown>>;
@@ -163,6 +167,6 @@ export interface ChartProps extends BaseStyleSugarProps {
 /** Engine-agnostic native GPU data visualization primitive (Iced & GPUI via `draki-chart`). */
 export const Chart = definePrimitive<ChartProps>({
   tag: "Chart",
-  allowedProps: new Set(["width", "height", "on_point_click"]),
+  allowedProps: new Set(CHART_ALLOWED_PROPS),
   allowWidgetChild: false,
 });

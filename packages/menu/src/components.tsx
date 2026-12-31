@@ -11,9 +11,10 @@ import {
   getActiveStylePlugin,
   pluginEffect,
   type BatchableAction,
+  type ButtonProps,
+  type ContainerProps,
   type DrakiChild,
   type DrakiElement,
-  type DrakiStyleObject,
   type EventHandler,
   type MouseAreaProps,
 } from "@draki/core";
@@ -68,15 +69,15 @@ export interface MenuBarProps {
   onItemClick?: MenuBarItemClickHandler;
   class?: string;
   className?: string;
-  style?: DrakiStyleObject;
+  style?: ContainerProps["style"];
   itemClass?: string;
-  itemStyle?: DrakiStyleObject;
+  itemStyle?: ButtonProps["style"];
 }
 
 interface ItemRenderContext {
   readonly onItemClick: MenuBarItemClickHandler | undefined;
   readonly itemClass: string | undefined;
-  readonly resolvedItemStyle: DrakiStyleObject | undefined;
+  readonly resolvedItemStyle: ButtonProps["style"];
 }
 
 const PREDEFINED_DISPLAY_LABELS: Record<PredefinedMenuItemKind, string> = {
@@ -96,7 +97,7 @@ const PREDEFINED_DISPLAY_LABELS: Record<PredefinedMenuItemKind, string> = {
   show_all: "Show All",
 };
 
-const DEFAULT_BAR_STYLE: DrakiStyleObject = {
+const DEFAULT_BAR_STYLE: NonNullable<ContainerProps["style"]> = {
   width: "100%",
   padding: 4,
   backgroundColor: "#f4f4f5",
@@ -105,7 +106,7 @@ const DEFAULT_BAR_STYLE: DrakiStyleObject = {
   borderColor: "#e4e4e7",
 };
 
-const DEFAULT_BAR_DARK_STYLE: DrakiStyleObject = {
+const DEFAULT_BAR_DARK_STYLE: NonNullable<ContainerProps["darkStyle"]> = {
   backgroundColor: "#18181b",
   color: "#fafafa",
   borderColor: "#27272a",
@@ -114,13 +115,13 @@ const DEFAULT_BAR_DARK_STYLE: DrakiStyleObject = {
 const DEFAULT_BAR_DARK_CLASS =
   "dark:bg-zinc-900 dark:text-zinc-100 dark:border-zinc-800";
 
-const DEFAULT_ITEM_STYLE: DrakiStyleObject = {
+const DEFAULT_ITEM_STYLE: NonNullable<ButtonProps["style"]> = {
   padding: "4px 8px",
   borderRadius: 4,
   backgroundColor: "transparent",
 };
 
-const DEFAULT_SEPARATOR_STYLE: DrakiStyleObject = {
+const DEFAULT_SEPARATOR_STYLE: NonNullable<ContainerProps["style"]> = {
   width: 1,
   height: 16,
   backgroundColor: "#d4d4d8",

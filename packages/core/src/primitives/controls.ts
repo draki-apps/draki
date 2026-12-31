@@ -1,8 +1,31 @@
 import type { BoolInput, ListInput, NumInput, StrInput } from "../ops.ts";
 import { definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
+import type { AllowedStyleIrProps } from "../style/plugin.ts";
 import type { EventHandler } from "./layout.ts";
 
-export interface InputProps extends BaseStyleSugarProps {
+const INPUT_ALLOWED_PROPS = [
+  "id",
+  "placeholder",
+  "value",
+  "on_change",
+  "on_submit",
+  "secure",
+  "disabled",
+  "padding",
+  "width",
+  "size",
+  "bg",
+  "color",
+  "border_color",
+  "border_width",
+  "radius",
+  "font_family",
+  "font_style",
+  "weight",
+] as const;
+
+export interface InputProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof INPUT_ALLOWED_PROPS>> {
   id?: string;
   placeholder?: StrInput;
   value: StrInput;
@@ -15,30 +38,27 @@ export interface InputProps extends BaseStyleSugarProps {
 
 export const Input = definePrimitive<InputProps>({
   tag: "Input",
-  allowedProps: new Set([
-    "id",
-    "placeholder",
-    "value",
-    "on_change",
-    "on_submit",
-    "secure",
-    "disabled",
-    "padding",
-    "width",
-    "size",
-    "bg",
-    "color",
-    "border_color",
-    "border_width",
-    "radius",
-    "font_family",
-    "font_style",
-    "weight",
-  ]),
+  allowedProps: new Set(INPUT_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface CheckboxProps extends BaseStyleSugarProps {
+const CHECKBOX_ALLOWED_PROPS = [
+  "label",
+  "checked",
+  "on_toggle",
+  "disabled",
+  "size",
+  "spacing",
+  "width",
+  "bg",
+  "color",
+  "border_color",
+  "border_width",
+  "radius",
+] as const;
+
+export interface CheckboxProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof CHECKBOX_ALLOWED_PROPS>> {
   label?: StrInput;
   checked: BoolInput;
   onToggle?: EventHandler;
@@ -51,25 +71,28 @@ export interface CheckboxProps extends BaseStyleSugarProps {
 
 export const Checkbox = definePrimitive<CheckboxProps>({
   tag: "Checkbox",
-  allowedProps: new Set([
-    "label",
-    "checked",
-    "on_toggle",
-    "disabled",
-    "size",
-    "spacing",
-    "width",
-    "bg",
-    "color",
-    "border_color",
-    "border_width",
-    "radius",
-  ]),
+  allowedProps: new Set(CHECKBOX_ALLOWED_PROPS),
   semanticProps: new Set(["size", "spacing"]),
   allowWidgetChild: false,
 });
 
-export interface SwitchProps extends BaseStyleSugarProps {
+const SWITCH_ALLOWED_PROPS = [
+  "label",
+  "checked",
+  "on_toggle",
+  "disabled",
+  "size",
+  "spacing",
+  "width",
+  "bg",
+  "color",
+  "border_color",
+  "border_width",
+  "radius",
+] as const;
+
+export interface SwitchProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof SWITCH_ALLOWED_PROPS>> {
   label?: StrInput;
   checked: BoolInput;
   onToggle?: EventHandler;
@@ -82,25 +105,28 @@ export interface SwitchProps extends BaseStyleSugarProps {
 
 export const Switch = definePrimitive<SwitchProps>({
   tag: "Switch",
-  allowedProps: new Set([
-    "label",
-    "checked",
-    "on_toggle",
-    "disabled",
-    "size",
-    "spacing",
-    "width",
-    "bg",
-    "color",
-    "border_color",
-    "border_width",
-    "radius",
-  ]),
+  allowedProps: new Set(SWITCH_ALLOWED_PROPS),
   semanticProps: new Set(["size", "spacing"]),
   allowWidgetChild: false,
 });
 
-export interface SliderProps extends BaseStyleSugarProps {
+const SLIDER_ALLOWED_PROPS = [
+  "min",
+  "max",
+  "step",
+  "value",
+  "disabled",
+  "on_change",
+  "width",
+  "height",
+  "bg",
+  "color",
+  "border_color",
+  "border_width",
+] as const;
+
+export interface SliderProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof SLIDER_ALLOWED_PROPS>> {
   min?: number;
   max?: number;
   step?: number;
@@ -111,24 +137,26 @@ export interface SliderProps extends BaseStyleSugarProps {
 
 export const Slider = definePrimitive<SliderProps>({
   tag: "Slider",
-  allowedProps: new Set([
-    "min",
-    "max",
-    "step",
-    "value",
-    "disabled",
-    "on_change",
-    "width",
-    "height",
-    "bg",
-    "color",
-    "border_color",
-    "border_width",
-  ]),
+  allowedProps: new Set(SLIDER_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface ProgressProps extends BaseStyleSugarProps {
+const PROGRESS_ALLOWED_PROPS = [
+  "min",
+  "max",
+  "value",
+  "width",
+  "girth",
+  "bg",
+  "color",
+  "gradient",
+  "border_color",
+  "border_width",
+  "radius",
+] as const;
+
+export interface ProgressProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof PROGRESS_ALLOWED_PROPS>> {
   min?: number;
   max?: number;
   value: NumInput;
@@ -137,23 +165,23 @@ export interface ProgressProps extends BaseStyleSugarProps {
 
 export const Progress = definePrimitive<ProgressProps>({
   tag: "Progress",
-  allowedProps: new Set([
-    "min",
-    "max",
-    "value",
-    "width",
-    "girth",
-    "bg",
-    "color",
-    "gradient",
-    "border_color",
-    "border_width",
-    "radius",
-  ]),
+  allowedProps: new Set(PROGRESS_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface SelectProps extends BaseStyleSugarProps {
+const SELECT_ALLOWED_PROPS = [
+  "options",
+  "value",
+  "placeholder",
+  "disabled",
+  "on_change",
+  "on_select",
+  "width",
+  "padding",
+] as const;
+
+export interface SelectProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof SELECT_ALLOWED_PROPS>> {
   options: ListInput<string>;
   value?: StrInput;
   placeholder?: StrInput;
@@ -164,20 +192,24 @@ export interface SelectProps extends BaseStyleSugarProps {
 
 export const Select = definePrimitive<SelectProps>({
   tag: "Select",
-  allowedProps: new Set([
-    "options",
-    "value",
-    "placeholder",
-    "disabled",
-    "on_change",
-    "on_select",
-    "width",
-    "padding",
-  ]),
+  allowedProps: new Set(SELECT_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface RadioProps extends BaseStyleSugarProps {
+const RADIO_ALLOWED_PROPS = [
+  "label",
+  "value",
+  "selected",
+  "disabled",
+  "on_select",
+  "on_change",
+  "size",
+  "spacing",
+  "width",
+] as const;
+
+export interface RadioProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof RADIO_ALLOWED_PROPS>> {
   label: StrInput;
   value: StrInput;
   selected?: StrInput;
@@ -192,17 +224,7 @@ export interface RadioProps extends BaseStyleSugarProps {
 
 export const Radio = definePrimitive<RadioProps>({
   tag: "Radio",
-  allowedProps: new Set([
-    "label",
-    "value",
-    "selected",
-    "disabled",
-    "on_select",
-    "on_change",
-    "size",
-    "spacing",
-    "width",
-  ]),
+  allowedProps: new Set(RADIO_ALLOWED_PROPS),
   semanticProps: new Set(["size", "spacing"]),
   allowWidgetChild: false,
 });

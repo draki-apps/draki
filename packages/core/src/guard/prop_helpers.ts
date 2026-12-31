@@ -1,5 +1,6 @@
 import { isImageRef, registerImageFromPath } from "../images.ts";
 import { isLottieRef, localLottie } from "../lottie/bake.ts";
+import { DARK_VISUAL_PROP_NAMES } from "../style/style_types.ts";
 import { extractBinding } from "../proxy.ts";
 import {
   StaticEvalError,
@@ -64,20 +65,7 @@ export const PROP_ALIASES: Record<string, string> = {
   dirtyFlag: "dirty_flag",
 };
 
-export const DARK_VISUAL_PROPS = new Set([
-  "bg",
-  "gradient",
-  "color",
-  "border_color",
-  "border_width",
-  "border_left",
-  "border_right",
-  "border_top",
-  "border_bottom",
-  "radius",
-  "opacity",
-  "shadow",
-]);
+export const DARK_VISUAL_PROPS: ReadonlySet<string> = new Set(DARK_VISUAL_PROP_NAMES);
 
 export const REMOVED_STATE_STYLE_PROPS = new Set(["hover", "active", "disabledStyle"]);
 

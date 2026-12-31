@@ -1,6 +1,7 @@
 import {
   INTERACTIVE_STYLE_PROPS,
   definePrimitive,
+  type AllowedStyleIrProps,
   type BaseStyleSugarProps,
   type BoolInput,
   type EventHandler,
@@ -29,9 +30,11 @@ const COMMON_SURFACE_PROPS = [
   "transition",
   "duration",
   "ease",
-];
+] as const;
 
-export interface GpuiGlassProps extends BaseStyleSugarProps {
+type GpuiSurfaceStyleIrProp = AllowedStyleIrProps<typeof COMMON_SURFACE_PROPS>;
+
+export interface GpuiGlassProps extends BaseStyleSugarProps<GpuiSurfaceStyleIrProp, "align_x"> {
   /** Glass surface preset ("chrome" | "sidebar" | "capsule" | "sheet" | "elevated"). */
   variant?: "chrome" | "sidebar" | "capsule" | "sheet" | "elevated";
 }
@@ -44,7 +47,7 @@ export const GpuiGlass = definePrimitive<GpuiGlassProps>({
   crossAxisProp: "align_x",
 });
 
-export interface GpuiSurfaceProps extends BaseStyleSugarProps {
+export interface GpuiSurfaceProps extends BaseStyleSugarProps<GpuiSurfaceStyleIrProp, "align_x"> {
   variant?: "canvas" | "elevated" | "subtle" | "bordered";
 }
 
@@ -55,7 +58,7 @@ export const GpuiSurface = definePrimitive<GpuiSurfaceProps>({
   crossAxisProp: "align_x",
 });
 
-export interface GpuiSidebarProps extends BaseStyleSugarProps {
+export interface GpuiSidebarProps extends BaseStyleSugarProps<GpuiSurfaceStyleIrProp, "align_x"> {
   side?: "left" | "right";
   collapsed?: BoolInput;
 }
@@ -67,7 +70,7 @@ export const GpuiSidebar = definePrimitive<GpuiSidebarProps>({
   crossAxisProp: "align_x",
 });
 
-export interface GpuiTabBarProps extends BaseStyleSugarProps {
+export interface GpuiTabBarProps extends BaseStyleSugarProps<GpuiSurfaceStyleIrProp, "align_y"> {
   id?: string;
   variant?: "pill" | "segmented" | "underline" | "outline";
 }
@@ -79,7 +82,19 @@ export const GpuiTabBar = definePrimitive<GpuiTabBarProps>({
   crossAxisProp: "align_y",
 });
 
-export interface GpuiTabProps extends BaseStyleSugarProps {
+const GPUI_TAB_ALLOWED_PROPS = [
+  ...COMMON_SURFACE_PROPS,
+  "label",
+  "disabled",
+  "on_press",
+  "size",
+  "weight",
+  "font_family",
+  "font_style",
+] as const;
+
+export interface GpuiTabProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof GPUI_TAB_ALLOWED_PROPS>> {
   label?: StrInput;
   disabled?: BoolInput;
   onClick?: EventHandler;
@@ -88,21 +103,15 @@ export interface GpuiTabProps extends BaseStyleSugarProps {
 /** Interactive tab item for `<GpuiTabBar>` with `data-[active]:` and hover styling. */
 export const GpuiTab = definePrimitive<GpuiTabProps>({
   tag: "GpuiTab",
-  allowedProps: new Set([
-    ...COMMON_SURFACE_PROPS,
-    "label",
-    "disabled",
-    "on_press",
-    "size",
-    "weight",
-    "font_family",
-    "font_style",
-  ]),
+  allowedProps: new Set(GPUI_TAB_ALLOWED_PROPS),
   interactiveStyleProps: INTERACTIVE_STYLE_PROPS,
   allowStateChild: true,
 });
 
-export interface GpuiResizableProps extends BaseStyleSugarProps {
+const GPUI_RESIZABLE_ALLOWED_PROPS = ["id", "axis", "ratio", "spacing", "width", "height"] as const;
+
+export interface GpuiResizableProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof GPUI_RESIZABLE_ALLOWED_PROPS>> {
   id?: string;
   axis?: "horizontal" | "vertical";
   ratio?: number;
@@ -112,11 +121,37 @@ export interface GpuiResizableProps extends BaseStyleSugarProps {
 /** Native `gpui_component::h_resizable` / `v_resizable` split panel group. */
 export const GpuiResizable = definePrimitive<GpuiResizableProps>({
   tag: "GpuiResizable",
-  allowedProps: new Set(["id", "axis", "ratio", "spacing", "width", "height"]),
+  allowedProps: new Set(GPUI_RESIZABLE_ALLOWED_PROPS),
   semanticProps: new Set(["spacing"]),
 });
 
-export interface GpuiInputProps extends BaseStyleSugarProps {
+const GPUI_INPUT_ALLOWED_PROPS = [
+  "id",
+  "placeholder",
+  "value",
+  "on_change",
+  "on_submit",
+  "secure",
+  "disabled",
+  "appearance",
+  "bordered",
+  "cleanable",
+  "padding",
+  "width",
+  "height",
+  "size",
+  "bg",
+  "color",
+  "border_color",
+  "border_width",
+  "radius",
+  "font_family",
+  "font_style",
+  "weight",
+] as const;
+
+export interface GpuiInputProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof GPUI_INPUT_ALLOWED_PROPS>> {
   id?: string;
   placeholder?: StrInput;
   value: StrInput;
@@ -133,34 +168,27 @@ export interface GpuiInputProps extends BaseStyleSugarProps {
 /** Native `gpui_component::input::Input` single-line text field. */
 export const GpuiInput = definePrimitive<GpuiInputProps>({
   tag: "GpuiInput",
-  allowedProps: new Set([
-    "id",
-    "placeholder",
-    "value",
-    "on_change",
-    "on_submit",
-    "secure",
-    "disabled",
-    "appearance",
-    "bordered",
-    "cleanable",
-    "padding",
-    "width",
-    "height",
-    "size",
-    "bg",
-    "color",
-    "border_color",
-    "border_width",
-    "radius",
-    "font_family",
-    "font_style",
-    "weight",
-  ]),
+  allowedProps: new Set(GPUI_INPUT_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface GpuiButtonProps extends BaseStyleSugarProps {
+const GPUI_BUTTON_ALLOWED_PROPS = [
+  ...COMMON_SURFACE_PROPS,
+  "id",
+  "variant",
+  "label",
+  "on_press",
+  "disabled",
+  "compact",
+  "outline",
+  "size",
+  "weight",
+  "font_family",
+  "font_style",
+] as const;
+
+export interface GpuiButtonProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof GPUI_BUTTON_ALLOWED_PROPS>> {
   id?: string;
   variant?: "primary" | "secondary" | "ghost" | "danger" | "glass" | "subtle";
   label?: StrInput;
@@ -174,25 +202,24 @@ export interface GpuiButtonProps extends BaseStyleSugarProps {
 /** GPUI-native interactive button backed by `gpui_component::button::Button` or custom glass div. */
 export const GpuiButton = definePrimitive<GpuiButtonProps>({
   tag: "GpuiButton",
-  allowedProps: new Set([
-    ...COMMON_SURFACE_PROPS,
-    "id",
-    "variant",
-    "label",
-    "on_press",
-    "disabled",
-    "compact",
-    "outline",
-    "size",
-    "weight",
-    "font_family",
-    "font_style",
-  ]),
+  allowedProps: new Set(GPUI_BUTTON_ALLOWED_PROPS),
   interactiveStyleProps: INTERACTIVE_STYLE_PROPS,
   allowStateChild: true,
 });
 
-export interface GpuiBadgeProps extends BaseStyleSugarProps {
+const GPUI_BADGE_ALLOWED_PROPS = [
+  ...COMMON_SURFACE_PROPS,
+  "variant",
+  "count",
+  "dot",
+  "size",
+  "weight",
+  "font_family",
+  "font_style",
+] as const;
+
+export interface GpuiBadgeProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof GPUI_BADGE_ALLOWED_PROPS>> {
   variant?: "default" | "glass" | "accent" | "success" | "warning" | "destructive" | "outline";
   count?: NumInput;
   dot?: boolean;
@@ -201,20 +228,23 @@ export interface GpuiBadgeProps extends BaseStyleSugarProps {
 /** Compact pill badge for status indicators, tags, and counters in GPUI. */
 export const GpuiBadge = definePrimitive<GpuiBadgeProps>({
   tag: "GpuiBadge",
-  allowedProps: new Set([
-    ...COMMON_SURFACE_PROPS,
-    "variant",
-    "count",
-    "dot",
-    "size",
-    "weight",
-    "font_family",
-    "font_style",
-  ]),
+  allowedProps: new Set(GPUI_BADGE_ALLOWED_PROPS),
   allowStateChild: true,
 });
 
-export interface GpuiSwitchProps extends BaseStyleSugarProps {
+const GPUI_SWITCH_ALLOWED_PROPS = [
+  "id",
+  "label",
+  "checked",
+  "on_toggle",
+  "disabled",
+  "bg",
+  "color",
+  "width",
+] as const;
+
+export interface GpuiSwitchProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof GPUI_SWITCH_ALLOWED_PROPS>> {
   id?: string;
   label?: StrInput;
   checked: BoolInput;
@@ -225,20 +255,27 @@ export interface GpuiSwitchProps extends BaseStyleSugarProps {
 /** Native `gpui_component::switch::Switch` toggle control. */
 export const GpuiSwitch = definePrimitive<GpuiSwitchProps>({
   tag: "GpuiSwitch",
-  allowedProps: new Set([
-    "id",
-    "label",
-    "checked",
-    "on_toggle",
-    "disabled",
-    "bg",
-    "color",
-    "width",
-  ]),
+  allowedProps: new Set(GPUI_SWITCH_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface GpuiMarkdownProps extends BaseStyleSugarProps {
+const GPUI_MARKDOWN_ALLOWED_PROPS = [
+  "id",
+  "source",
+  "items",
+  "selectable",
+  "on_link_click",
+  "size",
+  "padding",
+  "width",
+  "height",
+  "max_width",
+  "bg",
+  "color",
+] as const;
+
+export interface GpuiMarkdownProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof GPUI_MARKDOWN_ALLOWED_PROPS>> {
   id?: string;
   /** Static Markdown string OR dynamic Rust `state.*` / `expr` string binding! */
   source?: StrInput;
@@ -252,19 +289,6 @@ export interface GpuiMarkdownProps extends BaseStyleSugarProps {
 /** Native `gpui_component::text::TextView::markdown` rich Markdown viewer. */
 export const GpuiMarkdown = definePrimitive<GpuiMarkdownProps>({
   tag: "GpuiMarkdown",
-  allowedProps: new Set([
-    "id",
-    "source",
-    "items",
-    "selectable",
-    "on_link_click",
-    "size",
-    "padding",
-    "width",
-    "height",
-    "max_width",
-    "bg",
-    "color",
-  ]),
+  allowedProps: new Set(GPUI_MARKDOWN_ALLOWED_PROPS),
   allowWidgetChild: false,
 });

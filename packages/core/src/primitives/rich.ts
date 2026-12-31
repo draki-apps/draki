@@ -2,7 +2,7 @@ import type { ImageRef } from "../images.ts";
 import { jsx } from "../jsx-runtime.ts";
 import type { BoolInput, ListInput, StrInput } from "../ops.ts";
 import { Show, definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
-import { getActiveStylePlugin, type DrakiStyleObject } from "../style/plugin.ts";
+import { getActiveStylePlugin, type AllowedStyleIrProps } from "../style/plugin.ts";
 import type {
   Alignment,
   DrakiChild,
@@ -11,11 +11,14 @@ import type {
   RawFragment,
   RawHNode,
 } from "../types.ts";
-import { Container, Opaque, type EventHandler } from "./layout.ts";
+import { Container, Opaque, type ContainerProps, type EventHandler } from "./layout.ts";
 
 export type TooltipPosition = "top" | "bottom" | "left" | "right" | "follow";
 
-export interface TooltipProps extends BaseStyleSugarProps {
+const TOOLTIP_ALLOWED_PROPS = ["content", "position", "gap", "padding", "delay", "snap"] as const;
+
+export interface TooltipProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof TOOLTIP_ALLOWED_PROPS>> {
   /** Tooltip label text (automatically styled as a rounded card) or custom widget node. */
   content: StrInput | RawHNode | RawFragment | RawComponentNode;
   position?: TooltipPosition;
@@ -27,12 +30,23 @@ export interface TooltipProps extends BaseStyleSugarProps {
 
 export const Tooltip = definePrimitive<TooltipProps>({
   tag: "Tooltip",
-  allowedProps: new Set(["content", "position", "gap", "padding", "delay", "snap"]),
+  allowedProps: new Set(TOOLTIP_ALLOWED_PROPS),
 });
 
 export type ContentFit = "contain" | "cover" | "fill" | "none" | "scale-down";
 
-export interface ImageProps extends BaseStyleSugarProps {
+const IMAGE_ALLOWED_PROPS = [
+  "src",
+  "handle",
+  "width",
+  "height",
+  "content_fit",
+  "opacity",
+  "scale",
+] as const;
+
+export interface ImageProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof IMAGE_ALLOWED_PROPS>> {
   /** Compile-time local image path or `localImage(...)` reference embedded via `include_bytes!`. */
   src?: string | ImageRef;
   /** Runtime target image handle bound from Rust state. */
@@ -43,19 +57,14 @@ export interface ImageProps extends BaseStyleSugarProps {
 
 export const Image = definePrimitive<ImageProps>({
   tag: "Image",
-  allowedProps: new Set([
-    "src",
-    "handle",
-    "width",
-    "height",
-    "content_fit",
-    "opacity",
-    "scale",
-  ]),
+  allowedProps: new Set(IMAGE_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface MarkdownProps extends BaseStyleSugarProps {
+const MARKDOWN_ALLOWED_PROPS = ["content", "source", "items", "on_link_click", "size"] as const;
+
+export interface MarkdownProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof MARKDOWN_ALLOWED_PROPS>> {
   /** Static Markdown text (compiler automatically manages parsed items). */
   content?: string;
   /** Static or dynamic Markdown source string parsed on demand across Iced, GPUI, and Web. */
@@ -68,11 +77,29 @@ export interface MarkdownProps extends BaseStyleSugarProps {
 
 export const Markdown = definePrimitive<MarkdownProps>({
   tag: "Markdown",
-  allowedProps: new Set(["content", "source", "items", "on_link_click", "size"]),
+  allowedProps: new Set(MARKDOWN_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface SpanProps extends BaseStyleSugarProps {
+const SPAN_ALLOWED_PROPS = [
+  "size",
+  "weight",
+  "font_family",
+  "font_style",
+  "color",
+  "bg",
+  "padding",
+  "radius",
+  "border_color",
+  "border_width",
+  "underline",
+  "strikethrough",
+  "href",
+  "on_press",
+] as const;
+
+export interface SpanProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof SPAN_ALLOWED_PROPS>> {
   /** Internal route path (e.g. `"/docs"`) or external URL (e.g. `"https://..."`). */
   href?: string;
   onClick?: EventHandler;
@@ -82,27 +109,28 @@ export interface SpanProps extends BaseStyleSugarProps {
 /** Styled inline text run nested inside `<RichText>`. */
 export const Span = definePrimitive<SpanProps>({
   tag: "Span",
-  allowedProps: new Set([
-    "size",
-    "weight",
-    "font_family",
-    "font_style",
-    "color",
-    "bg",
-    "padding",
-    "radius",
-    "border_color",
-    "border_width",
-    "underline",
-    "strikethrough",
-    "href",
-    "on_press",
-  ]),
+  allowedProps: new Set(SPAN_ALLOWED_PROPS),
   allowStateChild: true,
   allowWidgetChild: true,
 });
 
-export interface RichTextProps extends BaseStyleSugarProps {
+const RICH_TEXT_ALLOWED_PROPS = [
+  "size",
+  "line_height",
+  "wrapping",
+  "weight",
+  "font_family",
+  "font_style",
+  "color",
+  "width",
+  "height",
+  "align_x",
+  "align_y",
+  "on_link_click",
+] as const;
+
+export interface RichTextProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof RICH_TEXT_ALLOWED_PROPS>> {
   /** Optional handler receiving clicked `<Span href="...">` strings (`String`). */
   onLinkClick?: EventHandler;
 }
@@ -113,20 +141,7 @@ export interface RichTextProps extends BaseStyleSugarProps {
  */
 export const RichText = definePrimitive<RichTextProps>({
   tag: "RichText",
-  allowedProps: new Set([
-    "size",
-    "line_height",
-    "wrapping",
-    "weight",
-    "font_family",
-    "font_style",
-    "color",
-    "width",
-    "height",
-    "align_x",
-    "align_y",
-    "on_link_click",
-  ]),
+  allowedProps: new Set(RICH_TEXT_ALLOWED_PROPS),
   allowStateChild: true,
   allowWidgetChild: true,
 });
@@ -142,7 +157,19 @@ export type CursorInteraction =
   | "zoom-in"
   | "zoom-out";
 
-export interface MouseAreaProps extends BaseStyleSugarProps {
+const MOUSE_AREA_ALLOWED_PROPS = [
+  "on_press",
+  "on_release",
+  "on_double_click",
+  "on_right_press",
+  "on_middle_press",
+  "on_enter",
+  "on_exit",
+  "cursor",
+] as const;
+
+export interface MouseAreaProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof MOUSE_AREA_ALLOWED_PROPS>> {
   onClick?: EventHandler;
   onPress?: EventHandler;
   onRelease?: EventHandler;
@@ -157,19 +184,13 @@ export interface MouseAreaProps extends BaseStyleSugarProps {
 
 export const MouseArea = definePrimitive<MouseAreaProps>({
   tag: "MouseArea",
-  allowedProps: new Set([
-    "on_press",
-    "on_release",
-    "on_double_click",
-    "on_right_press",
-    "on_middle_press",
-    "on_enter",
-    "on_exit",
-    "cursor",
-  ]),
+  allowedProps: new Set(MOUSE_AREA_ALLOWED_PROPS),
 });
 
-export interface QrCodeProps extends BaseStyleSugarProps {
+const QR_CODE_ALLOWED_PROPS = ["value", "data", "cell_size", "total_size"] as const;
+
+export interface QrCodeProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof QR_CODE_ALLOWED_PROPS>> {
   /** Static QR payload string (compiler automatically manages QR data). */
   value?: StrInput;
   /** Or bind manually to a target QR data field on Rust state. */
@@ -180,11 +201,29 @@ export interface QrCodeProps extends BaseStyleSugarProps {
 
 export const QrCode = definePrimitive<QrCodeProps>({
   tag: "QrCode",
-  allowedProps: new Set(["value", "data", "cell_size", "total_size"]),
+  allowedProps: new Set(QR_CODE_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface TextEditorProps extends BaseStyleSugarProps {
+const TEXT_EDITOR_ALLOWED_PROPS = [
+  "initial_value",
+  "content",
+  "on_action",
+  "highlight",
+  "highlight_theme",
+  "sync_preview",
+  "dirty_flag",
+  "placeholder",
+  "height",
+  "padding",
+  "size",
+  "font_family",
+  "font_style",
+  "weight",
+] as const;
+
+export interface TextEditorProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof TEXT_EDITOR_ALLOWED_PROPS>> {
   /** Initial text (compiler automatically manages editor state and actions). */
   initialValue?: string;
   /** Or bind to a `useTextEditor()` / Rust state editor field. */
@@ -204,26 +243,25 @@ export interface TextEditorProps extends BaseStyleSugarProps {
 
 export const TextEditor = definePrimitive<TextEditorProps>({
   tag: "TextEditor",
-  allowedProps: new Set([
-    "initial_value",
-    "content",
-    "on_action",
-    "highlight",
-    "highlight_theme",
-    "sync_preview",
-    "dirty_flag",
-    "placeholder",
-    "height",
-    "padding",
-    "size",
-    "font_family",
-    "font_style",
-    "weight",
-  ]),
+  allowedProps: new Set(TEXT_EDITOR_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
-export interface ComboBoxProps extends BaseStyleSugarProps {
+const COMBO_BOX_ALLOWED_PROPS = [
+  "options",
+  "state",
+  "value",
+  "placeholder",
+  "disabled",
+  "on_select",
+  "on_change",
+  "on_query_change",
+  "width",
+  "padding",
+] as const;
+
+export interface ComboBoxProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof COMBO_BOX_ALLOWED_PROPS>> {
   /** Static options list (compiler automatically manages combo box state). */
   options?: ListInput<string>;
   /** Or bind manually to a target combo box state field on Rust state. */
@@ -241,18 +279,7 @@ export interface ComboBoxProps extends BaseStyleSugarProps {
 
 export const ComboBox = definePrimitive<ComboBoxProps>({
   tag: "ComboBox",
-  allowedProps: new Set([
-    "options",
-    "state",
-    "value",
-    "placeholder",
-    "disabled",
-    "on_select",
-    "on_change",
-    "on_query_change",
-    "width",
-    "padding",
-  ]),
+  allowedProps: new Set(COMBO_BOX_ALLOWED_PROPS),
   allowWidgetChild: false,
 });
 
@@ -264,7 +291,18 @@ export interface TableColumnDef<TRow = any> {
   alignY?: Alignment;
 }
 
-export interface TableProps<TRow = any> extends BaseStyleSugarProps {
+const TABLE_ALLOWED_PROPS = [
+  "width",
+  "padding",
+  "padding_x",
+  "padding_y",
+  "separator",
+  "separator_x",
+  "separator_y",
+] as const;
+
+export interface TableProps<TRow = any>
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof TABLE_ALLOWED_PROPS>> {
   rows: ListInput<TRow>;
   columns: readonly TableColumnDef<TRow>[];
   paddingX?: number;
@@ -277,15 +315,7 @@ export interface TableProps<TRow = any> extends BaseStyleSugarProps {
 /** Native data table primitive. */
 export const Table = definePrimitive<TableProps<any>>({
   tag: "Table",
-  allowedProps: new Set([
-    "width",
-    "padding",
-    "padding_x",
-    "padding_y",
-    "separator",
-    "separator_x",
-    "separator_y",
-  ]),
+  allowedProps: new Set(TABLE_ALLOWED_PROPS),
   allowWidgetChild: false,
 }) as <TRow = any>(props: TableProps<TRow>) => RawHNode;
 
@@ -294,7 +324,19 @@ export interface PaneDef {
   content: RawHNode | RawFragment | RawComponentNode;
 }
 
-export interface PaneGridProps extends BaseStyleSugarProps {
+const PANE_GRID_ALLOWED_PROPS = [
+  "axis",
+  "ratio",
+  "spacing",
+  "width",
+  "height",
+  "state",
+  "on_resize",
+  "on_drag",
+] as const;
+
+export interface PaneGridProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof PANE_GRID_ALLOWED_PROPS>> {
   panes: readonly PaneDef[];
   axis?: "horizontal" | "vertical";
   ratio?: number;
@@ -308,16 +350,7 @@ export interface PaneGridProps extends BaseStyleSugarProps {
 /** Resizable split-pane layout primitive. */
 export const PaneGrid = definePrimitive<PaneGridProps>({
   tag: "PaneGrid",
-  allowedProps: new Set([
-    "axis",
-    "ratio",
-    "spacing",
-    "width",
-    "height",
-    "state",
-    "on_resize",
-    "on_drag",
-  ]),
+  allowedProps: new Set(PANE_GRID_ALLOWED_PROPS),
   semanticProps: new Set(["spacing"]),
   allowWidgetChild: false,
 });
@@ -327,8 +360,8 @@ export interface ModalProps {
   onClose?: EventHandler;
   backdropClass?: string;
   cardClass?: string;
-  backdropStyle?: DrakiStyleObject;
-  cardStyle?: DrakiStyleObject;
+  backdropStyle?: ContainerProps["style"];
+  cardStyle?: ContainerProps["style"];
   children?: DrakiChild;
 }
 
@@ -337,7 +370,7 @@ const DEFAULT_MODAL_BACKDROP_CLASS =
 const DEFAULT_MODAL_CARD_CLASS =
   "w-full max-w-md p-6 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-2xl";
 
-const DEFAULT_MODAL_BACKDROP_STYLE: DrakiStyleObject = {
+const DEFAULT_MODAL_BACKDROP_STYLE: NonNullable<ContainerProps["style"]> = {
   width: "100%",
   height: "100%",
   backgroundColor: "rgba(0, 0, 0, 0.6)",
@@ -346,7 +379,7 @@ const DEFAULT_MODAL_BACKDROP_STYLE: DrakiStyleObject = {
   padding: 24,
 };
 
-const DEFAULT_MODAL_CARD_STYLE: DrakiStyleObject = {
+const DEFAULT_MODAL_CARD_STYLE: NonNullable<ContainerProps["style"]> = {
   width: "100%",
   maxWidth: 448,
   padding: 24,

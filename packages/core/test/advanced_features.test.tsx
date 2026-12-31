@@ -14,6 +14,7 @@ import {
   For,
   Input,
   Markdown,
+  MouseArea,
   Row,
   Show,
   StaticEvalError,
@@ -1462,8 +1463,8 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
           /Supported dynamic inline style properties:/.test(err.message),
       );
       assert.throws(
-        () => validateAndLowerNode(<Container style={{ cursor: fg as any }} />),
-        expectStaticEvalError(/Dynamic inline style "cursor" is not supported on <Container>/),
+        () => validateAndLowerNode(<MouseArea style={{ cursor: fg as any }} />),
+        expectStaticEvalError(/Dynamic inline style "cursor" is not supported on <MouseArea>/),
       );
       // Mismatched expression types throw StaticEvalError
       assert.throws(
@@ -2656,13 +2657,21 @@ export default function Page() {
           expectStaticEvalError(/Dynamic inline style "boxShadow" is not supported on <Container>/),
         );
         assert.throws(
-          () => validateAndLowerNode(<Button hoverStyle={{ padding: 20 }}>No</Button>),
+          () =>
+            validateAndLowerNode(
+              // @ts-expect-error hoverStyle only allows visual style props
+              <Button hoverStyle={{ padding: 20 }}>No</Button>,
+            ),
           expectStaticEvalError(
             /"hoverStyle" variant on <Button> cannot override prop "padding"\. "hoverStyle" supports visual style props only/,
           ),
         );
         assert.throws(
-          () => validateAndLowerNode(<Container darkStyle={{ padding: 20 }} />),
+          () =>
+            validateAndLowerNode(
+              // @ts-expect-error darkStyle only allows visual style props
+              <Container darkStyle={{ padding: 20 }} />,
+            ),
           expectStaticEvalError(
             /"dark:" variant on <Container> cannot override prop "padding"\. "dark:" supports visual style props only/,
           ),

@@ -1,7 +1,13 @@
 import { MOTION_PRIMITIVE_SPEC } from "./motion.ts";
 import type { BoolInput, ListInput, NumExpr, NumInput, StrInput } from "./ops.ts";
-import type { DrakiStyleObject } from "./style/plugin.ts";
-import { SVG_PRIMITIVE_SPEC } from "./svg.ts";
+import type {
+  AllowedStyleIrProps,
+  CrossAxisIrProp,
+  CssStyleIrProp,
+  DrakiStateStyleFor,
+  DrakiStyleFor,
+} from "./style/plugin.ts";
+import { SVG_ALLOWED_PROPS, SVG_PRIMITIVE_SPEC } from "./svg.ts";
 import {
   DRAKI_PRIMITIVE_SYMBOL,
   type DrakiChild,
@@ -15,15 +21,18 @@ import {
   type RawHNode,
 } from "./types.ts";
 
-export interface BaseStyleSugarProps {
+export interface BaseStyleSugarProps<
+  TAllowed extends CssStyleIrProp = CssStyleIrProp,
+  TCrossAxis extends CrossAxisIrProp = "align_x",
+> {
   class?: string;
   className?: string;
   /** Standard React-like inline CSS properties lowered by `@draki/core`'s built-in Attribute Transform. */
-  style?: DrakiStyleObject;
+  style?: DrakiStyleFor<TAllowed, TCrossAxis>;
   /** Hover-state inline styles; static entries lower to `states.hovered`, symbolic entries to `dynamic_states.hovered`. */
-  hoverStyle?: DrakiStyleObject;
+  hoverStyle?: DrakiStateStyleFor<TAllowed>;
   /** Dark-mode inline styles; static entries lower to `dark.props`, symbolic entries to `dynamic_dark_styles`. */
-  darkStyle?: DrakiStyleObject;
+  darkStyle?: DrakiStateStyleFor<TAllowed>;
   role?: StrInput;
   children?: DrakiChild;
   [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
@@ -56,14 +65,42 @@ export interface ShowProps {
   children?: DrakiChild;
 }
 
-export interface LinkProps extends BaseStyleSugarProps {
+const LINK_ALLOWED_PROPS = [
+  "href",
+  "replace",
+  "back",
+  "forward",
+  "padding",
+  "width",
+  "height",
+  "bg",
+  "gradient",
+  "color",
+  "border_color",
+  "border_width",
+  "radius",
+  "shadow",
+  "size",
+  "weight",
+  "font_family",
+  "font_style",
+  "clip",
+  "animate",
+  "transition",
+  "duration",
+  "ease",
+] as const;
+
+export interface LinkProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof LINK_ALLOWED_PROPS>> {
   href?: string;
   replace?: boolean;
   back?: boolean;
   forward?: boolean;
 }
 
-export interface SvgProps extends BaseStyleSugarProps {
+export interface SvgProps
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof SVG_ALLOWED_PROPS>> {
   content: string;
 }
 
@@ -110,31 +147,7 @@ export const Show = definePrimitive<ShowProps>({
 /** Target-agnostic App Router navigation primitive. */
 export const Link = definePrimitive<LinkProps>({
   tag: "Link",
-  allowedProps: new Set([
-    "href",
-    "replace",
-    "back",
-    "forward",
-    "padding",
-    "width",
-    "height",
-    "bg",
-    "gradient",
-    "color",
-    "border_color",
-    "border_width",
-    "radius",
-    "shadow",
-    "size",
-    "weight",
-    "font_family",
-    "font_style",
-    "clip",
-    "animate",
-    "transition",
-    "duration",
-    "ease",
-  ]),
+  allowedProps: new Set(LINK_ALLOWED_PROPS),
   interactiveStyleProps: INTERACTIVE_STYLE_PROPS,
   allowStateChild: true,
 });
