@@ -515,8 +515,7 @@ fn vdom_handlers_raw_svg_raw_html_and_same_tag_incompatibilities_patch_accuratel
         .iter()
         .any(|p| matches!(p, DomPatch::UpdateHandlers { handlers, .. } if !handlers.click)));
 
-    // Shifting `data-draki-id` on a keyed node with unchanged handlers updates `data-draki-id`
-    // in place without replacing the node or emitting `UpdateHandlers`.
+    // Stable ids derived from `test_id` must not churn when a sibling is inserted.
     let shifted_a = render_node(&column::<()>(vec![
         button(text("Go")).test_id("b").on_click(()),
     ]));
@@ -524,6 +523,31 @@ fn vdom_handlers_raw_svg_raw_html_and_same_tag_incompatibilities_patch_accuratel
         text("Banner").test_id("banner"),
         button(text("Go")).test_id("b").on_click(()),
     ]));
+    fn draki_id_for_testid(nodes: &[VNode], test_id: &str) -> Option<String> {
+        for node in nodes {
+            match node {
+                VNode::Element(el) => {
+                    if el.attrs.get("data-testid").map(String::as_str) == Some(test_id) {
+                        return el.attrs.get("data-draki-id").cloned();
+                    }
+                    if let Some(found) = draki_id_for_testid(&el.children, test_id) {
+                        return Some(found);
+                    }
+                }
+                VNode::Fragment(children) => {
+                    if let Some(found) = draki_id_for_testid(children, test_id) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let id_a = draki_id_for_testid(&shifted_a.vdom, "b").expect("id a");
+    let id_b = draki_id_for_testid(&shifted_b.vdom, "b").expect("id b");
+    assert_eq!(id_a, id_b);
+    assert!(id_a.contains("b"), "{id_a}");
     let shift_patches = assert_diff_roundtrips(&shifted_a.vdom, &shifted_b.vdom);
     assert!(!shift_patches.iter().any(|p| matches!(
         p,
@@ -531,9 +555,9 @@ fn vdom_handlers_raw_svg_raw_html_and_same_tag_incompatibilities_patch_accuratel
             | DomPatch::ReplaceNode { .. }
             | DomPatch::RemoveChild { .. }
     )));
-    assert!(shift_patches.iter().any(|p| matches!(
+    assert!(!shift_patches.iter().any(|p| matches!(
         p,
-        DomPatch::SetAttr { path, name, .. } if path == &[0, 1] && name == "data-draki-id"
+        DomPatch::SetAttr { name, .. } if name == "data-draki-id"
     )));
 
     // RawSvg markup, handler, and style-removal updates patch in place without replacing wrapper div.

@@ -105,7 +105,9 @@ pub(crate) enum ComboboxElementRole {
 }
 
 struct RenderCtx<'a, M> {
-    next_id: usize,
+    path_stack: Vec<usize>,
+    id_stack: Vec<String>,
+    id_occ: BTreeMap<String, usize>,
     theme: ThemeMode,
     has_syntax_editor: bool,
     css_rules: Vec<String>,
@@ -118,7 +120,9 @@ struct RenderCtx<'a, M> {
 impl<'a, M> RenderCtx<'a, M> {
     fn new(theme: ThemeMode, combobox_queries: Option<&'a BTreeMap<String, String>>) -> Self {
         Self {
-            next_id: 0,
+            path_stack: Vec::new(),
+            id_stack: Vec::new(),
+            id_occ: BTreeMap::new(),
             theme,
             has_syntax_editor: false,
             css_rules: Vec::new(),
@@ -136,18 +140,33 @@ impl<'a, M> RenderCtx<'a, M> {
         }
     }
 
-    fn alloc_id(&mut self, explicit: Option<&str>) -> String {
-        self.next_id += 1;
-        if let Some(id) = explicit {
-            let clean: String = id
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                .collect();
-            if !clean.is_empty() {
-                return format!("dk-{clean}-{}", self.next_id);
-            }
+    fn alloc_id(&mut self, node: &WebNode<M>) -> String {
+        if let Some(clean) = stable_identity_token(node.id.as_deref()) {
+            let n = self.bump_identity(&format!("id:{clean}"));
+            return format!("dk-{clean}-{n}");
         }
-        format!("dk-{}", self.next_id)
+        let keyed = node
+            .test_id
+            .as_deref()
+            .or_else(|| node.attrs.get("data-testid").map(String::as_str))
+            .or_else(|| node.attrs.get("data-key").map(String::as_str));
+        if let Some(clean) = stable_identity_token(keyed) {
+            let n = self.bump_identity(&format!("key:{clean}"));
+            return format!("dk-{clean}-{n}");
+        }
+        // Anonymous ids hang off the parent id so a keyed parent's children do not
+        // churn when an earlier sibling is inserted.
+        let Some(parent) = self.id_stack.last() else {
+            return "dk-1".to_string();
+        };
+        let index = self.path_stack.last().copied().unwrap_or(0);
+        format!("{parent}-p{index}")
+    }
+
+    fn bump_identity(&mut self, key: &str) -> usize {
+        let slot = self.id_occ.entry(key.to_string()).or_insert(0);
+        *slot += 1;
+        *slot
     }
 
     fn push_dark_and_pseudo_rules(
@@ -345,7 +364,8 @@ fn build_vnode<M: Clone>(
     extra_style: Option<&WebStyle>,
     fallback_key: Option<&str>,
 ) -> Option<VNode> {
-    let draki_id = ctx.alloc_id(node.id.as_deref());
+    let draki_id = ctx.alloc_id(node);
+    ctx.id_stack.push(draki_id.clone());
     let mut merged_style = node.style.clone();
     if let Some(extra) = extra_style {
         merged_style.merge_from(extra);
@@ -393,11 +413,12 @@ fn build_vnode<M: Clone>(
         ctx.handlers.insert(draki_id.clone(), node.handlers.clone());
     }
 
-    match &node.kind {
+    let built = match &node.kind {
         WebNodeKind::Empty => None,
         WebNodeKind::Fragment(children) => {
             let mut vchildren = Vec::with_capacity(children.len());
-            for child in children {
+            for (index, child) in children.iter().enumerate() {
+                ctx.path_stack.push(index);
                 #[cfg(feature = "motion")]
                 let built = build_vnode(
                     child,
@@ -409,6 +430,7 @@ fn build_vnode<M: Clone>(
                 );
                 #[cfg(not(feature = "motion"))]
                 let built = build_vnode(child, ctx, lottie.as_deref_mut(), None, None);
+                ctx.path_stack.pop();
                 if let Some(vn) = built {
                     vchildren.push(vn);
                 }
@@ -454,7 +476,8 @@ fn build_vnode<M: Clone>(
                 Vec::new()
             } else {
                 let mut out = Vec::with_capacity(children.len());
-                for child in children {
+                for (index, child) in children.iter().enumerate() {
+                    ctx.path_stack.push(index);
                     #[cfg(feature = "motion")]
                     let built = build_vnode(
                         child,
@@ -466,6 +489,7 @@ fn build_vnode<M: Clone>(
                     );
                     #[cfg(not(feature = "motion"))]
                     let built = build_vnode(child, ctx, lottie.as_deref_mut(), None, None);
+                    ctx.path_stack.pop();
                     if let Some(vn) = built {
                         out.push(vn);
                     }
@@ -703,6 +727,7 @@ fn build_vnode<M: Clone>(
             ctx.push_element(&draki_id, "div", node, &extra, String::new());
 
             let mut wrapper_children = Vec::with_capacity(2);
+            ctx.path_stack.push(0);
             #[cfg(feature = "motion")]
             let built_trigger = build_vnode(
                 trigger,
@@ -714,6 +739,7 @@ fn build_vnode<M: Clone>(
             );
             #[cfg(not(feature = "motion"))]
             let built_trigger = build_vnode(trigger, ctx, lottie.as_deref_mut(), None, None);
+            ctx.path_stack.pop();
             if let Some(t) = built_trigger {
                 wrapper_children.push(t);
             }
@@ -742,6 +768,7 @@ fn build_vnode<M: Clone>(
                 text_content: String::new(),
             });
 
+            ctx.path_stack.push(1);
             #[cfg(feature = "motion")]
             let built_content = build_vnode(
                 content,
@@ -753,6 +780,7 @@ fn build_vnode<M: Clone>(
             );
             #[cfg(not(feature = "motion"))]
             let built_content = build_vnode(content, ctx, lottie.as_deref_mut(), None, None);
+            ctx.path_stack.pop();
 
             let mut popover_attrs = popover_meta_attrs;
             popover_attrs.insert("data-draki-id".to_string(), popover_draki_id.clone());
@@ -887,7 +915,8 @@ fn build_vnode<M: Clone>(
             let extra = [("data-draki-portal", target.as_str())];
             ctx.push_element(&draki_id, "div", node, &extra, String::new());
             let mut vchildren = Vec::with_capacity(children.len());
-            for child in children {
+            for (index, child) in children.iter().enumerate() {
+                ctx.path_stack.push(index);
                 #[cfg(feature = "motion")]
                 let built = build_vnode(
                     child,
@@ -899,6 +928,7 @@ fn build_vnode<M: Clone>(
                 );
                 #[cfg(not(feature = "motion"))]
                 let built = build_vnode(child, ctx, lottie.as_deref_mut(), None, None);
+                ctx.path_stack.pop();
                 if let Some(vn) = built {
                     vchildren.push(vn);
                 }
@@ -926,19 +956,23 @@ fn build_vnode<M: Clone>(
                 )
             };
             if !mounted {
+                ctx.id_stack.pop();
                 return None;
             }
             let mut combined = merged_style;
             combined.merge_from(&motion_style);
             let motion_key = format!("motion:{}", spec.key);
-            build_vnode(
+            ctx.path_stack.push(0);
+            let built = build_vnode(
                 child,
                 ctx,
                 motion,
                 lottie,
                 Some(&combined),
                 Some(&motion_key),
-            )
+            );
+            ctx.path_stack.pop();
+            built
         }
         #[cfg(feature = "chart")]
         WebNodeKind::Chart {
@@ -972,7 +1006,9 @@ fn build_vnode<M: Clone>(
                 handlers,
             })
         }
-    }
+    };
+    ctx.id_stack.pop();
+    built
 }
 
 struct NodeBuildMeta<'a, M> {
@@ -1092,7 +1128,10 @@ fn build_syntax_text_editor_vnode<M>(
 
     let mut token_vnodes = tokenize_to_vnodes(value, language);
     if value.ends_with('\n') {
-        token_vnodes.push(VNode::Text(" ".to_string()));
+        match token_vnodes.last_mut() {
+            Some(VNode::Text(text)) => text.push(' '),
+            _ => token_vnodes.push(VNode::Text(" ".to_string())),
+        }
     }
 
     let pre_vnode = VNode::Element(VElement {
@@ -1635,6 +1674,24 @@ fn wrap_labeled_input(input_el: VElement, label: &str, key: Option<String>) -> V
 }
 
 fn build_text_span_vnode(span: &WebTextSpan) -> VNode {
+    if let Some(src) = &span.image_src {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("src".to_string(), src.clone());
+        attrs.insert("alt".to_string(), span.text.clone());
+        return VNode::Element(VElement {
+            tag: "img".to_string(),
+            ns: VNamespace::Html,
+            draki_id: None,
+            key: None,
+            attrs,
+            input_value: None,
+            input_checked: None,
+            is_void: true,
+            raw_html: None,
+            handlers: VHandlerFlags::default(),
+            children: Vec::new(),
+        });
+    }
     let mut style = span.style.clone();
     if span.bold {
         style = style.font_weight(700);
@@ -1747,7 +1804,36 @@ fn resolve_reconcile_key<M>(node: &WebNode<M>, fallback_key: Option<&str>) -> Op
 }
 
 fn is_void_html_tag(tag: &str) -> bool {
-    matches!(tag, "hr" | "br" | "img" | "input")
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn stable_identity_token(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
 }
 
 fn sanitized_element_attrs(

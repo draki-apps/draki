@@ -154,9 +154,78 @@ impl LiveChartsRegistry {
     }
 }
 
-fn overrides_store() -> &'static RwLock<BTreeMap<String, ChartOverride>> {
-    static STORE: OnceLock<RwLock<BTreeMap<String, ChartOverride>>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(BTreeMap::new()))
+/// Maximum distinct chart overrides retained in memory.
+/// When full, inserting a new chart evicts the least-recently-updated entry.
+pub const MAX_CHART_OVERRIDES: usize = 256;
+
+struct ChartOverrideEntry {
+    patch: ChartOverride,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct ChartOverrideRegistry {
+    next_seq: u64,
+    entries: BTreeMap<String, ChartOverrideEntry>,
+}
+
+impl ChartOverrideRegistry {
+    fn alloc_seq(&mut self) -> u64 {
+        if let Some(next) = self.next_seq.checked_add(1) {
+            self.next_seq = next;
+            return next;
+        }
+        self.compact_sequences();
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    fn compact_sequences(&mut self) {
+        let mut ordered: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .map(|(k, entry)| (entry.seq, k.clone()))
+            .collect();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (idx, (_, key)) in ordered.into_iter().enumerate() {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.seq = (idx as u64) + 1;
+            }
+        }
+        self.next_seq = self.entries.len() as u64;
+    }
+
+    fn upsert(&mut self, chart_id: String, patch: ChartOverride, max_entries: usize) {
+        if max_entries == 0 {
+            self.entries.clear();
+            self.next_seq = 0;
+            return;
+        }
+        let seq = self.alloc_seq();
+        if let Some(existing) = self.entries.get_mut(&chart_id) {
+            existing.patch.merge_from(patch);
+            existing.seq = seq;
+            return;
+        }
+        while self.entries.len() >= max_entries {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.entries
+            .insert(chart_id, ChartOverrideEntry { patch, seq });
+    }
+}
+
+fn overrides_store() -> &'static RwLock<ChartOverrideRegistry> {
+    static STORE: OnceLock<RwLock<ChartOverrideRegistry>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(ChartOverrideRegistry::default()))
 }
 
 fn live_charts_store() -> &'static RwLock<LiveChartsRegistry> {
@@ -165,39 +234,42 @@ fn live_charts_store() -> &'static RwLock<LiveChartsRegistry> {
 }
 
 pub fn set_chart_override(chart_id: String, patch: ChartOverride) {
-    let mut map = overrides_store()
+    let mut reg = overrides_store()
         .write()
         .expect("chart overrides registry lock poisoned");
-    let entry = map.entry(chart_id).or_default();
-    entry.merge_from(patch);
+    reg.upsert(chart_id, patch, MAX_CHART_OVERRIDES);
 }
 
 pub fn clear_chart_override(chart_id: Option<&str>) {
-    let mut map = overrides_store()
+    let mut reg = overrides_store()
         .write()
         .expect("chart overrides registry lock poisoned");
     match chart_id {
         Some(id) => {
-            map.remove(id);
+            reg.entries.remove(id);
         }
         None => {
-            map.clear();
+            reg.entries.clear();
+            reg.next_seq = 0;
         }
     }
 }
 
 pub fn get_chart_override(chart_id: &str) -> Option<ChartOverride> {
-    let map = overrides_store()
+    let reg = overrides_store()
         .read()
         .expect("chart overrides registry lock poisoned");
-    map.get(chart_id).cloned()
+    reg.entries.get(chart_id).map(|entry| entry.patch.clone())
 }
 
 pub fn all_chart_overrides() -> BTreeMap<String, ChartOverride> {
-    let map = overrides_store()
+    let reg = overrides_store()
         .read()
         .expect("chart overrides registry lock poisoned");
-    map.clone()
+    reg.entries
+        .iter()
+        .map(|(id, entry)| (id.clone(), entry.patch.clone()))
+        .collect()
 }
 
 pub fn report_live_chart(snapshot: LiveChartSnapshot) {
@@ -401,6 +473,58 @@ mod tests {
         assert_eq!(after_remove.len(), MAX_LIVE_CHARTS);
         assert!(after_remove.iter().any(|s| s.chart_id == "chart-0002"));
         assert!(after_remove.iter().any(|s| s.chart_id == "chart-new-c"));
+    }
+
+    #[test]
+    fn chart_override_registry_evicts_oldest_updated_entries_at_capacity() {
+        let _guard = ChartDebugTestGuard::lock();
+        clear_chart_override(None);
+
+        set_chart_override(
+            "z-first".to_string(),
+            ChartOverride {
+                show_grid: Some(false),
+                ..Default::default()
+            },
+        );
+        for idx in 0..(MAX_CHART_OVERRIDES - 1) {
+            set_chart_override(
+                format!("chart-{idx:04}"),
+                ChartOverride {
+                    smooth: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(all_chart_overrides().len(), MAX_CHART_OVERRIDES);
+
+        set_chart_override(
+            "chart-new".to_string(),
+            ChartOverride {
+                animate: Some(false),
+                ..Default::default()
+            },
+        );
+        let after = all_chart_overrides();
+        assert_eq!(after.len(), MAX_CHART_OVERRIDES);
+        assert!(!after.contains_key("z-first"));
+        assert!(after.contains_key("chart-0000"));
+        assert_eq!(after.get("chart-new").and_then(|p| p.animate), Some(false));
+
+        // Refreshing an existing chart must not grow the map or evict it.
+        set_chart_override(
+            "chart-0000".to_string(),
+            ChartOverride {
+                show_legend: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(all_chart_overrides().len(), MAX_CHART_OVERRIDES);
+        assert_eq!(
+            get_chart_override("chart-0000").and_then(|p| p.show_legend),
+            Some(true)
+        );
+        clear_chart_override(None);
     }
 
     #[test]

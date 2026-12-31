@@ -230,6 +230,9 @@ pub enum RouterMessage {
     ClearError,
 }
 
+/// Maximum history entries retained by [`Router`]. Older entries are dropped from the front.
+pub const MAX_ROUTER_HISTORY: usize = 512;
+
 /// Browser-like linear history stack supporting push, replace, back, forward, guards, and boundary state.
 #[derive(Clone, derive_more::Debug)]
 pub struct Router {
@@ -339,9 +342,19 @@ impl Router {
         self.history.truncate(self.cursor + 1);
         self.history.push(location);
         self.cursor += 1;
+        self.trim_history();
         self.loading = false;
         self.error = None;
         true
+    }
+
+    fn trim_history(&mut self) {
+        if self.history.len() <= MAX_ROUTER_HISTORY {
+            return;
+        }
+        let overflow = self.history.len() - MAX_ROUTER_HISTORY;
+        self.history.drain(0..overflow);
+        self.cursor = self.cursor.saturating_sub(overflow);
     }
 
     pub fn replace(&mut self, location: Location) -> bool {
@@ -356,9 +369,17 @@ impl Router {
     }
 
     fn evaluate_guards(&self, initial_target: Location) -> NavigationResult {
+        self.evaluate_guards_from(initial_target, false)
+    }
+
+    fn evaluate_guards_from(
+        &self,
+        initial_target: Location,
+        allow_identical: bool,
+    ) -> NavigationResult {
         let initial_target = initial_target.normalized();
         let from = self.current().clone();
-        if from == initial_target {
+        if !allow_identical && from == initial_target {
             return NavigationResult::Unchanged;
         }
         let mut target = initial_target.clone();
@@ -401,6 +422,8 @@ impl Router {
                 to: target,
                 hops,
             }
+        } else if !allow_identical && from == target {
+            NavigationResult::Unchanged
         } else {
             NavigationResult::Navigated(target)
         }
@@ -444,7 +467,8 @@ impl Router {
 
     fn move_cursor_checked(&mut self, target_index: usize) -> NavigationResult {
         let target = self.history[target_index].clone();
-        let result = self.evaluate_guards(target);
+        // Identical locations at a different history index are still a cursor move when guards allow.
+        let result = self.evaluate_guards_from(target, true);
         match &result {
             NavigationResult::Navigated(_) => {
                 self.cursor = target_index;
@@ -624,6 +648,45 @@ mod tests {
         assert!(!router.can_go_forward());
         assert_eq!(router.depth(), 2);
         assert_eq!(router.current_route::<SampleRoute>(), None);
+    }
+
+    #[test]
+    fn jump_to_duplicate_non_adjacent_history_moves_cursor_and_history_is_capped() {
+        let mut router = Router::new(Location::parse("/a"));
+        assert!(router.push(Location::parse("/b")));
+        assert!(router.push(Location::parse("/a")));
+        assert_eq!(router.cursor(), 2);
+        assert!(router.back());
+        assert_eq!(router.cursor(), 1);
+        assert_eq!(
+            router.jump_to_checked(2),
+            NavigationResult::Navigated(Location::parse("/a"))
+        );
+        assert_eq!(router.cursor(), 2);
+        assert_eq!(router.pathname(), "/a");
+
+        // Same location as current but a different non-adjacent index still moves the cursor.
+        assert!(router.push(Location::parse("/c")));
+        assert_eq!(router.cursor(), 3);
+        assert_eq!(
+            router.jump_to_checked(0),
+            NavigationResult::Navigated(Location::parse("/a"))
+        );
+        assert_eq!(router.cursor(), 0);
+        assert_eq!(
+            router.jump_to_checked(2),
+            NavigationResult::Navigated(Location::parse("/a"))
+        );
+        assert_eq!(router.cursor(), 2);
+
+        let mut capped = Router::new(Location::parse("/start"));
+        for idx in 0..(MAX_ROUTER_HISTORY + 10) {
+            assert!(capped.push(Location::parse(&format!("/p/{idx}"))));
+        }
+        assert_eq!(capped.history().len(), MAX_ROUTER_HISTORY);
+        assert_eq!(capped.cursor(), MAX_ROUTER_HISTORY - 1);
+        assert_eq!(capped.pathname(), &format!("/p/{}", MAX_ROUTER_HISTORY + 9));
+        assert_ne!(capped.history()[0].pathname(), "/start");
     }
 
     #[test]

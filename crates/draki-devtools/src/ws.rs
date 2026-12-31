@@ -71,24 +71,62 @@ struct FragmentBuffer {
 /// Once any byte of a frame arrives, the remaining bytes (and any continuation fragments) must
 /// complete within [`FRAME_READ_DEADLINE`] or `io::ErrorKind::TimedOut` is returned.
 pub fn read_frame(reader: &mut impl Read, shutdown: &AtomicBool) -> io::Result<Option<WsFrame>> {
-    read_frame_with_deadline(reader, shutdown, FRAME_READ_DEADLINE)
+    // Public decoder accepts server (unmasked) and client (masked) frames.
+    let mut ingress = WsIngress::lenient();
+    read_frame_stateful(reader, shutdown, FRAME_READ_DEADLINE, &mut ingress)
 }
 
+#[cfg(test)]
 pub(crate) fn read_frame_with_deadline(
     reader: &mut impl Read,
     shutdown: &AtomicBool,
     frame_timeout: Duration,
 ) -> io::Result<Option<WsFrame>> {
-    let mut fragment: Option<FragmentBuffer> = None;
-    let mut fragment_count: usize = 0;
-    let mut frame_deadline: Option<Instant> = None;
+    let mut ingress = WsIngress::lenient();
+    read_frame_stateful(reader, shutdown, frame_timeout, &mut ingress)
+}
 
+/// In-progress fragmented message preserved across interleaved control frames.
+pub(crate) struct WsIngress {
+    fragment: Option<FragmentBuffer>,
+    fragment_count: usize,
+    frame_deadline: Option<Instant>,
+    /// When true, unmasked frames are rejected (RFC 6455 §5.1 client-to-server).
+    require_mask: bool,
+}
+
+impl Default for WsIngress {
+    fn default() -> Self {
+        Self {
+            fragment: None,
+            fragment_count: 0,
+            frame_deadline: None,
+            require_mask: true,
+        }
+    }
+}
+
+impl WsIngress {
+    fn lenient() -> Self {
+        Self {
+            require_mask: false,
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) fn read_frame_stateful(
+    reader: &mut impl Read,
+    shutdown: &AtomicBool,
+    frame_timeout: Duration,
+    ingress: &mut WsIngress,
+) -> io::Result<Option<WsFrame>> {
     loop {
-        if fragment.is_some() {
+        if ingress.fragment.is_some() {
             if shutdown.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            if frame_deadline.is_some_and(|d| Instant::now() >= d) {
+            if ingress.frame_deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "websocket fragmented frame read timed out",
@@ -96,13 +134,18 @@ pub(crate) fn read_frame_with_deadline(
             }
         }
 
+        if ingress.fragment.is_none() {
+            ingress.frame_deadline = None;
+            ingress.fragment_count = 0;
+        }
+
         let first_byte = match read_first_byte(reader)? {
             Some(b) => b,
             None => {
-                if fragment.is_none() || shutdown.load(Ordering::Acquire) {
+                if ingress.fragment.is_none() || shutdown.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                if frame_deadline.is_some_and(|d| Instant::now() >= d) {
+                if ingress.frame_deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "websocket fragmented frame read timed out",
@@ -112,7 +155,7 @@ pub(crate) fn read_frame_with_deadline(
             }
         };
 
-        let deadline = *frame_deadline.get_or_insert_with(|| {
+        let deadline = *ingress.frame_deadline.get_or_insert_with(|| {
             Instant::now()
                 .checked_add(frame_timeout)
                 .unwrap_or_else(Instant::now)
@@ -148,31 +191,43 @@ pub(crate) fn read_frame_with_deadline(
                 "websocket frame exceeds maximum size",
             ));
         }
-
-        let mask_key = if masked {
-            let mut key = [0u8; 4];
-            read_exact_retry(reader, &mut key, shutdown, deadline)?;
-            Some(key)
-        } else {
-            None
-        };
-
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            read_exact_retry(reader, &mut payload, shutdown, deadline)?;
+        let is_control = matches!(opcode, OPCODE_CLOSE | OPCODE_PING | OPCODE_PONG);
+        if is_control && !fin {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fragmented websocket control frame",
+            ));
         }
-        if let Some(key) = mask_key {
+        if is_control && payload_len > 125 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "websocket control frame exceeds 125 bytes",
+            ));
+        }
+        if ingress.require_mask && !masked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "websocket client frames must be masked",
+            ));
+        }
+
+        let payload = if masked {
+            let mut mask_key = [0u8; 4];
+            read_exact_retry(reader, &mut mask_key, shutdown, deadline)?;
+            let mut payload = read_payload_chunked(reader, payload_len, shutdown, deadline)?;
             for (idx, byte) in payload.iter_mut().enumerate() {
-                *byte ^= key[idx % 4];
+                *byte ^= mask_key[idx % 4];
             }
-        }
-
+            payload
+        } else {
+            read_payload_chunked(reader, payload_len, shutdown, deadline)?
+        };
         match opcode {
             OPCODE_PING => return Ok(Some(WsFrame::Ping(payload))),
             OPCODE_PONG => return Ok(Some(WsFrame::Pong(payload))),
             OPCODE_CLOSE => return Ok(Some(WsFrame::Close(payload))),
             OPCODE_TEXT => {
-                if fragment.is_some() {
+                if ingress.fragment.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unexpected text frame during fragmented message",
@@ -184,14 +239,14 @@ pub(crate) fn read_frame_with_deadline(
                     })?;
                     return Ok(Some(WsFrame::Text(text)));
                 }
-                fragment = Some(FragmentBuffer {
+                ingress.fragment = Some(FragmentBuffer {
                     kind: FragmentKind::Text,
                     data: payload,
                 });
-                fragment_count = 1;
+                ingress.fragment_count = 1;
             }
             OPCODE_BINARY => {
-                if fragment.is_some() {
+                if ingress.fragment.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unexpected binary frame during fragmented message",
@@ -200,21 +255,21 @@ pub(crate) fn read_frame_with_deadline(
                 if fin {
                     return Ok(Some(WsFrame::Binary(payload)));
                 }
-                fragment = Some(FragmentBuffer {
+                ingress.fragment = Some(FragmentBuffer {
                     kind: FragmentKind::Binary,
                     data: payload,
                 });
-                fragment_count = 1;
+                ingress.fragment_count = 1;
             }
             OPCODE_CONTINUATION => {
-                let Some(buf) = fragment.as_mut() else {
+                let Some(buf) = ingress.fragment.as_mut() else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unexpected continuation frame",
                     ));
                 };
-                fragment_count = fragment_count.saturating_add(1);
-                if fragment_count > MAX_FRAGMENTS_PER_MESSAGE {
+                ingress.fragment_count = ingress.fragment_count.saturating_add(1);
+                if ingress.fragment_count > MAX_FRAGMENTS_PER_MESSAGE {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "fragmented websocket message exceeds maximum fragment count",
@@ -228,7 +283,7 @@ pub(crate) fn read_frame_with_deadline(
                 }
                 buf.data.extend_from_slice(&payload);
                 if fin {
-                    let finished = fragment.take().expect("fragment buffer just mutated");
+                    let finished = ingress.fragment.take().expect("fragment buffer just mutated");
                     return match finished.kind {
                         FragmentKind::Text => {
                             let text = String::from_utf8(finished.data).map_err(|e| {
@@ -296,6 +351,32 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8>
         out.push(b ^ mask[idx % 4]);
     }
     out
+}
+
+
+fn read_payload_chunked(
+    reader: &mut impl Read,
+    payload_len: usize,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
+    const CHUNK: usize = 16 * 1024;
+    let mut payload = Vec::new();
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let chunk = remaining.min(CHUNK);
+        payload.try_reserve(chunk).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("websocket payload reservation failed: {err}"),
+            )
+        })?;
+        let start = payload.len();
+        payload.resize(start + chunk, 0);
+        read_exact_retry(reader, &mut payload[start..], shutdown, deadline)?;
+        remaining -= chunk;
+    }
+    Ok(payload)
 }
 
 fn write_server_frame(writer: &mut impl Write, opcode: u8, payload: &[u8]) -> io::Result<()> {
@@ -683,6 +764,61 @@ mod tests {
             read_frame_with_deadline(&mut bursty, &shutdown, Duration::from_secs(5))
                 .expect("bursty frame"),
             Some(WsFrame::Text("Hello".into()))
+        );
+    }
+
+    #[test]
+    fn client_frames_reject_unmasked_fragmented_or_oversized_control_and_keep_fragments_across_ping() {
+        let shutdown = AtomicBool::new(false);
+        let mut ingress = WsIngress::default();
+        let unmasked = [0x81u8, 0x05, b'h', b'e', b'l', b'l', b'o'];
+        let mut cursor = Cursor::new(&unmasked[..]);
+        let err = read_frame_stateful(&mut cursor, &shutdown, Duration::from_secs(1), &mut ingress)
+            .expect_err("unmasked client frame");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("masked"));
+
+        let mut frag_ping = encode_client_frame(OPCODE_PING, b"x", [1, 2, 3, 4]);
+        frag_ping[0] = OPCODE_PING;
+        let mut cursor = Cursor::new(frag_ping);
+        let err = read_frame_stateful(
+            &mut cursor,
+            &shutdown,
+            Duration::from_secs(1),
+            &mut WsIngress::default(),
+        )
+        .expect_err("fragmented control");
+        assert!(err.to_string().contains("fragmented"));
+
+        let huge = encode_client_frame(OPCODE_PING, &[0u8; 126], [9, 8, 7, 6]);
+        let mut cursor = Cursor::new(huge);
+        let err = read_frame_stateful(
+            &mut cursor,
+            &shutdown,
+            Duration::from_secs(1),
+            &mut WsIngress::default(),
+        )
+        .expect_err("oversized control");
+        assert!(err.to_string().contains("125"));
+
+        let mut bytes = Vec::new();
+        let mut start = encode_client_frame(OPCODE_TEXT, b"hel", [1, 2, 3, 4]);
+        start[0] = OPCODE_TEXT;
+        bytes.extend_from_slice(&start);
+        bytes.extend_from_slice(&encode_client_frame(OPCODE_PING, b"p", [4, 3, 2, 1]));
+        bytes.extend_from_slice(&encode_client_frame(OPCODE_CONTINUATION, b"lo", [8, 7, 6, 5]));
+        let mut cursor = Cursor::new(bytes);
+        let mut ingress = WsIngress::default();
+        assert_eq!(
+            read_frame_stateful(&mut cursor, &shutdown, Duration::from_secs(1), &mut ingress)
+                .expect("interleaved ping"),
+            Some(WsFrame::Ping(b"p".to_vec()))
+        );
+        assert!(ingress.fragment.is_some(), "fragment must survive a ping");
+        assert_eq!(
+            read_frame_stateful(&mut cursor, &shutdown, Duration::from_secs(1), &mut ingress)
+                .expect("continuation after ping"),
+            Some(WsFrame::Text("hello".into()))
         );
     }
 }

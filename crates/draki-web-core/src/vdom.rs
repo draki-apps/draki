@@ -474,6 +474,44 @@ fn diff_element(path: &[usize], old_el: &VElement, new_el: &VElement, patches: &
     }
 }
 
+/// Controlled form fields that must be written back to the live DOM even when the
+/// virtual value did not change (the user may have edited the DOM property).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) struct ControlledField {
+    pub path: Vec<usize>,
+    pub value: Option<String>,
+    pub checked: Option<bool>,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn collect_controlled_fields(nodes: &[VNode]) -> Vec<ControlledField> {
+    let mut out = Vec::new();
+    collect_controlled_fields_at(&[], nodes, &mut out);
+    out
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn collect_controlled_fields_at(parent: &[usize], nodes: &[VNode], out: &mut Vec<ControlledField>) {
+    for (index, node) in flatten_vnodes(nodes).into_iter().enumerate() {
+        let mut path = Vec::with_capacity(parent.len() + 1);
+        path.extend_from_slice(parent);
+        path.push(index);
+        if let VNode::Element(el) = node {
+            if el.input_value.is_some() || el.input_checked.is_some() {
+                out.push(ControlledField {
+                    path: path.clone(),
+                    value: el.input_value.clone(),
+                    checked: el.input_checked,
+                });
+            }
+            if el.raw_html.is_none() {
+                collect_controlled_fields_at(&path, &el.children, out);
+            }
+        }
+    }
+}
+
 pub(crate) fn is_live_form_prop_attr(el: &VElement, attr_name: &str) -> bool {
     el.tag == "input"
         && ((attr_name == "value" && el.input_value.is_some())
@@ -629,4 +667,42 @@ fn write_attr(key: &str, val: &str, out: &mut String) {
     out.push_str("=\"");
     out.push_str(&escape_attr(val));
     out.push('"');
+}
+
+#[cfg(test)]
+mod controlled_field_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn input(value: &str) -> VNode {
+        VNode::Element(VElement {
+            tag: "input".into(),
+            ns: VNamespace::Html,
+            draki_id: Some("dk-field".into()),
+            key: Some("field".into()),
+            attrs: BTreeMap::new(),
+            input_value: Some(value.into()),
+            input_checked: None,
+            is_void: true,
+            raw_html: None,
+            handlers: VHandlerFlags::default(),
+            children: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn unchanged_controlled_value_still_reports_a_dom_sync_field() {
+        let old = vec![input("kept")];
+        let new = vec![input("kept")];
+        assert!(
+            !diff_vdom(&old, &new)
+                .iter()
+                .any(|patch| matches!(patch, DomPatch::SetInputValue { .. })),
+            "equal virtual values do not need a value patch"
+        );
+        let fields = collect_controlled_fields(&new);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].path, vec![0]);
+        assert_eq!(fields[0].value.as_deref(), Some("kept"));
+    }
 }

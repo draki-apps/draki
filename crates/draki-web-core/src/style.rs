@@ -884,9 +884,23 @@ impl WebStyle {
     pub(crate) fn to_important_inline_css(&self) -> String {
         self.to_css_declarations()
             .into_iter()
-            .map(|(k, v)| format!("{k}: {v} !important"))
+            .map(|(k, v)| format!("{k}: {}", ensure_important(&v)))
             .collect::<Vec<_>>()
             .join("; ")
+    }
+}
+
+fn ensure_important(value: &str) -> String {
+    let trimmed = value.trim();
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.ends_with("!important") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} !important")
     }
 }
 

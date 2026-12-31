@@ -13,6 +13,8 @@ pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
     let mut code_lines: Vec<String> = Vec::new();
     let mut code_lang = String::new();
     let mut paragraph_lines: Vec<&str> = Vec::new();
+    let mut list_kind: Option<ListKind> = None;
+    let mut list_items: Vec<WebNode<M>> = Vec::new();
 
     let flush_paragraph = |lines: &mut Vec<&str>, out: &mut Vec<WebNode<M>>| {
         if lines.is_empty() {
@@ -24,10 +26,28 @@ pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
         out.push(rich_text(spans).style(WebStyle::new().line_height(1.6)));
     };
 
+    let flush_list = |kind: &mut Option<ListKind>, items: &mut Vec<WebNode<M>>, out: &mut Vec<WebNode<M>>| {
+        let Some(kind) = kind.take() else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let tag = match kind {
+            ListKind::Unordered => "ul",
+            ListKind::Ordered => "ol",
+        };
+        let nodes = std::mem::take(items);
+        out.push(
+            web_html(tag, nodes).style(WebStyle::new().margin(WebSpacing::trbl(0.0, 0.0, 0.0, 0.0))),
+        );
+    };
+
     for raw_line in source.lines() {
         let trimmed = raw_line.trim();
         if let Some(rest) = trimmed.strip_prefix("```") {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_list(&mut list_kind, &mut list_items, &mut blocks);
             if in_code_block {
                 let code = code_lines.join("\n");
                 let mut node = web_html("pre", vec![web_html("code", vec![text(code)])]).style(
@@ -60,17 +80,20 @@ pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
 
         if trimmed.is_empty() {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_list(&mut list_kind, &mut list_items, &mut blocks);
             continue;
         }
 
         if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_list(&mut list_kind, &mut list_items, &mut blocks);
             blocks.push(divider());
             continue;
         }
 
         if let Some((level, heading_text)) = parse_heading(trimmed) {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_list(&mut list_kind, &mut list_items, &mut blocks);
             let tag = match level {
                 1 => "h1",
                 2 => "h2",
@@ -98,6 +121,7 @@ pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
 
         if let Some(quote) = trimmed.strip_prefix("> ") {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_list(&mut list_kind, &mut list_items, &mut blocks);
             blocks.push(
                 web_html("blockquote", vec![rich_text(parse_inline_spans(quote))]).style(
                     WebStyle::new()
@@ -109,20 +133,22 @@ pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
             continue;
         }
 
-        if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
+        if let Some((kind, item)) = parse_list_item(trimmed) {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
-            blocks.push(
+            if list_kind.is_some() && list_kind != Some(kind) {
+                flush_list(&mut list_kind, &mut list_items, &mut blocks);
+            }
+            list_kind = Some(kind);
+            list_items.push(
                 web_html("li", vec![rich_text(parse_inline_spans(item))])
-                    .style(WebStyle::new().margin(WebSpacing::trbl(0.0, 0.0, 0.0, 18.0))),
+                    .style(WebStyle::new().margin(WebSpacing::trbl(0.0, 0.0, 0.0, 0.0))),
             );
             continue;
         }
 
         if let Some((alt, src)) = parse_standalone_image(trimmed) {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_list(&mut list_kind, &mut list_items, &mut blocks);
             if let Some(safe_src) = sanitize_url(src, true) {
                 blocks.push(image(safe_src, alt));
             } else {
@@ -133,15 +159,18 @@ pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
 
         if let Some((label, href)) = parse_standalone_link(trimmed) {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_list(&mut list_kind, &mut list_items, &mut blocks);
             let safe_href = sanitize_url(href, false).unwrap_or_else(|| "#".to_string());
             blocks.push(web_anchor(safe_href, vec![text(label)]));
             continue;
         }
 
+        flush_list(&mut list_kind, &mut list_items, &mut blocks);
         paragraph_lines.push(trimmed);
     }
 
     flush_paragraph(&mut paragraph_lines, &mut blocks);
+    flush_list(&mut list_kind, &mut list_items, &mut blocks);
     if in_code_block && !code_lines.is_empty() {
         blocks.push(web_html(
             "pre",
@@ -153,6 +182,30 @@ pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
         .class("draki-markdown")
         .data("widget", "markdown")
         .style(WebStyle::new().gap(8.0))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    Unordered,
+    Ordered,
+}
+
+fn parse_list_item(line: &str) -> Option<(ListKind, &str)> {
+    if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+        return Some((ListKind::Unordered, item));
+    }
+    let bytes = line.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if (1..=6).contains(&idx)
+        && bytes.get(idx) == Some(&b'.')
+        && bytes.get(idx + 1) == Some(&b' ')
+    {
+        return Some((ListKind::Ordered, &line[idx + 2..]));
+    }
+    None
 }
 
 fn parse_heading(line: &str) -> Option<(usize, &str)> {
@@ -210,6 +263,22 @@ fn parse_inline_spans(input: &str) -> Vec<WebTextSpan> {
             rest = &after[end + 1..];
             continue;
         }
+        if let Some(after_bang) = rest.strip_prefix("![")
+            && let Some(mid) = after_bang.find("](")
+            && let Some(close_rel) = after_bang[mid + 2..].find(')')
+        {
+            let alt = &after_bang[..mid];
+            let src = &after_bang[mid + 2..mid + 2 + close_rel];
+            if !src.is_empty() && !alt.contains('\n') && !src.contains('\n') {
+                if let Some(safe_src) = sanitize_url(src, true) {
+                    spans.push(WebTextSpan::new(alt).image_src(safe_src));
+                } else if !alt.is_empty() {
+                    spans.push(WebTextSpan::new(alt));
+                }
+                rest = &after_bang[mid + 2 + close_rel + 1..];
+                continue;
+            }
+        }
         if let Some(after_open) = rest.strip_prefix('[')
             && let Some(mid) = after_open.find("](")
             && let Some(close_rel) = after_open[mid + 2..].find(')')
@@ -228,8 +297,9 @@ fn parse_inline_spans(input: &str) -> Vec<WebTextSpan> {
             }
         }
         let first_len = rest.chars().next().map_or(0, char::len_utf8);
+        // Stop before `!` so `![alt](src)` is not split into plain `!` plus a link.
         let next_special = rest[first_len..]
-            .find(['*', '`', '['])
+            .find(['*', '`', '[', '!'])
             .map(|idx| idx + first_len)
             .unwrap_or(rest.len());
         push_plain_span(&mut spans, &rest[..next_special]);
@@ -254,6 +324,7 @@ fn push_plain_span(spans: &mut Vec<WebTextSpan>, text: &str) {
         && !last.strikethrough
         && last.color.is_none()
         && last.href.is_none()
+        && last.image_src.is_none()
         && last.style.is_empty()
     {
         last.text.push_str(text);

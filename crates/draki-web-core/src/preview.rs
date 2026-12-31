@@ -8,6 +8,7 @@ use crate::error::WebError;
 use crate::runtime::{WebApplication, WebController};
 
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PREVIEW_HEADER_BYTES: usize = 32 * 1024;
 
 const NON_PAGE_PATHS: &[&str] = &[
     "/favicon.ico",
@@ -78,13 +79,88 @@ pub fn run_native_preview<A: WebApplication>(
     println!("[draki-web] Preview server listening at http://{addr}");
     println!("[draki-web] Tip: run `draki bundle --target wasm` to build a browser WASM bundle.");
 
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            continue;
-        };
-        handle_preview_stream(&mut controller, stream);
+    // Readers pull headers off the accept thread so a slow client cannot stall `accept`.
+    // The controller stays on this thread because `WebController` is not `Send`.
+    let (job_tx, job_rx) = flume::bounded::<TcpStream>(8);
+    let (ready_tx, ready_rx) = flume::bounded::<(TcpStream, Vec<u8>)>(8);
+    let accept_tx = job_tx;
+    let _accept_thread = std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(stream) = incoming else {
+                continue;
+            };
+            if accept_tx
+                .send_timeout(stream, Duration::from_millis(200))
+                .is_err()
+            {
+                continue;
+            }
+        }
+    });
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let jobs = job_rx.clone();
+        let ready = ready_tx.clone();
+        readers.push(std::thread::spawn(move || {
+            while let Ok(mut stream) = jobs.recv() {
+                let buf = read_preview_headers(&mut stream);
+                if buf.is_empty() {
+                    continue;
+                }
+                if !contains_header_terminator(&buf) {
+                    let _ = stream.write_all(header_too_large_response().as_bytes());
+                    let _ = stream.flush();
+                    continue;
+                }
+                if ready.send((stream, buf)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    drop(job_rx);
+    drop(ready_tx);
+    while let Ok((mut stream, buf)) = ready_rx.recv() {
+        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+        let raw_request = String::from_utf8_lossy(&buf);
+        let response = build_preview_response(&mut controller, &raw_request);
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+    for reader in readers {
+        let _ = reader.join();
     }
     Ok(())
+}
+
+fn read_preview_headers(stream: &mut TcpStream) -> Vec<u8> {
+    let deadline = Instant::now() + SOCKET_IO_TIMEOUT;
+    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    let mut req_buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    while req_buf.len() < MAX_PREVIEW_HEADER_BYTES {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = MAX_PREVIEW_HEADER_BYTES - req_buf.len();
+                let take = n.min(room);
+                req_buf.extend_from_slice(&chunk[..take]);
+                if contains_header_terminator(&req_buf) {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    req_buf
 }
 
 /// Serves a single HTTP request on `stream` with bounded read/write timeouts.
@@ -92,36 +168,17 @@ pub fn handle_preview_stream<A: WebApplication>(
     controller: &mut WebController<A>,
     mut stream: TcpStream,
 ) {
-    let deadline = Instant::now() + SOCKET_IO_TIMEOUT;
     let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-
-    let mut req_buf = [0u8; 4096];
-    let mut read_len = 0usize;
-    while read_len < req_buf.len() {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return;
-        };
-        if remaining.is_zero() {
-            return;
-        }
-        let _ = stream.set_read_timeout(Some(remaining));
-        match stream.read(&mut req_buf[read_len..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                read_len += n;
-                if contains_header_terminator(&req_buf[..read_len]) {
-                    break;
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return,
-        }
-    }
-    if read_len == 0 {
+    let req_buf = read_preview_headers(&mut stream);
+    if req_buf.is_empty() {
         return;
     }
-
-    let raw_request = String::from_utf8_lossy(&req_buf[..read_len]);
+    if !contains_header_terminator(&req_buf) {
+        let _ = stream.write_all(header_too_large_response().as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+    let raw_request = String::from_utf8_lossy(&req_buf);
     let response = build_preview_response(controller, &raw_request);
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
@@ -140,6 +197,9 @@ pub fn build_preview_response<A: WebApplication>(
     let Some((method, path)) = parse_request_line(raw_request) else {
         return not_found_response();
     };
+    if !preview_host_is_loopback(raw_request) {
+        return bad_request_response("Host must be a loopback address");
+    }
     if method != "GET" {
         return not_found_response();
     }
@@ -159,6 +219,51 @@ pub fn build_preview_response<A: WebApplication>(
 
 fn not_found_response() -> String {
     "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found".to_string()
+}
+
+fn bad_request_response(message: &str) -> String {
+    format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
+        message.len()
+    )
+}
+
+fn header_too_large_response() -> String {
+    bad_request_response("request headers exceed 32 KiB")
+}
+
+fn preview_host_is_loopback(req: &str) -> bool {
+    let Some(host) = header_value(req, "host") else {
+        return false;
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        return false;
+    }
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    matches!(
+        hostname.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+fn header_value<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+    for line in req.lines().skip(1) {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = trimmed.split_once(':')
+            && key.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(value.trim());
+        }
+    }
+    None
 }
 
 fn parse_request_line(req: &str) -> Option<(&str, &str)> {

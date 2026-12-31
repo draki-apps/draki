@@ -15,7 +15,8 @@ use crate::recorder::{
 };
 
 const MAX_EXPORT_VIDEO_FRAMES: usize = 3_600;
-const MAX_EXPORT_VIDEO_DIM: u32 = 16_384;
+const MAX_EXPORT_VIDEO_DIM: u32 = 4_096;
+const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
 const TRAIL_COLOR: (u8, u8, u8) = (0x38, 0xbd, 0xf8); // #38bdf8 cyan
 const LEFT_RIPPLE_COLOR: (u8, u8, u8) = (0x38, 0xbd, 0xf8); // #38bdf8 cyan
@@ -219,15 +220,58 @@ pub fn downsample_rgba(
     Ok(out)
 }
 
+fn peek_png_ihdr_dimensions(png_bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if png_bytes.len() < 24 || &png_bytes[..8] != SIG || &png_bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(png_bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(png_bytes[20..24].try_into().ok()?);
+    Some((width, height))
+}
+
+fn validate_png_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("PNG dimensions must be greater than zero".to_string());
+    }
+    if width > MAX_EXPORT_VIDEO_DIM || height > MAX_EXPORT_VIDEO_DIM {
+        return Err(format!(
+            "PNG dimensions {width}x{height} exceed maximum {MAX_EXPORT_VIDEO_DIM}x{MAX_EXPORT_VIDEO_DIM}"
+        ));
+    }
+    let bytes = (width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(4);
+    if bytes > MAX_DECODED_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "PNG decoded size exceeds {MAX_DECODED_IMAGE_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// Decodes PNG bytes (RGB, RGBA, Grayscale, Grayscale+Alpha, or Palette) into normalized RGBA8888.
 pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if let Some((width, height)) = peek_png_ihdr_dimensions(png_bytes) {
+        validate_png_dimensions(width, height)?;
+    }
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|err| format!("failed to read PNG header: {err}"))?;
-
-    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let header = reader.info();
+    validate_png_dimensions(header.width, header.height)?;
+    let out_size = reader.output_buffer_size();
+    if out_size == 0 || out_size > MAX_DECODED_IMAGE_BYTES {
+        return Err(format!(
+            "PNG decoded buffer {out_size} bytes exceeds limit {MAX_DECODED_IMAGE_BYTES}"
+        ));
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(out_size)
+        .map_err(|err| format!("PNG buffer reservation failed: {err}"))?;
+    raw.resize(out_size, 0);
     let info = reader
         .next_frame(&mut raw)
         .map_err(|err| format!("failed to decode PNG frame: {err}"))?;
@@ -1593,5 +1637,40 @@ mod tests {
         );
         let ovf_err = downsample_rgba(u32::MAX, u32::MAX, &solid, 1, 1).expect_err("overflow dims");
         assert!(ovf_err.contains("overflow"), "unexpected error: {ovf_err}");
+    }
+
+    #[test]
+    fn decode_png_rejects_oversized_ihdr_before_allocating() {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut body = tag.to_vec();
+            body.extend_from_slice(data);
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+            out
+        }
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&80_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+        png.extend(chunk(b"IHDR", &ihdr));
+        png.extend(chunk(b"IEND", &[]));
+        let err = decode_png_to_rgba(&png).expect_err("huge png must fail");
+        assert!(
+            err.contains("exceed maximum") || err.contains("exceeds"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -497,7 +497,14 @@ impl TestRecorderGuard {
 
 impl Drop for TestRecorderGuard {
     fn drop(&mut self) {
-        let _ = self.finalize();
+        if std::thread::panicking() {
+            // A panic inside Drop while already unwinding aborts the process.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.finalize();
+            }));
+        } else {
+            let _ = self.finalize();
+        }
     }
 }
 

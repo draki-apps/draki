@@ -404,7 +404,11 @@ mod appkit {
             }
             let occlusion: usize = msg_send![ns_window, occlusionState];
             if (occlusion & NS_WINDOW_OCCLUSION_STATE_VISIBLE) == 0 {
-                let _: () = msg_send![ns_view, displayLayer: ptr::null::<AnyObject>()];
+                let display_sel = objc2::sel!(displayLayer:);
+                let responds: Bool = msg_send![ns_view, respondsToSelector: display_sel];
+                if responds.as_bool() {
+                    let _: () = msg_send![ns_view, displayLayer: ptr::null::<AnyObject>()];
+                }
             }
         }
     }

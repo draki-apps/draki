@@ -922,6 +922,11 @@ button.recording-live:hover:not(:disabled) {
       <button id="btn-layout-quick" title="Toggle Layout Explain outlines in native app">Layout Outlines</button>
     </div>
   </header>
+  <div id="auth-banner" hidden style="display:none;gap:8px;align-items:center;padding:8px 14px;background:#1c2436;border-bottom:1px solid #2a3348;font-size:12px">
+    <span id="auth-banner-text">Bearer token (required when DRAKI_DEVTOOLS_TOKEN is set)</span>
+    <input id="auth-token-input" type="password" placeholder="token" autocomplete="off" style="flex:1;max-width:280px" />
+    <button id="auth-token-save" type="button">Save token</button>
+  </div>
 
   <!-- Tab Strip -->
   <nav class="tabbar" role="tablist">
@@ -1268,6 +1273,56 @@ button.recording-live:hover:not(:disabled) {
     txt.textContent = label;
   }
 
+  function readInitialToken() {
+    const search = new URLSearchParams(location.search);
+    let token = search.get("token") || "";
+    const rawHash = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
+    const hashParams = new URLSearchParams(rawHash.startsWith("?") ? rawHash.slice(1) : rawHash);
+    if (!token) token = hashParams.get("token") || "";
+    if (token) {
+      try { sessionStorage.setItem("drakiDevtoolsToken", token); } catch (_) {}
+      search.delete("token");
+      hashParams.delete("token");
+      const nextSearch = search.toString();
+      const nextHash = hashParams.toString();
+      const clean = location.pathname + (nextSearch ? "?" + nextSearch : "") + (nextHash ? "#" + nextHash : "");
+      history.replaceState(null, "", clean);
+      return token;
+    }
+    try { return sessionStorage.getItem("drakiDevtoolsToken") || ""; } catch (_) { return ""; }
+  }
+
+  state.authToken = readInitialToken();
+
+  function authHeaders(base) {
+    const headers = Object.assign({}, base || {});
+    if (state.authToken) headers.Authorization = "Bearer " + state.authToken;
+    return headers;
+  }
+
+  function apiFetch(url, options) {
+    const opts = Object.assign({}, options || {});
+    opts.headers = authHeaders(opts.headers);
+    return fetch(url, opts);
+  }
+
+  function setAuthBanner(visible, message) {
+    const banner = document.getElementById("auth-banner");
+    if (!banner) return;
+    banner.hidden = !visible;
+    banner.style.display = visible ? "flex" : "none";
+    const label = document.getElementById("auth-banner-text");
+    if (label && message) label.textContent = message;
+  }
+
+  function showAuthBanner(message) {
+    setAuthBanner(true, message);
+  }
+
+  function noteAuthStatus(res) {
+    if (res && res.status === 401) showAuthBanner("DevTools token required");
+  }
+
   async function sendCommand(cmd) {
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
       try {
@@ -1276,11 +1331,12 @@ button.recording-live:hover:not(:disabled) {
       } catch (_) {}
     }
     try {
-      const res = await fetch("/api/command", {
+      const res = await apiFetch("/api/command", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(cmd),
       });
+      noteAuthStatus(res);
       if (res.ok) {
         const snap = await res.json();
         applySnapshot(snap);
@@ -1290,7 +1346,8 @@ button.recording-live:hover:not(:disabled) {
 
   async function pollSnapshot() {
     try {
-      const res = await fetch("/api/snapshot", { cache: "no-store" });
+      const res = await apiFetch("/api/snapshot", { cache: "no-store" });
+      noteAuthStatus(res);
       if (res.ok) {
         const snap = await res.json();
         if (!state.wsConnected) setWsStatus("polling", "HTTP Poll");
@@ -1316,7 +1373,8 @@ button.recording-live:hover:not(:disabled) {
 
   function connectWs() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${proto}//${location.host}/ws`;
+    const tokenQs = state.authToken ? `?token=${encodeURIComponent(state.authToken)}` : "";
+    const wsUrl = `${proto}//${location.host}/ws${tokenQs}`;
     try {
       const ws = new WebSocket(wsUrl);
       state.ws = ws;
@@ -2049,7 +2107,7 @@ button.recording-live:hover:not(:disabled) {
           const rr = r - idx * 9;
           const cc = 2 * Math.PI * rr;
           const frac = Math.max(0, Math.min(1, v / 100));
-          const col = series[idx]?.color || palette[idx % palette.length];
+          const col = esc(series[idx]?.color || palette[idx % palette.length]);
           return `<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="#202739" stroke-width="6"/>` +
             `<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="${col}" stroke-width="6" stroke-dasharray="${(frac * cc).toFixed(1)} ${cc.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>`;
         }).join("");
@@ -2061,7 +2119,8 @@ button.recording-live:hover:not(:disabled) {
         const dash = frac * circ;
         const offset = -acc * circ;
         acc += frac;
-        return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${series[idx]?.color || palette[idx % palette.length]}" stroke-width="16" stroke-dasharray="${dash.toFixed(1)} ${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>`;
+        const col = esc(series[idx]?.color || palette[idx % palette.length]);
+        return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-width="16" stroke-dasharray="${dash.toFixed(1)} ${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>`;
       }).join("");
       return `<svg class="chart-preview-svg" viewBox="0 0 ${W} ${H}">${rings}</svg>`;
     }
@@ -2490,7 +2549,8 @@ button.recording-live:hover:not(:disabled) {
 
   async function loadCurrentTrace(showNotice = true) {
     try {
-      const res = await fetch("/api/trace", { cache: "no-store" });
+      const res = await apiFetch("/api/trace", { cache: "no-store" });
+      noteAuthStatus(res);
       if (!res.ok) {
         if (showNotice) showRecToast("err", `Failed to fetch trace (${res.status})`);
         return;
@@ -2901,11 +2961,12 @@ button.recording-live:hover:not(:disabled) {
   async function triggerServerExport(format) {
     showRecToast("info", `Exporting ${format.toUpperCase()}...`);
     try {
-      const res = await fetch("/api/trace/export", {
+      const res = await apiFetch("/api/trace/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ format, draw_cursor: state.rec.drawCursor }),
       });
+      noteAuthStatus(res);
       const data = await res.json();
       if (res.ok && data.ok) {
         showRecToast("ok", `Saved ${format.toUpperCase()} → ${data.path}`);
@@ -2921,7 +2982,8 @@ button.recording-live:hover:not(:disabled) {
     let trace = state.rec.trace;
     if (!trace) {
       try {
-        const res = await fetch("/api/trace", { cache: "no-store" });
+        const res = await apiFetch("/api/trace", { cache: "no-store" });
+        noteAuthStatus(res);
         if (res.ok) trace = await res.json();
       } catch (_) {}
     }
@@ -3368,6 +3430,22 @@ button.recording-live:hover:not(:disabled) {
   });
 
   // Boot
+  const authBanner = document.getElementById("auth-banner");
+  setAuthBanner(!state.authToken);
+  document.getElementById("auth-token-save").addEventListener("click", () => {
+    const next = (document.getElementById("auth-token-input").value || "").trim();
+    state.authToken = next;
+    try {
+      if (next) sessionStorage.setItem("drakiDevtoolsToken", next);
+      else sessionStorage.removeItem("drakiDevtoolsToken");
+    } catch (_) {}
+    setAuthBanner(!next);
+    if (state.ws) {
+      try { state.ws.close(); } catch (_) {}
+    }
+    connectWs();
+    pollSnapshot();
+  });
   pollSnapshot();
   connectWs();
 })();

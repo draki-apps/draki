@@ -398,12 +398,18 @@ fn handle_connection(
             }
         },
         ("GET", "/ws") => {
-            let is_upgrade = req
+            let upgrade_ok = req.headers.get("upgrade").is_some_and(|v| {
+                header_contains_token(v, "websocket")
+            });
+            let connection_ok = req.headers.get("connection").is_some_and(|v| {
+                header_contains_token(v, "upgrade")
+            });
+            let version_ok = req
                 .headers
-                .get("upgrade")
-                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+                .get("sec-websocket-version")
+                .is_some_and(|v| v.trim() == "13");
             let ws_key = req.headers.get("sec-websocket-key").cloned();
-            match (is_upgrade, ws_key) {
+            match (upgrade_ok && connection_ok && version_ok, ws_key) {
                 (true, Some(key)) => {
                     if ws::write_handshake_response(&mut stream, &key).is_ok() {
                         run_websocket_session(stream, req.leftover, hub, shutdown);
@@ -455,6 +461,7 @@ fn run_websocket_session(
         inner: stream,
     };
 
+    let mut ws_ingress = ws::WsIngress::default();
     while !shutdown.load(Ordering::Acquire) {
         match notify_rx.try_recv() {
             Ok(()) => {
@@ -468,7 +475,12 @@ fn run_websocket_session(
             Err(flume::TryRecvError::Disconnected) => break,
         }
 
-        match ws::read_frame(&mut reader, &shutdown) {
+        match ws::read_frame_stateful(
+            &mut reader,
+            &shutdown,
+            ws::FRAME_READ_DEADLINE,
+            &mut ws_ingress,
+        ) {
             Ok(None) => continue,
             Ok(Some(WsFrame::Text(payload))) => {
                 if let Ok(cmd) = serde_json::from_str::<DevToolsCommand>(&payload) {
@@ -488,6 +500,13 @@ fn run_websocket_session(
             Err(_) => break,
         }
     }
+}
+
+
+fn header_contains_token(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
 fn read_http_request(
@@ -565,6 +584,15 @@ fn read_http_request(
             }
             headers.insert(key, value.trim_matches([' ', '\t']).to_string());
         }
+    }
+
+    if headers.get("transfer-encoding").is_some_and(|value| {
+        value.split(',').any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chunked transfer encoding is not supported",
+        ));
     }
 
     let content_length: usize = match headers.get("content-length") {
@@ -1442,6 +1470,33 @@ mod tests {
              Sec-WebSocket-Version: 13\r\n\r\n"
         ));
 
+        drop(server);
+    }
+
+    #[test]
+    fn chunked_transfer_and_incomplete_websocket_upgrade_are_rejected() {
+        let hub = DevToolsHub::new("iced", "Reject", "{}");
+        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start");
+        let port = server.port();
+
+        let chunked = format!(
+            "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        );
+        let (status, body) = http_exchange(port, &chunked);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("chunked"), "{body}");
+
+        let missing_version = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let (status, body) = http_exchange(port, &missing_version);
+        assert_eq!(status, 400, "{body}");
+
+        let bad_version = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n"
+        );
+        let (status, _) = http_exchange(port, &bad_version);
+        assert_eq!(status, 400);
         drop(server);
     }
 }

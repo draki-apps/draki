@@ -83,6 +83,15 @@ impl WebLottieProgram {
     }
 }
 
+const MAX_TICK_DT_SECS: f32 = 0.1;
+
+fn loop_duration_secs(spec: &WebLottieSpec) -> f32 {
+    if spec.timeline.is_empty() || !spec.fps.is_finite() || spec.fps <= 0.0 {
+        return 0.0;
+    }
+    spec.timeline.len() as f32 / spec.fps
+}
+
 fn resolve_timeline_frame(
     spec: &WebLottieSpec,
     speed: f32,
@@ -236,7 +245,7 @@ impl WebLottieManager {
         let paused = draki_runtime::anim_debug::is_anim_paused();
         let scale = draki_runtime::anim_debug::anim_time_scale();
         let safe_dt = if dt_secs.is_finite() && dt_secs > 0.0 {
-            dt_secs
+            dt_secs.min(MAX_TICK_DT_SECS)
         } else {
             0.0
         };
@@ -257,6 +266,17 @@ impl WebLottieManager {
                 (frame, false)
             } else {
                 entry.playhead_secs += safe_dt * scale * entry.speed;
+                if !entry.playhead_secs.is_finite() {
+                    entry.playhead_secs = 0.0;
+                } else if entry.looping {
+                    let duration = loop_duration_secs(entry.spec);
+                    if duration > 0.0 {
+                        entry.playhead_secs %= duration;
+                        if entry.playhead_secs < 0.0 {
+                            entry.playhead_secs += duration;
+                        }
+                    }
+                }
                 entry.resolve_current()
             };
 
@@ -469,4 +489,45 @@ fn build_shape_svg_path_d(spec: &WebLottieSpec, shape: &WebLottieShape) -> Optio
     }
 
     if applied_ops == 0 { None } else { Some(d) }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static LOOP_SPEC: WebLottieSpec = WebLottieSpec {
+        width: 8.0,
+        height: 8.0,
+        fps: 10.0,
+        ops: &[],
+        pts: &[],
+        shapes: &[],
+        frames: &[],
+        timeline: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    };
+
+    #[test]
+    fn tick_clamps_dt_and_wraps_looping_playhead() {
+        let mut mgr = WebLottieManager::new();
+        let program = WebLottieProgram::new("loop", &LOOP_SPEC);
+        mgr.begin_render();
+        assert_eq!(mgr.evaluate("loop", &program), 0);
+        mgr.end_render();
+
+        // A multi-second stall must not jump the playhead by more than MAX_TICK_DT_SECS.
+        let _ = mgr.tick(5.0);
+        mgr.begin_render();
+        let frame = mgr.evaluate("loop", &program);
+        mgr.end_render();
+        assert_eq!(frame, 1, "5s tick is clamped to 0.1s");
+
+        for _ in 0..9 {
+            let _ = mgr.tick(0.1);
+        }
+        mgr.begin_render();
+        let wrapped = mgr.evaluate("loop", &program);
+        mgr.end_render();
+        assert_eq!(wrapped, 0, "looping playhead wraps instead of drifting");
+    }
 }

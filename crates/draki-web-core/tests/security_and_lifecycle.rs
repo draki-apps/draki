@@ -1136,7 +1136,7 @@ fn pending_plugin_results_are_bounded_isolated_and_kind_filtered() {
     for (plugin, kind, payload) in [
         ("store", "opened", "notif-opened"),
         ("store", "focused", "notif-focused"),
-        ("store", "error", "notif-error"),
+        ("store", "notice", "notif-notice"),
         ("store", "locale_changed", "notif-locale"),
         ("store", "missing_key", "notif-missing"),
         ("other", "result", "other-plugin-reply"),
@@ -1547,6 +1547,33 @@ fn preview_server_returns_404_for_non_page_requests_and_handles_split_tcp_reads(
         assert_eq!(controller.current_url().as_deref(), Some(expected_url));
     }
 
+    let rebound = build_preview_response(
+        &mut controller,
+        "GET /secret HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+    );
+    assert!(
+        rebound.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "non-loopback Host must be rejected, got: {rebound}"
+    );
+    assert_eq!(
+        controller.current_url().as_deref(),
+        Some("/about?tab=2"),
+        "DNS-rebinding Host must not navigate"
+    );
+    let loopback = build_preview_response(
+        &mut controller,
+        "GET /loopback HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n",
+    );
+    assert!(loopback.starts_with("HTTP/1.1 200 OK\r\n"), "{loopback}");
+    assert_eq!(controller.current_url().as_deref(), Some("/loopback"));
+    // Restore the route the socket checks below expect.
+    let restored = build_preview_response(
+        &mut controller,
+        "GET /about?tab=2 HTTP/1.1\r\nHost: [::1]:3000\r\nAccept: */*\r\n\r\n",
+    );
+    assert!(restored.starts_with("HTTP/1.1 200 OK\r\n"), "{restored}");
+    assert_eq!(controller.current_url().as_deref(), Some("/about?tab=2"));
+
     // End-to-end loopback socket verification: empty EOF, 404 asset, and split-write partial TCP reads.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
     let addr = listener.local_addr().expect("local addr");
@@ -1700,4 +1727,145 @@ fn native_spawn_effect_applies_backpressure_instead_of_dropping_on_full_queue() 
 
     // wait_for_async returns false promptly when no further async tasks are pending.
     assert!(!driver.wait_for_async(Duration::from_millis(10)));
+}
+
+
+#[test]
+fn plugin_results_match_correlation_ids_clear_errors_and_still_notify_lifecycle() {
+    struct SeenPlugin {
+        events: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl DrakiPlugin for SeenPlugin {
+        fn name(&self) -> &'static str {
+            "corr-watch"
+        }
+
+        fn supported_targets(&self) -> &'static [TargetPlatform] {
+            ALL_TARGETS
+        }
+
+        fn supported_engines(&self) -> &'static [EngineKind] {
+            ALL_ENGINES
+        }
+
+        fn on_event(&mut self, _ctx: &BootContext, event: &SystemEvent) {
+            if let SystemEvent::Plugin(pe) = event {
+                self.events
+                    .lock()
+                    .expect("events")
+                    .push((pe.kind.clone(), pe.payload.clone()));
+            }
+        }
+    }
+
+    struct CorrApp {
+        replies: Vec<(u64, Option<String>)>,
+    }
+
+    #[derive(Clone)]
+    enum CorrMsg {
+        Ask(u64),
+        Got(u64, Option<String>),
+    }
+
+    impl WebApplication for CorrApp {
+        type Message = CorrMsg;
+
+        fn title(&self) -> String {
+            "Corr".into()
+        }
+
+        fn view(&self) -> WebNode<Self::Message> {
+            text("corr")
+        }
+
+        fn update(&mut self, msg: Self::Message) -> WebEffect<Self::Message> {
+            match msg {
+                CorrMsg::Ask(id) => WebEffect::PluginEffect {
+                    event: PluginEvent::new("store", "get", format!(r#"{{"correlationId":{id}}}"#)),
+                    on_result: Some(Box::new(move |val| CorrMsg::Got(id, val))),
+                },
+                CorrMsg::Got(id, val) => {
+                    self.replies.push((id, val));
+                    WebEffect::None
+                }
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut driver = WebAppBuilder::new(CorrApp { replies: Vec::new() })
+        .target_platform(TargetPlatform::Wasm)
+        .plugin(SeenPlugin {
+            events: Arc::clone(&seen),
+        })
+        .into_driver()
+        .expect("mount");
+
+    driver.dispatch(CorrMsg::Ask(7));
+    driver.dispatch(CorrMsg::Ask(8));
+    let handle = driver.handle().expect("handle");
+    handle
+        .emit_plugin_event("store", "error", r#"{"correlationId":7,"message":"nope"}"#)
+        .expect("emit error");
+    driver.pump();
+    assert!(
+        driver.app().replies.is_empty(),
+        "error events must drop the callback without a success payload"
+    );
+    assert!(
+        seen.lock().expect("seen").iter().any(|(kind, payload)| {
+            kind == "error" && payload.contains("correlationId")
+        }),
+        "lifecycle must still observe the error plugin event"
+    );
+
+    handle
+        .emit_plugin_event("store", "result", r#"{"correlationId":8,"ok":true}"#)
+        .expect("emit 8");
+    handle
+        .emit_plugin_event("store", "result", r#""quoted""#)
+        .expect("emit quoted");
+    driver.pump();
+    assert_eq!(
+        driver.app().replies,
+        vec![(8, Some(r#"{"correlationId":8,"ok":true}"#.to_string()))]
+    );
+
+    driver.dispatch(CorrMsg::Ask(9));
+    handle
+        .emit_plugin_event("store", "saved", r#""ok\n""#)
+        .expect("emit saved");
+    driver.pump();
+    assert_eq!(driver.app().replies.last().map(|(_, v)| v.clone()), Some(Some("ok\n".into())));
+}
+
+#[test]
+fn svg_inline_style_urls_are_local_only_and_markdown_lists_render_images() {
+    let svg_html = render_tree::<EventMsg>(
+        &svg(r#"<svg><rect style="fill:url(#grad); stroke:url(https://evil.example/a.png)"/></svg>"#),
+        None,
+    )
+    .html;
+    assert!(svg_html.contains("url(#grad)"), "{svg_html}");
+    assert!(!svg_html.to_ascii_lowercase().contains("https://evil"), "{svg_html}");
+
+    let md = render_tree::<EventMsg>(
+        &markdown("See ![Logo](https://cdn.example/logo.png) now.\n\n- a\n- b\n\n1. c\n2. d"),
+        None,
+    )
+    .html;
+    assert!(md.contains("<img"), "{md}");
+    assert!(md.contains("https://cdn.example/logo.png"), "{md}");
+    assert!(md.contains("Logo"), "{md}");
+    assert!(md.contains("<ul"), "{md}");
+    assert!(md.contains("<ol"), "{md}");
+    assert!(md.contains("<li"), "{md}");
+
+    for tag in ["wbr", "source", "track", "area", "col", "param"] {
+        let html = render_tree::<EventMsg>(&web_html(tag, Vec::<WebNode<EventMsg>>::new()), None).html;
+        assert!(html.contains(&format!("<{tag}")), "{tag}: {html}");
+        assert!(!html.contains(&format!("</{tag}>")), "{tag} must be void: {html}");
+    }
 }

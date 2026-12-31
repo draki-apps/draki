@@ -188,6 +188,8 @@ pub struct WebTextSpan {
     pub strikethrough: bool,
     pub color: Option<WebColor>,
     pub href: Option<String>,
+    /// When set, the span renders as an `<img>` instead of styled text.
+    pub image_src: Option<String>,
 }
 
 impl WebTextSpan {
@@ -202,7 +204,13 @@ impl WebTextSpan {
             strikethrough: false,
             color: None,
             href: None,
+            image_src: None,
         }
+    }
+
+    pub fn image_src(mut self, src: impl Into<String>) -> Self {
+        self.image_src = Some(src.into());
+        self
     }
 
     pub fn bold(mut self) -> Self {

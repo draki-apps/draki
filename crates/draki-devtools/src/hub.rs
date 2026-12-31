@@ -24,6 +24,10 @@ use crate::recorder::{
 
 /// Maximum number of action/navigation entries retained in the live ring buffer.
 pub const MAX_ACTION_LOG_ENTRIES: usize = 300;
+/// Maximum client-writable style overrides retained by the hub.
+pub const MAX_STYLE_OVERRIDES: usize = 1024;
+/// Maximum router history entries retained in the DevTools snapshot.
+pub const MAX_DEVTOOLS_ROUTER_HISTORY: usize = 512;
 /// Bounded capacity of the host command channel drained by the native UI engine.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 256;
 const RECENT_PERF_WINDOW: usize = 64;
@@ -43,6 +47,7 @@ struct HubState {
     total_duration_us: u64,
     max_duration_us: u64,
     style_overrides: BTreeMap<String, StyleOverride>,
+    style_override_order: VecDeque<String>,
     selected_node: Option<String>,
     hovered_node: Option<String>,
     layout_explain: bool,
@@ -99,6 +104,8 @@ struct Subscriber {
 
 /// Shared DevTools hub bridging the running native app with HTTP/WebSocket inspection clients.
 pub struct DevToolsHub {
+    #[cfg(not(target_arch = "wasm32"))]
+    self_ref: std::sync::Weak<DevToolsHub>,
     state: RwLock<HubState>,
     recorder: Mutex<RecorderStore>,
     live_nodes: Mutex<LiveNodesStore>,
@@ -131,7 +138,12 @@ impl DevToolsHub {
         );
         let initial_route = initial_router.current_url.clone();
 
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| {
+            #[cfg(target_arch = "wasm32")]
+            let _ = &weak;
+            Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            self_ref: weak.clone(),
             state: RwLock::new(HubState {
                 engine: engine.into(),
                 app_title: app_title.into(),
@@ -147,6 +159,7 @@ impl DevToolsHub {
                 total_duration_us: 0,
                 max_duration_us: 0,
                 style_overrides: BTreeMap::new(),
+                style_override_order: VecDeque::new(),
                 selected_node: None,
                 hovered_node: None,
                 layout_explain: false,
@@ -162,6 +175,7 @@ impl DevToolsHub {
             #[cfg(not(target_arch = "wasm32"))]
             next_sub_id: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
+        }
         })
     }
 
@@ -272,7 +286,8 @@ impl DevToolsHub {
         active_layouts: Vec<String>,
         active_slots: Vec<String>,
     ) {
-        let next = RouterSnapshot::from_router(router, matched_route, active_layouts, active_slots);
+        let mut next = RouterSnapshot::from_router(router, matched_route, active_layouts, active_slots);
+        cap_devtools_router_history(&mut next);
         let next_url = next.current_url.clone();
         let changed = {
             let mut state = self.write_state();
@@ -385,6 +400,7 @@ impl DevToolsHub {
                         state.router.cursor = state.router.history.len() - 1;
                         state.router.apply_location(&loc);
                     }
+                    cap_devtools_router_history(&mut state.router);
                     state.router.current_url.clone()
                 };
                 self.lock_recorder().set_current_route(new_route);
@@ -470,20 +486,18 @@ impl DevToolsHub {
             }
             DevToolsCommand::SetStyleOverride { node_id, patch } => {
                 let mut state = self.write_state();
-                let entry = state.style_overrides.entry(node_id.clone()).or_default();
-                entry.merge_from(patch.clone());
-                if entry.is_empty() {
-                    state.style_overrides.remove(node_id);
-                }
+                upsert_style_override(&mut state, node_id.clone(), patch.clone());
             }
             DevToolsCommand::ClearStyleOverride { node_id } => {
                 let mut state = self.write_state();
                 match node_id {
                     Some(id) => {
                         state.style_overrides.remove(id);
+                        state.style_override_order.retain(|existing| existing != id);
                     }
                     None => {
                         state.style_overrides.clear();
+                        state.style_override_order.clear();
                     }
                 }
             }
@@ -548,11 +562,25 @@ impl DevToolsHub {
                 path,
                 draw_cursor,
             } => {
-                let _ = self.export_recording(
-                    format,
-                    path.as_deref().map(Path::new),
-                    draw_cursor.unwrap_or(true),
-                );
+                let draw_cursor = draw_cursor.unwrap_or(true);
+                if VideoFormat::from_str_label(format).is_some() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.spawn_background_export(format.clone(), path.clone(), draw_cursor);
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = self.export_recording(
+                            format,
+                            path.as_deref().map(Path::new),
+                            draw_cursor,
+                        );
+                    }
+                } else {
+                    let _ = self.export_recording(
+                        format,
+                        path.as_deref().map(Path::new),
+                        draw_cursor,
+                    );
+                }
             }
             DevToolsCommand::InjectInput { .. } => {}
         }
@@ -777,6 +805,29 @@ impl DevToolsHub {
             .build_trace_bundle(engine, app_title, actions)
     }
 
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_background_export(&self, format: String, path: Option<String>, draw_cursor: bool) {
+        let Some(hub) = self.self_ref.upgrade() else {
+            let _ = self.export_recording(&format, path.as_deref().map(Path::new), draw_cursor);
+            return;
+        };
+        let format_for_thread = format.clone();
+        let path_for_thread = path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("draki-devtools-export".into())
+            .spawn(move || {
+                let _ = hub.export_recording(
+                    &format_for_thread,
+                    path_for_thread.as_deref().map(Path::new),
+                    draw_cursor,
+                );
+            });
+        if spawned.is_err() {
+            let _ = self.export_recording(&format, path.as_deref().map(Path::new), draw_cursor);
+        }
+    }
+
     pub fn export_recording(
         &self,
         format: &str,
@@ -947,6 +998,44 @@ impl DevToolsHub {
             Err(flume::TrySendError::Disconnected(())) => false,
         });
     }
+}
+
+
+fn cap_devtools_router_history(router: &mut RouterSnapshot) {
+    if router.history.len() <= MAX_DEVTOOLS_ROUTER_HISTORY {
+        return;
+    }
+    let overflow = router.history.len() - MAX_DEVTOOLS_ROUTER_HISTORY;
+    router.history.drain(0..overflow);
+    let last = router.history.len().saturating_sub(1);
+    router.cursor = router.cursor.saturating_sub(overflow).min(last);
+    router.can_go_back = router.cursor > 0;
+    router.can_go_forward = router.cursor + 1 < router.history.len();
+}
+
+fn upsert_style_override(state: &mut HubState, node_id: String, patch: StyleOverride) {
+    let is_new = !state.style_overrides.contains_key(&node_id);
+    if is_new {
+        while state.style_overrides.len() >= MAX_STYLE_OVERRIDES {
+            let Some(oldest) = state.style_override_order.pop_front() else {
+                break;
+            };
+            state.style_overrides.remove(&oldest);
+        }
+    }
+    let entry = state.style_overrides.entry(node_id.clone()).or_default();
+    entry.merge_from(patch);
+    if entry.is_empty() {
+        state.style_overrides.remove(&node_id);
+        state
+            .style_override_order
+            .retain(|existing| existing != &node_id);
+        return;
+    }
+    state
+        .style_override_order
+        .retain(|existing| existing != &node_id);
+    state.style_override_order.push_back(node_id);
 }
 
 fn parse_export_format(format: &str) -> Result<(&'static str, Option<VideoFormat>), String> {
@@ -1344,5 +1433,46 @@ mod tests {
                 .expect_err("confinement must not expand after local export");
             assert!(still_blocked.contains("outside allowed export directory"));
         }
+    }
+
+    #[test]
+    fn hub_caps_style_overrides_and_router_history() {
+        let hub = DevToolsHub::new("iced", "Caps", "{}");
+        for idx in 0..MAX_STYLE_OVERRIDES {
+            hub.apply_command(DevToolsCommand::SetStyleOverride {
+                node_id: format!("node-{idx:04}"),
+                patch: StyleOverride {
+                    bg: Some("#111111".into()),
+                    ..StyleOverride::default()
+                },
+            });
+        }
+        assert_eq!(hub.snapshot().style_overrides.len(), MAX_STYLE_OVERRIDES);
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "node-extra".into(),
+            patch: StyleOverride {
+                bg: Some("#abcdef".into()),
+                ..StyleOverride::default()
+            },
+        });
+        let styles = hub.snapshot().style_overrides;
+        assert_eq!(styles.len(), MAX_STYLE_OVERRIDES);
+        assert!(!styles.contains_key("node-0000"));
+        assert_eq!(
+            styles.get("node-extra").and_then(|style| style.bg.as_deref()),
+            Some("#abcdef")
+        );
+
+        for idx in 0..(MAX_DEVTOOLS_ROUTER_HISTORY + 20) {
+            hub.apply_command(DevToolsCommand::RouterPush {
+                url: format!("/hist/{idx}"),
+            });
+        }
+        let snap = hub.snapshot();
+        assert_eq!(snap.router.history.len(), MAX_DEVTOOLS_ROUTER_HISTORY);
+        assert_eq!(snap.router.cursor, MAX_DEVTOOLS_ROUTER_HISTORY - 1);
+        let newest = format!("/hist/{}", MAX_DEVTOOLS_ROUTER_HISTORY + 19);
+        assert_eq!(snap.router.history.last().map(String::as_str), Some(newest.as_str()));
+        assert_ne!(snap.router.history.first().map(String::as_str), Some("/"));
     }
 }

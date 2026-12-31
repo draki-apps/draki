@@ -227,6 +227,17 @@ impl WebAppConfig {
 
 type PendingPluginCb<M> = Box<dyn FnOnce(Option<String>) -> M>;
 
+const MAX_SNAPPED_TO_END: usize = 64;
+const MAX_COMBOBOX_QUERIES: usize = 128;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_NATIVE_SPAWN_THREADS: usize = 64;
+
+struct PendingPluginResult<M> {
+    plugin: String,
+    correlation_id: Option<u64>,
+    callback: PendingPluginCb<M>,
+}
+
 /// Core controller coordinating virtual DOM rendering, events, effects, plugins, and motion.
 pub struct WebController<A: WebApplication> {
     app: A,
@@ -250,7 +261,10 @@ pub struct WebController<A: WebApplication> {
     title_overridden_in_turn: bool,
     last_url: Option<String>,
     secondary_windows: BTreeMap<String, WindowOpenOptions>,
-    pending_plugin_results: VecDeque<(String, PendingPluginCb<A::Message>)>,
+    pending_plugin_results: VecDeque<PendingPluginResult<A::Message>>,
+    effect_queue: VecDeque<WebEffect<A::Message>>,
+    draining_effects: bool,
+    lifecycle_deferred: Mutex<Vec<SystemEvent>>,
     async_tx: flume::Sender<A::Message>,
     async_rx: flume::Receiver<A::Message>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -302,6 +316,9 @@ impl<A: WebApplication> WebController<A> {
             last_url: None,
             secondary_windows: BTreeMap::new(),
             pending_plugin_results: VecDeque::new(),
+            effect_queue: VecDeque::new(),
+            draining_effects: false,
+            lifecycle_deferred: Mutex::new(Vec::new()),
             async_tx,
             async_rx,
             #[cfg(not(target_arch = "wasm32"))]
@@ -412,10 +429,19 @@ impl<A: WebApplication> WebController<A> {
             return Ok(());
         }
         if let Some(lifecycle) = &self.lifecycle {
-            let mut guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
-            guard.boot()?;
-            if let Err(err) = guard.notify_window_ready(&WindowHandleRef::headless("main")) {
-                guard.shutdown();
+            let boot_result = {
+                let mut guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
+                guard.boot()
+            };
+            boot_result?;
+            let ready_result = {
+                let mut guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
+                guard.notify_window_ready(&WindowHandleRef::headless("main"))
+            };
+            if let Err(err) = ready_result {
+                if let Ok(mut guard) = lifecycle.lock() {
+                    guard.shutdown();
+                }
                 return Err(err.into());
             }
         }
@@ -424,7 +450,7 @@ impl<A: WebApplication> WebController<A> {
             selector: self.config.mount_selector.clone(),
         });
         let fx = self.app.on_mount();
-        self.run_effect(fx);
+        self.enqueue_effect(fx);
         self.render();
         Ok(())
     }
@@ -496,7 +522,7 @@ impl<A: WebApplication> WebController<A> {
     /// Dispatches a message to `app.update`, executes returned effects, and re-renders.
     pub fn dispatch(&mut self, msg: A::Message) {
         let fx = self.app.update(msg);
-        self.run_effect(fx);
+        self.enqueue_effect(fx);
         self.render();
     }
 
@@ -505,7 +531,7 @@ impl<A: WebApplication> WebController<A> {
         let prev_theme = self.app.theme_mode();
         let fx = self.app.sync_system_theme(mode);
         let had_effect = !matches!(fx, WebEffect::None);
-        self.run_effect(fx);
+        self.enqueue_effect(fx);
         if had_effect || self.app.theme_mode() != prev_theme || !self.has_rendered {
             self.render();
         }
@@ -516,7 +542,7 @@ impl<A: WebApplication> WebController<A> {
         let Some(fx) = self.app.on_shortcut_key(event, focused_in_input) else {
             return false;
         };
-        self.run_effect(fx);
+        self.enqueue_effect(fx);
         self.render();
         true
     }
@@ -540,8 +566,7 @@ impl<A: WebApplication> WebController<A> {
             if binding.disabled {
                 return false;
             }
-            self.combobox_queries
-                .insert(binding.logical_key, value.clone());
+            self.remember_combobox_query(binding.logical_key.clone(), value.clone());
             let on_input = self
                 .rendered
                 .handlers
@@ -620,7 +645,7 @@ impl<A: WebApplication> WebController<A> {
         }
         for msg in messages {
             let fx = self.app.update(msg);
-            self.run_effect(fx);
+            self.enqueue_effect(fx);
         }
         self.render();
         true
@@ -664,7 +689,7 @@ impl<A: WebApplication> WebController<A> {
             }
             changed = true;
             let fx = self.app.update(msg);
-            self.run_effect(fx);
+            self.enqueue_effect(fx);
         }
 
         let commands: Vec<AppCommand> = if let Some(lifecycle) = &self.lifecycle {
@@ -692,7 +717,7 @@ impl<A: WebApplication> WebController<A> {
         }
         if let Ok(msg) = self.async_rx.recv_timeout(timeout) {
             let fx = self.app.update(msg);
-            self.run_effect(fx);
+            self.enqueue_effect(fx);
             self.render();
             return true;
         }
@@ -761,8 +786,7 @@ impl<A: WebApplication> WebController<A> {
                 return false;
             }
             let query = value.into();
-            self.combobox_queries
-                .insert(binding.logical_key, query.clone());
+            self.remember_combobox_query(binding.logical_key.clone(), query.clone());
             let on_input = self
                 .rendered
                 .handlers
@@ -1168,9 +1192,61 @@ impl<A: WebApplication> WebController<A> {
     }
 
     fn notify_lifecycle(&self, event: &SystemEvent) {
-        if let Some(lifecycle) = &self.lifecycle {
-            let mut guard = lifecycle.lock().expect("web lifecycle mutex poisoned");
-            guard.dispatch_event(event);
+        let Some(lifecycle) = &self.lifecycle else {
+            return;
+        };
+        match lifecycle.try_lock() {
+            Ok(mut guard) => {
+                guard.dispatch_event(event);
+                drop(guard);
+                self.flush_deferred_lifecycle();
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if let Ok(mut deferred) = self.lifecycle_deferred.lock() {
+                    deferred.push(event.clone());
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) if std::thread::panicking() => {}
+            Err(std::sync::TryLockError::Poisoned(err)) => {
+                err.into_inner().dispatch_event(event);
+            }
+        }
+    }
+
+    fn flush_deferred_lifecycle(&self) {
+        let Some(lifecycle) = &self.lifecycle else {
+            return;
+        };
+        loop {
+            let pending = {
+                let Ok(mut deferred) = self.lifecycle_deferred.lock() else {
+                    return;
+                };
+                if deferred.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut *deferred)
+            };
+            match lifecycle.try_lock() {
+                Ok(mut guard) => {
+                    for event in &pending {
+                        guard.dispatch_event(event);
+                    }
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if let Ok(mut deferred) = self.lifecycle_deferred.lock() {
+                        deferred.splice(0..0, pending);
+                    }
+                    return;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) if std::thread::panicking() => return,
+                Err(std::sync::TryLockError::Poisoned(err)) => {
+                    let mut guard = err.into_inner();
+                    for event in &pending {
+                        guard.dispatch_event(event);
+                    }
+                }
+            }
         }
     }
 
@@ -1205,33 +1281,58 @@ impl<A: WebApplication> WebController<A> {
                 }
             }
             AppCommand::Plugin(event) => {
-                if is_plugin_result_kind(&event.kind)
-                    && let Some(pos) = self
-                        .pending_plugin_results
-                        .iter()
-                        .position(|(plugin, _)| plugin == &event.plugin)
-                    && let Some((_, cb)) = self.pending_plugin_results.remove(pos)
-                {
-                    let msg = cb(Some(event.payload.clone()));
-                    let fx = self.app.update(msg);
-                    self.run_effect(fx);
-                    return;
-                }
+                let callback = take_plugin_callback(&mut self.pending_plugin_results, event);
                 self.notify_lifecycle(&SystemEvent::Plugin(event.clone()));
+                if let Some(cb) = callback {
+                    let payload = parse_plugin_result_payload(&event.payload);
+                    let msg = cb(payload);
+                    let fx = self.app.update(msg);
+                    self.enqueue_effect(fx);
+                }
             }
             _ => {}
         }
 
         let fx = self.app.on_host_command(cmd);
-        self.run_effect(fx);
+        self.enqueue_effect(fx);
     }
 
-    fn run_effect(&mut self, effect: WebEffect<A::Message>) {
+    fn remember_combobox_query(&mut self, key: String, query: String) {
+        if !self.combobox_queries.contains_key(&key)
+            && self.combobox_queries.len() >= MAX_COMBOBOX_QUERIES
+            && let Some(oldest) = self.combobox_queries.keys().next().cloned()
+        {
+            self.combobox_queries.remove(&oldest);
+        }
+        self.combobox_queries.insert(key, query);
+    }
+
+    fn record_snapped_to_end(&mut self, id: String) {
+        if self.snapped_to_end.len() >= MAX_SNAPPED_TO_END {
+            let overflow = self.snapped_to_end.len() + 1 - MAX_SNAPPED_TO_END;
+            self.snapped_to_end.drain(0..overflow);
+        }
+        self.snapped_to_end.push(id);
+    }
+
+    fn enqueue_effect(&mut self, effect: WebEffect<A::Message>) {
+        self.effect_queue.push_back(effect);
+        if self.draining_effects {
+            return;
+        }
+        self.draining_effects = true;
+        while let Some(next) = self.effect_queue.pop_front() {
+            self.dispatch_effect(next);
+        }
+        self.draining_effects = false;
+    }
+
+    fn dispatch_effect(&mut self, effect: WebEffect<A::Message>) {
         match effect {
             WebEffect::None => {}
             WebEffect::Message(msg) => {
                 let fx = self.app.update(msg);
-                self.run_effect(fx);
+                self.enqueue_effect(fx);
             }
             WebEffect::ClipboardWrite(text) => {
                 self.clipboard = Some(text.clone());
@@ -1260,14 +1361,14 @@ impl<A: WebApplication> WebController<A> {
                     } else {
                         let msg = cb(fallback);
                         let fx = self.app.update(msg);
-                        self.run_effect(fx);
+                        self.enqueue_effect(fx);
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let msg = cb(self.clipboard.clone());
                     let fx = self.app.update(msg);
-                    self.run_effect(fx);
+                    self.enqueue_effect(fx);
                 }
             }
             WebEffect::Navigate(url) => {
@@ -1305,7 +1406,7 @@ impl<A: WebApplication> WebController<A> {
                     .push_back(PendingDomEffect::FocusPrevious);
             }
             WebEffect::SnapToEnd(id) => {
-                self.snapped_to_end.push(id.clone());
+                self.record_snapped_to_end(id.clone());
                 #[cfg(target_arch = "wasm32")]
                 self.pending_dom_effects
                     .push_back(PendingDomEffect::SnapToEnd(id));
@@ -1316,8 +1417,12 @@ impl<A: WebApplication> WebController<A> {
                     if self.pending_plugin_results.len() >= capacity {
                         self.pending_plugin_results.pop_front();
                     }
-                    self.pending_plugin_results
-                        .push_back((event.plugin.clone(), cb));
+                    let correlation_id = extract_plugin_correlation_id(&event.payload);
+                    self.pending_plugin_results.push_back(PendingPluginResult {
+                        plugin: event.plugin.clone(),
+                        correlation_id,
+                        callback: cb,
+                    });
                 }
                 self.notify_lifecycle(&SystemEvent::Plugin(event));
             }
@@ -1337,15 +1442,21 @@ impl<A: WebApplication> WebController<A> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    std::thread::spawn(move || {
-                        let msg = block_on_future(fut);
-                        let _ = tx.send(msg);
-                    });
+                    let spawned = std::thread::Builder::new()
+                        .name("draki-web-spawn".into())
+                        .spawn(move || {
+                            let _permit = NativeSpawnPermit::acquire();
+                            let msg = block_on_future(fut);
+                            let _ = tx.send(msg);
+                        });
+                    if spawned.is_err() {
+                        // Thread creation failed; drop the future instead of panicking.
+                    }
                 }
             }
             WebEffect::Batch(items) => {
                 for item in items {
-                    self.run_effect(item);
+                    self.enqueue_effect(item);
                 }
             }
         }
@@ -1359,7 +1470,191 @@ impl<A: WebApplication> Drop for WebController<A> {
 }
 
 fn is_plugin_result_kind(kind: &str) -> bool {
-    kind == "result" || kind == "pong" || kind.ends_with("_result")
+    matches!(kind, "result" | "pong" | "picked" | "saved" | "captured") || kind.ends_with("_result")
+}
+
+fn is_plugin_error_kind(kind: &str) -> bool {
+    matches!(kind, "error" | "failed") || kind.ends_with("_error")
+}
+
+fn take_plugin_callback<M>(
+    pending: &mut VecDeque<PendingPluginResult<M>>,
+    event: &PluginEvent,
+) -> Option<PendingPluginCb<M>> {
+    let correlation_id = extract_plugin_correlation_id(&event.payload);
+    let idx = if let Some(id) = correlation_id {
+        pending.iter().position(|entry| {
+            entry.plugin == event.plugin && entry.correlation_id == Some(id)
+        })
+    } else {
+        pending
+            .iter()
+            .position(|entry| entry.plugin == event.plugin)
+    };
+    let idx = idx?;
+    if is_plugin_error_kind(&event.kind) {
+        let _ = pending.remove(idx);
+        return None;
+    }
+    if is_plugin_result_kind(&event.kind) {
+        return pending.remove(idx).map(|entry| entry.callback);
+    }
+    None
+}
+
+/// Depth-1 JSON scan for `correlationId` / `correlation_id` / `requestId` / `request_id`.
+fn extract_plugin_correlation_id(payload: &str) -> Option<u64> {
+    let bytes = payload.trim().as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' => i += 1,
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b'"' => {
+                let key_start = i + 1;
+                i += 1;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let byte = bytes[i];
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                let key_end = i;
+                i += 1;
+                let mut colon = i;
+                while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
+                    colon += 1;
+                }
+                if depth == 1 && bytes.get(colon) == Some(&b':') {
+                    let key = std::str::from_utf8(&bytes[key_start..key_end]).ok();
+                    let is_corr_key = matches!(
+                        key,
+                        Some("correlation_id" | "correlationId" | "request_id" | "requestId")
+                    );
+                    if is_corr_key {
+                        let mut val_idx = colon + 1;
+                        while val_idx < bytes.len() && bytes[val_idx].is_ascii_whitespace() {
+                            val_idx += 1;
+                        }
+                        let num_start = val_idx;
+                        while val_idx < bytes.len() && bytes[val_idx].is_ascii_digit() {
+                            val_idx += 1;
+                        }
+                        let valid_delim = bytes.get(val_idx).is_some_and(|byte| {
+                            matches!(byte, b',' | b'}' | b']') || byte.is_ascii_whitespace()
+                        });
+                        if val_idx > num_start
+                            && valid_delim
+                            && let Ok(num_str) = std::str::from_utf8(&bytes[num_start..val_idx])
+                            && let Ok(id) = num_str.parse::<u64>()
+                        {
+                            return Some(id);
+                        }
+                        i = val_idx;
+                    } else {
+                        i = colon + 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parse_plugin_result_payload(payload: &str) -> Option<String> {
+    if payload.is_empty() || payload == "null" {
+        return None;
+    }
+    if payload.len() >= 2 && payload.starts_with('"') && payload.ends_with('"') {
+        let mut out = String::with_capacity(payload.len() - 2);
+        let mut chars = payload[1..payload.len() - 1].chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    Some(payload.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct NativeSpawnPermit;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SpawnGate {
+    inflight: Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_gate() -> &'static SpawnGate {
+    static GATE: std::sync::OnceLock<SpawnGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| SpawnGate {
+        inflight: Mutex::new(0),
+        cv: std::sync::Condvar::new(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeSpawnPermit {
+    fn acquire() -> Self {
+        let gate = spawn_gate();
+        let mut inflight = gate.inflight.lock().unwrap_or_else(|err| err.into_inner());
+        while *inflight >= MAX_NATIVE_SPAWN_THREADS {
+            inflight = gate.cv.wait(inflight).unwrap_or_else(|err| err.into_inner());
+        }
+        *inflight += 1;
+        Self
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for NativeSpawnPermit {
+    fn drop(&mut self) {
+        let gate = spawn_gate();
+        let mut inflight = gate.inflight.lock().unwrap_or_else(|err| err.into_inner());
+        *inflight = inflight.saturating_sub(1);
+        gate.cv.notify_one();
+    }
 }
 
 fn is_focusable_element(el: &RenderedElement) -> bool {

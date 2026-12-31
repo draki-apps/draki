@@ -7,6 +7,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -23,8 +24,15 @@ pub enum ShortcutParseError {
 }
 
 /// Bitmask of keyboard modifier keys for a shortcut.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
 pub struct ShortcutModifiers(u8);
+
+impl<'de> Deserialize<'de> for ShortcutModifiers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u8::deserialize(deserializer)?;
+        Ok(Self(raw & 0x0F))
+    }
+}
 
 impl ShortcutModifiers {
     pub const NONE: Self = Self(0);
@@ -822,5 +830,17 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn shortcut_modifiers_deserialize_masks_unknown_bits() {
+        let mods: ShortcutModifiers = serde_json::from_str("255").expect("deserialize");
+        assert_eq!(mods, ShortcutModifiers(0x0F));
+        assert!(mods.contains(ShortcutModifiers::CONTROL));
+        assert!(mods.contains(ShortcutModifiers::SHIFT));
+        assert!(mods.contains(ShortcutModifiers::ALT));
+        assert!(mods.contains(ShortcutModifiers::META));
+        let clean: ShortcutModifiers = serde_json::from_str("2").expect("shift");
+        assert_eq!(clean, ShortcutModifiers::SHIFT);
     }
 }

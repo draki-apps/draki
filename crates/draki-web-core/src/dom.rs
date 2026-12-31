@@ -19,8 +19,8 @@ use crate::node::{WebKeyEvent, WebPointerEvent, compute_pane_resize_ratios, resi
 use crate::runtime::{PendingDomEffect, WebApplication, WebController};
 use crate::vdom::{
     DomPatch, HydrateMatch, SsrDomSummary, VElement, VHandlerFlags, VNamespace, VNode,
-    classify_ssr_node_match, diff_vdom, flatten_vnodes, is_live_form_prop_attr,
-    raw_svg_effective_attrs,
+    classify_ssr_node_match, collect_controlled_fields, diff_vdom, flatten_vnodes,
+    is_live_form_prop_attr, raw_svg_effective_attrs,
 };
 
 const FOCUSABLE_SELECTOR: &str = "button:not([disabled]), input:not([disabled]):not([type=\"hidden\"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex=\"-1\"]), [contenteditable=\"\"], [contenteditable=\"true\"]";
@@ -150,8 +150,25 @@ struct DomSyncPlan {
     stale_raf_id: Option<i32>,
 }
 
+struct SyncGate {
+    running: Cell<bool>,
+    queued: Cell<bool>,
+    queued_force: Cell<bool>,
+}
+
+impl SyncGate {
+    fn new() -> Self {
+        Self {
+            running: Cell::new(false),
+            queued: Cell::new(false),
+            queued_force: Cell::new(false),
+        }
+    }
+}
+
 struct BrowserMount<A: WebApplication + 'static> {
     window: Window,
+    gate: Rc<SyncGate>,
     document: Document,
     root: Element,
     style_el: Element,
@@ -182,6 +199,38 @@ impl<A: WebApplication + 'static> Drop for BrowserMount<A> {
 
 impl<A: WebApplication + 'static> BrowserMount<A> {
     fn sync_dom(mount: &Rc<RefCell<Self>>, force_render: bool) {
+        let gate = {
+            let Ok(inner) = mount.try_borrow() else {
+                return;
+            };
+            Rc::clone(&inner.gate)
+        };
+        if gate.running.get() {
+            gate.queued.set(true);
+            if force_render {
+                gate.queued_force.set(true);
+            }
+            return;
+        }
+        gate.running.set(true);
+        let mut force = force_render;
+        loop {
+            let use_force = force || gate.queued_force.replace(false);
+            force = false;
+            gate.queued.set(false);
+            Self::sync_dom_once(mount, use_force);
+            if !gate.queued.get() {
+                break;
+            }
+        }
+        gate.running.set(false);
+        if gate.queued.get() {
+            let again = gate.queued_force.replace(false);
+            Self::sync_dom(mount, again);
+        }
+    }
+
+    fn sync_dom_once(mount: &Rc<RefCell<Self>>, force_render: bool) {
         let (plan, mut live_tree) = {
             let mut inner = mount.borrow_mut();
             if force_render || !inner.controller.is_rendered() {
@@ -309,7 +358,11 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
             }
         }
 
+        sync_controlled_form_fields(&live_tree, &plan.next_vdom);
+
         {
+            // Re-entrant events only queue another flush; this borrow is free once they return.
+            // `borrow_mut` keeps the live tree if a caller still holds the mount (panic > drop).
             let mut inner = mount.borrow_mut();
             inner.live_tree = Some(live_tree);
             inner.mounted_vdom = Some(plan.next_vdom);
@@ -833,6 +886,24 @@ fn apply_dom_patches<A: WebApplication + 'static>(
     }
 }
 
+
+fn sync_controlled_form_fields(live: &LiveDomNode, vnodes: &[VNode]) {
+    for field in collect_controlled_fields(vnodes) {
+        let Some(target) = live.get(&field.path) else {
+            continue;
+        };
+        let Ok(el) = target.node.clone().dyn_into::<Element>() else {
+            continue;
+        };
+        if let Some(value) = &field.value {
+            sync_input_value(&el, value);
+        }
+        if let Some(checked) = field.checked {
+            sync_input_checked(&el, checked);
+        }
+    }
+}
+
 fn set_dom_attr(el: &Element, ns: VNamespace, name: &str, value: &str) {
     if ns == VNamespace::Svg && name == "xlink:href" {
         let _ = el.set_attribute_ns(Some(XLINK_NS), name, value);
@@ -958,6 +1029,7 @@ fn attach_element_guards<A: WebApplication + 'static>(
         guards: &'a mut Vec<EventListenerGuard>,
         target: EventTarget,
         weak_mount: &'a Weak<RefCell<BrowserMount<A>>>,
+        gate: Rc<SyncGate>,
     }
 
     impl<A: WebApplication + 'static> NodeBinder<'_, A> {
@@ -966,6 +1038,7 @@ fn attach_element_guards<A: WebApplication + 'static>(
             F: FnMut(&Event, &mut WebController<A>, &str) -> bool + 'static,
         {
             let weak = Weak::clone(self.weak_mount);
+            let gate = Rc::clone(&self.gate);
             if let Ok(guard) =
                 EventListenerGuard::attach(self.target.clone(), event_type, move |ev| {
                     let Some(id) = current_target_draki_id(&ev) else {
@@ -974,7 +1047,22 @@ fn attach_element_guards<A: WebApplication + 'static>(
                     let Some(m) = weak.upgrade() else {
                         return;
                     };
-                    let dispatched = handler(&ev, &mut m.borrow_mut().controller, &id);
+                    if gate.running.get() {
+                        if let Ok(mut inner) = m.try_borrow_mut() {
+                            let _ = handler(&ev, &mut inner.controller, &id);
+                        }
+                        gate.queued.set(true);
+                        gate.queued_force.set(true);
+                        return;
+                    }
+                    let dispatched = {
+                        let Ok(mut inner) = m.try_borrow_mut() else {
+                            gate.queued.set(true);
+                            gate.queued_force.set(true);
+                            return;
+                        };
+                        handler(&ev, &mut inner.controller, &id)
+                    };
                     if dispatched {
                         BrowserMount::sync_dom(&m, false);
                     }
@@ -985,11 +1073,17 @@ fn attach_element_guards<A: WebApplication + 'static>(
         }
     }
 
+    let Some(gate) = weak_mount.upgrade().and_then(|live| {
+        live.try_borrow().ok().map(|inner| Rc::clone(&inner.gate))
+    }) else {
+        return Vec::new();
+    };
     let mut guards = Vec::new();
     let mut binder = NodeBinder {
         guards: &mut guards,
         target: el.clone().into(),
         weak_mount,
+        gate,
     };
 
     if flags.click || flags.link_click {
@@ -1134,10 +1228,27 @@ fn find_clicked_anchor_href(ev: &Event) -> Option<String> {
     None
 }
 
-struct ActiveSplitterDrag {
+struct SplitterDragGuards {
     _move_guard: EventListenerGuard,
     _up_guard: EventListenerGuard,
     _cancel_guard: EventListenerGuard,
+}
+
+fn defer_microtask(task: impl FnOnce() + 'static) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let callback = Closure::once_into_js(task);
+    if let Ok(func) = callback.dyn_into::<js_sys::Function>() {
+        window.queue_microtask(&func);
+    }
+}
+
+fn release_splitter_drag(slot: Rc<RefCell<Option<SplitterDragGuards>>>) {
+    // Own the drag state outside the executing closure and drop it on a later turn.
+    defer_microtask(move || {
+        let _ = slot.borrow_mut().take();
+    });
 }
 
 fn attach_builtin_widget_guards(el: &Element) -> Vec<EventListenerGuard> {
@@ -1156,10 +1267,10 @@ fn attach_builtin_widget_guards(el: &Element) -> Vec<EventListenerGuard> {
 }
 
 fn attach_pane_splitter_guard(splitter: &Element) -> Option<EventListenerGuard> {
-    let active_drag: Rc<RefCell<Option<ActiveSplitterDrag>>> = Rc::new(RefCell::new(None));
+    let drag_slot: Rc<RefCell<Option<SplitterDragGuards>>> = Rc::new(RefCell::new(None));
     let splitter_el = splitter.clone();
     let target: EventTarget = splitter.clone().into();
-    let drag_slot = Rc::clone(&active_drag);
+    let weak_slot = Rc::downgrade(&drag_slot);
 
     EventListenerGuard::attach(target, "pointerdown", move |ev| {
         let Ok(pev) = ev.clone().dyn_into::<PointerEvent>() else {
@@ -1218,55 +1329,66 @@ fn attach_pane_splitter_guard(splitter: &Element) -> Option<EventListenerGuard> 
         let win_target: EventTarget = window.into();
         let move_prev = prev_pane.clone();
         let move_next = next_pane.clone();
-        let Ok(move_guard) = EventListenerGuard::attach(win_target.clone(), "pointermove", move |mev| {
-            let Ok(mpev) = mev.dyn_into::<PointerEvent>() else {
-                return;
-            };
-            let cur_pos = if horizontal {
-                mpev.client_y() as f64
-            } else {
-                mpev.client_x() as f64
-            };
-            let delta = cur_pos - start_pos;
-            if let Some((prev_ratio, next_ratio, prev_pct, next_pct)) =
-                compute_pane_resize_ratios(prev_px, next_px, delta, parent_px)
-            {
-                if let Ok(prev_html) = move_prev.clone().dyn_into::<HtmlElement>() {
-                    let _ = prev_html
-                        .style()
-                        .set_property("flex", &format!("0 0 {prev_pct:.4}%"));
+        let Ok(move_guard) =
+            EventListenerGuard::attach(win_target.clone(), "pointermove", move |mev| {
+                let Ok(mpev) = mev.dyn_into::<PointerEvent>() else {
+                    return;
+                };
+                let cur_pos = if horizontal {
+                    mpev.client_y() as f64
+                } else {
+                    mpev.client_x() as f64
+                };
+                let delta = cur_pos - start_pos;
+                if let Some((prev_ratio, next_ratio, prev_pct, next_pct)) =
+                    compute_pane_resize_ratios(prev_px, next_px, delta, parent_px)
+                {
+                    if let Ok(prev_html) = move_prev.clone().dyn_into::<HtmlElement>() {
+                        let _ = prev_html
+                            .style()
+                            .set_property("flex", &format!("0 0 {prev_pct:.4}%"));
+                    }
+                    if let Ok(next_html) = move_next.clone().dyn_into::<HtmlElement>() {
+                        let _ = next_html
+                            .style()
+                            .set_property("flex", &format!("0 0 {next_pct:.4}%"));
+                    }
+                    let _ = move_prev.set_attribute("data-pane-ratio", &format!("{prev_ratio:.4}"));
+                    let _ = move_next.set_attribute("data-pane-ratio", &format!("{next_ratio:.4}"));
                 }
-                if let Ok(next_html) = move_next.clone().dyn_into::<HtmlElement>() {
-                    let _ = next_html
-                        .style()
-                        .set_property("flex", &format!("0 0 {next_pct:.4}%"));
-                }
-                let _ = move_prev.set_attribute("data-pane-ratio", &format!("{prev_ratio:.4}"));
-                let _ = move_next.set_attribute("data-pane-ratio", &format!("{next_ratio:.4}"));
-            }
-        }) else {
+            })
+        else {
             return;
         };
 
-        let end_slot_up = Rc::clone(&drag_slot);
+        let end_slot_up = Weak::clone(&weak_slot);
         let end_splitter_up = splitter_el.clone();
         let Ok(up_guard) = EventListenerGuard::attach(win_target.clone(), "pointerup", move |_| {
             let _ = end_splitter_up.release_pointer_capture(pointer_id);
-            let _ = end_slot_up.borrow_mut().take();
+            // Keep the executing closure alive until this callback returns.
+            let Some(strong) = end_slot_up.upgrade() else {
+                return;
+            };
+            release_splitter_drag(strong);
         }) else {
             return;
         };
 
-        let end_slot_cancel = Rc::clone(&drag_slot);
+        let end_slot_cancel = Weak::clone(&weak_slot);
         let end_splitter_cancel = splitter_el.clone();
-        let Ok(cancel_guard) = EventListenerGuard::attach(win_target, "pointercancel", move |_| {
-            let _ = end_splitter_cancel.release_pointer_capture(pointer_id);
-            let _ = end_slot_cancel.borrow_mut().take();
-        }) else {
+        let Ok(cancel_guard) =
+            EventListenerGuard::attach(win_target, "pointercancel", move |_| {
+                let _ = end_splitter_cancel.release_pointer_capture(pointer_id);
+                let Some(strong) = end_slot_cancel.upgrade() else {
+                    return;
+                };
+                release_splitter_drag(strong);
+            })
+        else {
             return;
         };
 
-        *drag_slot.borrow_mut() = Some(ActiveSplitterDrag {
+        *drag_slot.borrow_mut() = Some(SplitterDragGuards {
             _move_guard: move_guard,
             _up_guard: up_guard,
             _cancel_guard: cancel_guard,
@@ -1471,6 +1593,7 @@ pub fn mount_web_app<A: WebApplication + 'static>(
 
     let mount = Rc::new(RefCell::new(BrowserMount {
         window: window.clone(),
+        gate: Rc::new(SyncGate::new()),
         document: document.clone(),
         root: root.clone(),
         style_el,
@@ -1539,6 +1662,7 @@ pub fn mount_web_app<A: WebApplication + 'static>(
 
     if sync_history {
         let weak = Rc::downgrade(&mount);
+        let gate = Rc::clone(&mount.borrow().gate);
         let event_name = if use_hash { "hashchange" } else { "popstate" };
         let win_target: EventTarget = window.clone().into();
         let win_for_cb = window.clone();
@@ -1548,7 +1672,10 @@ pub fn mount_web_app<A: WebApplication + 'static>(
             };
             let raw = current_browser_path(&win_for_cb, use_hash);
             let outcome = {
-                let mut inner = m.borrow_mut();
+                let Ok(mut inner) = m.try_borrow_mut() else {
+                    gate.queued.set(true);
+                    return;
+                };
                 if inner.last_synced_url.as_deref() == Some(raw.as_str()) {
                     None
                 } else {
@@ -1578,6 +1705,7 @@ pub fn mount_web_app<A: WebApplication + 'static>(
 
     if let Some(mql) = theme_mql {
         let weak = Rc::downgrade(&mount);
+        let gate = Rc::clone(&mount.borrow().gate);
         let mql_for_cb = mql.clone();
         let mql_target: EventTarget = mql.into();
         if let Ok(guard) = EventListenerGuard::attach(mql_target, "change", move |_| {
@@ -1590,7 +1718,11 @@ pub fn mount_web_app<A: WebApplication + 'static>(
                 ThemeMode::Light
             };
             let changed = {
-                let mut inner = m.borrow_mut();
+                let Ok(mut inner) = m.try_borrow_mut() else {
+                    gate.queued.set(true);
+                    gate.queued_force.set(true);
+                    return;
+                };
                 let rev = inner.controller.render_revision();
                 inner.controller.sync_system_theme(mode);
                 inner.controller.render_revision() != rev
@@ -1605,6 +1737,7 @@ pub fn mount_web_app<A: WebApplication + 'static>(
 
     {
         let weak = Rc::downgrade(&mount);
+        let gate = Rc::clone(&mount.borrow().gate);
         let win_target: EventTarget = window.clone().into();
         let doc_for_cb = document;
         if let Ok(guard) = EventListenerGuard::attach(win_target, "keydown", move |ev| {
@@ -1621,10 +1754,15 @@ pub fn mount_web_app<A: WebApplication + 'static>(
                 return;
             };
             let focused_in_input = is_focused_in_input(&doc_for_cb);
-            let handled = m
-                .borrow_mut()
-                .controller
-                .shortcut_key(shortcut_event, focused_in_input);
+            let handled = {
+                let Ok(mut inner) = m.try_borrow_mut() else {
+                    gate.queued.set(true);
+                    return;
+                };
+                inner
+                    .controller
+                    .shortcut_key(shortcut_event, focused_in_input)
+            };
             if handled {
                 kev.prevent_default();
                 BrowserMount::sync_dom(&m, false);

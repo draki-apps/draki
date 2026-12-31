@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 const MIN_TIME_SCALE: f32 = 0.05;
 const MAX_TIME_SCALE: f32 = 8.0;
+/// Upper bound for a debug scrub position (24 hours). Non-finite values are ignored.
+const MAX_SCRUB_SECS: f32 = 86_400.0;
 const DEFAULT_TIME_SCALE_BITS: u32 = 1.0_f32.to_bits();
 const NO_SCRUB_BITS: u32 = f32::NAN.to_bits();
 
@@ -44,7 +46,12 @@ pub fn set_anim_paused(paused: bool) {
 }
 
 pub fn anim_time_scale() -> f32 {
-    f32::from_bits(ANIM_TIME_SCALE.load(Ordering::Acquire))
+    let val = f32::from_bits(ANIM_TIME_SCALE.load(Ordering::Acquire));
+    if val.is_finite() {
+        val.clamp(MIN_TIME_SCALE, MAX_TIME_SCALE)
+    } else {
+        1.0
+    }
 }
 
 pub fn set_anim_time_scale(scale: f32) {
@@ -57,12 +64,16 @@ pub fn set_anim_time_scale(scale: f32) {
 
 pub fn anim_scrub_secs() -> Option<f32> {
     let val = f32::from_bits(ANIM_SCRUB_SECS.load(Ordering::Acquire));
-    if val.is_nan() { None } else { Some(val) }
+    if val.is_finite() && val >= 0.0 {
+        Some(val.min(MAX_SCRUB_SECS))
+    } else {
+        None
+    }
 }
 
 pub fn set_anim_scrub_secs(secs: Option<f32>) {
     let bits = match secs {
-        Some(s) if s.is_finite() => s.max(0.0).to_bits(),
+        Some(s) if s.is_finite() => s.clamp(0.0, MAX_SCRUB_SECS).to_bits(),
         _ => NO_SCRUB_BITS,
     };
     ANIM_SCRUB_SECS.store(bits, Ordering::Release);
@@ -119,6 +130,19 @@ mod tests {
         assert_eq!(anim_scrub_secs(), None);
         set_anim_scrub_secs(Some(2.25));
         assert_eq!(anim_scrub_secs(), Some(2.25));
+        set_anim_scrub_secs(Some(f32::INFINITY));
+        assert_eq!(anim_scrub_secs(), None);
+        set_anim_scrub_secs(Some(f32::NEG_INFINITY));
+        assert_eq!(anim_scrub_secs(), None);
+        set_anim_scrub_secs(Some(MAX_SCRUB_SECS + 10_000.0));
+        assert_eq!(anim_scrub_secs(), Some(MAX_SCRUB_SECS));
+        // Corrupted non-finite bits must not surface as a scrub position.
+        ANIM_SCRUB_SECS.store(f32::INFINITY.to_bits(), Ordering::Release);
+        assert_eq!(anim_scrub_secs(), None);
+        ANIM_TIME_SCALE.store(f32::NAN.to_bits(), Ordering::Release);
+        assert!((anim_time_scale() - 1.0).abs() < 1e-6);
+        set_anim_time_scale(0.5);
+        set_anim_scrub_secs(Some(2.25));
 
         // Replay epoch increments monotonically.
         let before = anim_replay_epoch();

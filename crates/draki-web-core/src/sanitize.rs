@@ -19,6 +19,15 @@ const BLOCKED_HTML_TAGS: &[&str] = &[
     "svg",
     "math",
     "foreignobject",
+    "input",
+    "dialog",
+    "portal",
+    "fencedframe",
+    "select",
+    "option",
+    "optgroup",
+    "textarea",
+    "datalist",
 ];
 
 const RAW_HTML_DROP_WITH_BODY_TAGS: &[&str] = &[
@@ -40,9 +49,81 @@ const RAW_HTML_DROP_WITH_BODY_TAGS: &[&str] = &[
     "noframes",
     "plaintext",
     "title",
+    "dialog",
+    "portal",
+    "fencedframe",
+    "select",
+    "option",
+    "optgroup",
+    "datalist",
 ];
 
-const RAW_HTML_DROP_TAG_ONLY: &[&str] = &["embed", "base", "meta", "link"];
+const RAW_HTML_DROP_TAG_ONLY: &[&str] = &["embed", "base", "meta", "link", "input"];
+
+/// `id` / `name` values that clobber `document` or `window` built-ins.
+const DOM_CLOBBER_NAMES: &[&str] = &[
+    "location",
+    "cookie",
+    "domain",
+    "document",
+    "forms",
+    "body",
+    "head",
+    "window",
+    "top",
+    "parent",
+    "self",
+    "frames",
+    "opener",
+    "constructor",
+    "prototype",
+    "__proto__",
+    "queryselector",
+    "queryselectorall",
+    "getelementbyid",
+    "getelementsbyname",
+    "getelementsbytagname",
+    "getelementsbyclassname",
+    "createelement",
+    "write",
+    "writeln",
+    "innerhtml",
+    "outerhtml",
+    "textcontent",
+    "children",
+    "firstchild",
+    "lastchild",
+    "contentwindow",
+    "contentdocument",
+    "srcdoc",
+    "attributes",
+    "ownerdocument",
+    "parentnode",
+    "parentelement",
+    "nodetype",
+    "nodename",
+    "tagname",
+    "namespaceuri",
+    "defaultview",
+    "implementation",
+    "documenturi",
+    "referrer",
+    "readystate",
+    "all",
+    "images",
+    "links",
+    "embeds",
+    "plugins",
+    "scripts",
+    "anchors",
+    "applets",
+    "classname",
+    "execcommand",
+    "open",
+    "close",
+    "title",
+    "url",
+];
 
 const RAWTEXT_NON_NESTING_TAGS: &[&str] = &[
     "script",
@@ -380,6 +461,10 @@ pub(crate) fn is_valid_css_property_name(name: &str) -> bool {
 /// comment/tag breakout, unsafe CSS functions (`expression`, `image-set`, `image`, `src`),
 /// and unsafe `url(...)` payloads.
 pub(crate) fn is_safe_css_value(value: &str) -> bool {
+    is_safe_css_value_inner(value, false)
+}
+
+fn is_safe_css_value_inner(value: &str, local_fragments_only: bool) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return false;
@@ -401,14 +486,14 @@ pub(crate) fn is_safe_css_value(value: &str) -> bool {
     {
         return false;
     }
-    if !check_css_urls(&lower, false) {
+    if !check_css_urls(&lower, local_fragments_only) {
         return false;
     }
     true
 }
 
 /// Sanitizes an inline CSS `style` attribute value by keeping only valid, safe declarations.
-pub(crate) fn sanitize_inline_css(raw: &str) -> String {
+fn sanitize_inline_css_inner(raw: &str, local_fragments_only: bool) -> String {
     let mut safe = Vec::new();
     for decl in raw.split(';') {
         let Some((name, val)) = decl.split_once(':') else {
@@ -416,7 +501,8 @@ pub(crate) fn sanitize_inline_css(raw: &str) -> String {
         };
         let prop = name.trim();
         let value = val.trim();
-        if is_valid_css_property_name(prop) && is_safe_css_value(value) {
+        if is_valid_css_property_name(prop) && is_safe_css_value_inner(value, local_fragments_only)
+        {
             safe.push(format!("{prop}: {value}"));
         }
     }
@@ -654,6 +740,7 @@ fn emit_sanitized_attrs(
         if lower_attr.starts_with("on")
             || lower_attr == "srcdoc"
             || lower_attr == "data-draki-id"
+            || (mode == MarkupMode::Html && lower_attr == "formaction")
         {
             continue;
         }
@@ -699,10 +786,18 @@ fn emit_sanitized_attrs(
         }
 
         if lower_attr == "style" {
-            let safe_css = sanitize_inline_css(&decoded);
+            let local_only = mode == MarkupMode::Svg;
+            let safe_css = sanitize_inline_css_inner(&decoded, local_only);
             if !safe_css.is_empty() {
                 push_escaped_attr(out, "style", &safe_css);
             }
+            continue;
+        }
+
+        if mode == MarkupMode::Html
+            && matches!(lower_attr.as_str(), "id" | "name")
+            && is_dom_clobber_value(&decoded)
+        {
             continue;
         }
 
@@ -716,6 +811,28 @@ fn push_escaped_attr(out: &mut String, name: &str, value: &str) {
     out.push_str("=\"");
     out.push_str(&escape_attr(value));
     out.push('"');
+}
+
+fn is_dom_clobber_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if DOM_CLOBBER_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    let handler_like = lower.starts_with("on")
+        && lower.len() > 2
+        && lower
+            .chars()
+            .nth(2)
+            .is_some_and(|c| c.is_ascii_alphabetic());
+    handler_like
+        || lower.contains('<')
+        || lower.contains('>')
+        || lower.contains('"')
+        || lower.contains('\'')
 }
 
 fn is_drop_with_body_tag(lower_tag: &str, mode: MarkupMode) -> bool {
