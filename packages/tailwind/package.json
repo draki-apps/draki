@@ -1,6 +1,6 @@
 {
   "name": "@draki/tailwind",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Compile-time Tailwind CSS v4 utility and data-variant style plugin for Draki",
   "type": "module",
   "license": "MIT",

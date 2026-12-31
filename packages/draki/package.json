@@ -1,6 +1,6 @@
 {
   "name": "draki",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Draki — compile-time TSX-to-Native declarative routing and view framework for Rust UI engines (Iced, GPUI, Web/WASM)",
   "type": "module",
   "license": "MIT",
