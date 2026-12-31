@@ -1500,6 +1500,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "                    })",
     "                })",
     "            }",
+    "            WindowCommand::PreviewFile { .. } => iced::Task::none(),",
     "        }",
     "    }",
     "",

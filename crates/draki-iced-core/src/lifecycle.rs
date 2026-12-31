@@ -364,6 +364,7 @@ fn window_command_for_label_to_task<M: Send + 'static>(
                 iced::Task::none()
             }
         }
+        WindowCommand::PreviewFile { .. } => iced::Task::none(),
     }
 }
 

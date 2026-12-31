@@ -6,8 +6,8 @@ mod config;
 use std::sync::Arc;
 
 use draki_runtime::{
-    BootContext, DESKTOP_TARGETS, DrakiPlugin, EngineKind, NATIVE_GUI_ENGINES,
-    PluginError, TargetPlatform,
+    BootContext, DESKTOP_TARGETS, DrakiPlugin, EngineKind, NATIVE_GUI_ENGINES, PluginError,
+    TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -201,6 +201,26 @@ impl DrakiPlugin for TrayPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_config_icon_as_template_defaults_false_and_roundtrips() {
+        let config = TrayConfig::new("spark");
+        assert!(!config.icon_as_template);
+        let templated = config.clone().with_icon_as_template(true);
+        assert!(templated.icon_as_template);
+        assert!(!config.icon_as_template);
+
+        let json = serde_json::to_string(&templated).expect("serialize tray config");
+        let parsed: TrayConfig = serde_json::from_str(&json).expect("deserialize tray config");
+        assert!(parsed.icon_as_template);
+
+        let legacy =
+            r#"{"id":"spark","tooltip":null,"icon":null,"menu":[],"show_menu_on_left_click":true}"#;
+        let legacy_cfg: TrayConfig = serde_json::from_str(legacy).expect("legacy tray json");
+        assert!(!legacy_cfg.icon_as_template);
+        legacy_cfg.validate().expect("legacy config stays valid");
+    }
+
     use draki_runtime::{AppCommand, AppLifecycle, EngineKind};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};

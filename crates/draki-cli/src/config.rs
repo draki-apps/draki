@@ -205,6 +205,9 @@ pub struct WindowConfig {
     pub transparent_titlebar: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blurred_background: Option<bool>,
+    /// macOS accessory activation (no Dock icon). Ignored by non-GPUI targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessory: Option<bool>,
 }
 
 /// Optional declarative Web engine configuration in `draki.json`.
@@ -713,6 +716,7 @@ fn merge_window_config(
             always_on_top: o.always_on_top.or(b.always_on_top),
             transparent_titlebar: o.transparent_titlebar.or(b.transparent_titlebar),
             blurred_background: o.blurred_background.or(b.blurred_background),
+            accessory: o.accessory.or(b.accessory),
         }),
     }
 }
@@ -1659,5 +1663,35 @@ mod tests {
                 } if actual == field
             ));
         }
+    }
+
+    #[test]
+    fn parses_window_accessory_and_merges_target_override() {
+        let raw = r#"{
+            "engine": "gpui",
+            "window": { "accessory": true, "title": "Spark" },
+            "targets": {
+                "gpui": { "window": { "title": "Spark GPUI" } }
+            }
+        }"#;
+        let cfg = DrakiConfig::parse_str(raw, Path::new("draki.json"))
+            .expect("accessory window config should parse");
+        assert_eq!(
+            cfg.window.as_ref().and_then(|win| win.accessory),
+            Some(true)
+        );
+        let gpui = cfg
+            .resolve_for_engine(Some(Engine::Gpui))
+            .expect("resolve gpui");
+        let win = gpui.window.expect("merged gpui window");
+        assert_eq!(win.title.as_deref(), Some("Spark GPUI"));
+        assert_eq!(win.accessory, Some(true));
+
+        let absent = DrakiConfig::parse_str(
+            r#"{"engine":"gpui","window":{"title":"Spark"}}"#,
+            Path::new("draki.json"),
+        )
+        .expect("window without accessory should parse");
+        assert_eq!(absent.window.expect("window").accessory, None);
     }
 }

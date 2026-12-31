@@ -57,6 +57,7 @@ export const PROP_ALIASES: Record<string, string> = {
   translateX: "translate_x",
   translateY: "translate_y",
   contentFit: "content_fit",
+  filePath: "file_path",
   cellSize: "cell_size",
   totalSize: "total_size",
   initialValue: "initial_value",

@@ -511,6 +511,14 @@ impl TrayBackend for NativeTrayBackend {
             builder = builder.with_icon(icon);
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            #[allow(deprecated)]
+            {
+                builder = builder.with_icon_as_template(config.icon_as_template);
+            }
+        }
+
         if !config.menu.is_empty() {
             let menu = build_muda_menu(&config.menu)?;
             builder = builder.with_menu(Box::new(menu));

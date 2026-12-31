@@ -185,7 +185,19 @@ export function lowerExplicitProp(
       return { kind: "string", value };
     case "src":
       return lowerSrcProp(tag, rawKey, value);
-    case "handle":
+    case "handle": {
+      const binding = extractBinding(value);
+      if (binding?.kind === "state" && binding.path.length > 0) {
+        return stateBindingToIr(binding);
+      }
+      if (binding?.kind === "loop_item") {
+        return { kind: "loop_item", var_name: binding.varName, path: binding.path };
+      }
+      throw new StaticEvalError(
+        `<${tag} ${rawKey}={...}> must bind to a symbolic state field or loop item, got ${describeInvalidValue(value)}.`,
+        { tag, prop: rawKey },
+      );
+    }
     case "items":
     case "data":
     case "state":
@@ -219,7 +231,8 @@ export function lowerExplicitProp(
     case "placeholder":
     case "label":
     case "source":
-    case "highlight_theme": {
+    case "highlight_theme":
+    case "file_path": {
       if (typeof value === "string") return { kind: "string", value };
       const binding = extractBinding(value);
       if (binding?.kind === "state" && binding.path.length > 0) return stateBindingToIr(binding);

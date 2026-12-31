@@ -396,15 +396,22 @@ export function emitTooltip(
 }
 
 export function emitImage(node: IrNode, ctx: EmitViewContext): string {
+  const filePath = node.props.file_path;
   const src = node.props.src;
   const handle = node.props.handle;
   let imgSource: string;
-  if (src?.kind === "image_asset") {
+  if (filePath) {
+    imgSource = `std::path::PathBuf::from(${emitOwnedStringExpr(filePath, ctx)}.clone())`;
+  } else if (src?.kind === "image_asset") {
     imgSource = internImage(src.file_name, ctx);
   } else if (handle?.kind === "state") {
     imgSource = `${emitStatePathExpr(handle.path, ctx, handle.source, handle.index_var, handle.key_expr)}.clone()`;
+  } else if (handle?.kind === "loop_item") {
+    imgSource = `${loopItemExpr(handle.var_name, handle.path)}.clone()`;
   } else {
-    throw new StaticEvalError(`<Image> requires src="..." or handle={state.img}.`);
+    throw new StaticEvalError(
+      `<Image> requires src="...", filePath="...", or handle={state.img}.`,
+    );
   }
 
   let base = `gpui::img(${imgSource})`;

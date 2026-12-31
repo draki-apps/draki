@@ -245,6 +245,10 @@ pub enum WindowCommand {
         label: String,
         location: Location,
     },
+    /// Presents a native file preview (macOS Quick Look). Other platforms no-op.
+    PreviewFile {
+        path: String,
+    },
 }
 
 impl WindowCommand {

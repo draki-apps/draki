@@ -825,6 +825,13 @@ export function emitSingleLocalOp(
         taskExpr: "iced::widget::operation::focus_previous()",
       };
     }
+    case "widget_blur": {
+      cb.markAsync();
+      return {
+        bodyLines: [],
+        taskExpr: "iced::Task::none()",
+      };
+    }
     case "widget_snap_to_end": {
       cb.markAsync();
       return {
@@ -904,6 +911,7 @@ export function preferredActionVariantName(
       case "widget_focus": return sanitizeVariantSeed(`Focus_${only.target_id}`);
       case "widget_focus_next": return "Focus_next";
       case "widget_focus_previous": return "Focus_previous";
+      case "widget_blur": return "Blur";
       case "widget_snap_to_end": return sanitizeVariantSeed(`Snap_end_${only.target_id}`);
       case "plugin_effect": return sanitizeVariantSeed(`Plugin_${only.plugin}_${only.command}`);
     }

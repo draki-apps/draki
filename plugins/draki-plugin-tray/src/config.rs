@@ -64,6 +64,9 @@ pub struct TrayConfig {
     pub icon: Option<TrayIconData>,
     pub menu: Vec<TrayMenuItem>,
     pub show_menu_on_left_click: bool,
+    /// Draw the macOS status item as a template image. Other platforms ignore this.
+    #[serde(default)]
+    pub icon_as_template: bool,
 }
 
 impl TrayConfig {
@@ -74,6 +77,7 @@ impl TrayConfig {
             icon: None,
             menu: Vec::new(),
             show_menu_on_left_click: true,
+            icon_as_template: false,
         }
     }
 
@@ -94,6 +98,12 @@ impl TrayConfig {
 
     pub fn with_show_menu_on_left_click(mut self, show: bool) -> Self {
         self.show_menu_on_left_click = show;
+        self
+    }
+
+    /// Marks the icon as a macOS template image so the menu bar tints it.
+    pub fn with_icon_as_template(mut self, icon_as_template: bool) -> Self {
+        self.icon_as_template = icon_as_template;
         self
     }
 

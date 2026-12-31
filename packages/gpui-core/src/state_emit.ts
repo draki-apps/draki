@@ -347,6 +347,7 @@ function preferredActionVariantName(ops: readonly LocalStateOp[], fallbackIdx: n
       case "widget_focus": return sanitizeVariantSeed(`Focus_${only.target_id}`);
       case "widget_focus_next": return "Focus_next";
       case "widget_focus_previous": return "Focus_previous";
+      case "widget_blur": return "Blur";
       case "widget_snap_to_end": return sanitizeVariantSeed(`Snap_end_${only.target_id}`);
       case "plugin_effect": return sanitizeVariantSeed(`Plugin_${only.plugin}_${only.command}`);
     }
@@ -1310,6 +1311,13 @@ export class AutoMessageCollector {
           effectExpr: "super::GpuiEffect::FocusPrevious",
         };
       }
+      case "widget_blur": {
+        this.hasAsyncOps = true;
+        return {
+          bodyLines: [],
+          effectExpr: "super::GpuiEffect::Blur",
+        };
+      }
       case "widget_snap_to_end": {
         this.hasAsyncOps = true;
         return {
@@ -1997,6 +2005,7 @@ export function emitGpuiEffectRuntime(): string[] {
     "    Focus(String),",
     "    FocusNext,",
     "    FocusPrevious,",
+    "    Blur,",
     "    SnapToEnd(String),",
     "    PluginEffect {",
     "        event: draki_gpui_core::PluginEvent,",
@@ -2016,6 +2025,7 @@ export function emitGpuiEffectRuntime(): string[] {
     "            Self::Focus(id) => GpuiEffect::Focus(id),",
     "            Self::FocusNext => GpuiEffect::FocusNext,",
     "            Self::FocusPrevious => GpuiEffect::FocusPrevious,",
+    "            Self::Blur => GpuiEffect::Blur,",
     "            Self::SnapToEnd(id) => GpuiEffect::SnapToEnd(id),",
     "            Self::PluginEffect { event, on_result } => GpuiEffect::PluginEffect {",
     "                event,",

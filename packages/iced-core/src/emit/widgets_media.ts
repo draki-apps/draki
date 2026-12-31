@@ -22,7 +22,7 @@ import {
   emitDynamicScaleFactorExpr,
   wrapWithPreludeLets,
 } from "./dynamic_style.ts";
-import { emitBoolExpr } from "./messages.ts";
+import { emitAsStrExpr, emitBoolExpr } from "./messages.ts";
 import {
   colorsEqual,
   emitColor,
@@ -30,6 +30,7 @@ import {
   formatFloat,
   readColor,
   readLength,
+  loopItemExpr,
   readNumber,
   readString,
   statePathExpr,
@@ -259,16 +260,21 @@ export function emitMotion(
 }
 
 export function emitImage(node: IrNode, ctx: EmitViewContext): string {
+  const filePath = node.props.file_path;
   const srcProp = node.props.src;
   const handleProp = node.props.handle;
   let handleExpr: string;
-  if (srcProp?.kind === "image_asset") {
+  if (filePath) {
+    handleExpr = `std::path::PathBuf::from((${emitAsStrExpr(filePath, ctx, '""', true)}).to_string())`;
+  } else if (srcProp?.kind === "image_asset") {
     handleExpr = internImage(srcProp.file_name, ctx);
   } else if (handleProp?.kind === "state") {
     handleExpr = `${statePathExpr(handleProp.path, ctx, handleProp.source)}.clone()`;
+  } else if (handleProp?.kind === "loop_item") {
+    handleExpr = `${loopItemExpr(handleProp.var_name, handleProp.path)}.clone()`;
   } else {
     throw new StaticEvalError(
-      `<Image> requires either a static "src" image path/localImage() or a "handle" state binding.`,
+      `<Image> requires either a static "src" image path/localImage(), filePath, or a "handle" state/loop binding.`,
     );
   }
 

@@ -142,6 +142,8 @@ export interface DrakiWindowConfig {
   alwaysOnTop?: boolean;
   transparentTitlebar?: boolean;
   blurredBackground?: boolean;
+  /** macOS accessory activation (no Dock icon). Ignored by non-GPUI targets. */
+  accessory?: boolean;
 }
 
 export interface DrakiMdxConfig {

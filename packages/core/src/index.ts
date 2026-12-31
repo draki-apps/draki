@@ -351,6 +351,7 @@ export {
   batch,
   clipboard,
   dialog,
+  blur,
   focus,
   focusNext,
   focusPrevious,

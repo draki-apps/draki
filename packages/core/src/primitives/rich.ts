@@ -37,6 +37,7 @@ export type ContentFit = "contain" | "cover" | "fill" | "none" | "scale-down";
 
 const IMAGE_ALLOWED_PROPS = [
   "src",
+  "file_path",
   "handle",
   "width",
   "height",
@@ -49,7 +50,9 @@ export interface ImageProps
   extends BaseStyleSugarProps<AllowedStyleIrProps<typeof IMAGE_ALLOWED_PROPS>> {
   /** Compile-time local image path or `localImage(...)` reference embedded via `include_bytes!`. */
   src?: string | ImageRef;
-  /** Runtime target image handle bound from Rust state. */
+  /** Runtime filesystem path loaded by the target (`gpui::img(PathBuf)`, Iced path handle, or a web URL/path string). */
+  filePath?: StrInput;
+  /** Runtime target image handle bound from Rust state or a loop item. */
   handle?: unknown;
   contentFit?: ContentFit;
   scale?: number;

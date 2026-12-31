@@ -564,6 +564,7 @@ function preferredActionVariantName(ops: readonly LocalStateOp[], fallbackIdx: n
       case "widget_focus": return sanitizeVariantSeed(`Focus_${only.target_id}`);
       case "widget_focus_next": return "Focus_next";
       case "widget_focus_previous": return "Focus_previous";
+      case "widget_blur": return "Blur";
       case "widget_snap_to_end": return sanitizeVariantSeed(`Snap_end_${only.target_id}`);
       case "plugin_effect": return sanitizeVariantSeed(`Plugin_${only.plugin}_${only.command}`);
     }
@@ -1593,6 +1594,13 @@ export class AutoMessageCollector {
         return {
           bodyLines: [],
           effectExpr: "draki_web_core::WebEffect::FocusPrevious",
+        };
+      }
+      case "widget_blur": {
+        this.hasAsyncOps = true;
+        return {
+          bodyLines: [],
+          effectExpr: "draki_web_core::WebEffect::None",
         };
       }
       case "widget_snap_to_end": {

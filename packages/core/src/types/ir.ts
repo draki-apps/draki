@@ -333,6 +333,7 @@ export type LocalStateOp =
   | { op: "widget_focus"; target_id: string }
   | { op: "widget_focus_next" }
   | { op: "widget_focus_previous" }
+  | { op: "widget_blur" }
   | { op: "widget_snap_to_end"; target_id: string }
   | {
       op: "plugin_effect";

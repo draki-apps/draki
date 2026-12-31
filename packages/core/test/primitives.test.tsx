@@ -13,6 +13,7 @@ import {
   Column,
   ComboBox,
   Container,
+  For,
   Grid,
   Image,
   Input,
@@ -26,6 +27,7 @@ import {
   QrCode,
   Row,
   Show,
+  ScrollArea,
   Stack,
   StaticEvalError,
   Svg,
@@ -2025,5 +2027,70 @@ pub struct State { pub mode: Model }
       () => generateContractTs(modelEnum),
       (err: unknown) => err instanceof StaticEvalError && /collides with the generated Model interface/.test(err.message),
     );
+  });
+});
+
+describe("Image disk paths and ScrollArea padding", () => {
+  test("lowers filePath, loop_item handle, and ScrollArea padding/spacing", () => {
+    const ir = runWithEvalContext({}, () => {
+      const [iconPath] = useUiState("/tmp/icon.png", "iconPath");
+      const [paths] = useUiState(["/tmp/a.png"], "paths");
+      return validateAndLowerNode(
+        <Column>
+          <Image filePath="/tmp/icon.png" />
+          <Image filePath={iconPath} />
+          <For each={paths}>
+            {(path) => (
+              <Row>
+                <Image filePath={path} />
+                <Image handle={path} />
+              </Row>
+            )}
+          </For>
+          <ScrollArea id="results" padding={10} spacing={4}>
+            <Text>Hi</Text>
+          </ScrollArea>
+        </Column>,
+      );
+    });
+
+    assert.equal(ir.tag, "Column");
+    const nodes = ir.children.map((child) => {
+      assert.equal(child.kind, "node");
+      return child.node;
+    });
+    assert.deepEqual(
+      nodes.map((node) => node.tag),
+      ["Image", "Image", "For", "ScrollArea"],
+    );
+    assert.deepEqual(nodes[0]!.props.file_path, { kind: "string", value: "/tmp/icon.png" });
+    assert.deepEqual(nodes[1]!.props.file_path, { kind: "state", path: ["icon_path"], source: "ui" });
+    const row = nodes[2]!.children[0];
+    assert.equal(row?.kind, "node");
+    if (row?.kind === "node") {
+      const images = row.node.children.map((child) => {
+        assert.equal(child.kind, "node");
+        return child.node;
+      });
+      assert.deepEqual(images[0]!.props.file_path, {
+        kind: "loop_item",
+        var_name: "item",
+        path: [],
+      });
+      assert.deepEqual(images[1]!.props.handle, {
+        kind: "loop_item",
+        var_name: "item",
+        path: [],
+      });
+    }
+    assert.deepEqual(nodes[3]!.props.padding, {
+      kind: "padding",
+      top: 10,
+      right: 10,
+      bottom: 10,
+      left: 10,
+    });
+    assert.deepEqual(nodes[3]!.props.spacing, { kind: "number", value: 4 });
+    assert.deepEqual(nodes[3]!.props.id, { kind: "string", value: "results" });
   });
 });

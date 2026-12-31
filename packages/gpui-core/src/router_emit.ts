@@ -96,6 +96,77 @@ function irHasLocalActions(node: IrNode, shortcuts?: readonly IrShortcutDecl[]):
   return false;
 }
 
+function opsIncludeWidgetBlur(ops: readonly { op: string }[]): boolean {
+  return ops.some((op) => op.op === "widget_blur");
+}
+
+function irValueHasWidgetBlur(val: IrValue): boolean {
+  if (val.kind === "local_action") return opsIncludeWidgetBlur(val.ops);
+  if (val.kind === "combined_action") {
+    return val.actions.some(
+      (action) => action.kind === "local_action" && opsIncludeWidgetBlur(action.ops),
+    );
+  }
+  if (val.kind === "node") return irNodeHasWidgetBlur(val.node);
+  if (val.kind === "table_spec") {
+    return val.columns.some(
+      (col) =>
+        (col.header_node ? irNodeHasWidgetBlur(col.header_node) : false) ||
+        (col.cell ? irNodeHasWidgetBlur(col.cell) : false) ||
+        (col.static_cells ? col.static_cells.some((cell) => irNodeHasWidgetBlur(cell)) : false),
+    );
+  }
+  if (val.kind === "pane_grid_spec") {
+    return val.panes.some((pane) => irNodeHasWidgetBlur(pane.body));
+  }
+  return false;
+}
+
+function shortcutActionHasWidgetBlur(action: IrShortcutDecl["action"]): boolean {
+  if (action.kind === "local_action") return opsIncludeWidgetBlur(action.ops);
+  if (action.kind === "combined_action") {
+    return action.actions.some(
+      (inner) => inner.kind === "local_action" && opsIncludeWidgetBlur(inner.ops),
+    );
+  }
+  return false;
+}
+
+function irNodeHasWidgetBlur(node: IrNode): boolean {
+  for (const val of Object.values(node.props)) {
+    if (irValueHasWidgetBlur(val)) return true;
+  }
+  for (const child of node.children) {
+    if (child.kind === "node" && irNodeHasWidgetBlur(child.node)) return true;
+  }
+  return false;
+}
+
+function documentHasWidgetBlur(doc: IrDocument): boolean {
+  if (doc.shortcuts?.some((shortcut) => shortcutActionHasWidgetBlur(shortcut.action))) {
+    return true;
+  }
+  return irNodeHasWidgetBlur(doc.root);
+}
+
+function appTreeHasWidgetBlur(tree: AppIrTree): boolean {
+  const boundaries = [
+    ...(tree.notFoundEntries ?? []),
+    ...(tree.loadingEntries ?? []),
+    ...(tree.errorEntries ?? []),
+  ];
+  return (
+    tree.layouts.some((layout) => documentHasWidgetBlur(layout.ir)) ||
+    tree.pages.some((page) => documentHasWidgetBlur(page.ir)) ||
+    tree.parallelSlots.some(
+      (slot) =>
+        slot.pages.some((page) => documentHasWidgetBlur(page.ir)) ||
+        (slot.fallback ? documentHasWidgetBlur(slot.fallback.ir) : false),
+    ) ||
+    boundaries.some((entry) => documentHasWidgetBlur(entry.ir))
+  );
+}
+
 function emitSegmentMatchCondition(segments: RouteSegment[]): {
   cond: string;
   extracts: string[];
@@ -1295,6 +1366,7 @@ export function generateGpuiAppRs(
   const alwaysOnTop = win?.alwaysOnTop ?? false;
   const transparentTitlebar = win?.transparentTitlebar ?? config.transparentTitlebar ?? true;
   const blurredBackground = win?.blurredBackground ?? config.blurredBackground ?? true;
+  const accessory = win?.accessory ?? false;
   const devtools = config.devtools ?? false;
 
   let devtoolsManifest: DevToolsManifest | undefined;
@@ -1321,6 +1393,8 @@ export function generateGpuiAppRs(
     notFoundEntries.some((b) => (b.ir.shortcuts?.length ?? 0) > 0) ||
     loadingEntries.some((b) => (b.ir.shortcuts?.length ?? 0) > 0) ||
     errorEntries.some((b) => (b.ir.shortcuts?.length ?? 0) > 0);
+  const hasBlurFocus = appTreeHasWidgetBlur(tree);
+  const hasShortcutFocus = hasAnyShortcuts || hasBlurFocus;
 
   const col: Collector = {
     outDir,
@@ -3263,6 +3337,7 @@ export function generateGpuiAppRs(
           "        draki_gpui_core::WindowConfig::from_host_config(&self.window, fallback_title)",
           "            .app_id(app_id)",
           `            .default_theme(${initThemeMode})`,
+          `            .accessory(${accessory})`,
           ...(fontIncludeLines.length > 0
             ? ["            .embedded_fonts(vec![", ...fontIncludeLines, "            ])"]
             : []),
@@ -3338,6 +3413,7 @@ export function generateGpuiAppRs(
           `        draki_gpui_core::WindowConfig::from_host_config(&self.window, ${JSON.stringify(staticInitialTitle)})`,
           "            .app_id(app_id)",
           `            .default_theme(${initThemeMode})`,
+          `            .accessory(${accessory})`,
           ...(fontIncludeLines.length > 0
             ? ["            .embedded_fonts(vec![", ...fontIncludeLines, "            ])"]
             : []),
@@ -3400,7 +3476,9 @@ export function generateGpuiAppRs(
           "    _shortcut_focus_sub: gpui::Subscription,",
           "    _shortcut_focus_out_sub: gpui::Subscription,",
         ]
-      : []),
+      : hasBlurFocus
+        ? ["    shortcut_focus: gpui::FocusHandle,"]
+        : []),
     ...(devtools
       ? [
           "    devtools: Option<draki_gpui_core::devtools::GpuiDevTools>,",
@@ -3560,7 +3638,12 @@ export function generateGpuiAppRs(
           "            this.shortcut_consumed_keydown = false;",
           "        });",
         ]
-      : []),
+      : hasBlurFocus
+        ? [
+            "        let shortcut_focus = cx.focus_handle().tab_stop(false);",
+            "        window.focus(&shortcut_focus, cx);",
+          ]
+        : []),
     "        let mut app = Self {",
     "            state,",
     "            inputs: draki_gpui_core::InputHost::new(),",
@@ -3580,7 +3663,9 @@ export function generateGpuiAppRs(
           "            _shortcut_focus_sub,",
           "            _shortcut_focus_out_sub,",
         ]
-      : []),
+      : hasBlurFocus
+        ? ["            shortcut_focus,"]
+        : []),
     ...(devtools ? ["            devtools,", "            devtools_hub,"] : []),
     "        };",
     ...(devtools ? ["        app.sync_devtools();"] : []),
@@ -3727,6 +3812,11 @@ export function generateGpuiAppRs(
     "                };",
     "                if let Some(next_msg) = result_msg {",
     "                    self.dispatch(next_msg, window, cx);",
+    "                } else if !__draki_is_plugin_result_kind(&reply.kind)",
+    "                    && !__draki_is_plugin_error_kind(&reply.kind)",
+    "                    && draki_gpui_core::dispatch_plugin_event_hooks(&reply.plugin, &reply.kind, &reply.payload)",
+    "                {",
+    "                    cx.notify();",
     "                }",
     "            }",
     "            other => self.dispatch(AppMessage::HostCommand(other), window, cx),",
@@ -3853,6 +3943,19 @@ export function generateGpuiAppRs(
     "                    draki_gpui_core::InputHost::focus_previous(win, cx);",
     "                }",
     "            }",
+    ...(hasShortcutFocus
+      ? [
+          "            GpuiEffect::Blur => {",
+          "                if let Some(win) = window {",
+          "                    win.focus(&self.shortcut_focus, cx);",
+          "                }",
+          "            }",
+        ]
+      : [
+          "            GpuiEffect::Blur => {",
+          "                let _ = window;",
+          "            }",
+        ]),
     "            GpuiEffect::SnapToEnd(id) => {",
     "                self.inputs.snap_to_end(&id);",
     "                cx.notify();",
@@ -3923,7 +4026,7 @@ export function generateGpuiAppRs(
     "            }",
     "        };",
     "        let _ = self.inputs.end_frame();",
-    ...(hasAnyShortcuts && devtools
+    ...((hasAnyShortcuts || hasBlurFocus) && devtools
       ? [
           "        let root_el = gpui::div().size_full().track_focus(&self.shortcut_focus).child(root_el).into_any_element();",
         ]
@@ -3971,15 +4074,31 @@ export function generateGpuiAppRs(
           "            .child(root_el)",
           "            .into_any_element()",
         ]
-      : devtools
-        ? [
-            "        draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
-            "            root_el.into_any_element(),",
-            "            std::sync::Arc::clone(&self.devtools_hub),",
-            "            &self.window_label,",
-            "        ).into_any_element()",
-          ]
-        : ["        root_el"]),
+      : hasBlurFocus
+        ? devtools
+          ? [
+              "        draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
+              "            root_el.into_any_element(),",
+              "            std::sync::Arc::clone(&self.devtools_hub),",
+              "            &self.window_label,",
+              "        ).into_any_element()",
+            ]
+          : [
+              "        gpui::div()",
+              "            .size_full()",
+              "            .track_focus(&self.shortcut_focus)",
+              "            .child(root_el)",
+              "            .into_any_element()",
+            ]
+        : devtools
+          ? [
+              "        draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
+              "            root_el.into_any_element(),",
+              "            std::sync::Arc::clone(&self.devtools_hub),",
+              "            &self.window_label,",
+              "        ).into_any_element()",
+            ]
+          : ["        root_el"]),
     "    }",
     "}",
     "",

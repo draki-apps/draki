@@ -9,6 +9,7 @@ import {
   Divider,
   For,
   Grid,
+  Image,
   Input,
   Link,
   Lottie,
@@ -34,6 +35,7 @@ import {
   TextEditor,
   Tooltip,
   batch,
+  blur,
   clipboard,
   createContractAction,
   createContractModelProxy,
@@ -1551,6 +1553,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(code, /always_on_top: true/);
     assert.match(code, /transparent_titlebar: true/);
     assert.match(code, /blurred_background: false/);
+    assert.match(code, /\.accessory\(false\)/);
     assert.match(code, /pub fn run\(\)\s*\{\s*Self::builder\(\)\.run\(\);\s*\}/);
     const bwcBody = sliceRustSection(code, "pub fn build_window_config(&self)", "pub fn run(self)");
     assert.ok(!bwcBody.includes("AppState::"));
@@ -6715,5 +6718,88 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(code, /let __draki_c\d+ = draki_ops::str_to_lower/);
     assert.doesNotMatch(code, /let __draki_c\d+ = draki_ops::str_to_upper/);
     assert.match(code, /if state\.show_detail[\s\S]*draki_ops::str_to_upper/);
+  });
+
+  test("emits Image filePath, ScrollArea padding and gap, accessory startup, and blur()", () => {
+    const pageEval = runWithEvalContext({}, (ctx) => {
+      const [iconPath] = useUiState("", "iconPath");
+      const [paths] = useUiState(["/tmp/a.png"], "paths");
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          children: [
+            jsx(Image, { filePath: "/Applications/Notes.app/Contents/Resources/AppIcon.icns" }),
+            jsx(Image, { filePath: iconPath }),
+            jsx(For, {
+              each: paths,
+              children: (path) =>
+                jsxs(Row, {
+                  children: [jsx(Image, { filePath: path }), jsx(Image, { handle: path })],
+                }),
+            }),
+            jsx(ScrollArea, {
+              id: "results",
+              class: "px-2.5 py-2 gap-1",
+              children: jsx(Text, { children: iconPath }),
+            }),
+            jsx(Button, { onClick: blur(), children: "Blur" }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-launcher/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-launcher/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-launcher/src/generated",
+      { window: { accessory: true, title: "Spark" } },
+    );
+
+    assertValidRustSyntax(code);
+    assert.ok(
+      code.includes(
+        'gpui::img(std::path::PathBuf::from("/Applications/Notes.app/Contents/Resources/AppIcon.icns".clone()))',
+      ),
+    );
+    assert.ok(
+      code.includes(
+        "std::path::PathBuf::from(AsRef::<str>::as_ref(&state.icon_path).to_string().clone())",
+      ),
+    );
+    assert.ok(
+      code.includes("std::path::PathBuf::from(AsRef::<str>::as_ref(&item).to_string().clone())"),
+    );
+    assert.ok(code.includes("gpui::img(item.clone())"));
+    assert.ok(code.includes(".py(gpui::px(8.0_f32)).px(gpui::px(10.0_f32))"));
+    assert.ok(code.includes(".gap(gpui::px(4.0_f32))"));
+    assert.ok(code.includes('inputs.ensure_scroll_handle("page_home_results", Some("results"))'));
+    assert.ok(code.includes("super::GpuiEffect::Blur"));
+    assert.ok(code.includes("win.focus(&self.shortcut_focus, cx);"));
+    assert.ok(code.includes("shortcut_focus: gpui::FocusHandle,"));
+    assert.ok(code.includes(".track_focus(&self.shortcut_focus)"));
+    assert.ok(!code.includes("intercept_keystrokes"));
+    assert.match(code, /\.accessory\(true\)/);
   });
 });

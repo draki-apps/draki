@@ -227,6 +227,17 @@ impl AppHandle {
         })
     }
 
+    /// Asks the window identified by `window_id` to preview a local file.
+    ///
+    /// GPUI on macOS presents Quick Look. Other engines and platforms accept the command and no-op.
+    pub fn preview_file(
+        &self,
+        window_id: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Result<(), PluginError> {
+        self.window_for(window_id, WindowCommand::PreviewFile { path: path.into() })
+    }
+
     /// Emits a structured plugin event into the UI loop.
     pub fn emit_plugin_event(
         &self,
@@ -1039,6 +1050,18 @@ mod tests {
             AppCommand::Window(WindowCommand::NavigateWindow {
                 label: "inspector".to_string(),
                 location: Location::parse("/about"),
+            })
+        );
+        handle
+            .preview_file("inspector", "/tmp/note.png")
+            .expect("preview_file enqueues");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Target {
+                label: "inspector".to_string(),
+                command: Box::new(WindowCommand::PreviewFile {
+                    path: "/tmp/note.png".to_string(),
+                }),
             })
         );
 

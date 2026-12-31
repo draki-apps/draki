@@ -16,6 +16,48 @@ use gpui_component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_component::tooltip::Tooltip;
 
+type ScrollHandleObserver = fn(&str, ScrollHandle);
+
+thread_local! {
+    static SCROLL_HANDLES_BY_RAW_ID: RefCell<HashMap<String, ScrollHandle>> =
+        RefCell::new(HashMap::new());
+    static SCROLL_HANDLE_OBSERVER: RefCell<Option<ScrollHandleObserver>> = const { RefCell::new(None) };
+}
+
+/// Returns the [`ScrollHandle`] most recently created for a raw element id.
+pub fn scroll_handle_by_id(id: &str) -> Option<ScrollHandle> {
+    SCROLL_HANDLES_BY_RAW_ID.with(|map| map.borrow().get(id).cloned())
+}
+
+/// Observes raw scroll ids as [`InputHost::ensure_scroll_handle`] publishes them.
+///
+/// The callback runs after the registry lock is released, so it may look the handle
+/// up again and replay a pending scroll without patching generated render code.
+pub fn set_scroll_handle_observer(observer: ScrollHandleObserver) {
+    SCROLL_HANDLE_OBSERVER.with(|slot| {
+        *slot.borrow_mut() = Some(observer);
+    });
+}
+
+fn remember_scroll_handle(raw_id: Option<&str>, handle: &ScrollHandle) {
+    let Some(id) = raw_id.filter(|id| !id.is_empty()) else {
+        return;
+    };
+    SCROLL_HANDLES_BY_RAW_ID.with(|map| {
+        map.borrow_mut().insert(id.to_string(), handle.clone());
+    });
+    let observer = SCROLL_HANDLE_OBSERVER.with(|slot| *slot.borrow());
+    if let Some(observer) = observer {
+        observer(id, handle.clone());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_scroll_handle_registry_for_test() {
+    SCROLL_HANDLES_BY_RAW_ID.with(|map| map.borrow_mut().clear());
+    SCROLL_HANDLE_OBSERVER.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// Callback invoked when a single-line or multi-line input value changes.
 pub type InputChangeCallback<A> = Box<dyn Fn(&mut A, String, &mut Window, &mut Context<A>)>;
 
@@ -898,7 +940,7 @@ impl InputHost {
         let normalized_raw_id = raw_id.filter(|id| !id.is_empty() && *id != key);
         let active_frame = self.store.frame_seq;
 
-        if let Some(entry) = self.store.scroll_handles.get_mut(key) {
+        let handle = if let Some(entry) = self.store.scroll_handles.get_mut(key) {
             entry.last_seen_frame = active_frame;
             let prev_alias = if entry.raw_id.as_deref() != normalized_raw_id {
                 std::mem::replace(&mut entry.raw_id, normalized_raw_id.map(str::to_string))
@@ -914,21 +956,23 @@ impl InputHost {
             if let Some(alias) = normalized_raw_id {
                 self.store.register_scroll_alias(alias, key);
             }
-            return handle;
-        }
-
-        if let Some(alias) = normalized_raw_id {
-            self.store.register_scroll_alias(alias, key);
-        }
-        let handle = ScrollHandle::new();
-        self.store.scroll_handles.insert(
-            key.to_string(),
-            ScrollRecord {
-                handle: handle.clone(),
-                last_seen_frame: active_frame,
-                raw_id: normalized_raw_id.map(str::to_string),
-            },
-        );
+            handle
+        } else {
+            if let Some(alias) = normalized_raw_id {
+                self.store.register_scroll_alias(alias, key);
+            }
+            let handle = ScrollHandle::new();
+            self.store.scroll_handles.insert(
+                key.to_string(),
+                ScrollRecord {
+                    handle: handle.clone(),
+                    last_seen_frame: active_frame,
+                    raw_id: normalized_raw_id.map(str::to_string),
+                },
+            );
+            handle
+        };
+        remember_scroll_handle(raw_id, &handle);
         handle
     }
 
@@ -1306,9 +1350,7 @@ impl InputHost {
             move |app, _select, event: &SelectEvent<SearchableVec<String>>, window, cx| {
                 let SelectEvent::Confirm(confirmed) = event;
                 {
-                    synced_cb
-                        .borrow_mut()
-                        .record_user_change(confirmed.clone());
+                    synced_cb.borrow_mut().record_user_change(confirmed.clone());
                 }
                 let value = confirmed.clone().unwrap_or_default();
                 let cb = callbacks_cb.read_with(|cbs| cbs.on_select.clone());
@@ -1336,7 +1378,11 @@ impl InputHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static SCROLL_OBSERVER_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
 
     struct DropCounter(Rc<Cell<usize>>);
 
@@ -1346,7 +1392,8 @@ mod tests {
         }
     }
 
-    type DummyStore = KeyedInputStore<DropCounter, DropCounter, DropCounter, DropCounter, DropCounter, ()>;
+    type DummyStore =
+        KeyedInputStore<DropCounter, DropCounter, DropCounter, DropCounter, DropCounter, ()>;
 
     fn insert_dummy_input(
         store: &mut DummyStore,
@@ -1825,9 +1872,15 @@ mod tests {
         assert!(!store.selects.contains_key("page_home_theme"));
         assert!(store.scroll_handles.contains_key("page_home_feed"));
         assert!(!store.scroll_handles.contains_key("page_home_sidebar"));
-        assert_eq!(store.focus_aliases.get("country").map(String::as_str), Some("page_home_country"));
+        assert_eq!(
+            store.focus_aliases.get("country").map(String::as_str),
+            Some("page_home_country")
+        );
         assert!(!store.focus_aliases.contains_key("theme"));
-        assert_eq!(store.scroll_aliases.get("feed").map(String::as_str), Some("page_home_feed"));
+        assert_eq!(
+            store.scroll_aliases.get("feed").map(String::as_str),
+            Some("page_home_feed")
+        );
         assert!(!store.scroll_aliases.contains_key("sidebar"));
     }
 
@@ -1954,7 +2007,11 @@ mod tests {
             };
 
         let check_focused = |store: &ProbeStore| {
-            store.has_focused_entry(|p| p.focused.get(), |p| p.focused.get(), |p| p.focused.get())
+            store.has_focused_entry(
+                |p| p.focused.get(),
+                |p| p.focused.get(),
+                |p| p.focused.get(),
+            )
         };
 
         // Frame 0: entries belong to active frame_seq == 0.
@@ -2062,9 +2119,8 @@ mod tests {
             );
         };
 
-        let check_focused = |store: &BoolStore| {
-            store.has_focused_entry(|f| f.get(), |f| f.get(), |_| false)
-        };
+        let check_focused =
+            |store: &BoolStore| store.has_focused_entry(|f| f.get(), |f| f.get(), |_| false);
 
         // Frame 1: mount both inputs, omit end_frame() (e.g. interrupted render pass).
         store.begin_frame();
@@ -2212,7 +2268,9 @@ mod tests {
                 div()
                     .id("root-box")
                     .track_scroll(&scroll_handle)
-                    .tooltip(element_tooltip(move |_w, _cx| div().child(tip_label.clone())))
+                    .tooltip(element_tooltip(move |_w, _cx| {
+                        div().child(tip_label.clone())
+                    }))
                     .child(gpui_component::input::Input::new(&input_state))
                     .child(Slider::new(&slider_state))
                     .child(Select::new(&select_state))
@@ -2282,6 +2340,93 @@ mod tests {
             view.update(app, |this, cx| {
                 assert!(this.host.focus_by_id("lang", window, cx));
                 assert!(this.host.has_focused_input(window, cx));
+            });
+        });
+    }
+
+    fn record_scroll_id(id: &str, _handle: gpui::ScrollHandle) {
+        SCROLL_OBSERVER_LOG.with(|log| log.borrow_mut().push(id.to_string()));
+    }
+
+    #[test]
+    fn scroll_handle_by_id_tracks_raw_ids_and_notifies_observer() {
+        reset_scroll_handle_registry_for_test();
+        SCROLL_OBSERVER_LOG.with(|log| log.borrow_mut().clear());
+        set_scroll_handle_observer(record_scroll_id);
+
+        let mut host = InputHost::new();
+        host.begin_frame();
+        let feed = host.ensure_scroll_handle("page_chat_feed", Some("feed"));
+        let same_key = host.ensure_scroll_handle("page_same", Some("page_same"));
+        let _ = host.ensure_scroll_handle("page_hidden", None);
+        let _ = host.ensure_scroll_handle("page_blank", Some(""));
+        assert_eq!(host.end_frame(), 0);
+
+        let looked_up = scroll_handle_by_id("feed").expect("feed handle");
+        assert_eq!(looked_up.offset(), feed.offset());
+        assert_eq!(
+            scroll_handle_by_id("page_same")
+                .expect("key-sized raw id")
+                .offset(),
+            same_key.offset()
+        );
+        assert!(scroll_handle_by_id("page_hidden").is_none());
+        assert!(scroll_handle_by_id("missing").is_none());
+        assert_eq!(
+            SCROLL_OBSERVER_LOG.with(|log| log.borrow().clone()),
+            vec!["feed".to_string(), "page_same".to_string()]
+        );
+
+        reset_scroll_handle_registry_for_test();
+        assert!(scroll_handle_by_id("feed").is_none());
+    }
+
+    #[test]
+    fn blur_focuses_shortcut_handle_and_clears_focused_input() {
+        use gpui::{InteractiveElement as _, ParentElement as _, Render, TestAppContext, div};
+
+        struct TestApp {
+            host: InputHost,
+            shortcut_focus: gpui::FocusHandle,
+        }
+
+        impl Render for TestApp {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.host.begin_frame();
+                let input_state = self.host.ensure_input(
+                    "page_vim_query",
+                    "",
+                    "Query",
+                    false,
+                    window,
+                    cx,
+                    None,
+                    None,
+                );
+                self.host.register_focus_alias("query", "page_vim_query");
+                self.host.end_frame();
+                div()
+                    .id("shortcut-root")
+                    .track_focus(&self.shortcut_focus)
+                    .child(gpui_component::input::Input::new(&input_state))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let (view, visual_cx) = cx.add_window_view(|_window, cx| TestApp {
+            host: InputHost::new(),
+            shortcut_focus: cx.focus_handle().tab_stop(false),
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|window, app| {
+            view.update(app, |this, cx| {
+                assert!(this.host.focus_by_id("query", window, cx));
+                assert!(this.host.has_focused_input(window, cx));
+                window.focus(&this.shortcut_focus, cx);
+                assert!(this.shortcut_focus.is_focused(window));
+                assert!(!this.host.has_focused_input(window, cx));
             });
         });
     }

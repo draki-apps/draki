@@ -238,6 +238,11 @@ export function focusPrevious(): LocalActionBinding {
   return makeAction([{ op: "widget_focus_previous" }]);
 }
 
+/** Moves focus off the active input and back to the window shortcut handle. */
+export function blur(): LocalActionBinding {
+  return makeAction([{ op: "widget_blur" }]);
+}
+
 export function snapToEnd(targetId: string): LocalActionBinding {
   if (typeof targetId !== "string" || targetId.trim().length === 0) {
     throw new StaticEvalError(`snapToEnd(id) requires a non-empty static widget id string.`);

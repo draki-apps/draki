@@ -19,9 +19,9 @@ pub mod theme;
 pub mod widgets;
 
 pub use boot::{
-    WindowConfig, WindowOpenContext, apply_window_command, build_window_options, run_app,
-    run_app_with_command_handler, run_app_with_lifecycle, run_app_with_shared_lifecycle,
-    run_multi_window_app,
+    WindowConfig, WindowOpenContext, apply_window_command, build_window_options,
+    dispatch_plugin_event_hooks, register_plugin_event_hook, run_app, run_app_with_command_handler,
+    run_app_with_lifecycle, run_app_with_shared_lifecycle, run_multi_window_app,
 };
 pub use color::{draki_lerp_color, image_from_bytes, rgb_u8, rgba_f32, rgba_u32};
 #[cfg(feature = "devtools")]
@@ -50,7 +50,8 @@ pub use theme::{
 };
 pub use widgets::{
     InputChangeCallback, InputHost, InputSubmitCallback, SelectConfirmCallback,
-    SliderChangeCallback, TextBuffer, element_tooltip,
+    SliderChangeCallback, TextBuffer, element_tooltip, scroll_handle_by_id,
+    set_scroll_handle_observer,
 };
 
 #[cfg(test)]

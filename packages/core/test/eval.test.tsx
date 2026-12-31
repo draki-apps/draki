@@ -38,6 +38,7 @@ import {
   createContractModelProxy,
   createStateProxy,
   definePrimitive,
+  blur,
   dialog,
   focus,
   focusNext,
@@ -854,7 +855,7 @@ describe("@draki/core partial evaluation & guards", () => {
         const params = useParams<{ section: string }>();
         useWindowTitle("Settings · ", params.section);
         const node = validateAndLowerNode(
-          <ActionBtn onClick={batch(focus("input-1"), focusNext(), focusPrevious(), snapToEnd("log"))}>
+          <ActionBtn onClick={batch(focus("input-1"), focusNext(), focusPrevious(), blur(), snapToEnd("log"))}>
             Ops
           </ActionBtn>,
         );
@@ -872,6 +873,7 @@ describe("@draki/core partial evaluation & guards", () => {
         { op: "widget_focus", target_id: "input-1" },
         { op: "widget_focus_next" },
         { op: "widget_focus_previous" },
+        { op: "widget_blur" },
         { op: "widget_snap_to_end", target_id: "log" },
       ]);
     }

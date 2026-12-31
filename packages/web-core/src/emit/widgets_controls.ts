@@ -531,12 +531,15 @@ function assertSafeStaticImageSrc(rawSrc: string): string {
 }
 
 export function emitImage(node: IrNode, ctx: EmitViewContext): string {
+  const filePath = node.props.file_path;
   const src = node.props.src;
   const handle = node.props.handle;
   let srcExpr: string;
   let altExpr = `""`;
 
-  if (src?.kind === "image_asset") {
+  if (filePath) {
+    srcExpr = emitOwnedStringExpr(filePath, ctx);
+  } else if (src?.kind === "image_asset") {
     const mime = resolveSafeImageMime(src.file_name);
     const asset = resolveRegisteredImage(src.file_name);
     if (asset) {
@@ -550,10 +553,12 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   } else if (src?.kind === "string") {
     const safeSrc = assertSafeStaticImageSrc(src.value);
     srcExpr = escapeRustString(safeSrc);
-  } else if (handle?.kind === "state") {
+  } else if (handle?.kind === "state" || handle?.kind === "loop_item") {
     srcExpr = emitOwnedStringExpr(handle, ctx);
   } else {
-    throw new StaticEvalError(`<Image> requires src="..." or handle={state.img}.`);
+    throw new StaticEvalError(
+      `<Image> requires src="...", filePath="...", or handle={state.img}.`,
+    );
   }
 
   let base = `draki_web_core::image(${srcExpr}, ${altExpr})`;

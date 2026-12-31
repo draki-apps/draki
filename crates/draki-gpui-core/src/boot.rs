@@ -24,6 +24,48 @@ use crate::theme::{
     sync_system_theme, theme_preference_from_message,
 };
 
+gpui::actions!(draki_quick_look, [DrakiQuickLookClose]);
+
+type PluginEventHook = fn(&str, &str, &str) -> bool;
+
+static PLUGIN_EVENT_HOOKS: Mutex<Vec<PluginEventHook>> = Mutex::new(Vec::new());
+
+/// Registers a callback for host plugin events that are not results or errors.
+///
+/// Returning `true` asks the generated view to redraw. Apps can use this to
+/// refresh UI from plugin events without patching generated command handlers.
+pub fn register_plugin_event_hook(hook: PluginEventHook) {
+    PLUGIN_EVENT_HOOKS
+        .lock()
+        .expect("plugin event hook mutex poisoned")
+        .push(hook);
+}
+
+/// Invokes every hook registered with [`register_plugin_event_hook`].
+///
+/// Returns `true` when any hook requests a redraw.
+pub fn dispatch_plugin_event_hooks(plugin: &str, kind: &str, payload: &str) -> bool {
+    let hooks = PLUGIN_EVENT_HOOKS
+        .lock()
+        .expect("plugin event hook mutex poisoned")
+        .clone();
+    let mut refresh = false;
+    for hook in hooks {
+        if hook(plugin, kind, payload) {
+            refresh = true;
+        }
+    }
+    refresh
+}
+
+#[cfg(test)]
+pub(crate) fn reset_plugin_event_hooks_for_test() {
+    PLUGIN_EVENT_HOOKS
+        .lock()
+        .expect("plugin event hook mutex poisoned")
+        .clear();
+}
+
 /// Declarative window and theme configuration passed to [`run_app`], [`run_app_with_lifecycle`],
 /// and [`run_multi_window_app`].
 #[derive(Debug, Clone)]
@@ -41,6 +83,9 @@ pub struct WindowConfig {
     pub blurred_background: bool,
     pub traffic_light_position: Option<(f32, f32)>,
     pub default_theme: ThemeMode,
+    /// When `true` on macOS, the process starts as [`gpui::ActivationPolicy::Accessory`]
+    /// (no Dock icon) without switching the platform into a headless renderer.
+    pub accessory: bool,
     pub embedded_fonts: Vec<Cow<'static, [u8]>>,
 }
 
@@ -60,6 +105,7 @@ impl Default for WindowConfig {
             blurred_background: true,
             traffic_light_position: Some((14.0, 14.0)),
             default_theme: ThemeMode::Dark,
+            accessory: false,
             embedded_fonts: Vec::new(),
         }
     }
@@ -95,6 +141,7 @@ impl WindowConfig {
             blurred_background: host.blurred_background,
             traffic_light_position,
             default_theme: ThemeMode::Dark,
+            accessory: false,
             embedded_fonts: Vec::new(),
         }
     }
@@ -160,6 +207,15 @@ impl WindowConfig {
         self
     }
 
+    /// On macOS, starts the app as an accessory (no Dock icon) when `enabled`.
+    ///
+    /// This only sets the initial activation policy. Windows still open and render.
+    /// Other platforms ignore the flag.
+    pub fn accessory(mut self, enabled: bool) -> Self {
+        self.accessory = enabled;
+        self
+    }
+
     /// Enables or disables the macOS/Windows unified transparent titlebar.
     pub fn transparent_titlebar(mut self, enabled: bool) -> Self {
         self.transparent_titlebar = enabled;
@@ -184,15 +240,43 @@ impl WindowConfig {
 /// On WebAssembly (`wasm32`), installs panic/logging hooks via `gpui_platform::web_init()` and
 /// boots the single-threaded browser platform so apps work on static hosts (including GitHub
 /// Pages) without requiring `SharedArrayBuffer` / COOP+COEP headers.
-fn create_gpui_application() -> gpui::Application {
+/// macOS accessory startup uses [`gpui::WindowingRequest::Headless`], which sets
+/// [`gpui::ActivationPolicy::Accessory`] before `run` without `state.headless = true`.
+fn startup_windowing_request(accessory: bool) -> Option<gpui::WindowingRequest> {
+    #[cfg(all(target_os = "macos", not(target_family = "wasm")))]
+    {
+        if accessory {
+            return Some(gpui::WindowingRequest::Headless);
+        }
+        None
+    }
+    #[cfg(not(all(target_os = "macos", not(target_family = "wasm"))))]
+    {
+        let _ = accessory;
+        None
+    }
+}
+
+/// Builds the platform-appropriate GPUI [`gpui::Application`].
+///
+/// On WebAssembly (`wasm32`), installs panic/logging hooks via `gpui_platform::web_init()` and
+/// boots the single-threaded browser platform so apps work on static hosts (including GitHub
+/// Pages) without requiring `SharedArrayBuffer` / COOP+COEP headers.
+fn create_gpui_application(accessory: bool) -> gpui::Application {
+    let request = startup_windowing_request(accessory);
     #[cfg(target_family = "wasm")]
     {
+        let _ = request;
         gpui_platform::web_init();
         gpui_platform::single_threaded_web()
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        gpui_platform::application()
+        let app = gpui_platform::application();
+        match request {
+            Some(request) => app.with_windowing(request),
+            None => app,
+        }
     }
 }
 
@@ -284,6 +368,7 @@ trait WindowCommandTarget {
     fn hide_window(&mut self);
     fn activate_app_and_window(&mut self);
     fn close(&mut self);
+    fn preview_file(&mut self, path: &str);
 }
 
 impl WindowCommandTarget for (&mut Window, &mut App) {
@@ -325,6 +410,10 @@ impl WindowCommandTarget for (&mut Window, &mut App) {
     fn close(&mut self) {
         self.0.remove_window();
     }
+
+    fn preview_file(&mut self, path: &str) {
+        preview_target_file(self.0, path);
+    }
 }
 
 fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowCommandTarget) {
@@ -341,6 +430,7 @@ fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowComma
         WindowCommand::SetVisible(false) => target.hide_window(),
         WindowCommand::SetVisible(true) | WindowCommand::Focus => target.activate_app_and_window(),
         WindowCommand::Close => target.close(),
+        WindowCommand::PreviewFile { path } => target.preview_file(&path),
         WindowCommand::SetPosition { .. }
         | WindowCommand::SetAlwaysOnTop(_)
         | WindowCommand::SetDecorations(_)
@@ -355,6 +445,18 @@ fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowComma
 pub fn apply_window_command(command: WindowCommand, window: &mut Window, cx: &mut App) {
     let mut target = (window, cx);
     apply_window_command_to(command, &mut target);
+}
+
+/// Presents a native file preview. macOS uses Quick Look; other platforms no-op.
+fn preview_target_file(window: &Window, path: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        window.preview_file(std::path::Path::new(path), &DrakiQuickLookClose);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, path, DrakiQuickLookClose);
+    }
 }
 
 /// Hides `window` alone. Platforms without a single-window hide API no-op instead of hiding the app.
@@ -691,7 +793,7 @@ where
     V: Render + 'static,
     F: FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 {
-    create_gpui_application().run(move |cx: &mut App| {
+    create_gpui_application(config.accessory).run(move |cx: &mut App| {
         gpui_component::init(cx);
         crate::inspector::init(cx);
 
@@ -773,7 +875,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
     F: FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
     H: FnMut(&mut V, AppCommand, &mut Window, &mut Context<V>) + 'static,
 {
-    create_gpui_application().run(move |cx: &mut App| {
+    create_gpui_application(config.accessory).run(move |cx: &mut App| {
         gpui_component::init(cx);
         crate::inspector::init(cx);
 
@@ -1279,7 +1381,7 @@ pub fn run_multi_window_app<V, F, H>(
 {
     let build_view = Arc::new(build_view);
 
-    create_gpui_application().run(move |cx: &mut App| {
+    create_gpui_application(primary_config.accessory).run(move |cx: &mut App| {
         gpui_component::init(cx);
         crate::inspector::init(cx);
 
@@ -1409,6 +1511,12 @@ pub fn run_multi_window_app<V, F, H>(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static PLUGIN_HOOK_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
     use super::*;
     use draki_runtime::{EngineKind, Location, PluginEvent, SystemEventListener, TargetPlatform};
     use std::task::{Context as TaskContext, Wake};
@@ -1678,6 +1786,10 @@ mod tests {
         fn close(&mut self) {
             self.ops.push("close".to_string());
         }
+
+        fn preview_file(&mut self, path: &str) {
+            self.ops.push(format!("preview:{path}"));
+        }
     }
 
     #[derive(Default)]
@@ -1725,6 +1837,10 @@ mod tests {
         fn close(&mut self) {
             self.ops.push("close".to_string());
         }
+
+        fn preview_file(&mut self, path: &str) {
+            self.ops.push(format!("preview:{path}"));
+        }
     }
 
     #[test]
@@ -1760,6 +1876,12 @@ mod tests {
         apply_window_command_to(WindowCommand::SetMinimized(false), &mut target);
         apply_window_command_to(WindowCommand::SetVisible(false), &mut target);
         apply_window_command_to(WindowCommand::Focus, &mut target);
+        apply_window_command_to(
+            WindowCommand::PreviewFile {
+                path: "/tmp/note.png".to_string(),
+            },
+            &mut target,
+        );
         apply_window_command_to(WindowCommand::Close, &mut target);
         assert_eq!(
             target.ops,
@@ -1772,6 +1894,7 @@ mod tests {
                 "activate",
                 "hide_window",
                 "focus",
+                "preview:/tmp/note.png",
                 "close",
             ]
         );
@@ -2090,5 +2213,57 @@ mod tests {
         assert_eq!(slots.note_closed(8).as_deref(), Some("main"));
         assert!(!slots.insert("main".into(), 8, "revived"));
         assert_eq!(slots.len(), 0);
+    }
+
+    #[test]
+    fn accessory_config_requests_headless_windowing_only_on_macos() {
+        let enabled = WindowConfig::new("Spark").accessory(true);
+        assert!(enabled.accessory);
+        let disabled = WindowConfig::new("Spark");
+        assert!(!disabled.accessory);
+        assert!(!WindowConfig::default().accessory);
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                super::startup_windowing_request(true),
+                Some(gpui::WindowingRequest::Headless)
+            ));
+            assert!(super::startup_windowing_request(false).is_none());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(super::startup_windowing_request(true).is_none());
+            assert!(super::startup_windowing_request(false).is_none());
+        }
+    }
+
+    fn record_plugin_hook(plugin: &str, kind: &str, payload: &str) -> bool {
+        PLUGIN_HOOK_LOG.with(|log| {
+            log.borrow_mut().push(format!("{plugin}:{kind}:{payload}"));
+        });
+        kind == "refresh"
+    }
+
+    #[test]
+    fn plugin_event_hooks_dispatch_every_hook_and_report_refresh() {
+        super::reset_plugin_event_hooks_for_test();
+        PLUGIN_HOOK_LOG.with(|log| log.borrow_mut().clear());
+        register_plugin_event_hook(record_plugin_hook);
+        register_plugin_event_hook(record_plugin_hook);
+        assert!(!dispatch_plugin_event_hooks("summon", "ready", "{}"));
+        assert!(dispatch_plugin_event_hooks("summon", "refresh", "1"));
+        let seen = PLUGIN_HOOK_LOG.with(|log| log.borrow().clone());
+        assert_eq!(
+            seen,
+            vec![
+                "summon:ready:{}".to_string(),
+                "summon:ready:{}".to_string(),
+                "summon:refresh:1".to_string(),
+                "summon:refresh:1".to_string(),
+            ]
+        );
+        super::reset_plugin_event_hooks_for_test();
+        PLUGIN_HOOK_LOG.with(|log| log.borrow_mut().clear());
     }
 }

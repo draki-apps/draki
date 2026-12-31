@@ -130,6 +130,8 @@ const SCROLL_AREA_ALLOWED_PROPS = [
   "on_scroll",
   "width",
   "height",
+  "padding",
+  "spacing",
   "bg",
   "border_color",
   "border_width",
@@ -210,6 +212,7 @@ export interface ScrollAreaProps
 export const ScrollArea = definePrimitive<ScrollAreaProps>({
   tag: "ScrollArea",
   allowedProps: new Set(SCROLL_AREA_ALLOWED_PROPS),
+  semanticProps: new Set(["padding", "spacing"]),
 });
 
 export interface SpacerProps
