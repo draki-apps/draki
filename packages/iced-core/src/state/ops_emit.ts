@@ -1,4 +1,7 @@
 import {
+  emitI18nJsonValueExpr,
+  emitPluginPayloadExpr as emitSharedPluginPayload,
+  sanitizeVariantSeed,
   StaticEvalError,
   toSnakeCase,
   type EffectArgExpr,
@@ -19,7 +22,7 @@ import {
   resolveStructFieldPath,
 } from "../emit/primitives.ts";
 
-export { escapeRustString, formatFloat };
+export { escapeRustString, formatFloat, sanitizeVariantSeed };
 
 export function isStaticStructFieldExpr(
   expr: IrExpr,
@@ -120,10 +123,6 @@ export function emitStaticStructFieldExpr(
   }
 }
 
-export function sanitizeVariantSeed(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9]+/g, "_");
-}
-
 function emitEffectArgForFormat(arg: EffectArgExpr, cb: OpEmitCallbacks): string {
   const raw = cb.emitEffectArgAsString(arg);
   if (raw.endsWith(".to_string()")) {
@@ -152,43 +151,6 @@ function emitEffectArgAsStrRef(arg: EffectArgExpr, cb: OpEmitCallbacks): string 
   return `&${raw}`;
 }
 
-type I18nArgHint = "str" | "int" | "num" | "float" | "bool";
-
-function parseI18nTypedKey(rawKey: string): { name: string; hint?: I18nArgHint } {
-  const colonIdx = rawKey.lastIndexOf(":");
-  if (colonIdx > 0) {
-    const suffix = rawKey.slice(colonIdx + 1);
-    if (
-      suffix === "str" ||
-      suffix === "int" ||
-      suffix === "num" ||
-      suffix === "float" ||
-      suffix === "bool"
-    ) {
-      return { name: rawKey.slice(0, colonIdx), hint: suffix };
-    }
-  }
-  return { name: rawKey };
-}
-
-function escapeRustFormatBraces(raw: string): string {
-  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
-}
-
-function emitJsonNumberLiteralExpr(value: number): string {
-  if (!Number.isFinite(value)) {
-    return `super::__draki_json_string(${escapeRustString(String(value))})`;
-  }
-  if (Number.isSafeInteger(value)) {
-    if (value >= -2_147_483_648 && value <= 2_147_483_647) {
-      return Object.is(value, -0) ? "0" : String(value);
-    }
-    return `${value}_i64`;
-  }
-  const s = String(value);
-  return `${s.includes(".") || s.includes("e") || s.includes("E") ? s : `${s}.0`}_f64`;
-}
-
 function emitStateScalarAccess(
   field: string,
   decl: LocalStateDecl,
@@ -215,227 +177,35 @@ function emitStateScalarAccess(
   }
 }
 
-function emitI18nJsonValueExpr(
-  arg: EffectArgExpr,
-  hint: I18nArgHint | undefined,
-  cb: OpEmitCallbacks,
-): { expr: string; nativeTypeMatchesHint: boolean } {
-  if (hint === "str") {
-    return {
-      expr: `super::__draki_json_string(${emitEffectArgAsStrRef(arg, cb)})`,
-      nativeTypeMatchesHint: true,
-    };
-  }
-  if (hint === "bool") {
-    if (arg.kind === "boolean") {
-      return { expr: String(arg.value), nativeTypeMatchesHint: true };
-    }
-    if (arg.kind === "state") {
-      const field = assertIdent(arg.field, "state field");
-      const decl = cb.getDecl(field);
-      if (decl.kind === "bool") {
-        return {
-          expr: emitStateScalarAccess(field, decl, arg.index_var, arg.key_expr, cb),
-          nativeTypeMatchesHint: true,
-        };
-      }
-    }
-    return {
-      expr: `super::__draki_json_string(${emitEffectArgAsStrRef(arg, cb)})`,
-      nativeTypeMatchesHint: false,
-    };
-  }
-  if (hint === "num" || hint === "int" || hint === "float") {
-    if (arg.kind === "number") {
-      return { expr: emitJsonNumberLiteralExpr(arg.value), nativeTypeMatchesHint: true };
-    }
-    if (arg.kind === "state") {
-      const field = assertIdent(arg.field, "state field");
-      const decl = cb.getDecl(field);
-      if (decl.kind === "int") {
-        return {
-          expr: emitStateScalarAccess(field, decl, arg.index_var, arg.key_expr, cb),
-          nativeTypeMatchesHint: true,
-        };
-      }
-      if (decl.kind === "float") {
-        const acc = emitStateScalarAccess(field, decl, arg.index_var, arg.key_expr, cb);
-        return {
-          expr: `if ${acc}.is_finite() { ${acc}.to_string() } else { super::__draki_json_string(&${acc}.to_string()) }`,
-          nativeTypeMatchesHint: true,
-        };
-      }
-    }
-    return {
-      expr: `super::__draki_json_string(${emitEffectArgAsStrRef(arg, cb)})`,
-      nativeTypeMatchesHint: false,
-    };
-  }
-  if (arg.kind === "boolean") {
-    return { expr: String(arg.value), nativeTypeMatchesHint: true };
-  }
-  if (arg.kind === "number") {
-    return { expr: emitJsonNumberLiteralExpr(arg.value), nativeTypeMatchesHint: true };
-  }
-  if (arg.kind === "state") {
-    const field = assertIdent(arg.field, "state field");
-    const decl = cb.getDecl(field);
-    if (decl.kind === "bool" || decl.kind === "int") {
-      return {
-        expr: emitStateScalarAccess(field, decl, arg.index_var, arg.key_expr, cb),
-        nativeTypeMatchesHint: true,
-      };
-    }
-    if (decl.kind === "float") {
-      const acc = emitStateScalarAccess(field, decl, arg.index_var, arg.key_expr, cb);
-      return {
-        expr: `if ${acc}.is_finite() { ${acc}.to_string() } else { super::__draki_json_string(&${acc}.to_string()) }`,
-        nativeTypeMatchesHint: true,
-      };
-    }
-  }
-  return {
-    expr: `super::__draki_json_string(${emitEffectArgAsStrRef(arg, cb)})`,
-    nativeTypeMatchesHint: true,
-  };
-}
-
-function emitI18nPayloadExpr(
-  op: Extract<LocalStateOp, { op: "plugin_effect" }>,
-  cb: OpEmitCallbacks,
-): string | null {
-  if (op.command === "set_locale" && op.args.length >= 1) {
-    return `format!("{{\\"locale\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}))`;
-  }
-  if (op.command === "clear_overrides") {
-    if (op.args.length === 0) return '"{}".to_string()';
-    return `format!("{{\\"locale\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}))`;
-  }
-  if (op.command === "load_json" && op.args.length >= 2) {
-    return `format!("{{\\"locale\\":{},\\"json\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}))`;
-  }
-  if (op.command === "load_file" && op.args.length >= 2) {
-    return `format!("{{\\"locale\\":{},\\"path\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}))`;
-  }
-  if (op.command === "set_override" && op.args.length >= 3) {
-    return `format!("{{\\"locale\\":{},\\"key\\":{},\\"template\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[2]!, cb)}))`;
-  }
-  if (op.command === "remove_override" && op.args.length >= 2) {
-    return `format!("{{\\"locale\\":{},\\"key\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}))`;
-  }
-  if (op.command === "resolve" && op.args.length >= 1 && (op.args.length - 1) % 2 === 0) {
-    const keyExpr = `super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)})`;
-    if (op.args.length === 1) {
-      return `format!("{{\\"key\\":{}}}", ${keyExpr})`;
-    }
-    const pairs: Array<{
-      keyArg: EffectArgExpr;
-      valArg: EffectArgExpr;
-      parsedKey?: { name: string; hint?: I18nArgHint };
-      val: { expr: string; nativeTypeMatchesHint: boolean };
-    }> = [];
-    const seenKeys = new Set<string>();
-    let useObject = true;
-    for (let i = 1; i < op.args.length; i += 2) {
-      const keyArg = op.args[i]!;
-      const valArg = op.args[i + 1]!;
-      if (keyArg.kind === "string") {
-        const parsedKey = parseI18nTypedKey(keyArg.value);
-        const hasAmbiguousStrippedSuffix =
-          parsedKey.hint !== undefined && parseI18nTypedKey(parsedKey.name).hint !== undefined;
-        const val = emitI18nJsonValueExpr(valArg, parsedKey.hint, cb);
-        if (
-          hasAmbiguousStrippedSuffix ||
-          !val.nativeTypeMatchesHint ||
-          seenKeys.has(parsedKey.name)
-        ) {
-          useObject = false;
-        }
-        seenKeys.add(parsedKey.name);
-        pairs.push({ keyArg, valArg, parsedKey, val });
-      } else {
-        useObject = false;
-        const val = emitI18nJsonValueExpr(valArg, undefined, cb);
-        pairs.push({ keyArg, valArg, val });
-      }
-    }
-
-    const fmtArgs: string[] = [keyExpr];
-    if (useObject) {
-      const entries: string[] = [];
-      for (const pair of pairs) {
-        entries.push(`${escapeRustFormatBraces(JSON.stringify(pair.parsedKey!.name))}:{}`);
-        fmtArgs.push(pair.val.expr);
-      }
-      const fmt = `{{"key":{},"args":{{${entries.join(",")}}}}}`;
-      return `format!(${escapeRustString(fmt)}, ${fmtArgs.join(", ")})`;
-    }
-
-    const entries: string[] = [];
-    for (const pair of pairs) {
-      entries.push("[{},{}]");
-      fmtArgs.push(`super::__draki_json_string(${emitEffectArgAsStrRef(pair.keyArg, cb)})`);
-      fmtArgs.push(pair.val.expr);
-    }
-    const fmt = `{{"key":{},"args":[${entries.join(",")}]}}`;
-    return `format!(${escapeRustString(fmt)}, ${fmtArgs.join(", ")})`;
-  }
-  return null;
-}
-
 function emitPluginPayloadExpr(
   op: Extract<LocalStateOp, { op: "plugin_effect" }>,
   cb: OpEmitCallbacks,
 ): string {
-  if (op.plugin === "i18n") {
-    const i18nExpr = emitI18nPayloadExpr(op, cb);
-    if (i18nExpr !== null) return i18nExpr;
-  }
-  if (op.plugin === "notification" && op.command === "send") {
-    if (op.args.length === 0) return '"{}".to_string()';
-    if (op.args.length === 1) {
-      return `format!("{{\\"title\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}))`;
-    }
-    return `format!("{{\\"title\\":{},\\"body\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}))`;
-  }
-  if (op.plugin === "dialog" && op.args.length === 0) {
-    return '"{}".to_string()';
-  }
-  if (op.plugin === "multi-window") {
-    if (op.command === "open" && op.args.length >= 9) {
-      return `format!("{{\\"label\\":{},\\"route\\":{},\\"title\\":{},\\"width\\":{},\\"height\\":{},\\"decorations\\":{},\\"resizable\\":{},\\"alwaysOnTop\\":{},\\"focusIfExists\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[2]!, cb)}), ${cb.emitEffectArgExpr(op.args[3]!)}, ${cb.emitEffectArgExpr(op.args[4]!)}, ${cb.emitEffectArgExpr(op.args[5]!)}, ${cb.emitEffectArgExpr(op.args[6]!)}, ${cb.emitEffectArgExpr(op.args[7]!)}, ${cb.emitEffectArgExpr(op.args[8]!)})`;
-    }
-    if ((op.command === "close" || op.command === "focus") && op.args.length >= 1) {
-      return `format!("{{\\"label\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}))`;
-    }
-    if (op.command === "navigate" && op.args.length >= 2) {
-      return `format!("{{\\"label\\":{},\\"route\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}))`;
-    }
-    if (op.command === "set_title" && op.args.length >= 2) {
-      return `format!("{{\\"label\\":{},\\"title\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}))`;
-    }
-    if (op.command === "set_size" && op.args.length >= 3) {
-      return `format!("{{\\"label\\":{},\\"width\\":{},\\"height\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), ${cb.emitEffectArgExpr(op.args[1]!)}, ${cb.emitEffectArgExpr(op.args[2]!)})`;
-    }
-    if (op.command === "set_position" && op.args.length >= 3) {
-      return `format!("{{\\"label\\":{},\\"x\\":{},\\"y\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), ${cb.emitEffectArgExpr(op.args[1]!)}, ${cb.emitEffectArgExpr(op.args[2]!)})`;
-    }
-    if (op.command === "set_visible" && op.args.length >= 2) {
-      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), ${cb.emitEffectArgExpr(op.args[1]!)})`;
-    }
-    if (op.command === "set_always_on_top" && op.args.length >= 2) {
-      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), ${cb.emitEffectArgExpr(op.args[1]!)})`;
-    }
-    if (op.command === "broadcast" && op.args.length >= 3) {
-      return `format!("{{\\"from\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[2]!, cb)}))`;
-    }
-    if (op.command === "send_message" && op.args.length >= 4) {
-      return `format!("{{\\"from\\":{},\\"to\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[2]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[3]!, cb)}))`;
-    }
-  }
-  if (op.args.length === 0) return "String::new()";
-  if (op.args.length === 1) return cb.emitEffectArgAsString(op.args[0]!);
-  return `format!(${escapeRustString(op.args.map(() => "{}").join("\n"))}, ${op.args.map((a) => emitEffectArgForFormat(a, cb)).join(", ")})`;
+  const strRef = (arg: EffectArgExpr) => emitEffectArgAsStrRef(arg, cb);
+  const readNumeric = (
+    arg: Extract<EffectArgExpr, { kind: "state" }>,
+    kind: "bool" | "int" | "float",
+  ): string | undefined => {
+    const field = assertIdent(arg.field, "state field");
+    const decl = cb.getDecl(field);
+    if (decl.kind !== kind) return undefined;
+    const acc = emitStateScalarAccess(field, decl, arg.index_var, arg.key_expr, cb);
+    if (kind !== "float") return acc;
+    return `if ${acc}.is_finite() { ${acc}.to_string() } else { super::__draki_json_string(&${acc}.to_string()) }`;
+  };
+  return emitSharedPluginPayload(op, {
+    strRef,
+    valueExpr: (arg) => cb.emitEffectArgExpr(arg),
+    asString: (arg) => cb.emitEffectArgAsString(arg),
+    formatArg: (arg) => emitEffectArgForFormat(arg, cb),
+    jsonValue: (arg, hint) =>
+      emitI18nJsonValueExpr(arg, hint, {
+        strRef,
+        readBoolState: (stateArg) => readNumeric(stateArg, "bool"),
+        readIntState: (stateArg) => readNumeric(stateArg, "int"),
+        readFloatState: (stateArg) => readNumeric(stateArg, "float"),
+      }),
+  });
 }
 
 export interface OpEmitCallbacks {

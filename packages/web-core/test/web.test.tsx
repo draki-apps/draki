@@ -1633,11 +1633,11 @@ describe("@draki/web-core Web primitives, styles, plugins, and codegen", () => {
     const escaped = escapeRustString(tricky);
     assert.ok(!escaped.includes("\\b"), `must not emit \\b: ${escaped}`);
     assert.ok(!escaped.includes("\\f"), `must not emit \\f: ${escaped}`);
-    assert.ok(escaped.includes("\\u{0008}"), `expected \\u{0008} in ${escaped}`);
-    assert.ok(escaped.includes("\\u{000c}"), `expected \\u{000c} in ${escaped}`);
-    assert.ok(escaped.includes("\\u{001b}"), `expected \\u{001b} in ${escaped}`);
-    assert.ok(escaped.includes("\\u{0001}"), `expected \\u{0001} in ${escaped}`);
-    assert.ok(escaped.includes("\\u{007f}"), `expected \\u{007f} in ${escaped}`);
+    assert.ok(escaped.includes("\\u{08}"), `expected \\u{08} in ${escaped}`);
+    assert.ok(escaped.includes("\\u{0c}"), `expected \\u{0c} in ${escaped}`);
+    assert.ok(escaped.includes("\\u{1b}"), `expected \\u{1b} in ${escaped}`);
+    assert.ok(escaped.includes("\\u{01}"), `expected \\u{01} in ${escaped}`);
+    assert.ok(escaped.includes("\\u{7f}"), `expected \\u{7f} in ${escaped}`);
     assert.ok(escaped.includes("\\u{202e}"), `expected \\u{202e} in ${escaped}`);
     assert.ok(escaped.includes("\\u{fffd}"), `expected \\u{fffd} for lone surrogate in ${escaped}`);
     assertValidRustSyntax(`fn _s() -> &'static str { ${escaped} }`);

@@ -593,6 +593,126 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
     );
   });
 
+  test("nested <For> scopes useUiState for both keyed and index-only loops", () => {
+    const fmt = (value: Record<string, unknown>) => ({
+      kind: "op_call" as const,
+      op: "str_fmt",
+      args: [
+        { kind: "literal_string" as const, value: "" },
+        value,
+        { kind: "literal_string" as const, value: "" },
+      ],
+    });
+    const concat = (left: Record<string, unknown>, right: Record<string, unknown>) => ({
+      kind: "op_call" as const,
+      op: "str_concat",
+      args: [
+        {
+          kind: "op_call" as const,
+          op: "str_concat",
+          args: [left, { kind: "literal_string" as const, value: "\u001f" }],
+        },
+        right,
+      ],
+    });
+    const indexPart = (varName: string) => fmt({ kind: "loop_index", var_name: varName });
+
+    const { decls: unkeyedDecls, ir: unkeyedIr } = runWithEvalContext({}, ({ localStates }) => {
+      const [rows] = useUiState(["a", "b"] as const, "rows");
+      const root = validateAndLowerNode(
+        <For each={rows}>
+          {() => {
+            const [outerOpen] = useUiState(false, "outerOpen");
+            return (
+              <Column data-outer={outerOpen}>
+                <For each={rows}>
+                  {(row) => {
+                    const [innerOpen, setInnerOpen] = useUiState(false, "innerOpen");
+                    return (
+                      <Button data-inner={innerOpen} onClick={setInnerOpen.toggle}>
+                        {row}
+                      </Button>
+                    );
+                  }}
+                </For>
+              </Column>
+            );
+          }}
+        </For>,
+      );
+      return { decls: localStates.decls, ir: root };
+    });
+
+    const unkeyedKey = concat(indexPart("index"), indexPart("index_1"));
+    assert.deepEqual(unkeyedDecls.find((d) => d.id === "outer_open"), {
+      id: "outer_open",
+      kind: "bool",
+      initial: false,
+      scoped_by_index: true,
+    });
+    assert.deepEqual(unkeyedDecls.find((d) => d.id === "inner_open"), {
+      id: "inner_open",
+      kind: "bool",
+      initial: false,
+      scoped_by_key: true,
+    });
+    const unkeyedBtn = findNodes(unkeyedIr, (n) => n.tag === "Button")[0]!;
+    assert.deepEqual(unkeyedBtn.props.on_press, {
+      kind: "local_action",
+      ops: [{ op: "toggle", field: "inner_open", key_expr: unkeyedKey }],
+    });
+    assert.deepEqual(unkeyedBtn.attrs?.["data-inner"], {
+      kind: "state",
+      path: ["inner_open"],
+      source: "ui",
+      key_expr: unkeyedKey,
+    });
+
+    const { decls: keyedDecls, ir: keyedIr } = runWithEvalContext({}, ({ localStates }) => {
+      const groups = createStateProxy<{
+        groups: Array<{ id: string; tags: Array<{ uid: number; label: string }> }>;
+      }>();
+      const root = validateAndLowerNode(
+        <For each={groups.groups} key={(group) => group.id}>
+          {(group) => (
+            <For each={group.tags} key={(tag) => tag.uid}>
+              {(tag) => {
+                const [open, setOpen] = useUiState(false, "open");
+                return (
+                  <Button data-open={open} onClick={setOpen.toggle}>
+                    {tag.label}
+                  </Button>
+                );
+              }}
+            </For>
+          )}
+        </For>,
+      );
+      return { decls: localStates.decls, ir: root };
+    });
+    const keyedKey = concat(
+      fmt({ kind: "loop_item", var_name: "item", path: ["id"] }),
+      fmt({ kind: "loop_item", var_name: "item_1", path: ["uid"] }),
+    );
+    assert.deepEqual(keyedDecls.find((d) => d.id === "open"), {
+      id: "open",
+      kind: "bool",
+      initial: false,
+      scoped_by_key: true,
+    });
+    const keyedBtn = findNodes(keyedIr, (n) => n.tag === "Button")[0]!;
+    assert.deepEqual(keyedBtn.props.on_press, {
+      kind: "local_action",
+      ops: [{ op: "toggle", field: "open", key_expr: keyedKey }],
+    });
+    assert.deepEqual(keyedBtn.attrs?.["data-open"], {
+      kind: "state",
+      path: ["open"],
+      source: "ui",
+      key_expr: keyedKey,
+    });
+  });
+
   test("pure-TSX struct useUiState creates LocalStateDecl, typed StructStateProxy, StructSetter ops, and validates errors", () => {
     const { ir, decls } = runWithEvalContext({}, ({ localStates }) => {
       const [otherName] = useUiState("Grace", "otherName");

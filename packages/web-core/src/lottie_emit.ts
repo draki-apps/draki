@@ -1,18 +1,13 @@
 import {
-  StaticEvalError,
+  emitLottieAssetConst,
   resolveRegisteredLottie,
+  StaticEvalError,
   type BakedLottieAsset,
-  type IrLottieShape,
   type IrNode,
 } from "@draki/core";
 import { allocWidgetIdExpr, type EmitViewContext } from "./emit/context.ts";
 import { emitBoolExpr } from "./emit/messages.ts";
-import {
-  formatFloat,
-  readBool,
-  readNumber,
-  readString,
-} from "./emit/primitives.ts";
+import { formatFloat, readBool, readNumber, readString } from "./emit/primitives.ts";
 import { applyWebStyles } from "./style_emit.ts";
 
 function emitWebRgbaTuple(rgba: [number, number, number, number]): string {
@@ -22,25 +17,15 @@ function emitWebRgbaTuple(rgba: [number, number, number, number]): string {
   return `draki_web_core::WebColor::rgba(${r}, ${g}, ${b}, ${formatFloat(rgba[3])})`;
 }
 
-function emitShapeLiteral(s: IrLottieShape): string {
-  const fillExpr = s.fill ? `Some(${emitWebRgbaTuple(s.fill)})` : "None";
-  const strokeExpr = s.stroke ? `Some(${emitWebRgbaTuple(s.stroke)})` : "None";
-  const sw = formatFloat(s.stroke_width ?? 1);
-  const lc = s.line_cap ?? 0;
-  const lj = s.line_join ?? 0;
-  return `draki_web_core::WebLottieShape { op_start: ${s.op_start}, op_len: ${s.op_len}, pt_start: ${s.pt_start}, fill: ${fillExpr}, stroke: ${strokeExpr}, stroke_width: ${sw}, line_cap: ${lc}, line_join: ${lj} }`;
-}
-
 function emitAssetConst(constName: string, asset: BakedLottieAsset): string {
-  const ops = asset.ops.join(", ");
-  const pts = asset.pts.map((n) => formatFloat(n)).join(", ");
-  const shapes = asset.shapes.map(emitShapeLiteral).join(", ");
-  const frames = asset.frames.map(([st, ln]) => `(${st}, ${ln})`).join(", ");
-  const timeline = asset.timeline.join(", ");
-  return [
-    "#[allow(clippy::approx_constant)]",
-    `const ${constName}: draki_web_core::WebLottieSpec = draki_web_core::WebLottieSpec { width: ${formatFloat(asset.width)}, height: ${formatFloat(asset.height)}, fps: ${formatFloat(asset.fps)}, ops: &[${ops}], pts: &[${pts}], shapes: &[${shapes}], frames: &[${frames}], timeline: &[${timeline}] };`,
-  ].join("\n");
+  return emitLottieAssetConst(
+    constName,
+    asset,
+    "draki_web_core::WebLottieSpec",
+    "draki_web_core::WebLottieShape",
+    emitWebRgbaTuple,
+    true,
+  );
 }
 
 export function internLottie(assetId: string, ctx: EmitViewContext): string {
@@ -76,11 +61,8 @@ export function emitLottie(node: IrNode, ctx: EmitViewContext): string {
   const specRef = internLottie(src.asset_id, ctx);
   const looping = readBool(node.props, "loop", "Lottie") ?? true;
   const speed = readNumber(node.props, "speed", "Lottie") ?? 1.0;
-  const playingExpr = node.props.playing
-    ? emitBoolExpr(node.props.playing, ctx, "playing")
-    : "true";
-  const explicitId =
-    node.props.id?.kind === "string" ? readString(node.props, "id", "Lottie") : undefined;
+  const playingExpr = node.props.playing ? emitBoolExpr(node.props.playing, ctx, "playing") : "true";
+  const explicitId = node.props.id?.kind === "string" ? readString(node.props, "id", "Lottie") : undefined;
   const keyExpr = allocWidgetIdExpr("lottie", explicitId, ctx);
 
   let base = `draki_web_core::lottie(draki_web_core::WebLottieProgram::new(${keyExpr}, ${specRef}).speed(${formatFloat(speed)}).looping(${looping}).playing(${playingExpr}))`;

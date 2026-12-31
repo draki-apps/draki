@@ -1,4 +1,8 @@
 import {
+  assertIdent,
+  escapeRustString,
+  formatFloat,
+  formatIntOrFloat,
   StaticEvalError,
   toSnakeCase,
   type IrExpr,
@@ -10,6 +14,7 @@ import {
   type LocalStructInitialValue,
   type PrimitiveTag,
 } from "@draki/core";
+export { assertIdent, escapeRustString, formatFloat, formatIntOrFloat };
 import type { EmitViewContext, LoopVarInfo } from "./context.ts";
 
 export interface RgbaColor {
@@ -22,141 +27,6 @@ export interface RgbaColor {
 export type RadiusValue =
   | number
   | { top_left: number; top_right: number; bottom_right: number; bottom_left: number };
-
-const RUST_2024_KEYWORDS = new Set([
-  // Strict keywords (Rust 2024)
-  "as",
-  "async",
-  "await",
-  "break",
-  "const",
-  "continue",
-  "crate",
-  "dyn",
-  "else",
-  "enum",
-  "extern",
-  "false",
-  "fn",
-  "for",
-  "gen",
-  "if",
-  "impl",
-  "in",
-  "let",
-  "loop",
-  "match",
-  "mod",
-  "move",
-  "mut",
-  "pub",
-  "ref",
-  "return",
-  "self",
-  "Self",
-  "static",
-  "struct",
-  "super",
-  "trait",
-  "true",
-  "type",
-  "unsafe",
-  "use",
-  "where",
-  "while",
-  // Reserved keywords (Rust 2024)
-  "abstract",
-  "become",
-  "box",
-  "do",
-  "final",
-  "macro",
-  "override",
-  "priv",
-  "try",
-  "typeof",
-  "unsized",
-  "virtual",
-  "yield",
-]);
-
-export function escapeRustString(str: string): string {
-  let out = '"';
-  for (let i = 0; i < str.length; i++) {
-    const ch = str[i]!;
-    switch (ch) {
-      case "\\":
-        out += "\\\\";
-        continue;
-      case '"':
-        out += '\\"';
-        continue;
-      case "\n":
-        out += "\\n";
-        continue;
-      case "\r":
-        out += "\\r";
-        continue;
-      case "\t":
-        out += "\\t";
-        continue;
-      case "\0":
-        out += "\\0";
-        continue;
-    }
-
-    const code = str.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      out += `\\u{${code.toString(16).padStart(2, "0")}}`;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        out += ch + str[i + 1]!;
-        i++;
-      } else {
-        out += "\\u{fffd}";
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      out += "\\u{fffd}";
-    } else if (
-      (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x2069)
-    ) {
-      out += `\\u{${code.toString(16).padStart(4, "0")}}`;
-    } else {
-      out += ch;
-    }
-  }
-  return `${out}"`;
-}
-
-export function assertIdent(name: string, label = "identifier"): string {
-  if (name === "_" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-    throw new StaticEvalError(`Invalid Rust ${label} "${name}".`);
-  }
-  if (RUST_2024_KEYWORDS.has(name)) {
-    throw new StaticEvalError(
-      `Invalid Rust ${label} "${name}": "${name}" is a reserved Rust 2024 keyword.`,
-    );
-  }
-  return name;
-}
-
-export function formatFloat(n: number): string {
-  if (Number.isNaN(n)) return "f32::NAN";
-  if (n === Infinity) return "f32::INFINITY";
-  if (n === -Infinity) return "f32::NEG_INFINITY";
-  if (Object.is(n, -0)) return "0.0_f32";
-  if (!Number.isFinite(Math.fround(n))) return n > 0 ? "f32::INFINITY" : "f32::NEG_INFINITY";
-  const text = String(n);
-  if (text.includes(".") || text.includes("e") || text.includes("E")) return `${text}_f32`;
-  return `${text}.0_f32`;
-}
-
-export function formatIntOrFloat(n: number): string {
-  if (Number.isInteger(n) && n >= 0 && n <= 65535) return String(n);
-  return formatFloat(n);
-}
 
 export type StateSource = "data" | "ui";
 

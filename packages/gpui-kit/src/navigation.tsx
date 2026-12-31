@@ -3,7 +3,8 @@
 import {
   Column,
   Container,
-  DRAKI_COMPONENT_SYMBOL,
+  flattenChildList,
+  isComponentOf,
   Link,
   Row,
   Show,
@@ -18,7 +19,6 @@ import {
   type BoolInput,
   type DrakiChild,
   type EventHandler,
-  type RawComponentNode,
   type StrExpr,
   type StringSetter,
 } from "@draki/core";
@@ -31,25 +31,6 @@ interface KitTabsContextValue {
 }
 
 const KitTabsContext = createContext<KitTabsContextValue | null>(null);
-
-function isComponentOf(node: unknown, target: unknown): node is RawComponentNode {
-  return (
-    typeof node === "object" &&
-    node !== null &&
-    (node as Record<symbol, unknown>)[DRAKI_COMPONENT_SYMBOL] === true &&
-    (node as RawComponentNode).type === target
-  );
-}
-
-function flattenChildList(children: DrakiChild, out: unknown[] = []): unknown[] {
-  if (children === null || children === undefined || typeof children === "boolean") return out;
-  if (Array.isArray(children)) {
-    for (const c of children) flattenChildList(c, out);
-    return out;
-  }
-  out.push(children);
-  return out;
-}
 
 export interface KitTabsProps {
   id?: string;

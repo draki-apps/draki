@@ -1,5 +1,6 @@
 import {
   comparePrefixSpecificity,
+  escapeFormatLiteral,
   isCatchAllSegment,
   isFsSegmentPrefix,
   isParamSegment,
@@ -17,10 +18,6 @@ import type { TreeAnimAnalysis } from "../emit.ts";
 
 export function paramLocalIdent(param: string): string {
   return `__draki_param_${assertIdent(param, "route param")}`;
-}
-
-function escapeFormatLiteral(raw: string): string {
-  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
 }
 
 export function stateVariantParamField(param: string, hasState: boolean): string {

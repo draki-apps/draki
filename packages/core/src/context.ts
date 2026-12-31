@@ -252,7 +252,8 @@ function concatKeys(left: IrExpr, right: IrExpr): IrExpr {
 
 /**
  * Single-level `<For>` keeps today's `index_var` or `key_expr`.
- * Nested loops compose every active index/key so outer iterations cannot collide.
+ * Nested loops — keyed or index-only — compose every active frame so
+ * `useUiState` inside an inner `<For>` cannot collide across outer rows.
  */
 export function resolveActiveLoopScope(ctx: EvalAmbientContext): {
   loopIndexVar?: string;
@@ -260,17 +261,11 @@ export function resolveActiveLoopScope(ctx: EvalAmbientContext): {
 } {
   const depth = ctx.loopIndexVarStack.length;
   if (depth === 0) return {};
-  const hasKey = ctx.loopKeyExprStack.slice(0, depth).some((key) => key !== undefined);
-  // Index-only loops, including nested ones, stay on the innermost index so
-  // existing HashMap<usize, _> codegen keeps working. A key anywhere in the
-  // stack makes outer iterations distinguishable, so compose every frame.
-  if (!hasKey) {
-    const indexVar = ctx.loopIndexVarStack[depth - 1];
-    return indexVar ? { loopIndexVar: indexVar } : {};
-  }
   if (depth === 1) {
     const keyExpr = ctx.loopKeyExprStack[0];
-    return keyExpr ? { loopKeyExpr: keyExpr } : {};
+    if (keyExpr) return { loopKeyExpr: keyExpr };
+    const indexVar = ctx.loopIndexVarStack[0];
+    return indexVar ? { loopIndexVar: indexVar } : {};
   }
   let acc: IrExpr | undefined;
   for (let i = 0; i < depth; i++) {

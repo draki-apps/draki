@@ -8,8 +8,9 @@ import {
   Button as CoreButton,
   Column,
   Container,
-  DRAKI_COMPONENT_SYMBOL,
   Divider,
+  flattenChildList,
+  isComponentOf,
   Link,
   Row,
   Show,
@@ -25,7 +26,6 @@ import {
   type DrakiChild,
   type EventHandler,
   type NumInput,
-  type RawComponentNode,
   type StrExpr,
   type StrInput,
   type StringSetter,
@@ -94,25 +94,6 @@ interface TabsContextValue {
 }
 
 const TabsContext = createContext<TabsContextValue | null>(null);
-
-function isComponentOf(node: unknown, target: unknown): node is RawComponentNode {
-  return (
-    typeof node === "object" &&
-    node !== null &&
-    (node as Record<symbol, unknown>)[DRAKI_COMPONENT_SYMBOL] === true &&
-    (node as RawComponentNode).type === target
-  );
-}
-
-function flattenChildList(children: DrakiChild, out: unknown[] = []): unknown[] {
-  if (children === null || children === undefined || typeof children === "boolean") return out;
-  if (Array.isArray(children)) {
-    for (const c of children) flattenChildList(c, out);
-    return out;
-  }
-  out.push(children);
-  return out;
-}
 
 export function TabsList({
   className,

@@ -1,4 +1,10 @@
-import { StaticEvalError } from "@draki/core";
+import {
+  escapeRustString as escapeRustStringLiteral,
+  RUST_2024_KEYWORDS,
+  StaticEvalError,
+} from "@draki/core";
+
+export { escapeRustStringLiteral };
 import { extractPlaceholders } from "./icu.ts";
 import {
   buildFallbackChain,
@@ -281,116 +287,11 @@ export function defineCatalog<const TCatalogs extends CatalogMapInput>(
   });
 }
 
-const RUST_RESERVED_IDENTS: ReadonlySet<string> = new Set([
-  "_",
-  "abstract",
-  "as",
-  "async",
-  "await",
-  "become",
-  "box",
-  "break",
-  "const",
-  "continue",
-  "crate",
-  "do",
-  "dyn",
-  "else",
-  "enum",
-  "extern",
-  "false",
-  "final",
-  "fn",
-  "for",
-  "gen",
-  "if",
-  "impl",
-  "in",
-  "let",
-  "loop",
-  "macro",
-  "match",
-  "mod",
-  "move",
-  "mut",
-  "override",
-  "priv",
-  "pub",
-  "ref",
-  "return",
-  "self",
-  "static",
-  "struct",
-  "super",
-  "trait",
-  "true",
-  "try",
-  "type",
-  "typeof",
-  "unsafe",
-  "unsized",
-  "use",
-  "virtual",
-  "where",
-  "while",
-  "yield",
-]);
-
 function assertRustIdent(name: string, label: string): string {
-  if (!/^[a-z_][a-z0-9_]*$/.test(name) || RUST_RESERVED_IDENTS.has(name)) {
+  if (!/^[a-z_][a-z0-9_]*$/.test(name) || name === "_" || RUST_2024_KEYWORDS.has(name)) {
     throw new StaticEvalError(`Invalid Rust ${label} identifier "${name}".`);
   }
   return name;
-}
-
-export function escapeRustStringLiteral(raw: string): string {
-  let out = '"';
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    switch (ch) {
-      case "\\":
-        out += "\\\\";
-        continue;
-      case '"':
-        out += '\\"';
-        continue;
-      case "\n":
-        out += "\\n";
-        continue;
-      case "\r":
-        out += "\\r";
-        continue;
-      case "\t":
-        out += "\\t";
-        continue;
-      case "\0":
-        out += "\\0";
-        continue;
-    }
-
-    const code = raw.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      out += `\\u{${code.toString(16).padStart(2, "0")}}`;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        out += ch + raw[i + 1]!;
-        i++;
-      } else {
-        out += "\\u{fffd}";
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      out += "\\u{fffd}";
-    } else if (
-      (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x2069)
-    ) {
-      out += `\\u{${code.toString(16).padStart(4, "0")}}`;
-    } else {
-      out += ch;
-    }
-  }
-  return `${out}"`;
 }
 
 /**

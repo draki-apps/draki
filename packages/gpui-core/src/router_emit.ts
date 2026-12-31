@@ -1,5 +1,6 @@
 import { relative } from "node:path";
 import {
+  escapeFormatLiteral,
   StaticEvalError,
   assignDebugNodeIds,
   collectDevToolsManifest,
@@ -209,10 +210,6 @@ function emitPrefixMatchCondition(segments: RouteSegment[]): {
     }
   }
   return { cond: checks.join(" && "), paramBindings };
-}
-
-function escapeFormatLiteral(raw: string): string {
-  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
 }
 
 function emitRouteToPathnameArm(

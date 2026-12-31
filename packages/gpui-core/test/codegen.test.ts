@@ -5277,10 +5277,14 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("pub note: std::collections::HashMap<usize, String>,"));
     assert.ok(code.includes("pub row_score: std::collections::HashMap<usize, i32>,"));
     assert.ok(code.includes("pub row_tags: std::collections::HashMap<usize, Vec<String>>,"));
-    assert.ok(code.includes("pub tag_selected: std::collections::HashMap<usize, bool>,"));
+    assert.ok(code.includes("pub tag_selected: std::collections::HashMap<String, bool>,"));
     assert.ok(code.includes("state.ui.expanded.get(&index).copied().unwrap_or(false)"));
     assert.ok(code.includes('state.ui.note.get(&index).map(|s| s.as_str()).unwrap_or("")'));
-    assert.ok(code.includes("state.ui.tag_selected.get(&index_1).copied().unwrap_or(false)"));
+    assert.ok(
+      code.includes(
+        'state.ui.tag_selected.get(&draki_ops::str_concat(draki_ops::str_concat(draki_ops::str_fmt("", index, ""), "\\u{1f}"), draki_ops::str_fmt("", index_1, ""))).copied().unwrap_or(false)',
+      ),
+    );
     assert.ok(code.includes("self.expanded.entry(v).or_insert(false)"));
     assert.ok(code.includes("self.note.insert(v0, v1);"));
 

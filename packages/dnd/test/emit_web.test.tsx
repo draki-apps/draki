@@ -466,7 +466,7 @@ describe("@draki/dnd emit_web escaping, callbacks, defaults, and feature config"
     // Anchor SortableContext, SortableItem (including disabled arg), DragHandle, Draggable, Droppable, and DragOverlay.
     assert.ok(
       rust.includes(
-        'draki_plugin_dnd::web::SortableContext::new("lane\\\\\\"a\\"\\u{0008}".to_string(), vec!["item\\"1".to_string(), "item\\u{202e}2".to_string()]',
+        'draki_plugin_dnd::web::SortableContext::new("lane\\\\\\"a\\"\\u{08}".to_string(), vec!["item\\"1".to_string(), "item\\u{202e}2".to_string()]',
       ),
     );
     assert.ok(rust.includes(".strategy(draki_plugin_dnd::BuiltinSortingStrategy::VerticalList)"));
@@ -484,7 +484,7 @@ describe("@draki/dnd emit_web escaping, callbacks, defaults, and feature config"
     );
     assert.match(
       rust,
-      /draki_plugin_dnd::web::Droppable::new\("drop\\"zone\\u\{202e\}"\.to_string\(\), (?:(?!\.into_web_node\(\))[\s\S])*\)\.disabled\([^)]*disabled\)\.accepts\(vec!\["card\\u\{0008\}\\u\{000c\}x"\.to_string\(\)\]\)\.data\(draki_plugin_dnd::DragData::new\(\)\.with_container\("archive\\"1"\)\)\.on_drop\(move \|__dnd_ev: draki_plugin_dnd::DragEndEvent\| [A-Za-z0-9_:(]*::OnZoneDrop\(__dnd_ev\)\)+\.into_web_node\(\)/,
+      /draki_plugin_dnd::web::Droppable::new\("drop\\"zone\\u\{202e\}"\.to_string\(\), (?:(?!\.into_web_node\(\))[\s\S])*\)\.disabled\([^)]*disabled\)\.accepts\(vec!\["card\\u\{08\}\\u\{0c\}x"\.to_string\(\)\]\)\.data\(draki_plugin_dnd::DragData::new\(\)\.with_container\("archive\\"1"\)\)\.on_drop\(move \|__dnd_ev: draki_plugin_dnd::DragEndEvent\| [A-Za-z0-9_:(]*::OnZoneDrop\(__dnd_ev\)\)+\.into_web_node\(\)/,
     );
     assert.ok(rust.includes("draki_plugin_dnd::web::DragOverlay::new("));
 

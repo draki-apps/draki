@@ -443,3 +443,53 @@ export {
   type PrepareCompilerPluginsOptions,
 } from "./plugin_loader.ts";
 export { renderIrToXml } from "./xml.ts";
+export {
+  RUST_2024_KEYWORDS,
+  assertIdent,
+  escapeFormatLiteral,
+  escapeRustString,
+  formatFloat,
+  formatIntOrFloat,
+  formatRustFloat,
+  sanitizeVariantSeed,
+} from "./rust_codegen/primitives.ts";
+export {
+  emitContractRustModule,
+  GPUI_CONTRACT_EMIT,
+  ICED_CONTRACT_EMIT,
+  WEB_CONTRACT_EMIT,
+  type ContractEmitConfig,
+  type EmittedContractRustModule,
+} from "./rust_codegen/contract.ts";
+export {
+  buildCombinedViewFields,
+  emitCombinedStateModule,
+  GPUI_COMBINED_EMIT,
+  ICED_COMBINED_EMIT,
+  WEB_COMBINED_EMIT,
+  type CombinedAutoModuleView,
+  type CombinedEmitConfig,
+  type CombinedViewFields,
+  type EmitCombinedModuleOptions,
+  type EmittedCombinedStateModule,
+} from "./rust_codegen/combined.ts";
+export {
+  emitI18nJsonValueExpr,
+  emitI18nPayloadExpr,
+  emitJsonNumberLiteralExpr,
+  emitMultiWindowPayloadExpr,
+  emitPluginPayloadExpr,
+  hasAmbiguousStrippedSuffix,
+  parseI18nTypedKey,
+  type I18nArgHint,
+  type I18nJsonValueFns,
+  type PluginPayloadFns,
+} from "./rust_codegen/plugin_payloads.ts";
+export {
+  emitChartSpecRust,
+  emitLottieAssetConst,
+  emitLottieShapeLiteral,
+  type ChartEmitContext,
+  type ChartLabelCollection,
+} from "./rust_codegen/media.ts";
+export { flattenChildList, isComponentOf } from "./jsx_children.ts";

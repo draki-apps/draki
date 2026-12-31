@@ -1,5 +1,6 @@
 import { relative } from "node:path";
 import {
+  escapeFormatLiteral,
   StaticEvalError,
   assignDebugNodeIds,
   collectDevToolsManifest,
@@ -45,10 +46,6 @@ import {
 
 function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/");
-}
-
-function escapeFormatLiteral(raw: string): string {
-  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
 }
 
 function paramLocalIdent(param: string): string {

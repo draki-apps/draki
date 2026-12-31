@@ -1,4 +1,12 @@
-import { StaticEvalError, type EngineEmitHelpers, type IrNode, type IrValue } from "@draki/core";
+import {
+  escapeRustString,
+  formatRustFloat,
+  StaticEvalError,
+  type EngineEmitHelpers,
+  type IrNode,
+  type IrValue,
+} from "@draki/core";
+export { escapeRustString, formatRustFloat };
 import type {
   DndCollisionName,
   DndModifierSpec,
@@ -16,21 +24,6 @@ export interface CompiledContextConfig {
   autoScroll?: ResolvedAutoScrollSpec;
 }
 
-export function formatRustFloat(n: number): string {
-  if (Number.isNaN(n)) return "f32::NAN";
-  if (n === Infinity) return "f32::INFINITY";
-  if (n === -Infinity) return "f32::NEG_INFINITY";
-  if (Object.is(n, -0)) return "0.0_f32";
-  if (!Number.isFinite(Math.fround(n))) {
-    return n > 0 ? "f32::INFINITY" : "f32::NEG_INFINITY";
-  }
-  const s = String(n);
-  if (s.includes(".") || s.includes("e") || s.includes("E")) {
-    return `${s}_f32`;
-  }
-  return `${s}.0_f32`;
-}
-
 const MAX_WASM32_USIZE = 0xffff_ffff;
 
 function formatRustU64(n: number): string {
@@ -45,56 +38,6 @@ function formatRustUsize(n: number): string {
   const rounded = Math.round(n);
   if (rounded >= MAX_WASM32_USIZE) return `${MAX_WASM32_USIZE}`;
   return `${rounded}`;
-}
-
-export function escapeRustString(str: string): string {
-  let out = '"';
-  for (let i = 0; i < str.length; i++) {
-    const ch = str[i]!;
-    switch (ch) {
-      case "\\":
-        out += "\\\\";
-        continue;
-      case '"':
-        out += '\\"';
-        continue;
-      case "\n":
-        out += "\\n";
-        continue;
-      case "\r":
-        out += "\\r";
-        continue;
-      case "\t":
-        out += "\\t";
-        continue;
-      case "\0":
-        out += "\\0";
-        continue;
-    }
-
-    const code = str.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      out += `\\u{${code.toString(16).padStart(2, "0")}}`;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        out += ch + str[i + 1]!;
-        i++;
-      } else {
-        out += "\\u{fffd}";
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      out += "\\u{fffd}";
-    } else if (
-      (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x2069)
-    ) {
-      out += `\\u{${code.toString(16).padStart(4, "0")}}`;
-    } else {
-      out += ch;
-    }
-  }
-  return `${out}"`;
 }
 
 export function readPluginData<T>(

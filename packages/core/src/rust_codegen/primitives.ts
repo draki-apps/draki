@@ -1,0 +1,154 @@
+import { StaticEvalError } from "../types/base.ts";
+
+/** Strict and reserved keywords for Rust edition 2024. */
+export const RUST_2024_KEYWORDS: ReadonlySet<string> = new Set([
+  "as",
+  "async",
+  "await",
+  "break",
+  "const",
+  "continue",
+  "crate",
+  "dyn",
+  "else",
+  "enum",
+  "extern",
+  "false",
+  "fn",
+  "for",
+  "gen",
+  "if",
+  "impl",
+  "in",
+  "let",
+  "loop",
+  "match",
+  "mod",
+  "move",
+  "mut",
+  "pub",
+  "ref",
+  "return",
+  "self",
+  "Self",
+  "static",
+  "struct",
+  "super",
+  "trait",
+  "true",
+  "type",
+  "unsafe",
+  "use",
+  "where",
+  "while",
+  "abstract",
+  "become",
+  "box",
+  "do",
+  "final",
+  "macro",
+  "override",
+  "priv",
+  "try",
+  "typeof",
+  "unsized",
+  "virtual",
+  "yield",
+]);
+
+export function assertIdent(name: string, label = "identifier"): string {
+  if (name === "_" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw new StaticEvalError(`Invalid Rust ${label} "${name}".`);
+  }
+  if (RUST_2024_KEYWORDS.has(name)) {
+    throw new StaticEvalError(
+      `Invalid Rust ${label} "${name}": "${name}" is a reserved Rust 2024 keyword.`,
+    );
+  }
+  return name;
+}
+
+/** Emits a Rust string literal, including quotes. Control chars use `\u{..}` (never `\b` / `\f`). */
+export function escapeRustString(str: string): string {
+  let out = '"';
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i]!;
+    switch (ch) {
+      case "\\":
+        out += "\\\\";
+        continue;
+      case '"':
+        out += '\\"';
+        continue;
+      case "\n":
+        out += "\\n";
+        continue;
+      case "\r":
+        out += "\\r";
+        continue;
+      case "\t":
+        out += "\\t";
+        continue;
+      case "\0":
+        out += "\\0";
+        continue;
+    }
+
+    const code = str.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      out += `\\u{${code.toString(16).padStart(2, "0")}}`;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += ch + str[i + 1]!;
+        i++;
+      } else {
+        out += "\\u{fffd}";
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += "\\u{fffd}";
+    } else if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
+      out += `\\u{${code.toString(16).padStart(4, "0")}}`;
+    } else {
+      out += ch;
+    }
+  }
+  return `${out}"`;
+}
+
+/** Doubles `{` / `}` so the text is literal inside `format!`. */
+export function escapeFormatLiteral(raw: string): string {
+  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
+}
+
+/**
+ * Formats a finite JS number as a Rust float literal.
+ * `f32` rejects values that are not finite after `Math.fround`. Scientific notation is preserved.
+ */
+export function formatRustFloat(n: number, suffix: "f32" | "f64" = "f32"): string {
+  if (Number.isNaN(n)) return `${suffix}::NAN`;
+  if (n === Infinity) return `${suffix}::INFINITY`;
+  if (n === -Infinity) return `${suffix}::NEG_INFINITY`;
+  if (Object.is(n, -0)) return `0.0_${suffix}`;
+  if (suffix === "f32" && !Number.isFinite(Math.fround(n))) {
+    return n > 0 ? "f32::INFINITY" : "f32::NEG_INFINITY";
+  }
+  const text = String(n);
+  if (text.includes(".") || text.includes("e") || text.includes("E")) return `${text}_${suffix}`;
+  return `${text}.0_${suffix}`;
+}
+
+export function formatFloat(n: number): string {
+  return formatRustFloat(n, "f32");
+}
+
+/** Iced spacing/size helpers: small non-negative integers stay unsuffixed. */
+export function formatIntOrFloat(n: number): string {
+  if (Number.isInteger(n) && n >= 0 && n <= 65535) return String(n);
+  return formatFloat(n);
+}
+
+/** Turns an arbitrary label into a Rust enum variant seed (`[^A-Za-z0-9]+` → `_`). */
+export function sanitizeVariantSeed(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9]+/g, "_");
+}

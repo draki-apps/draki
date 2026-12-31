@@ -935,14 +935,45 @@ impl State {
       assert.deepEqual(forNodes[1]!.props.item_var, { kind: "string", value: "item_1" });
       assert.deepEqual(forNodes[1]!.props.index_var, { kind: "string", value: "index_1" });
 
-      // Per-item state inside nested For is tagged with index_1
+      // Index-only nested For composes outer+inner indices so rows cannot collide.
+      const nestedIndexKey = {
+        kind: "op_call",
+        op: "str_concat",
+        args: [
+          {
+            kind: "op_call",
+            op: "str_concat",
+            args: [
+              {
+                kind: "op_call",
+                op: "str_fmt",
+                args: [
+                  { kind: "literal_string", value: "" },
+                  { kind: "loop_index", var_name: "index" },
+                  { kind: "literal_string", value: "" },
+                ],
+              },
+              { kind: "literal_string", value: "\u001f" },
+            ],
+          },
+          {
+            kind: "op_call",
+            op: "str_fmt",
+            args: [
+              { kind: "literal_string", value: "" },
+              { kind: "loop_index", var_name: "index_1" },
+              { kind: "literal_string", value: "" },
+            ],
+          },
+        ],
+      };
       assert.deepEqual(decls, [
-        { id: "tag_selected", kind: "bool", initial: false, scoped_by_index: true },
+        { id: "tag_selected", kind: "bool", initial: false, scoped_by_key: true },
       ]);
       const innerBtn = findNodes(forNodes[1]!, (n) => n.tag === "Button")[0]!;
       assert.deepEqual(innerBtn.props.on_press, {
         kind: "local_action",
-        ops: [{ op: "toggle", field: "tag_selected", index_var: "index_1" }],
+        ops: [{ op: "toggle", field: "tag_selected", key_expr: nestedIndexKey }],
       });
       assert.deepEqual(innerBtn.children, [
         { kind: "loop_item", var_name: "item_1", path: [] },
