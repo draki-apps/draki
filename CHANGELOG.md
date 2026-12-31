@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/draki-apps/draki/compare/v0.2.1...v0.2.2) (2026-12-31)
+
+
+### Features
+
+* **gpui:** add on_plugin_event page handlers and WindowCommand::FocusInput ([0bf78f0](https://github.com/draki-apps/draki/commit/0bf78f09aa583a0fa773ac5f66be0a882ebbd685))
+
 ## [0.2.1](https://github.com/draki-apps/draki/compare/v0.2.0...v0.2.1) (2026-12-31)
 
 

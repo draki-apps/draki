@@ -1,6 +1,6 @@
 {
   "name": "@draki/menu",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Declarative native application menu bar and context menu primitives for Draki",
   "type": "module",
   "license": "MIT",

@@ -1,6 +1,6 @@
 {
   "name": "@draki/virtual",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Virtualized list and windowing TSX primitives for Draki",
   "type": "module",
   "license": "MIT",
