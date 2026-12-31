@@ -1,6 +1,6 @@
 {
   "name": "@draki/motion",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Declarative spring, decay, FLIP, and keyframe motion primitives for Draki",
   "type": "module",
   "license": "MIT",
@@ -43,12 +43,12 @@
       "web"
     ],
     "crates": {
-      "draki-motion": "0.1"
+      "draki-motion": "0.2"
     },
     "engineCrates": {
       "iced": {
         "draki-iced-core": {
-          "version": "0.1",
+          "version": "0.2",
           "features": [
             "motion"
           ]
@@ -56,7 +56,7 @@
       },
       "gpui": {
         "draki-gpui-core": {
-          "version": "0.1",
+          "version": "0.2",
           "features": [
             "motion"
           ]
@@ -64,7 +64,7 @@
       },
       "web": {
         "draki-web-core": {
-          "version": "0.1",
+          "version": "0.2",
           "features": [
             "motion"
           ]

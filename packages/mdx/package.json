@@ -1,6 +1,6 @@
 {
   "name": "@draki/mdx",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Compile-time MDX compiler, Shiki highlighter, and prose components for Draki",
   "type": "module",
   "license": "MIT",

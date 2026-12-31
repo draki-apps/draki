@@ -1,6 +1,6 @@
 {
   "name": "@draki/menu",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Declarative native application menu bar and context menu primitives for Draki",
   "type": "module",
   "license": "MIT",
@@ -43,7 +43,7 @@
       "web"
     ],
     "crates": {
-      "draki-plugin-menu": "0.1"
+      "draki-plugin-menu": "0.2"
     }
   },
   "dependencies": {

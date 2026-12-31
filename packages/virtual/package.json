@@ -1,6 +1,6 @@
 {
   "name": "@draki/virtual",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Virtualized list and windowing TSX primitives for Draki",
   "type": "module",
   "license": "MIT",
@@ -44,12 +44,12 @@
     ],
     "compilerPlugin": true,
     "crates": {
-      "draki-plugin-virtual": "0.1"
+      "draki-plugin-virtual": "0.2"
     },
     "engineCrates": {
       "iced": {
         "draki-plugin-virtual": {
-          "version": "0.1",
+          "version": "0.2",
           "features": [
             "iced"
           ]
@@ -57,7 +57,7 @@
       },
       "gpui": {
         "draki-plugin-virtual": {
-          "version": "0.1",
+          "version": "0.2",
           "features": [
             "gpui"
           ]
@@ -65,7 +65,7 @@
       },
       "web": {
         "draki-plugin-virtual": {
-          "version": "0.1",
+          "version": "0.2",
           "features": [
             "web"
           ]

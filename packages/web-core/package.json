@@ -1,6 +1,6 @@
 {
   "name": "@draki/web-core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Web/DOM and WebAssembly Rust code generator and TSX primitives for Draki",
   "type": "module",
   "license": "MIT",
@@ -47,7 +47,7 @@
       "wasm"
     ],
     "crates": {
-      "draki-web-core": "0.1"
+      "draki-web-core": "0.2"
     }
   },
   "dependencies": {

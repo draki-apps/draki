@@ -1,6 +1,6 @@
 {
   "name": "@draki/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Target-agnostic TSX partial evaluator, contract parser, IR, router, and JSX runtime for Draki",
   "type": "module",
   "license": "MIT",
@@ -64,9 +64,9 @@
       "web"
     ],
     "crates": {
-      "draki-contract": "0.1",
-      "draki-ops": "0.1",
-      "draki-runtime": "0.1"
+      "draki-contract": "0.2",
+      "draki-ops": "0.2",
+      "draki-runtime": "0.2"
     }
   },
   "dependencies": {

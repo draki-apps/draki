@@ -1,6 +1,6 @@
 {
   "name": "@draki/chart",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Engine-agnostic TSX chart component kit (Line, Area, Bar, Donut, Scatter, Radar, Sparkline) for Draki",
   "type": "module",
   "license": "MIT",
@@ -43,12 +43,12 @@
       "web"
     ],
     "crates": {
-      "draki-chart": "0.1"
+      "draki-chart": "0.2"
     },
     "engineCrates": {
       "iced": {
         "draki-iced-core": {
-          "version": "0.1",
+          "version": "0.2",
           "features": [
             "chart"
           ]
@@ -56,7 +56,7 @@
       },
       "gpui": {
         "draki-gpui-core": {
-          "version": "0.1",
+          "version": "0.2",
           "features": [
             "chart"
           ]
@@ -64,7 +64,7 @@
       },
       "web": {
         "draki-web-core": {
-          "version": "0.1",
+          "version": "0.2",
           "features": [
             "chart"
           ]
