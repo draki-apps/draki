@@ -337,6 +337,11 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(rawCode.includes("gpui_component::separator::Separator::horizontal()"));
     assert.ok(rawCode.includes("gpui_component::h_resizable("));
     assert.ok(rawCode.includes("gpui::svg().data("));
+    assert.ok(
+      rawCode.includes(
+        ".flex_shrink_0().text_color(gpui_component::ActiveTheme::theme(&**cx).foreground)",
+      ),
+    );
 
     // Semantic verification of widgets, routing, batch actions, and draki_ops
     assert.ok(rawCode.includes("draki_ops::filter("));

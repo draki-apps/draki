@@ -427,7 +427,11 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   const xml = readString(node.props, "content", "Svg");
   if (!xml) throw new StaticEvalError(`<Svg> requires static "content" SVG XML string.`);
   const constName = internSvg(xml, ctx);
-  const base = `gpui::svg().data(${constName})`;
+  const themeArg = ctx.tooltipCaptures ? "cx" : "&**cx";
+  // GPUI 0.3 `Svg::paint` silently skips painting when `style.text.color` is `None`.
+  // Default to the active theme foreground and prevent flex-row squishing; explicit
+  // `text-*` utilities applied afterward override `.text_color(...)`.
+  const base = `gpui::svg().data(${constName}).flex_shrink_0().text_color(gpui_component::ActiveTheme::theme(${themeArg}).foreground)`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
