@@ -124,7 +124,7 @@ pub fn map_command(cmd: DevToolsCommand) -> IcedDevToolsPoll {
             "toggle" => IcedDevToolsPoll::Theme(ThemeMessage::Toggle),
             _ => IcedDevToolsPoll::Refresh,
         },
-        DevToolsCommand::InjectInput { event } => IcedDevToolsPoll::Input(event),
+        DevToolsCommand::InjectInput { event, .. } => IcedDevToolsPoll::Input(event),
         DevToolsCommand::SetStyleOverride { .. }
         | DevToolsCommand::ClearStyleOverride { .. }
         | DevToolsCommand::SelectElement { .. }

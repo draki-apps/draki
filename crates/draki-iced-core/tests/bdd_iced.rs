@@ -647,6 +647,8 @@ fn bdd_iced_devtools_scenarios() {
                         }),
                         map_command(DevToolsCommand::InjectInput {
                             event: DevToolsInputEvent::MouseMove { x: 120.0, y: 80.0 },
+                            window_label: None,
+                            test_id: None,
                         }),
                         map_command(DevToolsCommand::RecordStart {
                             fps: Some(15),

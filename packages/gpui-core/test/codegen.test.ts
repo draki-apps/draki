@@ -761,6 +761,8 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("SystemEvent::RouteChanged"));
     assert.ok(code.includes("SystemEvent::ThemeChanged"));
     assert.ok(code.includes("draki_gpui_core::sync_system_theme(None, cx)"));
+    assert.ok(code.includes("draki_gpui_core::current_theme_preference()"));
+    assert.ok(code.includes("draki_gpui_core::set_current_theme_preference(self.theme_pref);"));
     // Backwards-compatible entry points preserved; App::run delegates cleanly to AppBuilder::run
     assert.match(code, /pub fn run\(\)\s*\{\s*Self::builder\(\)\.run\(\);\s*\}/);
     assert.ok(!code.includes("draki_gpui_core::run_app("));
@@ -1210,12 +1212,15 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("fn sync_devtools(&self)"));
     assert.ok(code.includes("fn start_devtools_poller("));
     assert.ok(code.includes("std::time::Duration::from_millis(50)"));
-    assert.ok(code.includes("devtools.hub().drain_commands()"));
+    assert.ok(code.includes("app.devtools_hub.drain_commands_for_window(&app.window_label)"));
+    assert.ok(code.includes("draki_gpui_core::devtools::shared_http_hub()"));
+    assert.ok(code.includes("app.start_devtools_poller(window, cx);"));
+    assert.ok(!code.includes("if app.devtools.is_some()"));
     assert.ok(code.includes("devtools.sync_recorder(&app.last_title)"));
     assert.ok(code.includes("draki_gpui_core::devtools::map_command(cmd)"));
     assert.ok(
       code.includes(
-        "draki_gpui_core::recorder::wrap_root_with_recorder(root_el, std::sync::Arc::clone(devtools.hub()))",
+        "draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
       ),
     );
     assert.ok(code.includes("std::time::Instant::now()"));
@@ -2990,11 +2995,11 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       /cx\.on_focus_out\(&shortcut_focus,\s*window,\s*\|this,\s*_ev,\s*_window,\s*_cx\|\s*\{\s*this\.held_shortcut_keys\.clear\(\);\s*this\.shortcut_consumed_keydown = false;\s*\}\)/,
     );
 
-    // DevTools enabled: focus handle sits INSIDE wrap_root_with_recorder while capture handlers sit OUTSIDE it.
+    // DevTools enabled: focus handle sits INSIDE the per-window recorder while capture handlers sit OUTSIDE it.
     const renderBlock = sliceRustSection(code, "impl gpui::Render for App", "fn render_not_found(");
     const endFrameIdx = renderBlock.indexOf("let _ = self.inputs.end_frame();");
     const trackFocusIdx = renderBlock.indexOf(".track_focus(&self.shortcut_focus)");
-    const recorderIdx = renderBlock.indexOf("wrap_root_with_recorder(");
+    const recorderIdx = renderBlock.indexOf("wrap_root_with_recorder_for_window(");
     const captureDownIdx = renderBlock.indexOf(".capture_key_down(");
     const captureUpIdx = renderBlock.indexOf(".capture_key_up(");
     const modsChangedIdx = renderBlock.indexOf(".on_modifiers_changed(");

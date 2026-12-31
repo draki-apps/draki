@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use draki_devtools::{
     DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession, LiveNodeBounds,
@@ -108,6 +108,31 @@ struct ActiveDevToolsSlot {
 }
 
 static ACTIVE_DEVTOOLS: OnceLock<RwLock<Vec<ActiveDevToolsSlot>>> = OnceLock::new();
+static SHARED_HTTP_HUB: Mutex<Weak<DevToolsHub>> = Mutex::new(Weak::new());
+
+/// Remembers the process-wide HTTP DevTools hub so secondary windows can share it.
+pub fn register_shared_http_hub(hub: &Arc<DevToolsHub>) {
+    let mut guard = SHARED_HTTP_HUB
+        .lock()
+        .expect("SHARED_HTTP_HUB lock poisoned");
+    *guard = Arc::downgrade(hub);
+}
+
+/// Returns the live HTTP DevTools hub, falling back to the inspector stack.
+pub fn shared_http_hub() -> Option<Arc<DevToolsHub>> {
+    let upgraded = SHARED_HTTP_HUB
+        .lock()
+        .expect("SHARED_HTTP_HUB lock poisoned")
+        .upgrade();
+    upgraded.or_else(active_hub)
+}
+
+/// Removes one window's live nodes from the shared hub when that window closes.
+pub fn clear_shared_window_nodes(window_label: &str) {
+    if let Some(hub) = shared_http_hub() {
+        hub.clear_window_nodes(window_label);
+    }
+}
 
 fn active_slots() -> &'static RwLock<Vec<ActiveDevToolsSlot>> {
     ACTIVE_DEVTOOLS.get_or_init(|| RwLock::new(Vec::new()))
@@ -370,6 +395,7 @@ impl GpuiDevTools {
         };
         let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
         register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
+        register_shared_http_hub(&active_hub);
         let capturer = crate::recorder::GpuiFrameCapturer::new(Arc::clone(&active_hub), app_title);
         Self {
             session,
@@ -386,6 +412,7 @@ impl GpuiDevTools {
         let active_hub = Arc::clone(session.hub());
         let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
         register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
+        register_shared_http_hub(&active_hub);
         let capturer = crate::recorder::GpuiFrameCapturer::new(Arc::clone(&active_hub), app_title);
         Ok(Self {
             session: Some(session),
@@ -532,9 +559,19 @@ pub fn apply_stateful_devtools_style(
 
 /// Wraps a GPUI root element to atomically begin and commit per-frame live node bounds into `hub`.
 pub fn wrap_frame_bounds_scope(child: AnyElement, hub: Arc<DevToolsHub>) -> AnyElement {
+    wrap_frame_bounds_scope_for_window(child, hub, "")
+}
+
+/// Same as [`wrap_frame_bounds_scope`], isolating the frame under `window_label`.
+pub fn wrap_frame_bounds_scope_for_window(
+    child: AnyElement,
+    hub: Arc<DevToolsHub>,
+    window_label: impl Into<String>,
+) -> AnyElement {
     FrameBoundsScopeElement {
         child: Some(child),
         hub,
+        window_label: window_label.into(),
     }
     .into_any_element()
 }
@@ -577,6 +614,7 @@ pub fn track_node_bounds_with_hub(
 struct FrameBoundsScopeElement {
     child: Option<AnyElement>,
     hub: Arc<DevToolsHub>,
+    window_label: String,
 }
 
 impl Element for FrameBoundsScopeElement {
@@ -628,10 +666,13 @@ impl Element for FrameBoundsScopeElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.hub
-            .begin_frame_nodes(f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.hub.begin_frame_nodes_for(
+            &self.window_label,
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        );
         child.paint(window, cx);
-        self.hub.commit_frame_nodes();
+        self.hub.commit_frame_nodes_for(&self.window_label);
     }
 }
 
@@ -737,7 +778,7 @@ pub fn map_command(cmd: DevToolsCommand) -> GpuiDevToolsAction {
             "toggle" => GpuiDevToolsAction::Theme(ThemeMessage::Toggle),
             _ => GpuiDevToolsAction::Refresh,
         },
-        DevToolsCommand::InjectInput { event } => GpuiDevToolsAction::Input(event),
+        DevToolsCommand::InjectInput { event, .. } => GpuiDevToolsAction::Input(event),
         DevToolsCommand::SetStyleOverride { .. }
         | DevToolsCommand::ClearStyleOverride { .. }
         | DevToolsCommand::SelectElement { .. }
@@ -762,7 +803,7 @@ pub fn map_command(cmd: DevToolsCommand) -> GpuiDevToolsAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use draki_devtools::StyleOverride;
+    use draki_devtools::{LiveNodesSnapshot, StyleOverride};
     use gpui::{AbsoluteLength, DefiniteLength, InteractiveElement as _, Rgba, Visibility, div};
 
     static GLOBAL_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1098,8 +1139,9 @@ mod tests {
             "primary hub should be active"
         );
         assert!(
-            active_node_index()
-                .is_some_and(|idx| idx.contains_key("page:Home#0") && !idx.contains_key("page:Secondary#0")),
+            active_node_index().is_some_and(
+                |idx| idx.contains_key("page:Home#0") && !idx.contains_key("page:Secondary#0")
+            ),
             "primary manifest index should be active"
         );
         {
@@ -1110,7 +1152,8 @@ mod tests {
             );
             assert!(
                 active_node_index()
-                    .is_some_and(|idx| idx.contains_key("page:Secondary#0") && !idx.contains_key("page:Home#0")),
+                    .is_some_and(|idx| idx.contains_key("page:Secondary#0")
+                        && !idx.contains_key("page:Home#0")),
                 "secondary manifest index should shadow primary while open"
             );
         }
@@ -1119,12 +1162,93 @@ mod tests {
             "primary hub should remain active after secondary drops"
         );
         assert!(
-            active_node_index()
-                .is_some_and(|idx| idx.contains_key("page:Home#0") && !idx.contains_key("page:Secondary#0")),
+            active_node_index().is_some_and(
+                |idx| idx.contains_key("page:Home#0") && !idx.contains_key("page:Secondary#0")
+            ),
             "primary manifest index should be restored after secondary drops"
         );
         drop(primary);
         assert!(active_hub().is_none());
         assert!(active_node_index().is_none());
+    }
+
+    fn routed_node(node_id: &str, test_id: &str) -> LiveNodeBounds {
+        LiveNodeBounds {
+            node_id: node_id.to_string(),
+            test_id: Some(test_id.to_string()),
+            tag: Some("Button".to_string()),
+            text: Some(test_id.to_string()),
+            x: 8.0,
+            y: 8.0,
+            width: 40.0,
+            height: 16.0,
+        }
+    }
+
+    #[test]
+    fn shared_http_hub_merges_window_nodes_and_routes_input_by_label() {
+        let _guard = ActiveHubGuard::acquire();
+        let primary = GpuiDevTools::new("Primary", SAMPLE_MANIFEST);
+        let hub = shared_http_hub().expect("primary http hub");
+        assert!(Arc::ptr_eq(&hub, primary.hub()));
+
+        hub.begin_frame_nodes_for("main", 640.0, 480.0);
+        hub.record_node_bounds(routed_node("page:Home#1", "main-btn"));
+        hub.commit_frame_nodes_for("main");
+        hub.begin_frame_nodes_for("settings", 320.0, 240.0);
+        hub.record_node_bounds(routed_node("page:Settings#1", "settings-btn"));
+        hub.commit_frame_nodes_for("settings");
+
+        let body = serde_json::to_string(&hub.live_nodes()).expect("api nodes json");
+        let parsed: LiveNodesSnapshot = serde_json::from_str(&body).expect("parse api nodes");
+        let ids: Vec<_> = parsed
+            .nodes
+            .iter()
+            .filter_map(|node| node.test_id.as_deref())
+            .collect();
+        assert_eq!(ids, vec!["main-btn", "settings-btn"]);
+
+        clear_shared_window_nodes("settings");
+        let remaining = shared_http_hub().expect("hub").live_nodes();
+        assert_eq!(remaining.nodes.len(), 1);
+        assert_eq!(remaining.nodes[0].test_id.as_deref(), Some("main-btn"));
+
+        hub.set_focused_window_label("settings");
+        assert_eq!(hub.resolve_input_window(Some("main"), None), "main");
+        assert_eq!(hub.resolve_input_window(None, Some("main-btn")), "main");
+        assert_eq!(hub.resolve_input_window(None, None), "settings");
+
+        hub.apply_command(DevToolsCommand::InjectInput {
+            event: DevToolsInputEvent::MouseMove { x: 1.0, y: 2.0 },
+            window_label: Some("settings".to_string()),
+            test_id: None,
+        });
+        hub.apply_command(DevToolsCommand::InjectInput {
+            event: DevToolsInputEvent::KeyDown {
+                key: "Enter".to_string(),
+                modifiers: Vec::new(),
+                text: None,
+            },
+            window_label: None,
+            test_id: Some("main-btn".to_string()),
+        });
+        let settings = hub.drain_commands_for_window("settings");
+        assert_eq!(settings.len(), 1);
+        assert!(matches!(
+            &settings[0],
+            DevToolsCommand::InjectInput {
+                window_label: Some(label),
+                ..
+            } if label == "settings"
+        ));
+        let main = hub.drain_commands_for_window("main");
+        assert_eq!(main.len(), 1);
+        assert!(matches!(
+            &main[0],
+            DevToolsCommand::InjectInput {
+                test_id: Some(test_id),
+                ..
+            } if test_id == "main-btn"
+        ));
     }
 }

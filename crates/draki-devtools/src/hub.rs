@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use draki_runtime::anim_debug;
 use draki_runtime::chart_debug;
-use draki_runtime::{Location, Router, ThemeMode, ThemePreference};
+use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, Router, ThemeMode, ThemePreference};
 
 use crate::compositor::{VideoFormat, encode_rgba_to_png, export_video_with_ffmpeg};
 use crate::protocol::{
@@ -90,10 +90,21 @@ impl HubState {
 }
 
 #[derive(Default)]
-struct LiveNodesStore {
+struct WindowFrameNodes {
     staging_viewport: (f32, f32),
     staging_nodes: Vec<LiveNodeBounds>,
+    committed_nodes: Vec<LiveNodeBounds>,
+    viewport: (f32, f32),
+    participating: bool,
+    commit_seq: u64,
+}
+
+#[derive(Default)]
+struct LiveNodesStore {
+    windows: BTreeMap<String, WindowFrameNodes>,
+    staging_label: String,
     committed: LiveNodesSnapshot,
+    next_commit_seq: u64,
 }
 
 struct Subscriber {
@@ -116,6 +127,8 @@ pub struct DevToolsHub {
     recording_session_id: AtomicU64,
     cmd_tx: flume::Sender<DevToolsCommand>,
     cmd_rx: flume::Receiver<DevToolsCommand>,
+    pending_commands: Mutex<VecDeque<DevToolsCommand>>,
+    focused_window: Mutex<Option<String>>,
     #[cfg(not(target_arch = "wasm32"))]
     next_sub_id: AtomicU64,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -142,41 +155,43 @@ impl DevToolsHub {
             #[cfg(target_arch = "wasm32")]
             let _ = &weak;
             Self {
-            #[cfg(not(target_arch = "wasm32"))]
-            self_ref: weak.clone(),
-            state: RwLock::new(HubState {
-                engine: engine.into(),
-                app_title: app_title.into(),
-                manifest,
-                router: initial_router,
-                theme: ThemeSnapshot::default(),
-                page_state_debug: String::new(),
-                layouts_state_debug: String::new(),
-                slots_state_debug: String::new(),
-                actions: VecDeque::with_capacity(MAX_ACTION_LOG_ENTRIES),
-                next_action_seq: 1,
-                total_actions: 0,
-                total_duration_us: 0,
-                max_duration_us: 0,
-                style_overrides: BTreeMap::new(),
-                style_override_order: VecDeque::new(),
-                selected_node: None,
-                hovered_node: None,
-                layout_explain: false,
-            }),
-            recorder: Mutex::new(RecorderStore::new(initial_route)),
-            live_nodes: Mutex::new(LiveNodesStore::default()),
-            allowed_export_dir: Mutex::new(None),
-            recording_active: AtomicBool::new(false),
-            overlay_active: AtomicBool::new(false),
-            has_visual_state: AtomicBool::new(false),
-            recording_session_id: AtomicU64::new(0),
-            cmd_tx,
-            cmd_rx,
-            #[cfg(not(target_arch = "wasm32"))]
-            next_sub_id: AtomicU64::new(1),
-            subscribers: Mutex::new(Vec::new()),
-        }
+                #[cfg(not(target_arch = "wasm32"))]
+                self_ref: weak.clone(),
+                state: RwLock::new(HubState {
+                    engine: engine.into(),
+                    app_title: app_title.into(),
+                    manifest,
+                    router: initial_router,
+                    theme: ThemeSnapshot::default(),
+                    page_state_debug: String::new(),
+                    layouts_state_debug: String::new(),
+                    slots_state_debug: String::new(),
+                    actions: VecDeque::with_capacity(MAX_ACTION_LOG_ENTRIES),
+                    next_action_seq: 1,
+                    total_actions: 0,
+                    total_duration_us: 0,
+                    max_duration_us: 0,
+                    style_overrides: BTreeMap::new(),
+                    style_override_order: VecDeque::new(),
+                    selected_node: None,
+                    hovered_node: None,
+                    layout_explain: false,
+                }),
+                recorder: Mutex::new(RecorderStore::new(initial_route)),
+                live_nodes: Mutex::new(LiveNodesStore::default()),
+                allowed_export_dir: Mutex::new(None),
+                recording_active: AtomicBool::new(false),
+                overlay_active: AtomicBool::new(false),
+                has_visual_state: AtomicBool::new(false),
+                recording_session_id: AtomicU64::new(0),
+                cmd_tx,
+                cmd_rx,
+                pending_commands: Mutex::new(VecDeque::new()),
+                focused_window: Mutex::new(None),
+                #[cfg(not(target_arch = "wasm32"))]
+                next_sub_id: AtomicU64::new(1),
+                subscribers: Mutex::new(Vec::new()),
+            }
         })
     }
 
@@ -218,7 +233,9 @@ impl DevToolsHub {
     }
 
     fn write_state(&self) -> RwLockWriteGuard<'_, HubState> {
-        self.state.write().expect("devtools hub state lock poisoned")
+        self.state
+            .write()
+            .expect("devtools hub state lock poisoned")
     }
 
     fn lock_recorder(&self) -> MutexGuard<'_, RecorderStore> {
@@ -233,13 +250,34 @@ impl DevToolsHub {
             .expect("devtools hub live_nodes lock poisoned")
     }
 
+    fn lock_pending_commands(&self) -> MutexGuard<'_, VecDeque<DevToolsCommand>> {
+        self.pending_commands
+            .lock()
+            .expect("devtools hub pending commands lock poisoned")
+    }
+
+    fn lock_focused_window(&self) -> MutexGuard<'_, Option<String>> {
+        self.focused_window
+            .lock()
+            .expect("devtools hub focused window lock poisoned")
+    }
+
     pub fn begin_frame_nodes(&self, viewport_width: f32, viewport_height: f32) {
+        self.begin_frame_nodes_for("", viewport_width, viewport_height);
+    }
+
+    /// Starts a frame for `window_label` without clearing any other window's committed nodes.
+    pub fn begin_frame_nodes_for(
+        &self,
+        window_label: &str,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) {
         let mut store = self.lock_live_nodes();
-        store.staging_viewport = (
-            if viewport_width.is_finite() { viewport_width.max(0.0) } else { 0.0 },
-            if viewport_height.is_finite() { viewport_height.max(0.0) } else { 0.0 },
-        );
-        store.staging_nodes.clear();
+        store.staging_label = window_label.to_string();
+        let entry = store.windows.entry(window_label.to_string()).or_default();
+        entry.staging_viewport = sanitize_viewport(viewport_width, viewport_height);
+        entry.staging_nodes.clear();
     }
 
     pub fn record_node_bounds(&self, node: LiveNodeBounds) {
@@ -250,20 +288,65 @@ impl DevToolsHub {
         {
             return;
         }
-        self.lock_live_nodes().staging_nodes.push(node);
+        let mut store = self.lock_live_nodes();
+        let label = store.staging_label.clone();
+        store
+            .windows
+            .entry(label)
+            .or_default()
+            .staging_nodes
+            .push(node);
     }
 
     pub fn commit_frame_nodes(&self) {
         let mut store = self.lock_live_nodes();
-        let next_seq = store.committed.frame_seq.saturating_add(1);
-        let (viewport_width, viewport_height) = store.staging_viewport;
-        let nodes = std::mem::take(&mut store.staging_nodes);
-        store.committed = LiveNodesSnapshot {
-            frame_seq: next_seq,
-            viewport_width,
-            viewport_height,
-            nodes,
-        };
+        let label = store.staging_label.clone();
+        Self::commit_window_frame(&mut store, &label);
+    }
+
+    /// Commits only `window_label`'s staged nodes into the merged `/api/nodes` snapshot.
+    pub fn commit_frame_nodes_for(&self, window_label: &str) {
+        let mut store = self.lock_live_nodes();
+        Self::commit_window_frame(&mut store, window_label);
+    }
+
+    /// Drops committed nodes for a closed window and leaves every other window intact.
+    pub fn clear_window_nodes(&self, window_label: &str) {
+        let mut store = self.lock_live_nodes();
+        if store.windows.remove(window_label).is_some() {
+            Self::rebuild_live_nodes(&mut store);
+        }
+    }
+
+    fn commit_window_frame(store: &mut LiveNodesStore, window_label: &str) {
+        let seq = store.next_commit_seq;
+        store.next_commit_seq = store.next_commit_seq.saturating_add(1);
+        {
+            let entry = store.windows.entry(window_label.to_string()).or_default();
+            entry.viewport = entry.staging_viewport;
+            entry.committed_nodes = std::mem::take(&mut entry.staging_nodes);
+            entry.participating = true;
+            entry.commit_seq = seq;
+        }
+        Self::rebuild_live_nodes(store);
+    }
+
+    fn rebuild_live_nodes(store: &mut LiveNodesStore) {
+        let mut nodes = Vec::new();
+        let mut viewport_width: f32 = 0.0;
+        let mut viewport_height: f32 = 0.0;
+        for window in store.windows.values() {
+            if !window.participating {
+                continue;
+            }
+            viewport_width = viewport_width.max(window.viewport.0);
+            viewport_height = viewport_height.max(window.viewport.1);
+            nodes.extend(window.committed_nodes.iter().cloned());
+        }
+        store.committed.frame_seq = store.committed.frame_seq.saturating_add(1);
+        store.committed.viewport_width = viewport_width;
+        store.committed.viewport_height = viewport_height;
+        store.committed.nodes = nodes;
     }
 
     pub fn live_nodes(&self) -> LiveNodesSnapshot {
@@ -287,7 +370,8 @@ impl DevToolsHub {
         active_layouts: Vec<String>,
         active_slots: Vec<String>,
     ) {
-        let mut next = RouterSnapshot::from_router(router, matched_route, active_layouts, active_slots);
+        let mut next =
+            RouterSnapshot::from_router(router, matched_route, active_layouts, active_slots);
         cap_devtools_router_history(&mut next);
         let next_url = next.current_url.clone();
         let changed = {
@@ -321,12 +405,7 @@ impl DevToolsHub {
         }
     }
 
-    pub fn update_state(
-        &self,
-        page_debug: String,
-        layouts_debug: String,
-        slots_debug: String,
-    ) {
+    pub fn update_state(&self, page_debug: String, layouts_debug: String, slots_debug: String) {
         let changed = {
             let mut state = self.write_state();
             if state.page_state_debug == page_debug
@@ -584,11 +663,8 @@ impl DevToolsHub {
                         );
                     }
                 } else {
-                    let _ = self.export_recording(
-                        format,
-                        path.as_deref().map(Path::new),
-                        draw_cursor,
-                    );
+                    let _ =
+                        self.export_recording(format, path.as_deref().map(Path::new), draw_cursor);
                 }
             }
             DevToolsCommand::InjectInput { .. } => {}
@@ -601,7 +677,117 @@ impl DevToolsHub {
     }
 
     pub fn drain_commands(&self) -> Vec<DevToolsCommand> {
-        self.cmd_rx.try_iter().collect()
+        let mut pending = self.lock_pending_commands();
+        let mut out: Vec<DevToolsCommand> = pending.drain(..).collect();
+        out.extend(self.cmd_rx.try_iter());
+        out
+    }
+
+    /// Drains commands that should run on `window_label`, leaving the rest queued.
+    ///
+    /// `InjectInput` is routed by explicit `window_label`, then by the window that owns
+    /// `test_id`, then by the focused window. Every other command stays on the primary window
+    /// so secondary pollers cannot double-apply navigation or theme changes.
+    pub fn drain_commands_for_window(&self, window_label: &str) -> Vec<DevToolsCommand> {
+        let mut pending = self.lock_pending_commands();
+        let mut queued: Vec<DevToolsCommand> = pending.drain(..).collect();
+        queued.extend(self.cmd_rx.try_iter());
+        let mut mine = Vec::new();
+        let mut deferred = VecDeque::new();
+        for cmd in queued {
+            if self.command_targets_window(window_label, &cmd) {
+                mine.push(cmd);
+            } else {
+                deferred.push_back(cmd);
+            }
+        }
+        if deferred.len() > COMMAND_CHANNEL_CAPACITY {
+            // `try_send` drops the newest commands once the queue is full. Keep that bound
+            // after commands are parked for another window.
+            deferred.truncate(COMMAND_CHANNEL_CAPACITY);
+        }
+        *pending = deferred;
+        mine
+    }
+
+    fn command_targets_window(&self, window_label: &str, cmd: &DevToolsCommand) -> bool {
+        match cmd {
+            DevToolsCommand::InjectInput {
+                window_label: target,
+                test_id,
+                ..
+            } => self.resolve_input_window(target.as_deref(), test_id.as_deref()) == window_label,
+            _ => window_label == PRIMARY_WINDOW_LABEL,
+        }
+    }
+
+    /// Records which window currently has keyboard focus for input routing.
+    pub fn set_focused_window_label(&self, window_label: impl AsRef<str>) {
+        let label = window_label.as_ref().trim();
+        let mut guard = self.lock_focused_window();
+        if label.is_empty() {
+            *guard = None;
+        } else {
+            *guard = Some(label.to_string());
+        }
+    }
+
+    /// Returns the window label last reported as focused.
+    pub fn focused_window_label(&self) -> Option<String> {
+        self.lock_focused_window().clone()
+    }
+
+    /// Picks the window that should receive an input event.
+    ///
+    /// Priority is the explicit `window_label`, then the window that owns `test_id`, then the
+    /// focused window, then the primary window.
+    pub fn resolve_input_window(
+        &self,
+        window_label: Option<&str>,
+        test_id: Option<&str>,
+    ) -> String {
+        if let Some(label) = nonempty_label(window_label) {
+            return label;
+        }
+        if let Some(test_id) = nonempty_label(test_id)
+            && let Some(owner) = self.window_label_for_test_id(&test_id)
+        {
+            return owner;
+        }
+        self.focused_window_label()
+            .unwrap_or_else(|| PRIMARY_WINDOW_LABEL.to_string())
+    }
+
+    /// Returns the window whose committed nodes contain `test_id`.
+    ///
+    /// When several windows share the id, the focused window wins; otherwise the most recently
+    /// committed owner wins.
+    pub fn window_label_for_test_id(&self, test_id: &str) -> Option<String> {
+        let focused = self.focused_window_label();
+        let store = self.lock_live_nodes();
+        let mut fallback: Option<(u64, String)> = None;
+        for (label, window) in &store.windows {
+            if !window.participating {
+                continue;
+            }
+            let owns = window
+                .committed_nodes
+                .iter()
+                .any(|node| node.test_id.as_deref() == Some(test_id));
+            if !owns {
+                continue;
+            }
+            if focused.as_deref() == Some(label.as_str()) {
+                return Some(label.clone());
+            }
+            let replace = fallback
+                .as_ref()
+                .is_none_or(|(seq, _)| window.commit_seq >= *seq);
+            if replace {
+                fallback = Some((window.commit_seq, label.clone()));
+            }
+        }
+        fallback.map(|(_, label)| label)
     }
 
     pub fn style_override(&self, node_id: &str) -> Option<StyleOverride> {
@@ -832,7 +1018,6 @@ impl DevToolsHub {
             .build_trace_bundle(engine, app_title, actions)
     }
 
-
     #[cfg(not(target_arch = "wasm32"))]
     fn spawn_background_export(&self, format: String, path: Option<String>, draw_cursor: bool) {
         let Some(hub) = self.self_ref.upgrade() else {
@@ -873,17 +1058,14 @@ impl DevToolsHub {
             !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty())
         });
         let allowed_dir = self.allowed_export_dir();
-        let target_path = match crate::security::resolve_safe_export_path(
-            &allowed_dir,
-            explicit_path,
-            ext,
-        ) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                self.record_export_outcome(&Err(err.clone()));
-                return Err(err);
-            }
-        };
+        let target_path =
+            match crate::security::resolve_safe_export_path(&allowed_dir, explicit_path, ext) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    self.record_export_outcome(&Err(err.clone()));
+                    return Err(err);
+                }
+            };
 
         // Snapshot trace frames/events only after format & path validation succeed.
         let bundle = self.export_trace_bundle();
@@ -1020,13 +1202,13 @@ impl DevToolsHub {
     }
 
     fn notify_subscribers(&self) {
-        self.lock_subscribers().retain(|sub| match sub.tx.try_send(()) {
-            Ok(()) | Err(flume::TrySendError::Full(())) => true,
-            Err(flume::TrySendError::Disconnected(())) => false,
-        });
+        self.lock_subscribers()
+            .retain(|sub| match sub.tx.try_send(()) {
+                Ok(()) | Err(flume::TrySendError::Full(())) => true,
+                Err(flume::TrySendError::Disconnected(())) => false,
+            });
     }
 }
-
 
 fn cap_devtools_router_history(router: &mut RouterSnapshot) {
     if router.history.len() <= MAX_DEVTOOLS_ROUTER_HISTORY {
@@ -1091,9 +1273,32 @@ fn write_export_bundle(
     }
 }
 
+fn sanitize_viewport(width: f32, height: f32) -> (f32, f32) {
+    (
+        if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        },
+        if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        },
+    )
+}
+
+fn nonempty_label(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::DevToolsInputEvent;
     #[cfg(not(target_arch = "wasm32"))]
     use draki_runtime::ChartOverride;
 
@@ -1111,7 +1316,11 @@ mod tests {
             vec!["sidebar".into()],
         );
         hub.update_theme(ThemeMode::Light, ThemePreference::Light);
-        hub.update_state("Page { count: 3 }".into(), "Layouts {}".into(), "Slots {}".into());
+        hub.update_state(
+            "Page { count: 3 }".into(),
+            "Layouts {}".into(),
+            "Slots {}".into(),
+        );
 
         // Record more than MAX_ACTION_LOG_ENTRIES to verify bounded ring buffer.
         for i in 1..=305u64 {
@@ -1201,7 +1410,9 @@ mod tests {
             },
         });
         assert_eq!(
-            snap.chart_overrides.get("hub-test-chart").and_then(|c| c.smooth),
+            snap.chart_overrides
+                .get("hub-test-chart")
+                .and_then(|c| c.smooth),
             Some(false)
         );
         assert_eq!(rx.try_recv(), Ok(()));
@@ -1271,8 +1482,14 @@ mod tests {
 
         let cmds = hub.drain_commands();
         assert_eq!(cmds.len(), 4);
-        assert!(matches!(cmds[0], DevToolsCommand::RecordStart { fps: Some(24), .. }));
-        assert!(matches!(cmds[1], DevToolsCommand::RecordToggleOverlay { enabled: false }));
+        assert!(matches!(
+            cmds[0],
+            DevToolsCommand::RecordStart { fps: Some(24), .. }
+        ));
+        assert!(matches!(
+            cmds[1],
+            DevToolsCommand::RecordToggleOverlay { enabled: false }
+        ));
         assert!(matches!(cmds[2], DevToolsCommand::RecordStop));
         assert!(matches!(cmds[3], DevToolsCommand::RecordClear));
     }
@@ -1318,7 +1535,12 @@ mod tests {
         assert_eq!(f1.nodes[0].tag.as_deref(), Some("Button"));
         assert_eq!(f1.nodes[0].text.as_deref(), Some("Save"));
         assert_eq!(
-            (f1.nodes[0].x, f1.nodes[0].y, f1.nodes[0].width, f1.nodes[0].height),
+            (
+                f1.nodes[0].x,
+                f1.nodes[0].y,
+                f1.nodes[0].width,
+                f1.nodes[0].height
+            ),
             (120.0, 44.0, 96.0, 36.0)
         );
 
@@ -1352,12 +1574,145 @@ mod tests {
         assert!(f3.nodes.is_empty());
     }
 
+    fn sample_node(node_id: &str, test_id: &str, x: f32) -> LiveNodeBounds {
+        LiveNodeBounds {
+            node_id: node_id.to_string(),
+            test_id: Some(test_id.to_string()),
+            tag: Some("Button".to_string()),
+            text: Some(test_id.to_string()),
+            x,
+            y: 10.0,
+            width: 80.0,
+            height: 24.0,
+        }
+    }
+
+    #[test]
+    fn multi_window_nodes_merge_for_api_nodes_and_input_routes_by_window_label() {
+        let hub = DevToolsHub::new("gpui", "Multi Window", "{}");
+        hub.begin_frame_nodes_for("main", 800.0, 600.0);
+        hub.record_node_bounds(sample_node("page:Home#1", "main-btn", 12.0));
+        hub.commit_frame_nodes_for("main");
+
+        hub.begin_frame_nodes_for("settings", 400.0, 300.0);
+        hub.record_node_bounds(sample_node("page:Settings#1", "settings-btn", 20.0));
+        // Staging the settings frame must not drop the main window's committed nodes.
+        let staged = hub.live_nodes();
+        assert_eq!(staged.nodes.len(), 1);
+        assert_eq!(staged.nodes[0].test_id.as_deref(), Some("main-btn"));
+        hub.commit_frame_nodes_for("settings");
+
+        let merged = hub.live_nodes();
+        assert_eq!(merged.frame_seq, 2);
+        assert_eq!(
+            (merged.viewport_width, merged.viewport_height),
+            (800.0, 600.0)
+        );
+        let body = serde_json::to_string(&merged).expect("serialize /api/nodes snapshot");
+        let parsed: LiveNodesSnapshot =
+            serde_json::from_str(&body).expect("parse /api/nodes snapshot");
+        assert_eq!(parsed, merged);
+        let ids: Vec<_> = parsed
+            .nodes
+            .iter()
+            .filter_map(|node| node.test_id.as_deref())
+            .collect();
+        assert_eq!(ids, vec!["main-btn", "settings-btn"]);
+
+        hub.begin_frame_nodes_for("main", 800.0, 600.0);
+        hub.record_node_bounds(sample_node("page:Home#2", "main-btn-2", 16.0));
+        hub.commit_frame_nodes_for("main");
+        let replaced = hub.live_nodes();
+        let ids: Vec<_> = replaced
+            .nodes
+            .iter()
+            .filter_map(|node| node.test_id.as_deref())
+            .collect();
+        assert_eq!(ids, vec!["main-btn-2", "settings-btn"]);
+
+        hub.clear_window_nodes("settings");
+        let remaining = hub.live_nodes();
+        assert_eq!(remaining.nodes.len(), 1);
+        assert_eq!(remaining.nodes[0].test_id.as_deref(), Some("main-btn-2"));
+        assert_eq!(
+            hub.window_label_for_test_id("main-btn-2").as_deref(),
+            Some("main")
+        );
+        assert_eq!(hub.window_label_for_test_id("settings-btn"), None);
+
+        hub.set_focused_window_label("main");
+        assert_eq!(
+            hub.resolve_input_window(Some("settings"), Some("main-btn-2")),
+            "settings"
+        );
+        assert_eq!(hub.resolve_input_window(None, Some("main-btn-2")), "main");
+        assert_eq!(hub.resolve_input_window(None, Some("missing")), "main");
+        hub.set_focused_window_label("settings");
+        assert_eq!(hub.resolve_input_window(None, None), "settings");
+
+        hub.apply_command(DevToolsCommand::InjectInput {
+            event: DevToolsInputEvent::MouseDown {
+                x: 4.0,
+                y: 8.0,
+                button: PointerButton::Left,
+            },
+            window_label: Some("settings".to_string()),
+            test_id: None,
+        });
+        hub.apply_command(DevToolsCommand::InjectInput {
+            event: DevToolsInputEvent::KeyDown {
+                key: "a".to_string(),
+                modifiers: Vec::new(),
+                text: None,
+            },
+            window_label: None,
+            test_id: Some("main-btn-2".to_string()),
+        });
+        hub.apply_command(DevToolsCommand::InjectInput {
+            event: DevToolsInputEvent::InsertText {
+                text: "focus".to_string(),
+            },
+            window_label: None,
+            test_id: None,
+        });
+        hub.apply_command(DevToolsCommand::RouterBack);
+
+        let settings_cmds = hub.drain_commands_for_window("settings");
+        assert_eq!(settings_cmds.len(), 2);
+        assert!(matches!(
+            &settings_cmds[0],
+            DevToolsCommand::InjectInput {
+                window_label: Some(label),
+                ..
+            } if label == "settings"
+        ));
+        assert!(matches!(
+            &settings_cmds[1],
+            DevToolsCommand::InjectInput {
+                event: DevToolsInputEvent::InsertText { .. },
+                ..
+            }
+        ));
+        let main_cmds = hub.drain_commands_for_window("main");
+        assert_eq!(main_cmds.len(), 2);
+        assert!(matches!(
+            &main_cmds[0],
+            DevToolsCommand::InjectInput {
+                test_id: Some(test_id),
+                ..
+            } if test_id == "main-btn-2"
+        ));
+        assert!(matches!(main_cmds[1], DevToolsCommand::RouterBack));
+        assert!(hub.drain_commands_for_window("settings").is_empty());
+        assert!(hub.drain_commands().is_empty());
+    }
+
     #[test]
     fn hub_export_recording_confines_paths_validates_payloads_and_isolates_local_exports() {
         let allowed = crate::test_support::TempDirGuard::new("hub-allowed");
         let outside = crate::test_support::TempDirGuard::new("hub-outside");
-        let hub = DevToolsHub::new("iced", "Confined", "{}")
-            .with_allowed_export_dir(allowed.path());
+        let hub =
+            DevToolsHub::new("iced", "Confined", "{}").with_allowed_export_dir(allowed.path());
         hub.start_recording(RecorderConfig::default());
         hub.record_pointer_down(10.0, 20.0, PointerButton::Left, Some("save-btn".into()));
 
@@ -1365,7 +1720,10 @@ mod tests {
         let saved = hub
             .export_recording("trace", Some(Path::new("nested/ok.draki-trace.json")), true)
             .expect("safe relative path inside allowed dir");
-        assert_eq!(saved, allowed.path().join("nested").join("ok.draki-trace.json"));
+        assert_eq!(
+            saved,
+            allowed.path().join("nested").join("ok.draki-trace.json")
+        );
         let loaded = DrakiTraceBundle::load_from_path(&saved).expect("load persisted trace");
         assert_eq!(loaded.engine, "iced");
         assert_eq!(loaded.app_title, "Confined");
@@ -1381,8 +1739,14 @@ mod tests {
         // Traversal, leading '-', and outside absolute paths are rejected with exact errors.
         let outside_target = outside.path().join("escape.draki-trace.json");
         let rejected_cases: &[(&Path, &str)] = &[
-            (Path::new("../escape.draki-trace.json"), "parent directory traversal"),
-            (Path::new("-flag.draki-trace.json"), "must not start with '-'"),
+            (
+                Path::new("../escape.draki-trace.json"),
+                "parent directory traversal",
+            ),
+            (
+                Path::new("-flag.draki-trace.json"),
+                "must not start with '-'",
+            ),
             (outside_target.as_path(), "outside allowed export directory"),
         ];
         for &(bad, expected_substr) in rejected_cases {
@@ -1486,7 +1850,9 @@ mod tests {
         assert_eq!(styles.len(), MAX_STYLE_OVERRIDES);
         assert!(!styles.contains_key("node-0000"));
         assert_eq!(
-            styles.get("node-extra").and_then(|style| style.bg.as_deref()),
+            styles
+                .get("node-extra")
+                .and_then(|style| style.bg.as_deref()),
             Some("#abcdef")
         );
 
@@ -1499,7 +1865,10 @@ mod tests {
         assert_eq!(snap.router.history.len(), MAX_DEVTOOLS_ROUTER_HISTORY);
         assert_eq!(snap.router.cursor, MAX_DEVTOOLS_ROUTER_HISTORY - 1);
         let newest = format!("/hist/{}", MAX_DEVTOOLS_ROUTER_HISTORY + 19);
-        assert_eq!(snap.router.history.last().map(String::as_str), Some(newest.as_str()));
+        assert_eq!(
+            snap.router.history.last().map(String::as_str),
+            Some(newest.as_str())
+        );
         assert_ne!(snap.router.history.first().map(String::as_str), Some("/"));
     }
 }

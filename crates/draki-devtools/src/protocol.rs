@@ -208,7 +208,8 @@ pub fn parse_hex_rgba(hex: &str) -> Option<(u8, u8, u8, f32)> {
             _ => None,
         }
     };
-    let hex_byte = |hi: u8, lo: u8| -> Option<u8> { Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?) };
+    let hex_byte =
+        |hi: u8, lo: u8| -> Option<u8> { Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?) };
 
     match bytes.len() {
         3 => {
@@ -412,6 +413,12 @@ pub enum DevToolsCommand {
     },
     InjectInput {
         event: DevToolsInputEvent,
+        /// Explicit target window. Wins over `test_id` and the focused window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_label: Option<String>,
+        /// Routes to the window whose live nodes contain this `test_id` when `window_label` is absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_id: Option<String>,
     },
 }
 
@@ -495,6 +502,8 @@ mod tests {
                 r#"{"type":"inject_input","event":{"action":"mouse_move","x":12.5,"y":34.0}}"#,
                 DevToolsCommand::InjectInput {
                     event: DevToolsInputEvent::MouseMove { x: 12.5, y: 34.0 },
+                    window_label: None,
+                    test_id: None,
                 },
             ),
             (
@@ -505,6 +514,8 @@ mod tests {
                         y: 44.0,
                         button: PointerButton::Left,
                     },
+                    window_label: None,
+                    test_id: None,
                 },
             ),
             (
@@ -515,6 +526,8 @@ mod tests {
                         y: 44.0,
                         button: PointerButton::Right,
                     },
+                    window_label: None,
+                    test_id: None,
                 },
             ),
             (
@@ -526,6 +539,8 @@ mod tests {
                         delta_x: 0.0,
                         delta_y: -3.0,
                     },
+                    window_label: None,
+                    test_id: None,
                 },
             ),
             (
@@ -536,6 +551,8 @@ mod tests {
                         modifiers: Vec::new(),
                         text: None,
                     },
+                    window_label: None,
+                    test_id: None,
                 },
             ),
             (
@@ -545,6 +562,8 @@ mod tests {
                         key: "a".into(),
                         modifiers: vec!["cmd".into()],
                     },
+                    window_label: None,
+                    test_id: None,
                 },
             ),
             (
@@ -553,6 +572,8 @@ mod tests {
                     event: DevToolsInputEvent::InsertText {
                         text: "hello".into(),
                     },
+                    window_label: None,
+                    test_id: None,
                 },
             ),
         ];
@@ -568,6 +589,8 @@ mod tests {
                 modifiers: vec!["cmd".into()],
                 text: None,
             },
+            window_label: None,
+            test_id: None,
         })
         .expect("serialize key_down");
         assert_eq!(key_no_text["type"], "inject_input");
@@ -580,6 +603,8 @@ mod tests {
                 modifiers: vec!["shift".into()],
                 text: Some("A".into()),
             },
+            window_label: None,
+            test_id: None,
         })
         .expect("serialize key_down with text");
         assert_eq!(key_with_text["event"]["text"], "A");

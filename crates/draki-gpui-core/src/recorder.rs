@@ -89,6 +89,15 @@ fn extract_key_label(keystroke: &Keystroke) -> String {
 /// Passive capture never calls `cx.stop_propagation()`, so every interaction reaches the
 /// underlying application normally.
 pub fn wrap_root_with_recorder(content: AnyElement, hub: Arc<DevToolsHub>) -> AnyElement {
+    wrap_root_with_recorder_for_window(content, hub, "")
+}
+
+/// Wraps `content` with recorder chrome and a per-window live-node frame scope.
+pub fn wrap_root_with_recorder_for_window(
+    content: AnyElement,
+    hub: Arc<DevToolsHub>,
+    window_label: &str,
+) -> AnyElement {
     let key_down_hub = Arc::clone(&hub);
     let key_up_hub = Arc::clone(&hub);
     let canvas_hub = Arc::clone(&hub);
@@ -160,9 +169,10 @@ pub fn wrap_root_with_recorder(content: AnyElement, hub: Arc<DevToolsHub>) -> An
                 key_up_hub.record_key_up(key);
             }
         })
-        .child(crate::devtools::wrap_frame_bounds_scope(
+        .child(crate::devtools::wrap_frame_bounds_scope_for_window(
             content,
             Arc::clone(&hub),
+            window_label,
         ))
         .child(overlay_canvas)
         .when_some(rec_badge, |this, badge| this.child(badge))

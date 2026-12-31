@@ -9,7 +9,7 @@ use std::task::{Poll, Waker};
 
 use draki_runtime::{
     AppCommand, AppLifecycle, CommandReceiver, HostWindowConfig, PRIMARY_WINDOW_LABEL, SystemEvent,
-    ThemeMessage, ThemeMode, WindowCommand, WindowHandleRef, WindowOpenOptions,
+    ThemeMessage, ThemeMode, ThemePreference, WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Pixels, Render,
@@ -19,7 +19,10 @@ use gpui::{
 use gpui_component::Root;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
-use crate::theme::{apply_theme, from_gpui_theme_mode, sync_system_theme};
+use crate::theme::{
+    apply_theme, current_theme_preference, from_gpui_theme_mode, set_current_theme_preference,
+    sync_system_theme, theme_preference_from_message,
+};
 
 /// Declarative window and theme configuration passed to [`run_app`], [`run_app_with_lifecycle`],
 /// and [`run_multi_window_app`].
@@ -277,7 +280,8 @@ trait WindowCommandTarget {
     fn activate(&mut self);
     fn is_maximized(&self) -> bool;
     fn zoom(&mut self);
-    fn hide_app(&mut self);
+    /// Hides only this target window. Must not hide the process or any other window.
+    fn hide_window(&mut self);
     fn activate_app_and_window(&mut self);
     fn close(&mut self);
 }
@@ -307,8 +311,10 @@ impl WindowCommandTarget for (&mut Window, &mut App) {
         self.0.zoom_window();
     }
 
-    fn hide_app(&mut self) {
-        self.1.hide();
+    fn hide_window(&mut self) {
+        // Never call `cx.hide()` / `platform.hide()`: on macOS that is `NSApplication::hide`
+        // and would order out every window, including an independently opened Settings window.
+        hide_target_window(self.0);
     }
 
     fn activate_app_and_window(&mut self) {
@@ -332,7 +338,7 @@ fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowComma
                 target.zoom();
             }
         }
-        WindowCommand::SetVisible(false) => target.hide_app(),
+        WindowCommand::SetVisible(false) => target.hide_window(),
         WindowCommand::SetVisible(true) | WindowCommand::Focus => target.activate_app_and_window(),
         WindowCommand::Close => target.close(),
         WindowCommand::SetPosition { .. }
@@ -349,6 +355,94 @@ fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowComma
 pub fn apply_window_command(command: WindowCommand, window: &mut Window, cx: &mut App) {
     let mut target = (window, cx);
     apply_window_command_to(command, &mut target);
+}
+
+/// Hides `window` alone. Platforms without a single-window hide API no-op instead of hiding the app.
+fn hide_target_window(window: &Window) {
+    #[cfg(target_os = "macos")]
+    hide_target_window_macos(window);
+    #[cfg(target_os = "windows")]
+    hide_target_window_windows(window);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hide_target_window_macos(window: &Window) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::RawWindowHandle;
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+    // SAFETY: `ns_view` is the live GPUI NSView for `window` on the main thread. `orderOut:`
+    // only removes that NSWindow from the screen; it does not hide NSApplication.
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if !ns_window.is_null() {
+            let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn hide_target_window_windows(window: &Window) {
+    use std::ffi::c_void;
+
+    use raw_window_handle::RawWindowHandle;
+
+    const SW_HIDE: i32 = 0;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+    }
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut c_void;
+    // SAFETY: `hwnd` is the live GPUI HWND for `window`. SW_HIDE affects only that window.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+fn apply_startup_theme(config_mode: ThemeMode, cx: &mut App) {
+    let mode = match current_theme_preference() {
+        Some(ThemePreference::Light) => ThemeMode::Light,
+        Some(ThemePreference::Dark) => ThemeMode::Dark,
+        Some(ThemePreference::System) | None => config_mode,
+    };
+    apply_theme(mode, None, cx);
+}
+
+fn apply_inherited_window_theme(window: &mut Window, cx: &mut App) {
+    match current_theme_preference() {
+        Some(ThemePreference::Light) => apply_theme(ThemeMode::Light, Some(window), cx),
+        Some(ThemePreference::Dark) => apply_theme(ThemeMode::Dark, Some(window), cx),
+        Some(ThemePreference::System) | None => {}
+    }
+}
+
+fn remember_theme_message(msg: ThemeMessage, resolved_mode: ThemeMode) {
+    set_current_theme_preference(theme_preference_from_message(msg, resolved_mode));
+}
+
+fn release_devtools_window(label: &str) {
+    #[cfg(feature = "devtools")]
+    crate::devtools::clear_shared_window_nodes(label);
+    #[cfg(not(feature = "devtools"))]
+    let _ = label;
 }
 
 #[derive(Default)]
@@ -497,6 +591,7 @@ fn apply_standalone_theme_command(
             mode
         }
     };
+    remember_theme_message(msg, resolved);
     if let Some(lc) = lifecycle.upgrade() {
         let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
         guard.dispatch_event(&SystemEvent::ThemeChanged(resolved));
@@ -604,7 +699,7 @@ where
             let _ = cx.text_system().add_fonts(config.embedded_fonts.clone());
         }
 
-        apply_theme(config.default_theme, None, cx);
+        apply_startup_theme(config.default_theme, cx);
 
         let options = build_window_options(&config, cx);
         let mut build_slot = Some(build_view);
@@ -686,7 +781,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
             let _ = cx.text_system().add_fonts(config.embedded_fonts.clone());
         }
 
-        apply_theme(config.default_theme, None, cx);
+        apply_startup_theme(config.default_theme, cx);
 
         let boot_result = {
             let mut guard = lifecycle.lock().expect("gpui app lifecycle mutex poisoned");
@@ -980,6 +1075,7 @@ where
     V: Render + 'static,
     F: Fn(WindowOpenContext, &mut Window, &mut Context<V>) -> V + 'static,
 {
+    apply_inherited_window_theme(window, cx);
     if let Some(lc) = lifecycle.upgrade() {
         notify_window_ready_with_label(&open_ctx.label, window, &lc);
     }
@@ -1118,6 +1214,19 @@ where
             );
         }
         AppCommand::Theme(theme_msg) => {
+            match theme_msg {
+                ThemeMessage::SetLight => {
+                    set_current_theme_preference(ThemePreference::Light);
+                }
+                ThemeMessage::SetDark => {
+                    set_current_theme_preference(ThemePreference::Dark);
+                }
+                ThemeMessage::SetSystem => {
+                    set_current_theme_preference(ThemePreference::System);
+                }
+                // Toggle's explicit Light/Dark result is recorded by the window that applies it.
+                ThemeMessage::Toggle => {}
+            }
             for (any_window, view) in registry_all(&ctx.registry) {
                 let _ = cx.update_window(any_window, |_root, window, cx| {
                     view.update(cx, |v, cx| {
@@ -1180,7 +1289,7 @@ pub fn run_multi_window_app<V, F, H>(
                 .add_fonts(primary_config.embedded_fonts.clone());
         }
 
-        apply_theme(primary_config.default_theme, None, cx);
+        apply_startup_theme(primary_config.default_theme, cx);
 
         let boot_result = {
             let mut guard = lifecycle.lock().expect("gpui app lifecycle mutex poisoned");
@@ -1228,6 +1337,9 @@ pub fn run_multi_window_app<V, F, H>(
                 (label, guard.len())
             };
             if let Some(label) = closed_label {
+                // Failed duplicate registration also emits WindowClosed, but it must not
+                // drop live nodes for a window that is still open.
+                release_devtools_window(&label);
                 publish_window_closed(label, remaining, &close_lifecycle, &close_shutdown, cx);
             }
         })
@@ -1510,6 +1622,64 @@ mod tests {
         }
     }
 
+    struct MockDesktop {
+        app_hidden: bool,
+        visible: HashMap<String, bool>,
+    }
+
+    struct MockDesktopWindow {
+        label: String,
+        desktop: Arc<Mutex<MockDesktop>>,
+        ops: Vec<String>,
+    }
+
+    impl WindowCommandTarget for MockDesktopWindow {
+        fn set_title(&mut self, title: &str) {
+            self.ops.push(format!("title:{title}"));
+        }
+
+        fn resize(&mut self, width: f32, height: f32) {
+            self.ops.push(format!("resize:{width}x{height}"));
+        }
+
+        fn minimize(&mut self) {
+            self.ops.push("minimize".to_string());
+        }
+
+        fn activate(&mut self) {
+            self.ops.push("activate".to_string());
+        }
+
+        fn is_maximized(&self) -> bool {
+            false
+        }
+
+        fn zoom(&mut self) {
+            self.ops.push("zoom".to_string());
+        }
+
+        fn hide_window(&mut self) {
+            let mut desk = self.desktop.lock().expect("mock desktop mutex poisoned");
+            if let Some(visible) = desk.visible.get_mut(&self.label) {
+                *visible = false;
+            }
+            self.ops.push("hide_window".to_string());
+        }
+
+        fn activate_app_and_window(&mut self) {
+            let mut desk = self.desktop.lock().expect("mock desktop mutex poisoned");
+            desk.app_hidden = false;
+            if let Some(visible) = desk.visible.get_mut(&self.label) {
+                *visible = true;
+            }
+            self.ops.push("focus".to_string());
+        }
+
+        fn close(&mut self) {
+            self.ops.push("close".to_string());
+        }
+    }
+
     #[derive(Default)]
     struct MockWindowTarget {
         maximized: bool,
@@ -1544,8 +1714,8 @@ mod tests {
             self.ops.push(format!("zoom:{}", self.maximized));
         }
 
-        fn hide_app(&mut self) {
-            self.ops.push("hide".to_string());
+        fn hide_window(&mut self) {
+            self.ops.push("hide_window".to_string());
         }
 
         fn activate_app_and_window(&mut self) {
@@ -1600,11 +1770,45 @@ mod tests {
                 "resize:800x600",
                 "minimize",
                 "activate",
-                "hide",
+                "hide_window",
                 "focus",
                 "close",
             ]
         );
+    }
+
+    #[test]
+    fn set_visible_false_hides_only_the_target_window_in_multi_window_mode() {
+        let desktop = Arc::new(Mutex::new(MockDesktop {
+            app_hidden: false,
+            visible: HashMap::from([("main".to_string(), true), ("settings".to_string(), true)]),
+        }));
+        let mut main = MockDesktopWindow {
+            label: "main".to_string(),
+            desktop: Arc::clone(&desktop),
+            ops: Vec::new(),
+        };
+        let settings = MockDesktopWindow {
+            label: "settings".to_string(),
+            desktop: Arc::clone(&desktop),
+            ops: Vec::new(),
+        };
+
+        apply_window_command_to(WindowCommand::SetVisible(false), &mut main);
+
+        let desk = desktop.lock().expect("mock desktop mutex poisoned");
+        assert_eq!(desk.visible.get("main"), Some(&false));
+        assert_eq!(
+            desk.visible.get("settings"),
+            Some(&true),
+            "hiding the main launcher must not hide the settings window"
+        );
+        assert!(
+            !desk.app_hidden,
+            "SetVisible(false) must not hide the whole application"
+        );
+        assert_eq!(main.ops, vec!["hide_window".to_string()]);
+        assert!(settings.ops.is_empty());
     }
 
     #[test]

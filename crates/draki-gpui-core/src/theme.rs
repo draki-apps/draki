@@ -1,8 +1,67 @@
 //! Theme bridge between target-agnostic [`draki_runtime::ThemeMode`] and `gpui-component`.
 
-use draki_runtime::ThemeMode;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use draki_runtime::{ThemeMessage, ThemeMode, ThemePreference};
 use gpui::{App, Window, WindowAppearance};
 use gpui_component::{Theme, ThemeMode as GpuiThemeMode};
+
+const THEME_PREF_UNSET: u8 = 0;
+const THEME_PREF_SYSTEM: u8 = 1;
+const THEME_PREF_LIGHT: u8 = 2;
+const THEME_PREF_DARK: u8 = 3;
+
+static PROCESS_THEME_PREFERENCE: AtomicU8 = AtomicU8::new(THEME_PREF_UNSET);
+
+/// Returns the process-wide theme preference, if any window has set one.
+///
+/// Newly opened windows should inherit this value instead of restarting from the
+/// config default. `None` means no window has chosen a preference yet.
+pub fn current_theme_preference() -> Option<ThemePreference> {
+    match PROCESS_THEME_PREFERENCE.load(Ordering::Acquire) {
+        THEME_PREF_SYSTEM => Some(ThemePreference::System),
+        THEME_PREF_LIGHT => Some(ThemePreference::Light),
+        THEME_PREF_DARK => Some(ThemePreference::Dark),
+        _ => None,
+    }
+}
+
+/// Remembers `preference` for every window subsequently created in this process.
+pub fn set_current_theme_preference(preference: ThemePreference) {
+    let tag = match preference {
+        ThemePreference::System => THEME_PREF_SYSTEM,
+        ThemePreference::Light => THEME_PREF_LIGHT,
+        ThemePreference::Dark => THEME_PREF_DARK,
+    };
+    PROCESS_THEME_PREFERENCE.store(tag, Ordering::Release);
+}
+
+/// Clears the process-wide theme preference so the next window uses its config default.
+pub fn reset_current_theme_preference() {
+    PROCESS_THEME_PREFERENCE.store(THEME_PREF_UNSET, Ordering::Release);
+}
+
+/// Maps a handled [`ThemeMessage`] to the preference that should be shared process-wide.
+///
+/// `resolved_mode` is the mode after the message is applied. Toggle becomes an explicit
+/// Light or Dark preference so a later window does not fall back to System.
+pub fn theme_preference_from_message(
+    msg: ThemeMessage,
+    resolved_mode: ThemeMode,
+) -> ThemePreference {
+    match msg {
+        ThemeMessage::SetLight => ThemePreference::Light,
+        ThemeMessage::SetDark => ThemePreference::Dark,
+        ThemeMessage::SetSystem => ThemePreference::System,
+        ThemeMessage::Toggle => {
+            if resolved_mode.is_dark() {
+                ThemePreference::Dark
+            } else {
+                ThemePreference::Light
+            }
+        }
+    }
+}
 
 /// Converts a Draki [`ThemeMode`] into `gpui_component::ThemeMode`.
 #[inline]
@@ -78,7 +137,11 @@ pub fn sync_system_theme(window: Option<&mut Window>, cx: &mut App) -> ThemeMode
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    static THEME_PREF_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn theme_mode_roundtrips_between_draki_and_gpui_component() {
@@ -92,6 +155,39 @@ mod tests {
         );
         assert!(!to_gpui_theme_mode(ThemeMode::Light).is_dark());
         assert!(to_gpui_theme_mode(ThemeMode::Dark).is_dark());
+    }
+
+    #[test]
+    fn process_theme_preference_is_unset_until_a_window_chooses_one() {
+        let _guard = THEME_PREF_TEST_LOCK
+            .lock()
+            .expect("theme preference test lock poisoned");
+        reset_current_theme_preference();
+        assert_eq!(current_theme_preference(), None);
+
+        set_current_theme_preference(ThemePreference::Dark);
+        assert_eq!(current_theme_preference(), Some(ThemePreference::Dark));
+        // A new window's config default (System) must not win once a preference exists.
+        let inherited = current_theme_preference().unwrap_or(ThemePreference::System);
+        assert_eq!(inherited, ThemePreference::Dark);
+
+        set_current_theme_preference(ThemePreference::Light);
+        assert_eq!(
+            current_theme_preference().unwrap_or(ThemePreference::System),
+            ThemePreference::Light
+        );
+        set_current_theme_preference(theme_preference_from_message(
+            ThemeMessage::SetSystem,
+            ThemeMode::Light,
+        ));
+        assert_eq!(current_theme_preference(), Some(ThemePreference::System));
+        set_current_theme_preference(theme_preference_from_message(
+            ThemeMessage::Toggle,
+            ThemeMode::Dark,
+        ));
+        assert_eq!(current_theme_preference(), Some(ThemePreference::Dark));
+        reset_current_theme_preference();
+        assert_eq!(current_theme_preference(), None);
     }
 
     #[test]

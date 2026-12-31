@@ -44,8 +44,9 @@ pub use markdown::{
 };
 pub use qrcode::{DrakiQrCode, encode_qr_matrix};
 pub use theme::{
-    apply_theme, from_gpui_theme_mode, from_window_appearance, sync_system_theme,
-    to_gpui_theme_mode,
+    apply_theme, current_theme_preference, from_gpui_theme_mode, from_window_appearance,
+    reset_current_theme_preference, set_current_theme_preference, sync_system_theme,
+    theme_preference_from_message, to_gpui_theme_mode,
 };
 pub use widgets::{
     InputChangeCallback, InputHost, InputSubmitCallback, SelectConfirmCallback,
