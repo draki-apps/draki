@@ -56,35 +56,14 @@ homepage = "https://draki-apps.github.io/draki/"
 readme = "README.md"
 
 [workspace.dependencies]
-draki = { version = "0.1.0", path = "crates/draki" }
 draki-bundler = { version = "0.1.0", path = "crates/draki-bundler" }
 draki-chart = { version = "0.1.0", path = "crates/draki-chart" }
-draki-cli = { version = "0.1.0", path = "crates/draki-cli" }
 draki-contract = { version = "0.1.0", path = "crates/draki-contract" }
 draki-devtools = { version = "0.1.0", path = "crates/draki-devtools" }
 draki-gpui-core = { version = "0.1.0", path = "crates/draki-gpui-core" }
-draki-iced-core = { version = "0.1.0", path = "crates/draki-iced-core" }
 draki-motion = { version = "0.1.0", path = "crates/draki-motion" }
 draki-ops = { version = "0.1.0", path = "crates/draki-ops" }
-draki-plugin-a11y = { version = "0.1.0", path = "plugins/draki-plugin-a11y" }
-draki-plugin-autostart = { version = "0.1.0", path = "plugins/draki-plugin-autostart" }
-draki-plugin-clipboard = { version = "0.1.0", path = "plugins/draki-plugin-clipboard" }
-draki-plugin-deep-link = { version = "0.1.0", path = "plugins/draki-plugin-deep-link" }
-draki-plugin-dialog = { version = "0.1.0", path = "plugins/draki-plugin-dialog" }
-draki-plugin-dnd = { version = "0.1.0", path = "plugins/draki-plugin-dnd" }
-draki-plugin-global-hotkey = { version = "0.1.0", path = "plugins/draki-plugin-global-hotkey" }
-draki-plugin-i18n = { version = "0.1.0", path = "plugins/draki-plugin-i18n" }
-draki-plugin-menu = { version = "0.1.0", path = "plugins/draki-plugin-menu" }
-draki-plugin-multi-window = { version = "0.1.0", path = "plugins/draki-plugin-multi-window" }
-draki-plugin-notification = { version = "0.1.0", path = "plugins/draki-plugin-notification" }
-draki-plugin-opener = { version = "0.1.0", path = "plugins/draki-plugin-opener" }
 draki-plugin-screenshot = { version = "0.1.0", path = "plugins/draki-plugin-screenshot" }
-draki-plugin-secret-store = { version = "0.1.0", path = "plugins/draki-plugin-secret-store" }
-draki-plugin-single-instance = { version = "0.1.0", path = "plugins/draki-plugin-single-instance" }
-draki-plugin-tray = { version = "0.1.0", path = "plugins/draki-plugin-tray" }
-draki-plugin-updater = { version = "0.1.0", path = "plugins/draki-plugin-updater" }
-draki-plugin-virtual = { version = "0.1.0", path = "plugins/draki-plugin-virtual" }
-draki-plugin-window = { version = "0.1.0", path = "plugins/draki-plugin-window" }
 draki-runtime = { version = "0.1.0", path = "crates/draki-runtime" }
 draki-web-core = { version = "0.1.0", path = "crates/draki-web-core" }
 

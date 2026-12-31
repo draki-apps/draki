@@ -131,6 +131,10 @@ fn accept_loop(
         }
     }
 
+    // Close the listening socket before waiting on active worker threads so
+    // the port stops accepting connections immediately upon shutdown.
+    drop(listener);
+
     for handle in workers {
         let _ = handle.join();
     }
