@@ -2420,4 +2420,228 @@ mod tests {
             vec![(Version::new(2, 0, 0), payload)]
         );
     }
+
+    #[test]
+    fn signed_bundler_manifest_verifies_and_rejects_field_tampering() {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        use draki_bundler::{
+            BundleArtifact, BundleConfig, BundleOptions, UpdaterBundleConfig, UpdaterSigningConfig,
+            updater::write_update_manifest,
+        };
+        use draki_runtime::BundleFormat;
+        use std::fs;
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("generate Ed25519 keypair");
+        let signing_key =
+            Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse generated PKCS#8");
+        let verifying_key: [u8; 32] = signing_key
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("Ed25519 public key is 32 bytes");
+        let private_key = encode_base64_std(pkcs8.as_ref());
+
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let artifact = b"signed draki-bundler artifact for updater verification".to_vec();
+        let out_dir = tmp.path().join("out");
+        let dmg_path = out_dir.join("dmg/Draki_2.0.0_aarch64.dmg");
+        fs::create_dir_all(dmg_path.parent().unwrap()).unwrap();
+        fs::write(&dmg_path, &artifact).unwrap();
+
+        const PLATFORM: &str = "aarch64-apple-darwin";
+        const PUB_DATE: &str = "2026-12-31T00:00:00Z";
+        let options = BundleOptions {
+            project_dir: tmp.path().to_path_buf(),
+            binary_path: tmp.path().join("draki"),
+            binary_name: "draki".to_string(),
+            out_dir,
+            target_triple: PLATFORM.to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::Dmg],
+            config: BundleConfig {
+                product_name: Some("Draki".to_string()),
+                identifier: Some("dev.draki.sample".to_string()),
+                version: Some("2.0.0".to_string()),
+                updater: UpdaterBundleConfig {
+                    enabled: Some(true),
+                    endpoints: vec!["https://updates.draki.dev/{{target}}/latest.json".to_string()],
+                    channel: Some("stable".to_string()),
+                    pubkey: None,
+                    pub_date: Some(PUB_DATE.to_string()),
+                    signing: UpdaterSigningConfig {
+                        private_key: Some(private_key),
+                    },
+                },
+                ..BundleConfig::default()
+            },
+            plugin_metadata: draki_runtime::PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: true,
+            tool_search_paths: Some(Vec::new()),
+        };
+        let manifest_path = write_update_manifest(
+            &options,
+            &[BundleArtifact {
+                format: BundleFormat::Dmg,
+                path: dmg_path,
+                notes: Vec::new(),
+            }],
+        )
+        .expect("draki-bundler must write a signed update manifest");
+        let manifest_raw = fs::read_to_string(&manifest_path).expect("read update-manifest.json");
+        let parsed =
+            UpdateManifest::from_json(&manifest_raw).expect("updater parses bundler manifest");
+        let release = parsed
+            .platforms
+            .get(PLATFORM)
+            .expect("signed platform entry");
+        assert!(
+            release.manifest_signature.is_some(),
+            "bundler must sign the manifest"
+        );
+        assert!(
+            release.signature.is_some(),
+            "bundler must sign the artifact"
+        );
+        assert!(
+            release.blockmap_sha256.is_some(),
+            "bundler must hash the blockmap"
+        );
+
+        let endpoint = "https://updates.draki.dev/aarch64-apple-darwin/latest.json";
+        let run_check = |manifest: &str, platform: &str, allow_downgrade: bool| {
+            let transport = Arc::new(MockTransport::ok(
+                manifest.to_string(),
+                artifact.clone(),
+                Vec::new(),
+            ));
+            let mut config = UpdaterConfig::new("1.0.0", endpoint)
+                .unwrap()
+                .with_platform_key(platform)
+                .with_verifying_key(verifying_key);
+            if allow_downgrade {
+                config = config.with_allow_downgrade(true);
+            }
+            UpdaterEngine::new(
+                config,
+                transport,
+                Arc::new(RecordingInstaller::new()),
+                Arc::new(DummyUpdateListener),
+            )
+            .check_for_update()
+        };
+
+        let installer = Arc::new(RecordingInstaller::new());
+        let transport = Arc::new(MockTransport::ok(
+            manifest_raw.clone(),
+            artifact.clone(),
+            Vec::new(),
+        ));
+        let engine = UpdaterEngine::new(
+            UpdaterConfig::new("1.0.0", endpoint)
+                .unwrap()
+                .with_platform_key(PLATFORM)
+                .with_verifying_key(verifying_key),
+            Arc::clone(&transport) as Arc<dyn UpdateTransport>,
+            Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+        let available = match engine.check_for_update() {
+            Ok(UpdateCheckResult::Available(update)) => update,
+            other => panic!("signed manifest must offer an update, got {other:?}"),
+        };
+        engine
+            .download_and_install(&available)
+            .expect("signed download and install must succeed");
+        assert_eq!(
+            installer.payloads(),
+            vec![(Version::new(2, 0, 0), artifact.clone())]
+        );
+
+        let value: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+        let mut downgrade = value.clone();
+        downgrade["version"] = serde_json::json!("0.9.0");
+        assert!(
+            run_check(&downgrade.to_string(), PLATFORM, false).is_err(),
+            "downgraded version must be rejected"
+        );
+        assert!(
+            matches!(
+                run_check(&downgrade.to_string(), PLATFORM, true),
+                Err(UpdaterError::InvalidSignature(_))
+            ),
+            "downgrade must fail signature verification even when downgrades are allowed"
+        );
+
+        let mut upgraded = value.clone();
+        upgraded["version"] = serde_json::json!("3.0.0");
+        assert!(matches!(
+            run_check(&upgraded.to_string(), PLATFORM, false),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+
+        let mut renamed = value.clone();
+        let entry = renamed["platforms"]
+            .as_object_mut()
+            .unwrap()
+            .remove(PLATFORM)
+            .unwrap();
+        renamed["platforms"]
+            .as_object_mut()
+            .unwrap()
+            .insert("x86_64-apple-darwin".to_string(), entry);
+        assert!(matches!(
+            run_check(&renamed.to_string(), "x86_64-apple-darwin", false),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+
+        let mut url_tamper = value.clone();
+        url_tamper["platforms"][PLATFORM]["url"] =
+            serde_json::json!("https://updates.draki.dev/aarch64-apple-darwin/dmg/tampered.dmg");
+        let mut size_tamper = value.clone();
+        let size = size_tamper["platforms"][PLATFORM]["size"].as_u64().unwrap();
+        size_tamper["platforms"][PLATFORM]["size"] = serde_json::json!(size + 1);
+        let mut sha_tamper = value.clone();
+        let mut sha = sha_tamper["platforms"][PLATFORM]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let flipped = if sha.ends_with('a') { 'b' } else { 'a' };
+        sha.pop();
+        sha.push(flipped);
+        sha_tamper["platforms"][PLATFORM]["sha256"] = serde_json::json!(sha);
+        let mut blockmap_tamper = value.clone();
+        let mut blockmap_sha = blockmap_tamper["platforms"][PLATFORM]["blockmap_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let flipped_block = if blockmap_sha.ends_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        blockmap_sha.pop();
+        blockmap_sha.push(flipped_block);
+        blockmap_tamper["platforms"][PLATFORM]["blockmap_sha256"] = serde_json::json!(blockmap_sha);
+        let mut date_tamper = value.clone();
+        date_tamper["pub_date"] = serde_json::json!("1999-01-01T00:00:00Z");
+
+        for (label, tampered) in [
+            ("url", url_tamper),
+            ("size", size_tamper),
+            ("sha256", sha_tamper),
+            ("blockmap_sha256", blockmap_tamper),
+            ("pub_date", date_tamper),
+        ] {
+            assert!(
+                matches!(
+                    run_check(&tampered.to_string(), PLATFORM, false),
+                    Err(UpdaterError::InvalidSignature(_))
+                ),
+                "tampered {label} must be rejected by manifest signature verification"
+            );
+        }
+    }
 }

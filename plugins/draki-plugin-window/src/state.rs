@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
     ALL_TARGETS, DESKTOP_TARGETS, EngineKind, GUI_ENGINES, NATIVE_GUI_ENGINES, TargetPlatform,
+    validate_app_id,
 };
 use serde::{Deserialize, Serialize};
 
@@ -202,15 +203,7 @@ impl FileWindowStateStore {
 }
 
 fn is_valid_app_id(raw: &str, trimmed: &str) -> bool {
-    if raw.chars().any(char::is_control) {
-        return false;
-    }
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains("..") {
-        return false;
-    }
-    !trimmed
-        .chars()
-        .any(|ch| matches!(ch, ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|'))
+    validate_app_id(raw).is_ok() && raw == trimmed
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -218,7 +211,11 @@ fn resolve_user_state_dir() -> Result<PathBuf, WindowError> {
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join("Library").join("Application Support"))
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+            })
             .ok_or(WindowError::StateDirUnavailable)
     }
     #[cfg(target_os = "windows")]

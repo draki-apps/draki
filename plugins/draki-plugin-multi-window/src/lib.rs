@@ -11,6 +11,7 @@ use std::sync::Arc;
 use draki_runtime::{
     ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, GUI_ENGINES, PRIMARY_WINDOW_LABEL,
     PluginError, PluginEvent, SystemEvent, TargetPlatform, WindowHandleRef, WindowOpenOptions,
+    json_escape_string, parse_plugin_result_payload,
 };
 use serde::Deserialize;
 
@@ -94,6 +95,7 @@ pub struct MultiWindowPlugin {
     registry: WindowRegistry,
     listener: Arc<dyn MultiWindowEventListener>,
     manager: Option<MultiWindowManager>,
+    web_bridge: Option<WebMultiWindowBridge>,
 }
 
 impl Default for MultiWindowPlugin {
@@ -112,6 +114,7 @@ impl MultiWindowPlugin {
             registry,
             listener: Arc::new(DummyMultiWindowEventListener),
             manager: None,
+            web_bridge: None,
         }
     }
 
@@ -124,7 +127,22 @@ impl MultiWindowPlugin {
             registry,
             listener: Arc::new(DummyMultiWindowEventListener),
             manager: None,
+            web_bridge: None,
         })
+    }
+
+    /// Routes web open/focus/close/broadcast commands through `bridge`.
+    ///
+    /// On [`EngineKind::Web`] or [`TargetPlatform::Wasm`], a bridge is installed automatically
+    /// during boot when one was not configured.
+    pub fn with_web_bridge(mut self, bridge: WebMultiWindowBridge) -> Self {
+        self.web_bridge = Some(bridge);
+        self
+    }
+
+    /// Returns the web bridge used after boot, if web multi-window routing is active.
+    pub fn web_bridge(&self) -> Option<&WebMultiWindowBridge> {
+        self.web_bridge.as_ref()
     }
 
     /// Attaches a [`MultiWindowEventListener`] observing window lifecycle and cross-window messages.
@@ -145,6 +163,30 @@ impl MultiWindowPlugin {
     /// Returns a cloneable [`MultiWindowManager`] once the plugin has booted.
     pub fn manager(&self) -> Result<MultiWindowManager, MultiWindowError> {
         self.manager.clone().ok_or(MultiWindowError::NotBooted)
+    }
+
+    fn ensure_web_bridge(&mut self, ctx: &BootContext) {
+        if self.web_bridge.is_some() {
+            return;
+        }
+        let use_web = ctx.engine() == EngineKind::Web || ctx.target() == TargetPlatform::Wasm;
+        if !use_web {
+            return;
+        }
+        let raw_channel = format!("draki:multi-window:{}", ctx.app_id());
+        let channel = if raw_channel.trim().is_empty()
+            || raw_channel.trim() != raw_channel
+            || raw_channel.chars().any(char::is_control)
+        {
+            "draki:multi-window".to_string()
+        } else {
+            raw_channel
+        };
+        self.web_bridge = Some(
+            WebMultiWindowBridge::new()
+                .with_channel_name(channel)
+                .unwrap_or_else(|_| WebMultiWindowBridge::new()),
+        );
     }
 
     fn handle_window_closed(&mut self, ctx: &BootContext, window_id: &str) {
@@ -194,7 +236,12 @@ impl MultiWindowPlugin {
             )
         });
 
-        let outcome = dispatch_plugin_command(&manager, &event.kind, &event.payload);
+        let outcome = dispatch_plugin_command(
+            &manager,
+            &event.kind,
+            &event.payload,
+            self.web_bridge.as_ref(),
+        );
         match outcome {
             Ok(Some((result_kind, result_payload))) => {
                 let _ = ctx
@@ -219,6 +266,11 @@ fn parse_label_arg(raw: &str) -> Result<String, MultiWindowError> {
         return Ok(parsed.label);
     }
     if trimmed.starts_with('"') {
+        let decoded = parse_plugin_result_payload(trimmed);
+        let roundtrip = format!("\"{}\"", json_escape_string(&decoded));
+        if roundtrip == trimmed {
+            return Ok(decoded);
+        }
         let parsed: String = serde_json::from_str(trimmed)
             .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
         return Ok(parsed);
@@ -227,33 +279,54 @@ fn parse_label_arg(raw: &str) -> Result<String, MultiWindowError> {
 }
 
 fn json_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+    format!("\"{}\"", json_escape_string(value))
+}
+
+fn mirror_web(
+    bridge: Option<&WebMultiWindowBridge>,
+    op: impl FnOnce(&WebMultiWindowBridge) -> Result<(), MultiWindowError>,
+) -> Result<(), MultiWindowError> {
+    if let Some(bridge) = bridge {
+        op(bridge)?;
+    }
+    Ok(())
 }
 
 fn dispatch_plugin_command(
     manager: &MultiWindowManager,
     kind: &str,
     payload: &str,
+    bridge: Option<&WebMultiWindowBridge>,
 ) -> Result<Option<(&'static str, String)>, MultiWindowError> {
     match kind {
         "open" => {
             let opts: WindowOpenOptions = serde_json::from_str(payload)
                 .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
-            let info = manager.open(opts)?;
+            let info = manager.open(opts.clone())?;
+            mirror_web(bridge, |bridge| bridge.open_popup(&opts).map(|_| ()))?;
             Ok(Some(("open_result", json_string(&info.label))))
         }
         "close" => {
             let label = parse_label_arg(payload)?;
             manager.close(&label)?;
+            mirror_web(bridge, |bridge| bridge.close_popup(&label))?;
             Ok(Some(("close_result", json_string(&label))))
         }
         "close_all" => {
+            let labels = manager.registry().secondary_labels();
             let closed = manager.close_all_secondary()?;
+            mirror_web(bridge, |bridge| {
+                for label in &labels {
+                    bridge.close_popup(label)?;
+                }
+                Ok(())
+            })?;
             Ok(Some(("close_all_result", json_string(&closed.to_string()))))
         }
         "focus" => {
             let label = parse_label_arg(payload)?;
             manager.focus(&label)?;
+            mirror_web(bridge, |bridge| bridge.focus_popup(&label))?;
             Ok(Some(("focus_result", json_string(&label))))
         }
         "navigate" => {
@@ -301,13 +374,15 @@ fn dispatch_plugin_command(
         "broadcast" => {
             let req: BroadcastPayload = serde_json::from_str(payload)
                 .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
-            let _ = manager.broadcast(req.from, req.topic, req.payload)?;
+            let message = manager.broadcast(req.from, req.topic, req.payload)?;
+            mirror_web(bridge, |bridge| bridge.post_message(&message))?;
             Ok(None)
         }
         "send_message" => {
             let req: SendMessagePayload = serde_json::from_str(payload)
                 .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
-            let _ = manager.send_message(req.from, &req.to, req.topic, req.payload)?;
+            let message = manager.send_message(req.from, &req.to, req.topic, req.payload)?;
+            mirror_web(bridge, |bridge| bridge.post_message(&message))?;
             Ok(None)
         }
         "list" => {
@@ -339,10 +414,13 @@ impl DrakiPlugin for MultiWindowPlugin {
         if self.manager.is_some() {
             return Ok(());
         }
-        self.config.validate().map_err(|err| PluginError::InitFailed {
-            plugin: PLUGIN_NAME,
-            message: err.to_string(),
-        })?;
+        self.config
+            .validate()
+            .map_err(|err| PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                message: err.to_string(),
+            })?;
+        self.ensure_web_bridge(ctx);
         self.registry.ensure_primary();
         let manager = MultiWindowManager::with_listener(
             ctx.handle().clone(),
@@ -352,7 +430,22 @@ impl DrakiPlugin for MultiWindowPlugin {
         let mut opened_labels: Vec<String> = Vec::with_capacity(self.config.initial_windows.len());
         for window in &self.config.initial_windows {
             match manager.open(window.clone()) {
-                Ok(info) => opened_labels.push(info.label),
+                Ok(info) => {
+                    if let Some(bridge) = &self.web_bridge
+                        && let Err(err) = bridge.open_popup(window)
+                    {
+                        for label in opened_labels.iter().rev() {
+                            let _ = manager.close(label);
+                        }
+                        let _ = manager.close(&info.label);
+                        self.registry.clear();
+                        return Err(PluginError::InitFailed {
+                            plugin: PLUGIN_NAME,
+                            message: err.to_string(),
+                        });
+                    }
+                    opened_labels.push(info.label);
+                }
                 Err(err) => {
                     for label in opened_labels.iter().rev() {
                         let _ = manager.close(label);
@@ -444,7 +537,10 @@ mod tests {
             validate_label(&"a".repeat(65)),
             Err(MultiWindowError::InvalidLabel { .. })
         ));
-        assert_eq!(validate_label("inspector-1_a.b").unwrap(), "inspector-1_a.b");
+        assert_eq!(
+            validate_label("inspector-1_a.b").unwrap(),
+            "inspector-1_a.b"
+        );
 
         assert!(matches!(
             validate_secondary_label("main"),
@@ -460,7 +556,10 @@ mod tests {
                 "expected InvalidRoute for {bad_route:?}"
             );
         }
-        assert_eq!(validate_route("/settings?tab=1").unwrap(), "/settings?tab=1");
+        assert_eq!(
+            validate_route("/settings?tab=1").unwrap(),
+            "/settings?tab=1"
+        );
 
         assert!(matches!(
             validate_open_options(&WindowOpenOptions::new("w1").size(0.0, 500.0)),
@@ -912,7 +1011,10 @@ mod tests {
             AppCommand::Plugin(ev) => {
                 assert_eq!(ev.plugin, PLUGIN_NAME);
                 assert_eq!(ev.kind, "error");
-                assert!(ev.payload.contains("invalid multi-window plugin event payload"));
+                assert!(
+                    ev.payload
+                        .contains("invalid multi-window plugin event payload")
+                );
             }
             other => panic!("expected error plugin event, got {other:?}"),
         }
@@ -1030,6 +1132,118 @@ mod tests {
     }
 
     #[test]
+    fn web_open_focus_close_and_broadcast_flow_through_bridge() {
+        let bridge = WebMultiWindowBridge::new()
+            .with_channel_name("draki:multi-window:e2e")
+            .expect("channel");
+        let plugin = MultiWindowPlugin::new().with_web_bridge(bridge.clone());
+        assert!(plugin.web_bridge().is_some());
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "WebBridge",
+            "dev.draki.web.bridge",
+            EngineKind::Web,
+            TargetPlatform::Wasm,
+            32,
+        );
+        let captured = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&captured);
+        host.on_boot(move |ctx| {
+            *slot.lock().expect("ctx mutex poisoned") = Some(ctx.clone());
+            Ok(())
+        });
+        host.boot().expect("boot host");
+        let ctx = captured
+            .lock()
+            .expect("ctx mutex poisoned")
+            .take()
+            .expect("boot context");
+
+        let mut plugin = plugin;
+        plugin.on_boot(&ctx).expect("boot plugin");
+        assert_eq!(
+            plugin.web_bridge().and_then(|bridge| bridge.channel_name()),
+            Some("draki:multi-window:e2e")
+        );
+
+        plugin.on_event(
+            &ctx,
+            &SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "open",
+                r#"{"label":"preview","route":"/preview","width":640,"height":480}"#,
+            )),
+        );
+        assert_eq!(
+            bridge
+                .opened_popups()
+                .iter()
+                .map(|popup| popup.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["preview"]
+        );
+
+        plugin.on_event(
+            &ctx,
+            &SystemEvent::Plugin(PluginEvent::new(PLUGIN_NAME, "focus", "preview")),
+        );
+        assert_eq!(bridge.focused_labels(), vec!["preview".to_string()]);
+
+        plugin.on_event(
+            &ctx,
+            &SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "broadcast",
+                r#"{"from":"main","topic":"state.sync","payload":"v1"}"#,
+            )),
+        );
+        assert_eq!(bridge.posted_messages().len(), 1);
+        assert_eq!(bridge.posted_messages()[0].1.topic, "state.sync");
+        assert_eq!(bridge.posted_messages()[0].1.payload, "v1");
+
+        plugin.on_event(
+            &ctx,
+            &SystemEvent::Plugin(PluginEvent::new(PLUGIN_NAME, "close", "preview")),
+        );
+        assert_eq!(bridge.closed_labels(), vec!["preview".to_string()]);
+
+        let mut auto = MultiWindowPlugin::new();
+        auto.on_boot(&ctx).expect("auto web bridge boot");
+        let auto_bridge = auto
+            .web_bridge()
+            .expect("web boot installs a bridge")
+            .clone();
+        auto.on_event(
+            &ctx,
+            &SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "open",
+                r#"{"label":"notes","route":"/notes"}"#,
+            )),
+        );
+        assert_eq!(
+            auto_bridge
+                .opened_popups()
+                .iter()
+                .map(|popup| popup.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["notes"]
+        );
+        auto.on_event(
+            &ctx,
+            &SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "broadcast",
+                r#"{"from":"main","topic":"notes.sync","payload":"hi"}"#,
+            )),
+        );
+        assert_eq!(
+            auto_bridge.posted_messages()[0].0,
+            "draki:multi-window:dev.draki.web.bridge"
+        );
+    }
+
+    #[test]
     fn covers_validation_boundaries_manager_lifecycle_idempotency_and_bus_variants() {
         let max_label = "a".repeat(64);
         assert_eq!(validate_label(&max_label).unwrap(), max_label);
@@ -1089,7 +1303,8 @@ mod tests {
         direct.on_boot(&boot_ctx).unwrap();
         let mgr = direct.manager().expect("manager available after boot");
 
-        mgr.open(WindowOpenOptions::new("aux").route("/aux")).unwrap();
+        mgr.open(WindowOpenOptions::new("aux").route("/aux"))
+            .unwrap();
         let _ = rx.try_recv().unwrap();
 
         // focus_if_exists(true) with SAME route emits ONLY Focus (no NavigateWindow).
@@ -1119,11 +1334,7 @@ mod tests {
         );
         direct.on_event(
             &boot_ctx,
-            &SystemEvent::Plugin(PluginEvent::new(
-                PLUGIN_NAME,
-                "focus",
-                r#"{"label":"aux"}"#,
-            )),
+            &SystemEvent::Plugin(PluginEvent::new(PLUGIN_NAME, "focus", r#"{"label":"aux"}"#)),
         );
         direct.on_event(
             &boot_ctx,
@@ -1293,7 +1504,10 @@ mod tests {
         let err2 = plugin2
             .on_boot(&boot_ctx2)
             .expect_err("3rd initial window must fail once max_windows is reached");
-        assert!(injected_ok.load(Ordering::SeqCst), "blocker open must succeed");
+        assert!(
+            injected_ok.load(Ordering::SeqCst),
+            "blocker open must succeed"
+        );
         assert!(matches!(
             err2,
             PluginError::InitFailed {
@@ -1301,7 +1515,10 @@ mod tests {
                 ref message,
             } if message.contains("maximum open window limit (4) reached")
         ));
-        assert!(matches!(plugin2.manager(), Err(MultiWindowError::NotBooted)));
+        assert!(matches!(
+            plugin2.manager(),
+            Err(MultiWindowError::NotBooted)
+        ));
         assert!(reg2.is_empty());
         assert_eq!(reg2.focused_label(), None);
 
@@ -1412,8 +1629,9 @@ mod tests {
         let bridge = WebMultiWindowBridge::with_log_capacity(2)
             .with_channel_name("draki:multi-window:bounded")
             .unwrap();
-        for reserved in ["_blank", "_BLANK", "_self", "_Self", "_parent", "_PARENT", "_top", "_ToP"]
-        {
+        for reserved in [
+            "_blank", "_BLANK", "_self", "_Self", "_parent", "_PARENT", "_top", "_ToP",
+        ] {
             assert!(
                 matches!(
                     validate_secondary_label(reserved),

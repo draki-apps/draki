@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
-    TargetPlatform,
+    TargetPlatform, validate_app_id as validate_shared_app_id,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -174,34 +174,10 @@ impl SingleInstanceConfig {
 
 /// Validates that `app_id` is a safe, non-empty identifier without path traversal characters.
 pub fn validate_app_id(app_id: &str) -> Result<(), SingleInstanceError> {
-    if app_id.is_empty() || app_id.trim().is_empty() {
-        return Err(SingleInstanceError::InvalidAppId {
-            app_id: app_id.to_string(),
-            reason: "identifier must not be empty".to_string(),
-        });
-    }
-    if app_id != app_id.trim() {
-        return Err(SingleInstanceError::InvalidAppId {
-            app_id: app_id.to_string(),
-            reason: "identifier must not have leading or trailing whitespace".to_string(),
-        });
-    }
-    if app_id == "." || app_id == ".." {
-        return Err(SingleInstanceError::InvalidAppId {
-            app_id: app_id.to_string(),
-            reason: "identifier must not be a relative path segment".to_string(),
-        });
-    }
-    if !app_id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return Err(SingleInstanceError::InvalidAppId {
-            app_id: app_id.to_string(),
-            reason: "identifier may only contain ASCII alphanumerics, `.`, `-`, or `_`".to_string(),
-        });
-    }
-    Ok(())
+    validate_shared_app_id(app_id).map_err(|reason| SingleInstanceError::InvalidAppId {
+        app_id: app_id.to_string(),
+        reason,
+    })
 }
 
 /// RAII owner of the single-instance IPC socket/lock and background listener thread.
@@ -348,10 +324,11 @@ impl DrakiPlugin for SingleInstancePlugin {
             .app_id_override
             .as_deref()
             .unwrap_or_else(|| ctx.app_id());
-        let mut config = SingleInstanceConfig::new(app_id).map_err(|err| PluginError::InitFailed {
-            plugin: PLUGIN_NAME,
-            message: err.to_string(),
-        })?;
+        let mut config =
+            SingleInstanceConfig::new(app_id).map_err(|err| PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                message: err.to_string(),
+            })?;
         if let Some(dir) = &self.socket_dir {
             config = config.with_socket_dir(dir);
         }
@@ -392,8 +369,11 @@ impl DrakiPlugin for SingleInstancePlugin {
             }
         }
 
-        match SingleInstanceGuard::acquire(&config, ctx.handle().clone(), Arc::clone(&self.listener))
-        {
+        match SingleInstanceGuard::acquire(
+            &config,
+            ctx.handle().clone(),
+            Arc::clone(&self.listener),
+        ) {
             Ok(guard) => {
                 self.guard = Some(guard);
                 Ok(())
@@ -464,8 +444,8 @@ mod tests {
             );
         }
 
-        let valid = SingleInstanceConfig::new("dev.draki.mark-1_test")
-            .expect("valid app_id must succeed");
+        let valid =
+            SingleInstanceConfig::new("dev.draki.mark-1_test").expect("valid app_id must succeed");
         assert_eq!(valid.app_id(), "dev.draki.mark-1_test");
     }
 
@@ -486,7 +466,10 @@ mod tests {
         )
         .expect("primary must acquire lock");
         let endpoint = primary_guard.endpoint_path().to_path_buf();
-        assert!(endpoint.exists(), "IPC endpoint file must exist while primary is active");
+        assert!(
+            endpoint.exists(),
+            "IPC endpoint file must exist while primary is active"
+        );
 
         let forwarded_payload = SecondInstancePayload::new(
             vec![
@@ -542,10 +525,8 @@ mod tests {
         assert_eq!(second_cmd, AppCommand::Window(WindowCommand::Focus));
 
         // Second consecutive secondary also succeeds through acquire_or_forward.
-        let second_payload = SecondInstancePayload::new(
-            vec!["draki".to_string(), "--open".to_string()],
-            "/tmp",
-        );
+        let second_payload =
+            SecondInstancePayload::new(vec!["draki".to_string(), "--open".to_string()], "/tmp");
         let outcome = SingleInstanceGuard::acquire_or_forward(
             &SingleInstanceConfig::new("dev.draki.e2e")
                 .expect("valid config")
@@ -597,17 +578,17 @@ mod tests {
         {
             let _stale = UnixListener::bind(&endpoint).expect("bind stale socket");
         }
-        assert!(endpoint.exists(), "stale socket file must exist before recovery");
+        assert!(
+            endpoint.exists(),
+            "stale socket file must exist before recovery"
+        );
 
         let host = test_lifecycle("dev.draki.stale-test");
         let cmd_rx = host.command_receiver();
         let (tx, rx) = flume::bounded(2);
-        let guard = SingleInstanceGuard::acquire(
-            &cfg,
-            host.handle(),
-            Arc::new(ChannelListener { tx }),
-        )
-        .expect("primary must remove stale socket and bind cleanly");
+        let guard =
+            SingleInstanceGuard::acquire(&cfg, host.handle(), Arc::new(ChannelListener { tx }))
+                .expect("primary must remove stale socket and bind cleanly");
 
         // Send corrupt JSON from a rogue peer; listener must reject it without ACK or events.
         {
@@ -621,7 +602,10 @@ mod tests {
             rogue.shutdown(Shutdown::Write).expect("shutdown write");
             let mut ack = String::new();
             let bytes = rogue.read_to_string(&mut ack).expect("read rogue response");
-            assert_eq!(bytes, 0, "corrupt peer must not receive an ACK, got `{ack}`");
+            assert_eq!(
+                bytes, 0,
+                "corrupt peer must not receive an ACK, got `{ack}`"
+            );
         }
 
         let valid_payload = SecondInstancePayload::new(
@@ -696,7 +680,10 @@ mod tests {
         let shared_web_coord = WebSingleInstanceCoordinator::new("dev.draki.web")
             .expect("valid web app_id")
             .with_lease_ttl_ms(5_000);
-        assert_eq!(shared_web_coord.channel_name(), "draki:single-instance:dev.draki.web");
+        assert_eq!(
+            shared_web_coord.channel_name(),
+            "draki:single-instance:dev.draki.web"
+        );
         assert_eq!(
             shared_web_coord.storage_key(),
             "draki:single-instance:dev.draki.web:lease"
@@ -747,7 +734,10 @@ mod tests {
             } if message.contains("forwarded: true")
         ));
         assert_eq!(web_rx.try_recv().unwrap(), web_second_payload);
-        assert_eq!(shared_web_coord.forwarded_payloads(), vec![web_second_payload.clone()]);
+        assert_eq!(
+            shared_web_coord.forwarded_payloads(),
+            vec![web_second_payload.clone()]
+        );
 
         match web_cmd_rx.try_recv().unwrap() {
             AppCommand::Plugin(PluginEvent {
@@ -954,7 +944,9 @@ mod tests {
                     .with_socket_dir(dir.path()),
             )
             .unwrap();
-        let boot_err = bad_host.boot().expect_err("invalid override must fail boot");
+        let boot_err = bad_host
+            .boot()
+            .expect_err("invalid override must fail boot");
         assert!(matches!(
             boot_err,
             PluginError::InitFailed {
@@ -973,7 +965,10 @@ mod tests {
         let cfg = SingleInstanceConfig::new("dev.draki.no-ack")
             .unwrap()
             .with_socket_dir(dir.path())
-            .with_payload(SecondInstancePayload::new(vec!["draki".to_string()], "/tmp"));
+            .with_payload(SecondInstancePayload::new(
+                vec!["draki".to_string()],
+                "/tmp",
+            ));
         let endpoint = cfg.endpoint_path();
         let listener = UnixListener::bind(&endpoint).expect("bind silent listener");
         let (ready_tx, ready_rx) = flume::bounded::<()>(1);
@@ -1060,9 +1055,7 @@ mod tests {
             .collect();
         let primary_indices: Vec<usize> = results
             .iter()
-            .filter_map(|&(idx, status)| {
-                (status == SingleInstanceStatus::Primary).then_some(idx)
-            })
+            .filter_map(|&(idx, status)| (status == SingleInstanceStatus::Primary).then_some(idx))
             .collect();
         let secondary_indices: std::collections::BTreeSet<usize> = results
             .iter()
@@ -1090,7 +1083,10 @@ mod tests {
         let leftover: Vec<_> = std::fs::read_dir(dir.path())
             .expect("read temp dir")
             .collect();
-        assert!(leftover.is_empty(), "expected clean socket_dir, found {leftover:?}");
+        assert!(
+            leftover.is_empty(),
+            "expected clean socket_dir, found {leftover:?}"
+        );
     }
 
     #[test]
@@ -1372,12 +1368,9 @@ mod tests {
         let host = test_lifecycle("dev.draki.win-stale-test");
         let cmd_rx = host.command_receiver();
         let (tx, rx) = flume::bounded(2);
-        let guard = SingleInstanceGuard::acquire(
-            &cfg,
-            host.handle(),
-            Arc::new(ChannelListener { tx }),
-        )
-        .expect("primary must recover from stale unlocked Windows lock file");
+        let guard =
+            SingleInstanceGuard::acquire(&cfg, host.handle(), Arc::new(ChannelListener { tx }))
+                .expect("primary must recover from stale unlocked Windows lock file");
 
         let raw_addr = std::fs::read_to_string(&addr_path).expect("read active addr file");
         let (port_str, token) = raw_addr
@@ -1403,7 +1396,10 @@ mod tests {
             rogue.shutdown(Shutdown::Write).expect("shutdown write");
             let mut ack = String::new();
             let bytes = rogue.read_to_string(&mut ack).expect("read rogue response");
-            assert_eq!(bytes, 0, "rogue frame `{frame}` must not receive an ACK, got `{ack}`");
+            assert_eq!(
+                bytes, 0,
+                "rogue frame `{frame}` must not receive an ACK, got `{ack}`"
+            );
         }
 
         let valid_payload = SecondInstancePayload::new(

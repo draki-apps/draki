@@ -145,11 +145,7 @@ pub struct WebCapturedPayload {
 
 #[cfg(unix)]
 fn current_uid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: `geteuid` is a thread-safe POSIX syscall with no preconditions or memory side effects.
-    unsafe { geteuid() }
+    draki_runtime::unix_euid()
 }
 
 /// Returns the default directory permitted for event-triggered screenshot output files.
@@ -299,74 +295,21 @@ fn next_staging_path(parent: &Path) -> PathBuf {
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 fn ensure_secure_output_dir(dir: &Path) -> Result<PathBuf, ScreenshotError> {
     use std::io::ErrorKind;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-    let expected_uid = current_uid();
-    let create_err = match std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-    {
-        Ok(()) => None,
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => None,
-        Err(source) => Some(source),
-    };
-
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(source) => return Err(ScreenshotError::Io(create_err.unwrap_or(source))),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(ScreenshotError::InvalidOutputPath(
-            "allowed_output_dir must not be a symlink".to_string(),
-        ));
-    }
-    if !meta.is_dir() {
-        return Err(ScreenshotError::InvalidOutputPath(
-            "allowed_output_dir must be a directory".to_string(),
-        ));
-    }
-    if meta.uid() != expected_uid {
-        return Err(ScreenshotError::InvalidOutputPath(format!(
-            "allowed_output_dir is owned by uid {}, expected uid {expected_uid}",
-            meta.uid()
-        )));
-    }
-    let mode = meta.mode() & 0o777;
-    if mode & 0o022 != 0 {
-        return Err(ScreenshotError::InvalidOutputPath(format!(
-            "allowed_output_dir has group/world-writable permissions {mode:#05o}; expected owner-only access (0o700)"
-        )));
-    }
-    if mode & 0o077 != 0 {
-        let dir_fd = std::fs::File::open(dir)?;
-        let fd_meta = dir_fd.metadata()?;
-        if !fd_meta.is_dir()
-            || fd_meta.dev() != meta.dev()
-            || fd_meta.ino() != meta.ino()
-            || fd_meta.uid() != expected_uid
-            || (fd_meta.mode() & 0o022) != 0
+    match draki_runtime::ensure_secure_unix_dir(dir) {
+        Ok(()) => Ok(std::fs::canonicalize(dir)?),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::NotADirectory
+            ) =>
         {
-            return Err(ScreenshotError::InvalidOutputPath(
-                "allowed_output_dir changed during security verification".to_string(),
-            ));
+            Err(ScreenshotError::InvalidOutputPath(format!(
+                "allowed_output_dir {err}"
+            )))
         }
-        dir_fd.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-        let verified = std::fs::symlink_metadata(dir)?;
-        if verified.file_type().is_symlink()
-            || !verified.is_dir()
-            || verified.dev() != fd_meta.dev()
-            || verified.ino() != fd_meta.ino()
-            || verified.uid() != expected_uid
-            || (verified.mode() & 0o077) != 0
-        {
-            return Err(ScreenshotError::InvalidOutputPath(
-                "allowed_output_dir failed post-fchmod security verification".to_string(),
-            ));
-        }
+        Err(err) => Err(err.into()),
     }
-
-    Ok(std::fs::canonicalize(dir)?)
 }
 
 #[cfg(all(not(unix), not(target_arch = "wasm32")))]
@@ -662,20 +605,21 @@ impl DrakiPlugin for ScreenshotPlugin {
                     .and_then(|bytes| write_png_no_symlink_follow(&target_path, is_auto, &bytes));
 
                 match write_result {
-                    Ok(()) => match serde_json::to_string(&target_path) {
-                        Ok(serialized) => {
-                            let _ =
-                                ctx.handle()
-                                    .emit_plugin_event(PLUGIN_NAME, "captured", serialized);
-                        }
-                        Err(err) => {
+                    Ok(()) => {
+                        let Some(path_text) = target_path.to_str() else {
                             let _ = ctx.handle().emit_plugin_event(
                                 PLUGIN_NAME,
                                 "error",
-                                format!("failed to serialize screenshot path: {err}"),
+                                "failed to serialize screenshot path: path is not valid UTF-8",
                             );
-                        }
-                    },
+                            return;
+                        };
+                        let serialized =
+                            format!("\"{}\"", draki_runtime::json_escape_string(path_text));
+                        let _ = ctx
+                            .handle()
+                            .emit_plugin_event(PLUGIN_NAME, "captured", serialized);
+                    }
                     Err(err) => {
                         let _ =
                             ctx.handle()

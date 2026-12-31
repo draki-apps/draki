@@ -1,6 +1,17 @@
+use draki_runtime::{json_escape_string, parse_plugin_result_payload};
 use serde::Deserialize;
 
 use crate::MenuError;
+
+fn decode_json_string_payload(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('"') || !trimmed.ends_with('"') {
+        return None;
+    }
+    let decoded = parse_plugin_result_payload(trimmed);
+    let roundtrip = format!("\"{}\"", json_escape_string(&decoded));
+    (roundtrip == trimmed).then_some(decoded)
+}
 
 #[derive(Deserialize)]
 struct PopupJsonPayload {
@@ -231,6 +242,13 @@ pub(crate) fn parse_id_payload(kind: &str, raw: &str) -> Result<String, MenuErro
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(MenuError::EmptyItemId);
+    }
+    if let Some(decoded) = decode_json_string_payload(trimmed) {
+        let clean_id = decoded.trim();
+        if clean_id.is_empty() {
+            return Err(MenuError::EmptyItemId);
+        }
+        return Ok(clean_id.to_string());
     }
     if trimmed.starts_with('{') {
         let parsed: IdJsonPayload =

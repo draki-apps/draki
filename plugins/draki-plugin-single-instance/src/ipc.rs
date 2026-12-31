@@ -154,11 +154,7 @@ fn default_socket_dir() -> PathBuf {
 
 #[cfg(unix)]
 fn current_uid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: `geteuid` is a thread-safe POSIX syscall with no preconditions or memory side effects.
-    unsafe { geteuid() }
+    draki_runtime::unix_euid()
 }
 
 #[cfg(unix)]
@@ -186,132 +182,12 @@ fn ensure_secure_unix_dir_for_uid(
     dir: &Path,
     expected_uid: u32,
 ) -> Result<(), SingleInstanceError> {
-    use std::io::ErrorKind;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-
-    let create_err = match std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-    {
-        Ok(()) => None,
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => None,
-        Err(source) => Some(source),
-    };
-
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(source) => {
-            return Err(SingleInstanceError::LockFailed {
-                path: dir.to_path_buf(),
-                source: create_err.unwrap_or(source),
-            });
+    draki_runtime::ensure_secure_unix_dir_for_uid(dir, expected_uid).map_err(|source| {
+        SingleInstanceError::LockFailed {
+            path: dir.to_path_buf(),
+            source,
         }
-    };
-
-    if meta.file_type().is_symlink() {
-        return Err(SingleInstanceError::LockFailed {
-            path: dir.to_path_buf(),
-            source: std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                "single-instance socket directory must not be a symlink",
-            ),
-        });
-    }
-    if !meta.is_dir() {
-        return Err(SingleInstanceError::LockFailed {
-            path: dir.to_path_buf(),
-            source: create_err.unwrap_or_else(|| {
-                std::io::Error::new(
-                    ErrorKind::NotADirectory,
-                    "single-instance socket directory path is not a directory",
-                )
-            }),
-        });
-    }
-    if meta.uid() != expected_uid {
-        return Err(SingleInstanceError::LockFailed {
-            path: dir.to_path_buf(),
-            source: std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                format!(
-                    "single-instance socket directory is owned by uid {}, expected uid {expected_uid}",
-                    meta.uid()
-                ),
-            ),
-        });
-    }
-
-    let mode = meta.mode() & 0o777;
-    if mode & 0o022 != 0 {
-        return Err(SingleInstanceError::LockFailed {
-            path: dir.to_path_buf(),
-            source: std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                format!(
-                    "single-instance socket directory has group/world-writable permissions {mode:#05o}; expected owner-only access (0o700)"
-                ),
-            ),
-        });
-    }
-
-    if mode & 0o077 != 0 {
-        // Open the directory and verify its inode matches the non-symlink `symlink_metadata`
-        // result before issuing `fchmod` via the file descriptor, eliminating symlink-swap TOCTOU.
-        let dir_fd =
-            std::fs::File::open(dir).map_err(|source| SingleInstanceError::LockFailed {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-        let fd_meta = dir_fd
-            .metadata()
-            .map_err(|source| SingleInstanceError::LockFailed {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-        if !fd_meta.is_dir()
-            || fd_meta.dev() != meta.dev()
-            || fd_meta.ino() != meta.ino()
-            || fd_meta.uid() != expected_uid
-            || (fd_meta.mode() & 0o022) != 0
-        {
-            return Err(SingleInstanceError::LockFailed {
-                path: dir.to_path_buf(),
-                source: std::io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    "single-instance socket directory changed during security verification",
-                ),
-            });
-        }
-        dir_fd
-            .set_permissions(std::fs::Permissions::from_mode(0o700))
-            .map_err(|source| SingleInstanceError::LockFailed {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-        let verified =
-            std::fs::symlink_metadata(dir).map_err(|source| SingleInstanceError::LockFailed {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-        if verified.file_type().is_symlink()
-            || !verified.is_dir()
-            || verified.dev() != fd_meta.dev()
-            || verified.ino() != fd_meta.ino()
-            || verified.uid() != expected_uid
-            || (verified.mode() & 0o077) != 0
-        {
-            return Err(SingleInstanceError::LockFailed {
-                path: dir.to_path_buf(),
-                source: std::io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    "single-instance socket directory failed post-fchmod security verification",
-                ),
-            });
-        }
-    }
-
-    Ok(())
+    })
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {

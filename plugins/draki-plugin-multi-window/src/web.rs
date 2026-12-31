@@ -28,6 +28,8 @@ pub struct WebPopupRecord {
 struct BridgeLog {
     opened_popups: VecDeque<WebPopupRecord>,
     posted_messages: VecDeque<(String, WindowMessage)>,
+    focused_labels: VecDeque<String>,
+    closed_labels: VecDeque<String>,
     max_entries: usize,
 }
 
@@ -43,6 +45,8 @@ impl BridgeLog {
         Self {
             opened_popups: VecDeque::with_capacity(cap.min(DEFAULT_WEB_LOG_CAPACITY)),
             posted_messages: VecDeque::with_capacity(cap.min(DEFAULT_WEB_LOG_CAPACITY)),
+            focused_labels: VecDeque::with_capacity(cap.min(DEFAULT_WEB_LOG_CAPACITY)),
+            closed_labels: VecDeque::with_capacity(cap.min(DEFAULT_WEB_LOG_CAPACITY)),
             max_entries: cap,
         }
     }
@@ -59,6 +63,13 @@ impl BridgeLog {
             self.posted_messages.pop_front();
         }
         self.posted_messages.push_back((channel, message));
+    }
+
+    fn push_label(entries: &mut VecDeque<String>, max_entries: usize, label: String) {
+        while entries.len() >= max_entries {
+            entries.pop_front();
+        }
+        entries.push_back(label);
     }
 }
 
@@ -155,11 +166,7 @@ impl WebMultiWindowBridge {
                 MultiWindowError::WebBridge("browser window is unavailable".to_string())
             })?;
             let _ = window
-                .open_with_url_and_target_and_features(
-                    &record.url,
-                    &record.label,
-                    &record.features,
-                )
+                .open_with_url_and_target_and_features(&record.url, &record.label, &record.features)
                 .map_err(|err| {
                     MultiWindowError::WebBridge(format!("window.open failed: {err:?}"))
                 })?;
@@ -233,5 +240,47 @@ impl WebMultiWindowBridge {
             .lock()
             .expect("web multi-window bridge mutex poisoned");
         guard.posted_messages.iter().cloned().collect()
+    }
+
+    /// Records a focus request for `label` so web hosts can activate an existing popup.
+    pub fn focus_popup(&self, label: &str) -> Result<(), MultiWindowError> {
+        let label = validate_label(label)?;
+        let mut guard = self
+            .log
+            .lock()
+            .expect("web multi-window bridge mutex poisoned");
+        let max_entries = guard.max_entries;
+        BridgeLog::push_label(&mut guard.focused_labels, max_entries, label);
+        Ok(())
+    }
+
+    /// Records a close request for `label` so web hosts can dismiss an existing popup.
+    pub fn close_popup(&self, label: &str) -> Result<(), MultiWindowError> {
+        let label = validate_label(label)?;
+        let mut guard = self
+            .log
+            .lock()
+            .expect("web multi-window bridge mutex poisoned");
+        let max_entries = guard.max_entries;
+        BridgeLog::push_label(&mut guard.closed_labels, max_entries, label);
+        Ok(())
+    }
+
+    /// Returns labels focused through [`WebMultiWindowBridge::focus_popup`].
+    pub fn focused_labels(&self) -> Vec<String> {
+        let guard = self
+            .log
+            .lock()
+            .expect("web multi-window bridge mutex poisoned");
+        guard.focused_labels.iter().cloned().collect()
+    }
+
+    /// Returns labels closed through [`WebMultiWindowBridge::close_popup`].
+    pub fn closed_labels(&self) -> Vec<String> {
+        let guard = self
+            .log
+            .lock()
+            .expect("web multi-window bridge mutex poisoned");
+        guard.closed_labels.iter().cloned().collect()
     }
 }

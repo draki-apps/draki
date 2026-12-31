@@ -9,12 +9,12 @@ mod native;
 mod payload;
 
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::thread::JoinHandle;
 
+#[cfg(not(target_arch = "wasm32"))]
+use draki_runtime::PluginEventPump;
 use draki_runtime::{
     AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError, PluginEvent, SystemEvent,
-    TargetPlatform, WindowHandleRef,
+    TargetPlatform, WindowHandleRef, extract_plugin_correlation_id, json_escape_string,
 };
 use serde::{Deserialize, Serialize};
 
@@ -73,59 +73,10 @@ impl MenuEventListener for DummyMenuEventListener {
     fn on_menu_event(&self, _event: &MenuEvent) {}
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-struct MenuEventPump {
-    stop_tx: Option<flume::Sender<()>>,
-    worker: Option<JoinHandle<()>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl MenuEventPump {
-    fn start(
-        source: Box<dyn MenuEventSource>,
-        handle: AppHandle,
-        listener: Arc<dyn MenuEventListener>,
-    ) -> Result<Self, MenuError> {
-        let (stop_tx, stop_rx) = flume::bounded::<()>(1);
-        let worker = std::thread::Builder::new()
-            .name("draki-menu-pump".to_string())
-            .spawn(move || {
-                while let Some(event) = source.wait_event(&stop_rx) {
-                    listener.on_menu_event(&event);
-                    let payload =
-                        serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
-                    let _ = handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
-                }
-            })
-            .map_err(|err| MenuError::BackendFailed(err.to_string()))?;
-
-        Ok(Self {
-            stop_tx: Some(stop_tx),
-            worker: Some(worker),
-        })
-    }
-
-    fn stop(&mut self) {
-        if let Some(stop_tx) = self.stop_tx.take() {
-            let _ = stop_tx.try_send(());
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for MenuEventPump {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 struct ActiveMenu {
     // Field order matters: stop the background pump before destroying the native menu handle.
     #[cfg(not(target_arch = "wasm32"))]
-    pump: Option<MenuEventPump>,
+    pump: Option<PluginEventPump>,
     inline_source: Option<Box<dyn MenuEventSource>>,
     handle: Box<dyn MenuHandle>,
 }
@@ -269,16 +220,35 @@ impl MenuPlugin {
         };
 
         if let Err(err) = outcome {
-            let payload = serde_json::json!({
-                "kind": plugin_event.kind,
-                "error": err.to_string(),
-            })
-            .to_string();
+            let payload = plugin_protocol_error_payload(
+                &plugin_event.kind,
+                &err.to_string(),
+                &plugin_event.payload,
+            );
             let _ = ctx
                 .handle()
                 .emit_plugin_event(PLUGIN_NAME, "error", payload);
         }
     }
+}
+
+fn quote_json(value: &str) -> String {
+    format!("\"{}\"", json_escape_string(value))
+}
+
+fn plugin_protocol_error_payload(kind: &str, error: &str, raw_payload: &str) -> String {
+    let mut json = format!(
+        "{{\"kind\":{},\"error\":{}}}",
+        quote_json(kind),
+        quote_json(error),
+    );
+    if let Some(correlation_id) = extract_plugin_correlation_id(raw_payload) {
+        json.pop();
+        json.push_str(",\"correlationId\":");
+        json.push_str(&quote_json(&correlation_id));
+        json.push('}');
+    }
+    json
 }
 
 impl Drop for MenuPlugin {
@@ -337,14 +307,20 @@ impl DrakiPlugin for MenuPlugin {
                 attach_inline(&mut created.handle, created.event_source),
             )
         } else {
-            let pump = MenuEventPump::start(
-                created.event_source,
-                ctx.handle().clone(),
-                Arc::clone(&self.listener),
-            )
+            let source = created.event_source;
+            let handle = ctx.handle().clone();
+            let listener = Arc::clone(&self.listener);
+            let pump = PluginEventPump::start("draki-menu-pump", move |stop_rx| {
+                while let Some(event) = source.wait_event(&stop_rx) {
+                    listener.on_menu_event(&event);
+                    let payload =
+                        serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                    let _ = handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
+                }
+            })
             .map_err(|err| PluginError::InitFailed {
                 plugin: PLUGIN_NAME,
-                message: err.to_string(),
+                message: MenuError::BackendFailed(err.to_string()).to_string(),
             })?;
             (Some(pump), None)
         };

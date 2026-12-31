@@ -5,6 +5,7 @@ pub mod chart_debug;
 pub mod clock;
 pub mod lifecycle;
 pub mod plugin;
+pub mod plugin_util;
 pub mod router;
 pub mod shortcut;
 pub mod target;
@@ -29,6 +30,13 @@ pub use plugin::{
     PluginBundleMetadata, PluginError, PluginEvent, PluginMetadata, SystemEvent,
     SystemEventListener, WindowCommand, WindowHandleRef, WindowOpenOptions,
     with_menu_event_handler_lock,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use plugin_util::PluginEventPump;
+#[cfg(unix)]
+pub use plugin_util::{ensure_secure_unix_dir, ensure_secure_unix_dir_for_uid, unix_euid};
+pub use plugin_util::{
+    extract_plugin_correlation_id, json_escape_string, parse_plugin_result_payload, validate_app_id,
 };
 pub use router::{
     DEFAULT_MAX_REDIRECT_HOPS, DrakiRoute, GuardDecision, Location, NavigationResult, RouteEvent,

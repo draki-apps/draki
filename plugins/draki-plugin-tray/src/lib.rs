@@ -4,20 +4,19 @@ mod backend;
 mod config;
 
 use std::sync::Arc;
-use std::thread::JoinHandle;
 
 use draki_runtime::{
-    AppHandle, BootContext, DESKTOP_TARGETS, DrakiPlugin, EngineKind, NATIVE_GUI_ENGINES,
+    BootContext, DESKTOP_TARGETS, DrakiPlugin, EngineKind, NATIVE_GUI_ENGINES,
     PluginError, TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use backend::{NativeTrayBackend, TrayEventHandlerGuard};
 pub use backend::{
     ChannelTrayEventSource, CreatedTray, TrayBackend, TrayEventSource, TrayInstance,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::{NativeTrayBackend, TrayEventHandlerGuard};
 pub use config::{TrayConfig, TrayIconData, TrayMenuItem};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
@@ -89,55 +88,9 @@ impl TrayEventListener for DummyTrayEventListener {
     fn on_tray_event(&self, _event: &TrayEvent) {}
 }
 
-struct TrayEventPump {
-    stop_tx: Option<flume::Sender<()>>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl TrayEventPump {
-    fn start(
-        source: Box<dyn TrayEventSource>,
-        handle: AppHandle,
-        listener: Arc<dyn TrayEventListener>,
-    ) -> Result<Self, TrayError> {
-        let (stop_tx, stop_rx) = flume::bounded::<()>(1);
-        let worker = std::thread::Builder::new()
-            .name("draki-tray-pump".to_string())
-            .spawn(move || {
-                while let Some(event) = source.wait_event(&stop_rx) {
-                    listener.on_tray_event(&event);
-                    let payload = serde_json::to_string(&event)
-                        .unwrap_or_else(|_| "{}".to_string());
-                    let _ = handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
-                }
-            })
-            .map_err(|err| TrayError::BackendInitFailed(err.to_string()))?;
-
-        Ok(Self {
-            stop_tx: Some(stop_tx),
-            worker: Some(worker),
-        })
-    }
-
-    fn stop(&mut self) {
-        if let Some(stop_tx) = self.stop_tx.take() {
-            let _ = stop_tx.try_send(());
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-impl Drop for TrayEventPump {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 struct ActiveTray {
     // Field declaration order matters: stop the pump before destroying the native tray handle.
-    pump: TrayEventPump,
+    pump: draki_runtime::PluginEventPump,
     _instance: Box<dyn TrayInstance>,
 }
 
@@ -170,7 +123,7 @@ impl TrayPlugin {
         })
     }
 
-    /// Registers a [`TrayEventListener`] to observe tray events alongside [`AppHandle`].
+    /// Registers a [`TrayEventListener`] to observe tray events alongside [`draki_runtime::AppHandle`].
     pub fn with_listener(mut self, listener: Arc<dyn TrayEventListener>) -> Self {
         self.listener = listener;
         self
@@ -210,22 +163,27 @@ impl DrakiPlugin for TrayPlugin {
         if self.active.is_some() {
             return Ok(());
         }
-        let created =
-            self.backend
-                .create(&self.config)
-                .map_err(|err| PluginError::InitFailed {
-                    plugin: PLUGIN_NAME,
-                    message: err.to_string(),
-                })?;
+        let created = self
+            .backend
+            .create(&self.config)
+            .map_err(|err| PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                message: err.to_string(),
+            })?;
 
-        let pump = TrayEventPump::start(
-            created.event_source,
-            ctx.handle().clone(),
-            Arc::clone(&self.listener),
-        )
+        let source = created.event_source;
+        let handle = ctx.handle().clone();
+        let listener = Arc::clone(&self.listener);
+        let pump = draki_runtime::PluginEventPump::start("draki-tray-pump", move |stop_rx| {
+            while let Some(event) = source.wait_event(&stop_rx) {
+                listener.on_tray_event(&event);
+                let payload = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                let _ = handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
+            }
+        })
         .map_err(|err| PluginError::InitFailed {
             plugin: PLUGIN_NAME,
-            message: err.to_string(),
+            message: TrayError::BackendInitFailed(err.to_string()).to_string(),
         })?;
 
         self.active = Some(ActiveTray {
@@ -380,8 +338,8 @@ mod tests {
             }
         ));
 
-        let zero_w = TrayIconData::from_rgba(Vec::new(), 0, 4)
-            .expect_err("zero-width icon must fail");
+        let zero_w =
+            TrayIconData::from_rgba(Vec::new(), 0, 4).expect_err("zero-width icon must fail");
         assert!(matches!(
             zero_w,
             TrayError::InvalidIconDimensions {
@@ -392,8 +350,8 @@ mod tests {
             }
         ));
 
-        let zero_h = TrayIconData::from_rgba(Vec::new(), 4, 0)
-            .expect_err("zero-height icon must fail");
+        let zero_h =
+            TrayIconData::from_rgba(Vec::new(), 4, 0).expect_err("zero-height icon must fail");
         assert!(matches!(
             zero_h,
             TrayError::InvalidIconDimensions {
@@ -486,12 +444,11 @@ mod tests {
             Err(TrayError::DuplicateMenuItemId { ref id }) if id == "quit"
         ));
 
-        let empty_submenu_cfg = TrayConfig::new("draki-main").with_menu(vec![
-            TrayMenuItem::Submenu {
+        let empty_submenu_cfg =
+            TrayConfig::new("draki-main").with_menu(vec![TrayMenuItem::Submenu {
                 label: "".to_string(),
                 items: Vec::new(),
-            },
-        ]);
+            }]);
         assert!(matches!(
             empty_submenu_cfg.validate(),
             Err(TrayError::EmptySubmenuLabel)
@@ -602,8 +559,8 @@ mod tests {
         let (_, rx) = flume::bounded(1);
         let mut failing_backend = MockTrayBackend::new(rx);
         failing_backend.fail_create = Some("status bar unavailable".to_string());
-        let plugin = TrayPlugin::with_backend(TrayConfig::new("t1"), Box::new(failing_backend))
-            .unwrap();
+        let plugin =
+            TrayPlugin::with_backend(TrayConfig::new("t1"), Box::new(failing_backend)).unwrap();
 
         let mut host = AppLifecycle::with_target_and_capacity(
             "FailTray",
@@ -613,7 +570,9 @@ mod tests {
             8,
         );
         host.register_plugin(plugin).unwrap();
-        let err = host.boot().expect_err("backend create error must fail boot");
+        let err = host
+            .boot()
+            .expect_err("backend create error must fail boot");
         assert!(matches!(
             err,
             PluginError::InitFailed {
@@ -678,9 +637,11 @@ mod tests {
     #[test]
     fn declares_native_gui_engines_and_rejects_web_engine() {
         let (_, rx) = flume::bounded(1);
-        let plugin =
-            TrayPlugin::with_backend(TrayConfig::new("t-meta"), Box::new(MockTrayBackend::new(rx)))
-                .unwrap();
+        let plugin = TrayPlugin::with_backend(
+            TrayConfig::new("t-meta"),
+            Box::new(MockTrayBackend::new(rx)),
+        )
+        .unwrap();
 
         assert_eq!(plugin.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(plugin.supported_engines(), NATIVE_GUI_ENGINES);
@@ -717,16 +678,15 @@ mod tests {
         use tray_icon::dpi::PhysicalPosition;
         use tray_icon::{MouseButton, MouseButtonState, Rect, TrayIconEvent, TrayIconId};
 
-        let make_click = |id: &str, button: MouseButton, state: MouseButtonState| {
-            TrayIconEvent::Click {
+        let make_click =
+            |id: &str, button: MouseButton, state: MouseButtonState| TrayIconEvent::Click {
                 id: TrayIconId::new(id),
                 position: PhysicalPosition::default(),
                 rect: Rect::default(),
                 button,
                 button_state: state,
                 activation_token: None,
-            }
-        };
+            };
 
         assert_eq!(
             backend::map_native_tray_event(

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
     AppHandle, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin, EngineKind, PluginError,
-    SystemEvent, TargetPlatform,
+    SystemEvent, TargetPlatform, validate_app_id,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -148,31 +148,7 @@ impl AutostartConfig {
 }
 
 fn validate_app_name(app_name: &str) -> Result<(), AutostartError> {
-    if app_name.trim().is_empty() {
-        return Err(AutostartError::InvalidAppName {
-            reason: "application name must not be empty".to_string(),
-        });
-    }
-    if app_name != app_name.trim() {
-        return Err(AutostartError::InvalidAppName {
-            reason: "application name must not have leading or trailing whitespace".to_string(),
-        });
-    }
-    if app_name == "." || app_name == ".." || app_name.contains("..") {
-        return Err(AutostartError::InvalidAppName {
-            reason: "application name must not be `.` or contain `..`".to_string(),
-        });
-    }
-    if app_name
-        .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
-    {
-        return Err(AutostartError::InvalidAppName {
-            reason: "application name must not contain control characters or path separators"
-                .to_string(),
-        });
-    }
-    Ok(())
+    validate_app_id(app_name).map_err(|reason| AutostartError::InvalidAppName { reason })
 }
 
 fn validate_arg(arg: &str) -> Result<(), AutostartError> {
@@ -244,13 +220,14 @@ impl SystemAutostartBackend {
         operation: &'static str,
     ) -> Result<auto_launch::AutoLaunch, AutostartError> {
         config.validate()?;
-        let app_path = config
-            .app_path()
-            .to_str()
-            .ok_or_else(|| AutostartError::InvalidExecutablePath {
-                path: config.app_path().to_path_buf(),
-                reason: "executable path must be valid UTF-8".to_string(),
-            })?;
+        let app_path =
+            config
+                .app_path()
+                .to_str()
+                .ok_or_else(|| AutostartError::InvalidExecutablePath {
+                    path: config.app_path().to_path_buf(),
+                    reason: "executable path must be valid UTF-8".to_string(),
+                })?;
         let effective_args = config.effective_args();
 
         let mut builder = auto_launch::AutoLaunchBuilder::new();
@@ -259,10 +236,12 @@ impl SystemAutostartBackend {
             .set_app_path(app_path)
             .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
             .set_args(&effective_args);
-        builder.build().map_err(|err| AutostartError::BackendFailed {
-            operation,
-            message: err.to_string(),
-        })
+        builder
+            .build()
+            .map_err(|err| AutostartError::BackendFailed {
+                operation,
+                message: err.to_string(),
+            })
     }
 }
 
@@ -793,7 +772,8 @@ mod tests {
                 .with_desired_on_boot(true),
         )
         .expect("register autostart plugin");
-        host.boot().expect("boot must reconcile autostart to enabled");
+        host.boot()
+            .expect("boot must reconcile autostart to enabled");
 
         assert!(backend.is_enabled(&cfg).unwrap());
         assert_status_event(cmd_rx.try_recv().expect("boot status event"), "Draki", true);
@@ -804,7 +784,11 @@ mod tests {
             "",
         )));
         assert!(!backend.is_enabled(&cfg).unwrap());
-        assert_status_event(cmd_rx.try_recv().expect("toggle status event"), "Draki", false);
+        assert_status_event(
+            cmd_rx.try_recv().expect("toggle status event"),
+            "Draki",
+            false,
+        );
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
@@ -812,7 +796,11 @@ mod tests {
             "",
         )));
         assert!(backend.is_enabled(&cfg).unwrap());
-        assert_status_event(cmd_rx.try_recv().expect("enable status event"), "Draki", true);
+        assert_status_event(
+            cmd_rx.try_recv().expect("enable status event"),
+            "Draki",
+            true,
+        );
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
@@ -820,14 +808,22 @@ mod tests {
             "",
         )));
         assert!(!backend.is_enabled(&cfg).unwrap());
-        assert_status_event(cmd_rx.try_recv().expect("disable status event"), "Draki", false);
+        assert_status_event(
+            cmd_rx.try_recv().expect("disable status event"),
+            "Draki",
+            false,
+        );
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             CMD_QUERY,
             "",
         )));
-        assert_status_event(cmd_rx.try_recv().expect("query status event"), "Draki", false);
+        assert_status_event(
+            cmd_rx.try_recv().expect("query status event"),
+            "Draki",
+            false,
+        );
 
         // Emitted status event and unrelated plugin events are ignored without looping.
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
@@ -888,7 +884,11 @@ mod tests {
         noop_boot_host.boot().unwrap();
         assert_eq!(already_enabled.enable_calls.load(Ordering::Relaxed), 0);
         assert_eq!(already_enabled.disable_calls.load(Ordering::Relaxed), 0);
-        assert_status_event(noop_rx.try_recv().expect("idempotent status event"), "Draki", true);
+        assert_status_event(
+            noop_rx.try_recv().expect("idempotent status event"),
+            "Draki",
+            true,
+        );
 
         // Without desired_on_boot, boot leaves existing backend state untouched and emits nothing.
         backend.enable(&cfg).unwrap();
@@ -925,8 +925,7 @@ mod tests {
         );
         query_fail_host
             .register_plugin(
-                AutostartPlugin::with_backend(cfg.clone(), query_fail)
-                    .with_desired_on_boot(true),
+                AutostartPlugin::with_backend(cfg.clone(), query_fail).with_desired_on_boot(true),
             )
             .unwrap();
         let query_err = query_fail_host
@@ -951,8 +950,7 @@ mod tests {
         );
         enable_fail_host
             .register_plugin(
-                AutostartPlugin::with_backend(cfg.clone(), enable_fail)
-                    .with_desired_on_boot(true),
+                AutostartPlugin::with_backend(cfg.clone(), enable_fail).with_desired_on_boot(true),
             )
             .unwrap();
         let enable_err = enable_fail_host
@@ -1070,8 +1068,8 @@ mod tests {
             Arg(&'static str),
         }
 
-        let assert_expected_err = |err: AutostartError, expected: ExpectedValidationError| {
-            match (expected, err) {
+        let assert_expected_err =
+            |err: AutostartError, expected: ExpectedValidationError| match (expected, err) {
                 (
                     ExpectedValidationError::AppName(substr),
                     AutostartError::InvalidAppName { reason },
@@ -1086,16 +1084,14 @@ mod tests {
                     reason.contains(substr),
                     "expected `{substr}` in InvalidExecutablePath reason `{reason}`"
                 ),
-                (
-                    ExpectedValidationError::Arg(substr),
-                    AutostartError::InvalidArg { reason },
-                ) => assert!(
-                    reason.contains(substr),
-                    "expected `{substr}` in InvalidArg reason `{reason}`"
-                ),
+                (ExpectedValidationError::Arg(substr), AutostartError::InvalidArg { reason }) => {
+                    assert!(
+                        reason.contains(substr),
+                        "expected `{substr}` in InvalidArg reason `{reason}`"
+                    )
+                }
                 (_, actual) => panic!("unexpected AutostartError variant: {actual:?}"),
-            }
-        };
+            };
 
         let abs_path = sample_abs_path();
         let invalid_cases = [
@@ -1159,7 +1155,9 @@ mod tests {
             let backend = Arc::new(ConfigurableBackend::new(false));
             let plugin = AutostartPlugin::with_backend(untrusted.clone(), Arc::clone(&backend));
             assert_expected_err(
-                plugin.enable().expect_err("enable must reject invalid config"),
+                plugin
+                    .enable()
+                    .expect_err("enable must reject invalid config"),
                 expected,
             );
             assert_expected_err(
@@ -1175,7 +1173,9 @@ mod tests {
                 expected,
             );
             assert_expected_err(
-                plugin.toggle().expect_err("toggle must reject invalid config"),
+                plugin
+                    .toggle()
+                    .expect_err("toggle must reject invalid config"),
                 expected,
             );
             assert_eq!(backend.enable_calls.load(Ordering::Relaxed), 0);
@@ -1183,8 +1183,9 @@ mod tests {
 
             #[cfg(not(target_arch = "wasm32"))]
             assert_expected_err(
-                SystemAutostartBackend::build_launcher(&untrusted, "enable")
-                    .expect_err("SystemAutostartBackend::build_launcher must reject invalid config"),
+                SystemAutostartBackend::build_launcher(&untrusted, "enable").expect_err(
+                    "SystemAutostartBackend::build_launcher must reject invalid config",
+                ),
                 expected,
             );
         }
