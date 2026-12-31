@@ -1,6 +1,7 @@
 import { isRawComponentNode, isRawFragment, isRawHNode } from "./guard/source_guard.ts";
 import { getComponentStackSnapshot } from "./jsx-runtime.ts";
 import { extractBinding } from "./proxy.ts";
+import { getEvalSession } from "./session.ts";
 import { isReactElementLike, tryLowerReactIconElement } from "./svg.ts";
 import {
   StaticEvalError,
@@ -182,10 +183,9 @@ const DIRECT_BINDINGS = new Set([
   "theme_name",
 ]);
 
-let lambdaVarCounter = 0;
-const nextLambdaVar = () => `__u${lambdaVarCounter++}`;
+const nextLambdaVar = () => `__u${getEvalSession().lambdaVarCounter++}`;
 export function resetLambdaVarCounter(): void {
-  lambdaVarCounter = 0;
+  getEvalSession().lambdaVarCounter = 0;
 }
 const isEmptyBranch = (v: unknown) => v === null || v === undefined || v === false;
 

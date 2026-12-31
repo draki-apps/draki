@@ -42,7 +42,7 @@
       "gpui",
       "web"
     ],
-    "compilerPlugin": "./src/index.ts",
+    "compilerPlugin": true,
     "crates": {
       "draki-plugin-virtual": "0.1"
     },

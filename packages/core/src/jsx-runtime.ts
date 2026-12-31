@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { getEvalSession } from "./session.ts";
 import {
   evaluateReactComponentWrapper,
   isReactComponentWrapper,
@@ -42,17 +43,13 @@ type ComponentFn = ((props: any) => unknown) & {
  */
 const DRAKI_MDX_EAGER_SYMBOL = Symbol.for("draki.mdx.eager");
 
-const COMPONENT_STACK_KEY = Symbol.for("draki.componentEvalStack");
-const globalStore = globalThis as Record<symbol, string[] | undefined>;
-const componentEvalStack: string[] = (globalStore[COMPONENT_STACK_KEY] ??= []);
-
 const SELF_RUNTIME_PATHS = (() => {
   const paths = new Set<string>();
   try {
     if (typeof import.meta.url === "string" && import.meta.url.startsWith("file://")) {
       const normalized = fileURLToPath(import.meta.url).replace(/\\/g, "/");
       paths.add(normalized);
-      paths.add(normalized.replace(/jsx-runtime\.ts$/, "jsx-dev-runtime.ts"));
+      paths.add(normalized.replace(/jsx-runtime\.([jt]s)$/, "jsx-dev-runtime.$1"));
     }
   } catch {
     // Fall back to suffix matching when import.meta.url is unavailable.
@@ -61,15 +58,16 @@ const SELF_RUNTIME_PATHS = (() => {
 })();
 
 export function getComponentStackSnapshot(): string[] {
-  return [...componentEvalStack];
+  return [...getEvalSession().componentEvalStack];
 }
 
 export function withComponentFrame<T>(name: string, fn: () => T): T {
-  componentEvalStack.push(name);
+  const stack = getEvalSession().componentEvalStack;
+  stack.push(name);
   try {
     return fn();
   } finally {
-    componentEvalStack.pop();
+    stack.pop();
   }
 }
 
@@ -78,11 +76,12 @@ export function withComponentStack<T>(
   fn: () => T,
 ): T {
   if (!frames || frames.length === 0) return fn();
-  const saved = componentEvalStack.splice(0, componentEvalStack.length, ...frames);
+  const stack = getEvalSession().componentEvalStack;
+  const saved = stack.splice(0, stack.length, ...frames);
   try {
     return fn();
   } finally {
-    componentEvalStack.splice(0, componentEvalStack.length, ...saved);
+    stack.splice(0, stack.length, ...saved);
   }
 }
 
@@ -126,8 +125,12 @@ function isInternalRuntimeFrame(filePath: string): boolean {
   return (
     normalized.endsWith("/packages/core/src/jsx-runtime.ts") ||
     normalized.endsWith("/packages/core/src/jsx-dev-runtime.ts") ||
+    normalized.endsWith("/packages/core/dist/jsx-runtime.js") ||
+    normalized.endsWith("/packages/core/dist/jsx-dev-runtime.js") ||
     normalized.endsWith("/@draki/core/src/jsx-runtime.ts") ||
-    normalized.endsWith("/@draki/core/src/jsx-dev-runtime.ts")
+    normalized.endsWith("/@draki/core/src/jsx-dev-runtime.ts") ||
+    normalized.endsWith("/@draki/core/dist/jsx-runtime.js") ||
+    normalized.endsWith("/@draki/core/dist/jsx-dev-runtime.js")
   );
 }
 
@@ -180,9 +183,10 @@ function buildDebugMeta(
   extraComponent?: string,
 ): IrDebugMeta | undefined {
   const source = normalizeJsxSource(devSource) ?? captureCallerSource();
+  const currentStack = getEvalSession().componentEvalStack;
   const stack = extraComponent
-    ? [...componentEvalStack, extraComponent]
-    : [...componentEvalStack];
+    ? [...currentStack, extraComponent]
+    : [...currentStack];
   if (stack.length === 0 && !source) return undefined;
   return {
     ...(stack.length > 0 ? { componentStack: stack } : {}),
@@ -263,11 +267,12 @@ function createElementInternal(
     const eagerMarked = (type as { [DRAKI_MDX_EAGER_SYMBOL]?: boolean })[DRAKI_MDX_EAGER_SYMBOL] === true;
     if (type[DRAKI_CONTEXT_PROVIDER_SYMBOL] === undefined && eagerMarked) {
       let evaluated: unknown;
-      componentEvalStack.push(componentName);
+      const evalStack = getEvalSession().componentEvalStack;
+      evalStack.push(componentName);
       try {
         evaluated = type(safeProps);
       } finally {
-        componentEvalStack.pop();
+        evalStack.pop();
       }
       if (
         evaluated &&

@@ -1,11 +1,12 @@
-import type {
-  BoolExpr,
-  BoolInput,
-  ListExpr,
-  NumExpr,
-  NumInput,
-  StrExpr,
-  StrInput,
+import {
+  makeStrExpr,
+  type BoolExpr,
+  type BoolInput,
+  type ListExpr,
+  type NumExpr,
+  type NumInput,
+  type StrExpr,
+  type StrInput,
 } from "./ops.ts";
 import {
   createParamsProxy,
@@ -14,6 +15,11 @@ import {
   createThemeProxy,
   extractBinding,
 } from "./proxy.ts";
+import {
+  getActiveEvalSession,
+  getEvalSession,
+  runInEvalSession,
+} from "./session.ts";
 import {
   buildShortcutDecls,
   assertNoLoopScopedIrExpr,
@@ -72,6 +78,7 @@ export interface EvalAmbientContext {
   activeLoopIndexVar?: string;
   loopKeyExprStack: (IrExpr | undefined)[];
   activeLoopKeyExpr?: IrExpr;
+  idCounter: number;
 }
 
 export interface DrakiContextProviderProps<T> {
@@ -88,18 +95,13 @@ export interface DrakiContext<T> {
   displayName?: string;
 }
 
-const EVAL_CONTEXT_STACK_KEY = Symbol.for("draki.evalContextStack");
-const CONTEXT_VALUES_MAP_KEY = Symbol.for("draki.contextValueStacks");
-const evalGlobalStore = globalThis as Record<
-  symbol,
-  EvalAmbientContext[] | Map<DrakiContext<unknown>, unknown[]> | undefined
->;
-const contextStack: EvalAmbientContext[] = ((evalGlobalStore[EVAL_CONTEXT_STACK_KEY] as
-  | EvalAmbientContext[]
-  | undefined) ??= []);
-const contextValueStacks: Map<DrakiContext<unknown>, unknown[]> = ((evalGlobalStore[
-  CONTEXT_VALUES_MAP_KEY
-] as Map<DrakiContext<unknown>, unknown[]> | undefined) ??= new Map());
+function getContextStack(): EvalAmbientContext[] {
+  return getEvalSession().evalContextStack as EvalAmbientContext[];
+}
+
+function getContextValueStacks(): Map<DrakiContext<unknown>, unknown[]> {
+  return getEvalSession().contextValueStacks as Map<DrakiContext<unknown>, unknown[]>;
+}
 
 /**
  * Creates a compile-time Draki context whose `<Ctx.Provider value={...}>` flows
@@ -132,7 +134,7 @@ export function createContext<T>(defaultValue: T): DrakiContext<T> {
 
 /** Reads the nearest enclosing `<Ctx.Provider value={...}>` value, or `ctx.defaultValue`. */
 export function useContext<T>(ctx: DrakiContext<T>): T {
-  const stack = contextValueStacks.get(ctx as DrakiContext<unknown>);
+  const stack = getContextValueStacks().get(ctx as DrakiContext<unknown>);
   if (stack && stack.length > 0) {
     return stack[stack.length - 1] as T;
   }
@@ -140,11 +142,12 @@ export function useContext<T>(ctx: DrakiContext<T>): T {
 }
 
 export function withContextValue<T, R>(ctx: DrakiContext<T>, value: T, fn: () => R): R {
+  const valueStacks = getContextValueStacks();
   const key = ctx as DrakiContext<unknown>;
-  let stack = contextValueStacks.get(key);
+  let stack = valueStacks.get(key);
   if (!stack) {
     stack = [];
-    contextValueStacks.set(key, stack);
+    valueStacks.set(key, stack);
   }
   stack.push(value);
   try {
@@ -152,7 +155,7 @@ export function withContextValue<T, R>(ctx: DrakiContext<T>, value: T, fn: () =>
   } finally {
     stack.pop();
     if (stack.length === 0) {
-      contextValueStacks.delete(key);
+      valueStacks.delete(key);
     }
   }
 }
@@ -165,46 +168,63 @@ export function runWithEvalContext<T>(
   },
   fn: (ctx: EvalAmbientContext) => T,
 ): T {
-  const ctx: EvalAmbientContext = {
-    params: createParamsProxy(options.allowedParams),
-    route: createRouteProxy(),
-    searchParams: createSearchParamsProxy(),
-    theme: createThemeProxy(),
-    target: createTargetInfo(options.engine, options.capabilities),
-    localStates: new LocalStateCollector(),
-    componentScopeStack: [],
-    loopIndexVarStack: [],
-    loopKeyExprStack: [],
+  const execute = (): T => {
+    const ctx: EvalAmbientContext = {
+      params: createParamsProxy(options.allowedParams),
+      route: createRouteProxy(),
+      searchParams: createSearchParamsProxy(),
+      theme: createThemeProxy(),
+      target: createTargetInfo(options.engine, options.capabilities),
+      localStates: new LocalStateCollector(),
+      componentScopeStack: [],
+      loopIndexVarStack: [],
+      loopKeyExprStack: [],
+      idCounter: 0,
+    };
+    const stack = getContextStack();
+    stack.push(ctx);
+    try {
+      return fn(ctx);
+    } finally {
+      stack.pop();
+    }
   };
-  contextStack.push(ctx);
-  try {
-    return fn(ctx);
-  } finally {
-    contextStack.pop();
+
+  // Isolate top-level `runWithEvalContext` calls in their own `EvalSession`
+  // while letting nested calls inside `evaluatePageFile` / `runInEvalSession`
+  // share the active session's stacks.
+  if (getActiveEvalSession() === undefined) {
+    return runInEvalSession(execute);
   }
+  return execute();
 }
 
 export function getActiveEvalContext(): EvalAmbientContext | undefined {
-  return contextStack[contextStack.length - 1];
+  const stack = getContextStack();
+  return stack[stack.length - 1];
 }
 
 const DEFAULT_FALLBACK_TARGET = createTargetInfo("unknown");
 
 /** Returns the active compile-time target engine & capabilities (or `"unknown"` outside eval). */
 export function getActiveTargetInfo(): DrakiTargetInfo {
-  return contextStack[contextStack.length - 1]?.target ?? DEFAULT_FALLBACK_TARGET;
+  const stack = getContextStack();
+  return stack[stack.length - 1]?.target ?? DEFAULT_FALLBACK_TARGET;
 }
 
 export function getActiveLocalStateCollector(): LocalStateCollector | undefined {
-  return contextStack[contextStack.length - 1]?.localStates;
+  const stack = getContextStack();
+  return stack[stack.length - 1]?.localStates;
 }
 
 export function getActiveLoopIndexVar(): string | undefined {
-  return contextStack[contextStack.length - 1]?.activeLoopIndexVar;
+  const stack = getContextStack();
+  return stack[stack.length - 1]?.activeLoopIndexVar;
 }
 
 export function getActiveLoopKeyExpr(): IrExpr | undefined {
-  return contextStack[contextStack.length - 1]?.activeLoopKeyExpr;
+  const stack = getContextStack();
+  return stack[stack.length - 1]?.activeLoopKeyExpr;
 }
 
 const LOOP_SCOPE_SEPARATOR = "\u001f";
@@ -282,7 +302,8 @@ export function withLoopIndexVar<T>(
   fn: () => T,
   keyExpr?: IrExpr,
 ): T {
-  const top = contextStack[contextStack.length - 1];
+  const stack = getContextStack();
+  const top = stack[stack.length - 1];
   if (!top) return fn();
   top.loopIndexVarStack.push(indexVar);
   top.loopKeyExprStack.push(keyExpr);
@@ -305,7 +326,8 @@ export function withLoopIndexVar<T>(
 }
 
 export function withComponentScope<T>(componentName: string, fn: () => T): T {
-  const top = contextStack[contextStack.length - 1];
+  const stack = getContextStack();
+  const top = stack[stack.length - 1];
   if (!top) return fn();
   const prefix = top.localStates.allocateComponentScopePrefix(componentName);
   const frame: ComponentScopeFrame = {
@@ -320,14 +342,100 @@ export function withComponentScope<T>(componentName: string, fn: () => T): T {
   }
 }
 
+/**
+ * Isolates a reusable custom hook invocation in its own component-like state scope,
+ * allowing the same hook (calling named `useUiState`, `useId`, etc.) to be invoked
+ * multiple times inside the same component without field-name collisions.
+ */
+export function withHookScope<T>(hookName: string, fn: () => T): T {
+  return withComponentScope(hookName, fn);
+}
+
+/**
+ * Wraps a reusable custom hook so every call automatically runs inside its own
+ * isolated `withHookScope(name, ...)` frame.
+ */
+export function defineHook<TArgs extends readonly unknown[], TReturn>(
+  hookName: string,
+  hook: (...args: TArgs) => TReturn,
+): (...args: TArgs) => TReturn {
+  const wrapped = (...args: TArgs): TReturn => withHookScope(hookName, () => hook(...args));
+  Object.defineProperty(wrapped, "name", { value: hookName, configurable: true });
+  return wrapped;
+}
+
 function currentEvalContext(hookName: string): EvalAmbientContext {
-  const top = contextStack[contextStack.length - 1];
+  const stack = getContextStack();
+  const top = stack[stack.length - 1];
   if (!top) {
     throw new StaticEvalError(
       `${hookName}() can only be called during compile-time component evaluation.`,
     );
   }
   return top;
+}
+
+function sanitizeIdSegment(raw: string): string {
+  const cleaned = raw
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[^A-Za-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase();
+  return cleaned && /^[a-z]/.test(cleaned) ? cleaned : cleaned ? `id_${cleaned}` : "id";
+}
+
+function allocateStaticScopedId(ctx: EvalAmbientContext, hint?: string): string {
+  const seq = ctx.idCounter++;
+  const scope =
+    ctx.componentScopeStack.length > 0
+      ? ctx.componentScopeStack[ctx.componentScopeStack.length - 1]
+      : undefined;
+  const suffix = hint !== undefined && hint.trim().length > 0 ? sanitizeIdSegment(hint) : "id";
+  return scope ? `${scope.prefix}_${suffix}_${seq}` : `${suffix}_${seq}`;
+}
+
+/**
+ * Allocates a deterministic, unique, component-scoped static widget/element identifier
+ * safe for `<Input id>`, `<ScrollArea id>`, `focus(id)`, `snapToEnd(id)`, `<Motion layoutId>`,
+ * `<FocusTrap id>`, `<VirtualList id>`, and DnD primitives.
+ *
+ * Cannot be called inside `<For>` (where static strings would collide across runtime items);
+ * use `useScopedId(hint)` inside `<For>` for a dynamic per-item `StrExpr` identifier.
+ */
+export function useId(hint?: string): string {
+  const ctx = currentEvalContext("useId");
+  if (ctx.loopIndexVarStack.length > 0) {
+    throw new StaticEvalError(
+      `useId() produces a static compile-time ID and cannot generate distinct per-item IDs inside a <For> loop. ` +
+        `Use useScopedId(${hint ? JSON.stringify(hint) : ""}) for a dynamic per-item StrExpr ID, or call useId() outside <For>.`,
+    );
+  }
+  return allocateStaticScopedId(ctx, hint);
+}
+
+/**
+ * Allocates a unique `StrExpr` identifier scoped to both the active component instance
+ * and any enclosing `<For>` loops (keyed or indexed).
+ */
+export function useScopedId(hint?: string): StrExpr {
+  const ctx = currentEvalContext("useScopedId");
+  const prefix = allocateStaticScopedId(ctx, hint);
+  const loopScope = resolveActiveLoopScope(ctx);
+  if (!loopScope.loopKeyExpr && !loopScope.loopIndexVar) {
+    return makeStrExpr({ kind: "expr", expr: { kind: "literal_string", value: prefix } });
+  }
+  const suffixExpr = stringKeyPart(
+    loopScope.loopIndexVar ?? "index",
+    loopScope.loopKeyExpr,
+  );
+  return makeStrExpr({
+    kind: "expr",
+    expr: {
+      kind: "op_call",
+      op: "str_concat",
+      args: [{ kind: "literal_string", value: `${prefix}_` }, suffixExpr],
+    },
+  });
 }
 
 /**

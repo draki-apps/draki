@@ -84,49 +84,94 @@ export function emitPluginDispatchUpdateArm(
     messageType?: string;
     uiModName?: string;
     pluginDispatchVariant?: string;
+    pluginDispatchIdxVariant?: string;
+    pluginDispatchKeyVariant?: string;
   },
 ): string | undefined {
-  if (!unit.pluginDispatchVariant || !unit.messageType) return undefined;
-  const pat =
+  if (
+    !unit.messageType ||
+    (!unit.pluginDispatchVariant &&
+      !unit.pluginDispatchIdxVariant &&
+      !unit.pluginDispatchKeyVariant)
+  ) {
+    return undefined;
+  }
+
+  const wrapMsgExpr = (innerExpr: string) =>
     unit.isCombined && unit.uiModName
-      ? `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::Ui(${unit.uiModName}::UiMessage::${unit.pluginDispatchVariant}(event, on_result)))`
-      : `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::${unit.pluginDispatchVariant}(event, on_result))`;
-  const wrapResultExpr =
-    unit.isCombined && unit.uiModName
-      ? `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::Ui(cb(val)))`
-      : `AppMessage::${appMsgVariant}(cb(val))`;
-  return [
-    `            ${pat} => {`,
-    "                if let Some(cb) = on_result {",
-    "                    let req_id = __draki_extract_plugin_correlation_id(&event.payload)",
-    "                        .unwrap_or_else(|| {",
-    "                            let id = self.next_plugin_request_id;",
-    "                            self.next_plugin_request_id =",
-    "                                self.next_plugin_request_id.wrapping_add(1).max(1);",
-    "                            id",
-    "                        });",
-    "                    let target_win = self.active_update_window;",
-    "                    while self.pending_plugin_results.len() >= 256 {",
-    "                        let _ = self.pending_plugin_results.remove(0);",
-    "                    }",
-    "                    self.pending_plugin_results.push((",
-    "                        req_id,",
-    "                        event.plugin.clone(),",
-    "                        target_win,",
-    "                        Box::new(move |val| {",
-    `                            let msg = ${wrapResultExpr};`,
-    "                            if let Some(win_id) = target_win {",
-    "                                AppMessage::WindowMessage(win_id, Box::new(msg))",
-    "                            } else {",
-    "                                msg",
-    "                            }",
-    "                        }),",
-    "                    ));",
-    "                }",
-    "                self.notify_lifecycle_event(&SystemEvent::Plugin(event));",
-    "                iced::Task::none()",
-    "            }",
-  ].join("\n");
+      ? `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::Ui(${innerExpr}))`
+      : `AppMessage::${appMsgVariant}(${innerExpr})`;
+
+  const makeArm = (variantName: string, bindPat: string, registerCbLines: string[]) => {
+    const pat =
+      unit.isCombined && unit.uiModName
+        ? `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::Ui(${unit.uiModName}::UiMessage::${variantName}${bindPat}))`
+        : `AppMessage::${appMsgVariant}(${unit.msgModName}::${unit.messageType}::${variantName}${bindPat})`;
+    return [
+      `            ${pat} => {`,
+      ...registerCbLines,
+      "                self.notify_lifecycle_event(&SystemEvent::Plugin(event));",
+      "                iced::Task::none()",
+      "            }",
+    ].join("\n");
+  };
+
+  const emitPendingPush = (indent: string, cbExpr: string) => [
+    `${indent}let req_id = __draki_extract_plugin_correlation_id(&event.payload)`,
+    `${indent}    .unwrap_or_else(|| {`,
+    `${indent}        let id = self.next_plugin_request_id;`,
+    `${indent}        self.next_plugin_request_id =`,
+    `${indent}            self.next_plugin_request_id.wrapping_add(1).max(1);`,
+    `${indent}        id`,
+    `${indent}    });`,
+    `${indent}let target_win = self.active_update_window;`,
+    `${indent}while self.pending_plugin_results.len() >= 256 {`,
+    `${indent}    let _ = self.pending_plugin_results.remove(0);`,
+    `${indent}}`,
+    `${indent}self.pending_plugin_results.push((`,
+    `${indent}    req_id,`,
+    `${indent}    event.plugin.clone(),`,
+    `${indent}    target_win,`,
+    `${indent}    Box::new(move |val| {`,
+    `${indent}        let msg = ${cbExpr};`,
+    `${indent}        if let Some(win_id) = target_win {`,
+    `${indent}            AppMessage::WindowMessage(win_id, Box::new(msg))`,
+    `${indent}        } else {`,
+    `${indent}            msg`,
+    `${indent}        }`,
+    `${indent}    }),`,
+    `${indent}));`,
+  ];
+
+  const arms: string[] = [];
+  if (unit.pluginDispatchVariant) {
+    arms.push(
+      makeArm(unit.pluginDispatchVariant, "(event, on_result)", [
+        "                if let Some(cb) = on_result {",
+        ...emitPendingPush("                    ", wrapMsgExpr("cb(val)")),
+        "                }",
+      ]),
+    );
+  }
+  if (unit.pluginDispatchIdxVariant) {
+    arms.push(
+      makeArm(
+        unit.pluginDispatchIdxVariant,
+        "(event, scope_idx, cb)",
+        emitPendingPush("                ", wrapMsgExpr("cb(scope_idx, val)")),
+      ),
+    );
+  }
+  if (unit.pluginDispatchKeyVariant) {
+    arms.push(
+      makeArm(
+        unit.pluginDispatchKeyVariant,
+        "(event, scope_key, cb)",
+        emitPendingPush("                ", wrapMsgExpr("cb(scope_key.clone(), val)")),
+      ),
+    );
+  }
+  return arms.join("\n");
 }
 
 export function toPosixPath(p: string): string {

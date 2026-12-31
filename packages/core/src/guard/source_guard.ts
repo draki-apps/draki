@@ -477,22 +477,40 @@ function readSimpleRhsEnd(s: string, startIdx: number): number {
   let parenDepth = 0;
   let bracketDepth = 0;
   let braceDepth = 0;
+  let seenNonWs = false;
   for (let i = startIdx; i < s.length; i++) {
     const ch = s[i]!;
-    if (ch === "(") parenDepth++;
-    else if (ch === ")") {
+    if (ch === "(") {
+      seenNonWs = true;
+      parenDepth++;
+    } else if (ch === ")") {
       if (parenDepth === 0) return i;
       parenDepth--;
-    } else if (ch === "[") bracketDepth++;
-    else if (ch === "]") {
+    } else if (ch === "[") {
+      seenNonWs = true;
+      bracketDepth++;
+    } else if (ch === "]") {
       if (bracketDepth === 0) return i;
       bracketDepth--;
-    } else if (ch === "{") braceDepth++;
-    else if (ch === "}") {
+    } else if (ch === "{") {
+      seenNonWs = true;
+      braceDepth++;
+    } else if (ch === "}") {
       if (braceDepth === 0) return i;
       braceDepth--;
-    } else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0 && (ch === ";" || ch === "," || ch === "\n")) {
-      return i;
+    } else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      if (ch === ";" || ch === ",") return i;
+      if (ch === "\n") {
+        if (!seenNonWs) continue;
+        const nextPos = skipWhitespace(s, i + 1);
+        if (s[nextPos] === "." || (s[nextPos] === "?" && s[nextPos + 1] === ".")) {
+          continue;
+        }
+        return i;
+      }
+      if (!/\s/.test(ch)) seenNonWs = true;
+    } else if (!/\s/.test(ch)) {
+      seenNonWs = true;
     }
   }
   return s.length;
@@ -739,6 +757,346 @@ interface LocalShadowScope {
   start: number;
   end: number;
   shadowed: ReadonlySet<string>;
+}
+
+interface LocalDynamicScope {
+  start: number;
+  end: number;
+  idents: Set<string>;
+}
+
+const STRICT_DYNAMIC_PROP_TYPES = new Set([
+  "BoolInput",
+  "BoolExpr",
+  "StrExpr",
+  "NumExpr",
+  "ListExpr",
+  "OptionExpr",
+  "StructStateProxy",
+  "UiStateExpr",
+  "SymbolicRoute",
+  "SymbolicTheme",
+  "SymbolicParams",
+  "SymbolicSearchParams",
+]);
+
+function isPrecededByTypeof(s: string, identStart: number): boolean {
+  const prevIdx = prevNonWhitespaceIndex(s, identStart);
+  if (prevIdx < 5) return false;
+  let wStart = prevIdx;
+  while (wStart > 0 && /[\w$]/.test(s[wStart - 1]!)) wStart--;
+  return s.slice(wStart, prevIdx + 1) === "typeof";
+}
+
+function extractArrowParamNames(paramList: string): string[] {
+  const names: string[] = [];
+  for (const raw of splitTopLevelParams(paramList)) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const m = /^(?:\.\.\.\s*)?([A-Za-z_$][\w$]*)/.exec(trimmed);
+    if (m && m[1] !== "_") names.push(m[1]!);
+  }
+  return names;
+}
+
+function parseArrowAt(
+  s: string,
+  startPos: number,
+): { params: string[]; bodyStart: number; bodyEnd: number } | null {
+  let pos = skipWhitespace(s, startPos);
+  if (pos >= s.length) return null;
+  let params: string[] = [];
+  if (s[pos] === "(") {
+    const closeParen = findMatchingBracket(s, pos, "(", ")");
+    if (closeParen === -1) return null;
+    params = extractArrowParamNames(s.slice(pos + 1, closeParen));
+    pos = skipWhitespace(s, closeParen + 1);
+    // Optional return type annotation before `=>`.
+    if (s[pos] === ":") {
+      let depth = 0;
+      let angle = 0;
+      while (pos < s.length - 1) {
+        const ch = s[pos]!;
+        if (ch === "(" || ch === "[" || ch === "{") depth++;
+        else if (ch === ")" || ch === "]" || ch === "}") {
+          if (depth > 0) depth--;
+        } else if (depth === 0) {
+          if (ch === "<") angle++;
+          else if (ch === ">" && s[pos - 1] !== "=" && angle > 0) angle--;
+          else if (angle === 0 && ch === "=" && s[pos + 1] === ">") break;
+        }
+        pos++;
+      }
+    }
+  } else {
+    const single = /^[A-Za-z_$][\w$]*/.exec(s.slice(pos));
+    if (!single) return null;
+    if (single[0] !== "_") params = [single[0]!];
+    pos = skipWhitespace(s, pos + single[0].length);
+  }
+  if (s[pos] !== "=" || s[pos + 1] !== ">") return null;
+  const bodyStart = skipWhitespace(s, pos + 2);
+  if (bodyStart >= s.length) return null;
+  const bodyEnd =
+    s[bodyStart] === "{"
+      ? findMatchingBracket(s, bodyStart, "{", "}")
+      : findArrowExprBodyEnd(s, bodyStart);
+  if (bodyEnd <= bodyStart) return null;
+  return { params, bodyStart, bodyEnd };
+}
+
+function isStrictDynamicTypeAnnotation(typeExpr: string): boolean {
+  const trimmed = typeExpr.trim();
+  if (!trimmed) return false;
+  if (/\b(?:undefined|null)\b/.test(trimmed)) return false;
+  const baseMatch = /^(?:readonly\s+)?([A-Za-z_$][\w$]*)/.exec(trimmed);
+  if (!baseMatch) return false;
+  return STRICT_DYNAMIC_PROP_TYPES.has(baseMatch[1]!);
+}
+
+function collectTypedObjectProps(typeBody: string): Set<string> {
+  const dynamicProps = new Set<string>();
+  const entries: string[] = [];
+  let p = 0;
+  let b = 0;
+  let c = 0;
+  let a = 0;
+  let start = 0;
+  for (let i = 0; i < typeBody.length; i++) {
+    const ch = typeBody[i]!;
+    if (ch === "(") p++;
+    else if (ch === ")" && p > 0) p--;
+    else if (ch === "[") b++;
+    else if (ch === "]" && b > 0) b--;
+    else if (ch === "{") c++;
+    else if (ch === "}" && c > 0) c--;
+    else if (ch === "<") a++;
+    else if (ch === ">" && typeBody[i - 1] !== "=" && a > 0) a--;
+    else if ((ch === ";" || ch === "," || ch === "\n") && p === 0 && b === 0 && c === 0 && a === 0) {
+      entries.push(typeBody.slice(start, i));
+      start = i + 1;
+    }
+  }
+  entries.push(typeBody.slice(start));
+
+  for (const entry of entries) {
+    const m = /^\s*(?:readonly\s+)?([A-Za-z_$][\w$]*)(\??)\s*:\s*([\s\S]+)$/.exec(entry);
+    if (!m) continue;
+    const propName = m[1]!;
+    const isOptional = m[2] === "?";
+    const typeExpr = m[3]!;
+    if (!isOptional && isStrictDynamicTypeAnnotation(typeExpr)) {
+      dynamicProps.add(propName);
+    }
+  }
+  return dynamicProps;
+}
+
+function collectNamedInterfaceDynamicProps(cleaned: string): Map<string, Set<string>> {
+  const map = new Map<string, Set<string>>();
+  const ifaceRe = /(?<![.$\w])(?:interface|type)\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>\s*)?(?:=\s*)?\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = ifaceRe.exec(cleaned)) !== null) {
+    const name = m[1]!;
+    const braceStart = m.index + m[0].length - 1;
+    const braceEnd = findMatchingBracket(cleaned, braceStart, "{", "}");
+    if (braceEnd === -1) continue;
+    const props = collectTypedObjectProps(cleaned.slice(braceStart + 1, braceEnd));
+    if (props.size > 0) map.set(name, props);
+  }
+  return map;
+}
+
+function extractDynamicParamIdents(
+  paramList: string,
+  ifaceProps: ReadonlyMap<string, Set<string>>,
+): Set<string> {
+  const out = new Set<string>();
+  for (const rawParam of splitTopLevelParams(paramList)) {
+    const trimmed = rawParam.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.startsWith("{")) {
+      const closeBrace = findMatchingBracket(trimmed, 0, "{", "}");
+      if (closeBrace === -1) continue;
+      const destructInner = trimmed.slice(1, closeBrace);
+      const afterBrace = trimmed.slice(closeBrace + 1).trim();
+      if (!afterBrace.startsWith(":")) continue;
+      const typePart = afterBrace.slice(1).trim();
+
+      let dynamicPropNames: Set<string> | undefined;
+      if (typePart.startsWith("{")) {
+        const typeEnd = findMatchingBracket(typePart, 0, "{", "}");
+        if (typeEnd !== -1) {
+          dynamicPropNames = collectTypedObjectProps(typePart.slice(1, typeEnd));
+        }
+      } else {
+        const typeNameMatch = /^([A-Za-z_$][\w$]*)/.exec(typePart);
+        if (typeNameMatch) {
+          dynamicPropNames = ifaceProps.get(typeNameMatch[1]!);
+        }
+      }
+      if (!dynamicPropNames || dynamicPropNames.size === 0) continue;
+
+      for (const propEntry of splitTopLevelParams(destructInner)) {
+        const pTrim = propEntry.trim();
+        if (!pTrim || pTrim.startsWith("...")) continue;
+        // Handle `{ active }`, `{ active = false }`, `{ active: isActive }`, `{ active: isActive = false }`
+        const colonIdx = pTrim.indexOf(":");
+        if (colonIdx !== -1) {
+          const origName = pTrim.slice(0, colonIdx).trim();
+          const aliasMatch = /^([A-Za-z_$][\w$]*)/.exec(pTrim.slice(colonIdx + 1).trim());
+          if (dynamicPropNames.has(origName) && aliasMatch) {
+            out.add(aliasMatch[1]!);
+          }
+        } else {
+          const nameMatch = /^([A-Za-z_$][\w$]*)/.exec(pTrim);
+          if (nameMatch && dynamicPropNames.has(nameMatch[1]!)) {
+            out.add(nameMatch[1]!);
+          }
+        }
+      }
+      continue;
+    }
+
+    // Direct typed parameter: `active: BoolInput` / `flag: BoolExpr`
+    const directMatch = /^([A-Za-z_$][\w$]*)(\??)\s*:\s*([\s\S]+)$/.exec(trimmed);
+    if (directMatch && directMatch[2] !== "?") {
+      const typeWithoutDefault = directMatch[3]!.split("=")[0]!.trim();
+      if (isStrictDynamicTypeAnnotation(typeWithoutDefault)) {
+        out.add(directMatch[1]!);
+      }
+    }
+  }
+  return out;
+}
+
+function collectDynamicScopes(cleaned: string): LocalDynamicScope[] {
+  const scopes: LocalDynamicScope[] = [];
+
+  // 1. `<For ...>{(item, index) => ...}</For>` callback scopes
+  const forRe = /<For\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = forRe.exec(cleaned)) !== null) {
+    const closeTag = findMatchingAngle(cleaned, m.index);
+    if (closeTag === -1) continue;
+    if (cleaned[closeTag - 1] === "/") continue;
+    const afterTag = skipWhitespace(cleaned, closeTag + 1);
+    if (cleaned[afterTag] !== "{") continue;
+    const arrow = parseArrowAt(cleaned, afterTag + 1);
+    if (arrow && arrow.params.length > 0) {
+      scopes.push({
+        start: arrow.bodyStart,
+        end: arrow.bodyEnd,
+        idents: new Set(arrow.params),
+      });
+    }
+  }
+
+  // 2. `.each((item, index) => ...)` callback scopes
+  const eachRe = /\.each\s*\(/g;
+  while ((m = eachRe.exec(cleaned)) !== null) {
+    const openParen = m.index + m[0].length - 1;
+    const arrow = parseArrowAt(cleaned, openParen + 1);
+    if (arrow && arrow.params.length > 0) {
+      scopes.push({
+        start: arrow.bodyStart,
+        end: arrow.bodyEnd,
+        idents: new Set(arrow.params),
+      });
+    }
+  }
+
+  // 3. Component / helper functions with non-optional Draki dynamic prop types
+  const ifaceProps = collectNamedInterfaceDynamicProps(cleaned);
+  const fnRe = /(?<![.$\w])function\b/g;
+  while ((m = fnRe.exec(cleaned)) !== null) {
+    let pos = skipWhitespace(cleaned, m.index + m[0].length);
+    if (cleaned[pos] === "*") pos = skipWhitespace(cleaned, pos + 1);
+    const nameMatch = /^[A-Za-z_$][\w$]*/.exec(cleaned.slice(pos));
+    if (nameMatch) pos = skipWhitespace(cleaned, pos + nameMatch[0].length);
+    if (cleaned[pos] === "<") {
+      const closeAngle = findMatchingAngle(cleaned, pos);
+      if (closeAngle === -1) continue;
+      pos = skipWhitespace(cleaned, closeAngle + 1);
+    }
+    if (cleaned[pos] !== "(") continue;
+    const closeParen = findMatchingBracket(cleaned, pos, "(", ")");
+    if (closeParen === -1) continue;
+    const dynParams = extractDynamicParamIdents(cleaned.slice(pos + 1, closeParen), ifaceProps);
+    if (dynParams.size === 0) continue;
+    const bodyStart = findFunctionBodyBrace(cleaned, closeParen + 1);
+    if (bodyStart === -1) continue;
+    const bodyEnd = findMatchingBracket(cleaned, bodyStart, "{", "}");
+    if (bodyEnd === -1) continue;
+    scopes.push({ start: bodyStart, end: bodyEnd, idents: dynParams });
+  }
+
+  for (let i = 0; i < cleaned.length - 1; i++) {
+    if (cleaned[i] !== "=" || cleaned[i + 1] !== ">") continue;
+    const prevIdx = prevNonWhitespaceIndex(cleaned, i);
+    if (prevIdx < 0) continue;
+
+    let openParen = -1;
+    let closeParen = -1;
+    if (cleaned[prevIdx] === ")") {
+      openParen = findMatchingOpenParen(cleaned, prevIdx);
+      closeParen = prevIdx;
+    } else if (/[\w$]/.test(cleaned[prevIdx]!)) {
+      let depth = 0;
+      let angle = 0;
+      let scan = prevIdx;
+      while (scan >= 0) {
+        const ch = cleaned[scan]!;
+        if (ch === ")" || ch === "]" || ch === "}") depth++;
+        else if (ch === "(" || ch === "[" || ch === "{") {
+          if (depth === 0) break;
+          depth--;
+        } else if (depth === 0) {
+          if (ch === ">") angle++;
+          else if (ch === "<" && angle > 0) angle--;
+          else if (angle === 0 && ch === ":") {
+            const beforeColon = prevNonWhitespaceIndex(cleaned, scan);
+            if (beforeColon >= 0 && cleaned[beforeColon] === ")") {
+              openParen = findMatchingOpenParen(cleaned, beforeColon);
+              closeParen = beforeColon;
+            }
+            break;
+          } else if (angle === 0 && (ch === ";" || ch === "=")) {
+            break;
+          }
+        }
+        scan--;
+      }
+    }
+    if (openParen === -1 || closeParen === -1) continue;
+    const dynParams = extractDynamicParamIdents(cleaned.slice(openParen + 1, closeParen), ifaceProps);
+    if (dynParams.size === 0) continue;
+    const afterArrow = skipWhitespace(cleaned, i + 2);
+    if (afterArrow >= cleaned.length) continue;
+    const bodyEnd =
+      cleaned[afterArrow] === "{"
+        ? findMatchingBracket(cleaned, afterArrow, "{", "}")
+        : findArrowExprBodyEnd(cleaned, afterArrow);
+    if (bodyEnd > afterArrow) {
+      scopes.push({ start: afterArrow, end: bodyEnd, idents: dynParams });
+    }
+  }
+
+  return scopes;
+}
+
+function isDynamicInScope(
+  offset: number,
+  ident: string,
+  scopes: readonly LocalDynamicScope[],
+): boolean {
+  for (const s of scopes) {
+    if (offset >= s.start && offset <= s.end && s.idents.has(ident)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function findMatchingAngle(s: string, openIdx: number): number {
@@ -1033,6 +1391,7 @@ function containsDynamicTarget(
   ambientRootIdents: ReadonlySet<string>,
   baseOffset: number,
   shadowScopes: readonly LocalShadowScope[],
+  dynamicScopes: readonly LocalDynamicScope[],
 ): boolean {
   const idRe = /[A-Za-z_$][\w$]*/g;
   let m: RegExpExecArray | null;
@@ -1041,9 +1400,12 @@ function containsDynamicTarget(
     const start = m.index;
     const prevIdx = prevNonWhitespaceIndex(expr, start);
     if (prevIdx >= 0 && expr[prevIdx] === ".") continue;
+    if (isPrecededByTypeof(expr, start)) continue;
     if (isShadowedAt(baseOffset + start, ident, shadowScopes)) continue;
 
-    if (explicitDynamicIdents.has(ident)) return true;
+    if (explicitDynamicIdents.has(ident) || isDynamicInScope(baseOffset + start, ident, dynamicScopes)) {
+      return true;
+    }
     if (ambientRootIdents.has(ident)) {
       const { hasMember } = scanMemberCallChain(expr, start + ident.length);
       if (hasMember) return true;
@@ -1055,14 +1417,16 @@ function containsDynamicTarget(
 /**
  * Static guard catching JS truthiness branching on symbolic state, model,
  * params, hook bindings (`useUiState`, `useTheme`, `useRoute`, `useSearchParams`,
- * `useParams`, `usePathname`), and aliased `.draki/*.gen` model imports,
- * which Proxy/object traps alone cannot intercept because every object is truthy in JS.
+ * `useParams`, `usePathname`), `<For>`/`.each()` callbacks, typed dynamic component
+ * props, and aliased `.draki/*.gen` model imports, which Proxy/object traps alone
+ * cannot intercept because every object is truthy in JS.
  */
 function propagateDynamicAliases(
   cleaned: string,
   explicitDynamicIdents: Set<string>,
   ambientRootIdents: ReadonlySet<string>,
   shadowScopes: readonly LocalShadowScope[],
+  dynamicScopes: readonly LocalDynamicScope[],
 ): void {
   let changed = true;
   for (let pass = 0; changed && pass < 8; pass++) {
@@ -1071,21 +1435,39 @@ function propagateDynamicAliases(
     let m: RegExpExecArray | null;
     while ((m = declRe.exec(cleaned)) !== null) {
       const name = m[1]!;
-      if (explicitDynamicIdents.has(name)) continue;
       const eq = findInitializerEq(cleaned, m.index + m[0].length);
       if (eq === -1) continue;
       const rhsStart = eq + 1;
       const rhsEnd = readSimpleRhsEnd(cleaned, rhsStart);
       const rhs = cleaned.slice(rhsStart, rhsEnd);
       if (
-        containsDynamicTarget(
+        !containsDynamicTarget(
           rhs,
           explicitDynamicIdents,
           ambientRootIdents,
           rhsStart,
           shadowScopes,
+          dynamicScopes,
         )
       ) {
+        continue;
+      }
+      // If the alias is declared inside a scoped dynamic region (e.g. `<For>` callback
+      // or a component with dynamic props), attach it to that scope rather than globally.
+      let enclosing: LocalDynamicScope | undefined;
+      for (const sc of dynamicScopes) {
+        if (m.index >= sc.start && m.index <= sc.end) {
+          if (!enclosing || sc.end - sc.start < enclosing.end - enclosing.start) {
+            enclosing = sc;
+          }
+        }
+      }
+      if (enclosing) {
+        if (!enclosing.idents.has(name)) {
+          enclosing.idents.add(name);
+          changed = true;
+        }
+      } else if (!explicitDynamicIdents.has(name)) {
         explicitDynamicIdents.add(name);
         changed = true;
       }
@@ -1116,8 +1498,15 @@ export function assertNoDynamicStateBranching(
     "params",
     ...genNamespaceAliases,
   ]);
+  const dynamicScopes = collectDynamicScopes(cleaned);
   let shadowScopes = collectLocalShadowScopes(cleaned, shadowableIdents(explicitDynamicIdents));
-  propagateDynamicAliases(cleaned, explicitDynamicIdents, ambientRootIdents, shadowScopes);
+  propagateDynamicAliases(
+    cleaned,
+    explicitDynamicIdents,
+    ambientRootIdents,
+    shadowScopes,
+    dynamicScopes,
+  );
   shadowScopes = collectLocalShadowScopes(cleaned, shadowableIdents(explicitDynamicIdents));
 
   // 1. Check `if (...)` conditions using balanced parentheses.
@@ -1135,6 +1524,7 @@ export function assertNoDynamicStateBranching(
         ambientRootIdents,
         openIdx + 1,
         shadowScopes,
+        dynamicScopes,
       )
     ) {
       throw new StaticEvalError(
@@ -1157,6 +1547,7 @@ export function assertNoDynamicStateBranching(
         ambientRootIdents,
         openIdx + 1,
         shadowScopes,
+        dynamicScopes,
       )
     ) {
       throw new StaticEvalError(
@@ -1179,6 +1570,7 @@ export function assertNoDynamicStateBranching(
         ambientRootIdents,
         openIdx + 1,
         shadowScopes,
+        dynamicScopes,
       )
     ) {
       throw new StaticEvalError(
@@ -1203,6 +1595,7 @@ export function assertNoDynamicStateBranching(
         ambientRootIdents,
         openIdx + 1,
         shadowScopes,
+        dynamicScopes,
       )
     ) {
       throw new StaticEvalError(
@@ -1220,13 +1613,17 @@ export function assertNoDynamicStateBranching(
     const start = m.index;
     const end = start + ident.length;
 
-    const isExplicit = explicitDynamicIdents.has(ident);
+    const isExplicit =
+      explicitDynamicIdents.has(ident) || isDynamicInScope(start, ident, dynamicScopes);
     const isAmbient = ambientRootIdents.has(ident);
     if (!isExplicit && !isAmbient) continue;
 
     // Ignore property accesses like `props.open` or `foo.model`.
     const prevIdx = prevNonWhitespaceIndex(cleaned, start);
     if (prevIdx >= 0 && cleaned[prevIdx] === ".") continue;
+
+    // Allow `typeof x === "boolean"` compile-time type narrowing on `BoolInput` props.
+    if (isPrecededByTypeof(cleaned, start)) continue;
 
     // Ignore local helper function parameters explicitly shadowing `params`/`state`/`model`.
     if (isShadowedAt(start, ident, shadowScopes)) continue;

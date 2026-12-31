@@ -136,13 +136,16 @@ export {
 } from "./contract.ts";
 export {
   createContext,
+  defineHook,
   runWithEvalContext,
   useContext,
   useEngine,
+  useId,
   useMarkdown,
   useParams,
   usePathname,
   useRoute,
+  useScopedId,
   useSearchParams,
   useShortcut,
   useShortcuts,
@@ -151,9 +154,15 @@ export {
   useTheme,
   useUiState,
   useWindowTitle,
+  withHookScope,
   type DrakiContext,
   type DrakiContextProviderProps,
 } from "./context.ts";
+export {
+  getActiveEvalSession,
+  runInEvalSession,
+  type EvalSession,
+} from "./session.ts";
 export {
   DEFAULT_ENGINE_CAPABILITIES,
   createTargetInfo,

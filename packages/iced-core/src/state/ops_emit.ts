@@ -215,6 +215,8 @@ export interface OpEmitCallbacks {
   ensureClipboardReadVariant(targetField: string): string;
   ensurePluginResultVariant(targetField: string): string;
   ensurePluginDispatchVariant(): string;
+  ensurePluginDispatchIdxVariant(): string;
+  ensurePluginDispatchKeyVariant(): string;
   resolveIndexParam(indexVar: string): string;
   resolveKeyParamOwned(keyExpr: IrExpr): string;
   resolveKeyParamRef(keyExpr: IrExpr): string;
@@ -781,7 +783,22 @@ export function emitSingleLocalOp(
     case "clipboard_read": {
       cb.markAsync();
       const targetField = assertIdent(op.target_field, "state field");
+      const decl = cb.getDecl(targetField);
       const variant = cb.ensureClipboardReadVariant(targetField);
+      if (isDeclScopedByKey(decl) && op.target_key_expr) {
+        const keyOwned = cb.resolveKeyParamOwned(op.target_key_expr);
+        return {
+          bodyLines: [],
+          taskExpr: `{ let __draki_clip_key = ${keyOwned}; iced::clipboard::read().map(move |v| ${cb.messageType}::${variant}(__draki_clip_key.clone(), v)) }`,
+        };
+      }
+      if (isDeclScopedByIndex(decl) && op.target_index_var) {
+        const idxVal = cb.resolveIndexParam(op.target_index_var);
+        return {
+          bodyLines: [],
+          taskExpr: `iced::clipboard::read().map(move |v| ${cb.messageType}::${variant}(${idxVal}, v))`,
+        };
+      }
       return {
         bodyLines: [],
         taskExpr: `iced::clipboard::read().map(${cb.messageType}::${variant})`,
@@ -817,14 +834,38 @@ export function emitSingleLocalOp(
     }
     case "plugin_effect": {
       cb.markAsync();
-      const dispatchVariant = cb.ensurePluginDispatchVariant();
-      const onResultExpr = op.target_field
-        ? `Some(${cb.messageType}::${cb.ensurePluginResultVariant(assertIdent(op.target_field, "state field"))})`
-        : "None";
       const payloadExpr = emitPluginPayloadExpr(op, cb);
+      const eventExpr = `draki_runtime::PluginEvent::new(${escapeRustString(op.plugin)}, ${escapeRustString(op.command)}, ${payloadExpr})`;
+      if (op.target_field) {
+        const targetField = assertIdent(op.target_field, "state field");
+        const decl = cb.getDecl(targetField);
+        const resultVariant = cb.ensurePluginResultVariant(targetField);
+        if (isDeclScopedByKey(decl) && op.target_key_expr) {
+          const dispatchVariant = cb.ensurePluginDispatchKeyVariant();
+          const keyOwned = cb.resolveKeyParamOwned(op.target_key_expr);
+          return {
+            bodyLines: [],
+            taskExpr: `iced::Task::done(${cb.messageType}::${dispatchVariant}(${eventExpr}, ${keyOwned}, ${cb.messageType}::${resultVariant}))`,
+          };
+        }
+        if (isDeclScopedByIndex(decl) && op.target_index_var) {
+          const dispatchVariant = cb.ensurePluginDispatchIdxVariant();
+          const idxVal = cb.resolveIndexParam(op.target_index_var);
+          return {
+            bodyLines: [],
+            taskExpr: `iced::Task::done(${cb.messageType}::${dispatchVariant}(${eventExpr}, ${idxVal}, ${cb.messageType}::${resultVariant}))`,
+          };
+        }
+        const dispatchVariant = cb.ensurePluginDispatchVariant();
+        return {
+          bodyLines: [],
+          taskExpr: `iced::Task::done(${cb.messageType}::${dispatchVariant}(${eventExpr}, Some(${cb.messageType}::${resultVariant})))`,
+        };
+      }
+      const dispatchVariant = cb.ensurePluginDispatchVariant();
       return {
         bodyLines: [],
-        taskExpr: `iced::Task::done(${cb.messageType}::${dispatchVariant}(draki_runtime::PluginEvent::new(${escapeRustString(op.plugin)}, ${escapeRustString(op.command)}, ${payloadExpr}), ${onResultExpr}))`,
+        taskExpr: `iced::Task::done(${cb.messageType}::${dispatchVariant}(${eventExpr}, None))`,
       };
     }
   }

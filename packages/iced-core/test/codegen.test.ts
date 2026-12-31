@@ -30,6 +30,7 @@ import {
   clipboard,
   createContractAction,
   createContractModelProxy,
+  dialog,
   localLottie,
   navigate,
   runWithEvalContext,
@@ -8179,5 +8180,71 @@ describe("@draki/iced-core codegen", () => {
     assertValidRustSyntax(codeDarkColorOnly);
     assert.match(codeDarkColorOnly, /fn __draki_parse_hex_color/);
     assert.doesNotMatch(codeDarkColorOnly, /__draki_parse_css_transform/);
+  });
+
+  test("emits loop-scoped clipboard.read & pluginEffect inside <For> and avoids hoisting <Show>-only expressions", () => {
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [rows] = useUiState(["alpha", "beta"] as const, "rows");
+      const [showDetail] = useUiState(false, "showDetail");
+      const [query] = useUiState("hello", "query");
+      const upperQuery = query.toUpper();
+      const lowerQuery = query.toLower();
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            // Positive control: unconditional repeated expression outside <Show> MUST still hoist
+            jsx(Text, { children: lowerQuery }),
+            jsx(Text, { children: lowerQuery }),
+            jsx(Show, {
+              when: showDetail,
+              children: jsx(Row, {
+                children: [
+                  jsx(Text, { children: upperQuery }),
+                  jsx(Text, { children: upperQuery }),
+                ],
+              }),
+            }),
+            jsx(For, {
+              each: rows,
+              key: (r: StrExpr) => r,
+              children: () => {
+                const [clip, setClip] = useUiState("", "clip");
+                const [picked, setPicked] = useUiState("", "picked");
+                return jsx(Row, {
+                  children: [
+                    jsx(Button, { onClick: clipboard.read(setClip), children: "Paste" }),
+                    jsx(Button, { onClick: dialog.openFile(setPicked), children: "Pick" }),
+                    jsx(Text, { children: [clip, picked] }),
+                  ],
+                });
+              },
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = emitSinglePageApp(evalRes);
+    assertValidRustSyntax(code);
+    assert.match(code, /ClipboardClip\(String,\s*Option<String>\)/);
+    assert.match(code, /self\.clip\.insert\(v0,\s*text\)/);
+    assert.match(code, /PluginResultPicked\(String,\s*Option<String>\)/);
+    assert.match(code, /self\.picked\.insert\(v0,\s*value\)/);
+    assert.match(code, /EmitPluginEventKey\(/);
+    // Call-site handlers pass runtime loop key and forward it into clipboard/plugin effects
+    assert.match(code, /ClipboardReadClip\(\s*item\.(?:clone|to_string)\(\),?\s*\)/);
+    assert.match(code, /PluginDialogPickFile\(\s*item\.(?:clone|to_string)\(\),?\s*\)/);
+    assert.match(code, /iced::clipboard::read\(\)\s*\.map\(move \|v\| Message::ClipboardClip\(__draki_clip_key\.clone\(\),\s*v\)\)/);
+    // Positive CSE control hoists, while <Show>-only expression stays guarded inside `if state.show_detail`
+    assert.match(code, /let __draki_c\d+ = draki_ops::str_to_lower/);
+    assert.doesNotMatch(code, /let __draki_c\d+ = draki_ops::str_to_upper/);
+    assert.match(code, /if state\.show_detail[\s\S]*draki_ops::str_to_upper/);
   });
 });

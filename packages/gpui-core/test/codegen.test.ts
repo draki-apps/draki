@@ -6623,4 +6623,87 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code2.includes("if let Some(__tx) = __draki_hov_0.0 { s = s.relative().left(gpui::px(__tx)); }"));
     assert.ok(code2.includes("if let Some(__ty) = __draki_hov_0.1 { s = s.relative().top(gpui::px(__ty)); }"));
   });
+
+  test("emits loop-scoped clipboard.read & pluginEffect inside <For> and avoids hoisting <Show>-only expressions", () => {
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [rows] = useUiState(["alpha", "beta"] as const, "rows");
+      const [showDetail] = useUiState(false, "showDetail");
+      const [query] = useUiState("hello", "query");
+      const upperQuery = query.toUpper();
+      const lowerQuery = query.toLower();
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Text, { children: lowerQuery }),
+            jsx(Text, { children: lowerQuery }),
+            jsx(Show, {
+              when: showDetail,
+              children: jsx(Row, {
+                children: [
+                  jsx(Text, { children: upperQuery }),
+                  jsx(Text, { children: upperQuery }),
+                ],
+              }),
+            }),
+            jsx(For, {
+              each: rows,
+              key: (r: StrExpr) => r,
+              children: () => {
+                const [clip, setClip] = useUiState("", "clip");
+                const [picked, setPicked] = useUiState("", "picked");
+                return jsx(Row, {
+                  children: [
+                    jsx(Button, { onClick: clipboard.read(setClip), children: "Paste" }),
+                    jsx(Button, { onClick: dialog.openFile(setPicked), children: "Pick" }),
+                    jsx(Text, { children: [clip, picked] }),
+                  ],
+                });
+              },
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-scoped-eff/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-scoped-eff/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: evalRes,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-scoped-eff/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    assert.match(code, /ClipboardClip\(String,\s*Option<String>\)/);
+    assert.match(code, /self\.clip\.insert\(v0,\s*text\)/);
+    assert.match(code, /PluginResultPicked\(String,\s*Option<String>\)/);
+    assert.match(code, /self\.picked\.insert\(v0,\s*value\)/);
+    assert.match(code, /ClipboardReadClip\([^)]+\)/);
+    assert.match(code, /Box::new\(move \|v\| Message::ClipboardClip\(v_?0?,\s*v\)\)|Box::new\(move \|v\| Message::ClipboardClip\(v,\s*v\)\)/);
+    assert.match(code, /Some\(Box::new\(move \|v\| Message::PluginResultPicked\(/);
+    assert.match(code, /let __draki_c\d+ = draki_ops::str_to_lower/);
+    assert.doesNotMatch(code, /let __draki_c\d+ = draki_ops::str_to_upper/);
+    assert.match(code, /if state\.show_detail[\s\S]*draki_ops::str_to_upper/);
+  });
 });

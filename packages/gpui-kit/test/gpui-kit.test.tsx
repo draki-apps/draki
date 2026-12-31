@@ -422,5 +422,24 @@ describe("@draki/gpui-kit Liquid Glass + Typora component kit", () => {
         ),
       /must be rendered inside <KitTabs/,
     );
+
+    // Multiple KitTabs instances receive distinct auto-generated IDs via useId()
+    const multiTabsIr = runWithEvalContext({}, () =>
+      validateAndLowerNode(
+        <Column>
+          <KitTabs defaultValue="a">
+            <KitTabTrigger value="a">A</KitTabTrigger>
+          </KitTabs>
+          <KitTabs defaultValue="x">
+            <KitTabTrigger value="x">X</KitTabTrigger>
+          </KitTabs>
+        </Column>,
+      ),
+    );
+    const barIds = multiTabsIr.children
+      .map((c) => (c.kind === "node" && c.node.props.id?.kind === "string" ? c.node.props.id.value : ""))
+      .filter(Boolean);
+    assert.equal(barIds.length, 2);
+    assert.notEqual(barIds[0], barIds[1]);
   });
 });

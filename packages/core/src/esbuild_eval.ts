@@ -11,16 +11,18 @@ import { assertNoDynamicStateBranching } from "./guard.ts";
 import { readCompiledMdxSourceIfLoaded } from "./mdx_hook.ts";
 import { StaticEvalError } from "./types.ts";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const THIS_FILE = fileURLToPath(import.meta.url);
+const THIS_DIR = dirname(THIS_FILE);
+const CORE_EXT = extname(THIS_FILE) === ".js" ? ".js" : ".ts";
 const CORE_SRC_DIR = resolve(THIS_DIR);
 const WORKSPACE_PACKAGES_DIR = resolve(CORE_SRC_DIR, "../..");
 
 const CORE_SPECIFIER_URLS: Readonly<Record<string, string>> = {
-  "@draki/core": pathToFileURL(join(CORE_SRC_DIR, "index.ts")).href,
-  "@draki/core/jsx-runtime": pathToFileURL(join(CORE_SRC_DIR, "jsx-runtime.ts")).href,
-  "@draki/core/jsx-dev-runtime": pathToFileURL(join(CORE_SRC_DIR, "jsx-dev-runtime.ts")).href,
-  "@draki/core/eval": pathToFileURL(join(CORE_SRC_DIR, "eval.ts")).href,
-  "@draki/core/runner": pathToFileURL(join(CORE_SRC_DIR, "runner.ts")).href,
+  "@draki/core": pathToFileURL(join(CORE_SRC_DIR, `index${CORE_EXT}`)).href,
+  "@draki/core/jsx-runtime": pathToFileURL(join(CORE_SRC_DIR, `jsx-runtime${CORE_EXT}`)).href,
+  "@draki/core/jsx-dev-runtime": pathToFileURL(join(CORE_SRC_DIR, `jsx-dev-runtime${CORE_EXT}`)).href,
+  "@draki/core/eval": pathToFileURL(join(CORE_SRC_DIR, `eval${CORE_EXT}`)).href,
+  "@draki/core/runner": pathToFileURL(join(CORE_SRC_DIR, `runner${CORE_EXT}`)).href,
 };
 
 let sourceMapsEnabledInitialized = false;
@@ -187,10 +189,15 @@ async function resolveExternalMdxRuntimeUrl(startDir: string): Promise<string | 
 
   let current = resolve(startDir);
   while (true) {
-    const nmCandidate = join(current, "node_modules", "@draki", "mdx", "src", "index.ts");
-    if (isFile(nmCandidate)) return pathToFileURL(nmCandidate).href;
-    const wsCandidate = join(current, "packages", "mdx", "src", "index.ts");
-    if (isFile(wsCandidate)) return pathToFileURL(wsCandidate).href;
+    const candidates = [
+      join(current, "node_modules", "@draki", "mdx", "src", "index.ts"),
+      join(current, "node_modules", "@draki", "mdx", "dist", "index.js"),
+      join(current, "packages", "mdx", "src", "index.ts"),
+      join(current, "packages", "mdx", "dist", "index.js"),
+    ];
+    for (const candidate of candidates) {
+      if (isFile(candidate)) return pathToFileURL(candidate).href;
+    }
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;

@@ -42,7 +42,7 @@
       "gpui",
       "web"
     ],
-    "stylePlugin": "./src/index.ts",
+    "stylePlugin": true,
     "crates": {}
   },
   "dependencies": {

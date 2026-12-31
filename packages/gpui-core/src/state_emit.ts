@@ -624,14 +624,30 @@ export class AutoMessageCollector {
     const existing = this.clipReadVariantByField.get(targetField);
     if (existing) return existing;
 
-    this.getDecl(targetField);
+    const decl = this.getDecl(targetField);
     const variantName = this.allocateVariantName(`Clipboard_${targetField}`);
-    this.variants.push({
-      variantName,
-      payloadType: "Option<String>",
-      bodyLines: ["if let Some(text) = v {", `    self.${targetField} = text;`, "}"],
-      effectExprs: [],
-    });
+    if ("scoped_by_key" in decl && decl.scoped_by_key) {
+      this.variants.push({
+        variantName,
+        payloadTypes: ["String", "Option<String>"],
+        bodyLines: ["if let Some(text) = v1 {", `    self.${targetField}.insert(v0, text);`, "}"],
+        effectExprs: [],
+      });
+    } else if ("scoped_by_index" in decl && decl.scoped_by_index) {
+      this.variants.push({
+        variantName,
+        payloadTypes: ["usize", "Option<String>"],
+        bodyLines: ["if let Some(text) = v1 {", `    self.${targetField}.insert(v0, text);`, "}"],
+        effectExprs: [],
+      });
+    } else {
+      this.variants.push({
+        variantName,
+        payloadType: "Option<String>",
+        bodyLines: ["if let Some(text) = v {", `    self.${targetField} = text;`, "}"],
+        effectExprs: [],
+      });
+    }
     this.clipReadVariantByField.set(targetField, variantName);
     return variantName;
   }
@@ -640,14 +656,30 @@ export class AutoMessageCollector {
     const existing = this.pluginResultVariantByField.get(targetField);
     if (existing) return existing;
 
-    this.getDecl(targetField);
+    const decl = this.getDecl(targetField);
     const variantName = this.allocateVariantName(`Plugin_result_${targetField}`);
-    this.variants.push({
-      variantName,
-      payloadType: "Option<String>",
-      bodyLines: ["if let Some(value) = v {", `    self.${targetField} = value;`, "}"],
-      effectExprs: [],
-    });
+    if ("scoped_by_key" in decl && decl.scoped_by_key) {
+      this.variants.push({
+        variantName,
+        payloadTypes: ["String", "Option<String>"],
+        bodyLines: ["if let Some(value) = v1 {", `    self.${targetField}.insert(v0, value);`, "}"],
+        effectExprs: [],
+      });
+    } else if ("scoped_by_index" in decl && decl.scoped_by_index) {
+      this.variants.push({
+        variantName,
+        payloadTypes: ["usize", "Option<String>"],
+        bodyLines: ["if let Some(value) = v1 {", `    self.${targetField}.insert(v0, value);`, "}"],
+        effectExprs: [],
+      });
+    } else {
+      this.variants.push({
+        variantName,
+        payloadType: "Option<String>",
+        bodyLines: ["if let Some(value) = v {", `    self.${targetField} = value;`, "}"],
+        effectExprs: [],
+      });
+    }
     this.pluginResultVariantByField.set(targetField, variantName);
     return variantName;
   }
@@ -1240,12 +1272,21 @@ export class AutoMessageCollector {
       }
       case "clipboard_read": {
         this.hasAsyncOps = true;
-        const variant = this.ensureClipboardReadVariant(
-          assertIdent(op.target_field, "state field"),
+        const targetField = assertIdent(op.target_field, "state field");
+        const decl = this.getDecl(targetField);
+        const variant = this.ensureClipboardReadVariant(targetField);
+        const scopeOwned = this.resolveOpOwnedScope(
+          decl,
+          op.target_index_var,
+          op.target_key_expr,
+          scope,
         );
+        const cbExpr = scopeOwned
+          ? `Box::new(move |v| ${this.messageType}::${variant}(${scopeOwned}, v))`
+          : `Box::new(${this.messageType}::${variant})`;
         return {
           bodyLines: [],
-          effectExpr: `super::GpuiEffect::ClipboardRead(Box::new(${this.messageType}::${variant}))`,
+          effectExpr: `super::GpuiEffect::ClipboardRead(${cbExpr})`,
         };
       }
       case "widget_focus": {
@@ -1279,9 +1320,21 @@ export class AutoMessageCollector {
       case "plugin_effect": {
         this.hasAsyncOps = true;
         const payloadExpr = this.emitPluginPayloadExpr(op, scope);
-        const onResultExpr = op.target_field
-          ? `Some(Box::new(${this.messageType}::${this.ensurePluginResultVariant(assertIdent(op.target_field, "state field"))}))`
-          : "None";
+        let onResultExpr = "None";
+        if (op.target_field) {
+          const targetField = assertIdent(op.target_field, "state field");
+          const decl = this.getDecl(targetField);
+          const variant = this.ensurePluginResultVariant(targetField);
+          const scopeOwned = this.resolveOpOwnedScope(
+            decl,
+            op.target_index_var,
+            op.target_key_expr,
+            scope,
+          );
+          onResultExpr = scopeOwned
+            ? `Some(Box::new(move |v| ${this.messageType}::${variant}(${scopeOwned}, v)))`
+            : `Some(Box::new(${this.messageType}::${variant}))`;
+        }
         return {
           bodyLines: [],
           effectExpr: `super::GpuiEffect::PluginEffect { event: draki_gpui_core::PluginEvent::new(${escapeRustString(op.plugin)}, ${escapeRustString(op.command)}, ${payloadExpr}), on_result: ${onResultExpr} }`,
@@ -1352,6 +1405,12 @@ export class AutoMessageCollector {
           addKeyExpr(op.value.key_expr, 1);
         }
       }
+      if (op.op === "clipboard_read") {
+        if (op.target_index_var) addIndexVar(op.target_index_var);
+        if (op.target_key_expr && declHasKeyScope(op.target_field)) {
+          addKeyExpr(op.target_key_expr, 1);
+        }
+      }
       if (op.op === "plugin_effect") {
         for (const a of op.args) {
           if (a.kind === "state") {
@@ -1359,6 +1418,12 @@ export class AutoMessageCollector {
             if (a.key_expr && declHasKeyScope(a.field)) {
               addKeyExpr(a.key_expr, 1);
             }
+          }
+        }
+        if (op.target_field) {
+          if (op.target_index_var) addIndexVar(op.target_index_var);
+          if (op.target_key_expr && declHasKeyScope(op.target_field)) {
+            addKeyExpr(op.target_key_expr, 1);
           }
         }
       }
@@ -1644,8 +1709,34 @@ export class AutoMessageCollector {
       if (op.op === "clipboard_write") {
         return { ...op, value: normEffectArg(op.value) };
       }
+      if (op.op === "clipboard_read") {
+        return {
+          ...op,
+          ...(op.target_index_var
+            ? { target_index_var: indexSlotMap.get(op.target_index_var) ?? op.target_index_var }
+            : {}),
+          ...(op.target_key_expr
+            ? {
+                target_key_expr:
+                  keySlotMap.get(JSON.stringify(op.target_key_expr)) ?? op.target_key_expr,
+              }
+            : {}),
+        };
+      }
       if (op.op === "plugin_effect") {
-        return { ...op, args: op.args.map(normEffectArg) };
+        return {
+          ...op,
+          args: op.args.map(normEffectArg),
+          ...(op.target_index_var
+            ? { target_index_var: indexSlotMap.get(op.target_index_var) ?? op.target_index_var }
+            : {}),
+          ...(op.target_key_expr
+            ? {
+                target_key_expr:
+                  keySlotMap.get(JSON.stringify(op.target_key_expr)) ?? op.target_key_expr,
+              }
+            : {}),
+        };
       }
       return { ...op, ...commonScope };
     });

@@ -14,34 +14,46 @@ import {
   ComboBox,
   Container,
   For,
+  Input,
   Markdown,
   PaneGrid,
   QrCode,
   Row,
   ScrollArea,
   Show,
+  Slider,
   StaticEvalError,
   Table,
   Text,
   TextEditor,
   Tooltip,
   batch,
+  clipboard,
   createContext,
   createContractAction,
   createContractModelProxy,
   createStateProxy,
+  defineHook,
+  dialog,
+  focus,
+  getActiveEvalSession,
+  pluginEffect,
   renderIrToXml,
+  runInEvalSession,
   runWithEvalContext,
   setActiveStylePlugin,
   useContext,
+  useId,
   useMarkdown,
   useRoute,
+  useScopedId,
   useShortcut,
   useTextEditor,
   useTheme,
   useUiState,
   useWindowTitle,
   validateAndLowerNode,
+  withHookScope,
   type BoolExpr,
   type DrakiChild,
   type IrNode,
@@ -1249,5 +1261,415 @@ export default function Page() {
       (err: unknown) => err instanceof StaticEvalError && /Mixed-unit calc/.test(err.message),
     );
     assert.deepEqual(parseCssLength("calc(-(10px))"), { kind: "length", mode: "fixed", value: -10 });
+  });
+
+  test("EvalSession isolates concurrent async evaluations without leaking context, state, or lambda counters", async () => {
+    const ThemeCtx = createContext("default");
+    let markAlphaEntered!: () => void;
+    const alphaEntered = new Promise<void>((r) => {
+      markAlphaEntered = r;
+    });
+    let releaseAlpha!: () => void;
+    const alphaCanResume = new Promise<void>((r) => {
+      releaseAlpha = r;
+    });
+
+    const alphaPromise = runInEvalSession(async () => {
+      const mySession = getActiveEvalSession();
+      assert.ok(mySession, "alpha should have an active EvalSession");
+      // Allocate first lambda inside alpha's session (__u0) BEFORE yielding
+      const firstAlphaLambda = runWithEvalContext({}, () => {
+        const [items] = useUiState(["a", "b"] as const, "items");
+        return toIrExpr(items.filter((it) => it.eq("alpha")));
+      });
+      markAlphaEntered();
+      await alphaCanResume;
+
+      // After beta has run resetLambdaVarCounter() and allocated its own __u0,
+      // alpha's session must still be intact and its next lambda must be __u1.
+      assert.equal(getActiveEvalSession(), mySession);
+      return runWithEvalContext({}, ({ localStates }) => {
+        const [items] = useUiState(["a", "b"] as const, "items");
+        const secondAlphaLambda = toIrExpr(items.filter((it) => it.eq("alpha2")));
+        const id = useId("box");
+        function Reader() {
+          const val = useContext(ThemeCtx);
+          return <Text>{val}</Text>;
+        }
+        const ir = validateAndLowerNode(
+          <ThemeCtx.Provider value="alpha">
+            <Reader />
+          </ThemeCtx.Provider>,
+        );
+        return {
+          id,
+          decls: localStates.decls.map((d) => d.id),
+          textNode: findNodes(ir, (n) => n.tag === "Text")[0]!,
+          firstAlphaLambda,
+          secondAlphaLambda,
+        };
+      });
+    });
+
+    await alphaEntered;
+
+    const betaResult = await runInEvalSession(async () => {
+      resetLambdaVarCounter();
+      return runWithEvalContext({}, ({ localStates }) => {
+        const [items] = useUiState(["x", "y"] as const, "items");
+        const betaLambda = toIrExpr(items.filter((it) => it.eq("beta")));
+        const id = useId("box");
+        function Reader() {
+          const val = useContext(ThemeCtx);
+          return <Text>{val}</Text>;
+        }
+        const ir = validateAndLowerNode(
+          <ThemeCtx.Provider value="beta">
+            <Reader />
+          </ThemeCtx.Provider>,
+        );
+        return {
+          id,
+          decls: localStates.decls.map((d) => d.id),
+          textNode: findNodes(ir, (n) => n.tag === "Text")[0]!,
+          betaLambda,
+        };
+      });
+    });
+
+    releaseAlpha();
+    const alphaResult = await alphaPromise;
+
+    assert.deepEqual(alphaResult.decls, ["items"]);
+    assert.deepEqual(betaResult.decls, ["items"]);
+    assert.equal(alphaResult.id, "box_0");
+    assert.equal(betaResult.id, "box_0");
+    assert.deepEqual(alphaResult.textNode.children, [{ kind: "text", value: "alpha" }]);
+    assert.deepEqual(betaResult.textNode.children, [{ kind: "text", value: "beta" }]);
+
+    assert.equal(alphaResult.firstAlphaLambda.kind, "op_call");
+    assert.equal(alphaResult.secondAlphaLambda.kind, "op_call");
+    assert.equal(betaResult.betaLambda.kind, "op_call");
+    if (
+      alphaResult.firstAlphaLambda.kind === "op_call" &&
+      alphaResult.secondAlphaLambda.kind === "op_call" &&
+      betaResult.betaLambda.kind === "op_call"
+    ) {
+      const a0 = alphaResult.firstAlphaLambda.args[1];
+      const a1 = alphaResult.secondAlphaLambda.args[1];
+      const b0 = betaResult.betaLambda.args[1];
+      assert.equal(a0?.kind === "op_lambda" ? a0.params[0] : "", "__u0");
+      assert.equal(a1?.kind === "op_lambda" ? a1.params[0] : "", "__u1");
+      assert.equal(b0?.kind === "op_lambda" ? b0.params[0] : "", "__u0");
+    }
+  });
+
+  test("useId, useScopedId, defineHook, and withHookScope isolate repeated components and custom hooks", () => {
+    const useDisclosure = defineHook("disclosure", (initial = false) => {
+      const [open, setOpen] = useUiState(initial, "open");
+      const triggerId = useId("trigger");
+      return { open, setOpen, triggerId };
+    });
+
+    function DualDrawer() {
+      const left = useDisclosure(false);
+      const right = useDisclosure(true);
+      const customId = withHookScope("custom", () => {
+        const [flag] = useUiState(false, "flag");
+        const id = useId("el");
+        return { flag, id };
+      });
+      return (
+        <Column>
+          <Input id={left.triggerId} value="" />
+          <Button onClick={batch(left.setOpen.toggle, focus(left.triggerId))}>Left</Button>
+          <Input id={right.triggerId} value="" />
+          <Button onClick={batch(right.setOpen.toggle, focus(right.triggerId))}>Right</Button>
+          <Text data-flag={customId.flag}>{customId.id}</Text>
+        </Column>
+      );
+    }
+
+    const res = runWithEvalContext({}, ({ localStates }) => {
+      const ir = validateAndLowerNode(
+        <Column>
+          <DualDrawer />
+          <DualDrawer />
+        </Column>,
+      );
+      return { ir, decls: localStates.decls };
+    });
+
+    const openDecls = res.decls.filter((d) => d.id.endsWith("open"));
+    assert.equal(openDecls.length, 4);
+    assert.equal(new Set(openDecls.map((d) => d.id)).size, 4);
+
+    // withHookScope("custom", ...) must also allocate 2 distinct `flag` fields and 2 distinct `el` IDs
+    const flagDecls = res.decls.filter((d) => d.id.endsWith("flag"));
+    assert.equal(flagDecls.length, 2);
+    assert.equal(new Set(flagDecls.map((d) => d.id)).size, 2);
+    const customTexts = findNodes(res.ir, (n) => n.tag === "Text");
+    assert.equal(customTexts.length, 2);
+    const customIds = customTexts.map((n) =>
+      n.children[0]?.kind === "text" ? n.children[0].value : "",
+    );
+    assert.equal(new Set(customIds).size, 2);
+    for (const id of customIds) {
+      assert.match(id, /^custom_\d+_el_\d+$/);
+    }
+
+    const inputs = findNodes(res.ir, (n) => n.tag === "Input");
+    assert.equal(inputs.length, 4);
+    const inputIds = inputs.map((n) => (n.props.id?.kind === "string" ? n.props.id.value : ""));
+    assert.equal(new Set(inputIds).size, 4, "every useId() instance must be unique");
+    for (const id of inputIds) {
+      assert.match(id, /^[a-z][a-z0-9_]*$/);
+    }
+
+    // useId() inside <For> throws a clear StaticEvalError pointing to useScopedId()
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () => {
+          const [items] = useUiState(["a", "b"] as const, "items");
+          validateAndLowerNode(
+            <For each={items}>
+              {(item) => {
+                const bad = useId("row");
+                return <Text>{bad}{item}</Text>;
+              }}
+            </For>,
+          );
+        }),
+      (err: unknown) => err instanceof StaticEvalError && /useScopedId/.test(err.message),
+    );
+
+    // useScopedId() inside keyed <For> and unkeyed <For> composes a unique prefix with loop key / index
+    const scopedRes = runWithEvalContext({}, () => {
+      const [items] = useUiState(["k1", "k2"] as const, "items");
+      return validateAndLowerNode(
+        <Column>
+          <For each={items} key={(it) => it}>
+            {(item) => {
+              const rowId = useScopedId("row");
+              return <Text data-row-id={rowId}>{item}</Text>;
+            }}
+          </For>
+          <For each={items}>
+            {(item) => {
+              const idxId = useScopedId("idx");
+              return <Text data-idx-id={idxId}>{item}</Text>;
+            }}
+          </For>
+        </Column>,
+      );
+    });
+    const scopedTexts = findNodes(scopedRes, (n) => n.tag === "Text");
+    assert.equal(scopedTexts.length, 2);
+    assert.deepEqual(scopedTexts[0]!.attrs?.["data-row-id"], {
+      kind: "expr",
+      expr: {
+        kind: "op_call",
+        op: "str_concat",
+        args: [
+          { kind: "literal_string", value: "row_0_" },
+          {
+            kind: "op_call",
+            op: "str_fmt",
+            args: [
+              { kind: "literal_string", value: "" },
+              { kind: "loop_item", var_name: "item", path: [] },
+              { kind: "literal_string", value: "" },
+            ],
+          },
+        ],
+      },
+    });
+    assert.deepEqual(scopedTexts[1]!.attrs?.["data-idx-id"], {
+      kind: "expr",
+      expr: {
+        kind: "op_call",
+        op: "str_concat",
+        args: [
+          { kind: "literal_string", value: "idx_1_" },
+          {
+            kind: "op_call",
+            op: "str_fmt",
+            args: [
+              { kind: "literal_string", value: "" },
+              { kind: "loop_index", var_name: "index" },
+              { kind: "literal_string", value: "" },
+            ],
+          },
+        ],
+      },
+    });
+  });
+
+  test("clipboard.read and pluginEffect preserve <For> loop scope and Slider promotes nested struct int fields to float", () => {
+    const res = runWithEvalContext({}, ({ localStates }) => {
+      const [rows] = useUiState(["r1", "r2"] as const, "rows");
+      const [settings] = useUiState({ volume: 50, nested: { gain: 10 } }, "settings");
+      const ir = validateAndLowerNode(
+        <Column>
+          <Slider value={settings.volume} min={0} max={100} />
+          <Slider value={settings.nested.gain} min={0} max={100} />
+          <For each={rows} key={(r) => r}>
+            {() => {
+              const [clip, setClip] = useUiState("", "clip");
+              const [picked, setPicked] = useUiState("", "picked");
+              return (
+                <Row>
+                  <Button onClick={clipboard.read(setClip)}>Paste</Button>
+                  <Button onClick={dialog.openFile(setPicked)}>Pick</Button>
+                  <Button onClick={pluginEffect("custom", "fetch", ["arg"], setPicked)}>Fetch</Button>
+                  <Text>{clip}{picked}</Text>
+                </Row>
+              );
+            }}
+          </For>
+          <For each={rows}>
+            {() => {
+              const [idxClip, setIdxClip] = useUiState("", "idxClip");
+              return (
+                <Row>
+                  <Button onClick={clipboard.read(setIdxClip)}>IdxPaste</Button>
+                  <Text>{idxClip}</Text>
+                </Row>
+              );
+            }}
+          </For>
+        </Column>,
+      );
+      return { ir, decls: localStates.decls };
+    });
+
+    const settingsDecl = res.decls.find((d) => d.id === "settings");
+    assert.equal(settingsDecl?.kind, "struct");
+    if (settingsDecl?.kind === "struct") {
+      const vol = settingsDecl.fields.find((f) => f.name === "volume");
+      const nested = settingsDecl.fields.find((f) => f.name === "nested");
+      const gain = nested?.struct_fields?.find((f) => f.name === "gain");
+      assert.equal(vol?.kind, "float");
+      assert.equal(gain?.kind, "float");
+    }
+
+    const buttons = findNodes(res.ir, (n) => n.tag === "Button");
+    assert.equal(buttons.length, 4);
+    for (const btn of buttons) {
+      assert.equal(btn.props.on_press?.kind, "local_action");
+    }
+    const keyLoopItem = { kind: "loop_item" as const, var_name: "item", path: [] };
+    assert.deepEqual(
+      buttons[0]!.props.on_press?.kind === "local_action" ? buttons[0]!.props.on_press.ops[0] : null,
+      { op: "clipboard_read", target_field: "clip", target_key_expr: keyLoopItem },
+    );
+    assert.deepEqual(
+      buttons[1]!.props.on_press?.kind === "local_action" ? buttons[1]!.props.on_press.ops[0] : null,
+      {
+        op: "plugin_effect",
+        plugin: "dialog",
+        command: "pick_file",
+        args: [],
+        target_field: "picked",
+        target_key_expr: keyLoopItem,
+      },
+    );
+    assert.deepEqual(
+      buttons[2]!.props.on_press?.kind === "local_action" ? buttons[2]!.props.on_press.ops[0] : null,
+      {
+        op: "plugin_effect",
+        plugin: "custom",
+        command: "fetch",
+        args: [{ kind: "string", value: "arg" }],
+        target_field: "picked",
+        target_key_expr: keyLoopItem,
+      },
+    );
+    assert.deepEqual(
+      buttons[3]!.props.on_press?.kind === "local_action" ? buttons[3]!.props.on_press.ops[0] : null,
+      { op: "clipboard_read", target_field: "idx_clip", target_index_var: "index" },
+    );
+  });
+
+  test("source guard catches multiline aliases, <For>/.each() callback branching, and cross-component dynamic props", () => {
+    const reject = (src: string, pattern: RegExp) => {
+      assert.throws(
+        () => assertNoDynamicStateBranching(src, "guard_component.tsx"),
+        (err: unknown) => err instanceof StaticEvalError && pattern.test(err.message),
+      );
+    };
+
+    // Multiline alias & chained multiline alias
+    reject(
+      `export default function Page() {
+        const [open] = useUiState(false, "open");
+        const flag =
+          open;
+        return flag ? <Text>yes</Text> : <Text>no</Text>;
+      }`,
+      /ternary/,
+    );
+    reject(
+      `export default function Page() {
+        const [items] = useUiState(["a"], "items");
+        const empty = items
+          .isEmpty();
+        if (empty) return <Text>empty</Text>;
+        return <Text>ok</Text>;
+      }`,
+      /if/,
+    );
+
+    // <For> and .each() callback params
+    reject(
+      `export default function Page() {
+        const [items] = useUiState([{ title: "x", done: false }], "items");
+        return <For each={items}>{(item) => item.done ? <Text>Done</Text> : <Text>Todo</Text>}</For>;
+      }`,
+      /ternary/,
+    );
+    reject(
+      `export default function Page() {
+        const [items] = useUiState([{ title: "x", done: false }], "items");
+        return <Column>{items.each((entry) => { if (entry.done) return <Text>Done</Text>; return <Text>Todo</Text>; })}</Column>;
+      }`,
+      /if/,
+    );
+
+    // Cross-component dynamic props (inline object type, named interface, direct param)
+    reject(
+      `function Badge({ active }: { active: BoolInput }) {
+        return active ? <Text>On</Text> : <Text>Off</Text>;
+      }`,
+      /ternary/,
+    );
+    reject(
+      `interface RowProps { selected: BoolExpr; label: string; }
+      function RowItem({ selected: isSel }: RowProps) {
+        if (isSel) return <Text>Selected</Text>;
+        return <Text>Normal</Text>;
+      }`,
+      /if/,
+    );
+    reject(
+      `const Pill = ({ flag }: { flag: BoolInput }) => !flag ? <Text>Off</Text> : <Text>On</Text>;`,
+      /negation/,
+    );
+
+    // Compile-time `typeof active === "boolean"` narrowing and optional prop-presence checks remain allowed
+    assert.doesNotThrow(() =>
+      assertNoDynamicStateBranching(
+        `function SafeBadge({ active, subtitle }: { active: BoolInput; subtitle?: StrInput }) {
+          const text = typeof active === "boolean" ? String(active) : "Dynamic";
+          return (
+            <Column>
+              <Text>{text}</Text>
+              {subtitle ? <Text>{subtitle}</Text> : null}
+            </Column>
+          );
+        }`,
+        "safe_badge.tsx",
+      ),
+    );
   });
 });

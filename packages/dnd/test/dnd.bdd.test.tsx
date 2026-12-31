@@ -556,6 +556,9 @@ async function executeStep(world: BddWorld, step: BddStep): Promise<void> {
   } else if (text === 'the "@draki/dnd" package.json manifest is inspected') {
     const pkgPath = join(__dirname, "..", "package.json");
     world.manifest = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
+  } else if (text === "draki.compilerPlugin should be true") {
+    const draki = world.manifest!.draki as Record<string, unknown>;
+    assert.equal(draki.compilerPlugin, true);
   } else if (text.startsWith("draki.compilerPlugin should be ")) {
     const draki = world.manifest!.draki as Record<string, unknown>;
     assert.equal(draki.compilerPlugin, quoted[0]);

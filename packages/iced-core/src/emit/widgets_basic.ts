@@ -115,6 +115,9 @@ function scanLoopUsage(
           if (op.value.index_var === indexVar) usesIndex = true;
           if (op.value.key_expr) scanExpr(op.value.key_expr);
         }
+      } else if (op.op === "clipboard_read") {
+        if (op.target_index_var === indexVar) usesIndex = true;
+        if (op.target_key_expr) scanExpr(op.target_key_expr);
       } else if (op.op === "plugin_effect") {
         for (const a of op.args) {
           if (a.kind === "state") {
@@ -122,6 +125,8 @@ function scanLoopUsage(
             if (a.key_expr) scanExpr(a.key_expr);
           }
         }
+        if (op.target_index_var === indexVar) usesIndex = true;
+        if (op.target_key_expr) scanExpr(op.target_key_expr);
       }
     }
   }

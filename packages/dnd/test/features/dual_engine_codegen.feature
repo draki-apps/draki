@@ -108,7 +108,7 @@ Feature: Dual-Engine Sortable and Kanban Code Generation
 
   Scenario: @draki/dnd package manifest declares compilerPlugin and per-engine Rust crate features
     When the "@draki/dnd" package.json manifest is inspected
-    Then draki.compilerPlugin should be "./src/index.ts"
+    Then draki.compilerPlugin should be true
     And draki.crates should include "draki-plugin-dnd"
     And draki.engineCrates.iced should enable feature "iced" on "draki-plugin-dnd"
     And draki.engineCrates.gpui should enable feature "gpui" on "draki-plugin-dnd"

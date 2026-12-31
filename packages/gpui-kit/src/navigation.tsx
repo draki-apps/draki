@@ -14,6 +14,7 @@ import {
   batch,
   createContext,
   useContext,
+  useId,
   useUiState,
   type BatchableAction,
   type BoolInput,
@@ -70,6 +71,21 @@ export function KitTabsList({
   );
 }
 
+function resolveOptionalTabsId(id: string | undefined): string | undefined {
+  if (id !== undefined) return id;
+  try {
+    return useId("tabs");
+  } catch (err) {
+    if (
+      err instanceof StaticEvalError &&
+      err.message.includes("compile-time component evaluation")
+    ) {
+      return undefined;
+    }
+    throw err;
+  }
+}
+
 /** Recessed iOS 26 Liquid Glass pill track for segmented mode controls. */
 export function KitTabs({
   id,
@@ -80,10 +96,11 @@ export function KitTabs({
   className,
   children,
 }: KitTabsProps) {
+  const resolvedId = resolveOptionalTabsId(id);
   if (defaultValue === undefined && value === undefined) {
     return (
       <GpuiTabBar
-        id={id}
+        id={resolvedId}
         variant={variant}
         class={cn(
           "p-0.5 gap-0.5 rounded-full bg-[#101213]/7 border border-[#151618]/6 dark:bg-white/11 dark:border-white/10",
@@ -125,7 +142,7 @@ export function KitTabs({
       <KitTabsContext.Provider value={{ active, setActive }}>
         <Column class={cn("w-full gap-2", className)}>
           {triggers.length > 0 ? (
-            <KitTabsList id={id} variant={variant}>
+            <KitTabsList id={resolvedId} variant={variant}>
               {triggers}
             </KitTabsList>
           ) : null}
@@ -135,11 +152,21 @@ export function KitTabs({
     );
   }
 
+  const allTriggers =
+    flat.length > 0 && flat.every((c) => isComponentOf(c, KitTabTrigger));
+  if (allTriggers) {
+    return (
+      <KitTabsContext.Provider value={{ active, setActive }}>
+        <KitTabsList id={resolvedId} variant={variant} className={className}>
+          {children}
+        </KitTabsList>
+      </KitTabsContext.Provider>
+    );
+  }
+
   return (
     <KitTabsContext.Provider value={{ active, setActive }}>
-      <KitTabsList id={id} variant={variant} className={className}>
-        {children}
-      </KitTabsList>
+      <Column class={cn("w-full gap-2", className)}>{children}</Column>
     </KitTabsContext.Provider>
   );
 }

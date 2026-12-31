@@ -1119,10 +1119,31 @@ export class LocalStateCollector {
     }
   }
 
-  public promoteNumberToFloat(field: string): void {
-    const found = this.decls.find((d) => d.id === field);
-    if (found && found.kind === "int") {
-      (found as { kind: "float" | "int" }).kind = "float";
+  public promoteNumberToFloat(fieldOrPath: string | readonly string[]): void {
+    const path = typeof fieldOrPath === "string" ? [fieldOrPath] : fieldOrPath;
+    if (path.length === 0) return;
+    const found = this.decls.find((d) => d.id === path[0]);
+    if (!found) return;
+    if (path.length === 1) {
+      if (found.kind === "int") {
+        (found as { kind: "float" | "int" }).kind = "float";
+      }
+      return;
+    }
+    if (found.kind !== "struct") return;
+    let fields: readonly LocalStructField[] = found.fields;
+    for (let i = 1; i < path.length; i++) {
+      const seg = path[i]!;
+      const f = fields.find((cand) => cand.name === seg || cand.rust_name === seg);
+      if (!f) return;
+      if (i === path.length - 1) {
+        if (f.kind === "int") {
+          (f as { kind: LocalStructField["kind"] }).kind = "float";
+        }
+        return;
+      }
+      if (f.kind !== "struct" || !f.struct_fields) return;
+      fields = f.struct_fields;
     }
   }
 

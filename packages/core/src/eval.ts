@@ -1,6 +1,7 @@
 import { dirname, resolve } from "node:path";
 import { withEvalEntryDir } from "./caller_dir.ts";
 import { runWithEvalContext } from "./context.ts";
+import { runInEvalSession } from "./session.ts";
 import {
   bundleWithEsbuild,
   evaluateModuleWithEsbuild,
@@ -63,74 +64,76 @@ export function createChildrenSlotNode(): RawHNode {
 export async function evaluatePageFile(
   options: EvaluatePageOptions,
 ): Promise<IrDocument> {
-  const kind = options.kind ?? "page";
-  const absEntry = resolve(options.entry);
+  return runInEvalSession(async () => {
+    const kind = options.kind ?? "page";
+    const absEntry = resolve(options.entry);
 
-  // Reset symbolic lambda variable counter before each evaluation so repeated
-  // builds/evals produce deterministic `__u0`, `__u1`, ... identifiers.
-  resetLambdaVarCounter();
+    // Reset symbolic lambda variable counter before each evaluation so repeated
+    // builds/evals produce deterministic `__u0`, `__u1`, ... identifiers.
+    resetLambdaVarCounter();
 
-  const resolvedTarget = createTargetInfo(options.engine, options.capabilities);
-  const mergedDefine: Record<string, string> = {
-    __DRAKI_ENGINE__: JSON.stringify(resolvedTarget.engine),
-    ...(options.define ?? {}),
-  };
+    const resolvedTarget = createTargetInfo(options.engine, options.capabilities);
+    const mergedDefine: Record<string, string> = {
+      __DRAKI_ENGINE__: JSON.stringify(resolvedTarget.engine),
+      ...(options.define ?? {}),
+    };
 
-  const { module: mod } = await evaluateModuleWithEsbuild<{ default?: unknown }>({
-    entry: absEntry,
-    guardBranching: true,
-    define: mergedDefine,
-  });
+    const { module: mod } = await evaluateModuleWithEsbuild<{ default?: unknown }>({
+      entry: absEntry,
+      guardBranching: true,
+      define: mergedDefine,
+    });
 
-  if (typeof mod.default !== "function") {
-    throw new StaticEvalError(
-      `Entry module "${absEntry}" must export a default ${kind} component function.`,
-    );
-  }
+    if (typeof mod.default !== "function") {
+      throw new StaticEvalError(
+        `Entry module "${absEntry}" must export a default ${kind} component function.`,
+      );
+    }
 
-  const slotNames = kind === "layout" ? ["children", ...(options.slotNames ?? [])] : [];
-  const entryDir = dirname(absEntry);
+    const slotNames = kind === "layout" ? ["children", ...(options.slotNames ?? [])] : [];
+    const entryDir = dirname(absEntry);
 
-  const { root, localStates, windowTitle, shortcuts } = runWithEvalContext(
-    {
-      allowedParams: options.params,
-      engine: resolvedTarget.engine,
-      capabilities: resolvedTarget.capabilities,
-    },
-    ({ params, localStates: collector }) =>
-      withEvalEntryDir(entryDir, () => {
-        const props: Record<string, unknown> = { params };
-        if (kind === "layout") {
-          for (const slotName of slotNames) {
-            props[slotName] = createSlotNode(slotName);
+    const { root, localStates, windowTitle, shortcuts } = runWithEvalContext(
+      {
+        allowedParams: options.params,
+        engine: resolvedTarget.engine,
+        capabilities: resolvedTarget.capabilities,
+      },
+      ({ params, localStates: collector }) =>
+        withEvalEntryDir(entryDir, () => {
+          const props: Record<string, unknown> = { params };
+          if (kind === "layout") {
+            for (const slotName of slotNames) {
+              props[slotName] = createSlotNode(slotName);
+            }
           }
-        }
-        const componentFn = mod.default as ((p: Record<string, unknown>) => unknown) & {
-          displayName?: string;
-        };
-        const componentName =
-          componentFn.displayName || componentFn.name || (kind === "layout" ? "Layout" : "Page");
-        const rawTree = withComponentFrame(componentName, () => componentFn(props));
-        const lowered = validateAndLowerNode(rawTree, {
-          allowSlot: kind === "layout",
-          expectedSlots: slotNames,
-        });
-        return {
-          root: lowered,
-          localStates: collector.decls,
-          windowTitle: collector.windowTitle,
-          shortcuts: collector.shortcuts,
-        };
-      }),
-  );
+          const componentFn = mod.default as ((p: Record<string, unknown>) => unknown) & {
+            displayName?: string;
+          };
+          const componentName =
+            componentFn.displayName || componentFn.name || (kind === "layout" ? "Layout" : "Page");
+          const rawTree = withComponentFrame(componentName, () => componentFn(props));
+          const lowered = validateAndLowerNode(rawTree, {
+            allowSlot: kind === "layout",
+            expectedSlots: slotNames,
+          });
+          return {
+            root: lowered,
+            localStates: collector.decls,
+            windowTitle: collector.windowTitle,
+            shortcuts: collector.shortcuts,
+          };
+        }),
+    );
 
-  return {
-    version: 1,
-    kind,
-    source: options.entry,
-    ...(localStates.length > 0 ? { local_states: localStates } : {}),
-    ...(windowTitle && windowTitle.length > 0 ? { window_title: windowTitle } : {}),
-    ...(shortcuts.length > 0 ? { shortcuts } : {}),
-    root,
-  };
+    return {
+      version: 1,
+      kind,
+      source: options.entry,
+      ...(localStates.length > 0 ? { local_states: localStates } : {}),
+      ...(windowTitle && windowTitle.length > 0 ? { window_title: windowTitle } : {}),
+      ...(shortcuts.length > 0 ? { shortcuts } : {}),
+      root,
+    };
+  });
 }

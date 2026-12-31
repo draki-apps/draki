@@ -35,6 +35,8 @@ export const clipboard = {
         {
           op: "clipboard_read",
           target_field: binding.field,
+          ...(binding.index_var ? { target_index_var: binding.index_var } : {}),
+          ...(binding.key_expr ? { target_key_expr: binding.key_expr } : {}),
         },
       ]);
     }
@@ -71,10 +73,14 @@ export function pluginEffect(
   );
 
   let targetField: string | undefined;
+  let targetIndexVar: string | undefined;
+  let targetKeyExpr: LocalActionBinding["ops"][number] extends never ? never : import("../types.ts").IrExpr | undefined;
   if (targetSetter !== undefined) {
     const binding = extractBinding(targetSetter);
     if (binding?.kind === "local_setter" && binding.valueKind === "string") {
       targetField = binding.field;
+      targetIndexVar = binding.index_var;
+      targetKeyExpr = binding.key_expr;
     } else {
       throw new StaticEvalError(
         `pluginEffect("${cleanPlugin}", "${cleanCommand}") targetSetter requires a string useUiState("") setter.`,
@@ -89,6 +95,8 @@ export function pluginEffect(
       command: cleanCommand,
       args: loweredArgs,
       ...(targetField !== undefined ? { target_field: targetField } : {}),
+      ...(targetIndexVar !== undefined ? { target_index_var: targetIndexVar } : {}),
+      ...(targetKeyExpr !== undefined ? { target_key_expr: targetKeyExpr } : {}),
     },
   ]);
 }

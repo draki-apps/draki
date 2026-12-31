@@ -324,7 +324,12 @@ export type LocalStateOp =
       key_expr?: IrExpr;
     }
   | { op: "clipboard_write"; value: EffectArgExpr }
-  | { op: "clipboard_read"; target_field: string }
+  | {
+      op: "clipboard_read";
+      target_field: string;
+      target_index_var?: string;
+      target_key_expr?: IrExpr;
+    }
   | { op: "widget_focus"; target_id: string }
   | { op: "widget_focus_next" }
   | { op: "widget_focus_previous" }
@@ -335,6 +340,8 @@ export type LocalStateOp =
       command: string;
       args: EffectArgExpr[];
       target_field?: string;
+      target_index_var?: string;
+      target_key_expr?: IrExpr;
     };
 
 export interface LocalActionBinding {

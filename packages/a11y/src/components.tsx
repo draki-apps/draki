@@ -8,6 +8,7 @@ import {
   Text,
   batch,
   focus,
+  useId,
   type BoolInput,
   type DrakiChild,
   type DrakiElement,
@@ -73,7 +74,8 @@ export function Landmark({
 }
 
 export interface FocusTrapProps {
-  id: string;
+  /** Optional static trap ID; auto-generated via `useId("focus_trap")` when omitted. */
+  id?: string;
   active?: BoolInput;
   label?: StrInput;
   modal?: boolean;
@@ -93,13 +95,18 @@ export function FocusTrap({
   style,
   children,
 }: FocusTrapProps): DrakiElement {
-  if (typeof id !== "string" || id.trim().length === 0) {
-    throw new StaticEvalError(`<FocusTrap id="..."> requires a non-empty static id string.`, {
-      tag: "FocusTrap",
-      prop: "id",
-    });
+  let cleanId: string;
+  if (id === undefined) {
+    cleanId = useId("focus_trap");
+  } else {
+    if (typeof id !== "string" || id.trim().length === 0) {
+      throw new StaticEvalError(`<FocusTrap id="..."> requires a non-empty static id string.`, {
+        tag: "FocusTrap",
+        prop: "id",
+      });
+    }
+    cleanId = id.trim();
   }
-  const cleanId = id.trim();
   const attrs = a11yProps({
     ...(modal ? { role: "dialog" as const, modal: true } : { role: "group" as const }),
     ...(label !== undefined ? { label } : {}),

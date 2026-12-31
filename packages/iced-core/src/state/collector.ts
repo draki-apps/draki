@@ -244,6 +244,10 @@ export function collectLocalActionRuntimeSpec(
         addIdx(op.value.index_var);
         addKey(op.value.key_expr, decl);
       }
+    } else if (op.op === "clipboard_read") {
+      const decl = getDecl(op.target_field);
+      addIdx(op.target_index_var);
+      addKey(op.target_key_expr, decl);
     } else if (op.op === "plugin_effect") {
       for (const arg of op.args) {
         if (arg.kind === "state") {
@@ -251,6 +255,11 @@ export function collectLocalActionRuntimeSpec(
           addIdx(arg.index_var);
           addKey(arg.key_expr, decl);
         }
+      }
+      if (op.target_field) {
+        const decl = getDecl(op.target_field);
+        addIdx(op.target_index_var);
+        addKey(op.target_key_expr, decl);
       }
     } else {
       const decl = "field" in op ? getDecl(op.field) : undefined;
@@ -432,8 +441,27 @@ function normalizeOpForDedup(
       };
     case "clipboard_write":
       return { ...op, value: normEffectArg(op.value) };
+    case "clipboard_read":
+      return {
+        ...op,
+        ...(op.target_index_var !== undefined
+          ? { target_index_var: normIdx(op.target_index_var) }
+          : {}),
+        ...(op.target_key_expr !== undefined
+          ? { target_key_expr: normKey(op.target_key_expr) }
+          : {}),
+      };
     case "plugin_effect":
-      return { ...op, args: op.args.map(normEffectArg) };
+      return {
+        ...op,
+        args: op.args.map(normEffectArg),
+        ...(op.target_index_var !== undefined
+          ? { target_index_var: normIdx(op.target_index_var) }
+          : {}),
+        ...(op.target_key_expr !== undefined
+          ? { target_key_expr: normKey(op.target_key_expr) }
+          : {}),
+      };
     default:
       return {
         ...op,
@@ -471,6 +499,8 @@ export class AutoMessageCollector {
   public updateNeedsPathname = false;
   public hasAsyncOps = false;
   public pluginDispatchVariant?: string;
+  public pluginDispatchIdxVariant?: string;
+  public pluginDispatchKeyVariant?: string;
   public readonly cachedTextEditors = new Set<string>();
 
   constructor(
@@ -677,14 +707,30 @@ export class AutoMessageCollector {
     const existing = this.clipReadVariantByField.get(targetField);
     if (existing) return existing;
 
-    this.getDecl(targetField);
+    const decl = this.getDecl(targetField);
     const variantName = this.allocateVariantName(`Clipboard_${targetField}`);
-    this.variants.push({
-      variantName,
-      payloadType: "Option<String>",
-      bodyLines: ["if let Some(text) = v {", `    self.${targetField} = text;`, "}"],
-      taskExprs: [],
-    });
+    if (isDeclScopedByKey(decl)) {
+      this.variants.push({
+        variantName,
+        payloadTypes: ["String", "Option<String>"],
+        bodyLines: ["if let Some(text) = v1 {", `    self.${targetField}.insert(v0, text);`, "}"],
+        taskExprs: [],
+      });
+    } else if (isDeclScopedByIndex(decl)) {
+      this.variants.push({
+        variantName,
+        payloadTypes: ["usize", "Option<String>"],
+        bodyLines: ["if let Some(text) = v1 {", `    self.${targetField}.insert(v0, text);`, "}"],
+        taskExprs: [],
+      });
+    } else {
+      this.variants.push({
+        variantName,
+        payloadType: "Option<String>",
+        bodyLines: ["if let Some(text) = v {", `    self.${targetField} = text;`, "}"],
+        taskExprs: [],
+      });
+    }
     this.clipReadVariantByField.set(targetField, variantName);
     return variantName;
   }
@@ -693,14 +739,30 @@ export class AutoMessageCollector {
     const existing = this.pluginResultVariantByField.get(targetField);
     if (existing) return existing;
 
-    this.getDecl(targetField);
+    const decl = this.getDecl(targetField);
     const variantName = this.allocateVariantName(`Plugin_result_${targetField}`);
-    this.variants.push({
-      variantName,
-      payloadType: "Option<String>",
-      bodyLines: ["if let Some(value) = v {", `    self.${targetField} = value;`, "}"],
-      taskExprs: [],
-    });
+    if (isDeclScopedByKey(decl)) {
+      this.variants.push({
+        variantName,
+        payloadTypes: ["String", "Option<String>"],
+        bodyLines: ["if let Some(value) = v1 {", `    self.${targetField}.insert(v0, value);`, "}"],
+        taskExprs: [],
+      });
+    } else if (isDeclScopedByIndex(decl)) {
+      this.variants.push({
+        variantName,
+        payloadTypes: ["usize", "Option<String>"],
+        bodyLines: ["if let Some(value) = v1 {", `    self.${targetField}.insert(v0, value);`, "}"],
+        taskExprs: [],
+      });
+    } else {
+      this.variants.push({
+        variantName,
+        payloadType: "Option<String>",
+        bodyLines: ["if let Some(value) = v {", `    self.${targetField} = value;`, "}"],
+        taskExprs: [],
+      });
+    }
     this.pluginResultVariantByField.set(targetField, variantName);
     return variantName;
   }
@@ -718,6 +780,40 @@ export class AutoMessageCollector {
       taskExprs: [],
     });
     this.pluginDispatchVariant = variantName;
+    return variantName;
+  }
+
+  private ensurePluginDispatchIdxVariant(): string {
+    if (this.pluginDispatchIdxVariant) return this.pluginDispatchIdxVariant;
+    const variantName = this.allocateVariantName("Emit_plugin_event_idx");
+    this.variants.push({
+      variantName,
+      payloadTypes: [
+        "draki_runtime::PluginEvent",
+        "usize",
+        `fn(usize, Option<String>) -> ${this.messageType}`,
+      ],
+      bodyLines: ["let _ = (v0, v1, v2);"],
+      taskExprs: [],
+    });
+    this.pluginDispatchIdxVariant = variantName;
+    return variantName;
+  }
+
+  private ensurePluginDispatchKeyVariant(): string {
+    if (this.pluginDispatchKeyVariant) return this.pluginDispatchKeyVariant;
+    const variantName = this.allocateVariantName("Emit_plugin_event_key");
+    this.variants.push({
+      variantName,
+      payloadTypes: [
+        "draki_runtime::PluginEvent",
+        "String",
+        `fn(String, Option<String>) -> ${this.messageType}`,
+      ],
+      bodyLines: ["let _ = (v0, v1, v2);"],
+      taskExprs: [],
+    });
+    this.pluginDispatchKeyVariant = variantName;
     return variantName;
   }
 
@@ -771,10 +867,12 @@ export class AutoMessageCollector {
       if ("key_expr" in op) addOpKey(op.key_expr);
       if (op.op === "push_from") addOpKey(op.source_key_expr);
       if (op.op === "clipboard_write" && op.value.kind === "state") addOpKey(op.value.key_expr);
+      if (op.op === "clipboard_read") addOpKey(op.target_key_expr);
       if (op.op === "plugin_effect") {
         for (const arg of op.args) {
           if (arg.kind === "state") addOpKey(arg.key_expr);
         }
+        addOpKey(op.target_key_expr);
       }
       for (const k of opKeys) {
         if (keyParamMap.has(k)) {
@@ -797,6 +895,8 @@ export class AutoMessageCollector {
       ensureClipboardReadVariant: (f: string) => this.ensureClipboardReadVariant(f),
       ensurePluginResultVariant: (f: string) => this.ensurePluginResultVariant(f),
       ensurePluginDispatchVariant: () => this.ensurePluginDispatchVariant(),
+      ensurePluginDispatchIdxVariant: () => this.ensurePluginDispatchIdxVariant(),
+      ensurePluginDispatchKeyVariant: () => this.ensurePluginDispatchKeyVariant(),
       resolveIndexParam: (indexVar: string) => {
         const param = idxParamMap.get(indexVar);
         if (!param) {

@@ -22,14 +22,14 @@ export function applyAutoWidgetStateAndInvariants(
 ): void {
   const localStates = getActiveLocalStateCollector();
   if (localStates) {
-    // Auto-promote integer useUiState fields to f32 when bound to float-native widgets.
+    // Auto-promote integer useUiState fields (top-level or nested struct fields) to f32 when bound to float-native widgets.
     if (tag === "Slider" || tag === "VerticalSlider" || tag === "Progress") {
       if (
         props.value?.kind === "state" &&
         props.value.source !== "data" &&
-        props.value.path.length === 1
+        props.value.path.length >= 1
       ) {
-        localStates.promoteNumberToFloat(props.value.path[0]!);
+        localStates.promoteNumberToFloat(props.value.path);
       }
       if (props.on_change?.kind === "local_setter") {
         localStates.promoteNumberToFloat(props.on_change.field);

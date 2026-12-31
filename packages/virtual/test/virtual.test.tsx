@@ -728,7 +728,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     });
 
     assert.equal(Object.isFrozen(result.config), true);
-    assert.equal(result.anonId, "virtual");
+    assert.match(result.anonId, /^virtualizer_\d+_virtual_\d+$/);
     assert.ok(result.decls.some((d) => d.id === "virtual_messages_scroll_offset" && d.kind === "int"));
 
     const buttons = result.ir.children.map((c) => {
@@ -1419,16 +1419,18 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
   test("registers @draki/virtual compiler plugin and emits runtime-virtualized Rust for Iced, GPUI, and Web", async (t: TestContext) => {
     // 1. Verify package manifest declares compilerPlugin and engineCrates for iced, gpui, and web.
     const pkg = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf8")) as {
+      version: string;
       draki: {
         engines: string[];
-        compilerPlugin: string;
+        compilerPlugin: boolean | string;
         crates: Record<string, string>;
         engineCrates: Record<string, Record<string, { version: string; features: string[] }>>;
       };
     };
-    assert.equal(pkg.draki.compilerPlugin, "./src/index.ts");
+    const expectedMajorMinor = pkg.version.split(".").slice(0, 2).join(".");
+    assert.equal(pkg.draki.compilerPlugin, true);
     assert.deepEqual(pkg.draki.engines, ["iced", "gpui", "web"]);
-    assert.equal(pkg.draki.crates["draki-plugin-virtual"], "0.1");
+    assert.equal(pkg.draki.crates["draki-plugin-virtual"], expectedMajorMinor);
     assert.deepEqual(pkg.draki.engineCrates.iced?.["draki-plugin-virtual"]?.features, ["iced"]);
     assert.deepEqual(pkg.draki.engineCrates.gpui?.["draki-plugin-virtual"]?.features, ["gpui"]);
     assert.deepEqual(pkg.draki.engineCrates.web?.["draki-plugin-virtual"]?.features, ["web"]);

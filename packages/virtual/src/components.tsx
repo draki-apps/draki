@@ -8,6 +8,7 @@ import {
   ScrollArea,
   StaticEvalError,
   Text,
+  useId,
   useUiState,
   type DrakiChild,
   type DrakiElement,
@@ -69,6 +70,17 @@ function resolveStaticMeasuredSizesForArray(
     );
   }
   return normalizeStaticMeasuredSizes(tag, raw, "measuredSizes");
+}
+
+function resolveAutoVirtualId(hint: string, fallback: string): string {
+  try {
+    return useId(hint);
+  } catch (err) {
+    if (err instanceof StaticEvalError && err.message.includes("compile-time component evaluation")) {
+      return fallback;
+    }
+    throw err;
+  }
 }
 
 function assertValidVirtualId(tag: string, rawId: string): string {
@@ -189,7 +201,10 @@ export interface VirtualListProps<T> {
 
 export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
   const cfg = props.virtualizer?.config;
-  const id = assertValidVirtualId("VirtualList", props.id ?? cfg?.id ?? "virtual-list");
+  const id = assertValidVirtualId(
+    "VirtualList",
+    props.id ?? cfg?.id ?? resolveAutoVirtualId("virtual_list", "virtual-list"),
+  );
 
   const renderFn = props.renderItem ?? props.children;
   if (typeof renderFn !== "function") {
@@ -425,7 +440,10 @@ export interface VirtualGridProps<T> {
 
 export function VirtualGrid<T>(props: VirtualGridProps<T>): DrakiElement {
   const cfg = props.virtualizer?.config;
-  const id = assertValidVirtualId("VirtualGrid", props.id ?? cfg?.id ?? "virtual-grid");
+  const id = assertValidVirtualId(
+    "VirtualGrid",
+    props.id ?? cfg?.id ?? resolveAutoVirtualId("virtual_grid", "virtual-grid"),
+  );
 
   const renderFn = props.renderItem ?? props.children;
   if (typeof renderFn !== "function") {
@@ -668,7 +686,10 @@ export interface VirtualTableProps<T> {
 
 export function VirtualTable<T>(props: VirtualTableProps<T>): DrakiElement {
   const cfg = props.virtualizer?.config;
-  const id = assertValidVirtualId("VirtualTable", props.id ?? cfg?.id ?? "virtual-table");
+  const id = assertValidVirtualId(
+    "VirtualTable",
+    props.id ?? cfg?.id ?? resolveAutoVirtualId("virtual_table", "virtual-table"),
+  );
 
   if (!Array.isArray(props.columns) || props.columns.length === 0) {
     throw new StaticEvalError(`<VirtualTable> requires at least one column definition.`, {

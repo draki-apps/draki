@@ -5173,4 +5173,81 @@ describe("@draki/web-core Web primitives, styles, plugins, and codegen", () => {
       ].join("\n"),
     });
   });
+
+  test("emits loop-scoped clipboard.read & pluginEffect inside <For> and avoids hoisting <Show>-only expressions", () => {
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [rows] = useUiState(["alpha", "beta"] as const, "rows");
+      const [showDetail] = useUiState(false, "showDetail");
+      const [query] = useUiState("hello", "query");
+      const upperQuery = query.toUpper();
+      const lowerQuery = query.toLower();
+      const root = validateAndLowerNode(
+        <Column>
+          <Text>{lowerQuery}</Text>
+          <Text>{lowerQuery}</Text>
+          <Show when={showDetail}>
+            <Row>
+              <Text>{upperQuery}</Text>
+              <Text>{upperQuery}</Text>
+            </Row>
+          </Show>
+          <For each={rows} key={(r) => r}>
+            {() => {
+              const [clip, setClip] = useUiState("", "clip");
+              const [picked, setPicked] = useUiState("", "picked");
+              return (
+                <Row>
+                  <Button onClick={clipboard.read(setClip)}>Paste</Button>
+                  <Button onClick={dialog.openFile(setPicked)}>Pick</Button>
+                  <Text>{clip}{picked}</Text>
+                </Row>
+              );
+            }}
+          </For>
+        </Column>,
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateWebAppRs(
+      {
+        appDir: "/tmp/draki-web-scoped-eff/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-web-scoped-eff/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: evalRes,
+          },
+        ],
+      },
+      "/tmp/draki-web-scoped-eff/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    assert.match(code, /ClipboardClip\(String,\s*Option<String>\)/);
+    assert.match(code, /self\.clip\.insert\(__scope,\s*text\)/);
+    assert.match(code, /PluginResultPicked\(String,\s*Option<String>\)/);
+    assert.match(code, /self\.picked\.insert\(__scope,\s*value\)/);
+    assert.match(code, /ClipboardReadClip\(\s*item\.(?:clone|to_string)\(\),?\s*\)/);
+    assert.match(code, /PluginDialogPickFile\(\s*item\.(?:clone|to_string)\(\),?\s*\)/);
+    assert.match(code, /Box::new\(move \|v\| Message::ClipboardClip\(__key_0\.clone\(\),\s*v\)\)/);
+    assert.match(code, /Some\(Box::new\(move \|v\| Message::PluginResultPicked\(\s*__key_0\.clone\(\),\s*v,?\s*\)\)\)/);
+    assert.match(code, /let __draki_c\d+ = draki_ops::str_to_lower/);
+    assert.doesNotMatch(code, /let __draki_c\d+ = draki_ops::str_to_upper/);
+    assert.match(code, /if state\.show_detail[\s\S]*draki_ops::str_to_upper/);
+  });
 });

@@ -2,7 +2,9 @@ import {
   StaticEvalError,
   batch,
   pluginEffect,
+  useId,
   useUiState,
+  withHookScope,
   type EventHandler,
   type LocalActionBinding,
   type NumExpr,
@@ -116,12 +118,13 @@ function validateScrollOptions(
 }
 
 export function useVirtualizer(options: UseVirtualizerOptions): UseVirtualizerHandle {
-  const rawId = options.id === undefined ? "virtual" : options.id.trim();
-  if (!rawId || !VALID_ID.test(rawId)) {
-    throw new StaticEvalError(
-      `useVirtualizer() option "id" must be a non-empty alphanumeric/hyphen/underscore string.`,
-    );
-  }
+  return withHookScope("virtualizer", () => {
+    const rawId = options.id === undefined ? useId("virtual") : options.id.trim();
+    if (!rawId || !VALID_ID.test(rawId)) {
+      throw new StaticEvalError(
+        `useVirtualizer() option "id" must be a non-empty alphanumeric/hyphen/underscore string.`,
+      );
+    }
 
   if (typeof options.count === "number") {
     validateNonNegativeInt("count", options.count);
@@ -267,4 +270,5 @@ export function useVirtualizer(options: UseVirtualizerOptions): UseVirtualizerHa
       return pluginEffect("virtual", "reset_measurements", [rawId]);
     },
   };
+  });
 }

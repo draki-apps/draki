@@ -178,9 +178,19 @@ export function Tabs({
     );
   }
 
+  const allTriggers =
+    flat.length > 0 && flat.every((c) => isComponentOf(c, TabTrigger));
+  if (allTriggers) {
+    return (
+      <TabsContext.Provider value={{ active, setActive }}>
+        <TabsList className={className}>{children}</TabsList>
+      </TabsContext.Provider>
+    );
+  }
+
   return (
     <TabsContext.Provider value={{ active, setActive }}>
-      <TabsList className={className}>{children}</TabsList>
+      <Column class={cn("w-full gap-2", className)}>{children}</Column>
     </TabsContext.Provider>
   );
 }

@@ -1,10 +1,6 @@
 import { dirname, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-
-const EVAL_ENTRY_DIR_STACK_KEY = Symbol.for("draki.evalEntryDirStack");
-const evalEntryDirStack: string[] = ((
-  globalThis as Record<symbol, string[] | undefined>
-)[EVAL_ENTRY_DIR_STACK_KEY] ??= []);
+import { getEvalSession } from "./session.ts";
 
 const CORE_ROOT_PREFIX = (() => {
   try {
@@ -18,18 +14,18 @@ const CORE_ROOT_PREFIX = (() => {
 })();
 
 export function withEvalEntryDir<T>(entryDir: string, fn: () => T): T {
-  evalEntryDirStack.push(entryDir);
+  const stack = getEvalSession().evalEntryDirStack;
+  stack.push(entryDir);
   try {
     return fn();
   } finally {
-    evalEntryDirStack.pop();
+    stack.pop();
   }
 }
 
 export function getActiveEvalEntryDir(): string | undefined {
-  return evalEntryDirStack.length > 0
-    ? evalEntryDirStack[evalEntryDirStack.length - 1]
-    : undefined;
+  const stack = getEvalSession().evalEntryDirStack;
+  return stack.length > 0 ? stack[stack.length - 1] : undefined;
 }
 
 function isInternalCoreFrame(filePath: string): boolean {

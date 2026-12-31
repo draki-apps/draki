@@ -42,6 +42,8 @@ export interface EmittedRoutedUnit {
   messageType?: string;
   uiModName?: string;
   pluginDispatchVariant?: string;
+  pluginDispatchIdxVariant?: string;
+  pluginDispatchKeyVariant?: string;
   hasState: boolean;
   hasMsg: boolean;
   hasOnMount: boolean;
@@ -148,6 +150,8 @@ export function emitRoutedUnitViewAndState(
   let updateNeedsPathname = false;
   let uiModName: string | undefined;
   let pluginDispatchVariant: string | undefined;
+  let pluginDispatchIdxVariant: string | undefined;
+  let pluginDispatchKeyVariant: string | undefined;
 
   if (isCombined && contract && contractMod && autoMessages && combinedFields) {
     if (rsPath) {
@@ -179,6 +183,8 @@ export function emitRoutedUnitViewAndState(
     msgModName = combinedMod.combinedModName;
     uiModName = combinedFields.uiModName;
     pluginDispatchVariant = autoMod.pluginDispatchVariant;
+    pluginDispatchIdxVariant = autoMod.pluginDispatchIdxVariant;
+    pluginDispatchKeyVariant = autoMod.pluginDispatchKeyVariant;
     stateType = "State";
     messageType = combinedMod.hasMsg ? "Message" : undefined;
     hasOnMount = combinedMod.hasOnMount;
@@ -198,6 +204,8 @@ export function emitRoutedUnitViewAndState(
     stateType = "State";
     messageType = autoMod.hasMsg ? "Message" : undefined;
     pluginDispatchVariant = autoMod.pluginDispatchVariant;
+    pluginDispatchIdxVariant = autoMod.pluginDispatchIdxVariant;
+    pluginDispatchKeyVariant = autoMod.pluginDispatchKeyVariant;
     hasOnMount = false;
     updateParams = autoMod.updateParams;
     updateNeedsPathname = autoMod.updateNeedsPathname;
@@ -215,6 +223,8 @@ export function emitRoutedUnitViewAndState(
     messageType,
     uiModName,
     pluginDispatchVariant,
+    pluginDispatchIdxVariant,
+    pluginDispatchKeyVariant,
     hasState: Boolean(stateType),
     hasMsg: Boolean(messageType),
     hasOnMount,

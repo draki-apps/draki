@@ -288,8 +288,11 @@ export function collectLocalOpsIndexVars(ops: readonly LocalStateOp[]): string[]
       add(op.source_index_var);
     } else if (op.op === "clipboard_write") {
       addEffectArg(op.value);
+    } else if (op.op === "clipboard_read") {
+      add(op.target_index_var);
     } else if (op.op === "plugin_effect") {
       for (const a of op.args) addEffectArg(a);
+      add(op.target_index_var);
     } else if ("index_var" in op) {
       add(op.index_var);
     }
@@ -320,8 +323,11 @@ export function collectLocalOpsKeyExprs(ops: readonly LocalStateOp[]): IrExpr[] 
       add(op.source_key_expr);
     } else if (op.op === "clipboard_write") {
       addEffectArg(op.value);
+    } else if (op.op === "clipboard_read") {
+      add(op.target_key_expr);
     } else if (op.op === "plugin_effect") {
       for (const a of op.args) addEffectArg(a);
+      add(op.target_key_expr);
     }
   }
   return out;
@@ -491,10 +497,32 @@ function canonicalizeOpsForKey(
           op: "clipboard_write",
           value: canonicalizeEffectArg(op.value, idxSlotMap, keySlotMap),
         };
+      case "clipboard_read":
+        return {
+          ...op,
+          ...(op.target_index_var
+            ? { target_index_var: idxSlotMap.get(op.target_index_var) ?? op.target_index_var }
+            : {}),
+          ...(op.target_key_expr
+            ? {
+                target_key_expr:
+                  keySlotMap.get(keyExprCanonicalKey(op.target_key_expr)) ?? op.target_key_expr,
+              }
+            : {}),
+        };
       case "plugin_effect":
         return {
           ...op,
           args: op.args.map((a) => canonicalizeEffectArg(a, idxSlotMap, keySlotMap)),
+          ...(op.target_index_var
+            ? { target_index_var: idxSlotMap.get(op.target_index_var) ?? op.target_index_var }
+            : {}),
+          ...(op.target_key_expr
+            ? {
+                target_key_expr:
+                  keySlotMap.get(keyExprCanonicalKey(op.target_key_expr)) ?? op.target_key_expr,
+              }
+            : {}),
         };
       default:
         return {
@@ -886,14 +914,36 @@ export class AutoMessageCollector {
     const existing = this.clipReadVariantByField.get(fieldIdent);
     if (existing) return existing;
 
-    this.getDecl(fieldIdent);
+    const decl = this.getDecl(fieldIdent);
     const variantName = this.allocateVariantName(`Clipboard_${fieldIdent}`);
-    this.variants.push({
-      variantName,
-      payloadType: "Option<String>",
-      bodyLines: ["if let Some(text) = v {", `    self.${fieldIdent} = text;`, "}"],
-      effectExprs: [],
-    });
+    if ("scoped_by_key" in decl && decl.scoped_by_key) {
+      this.variants.push({
+        variantName,
+        payloadParams: [
+          { name: "__scope", type: "String" },
+          { name: "v", type: "Option<String>" },
+        ],
+        bodyLines: ["if let Some(text) = v {", `    self.${fieldIdent}.insert(__scope, text);`, "}"],
+        effectExprs: [],
+      });
+    } else if ("scoped_by_index" in decl && decl.scoped_by_index) {
+      this.variants.push({
+        variantName,
+        payloadParams: [
+          { name: "__scope", type: "usize" },
+          { name: "v", type: "Option<String>" },
+        ],
+        bodyLines: ["if let Some(text) = v {", `    self.${fieldIdent}.insert(__scope, text);`, "}"],
+        effectExprs: [],
+      });
+    } else {
+      this.variants.push({
+        variantName,
+        payloadType: "Option<String>",
+        bodyLines: ["if let Some(text) = v {", `    self.${fieldIdent} = text;`, "}"],
+        effectExprs: [],
+      });
+    }
     this.clipReadVariantByField.set(fieldIdent, variantName);
     return variantName;
   }
@@ -903,14 +953,44 @@ export class AutoMessageCollector {
     const existing = this.pluginResultVariantByField.get(fieldIdent);
     if (existing) return existing;
 
-    this.getDecl(fieldIdent);
+    const decl = this.getDecl(fieldIdent);
     const variantName = this.allocateVariantName(`Plugin_result_${fieldIdent}`);
-    this.variants.push({
-      variantName,
-      payloadType: "Option<String>",
-      bodyLines: ["if let Some(value) = v {", `    self.${fieldIdent} = value;`, "}"],
-      effectExprs: [],
-    });
+    if ("scoped_by_key" in decl && decl.scoped_by_key) {
+      this.variants.push({
+        variantName,
+        payloadParams: [
+          { name: "__scope", type: "String" },
+          { name: "v", type: "Option<String>" },
+        ],
+        bodyLines: [
+          "if let Some(value) = v {",
+          `    self.${fieldIdent}.insert(__scope, value);`,
+          "}",
+        ],
+        effectExprs: [],
+      });
+    } else if ("scoped_by_index" in decl && decl.scoped_by_index) {
+      this.variants.push({
+        variantName,
+        payloadParams: [
+          { name: "__scope", type: "usize" },
+          { name: "v", type: "Option<String>" },
+        ],
+        bodyLines: [
+          "if let Some(value) = v {",
+          `    self.${fieldIdent}.insert(__scope, value);`,
+          "}",
+        ],
+        effectExprs: [],
+      });
+    } else {
+      this.variants.push({
+        variantName,
+        payloadType: "Option<String>",
+        bodyLines: ["if let Some(value) = v {", `    self.${fieldIdent} = value;`, "}"],
+        effectExprs: [],
+      });
+    }
     this.pluginResultVariantByField.set(fieldIdent, variantName);
     return variantName;
   }
@@ -1474,10 +1554,24 @@ export class AutoMessageCollector {
       }
       case "clipboard_read": {
         this.hasAsyncOps = true;
-        const variant = this.ensureClipboardReadVariant(op.target_field);
+        const field = assertIdent(op.target_field, "state field");
+        const decl = this.getDecl(field);
+        const variant = this.ensureClipboardReadVariant(field);
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.target_index_var,
+          op.target_key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        const cbExpr =
+          scope.mode !== "none"
+            ? `Box::new(move |v| ${this.messageType}::${variant}(${scope.insertArg}, v))`
+            : `Box::new(${this.messageType}::${variant})`;
         return {
           bodyLines: [],
-          effectExpr: `draki_web_core::WebEffect::ClipboardRead(Box::new(${this.messageType}::${variant}))`,
+          effectExpr: `draki_web_core::WebEffect::ClipboardRead(${cbExpr})`,
         };
       }
       case "widget_focus": {
@@ -1511,9 +1605,24 @@ export class AutoMessageCollector {
       case "plugin_effect": {
         this.hasAsyncOps = true;
         const payloadExpr = this.emitPluginPayloadExpr(op, idxSlotMap, keySlotMap);
-        const onResultExpr = op.target_field
-          ? `Some(Box::new(${this.messageType}::${this.ensurePluginResultVariant(op.target_field)}))`
-          : "None";
+        let onResultExpr = "None";
+        if (op.target_field) {
+          const field = assertIdent(op.target_field, "state field");
+          const decl = this.getDecl(field);
+          const variant = this.ensurePluginResultVariant(field);
+          const scope = this.resolveScopeAccess(
+            field,
+            decl,
+            op.target_index_var,
+            op.target_key_expr,
+            idxSlotMap,
+            keySlotMap,
+          );
+          onResultExpr =
+            scope.mode !== "none"
+              ? `Some(Box::new(move |v| ${this.messageType}::${variant}(${scope.insertArg}, v)))`
+              : `Some(Box::new(${this.messageType}::${variant}))`;
+        }
         return {
           bodyLines: [],
           effectExpr: `draki_web_core::WebEffect::PluginEffect { event: draki_web_core::draki_runtime::PluginEvent::new(${escapeRustString(op.plugin)}, ${escapeRustString(op.command)}, ${payloadExpr}), on_result: ${onResultExpr} }`,

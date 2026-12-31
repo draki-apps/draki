@@ -573,5 +573,67 @@ describe("@draki/ui shadcn component library", () => {
         ),
       /must be rendered inside <Tabs/,
     );
+
+    // Wrapped TabTrigger / TabsList / TabContent inside custom reusable components render in a Column, not stuffed into a horizontal TabsList
+    function CustomTabHeader() {
+      return (
+        <TabsList>
+          <TabTrigger value="a">A</TabTrigger>
+          <TabTrigger value="b">B</TabTrigger>
+        </TabsList>
+      );
+    }
+    function CustomTabPanels() {
+      return (
+        <Column>
+          <TabContent value="a"><Text>Body A</Text></TabContent>
+          <TabContent value="b"><Text>Body B</Text></TabContent>
+        </Column>
+      );
+    }
+    const wrapped = runWithEvalContext({}, ({ localStates }) => ({
+      ir: validateAndLowerNode(
+        <Tabs defaultValue="a">
+          <CustomTabHeader />
+          <CustomTabPanels />
+        </Tabs>,
+      ),
+      decls: localStates.decls,
+    }));
+    assert.equal(wrapped.ir.tag, "Column");
+    assert.equal(wrapped.ir.children.length, 2);
+    const tabField = wrapped.decls[0]?.id;
+    assert.ok(tabField, "Tabs must allocate a tab state field");
+    const headerChild = wrapped.ir.children[0];
+    assert.equal(headerChild?.kind, "node");
+    if (headerChild?.kind === "node") {
+      assert.deepEqual(headerChild.node.attrs?.role, { kind: "string", value: "tablist" });
+      const row = headerChild.node.children[0];
+      assert.equal(row?.kind, "node");
+      if (row?.kind === "node") {
+        assert.equal(row.node.children.length, 2);
+        const btn0 = row.node.children[0];
+        assert.equal(btn0?.kind, "node");
+        if (btn0?.kind === "node") {
+          assert.deepEqual(btn0.node.props.on_press, {
+            kind: "local_action",
+            ops: [{ op: "set_string", field: tabField, value: "a" }],
+          });
+        }
+      }
+    }
+    const panelsChild = wrapped.ir.children[1];
+    assert.equal(panelsChild?.kind, "node");
+    if (panelsChild?.kind === "node") {
+      assert.equal(panelsChild.node.tag, "Column");
+      assert.equal(panelsChild.node.children.length, 2);
+      for (const panel of panelsChild.node.children) {
+        assert.equal(panel.kind, "node");
+        if (panel.kind === "node") {
+          assert.equal(panel.node.tag, "Show");
+          assert.equal(panel.node.props.when?.kind, "expr");
+        }
+      }
+    }
   });
 });
