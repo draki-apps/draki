@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { generateContractTs, parseRustContract } from "../src/contract.ts";
 import { assertNoDynamicStateBranching } from "../src/guard.ts";
+import { parseCssLength } from "../src/style/values.ts";
 import {
   Button,
   Column,
@@ -1087,5 +1088,135 @@ export default function Page() {
         ),
       StaticEvalError,
     );
+  });
+
+  test("scopes table-cell state per row and rejects comparisons, aliases, keywords, and mixed calc units", () => {
+    const ir = runWithEvalContext({}, () => {
+      const [rows] = useUiState(["a", "b"] as const, "rows");
+      return validateAndLowerNode(
+        <Table
+          rows={rows}
+          columns={[
+            {
+              header: "Name",
+              render: () => {
+                const [open] = useUiState(false, "cellOpen");
+                return <Text>{open}</Text>;
+              },
+            },
+          ]}
+        />,
+      );
+    });
+    const cell = ir.props.table_spec;
+    assert.equal(cell?.kind, "table_spec");
+    if (cell?.kind === "table_spec") {
+      const text = cell.columns[0]?.cell;
+      assert.equal(text?.tag, "Text");
+      assert.deepEqual(text?.children[0], {
+        kind: "state",
+        path: ["cell_open"],
+        source: "ui",
+        index_var: "index",
+      });
+    }
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () => {
+          const [rows] = useUiState(["a"] as const, "rows");
+          validateAndLowerNode(
+            <Table
+              rows={rows}
+              columns={[{ header: "Code", render: () => <QrCode value="https://example.com" /> }]}
+            />,
+          );
+        }),
+      (err: unknown) => err instanceof StaticEvalError && /Auto-managed <QrCode>/.test(err.message),
+    );
+
+    const rejectGuard = (source: string, pattern: RegExp) => {
+      assert.throws(
+        () => assertNoDynamicStateBranching(source, "guard.tsx"),
+        (err: unknown) => err instanceof StaticEvalError && pattern.test(err.message),
+      );
+    };
+    rejectGuard(
+      `export default function Page() {
+        const [tab, setTab] = useUiState("home", "tab");
+        const isHome = tab === "home";
+        return <Text>{isHome}</Text>;
+      }`,
+      /comparison/,
+    );
+    rejectGuard(
+      `export default function Page() {
+        const [tab] = useUiState("home", "tab");
+        switch (tab) { default: return <Text>x</Text>; }
+      }`,
+      /switch/,
+    );
+    rejectGuard(
+      `export default function Page() {
+        const [open] = useUiState(false, "open");
+        const flag = Boolean(open);
+        return <Text>{flag}</Text>;
+      }`,
+      /Boolean/,
+    );
+    rejectGuard(
+      `export default function Page() {
+        const [title] = useUiState("", "title");
+        const label = title ?? "untitled";
+        return <Text>{label}</Text>;
+      }`,
+      /nullish/,
+    );
+    rejectGuard(
+      `export default function Page() {
+        const [open] = useUiState(false, "open");
+        const flag = open;
+        if (flag) return <Text>yes</Text>;
+        return <Text>no</Text>;
+      }`,
+      /if/,
+    );
+    rejectGuard(
+      `export default function Page() {
+        const [role] = useUiState("user", "role");
+        const isAdmin = role.eq("admin");
+        return isAdmin ? <Text>yes</Text> : <Text>no</Text>;
+      }`,
+      /ternary/,
+    );
+    rejectGuard(
+      `export default function Page() {
+        const [x, setX]: [BoolExpr, (v: boolean) => void] = useUiState(false);
+        if (x) return <Text>yes</Text>;
+        return <Text>no</Text>;
+      }`,
+      /if/,
+    );
+    assert.doesNotThrow(() =>
+      assertNoDynamicStateBranching(
+        `export default function Page() {
+          const [open, setOpen] = useUiState(false, "open");
+          function helper(open: boolean) {
+            if (open) return "yes";
+            return "no";
+          }
+          return <Text>{helper(true)}</Text>;
+        }`,
+        "shadow.tsx",
+      ),
+    );
+    assert.throws(
+      () => runWithEvalContext({}, () => { useUiState(false, "type"); }),
+      (err: unknown) => err instanceof StaticEvalError && /Rust keyword/.test(err.message),
+    );
+    assert.throws(
+      () => parseCssLength("calc(100% - 20px)"),
+      (err: unknown) => err instanceof StaticEvalError && /Mixed-unit calc/.test(err.message),
+    );
+    assert.deepEqual(parseCssLength("calc(-(10px))"), { kind: "length", mode: "fixed", value: -10 });
   });
 });

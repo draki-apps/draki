@@ -7,9 +7,9 @@ import {
   discoverMdxFiles,
   type CompileMdxOptions,
 } from "./compiler.ts";
-import { configureMdx } from "./prose.tsx";
+import { configureMdx, resetMdxConfig } from "./prose.tsx";
 import type { ProseOptions } from "./prose_theme.ts";
-import { prepareShiki, type ShikiThemeConfig } from "./shiki.ts";
+import { prepareShiki, resetShikiDefaults, type ShikiThemeConfig } from "./shiki.ts";
 
 export interface MdxBuildConfig {
   /** Project-wide Tailwind-Typography-style Prose defaults. */
@@ -150,6 +150,8 @@ export function clearCompiledMdxSources(): void {
 }
 
 function applyBuildProseConfig(config?: MdxBuildConfig): void {
+  resetMdxConfig();
+  resetShikiDefaults();
   if (!config?.prose && !config?.shiki) return;
   configureMdx({
     prose: {
@@ -167,6 +169,7 @@ export async function prepareMdxFile(
   mdxFilePath: string,
   config?: MdxBuildConfig,
 ): Promise<PreparedMdxProject> {
+  clearCompiledMdxSources();
   const absPath = canonicalizePath(mdxFilePath);
   const compiled = await compileMdxFile(absPath, config?.compile);
   registerCompiledMdxSource(absPath, compiled.code);
@@ -187,8 +190,11 @@ export async function prepareMdxProject(
   projectDir: string,
   config?: MdxBuildConfig,
 ): Promise<PreparedMdxProject> {
+  clearCompiledMdxSources();
   const mdxFiles = await discoverMdxFiles(projectDir);
   if (mdxFiles.length === 0) {
+    resetMdxConfig();
+    resetShikiDefaults();
     return { files: [], languages: [] };
   }
 

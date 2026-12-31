@@ -1066,10 +1066,7 @@ impl State {
 use draki_contract::{draki_actions, draki_model};
 
 #[draki_model]
-pub struct GenericState<T>
-where
-    T: Fn(),
-{
+pub struct GenericState {
     pub name: String,
 }
 
@@ -1858,6 +1855,164 @@ impl State {
     assert.throws(
       () => generateContractTs(twoEnumsSpec),
       (err: unknown) => err instanceof StaticEvalError && /configure/.test(err.message) && /ViewMode.*Level/.test(err.message),
+    );
+  });
+
+  test("rejects generic models/enums, bad params, trait impls, and preserves acronym variants and refs", async () => {
+    await assert.rejects(
+      () => parseFixture(`#[draki_model]\npub struct GenericState<T> { pub name: String }`),
+      (err: unknown) => err instanceof StaticEvalError && /generic/i.test(err.message),
+    );
+    await assert.rejects(
+      () => parseFixture(`#[draki_enum]\npub enum Format<'a> { A }\n#[draki_model]\npub struct State { pub x: i32 }`),
+      (err: unknown) => err instanceof StaticEvalError && /generic/i.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl Trait for State {
+    pub fn update(&mut self) {}
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /trait impl/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl Other {
+    pub fn update(&mut self) {}
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /does not match/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    pub fn bad(&mut self, (a, b): (i32, i32)) { let _ = (a, b); }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /unsupported parameter/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    pub fn ping(&mut self) {}
+    pub fn ping(&mut self) {}
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /Duplicate method/.test(err.message),
+    );
+
+    const spec = await parseFixtureStrict(`
+#[cfg(test)]
+#[draki_model]
+pub struct Ignored { pub hidden: i32 }
+
+type Name = String;
+type Names = Vec<Name>;
+type Nested = Vec<Vec<String>>;
+
+#[draki_enum]
+pub enum Format { JSON, HTTP, AI, UI, HTMLParser, Editor }
+
+#[draki_model]
+pub struct State {
+    #[draki(set)]
+    #[draki(toggle)]
+    pub ready: bool,
+    pub title: &Vec<String>,
+    pub names: Names,
+    pub nested: Nested,
+    pub label: Name,
+    pub note: &&str,
+    pub maybe: Option<i32>,
+    pub boxed: Box<String>,
+    pub shared: std::sync::Arc<String>,
+    pub alloc_names: alloc::vec::Vec<String>,
+    pub std_label: ::std::string::String,
+    #[cfg(test)]
+    pub secret: i32,
+    #[cfg(all(test, feature = "extra"))]
+    pub extra: i32,
+    pub(in self::submod) hidden: i32,
+    pub visible: i32,
+}
+
+#[draki_actions]
+impl State {
+    pub fn read(&self, r#type: &str) -> &Vec<String> {
+        let _ = r#type;
+        &self.title
+    }
+}
+`);
+    assert.deepEqual(
+      spec.enums[0]?.variants.map((variant) => [variant.name, variant.value]),
+      [
+        ["JSON", "JSON"],
+        ["HTTP", "HTTP"],
+        ["AI", "AI"],
+        ["UI", "UI"],
+        ["HTMLParser", "HTMLParser"],
+        ["Editor", "editor"],
+      ],
+    );
+    const byName = new Map(spec.fields.map((field) => [field.name, field]));
+    assert.equal(byName.has("secret"), false);
+    assert.equal(byName.has("extra"), false);
+    assert.equal(byName.has("hidden"), false);
+    assert.equal(byName.get("title")?.tsType, "readonly string[]");
+    assert.equal(byName.get("names")?.tsType, "readonly string[]");
+    assert.equal(byName.get("nested")?.tsType, "readonly (readonly string[])[]");
+    assert.equal(byName.get("label")?.tsType, "string");
+    assert.equal(byName.get("note")?.tsType, "string");
+    assert.equal(byName.get("maybe")?.tsType, "number");
+    assert.equal(byName.get("boxed")?.tsType, "string");
+    assert.equal(byName.get("shared")?.tsType, "string");
+    assert.equal(byName.get("alloc_names")?.tsType, "readonly string[]");
+    assert.equal(byName.get("std_label")?.tsType, "string");
+    assert.equal(byName.get("visible")?.tsType, "number");
+    assert.equal(spec.methods[0]?.params[0]?.name, "type");
+    assert.equal(spec.methods[0]?.isListReturn, true);
+
+    const collision = await parseFixtureStrict(`
+#[draki_model]
+pub struct State {
+    #[draki(set)]
+    pub foo: i32,
+}
+#[draki_actions]
+impl State {
+    pub fn set_foo(&mut self, value: i32) { self.foo = value; }
+}
+`);
+    assert.throws(
+      () => generateContractTs(collision),
+      (err: unknown) => err instanceof StaticEvalError && /collides/.test(err.message),
+    );
+    const modelEnum = await parseFixtureStrict(`
+#[draki_enum]
+pub enum Model { A }
+#[draki_model]
+pub struct State { pub mode: Model }
+`);
+    assert.throws(
+      () => generateContractTs(modelEnum),
+      (err: unknown) => err instanceof StaticEvalError && /collides with the generated Model interface/.test(err.message),
     );
   });
 });

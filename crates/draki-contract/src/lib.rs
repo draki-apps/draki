@@ -338,29 +338,117 @@ fn draki_attr_group(tokens: &[TokenTree], idx: usize) -> Option<&Group> {
     }
 }
 
-/// Validates and strips `#[draki(...)]` helper attributes recursively from a token stream.
-fn validate_and_strip_draki_attrs(
+struct PendingDraki {
+    tokens: Vec<AttrToken>,
+    span: Span,
+}
+
+fn is_item_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "struct"
+            | "enum"
+            | "impl"
+            | "union"
+            | "trait"
+            | "fn"
+            | "type"
+            | "const"
+            | "static"
+            | "mod"
+            | "use"
+    )
+}
+
+fn validate_pending_group(
     scope: AttrScope,
-    stream: TokenStream,
+    pending: &[PendingDraki],
     errors: &mut Vec<(String, Span)>,
-) -> TokenStream {
-    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut owned_items: Vec<Vec<AttrToken>> = Vec::new();
+    let mut failed = false;
+    for attr in pending {
+        match extract_draki_items(scope, &attr.tokens) {
+            Ok(items) => {
+                for item in items {
+                    owned_items.push(item.to_vec());
+                }
+            }
+            Err(msg) => {
+                errors.push((msg, attr.span));
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        return;
+    }
+    if pending.len() == 1 {
+        if let Err(msg) = validate_draki_bracket_tokens(scope, &pending[0].tokens) {
+            errors.push((msg, pending[0].span));
+        }
+        return;
+    }
+    let refs: Vec<&[AttrToken]> = owned_items.iter().map(Vec::as_slice).collect();
+    let result = match scope {
+        AttrScope::Enum => Err(format!(
+            "#[draki(...)] helper attributes are not supported on {} items",
+            scope.macro_name()
+        )),
+        AttrScope::Model => validate_model_items(&refs),
+        AttrScope::Actions => validate_actions_items(&refs),
+    };
+    if let Err(msg) = result {
+        errors.push((msg, pending[0].span));
+    }
+}
+
+fn process_draki_tokens(
+    scope: AttrScope,
+    tokens: &[TokenTree],
+    errors: &mut Vec<(String, Span)>,
+    reject_header_draki: bool,
+) -> Vec<TokenTree> {
     let mut out: Vec<TokenTree> = Vec::with_capacity(tokens.len());
+    let mut pending: Vec<PendingDraki> = Vec::new();
+    let mut header_phase = reject_header_draki;
     let mut i = 0;
 
     while i < tokens.len() {
-        if let Some(bracket_group) = draki_attr_group(&tokens, i) {
-            let bracket_tokens = collect_attr_tokens(bracket_group.stream());
-            if let Err(msg) = validate_draki_bracket_tokens(scope, &bracket_tokens) {
-                errors.push((msg, bracket_group.span()));
-            }
+        if let Some(bracket_group) = draki_attr_group(tokens, i) {
+            pending.push(PendingDraki {
+                tokens: collect_attr_tokens(bracket_group.stream()),
+                span: bracket_group.span(),
+            });
             i += 2;
             continue;
         }
+
+        let starts_item = matches!(&tokens[i], TokenTree::Ident(id) if is_item_keyword(&id.to_string()));
+        if header_phase && starts_item {
+            for attr in pending.drain(..) {
+                errors.push((
+                    format!(
+                        "misplaced #[draki(...)] on the {} header; place helper attributes on fields or methods instead",
+                        scope.macro_name()
+                    ),
+                    attr.span,
+                ));
+            }
+            header_phase = false;
+        } else if !header_phase && !pending.is_empty() {
+            validate_pending_group(scope, &pending, errors);
+            pending.clear();
+        }
+
         match &tokens[i] {
             TokenTree::Group(group) => {
-                let inner = validate_and_strip_draki_attrs(scope, group.stream(), errors);
-                let mut rebuilt = Group::new(group.delimiter(), inner);
+                let inner_tokens: Vec<TokenTree> = group.stream().into_iter().collect();
+                let inner = process_draki_tokens(scope, &inner_tokens, errors, false);
+                let mut rebuilt = Group::new(group.delimiter(), inner.into_iter().collect());
                 rebuilt.set_span(group.span());
                 out.push(TokenTree::Group(rebuilt));
             }
@@ -369,7 +457,33 @@ fn validate_and_strip_draki_attrs(
         i += 1;
     }
 
-    out.into_iter().collect()
+    if header_phase {
+        for attr in pending {
+            errors.push((
+                format!(
+                    "misplaced #[draki(...)] on the {} header; place helper attributes on fields or methods instead",
+                    scope.macro_name()
+                ),
+                attr.span,
+            ));
+        }
+    } else if !pending.is_empty() {
+        validate_pending_group(scope, &pending, errors);
+    }
+
+    out
+}
+
+/// Validates and strips `#[draki(...)]` helper attributes recursively from a token stream.
+fn validate_and_strip_draki_attrs(
+    scope: AttrScope,
+    stream: TokenStream,
+    errors: &mut Vec<(String, Span)>,
+) -> TokenStream {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    process_draki_tokens(scope, &tokens, errors, true)
+        .into_iter()
+        .collect()
 }
 
 fn expand_marker_macro(scope: AttrScope, attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -723,5 +837,32 @@ mod tests {
         assert!(!is_valid_rust_ident("2fast"));
         assert!(!is_valid_rust_ident("with-dash"));
         assert!(!is_valid_rust_ident("with space"));
+    }
+
+    #[test]
+    fn duplicate_helpers_across_separate_attribute_groups_are_rejected() {
+        let group_a = draki_parens(vec![ident("set")]);
+        let group_b = draki_parens(vec![ident("set")]);
+        let set_a = extract_draki_items(AttrScope::Model, &group_a).unwrap();
+        let set_b = extract_draki_items(AttrScope::Model, &group_b).unwrap();
+        let mut combined = set_a;
+        combined.extend(set_b);
+        let err = validate_model_items(&combined).expect_err("duplicate set across attributes");
+        assert_eq!(
+            err,
+            "duplicate `set` in #[draki(...)] attribute on #[draki_model]"
+        );
+
+        let then_group_a = draki_parens(vec![ident("then"), punct('='), lit("\"on_saved\"")]);
+        let then_group_b = draki_parens(vec![ident("then"), punct('='), lit("\"on_other\"")]);
+        let then_a = extract_draki_items(AttrScope::Actions, &then_group_a).unwrap();
+        let then_b = extract_draki_items(AttrScope::Actions, &then_group_b).unwrap();
+        let mut thens = then_a;
+        thens.extend(then_b);
+        let then_err = validate_actions_items(&thens).expect_err("duplicate then across attributes");
+        assert_eq!(
+            then_err,
+            "duplicate `then` in #[draki(...)] attribute on #[draki_actions]"
+        );
     }
 }

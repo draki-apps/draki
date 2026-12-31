@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { toPascalCase } from "../router/url.ts";
 import {
   StaticEvalError,
   type ContractEnum,
@@ -11,7 +12,7 @@ import {
 
 const RUST_NUMS = new Set("usize isize i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64".split(" "));
 const SIMPLE_CHAR_ESCAPES = new Set(["n", "r", "t", "\\", "0", "'", '"']);
-const EXTERNAL_PUB_VIS_SRC = String.raw`pub(?:\s*\(\s*(?:crate|super|in\s+(?!self\s*\))[^)]+)\s*\))?`;
+const EXTERNAL_PUB_VIS_SRC = String.raw`pub(?:\s*\(\s*(?:crate|super|in\s+(?!self\b)[^)]+)\s*\))?`;
 const EXTERN_MOD_SRC = String.raw`(?:extern\s+(?:"[^"]*"\s+)?)?`;
 const STRUCT_FIELD_RE = new RegExp(
   String.raw`^${EXTERNAL_PUB_VIS_SRC}\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]+)$`,
@@ -258,8 +259,23 @@ function parseLeadingAttrs(src: string, start: number): { attrs: string[]; next:
   return { attrs, next: i };
 }
 
+function cfgDependsOnTest(pred: string): boolean {
+  const trimmed = pred.trim();
+  if (trimmed === "test") return true;
+  const wrapped = /^(all|any)\s*\(([\s\S]*)\)$/.exec(trimmed);
+  if (!wrapped) return false;
+  const parts = splitTopLevel(wrapped[2]!).map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0) return false;
+  return wrapped[1] === "all"
+    ? parts.some((part) => cfgDependsOnTest(part))
+    : parts.every((part) => cfgDependsOnTest(part));
+}
+
 const hasCfgTestAttr = (attrs: readonly string[]) =>
-  attrs.some((a) => /^cfg\s*\(\s*test\s*\)$/.test(a));
+  attrs.some((attr) => {
+    const match = /^cfg\s*\(([\s\S]*)\)$/.exec(attr.trim());
+    return match ? cfgDependsOnTest(match[1]!) : false;
+  });
 
 function findMarkerAttr(attrs: readonly string[], marker: string, rsPath: string): boolean {
   const re = new RegExp(`^(?:[A-Za-z_][A-Za-z0-9_]*::)*${marker}(?![A-Za-z0-9_])([\\s\\S]*)$`);
@@ -422,6 +438,11 @@ function parseActionMethodDrakiAttrs(
 const pascalToKebab = (name: string) =>
   name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2").toLowerCase();
 
+function enumVariantValue(name: string): string {
+  const kebab = pascalToKebab(name);
+  return toPascalCase(kebab) === name ? kebab : name;
+}
+
 function normType(raw: string): string {
   const blocks: string[] = [];
   let masked = "";
@@ -495,6 +516,42 @@ function expandType(
   );
 }
 
+function stripLeadingRefs(raw: string): string {
+  let cur = raw.trim().replace(/^::/, "");
+  while (true) {
+    const next = cur.replace(/^&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?(?:mut\s+)?/, "").trim();
+    if (next === cur) return cur;
+    cur = next.replace(/^::/, "");
+  }
+}
+
+function unwrapKnownWrappers(raw: string): string {
+  let cur = stripLeadingRefs(raw);
+  for (let depth = 0; depth < 8; depth++) {
+    const boxed = /^(?:(?:std|alloc|core)::(?:boxed::Box|sync::Arc|rc::Rc)|Box|Arc|Rc)<([\s\S]+)>$/.exec(cur);
+    const option = /^(?:(?:std|core)::option::)?Option<([\s\S]+)>$/.exec(cur);
+    const inner = boxed?.[1] ?? option?.[1];
+    if (!inner) return cur;
+    cur = stripLeadingRefs(inner);
+  }
+  return cur;
+}
+
+function matchVecInner(raw: string): string | null {
+  const cur = stripLeadingRefs(raw);
+  const vec = /^(?:(?:std|alloc)::vec::)?Vec<([\s\S]+)>$/.exec(cur);
+  if (vec) return vec[1]!;
+  const slice = /^\[([\s\S]+)\]$/.exec(cur);
+  return slice ? slice[1]! : null;
+}
+
+const STRING_RUST_TYPES = new Set([
+  "str",
+  "String",
+  "std::string::String",
+  "alloc::string::String",
+]);
+
 function rustTypeToTs(
   rustType: string,
   enums: ReadonlySet<string>,
@@ -502,26 +559,47 @@ function rustTypeToTs(
 ): { tsType: string; enumName?: string } {
   const norm = normType(rustType);
   if (!norm || norm === "()") return { tsType: "void" };
-  const deref = norm.replace(/^&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?(?:mut\s+)?/, "").trim();
+  const deref = unwrapKnownWrappers(norm);
   if (enums.has(norm)) return { tsType: norm, enumName: norm };
   if (enums.has(deref)) return { tsType: deref, enumName: deref };
   if (deref === "bool") return { tsType: "boolean" };
-  if (deref === "str" || deref === "String" || deref === "std::string::String" || /^(?:std::borrow::)?Cow<[^,]+,\s*str>$/.test(deref)) {
+  if (STRING_RUST_TYPES.has(deref) || /^(?:std::borrow::)?Cow<[^,]+,\s*str>$/.test(deref)) {
     return { tsType: "string" };
   }
   if (RUST_NUMS.has(deref)) return { tsType: "number" };
   if (structs.has(norm)) return { tsType: norm };
   if (structs.has(deref)) return { tsType: deref };
-  const vecM = norm.match(/^(?:std::vec::)?Vec<([\s\S]+)>$/) ?? norm.match(/^&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?\[([\s\S]+)\]$/);
-  if (vecM) {
-    const inner = rustTypeToTs(vecM[1]!, enums, structs);
-    if (inner.tsType === "string" || inner.tsType === "number" || inner.tsType === "boolean") {
-      return { tsType: `readonly ${inner.tsType}[]` };
+  const vecInner = matchVecInner(deref);
+  if (vecInner) {
+    const inner = rustTypeToTs(vecInner, enums, structs);
+    if (inner.tsType !== "unknown") {
+      const innerTs = /[\s|]/.test(inner.tsType) ? `(${inner.tsType})` : inner.tsType;
+      return { tsType: `readonly ${innerTs}[]` };
     }
-    if (inner.enumName) return { tsType: `readonly ${inner.enumName}[]` };
-    if (structs.has(inner.tsType)) return { tsType: `readonly ${inner.tsType}[]` };
   }
   return { tsType: "unknown" };
+}
+
+function applyTypeAliases(
+  rustType: string,
+  aliases: ReadonlyMap<string, string>,
+  localTypes: ReadonlySet<string>,
+): string {
+  let cur = rustType;
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    const next = cur.replace(
+      /(?<![A-Za-z0-9_:])([A-Za-z_][A-Za-z0-9_]*)/g,
+      (full, name: string) => {
+        if (localTypes.has(name) || !aliases.has(name)) return full;
+        changed = true;
+        return aliases.get(name)!;
+      },
+    );
+    if (!changed) return cur;
+    cur = next;
+  }
+  return cur;
 }
 
 interface RawField { name: string; rustType: string; autoSet: boolean; autoToggle: boolean; }
@@ -531,7 +609,8 @@ interface RawMethod { name: string; receiver: "ref" | "mut"; params: Array<{ nam
 function parsePlainStructFields(body: string): Array<{ name: string; rustType: string }> {
   const fields: Array<{ name: string; rustType: string }> = [];
   for (const part of splitTopLevel(body)) {
-    const { next } = parseLeadingAttrs(part, 0);
+    const { attrs, next } = parseLeadingAttrs(part, 0);
+    if (hasCfgTestAttr(attrs)) continue;
     const rest = part.slice(next).trim();
     if (!rest) continue;
     const pm = rest.match(STRUCT_FIELD_RE);
@@ -545,6 +624,7 @@ function parseStructFields(body: string, rsPath: string): RawField[] {
   const fields: RawField[] = [];
   for (const part of splitTopLevel(body)) {
     const { attrs, next } = parseLeadingAttrs(part, 0);
+    if (hasCfgTestAttr(attrs)) continue;
     const { autoSet, autoToggle } = parseModelFieldDrakiAttrs(attrs, rsPath);
     const rest = part.slice(next).trim();
     if (!rest) continue;
@@ -566,6 +646,7 @@ function parseEnumVariants(enumName: string, body: string, rsPath: string): Cont
   const variants: ContractEnum["variants"] = [];
   for (const part of splitTopLevel(body, "turbofish")) {
     const { attrs, next } = parseLeadingAttrs(part, 0);
+    if (hasCfgTestAttr(attrs)) continue;
     assertNoDrakiHelperAttrs("#[draki_enum]", attrs, rsPath);
     const rest = part.slice(next).trim();
     if (!rest) continue;
@@ -592,9 +673,15 @@ function parseEnumVariants(enumName: string, body: string, rsPath: string): Cont
         );
       }
     }
-    variants.push({ name: vName, value: pascalToKebab(vName) });
+    variants.push({ name: vName, value: enumVariantValue(vName) });
   }
   return variants;
+}
+
+function hasGenericParams(src: string, start: number): boolean {
+  let pos = start;
+  while (pos < src.length && /\s/.test(src[pos]!)) pos++;
+  return src[pos] === "<";
 }
 
 function skipOptionalGenerics(src: string, start: number): number {
@@ -702,10 +789,25 @@ function parseImplMethods(body: string, rsPath: string): RawMethod[] {
         `Method "${methodName}" in ${rsPath} uses \`async fn\` inside #[draki_actions], which is unsupported because async methods borrow \`self\`. Return \`impl Future<Output = T> + Send + 'static\` from a sync \`pub fn\` with \`#[draki(then = "on_done")]\` (or return \`iced::Task<()>\`) instead.`,
       );
     }
-    const params = rawParams.slice(1).flatMap((rp) => {
-      const pm = rp.slice(parseLeadingAttrs(rp, 0).next).trim().match(/^(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]+)$/);
-      return pm ? [{ name: pm[1]!, rustType: normType(pm[2]!) }] : [];
-    });
+    const params: Array<{ name: string; rustType: string }> = [];
+    for (const rp of rawParams.slice(1)) {
+      const cleanedParam = rp.slice(parseLeadingAttrs(rp, 0).next).trim();
+      if (!cleanedParam) continue;
+      if (cleanedParam.startsWith("(") || cleanedParam.startsWith("ref ") || /^ref\s+/.test(cleanedParam)) {
+        throw new StaticEvalError(
+          `Method "${methodName}" in ${rsPath} has unsupported parameter \`${cleanedParam}\`. Use a plain \`name: Type\` parameter.`,
+        );
+      }
+      const pm = /^(?:mut\s+)?((?:r#)?[A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]+)$/.exec(cleanedParam);
+      if (!pm) {
+        throw new StaticEvalError(
+          `Method "${methodName}" in ${rsPath} has unsupported parameter \`${cleanedParam}\`. Use a plain \`name: Type\` parameter (raw identifiers like \`r#type\` are supported).`,
+        );
+      }
+      const rawName = pm[1]!;
+      const name = rawName.startsWith("r#") ? rawName.slice(2) : rawName;
+      params.push({ name, rustType: normType(pm[2]!) });
+    }
     const whereIdx = findTopLevelKeyword(header, "where");
     const retSection = (whereIdx === -1 ? header : header.slice(0, whereIdx)).trim();
     const retClean = retSection.match(/^->\s*([\s\S]+)$/)?.[1]!.trim();
@@ -729,6 +831,10 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
   let rawFields: RawField[] = [];
   const rawMethods: RawMethod[] = [];
   const inherentImpls: Array<{ targetName: string; body: string }> = [];
+  const typeAliases = new Map<string, string>();
+  const actionsImplTargets: string[] = [];
+  const seenEnumNames = new Set<string>();
+  const seenPlainStructs = new Set<string>();
 
   for (let i = 0; i < cleaned.length; ) {
     const { attrs, next } = parseLeadingAttrs(cleaned, i);
@@ -788,6 +894,15 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
     }
     if (em && hasEnumAttr) {
       assertNoDrakiHelperAttrs("#[draki_enum]", attrs, rsPath);
+      if (hasGenericParams(cleaned, i + em[0].length)) {
+        throw new StaticEvalError(
+          `#[draki_enum] "${em[1]!}" in ${rsPath} is generic. Generic enums are not supported.`,
+        );
+      }
+      if (seenEnumNames.has(em[1]!)) {
+        throw new StaticEvalError(`Duplicate #[draki_enum] "${em[1]!}" in ${rsPath}.`);
+      }
+      seenEnumNames.add(em[1]!);
       const afterGenerics = skipOptionalGenerics(cleaned, i + em[0].length);
       const b = afterGenerics === -1 ? -1 : findHeaderBodyDelim(cleaned, afterGenerics, "{;");
       if (b === -1 || cleaned[b] !== "{") {
@@ -799,6 +914,16 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
       i = e + 1;
     } else if (sm && hasModelAttr) {
       assertNoDrakiHelperAttrs("#[draki_model] struct", attrs, rsPath);
+      if (structName) {
+        throw new StaticEvalError(
+          `Duplicate #[draki_model] struct "${sm[1]!}" in ${rsPath} (already parsed "${structName}").`,
+        );
+      }
+      if (hasGenericParams(cleaned, i + sm[0].length)) {
+        throw new StaticEvalError(
+          `#[draki_model] struct "${sm[1]!}" in ${rsPath} is generic. Generic models are not supported.`,
+        );
+      }
       const afterGenerics = skipOptionalGenerics(cleaned, i + sm[0].length);
       if (afterGenerics === -1) {
         throw new StaticEvalError(`#[draki_model] struct "${sm[1]!}" in ${rsPath} has unclosed generic parameters.`);
@@ -823,6 +948,13 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
       rawFields = parseStructFields(cleaned.slice(b + 1, e), rsPath);
       i = e + 1;
     } else if (sm && !hasModelAttr) {
+      if (hasGenericParams(cleaned, i + sm[0].length)) {
+        i = skipItemBody(cleaned, i);
+        continue;
+      }
+      if (seenPlainStructs.has(sm[1]!)) {
+        throw new StaticEvalError(`Duplicate struct "${sm[1]!}" in ${rsPath}.`);
+      }
       const afterGenerics = skipOptionalGenerics(cleaned, i + sm[0].length);
       if (
         afterGenerics !== -1 &&
@@ -833,6 +965,7 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
         if (b !== -1 && cleaned[b] === "{") {
           const e = matchDelim(cleaned, b, "{", "}");
           if (e !== -1) {
+            seenPlainStructs.add(sm[1]!);
             rawStructs.push({
               name: sm[1]!,
               rawFields: parsePlainStructFields(cleaned.slice(b + 1, e)),
@@ -854,19 +987,61 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
       if (targetName) inherentImpls.push({ targetName, body: implBody });
       if (hasActionsAttr) {
         assertNoDrakiHelperAttrs("#[draki_actions] impl", attrs, rsPath);
+        if (!targetName) {
+          throw new StaticEvalError(
+            `#[draki_actions] in ${rsPath} must be an inherent impl (impl Struct), not a trait impl (impl Trait for Struct).`,
+          );
+        }
+        actionsImplTargets.push(targetName);
         rawMethods.push(...parseImplMethods(implBody, rsPath));
       }
       i = e + 1;
-    } else i = skipItemBody(cleaned, i);
+    } else {
+      const alias = rest.match(/^(?:pub(?:\s*\([^)]*\))?\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)/);
+      if (alias && !hasModelAttr && !hasEnumAttr && !hasActionsAttr) {
+        const nameEnd = i + alias[0].length;
+        if (!hasGenericParams(cleaned, nameEnd)) {
+          const semi = findTopLevel(cleaned, nameEnd, ";");
+          if (semi !== -1) {
+            let rhs = cleaned.slice(nameEnd, semi).trim().replace(/^=\s*/, "");
+            const whereIdx = findTopLevelKeyword(rhs, "where");
+            if (whereIdx !== -1) rhs = rhs.slice(0, whereIdx).trim();
+            if (rhs.length > 0) {
+              if (typeAliases.has(alias[1]!)) {
+                throw new StaticEvalError(`Duplicate type alias "${alias[1]!}" in ${rsPath}.`);
+              }
+              typeAliases.set(alias[1]!, normType(rhs));
+            }
+            i = semi + 1;
+            continue;
+          }
+        }
+      }
+      i = skipItemBody(cleaned, i);
+    }
   }
 
   if (!sawDrakiModel) return null;
   if (!structName) throw new StaticEvalError(`Found #[draki_model] in ${rsPath}, but no paired \`pub struct\` declaration.`);
+  for (const target of actionsImplTargets) {
+    if (target !== structName) {
+      throw new StaticEvalError(
+        `#[draki_actions] impl ${target} in ${rsPath} does not match #[draki_model] struct ${structName}.`,
+      );
+    }
+  }
+  const seenMethods = new Set<string>();
+  for (const method of rawMethods) {
+    if (seenMethods.has(method.name)) {
+      throw new StaticEvalError(`Duplicate method "${method.name}" in #[draki_actions] impl ${structName} in ${rsPath}.`);
+    }
+    seenMethods.add(method.name);
+  }
   const enumNames = new Set(enums.map((e) => e.name));
   const structNames = new Set(rawStructs.map((s) => s.name));
   const localTypes = new Set([...enumNames, ...structNames]);
   const resolveType = (raw: string) => {
-    const rustType = expandType(raw, useMap, localTypes);
+    const rustType = applyTypeAliases(expandType(raw, useMap, localTypes), typeAliases, localTypes);
     return { rustType, ...rustTypeToTs(rustType, enumNames, structNames) };
   };
   const structs: ContractStruct[] = rawStructs.map((s) => ({
@@ -893,13 +1068,13 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
         throw new StaticEvalError(`Method "${m.name}" in ${rsPath} uses #[draki(then = "${m.thenMethod}")] but takes &self (expected &mut self).`);
       }
       const { rustType: returnRustType, tsType: returnTsType } = resolveType(m.returnRustType ?? "()");
-      const isListReturn = /^(?:(?:std::vec::)?Vec<|&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?\[)/.test(returnRustType);
+      const isListReturn = matchVecInner(returnRustType) !== null;
       return { name: m.name, kind: "getter", params, returnRustType, returnTsType, ...(isListReturn ? { isListReturn: true } : {}) };
     }
     if (m.onMount && params.length > 0) {
       throw new StaticEvalError(`Method "${m.name}" in ${rsPath} uses #[draki(on_mount)] and must take no parameters beyond &mut self.`);
     }
-    const retRust = m.returnRustType ? expandType(m.returnRustType, useMap, localTypes) : undefined;
+    const retRust = m.returnRustType ? applyTypeAliases(expandType(m.returnRustType, useMap, localTypes), typeAliases, localTypes) : undefined;
     if (m.thenMethod) {
       return {
         name: m.name,

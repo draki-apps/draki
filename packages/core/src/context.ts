@@ -16,6 +16,7 @@ import {
 } from "./proxy.ts";
 import {
   buildShortcutDecls,
+  assertNoLoopScopedIrExpr,
   type ShortcutAction,
   type ShortcutOptions,
 } from "./shortcut.ts";
@@ -206,6 +207,81 @@ export function getActiveLoopKeyExpr(): IrExpr | undefined {
   return contextStack[contextStack.length - 1]?.activeLoopKeyExpr;
 }
 
+const LOOP_SCOPE_SEPARATOR = "\u001f";
+
+const STRING_KEY_OPS = new Set([
+  "str_concat",
+  "str_fmt",
+  "num_fmt",
+  "str_to_lower",
+  "str_to_upper",
+  "str_trim",
+  "select_str",
+  "unwrap_or_str",
+]);
+
+function stringKeyPart(indexVar: string, keyExpr: IrExpr | undefined): IrExpr {
+  const value: IrExpr = keyExpr ?? { kind: "loop_index", var_name: indexVar };
+  if (value.kind === "literal_string") return value;
+  if (value.kind === "op_call" && STRING_KEY_OPS.has(value.op)) return value;
+  return {
+    kind: "op_call",
+    op: "str_fmt",
+    args: [
+      { kind: "literal_string", value: "" },
+      value,
+      { kind: "literal_string", value: "" },
+    ],
+  };
+}
+
+function concatKeys(left: IrExpr, right: IrExpr): IrExpr {
+  return {
+    kind: "op_call",
+    op: "str_concat",
+    args: [
+      {
+        kind: "op_call",
+        op: "str_concat",
+        args: [left, { kind: "literal_string", value: LOOP_SCOPE_SEPARATOR }],
+      },
+      right,
+    ],
+  };
+}
+
+/**
+ * Single-level `<For>` keeps today's `index_var` or `key_expr`.
+ * Nested loops compose every active index/key so outer iterations cannot collide.
+ */
+export function resolveActiveLoopScope(ctx: EvalAmbientContext): {
+  loopIndexVar?: string;
+  loopKeyExpr?: IrExpr;
+} {
+  const depth = ctx.loopIndexVarStack.length;
+  if (depth === 0) return {};
+  const hasKey = ctx.loopKeyExprStack.slice(0, depth).some((key) => key !== undefined);
+  // Index-only loops, including nested ones, stay on the innermost index so
+  // existing HashMap<usize, _> codegen keeps working. A key anywhere in the
+  // stack makes outer iterations distinguishable, so compose every frame.
+  if (!hasKey) {
+    const indexVar = ctx.loopIndexVarStack[depth - 1];
+    return indexVar ? { loopIndexVar: indexVar } : {};
+  }
+  if (depth === 1) {
+    const keyExpr = ctx.loopKeyExprStack[0];
+    return keyExpr ? { loopKeyExpr: keyExpr } : {};
+  }
+  let acc: IrExpr | undefined;
+  for (let i = 0; i < depth; i++) {
+    const indexVar = ctx.loopIndexVarStack[i];
+    if (!indexVar) continue;
+    const part = stringKeyPart(indexVar, ctx.loopKeyExprStack[i]);
+    acc = acc ? concatKeys(acc, part) : part;
+  }
+  return acc ? { loopKeyExpr: acc } : {};
+}
+
 export function withLoopIndexVar<T>(
   indexVar: string,
   fn: () => T,
@@ -314,12 +390,13 @@ export function useUiState(
     ctx.componentScopeStack.length > 0
       ? ctx.componentScopeStack[ctx.componentScopeStack.length - 1]
       : undefined;
+  const loopScope = resolveActiveLoopScope(ctx);
   return ctx.localStates.addUiState(initial, nameOrOptions, {
     ...(scope ? { scope } : {}),
-    ...(ctx.activeLoopKeyExpr
-      ? { loopKeyExpr: ctx.activeLoopKeyExpr }
-      : ctx.activeLoopIndexVar
-        ? { loopIndexVar: ctx.activeLoopIndexVar }
+    ...(loopScope.loopKeyExpr
+      ? { loopKeyExpr: loopScope.loopKeyExpr }
+      : loopScope.loopIndexVar
+        ? { loopIndexVar: loopScope.loopIndexVar }
         : {}),
   });
 }
@@ -422,6 +499,7 @@ export function useWindowTitle(
         ...(binding.source ? { source: binding.source } : {}),
       });
     } else if (binding?.kind === "expr") {
+      assertNoLoopScopedIrExpr(binding.expr, "useWindowTitle()");
       lowered.push({ kind: "expr", expr: binding.expr });
     } else if (binding?.kind === "param") {
       lowered.push({ kind: "param", name: binding.name });

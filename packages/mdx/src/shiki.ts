@@ -145,6 +145,10 @@ export async function prepareShiki(
   }
 }
 
+export function resetShikiDefaults(): void {
+  getState().defaultThemes = { ...DEFAULT_SHIKI_THEMES };
+}
+
 export function getActiveShikiThemes(): { light: BundledTheme; dark: BundledTheme } {
   return { ...getState().defaultThemes };
 }

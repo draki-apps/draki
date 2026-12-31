@@ -25,6 +25,7 @@ import {
   withStylePlugin,
   type DrakiChild,
 } from "@draki/core";
+import { parseCompiledTailwindCss } from "../src/ast.ts";
 import { createStylePlugin, registerTailwindStylePlugin } from "../src/index.ts";
 
 const panelStyle = cva("p-4 rounded-md border", {
@@ -836,5 +837,37 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
       () => validateAndLowerNode(<Container class="w-[-10%]" />),
       (err) => err instanceof StaticEvalError && /Invalid CSS width "-10%"/.test(err.message),
     );
+  });
+
+  test("strips !important, ignores commented tailwind imports, and walks nested media rules", async () => {
+    const parsed = parseCompiledTailwindCss(`
+      .bg-hot {
+        background-color: #ef4444 !important;
+        @media (min-width: 1px) {
+          color: #111 !important;
+        }
+        & .child {
+          outline-color: #222 !important;
+        }
+      }
+    `);
+    const decls = parsed.rulesByToken.get("bg-hot")?.[0]?.rule.declarations ?? [];
+    assert.deepEqual(
+      decls.map((decl) => [decl.property, decl.value]),
+      [
+        ["background-color", "#ef4444"],
+        ["color", "#111"],
+        ["outline-color", "#222"],
+      ],
+    );
+
+    const plugin = await createStylePlugin({
+      projectDir: process.cwd(),
+      cssSource: `/* @import "tailwindcss"; */\n/* @custom-variant dark (&:where(.dark, .dark *)); */\n`,
+    });
+    const resolved = plugin.resolveTokens(["p-4"]);
+    assert.ok(resolved.rules.some((rule) => rule.declarations.some((decl) => decl.property === "padding")));
+    const ir = withStylePlugin(plugin, () => validateAndLowerNode(<Container class="p-4" />));
+    assert.equal(ir.props.padding?.kind, "padding");
   });
 });

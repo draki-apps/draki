@@ -250,12 +250,19 @@ export function lowerEffectArg(arg: unknown, label: string): EffectArgExpr {
   }
   if (typeof arg === "boolean") return { kind: "boolean", value: arg };
   const binding = extractBinding(arg);
-  if (binding?.kind === "state" && binding.path.length === 1) {
+  const stateBinding =
+    binding?.kind === "state"
+      ? binding
+      : binding?.kind === "expr" && binding.expr.kind === "state"
+        ? binding.expr
+        : null;
+  if (stateBinding && stateBinding.path.length === 1) {
     return {
       kind: "state",
-      field: binding.path[0]!,
-      ...(binding.index_var ? { index_var: binding.index_var } : {}),
-      ...(binding.key_expr ? { key_expr: binding.key_expr } : {}),
+      field: stateBinding.path[0]!,
+      ...(stateBinding.source === "data" ? { source: "data" as const } : {}),
+      ...(stateBinding.index_var ? { index_var: stateBinding.index_var } : {}),
+      ...(stateBinding.key_expr ? { key_expr: stateBinding.key_expr } : {}),
     };
   }
   if (binding?.kind === "param") {
@@ -269,6 +276,61 @@ export function lowerEffectArg(arg: unknown, label: string): EffectArgExpr {
   );
 }
 
+const RUST_KEYWORDS = new Set([
+  "abstract",
+  "become",
+  "box",
+  "do",
+  "final",
+  "macro",
+  "override",
+  "priv",
+  "try",
+  "typeof",
+  "unsized",
+  "virtual",
+  "yield",
+  "as",
+  "async",
+  "await",
+  "break",
+  "const",
+  "continue",
+  "crate",
+  "dyn",
+  "else",
+  "enum",
+  "extern",
+  "false",
+  "fn",
+  "for",
+  "gen",
+  "if",
+  "impl",
+  "in",
+  "let",
+  "loop",
+  "match",
+  "mod",
+  "move",
+  "mut",
+  "pub",
+  "ref",
+  "return",
+  "self",
+  "static",
+  "struct",
+  "super",
+  "trait",
+  "true",
+  "type",
+  "unsafe",
+  "use",
+  "where",
+  "while",
+  "_",
+]);
+
 export function toSnakeFieldName(name: string): string {
   const snake = name
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
@@ -277,6 +339,11 @@ export function toSnakeFieldName(name: string): string {
     .toLowerCase();
   if (!snake || !/^[a-z_][a-z0-9_]*$/.test(snake)) {
     throw new StaticEvalError(`Invalid useUiState field name "${name}".`);
+  }
+  if (RUST_KEYWORDS.has(snake)) {
+    throw new StaticEvalError(
+      `Invalid useUiState field name "${name}": "${snake}" is a reserved Rust keyword.`,
+    );
   }
   return snake;
 }

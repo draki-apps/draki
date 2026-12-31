@@ -110,7 +110,6 @@ export async function evaluatePageFile(
         };
         const componentName =
           componentFn.displayName || componentFn.name || (kind === "layout" ? "Layout" : "Page");
-        resetLambdaVarCounter();
         const rawTree = withComponentFrame(componentName, () => componentFn(props));
         const lowered = validateAndLowerNode(rawTree, {
           allowSlot: kind === "layout",

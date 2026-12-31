@@ -44,6 +44,60 @@ interface MdastNode {
   children?: MdastNode[];
 }
 
+function unescapeTomlString(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1]!;
+      if (next === "n") out += "\n";
+      else if (next === "t") out += "\t";
+      else if (next === "r") out += "\r";
+      else out += next;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function splitTomlTopLevel(raw: string, separator: string): string[] {
+  const parts: string[] = [];
+  let quote: string | null = null;
+  let escape = false;
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\" && quote) {
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === separator) {
+      parts.push(raw.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(raw.slice(start));
+  return parts;
+}
+
+function stripTomlInlineComment(line: string): string {
+  return splitTomlTopLevel(line, "#")[0] ?? "";
+}
+
 function parseSimpleTomlValue(raw: string): unknown {
   const trimmed = raw.trim();
   if (trimmed === "true") return true;
@@ -51,15 +105,18 @@ function parseSimpleTomlValue(raw: string): unknown {
   if (/^-?\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
   if (/^-?\d+\.\d+$/.test(trimmed)) return Number.parseFloat(trimmed);
   if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
   ) {
-    return trimmed.slice(1, -1);
+    return unescapeTomlString(trimmed.slice(1, -1));
   }
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
     const inner = trimmed.slice(1, -1).trim();
     if (!inner) return [];
-    return inner.split(",").map((part) => parseSimpleTomlValue(part));
+    return splitTomlTopLevel(inner, ",")
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0)
+      .map((part) => parseSimpleTomlValue(part));
   }
   return trimmed;
 }
@@ -67,12 +124,13 @@ function parseSimpleTomlValue(raw: string): unknown {
 function parseSimpleTomlFrontmatter(raw: string): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
+    const trimmed = stripTomlInlineComment(line).trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
-    const eqIdx = trimmed.indexOf("=");
-    if (eqIdx <= 0) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    const val = trimmed.slice(eqIdx + 1).trim();
+    const eqParts = splitTomlTopLevel(trimmed, "=");
+    if (eqParts.length < 2) continue;
+    const key = eqParts[0]!.trim();
+    const val = eqParts.slice(1).join("=").trim();
+    if (!key) continue;
     out[key] = parseSimpleTomlValue(val);
   }
   return out;
@@ -155,6 +213,7 @@ export async function compileMdxSource(
   if (collector.frontmatter !== undefined) {
     code = `export const frontmatter = ${JSON.stringify(collector.frontmatter)};\n${code}`;
   }
+  code += "\nif (typeof _createMdxContent === \"function\") { _createMdxContent[Symbol.for(\"draki.mdx.eager\")] = true; }\n";
 
   return {
     code,

@@ -17,6 +17,8 @@ import {
 
 export const DRAKI_EXPR_KIND_SYMBOL = Symbol.for("draki.expr-kind");
 export const DRAKI_LIST_ELEM_KIND_SYMBOL = Symbol.for("draki.list-elem-kind");
+export const DRAKI_STRUCT_SCHEMA_SYMBOL = Symbol.for("draki.struct-schema");
+const DRAKI_OPTION_ELEM_KIND_SYMBOL = Symbol.for("draki.option-elem-kind");
 
 export type StructFieldKind =
   | "str"
@@ -137,14 +139,26 @@ export interface ListExpr<T = string> {
   ): RawHNode;
 }
 
+type OptionFallback<T> = [T] extends [number]
+  ? NumInput
+  : [T] extends [boolean]
+    ? BoolInput
+    : StrInput;
+
+type OptionUnwrap<T> = [T] extends [number]
+  ? NumExpr
+  : [T] extends [boolean]
+    ? BoolExpr
+    : StrExpr;
+
 export interface OptionExpr<T = string> {
   readonly [DRAKI_BINDING_SYMBOL]: DrakiBinding;
   readonly [DRAKI_EXPR_KIND_SYMBOL]: "option";
   readonly __optionBrand?: T;
   isSome(): BoolExpr;
   isNone(): BoolExpr;
-  unwrapOr(fallback: StrInput): StrExpr;
-  eq(other: StrInput): BoolExpr;
+  unwrapOr(fallback: OptionFallback<T>): OptionUnwrap<T>;
+  eq(other: [T] extends [number] ? NumInput : [T] extends [boolean] ? BoolInput : StrInput): BoolExpr;
 }
 
 const SHOW_SPEC: PrimitiveSpec = { tag: "Show", allowedProps: new Set(["when", "fallback"]) };
@@ -352,10 +366,12 @@ export function makeStructExpr<T extends object = Record<string, unknown>>(
   fieldNames?: Readonly<Record<string, string>>,
 ): T {
   const binding = normalizeBinding(source);
+  const schemaKeys = new Set(Object.keys(schema));
   return new Proxy(Object.create(null), {
     get(_target, prop) {
       if (prop === DRAKI_BINDING_SYMBOL) return binding;
       if (prop === DRAKI_EXPR_KIND_SYMBOL) return "struct";
+      if (prop === DRAKI_STRUCT_SCHEMA_SYMBOL) return { schema, fieldNames };
       if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
         return () => {
           throw new StaticEvalError(
@@ -363,14 +379,30 @@ export function makeStructExpr<T extends object = Record<string, unknown>>(
           );
         };
       }
+      if (prop === Symbol.iterator) {
+        throw new StaticEvalError(
+          `Cannot iterate symbolic struct during compile-time evaluation. Access a concrete field instead.`,
+        );
+      }
       if (prop === "then" || typeof prop === "symbol") return undefined;
-      const resolvedField = fieldNames?.[prop] ?? prop;
+      const name = String(prop);
+      if (schemaKeys.size > 0 && !schemaKeys.has(name) && !(fieldNames && name in fieldNames)) {
+        throw new StaticEvalError(
+          `Unknown struct field ".${name}". Expected one of: ${[...schemaKeys].join(", ")}.`,
+        );
+      }
+      const resolvedField = fieldNames?.[name] ?? name;
       const childSrc = extendStructSourcePath(source, resolvedField);
-      return wrapStructField(childSrc, schema[prop]);
+      return wrapStructField(childSrc, schema[name]);
     },
     set(_target, prop) {
       throw new StaticEvalError(
         `Cannot mutate symbolic struct field ".${String(prop)}" during view evaluation.`,
+      );
+    },
+    has() {
+      throw new StaticEvalError(
+        `Cannot use 'in' on symbolic struct during compile-time evaluation.`,
       );
     },
   }) as T;
@@ -400,10 +432,32 @@ function inferElemKind(value: unknown): ListElemKind {
   if (typeof value === "boolean") return "bool";
   if (typeof value === "number") return "num";
   if (typeof value === "object" && value !== null) {
-    const k = (value as Record<symbol, unknown>)[DRAKI_EXPR_KIND_SYMBOL];
-    if (k === "bool" || k === "num") return k;
+    const rec = value as Record<symbol, unknown>;
+    const k = rec[DRAKI_EXPR_KIND_SYMBOL];
+    if (k === "bool" || k === "num" || k === "str") return k;
+    if (k === "struct") {
+      const payload = rec[DRAKI_STRUCT_SCHEMA_SYMBOL] as
+        | { schema?: StructSchema; fieldNames?: Readonly<Record<string, string>> }
+        | undefined;
+      if (payload?.schema) {
+        return {
+          struct: payload.schema,
+          ...(payload.fieldNames ? { fieldNames: payload.fieldNames } : {}),
+        };
+      }
+    }
+    if (k === "list") {
+      const elem = rec[DRAKI_LIST_ELEM_KIND_SYMBOL];
+      if (elem === "str" || elem === "num" || elem === "bool" || (typeof elem === "object" && elem !== null)) {
+        return elem as ListElemKind;
+      }
+    }
   }
   return "str";
+}
+
+function optionElemKind(elemKind: ListElemKind): "str" | "num" | "bool" {
+  return elemKind === "num" || elemKind === "bool" ? elemKind : "str";
 }
 
 export function makeBoolExpr(source: ExprSource): BoolExpr {
@@ -477,17 +531,36 @@ export function makeNumExpr(source: ExprSource): NumExpr {
   return attachCoercionGuard(self, "NumExpr");
 }
 
-export function makeOptionExpr<T = string>(source: ExprSource): OptionExpr<T> {
+export function makeOptionExpr<T = string>(
+  source: ExprSource,
+  elemKind: "str" | "num" | "bool" = "str",
+): OptionExpr<T> {
   const binding = normalizeBinding(source);
-  const self: OptionExpr<T> = {
+  const self = {
     [DRAKI_BINDING_SYMBOL]: binding,
-    [DRAKI_EXPR_KIND_SYMBOL]: "option",
+    [DRAKI_EXPR_KIND_SYMBOL]: "option" as const,
+    [DRAKI_OPTION_ELEM_KIND_SYMBOL]: elemKind,
     isSome: () => makeBoolExpr(opCall("is_some", [self])),
     isNone: () => makeBoolExpr(opCall("is_none", [self])),
-    unwrapOr: (fallback) => makeStrExpr(opCall("unwrap_or_str", [self, fallback])),
-    eq: (other) => makeBoolExpr(opCall("opt_str_eq", [self, other])),
+    unwrapOr: (fallback: OptionFallback<T>): OptionUnwrap<T> => {
+      if (elemKind === "num") {
+        return makeNumExpr(opCall("unwrap_or", [self, fallback])) as OptionUnwrap<T>;
+      }
+      if (elemKind === "bool") {
+        return makeBoolExpr(opCall("unwrap_or", [self, fallback])) as OptionUnwrap<T>;
+      }
+      return makeStrExpr(opCall("unwrap_or_str", [self, fallback])) as OptionUnwrap<T>;
+    },
+    eq: (other: OptionFallback<T>): BoolExpr => {
+      if (elemKind !== "str") {
+        throw new StaticEvalError(
+          `OptionExpr<${elemKind}>.eq() is not supported. Use unwrapOr(...) and compare the value instead.`,
+        );
+      }
+      return makeBoolExpr(opCall("opt_str_eq", [self, other]));
+    },
   };
-  return attachCoercionGuard(self, "OptionExpr");
+  return attachCoercionGuard(self as OptionExpr<T>, "OptionExpr");
 }
 
 export function makeListExpr<T = string>(
@@ -519,14 +592,18 @@ export function makeListExpr<T = string>(
         inferElemKind(result),
       );
     },
-    find: (pred) => makeOptionExpr<T>({ kind: "op_call", op: "find", args: [toIrExpr(self), buildLambda(pred).lambda] }),
+    find: (pred) =>
+      makeOptionExpr<T>(
+        { kind: "op_call", op: "find", args: [toIrExpr(self), buildLambda(pred).lambda] },
+        optionElemKind(elemKind),
+      ),
     any: (pred) => makeBoolExpr({ kind: "op_call", op: "any", args: [toIrExpr(self), buildLambda(pred).lambda] }),
     all: (pred) => makeBoolExpr({ kind: "op_call", op: "all", args: [toIrExpr(self), buildLambda(pred).lambda] }),
     count: (pred) => makeNumExpr({ kind: "op_call", op: "count", args: [toIrExpr(self), buildLambda(pred).lambda] }),
     reverse: () => makeListExpr<T>(opCall("reverse", [self], true), elemKind),
     len: () => makeNumExpr(opCall("len", [self])),
     isEmpty: () => makeBoolExpr(opCall("is_empty", [self])),
-    get: (idx) => makeOptionExpr<T>(opCall("get", [self, idx])),
+    get: (idx) => makeOptionExpr<T>(opCall("get", [self, idx]), optionElemKind(elemKind)),
     each(render, options) {
       const rawProps: Record<string, unknown> = { each: self };
       if (options !== undefined) {

@@ -333,6 +333,29 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
 
     const outerKey = { kind: "loop_item" as const, var_name: "item", path: ["id"] };
     const innerKey = { kind: "loop_item" as const, var_name: "item_1", path: ["uid"] };
+    const fmt = (value: Record<string, unknown>) => ({
+      kind: "op_call" as const,
+      op: "str_fmt",
+      args: [
+        { kind: "literal_string" as const, value: "" },
+        value,
+        { kind: "literal_string" as const, value: "" },
+      ],
+    });
+    const concat = (left: Record<string, unknown>, right: Record<string, unknown>) => ({
+      kind: "op_call" as const,
+      op: "str_concat",
+      args: [
+        {
+          kind: "op_call" as const,
+          op: "str_concat",
+          args: [left, { kind: "literal_string" as const, value: "\u001f" }],
+        },
+        right,
+      ],
+    });
+    const childKey = concat(fmt(outerKey), fmt(innerKey));
+    const tagKey = concat(fmt(outerKey), fmt({ kind: "loop_index", var_name: "index_1" }));
 
     assert.deepEqual(nestedDecls.find((d) => d.id === "before_flag"), {
       id: "before_flag",
@@ -350,7 +373,7 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
       id: "tag_sel",
       kind: "bool",
       initial: false,
-      scoped_by_index: true,
+      scoped_by_key: true,
     });
     assert.deepEqual(nestedDecls.find((d) => d.id === "after_flag"), {
       id: "after_flag",
@@ -364,14 +387,14 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
       kind: "state",
       path: ["child_open"],
       source: "ui",
-      key_expr: innerKey,
+      key_expr: childKey,
     });
     const tselNode = findNodes(nestedIr, (n) => n.attrs?.["data-tsel"] !== undefined)[0]!;
     assert.deepEqual(tselNode.attrs?.["data-tsel"], {
       kind: "state",
       path: ["tag_sel"],
       source: "ui",
-      index_var: "index_1",
+      key_expr: tagKey,
     });
     const afterNode = findNodes(nestedIr, (n) => n.attrs?.["data-after"] !== undefined)[0]!;
     assert.deepEqual(afterNode.attrs?.["data-after"], {
@@ -788,7 +811,7 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
       [{}, /cannot be an empty object; define at least one typed field/],
       [new Date(), /Unsupported useUiState\(\) initial value/],
       [new Map(), /Unsupported useUiState\(\) initial value/],
-      [{ fn: () => {} }, /Unsupported useUiState\(\) struct field "useUiState\("bad"\)\.fn"/],
+      [{ callback: () => {} }, /Unsupported useUiState\(\) struct field "useUiState\("bad"\)\.callback"/],
       [{ nested: {} }, /useUiState\("bad"\)\.nested cannot be an empty object/],
       [
         { nestedDate: new Date() },
@@ -1822,7 +1845,7 @@ export default function Page() {
 
       // Circular object reference rejected cleanly
       const cyclic: Record<string, unknown> = { name: "Loop" };
-      cyclic.self = cyclic;
+      cyclic.inner = cyclic;
       assert.throws(
         () => useUiState(cyclic as any, "cyclicStruct"),
         (err: unknown) =>

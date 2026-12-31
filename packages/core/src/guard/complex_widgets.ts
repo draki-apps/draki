@@ -1,4 +1,4 @@
-import { getActiveLocalStateCollector, getActiveLoopIndexVar } from "../context.ts";
+import { getActiveLocalStateCollector, getActiveLoopIndexVar, withLoopIndexVar } from "../context.ts";
 import { createLoopItemProxy, extractBinding } from "../proxy.ts";
 import {
   StaticEvalError,
@@ -116,8 +116,10 @@ export function lowerTableSpec(
     const renderFn = c.render as (row: unknown) => unknown;
 
     if (isStateRows) {
+      const depth = ctx.loopDepth ?? 0;
+      const indexVar = depth === 0 ? "index" : `index_${depth}`;
       const rowProxy = createLoopItemProxy("row");
-      irCol.cell = validateNode(renderFn(rowProxy), ctx);
+      irCol.cell = withLoopIndexVar(indexVar, () => validateNode(renderFn(rowProxy), ctx));
     } else {
       irCol.static_cells = (rawRows as unknown[]).map((row) =>
         validateNode(renderFn(row), ctx),

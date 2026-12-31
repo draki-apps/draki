@@ -226,10 +226,20 @@ function mergeStructFieldDefs(
             : undefined,
         );
       } else if (targetField.kind === "struct_list") {
+        const nestedRowsOf = (row: LocalStructInitialRecord | undefined): LocalStructInitialRecord[] => {
+          if (!row) return [];
+          const value = row[targetField.rust_name];
+          if (!Array.isArray(value)) return [];
+          return value.filter((item): item is LocalStructInitialRecord => isPlainStructObject(item));
+        };
+        const nestedPrev = prevRows?.flatMap((row) => nestedRowsOf(row));
+        const nestedCurrent = nestedRowsOf(elemRow);
         mergeStructFieldDefs(
           targetField.struct_fields!,
           elemField.struct_fields!,
           `${label}.${targetField.name}[]`,
+          nestedPrev,
+          nestedCurrent.length > 0 ? nestedCurrent[nestedCurrent.length - 1] : undefined,
         );
       }
       continue;
@@ -1307,23 +1317,29 @@ export class LocalStateCollector {
             return makeAction([{ op: "push_literal", field: id, value, ...scopeTag }]);
           }
           const binding = extractBinding(value);
-          if (binding?.kind === "state" && binding.path.length === 1) {
-            const stateB = binding as StateBinding;
+          const stateBinding =
+            binding?.kind === "state"
+              ? binding
+              : binding?.kind === "expr" && binding.expr.kind === "state"
+                ? binding.expr
+                : null;
+          if (stateBinding && stateBinding.path.length === 1) {
             return makeAction([
               {
                 op: "push_from",
                 field: id,
-                source_field: stateB.path[0]!,
+                source_field: stateBinding.path[0]!,
                 trim: true,
                 skip_empty: true,
                 ...scopeTag,
-                ...(stateB.index_var ? { source_index_var: stateB.index_var } : {}),
-                ...(stateB.key_expr ? { source_key_expr: stateB.key_expr } : {}),
+                ...(stateBinding.source === "data" ? { source: "data" as const } : {}),
+                ...(stateBinding.index_var ? { source_index_var: stateBinding.index_var } : {}),
+                ...(stateBinding.key_expr ? { source_key_expr: stateBinding.key_expr } : {}),
               },
             ]);
           }
           throw new StaticEvalError(
-            `setList.push(value) expects a string literal or a useUiState("") string binding.`,
+            `setList.push(value) expects a string literal or a useUiState("") / model string binding.`,
           );
         },
         removeAt(index: NumInput): LocalActionBinding {

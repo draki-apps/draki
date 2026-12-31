@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -99,7 +100,24 @@ async function resolveInstalledPackageDir(
   return null;
 }
 
-const COMPILER_PLUGIN_CACHE = new Map<string, CompilerPlugin[]>();
+interface CompilerPluginCacheEntry {
+  plugins: CompilerPlugin[];
+  stamps: ReadonlyArray<readonly [string, number]>;
+}
+
+const COMPILER_PLUGIN_CACHE = new Map<string, CompilerPluginCacheEntry>();
+
+function fileStamp(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+function stampsCurrent(stamps: ReadonlyArray<readonly [string, number]>): boolean {
+  return stamps.every(([path, mtime]) => fileStamp(path) === mtime);
+}
 
 export function clearCompilerPluginCache(): void {
   COMPILER_PLUGIN_CACHE.clear();
@@ -149,10 +167,10 @@ export async function prepareCompilerPluginsForProject(
     : "";
   const cacheKey = `${absProjectDir}::${explicitKey}::${primaryEngine ?? ""}::${enginesKey}::${capsKey}`;
 
-  if (COMPILER_PLUGIN_CACHE.has(cacheKey)) {
-    const cached = COMPILER_PLUGIN_CACHE.get(cacheKey)!;
-    for (const plugin of cached) registerCompilerPlugin(plugin);
-    return cached;
+  const cached = COMPILER_PLUGIN_CACHE.get(cacheKey);
+  if (cached && stampsCurrent(cached.stamps)) {
+    for (const plugin of cached.plugins) registerCompilerPlugin(plugin);
+    return cached.plugins;
   }
 
   const projectPkg = await readJsonFile(join(absProjectDir, "package.json"));
@@ -170,6 +188,8 @@ export async function prepareCompilerPluginsForProject(
     }
   }
 
+  const pkgPath = join(absProjectDir, "package.json");
+  const stamps: Array<readonly [string, number]> = [[pkgPath, fileStamp(pkgPath)]];
   const loaded: CompilerPlugin[] = [];
   for (const name of depNames) {
     if (!isDrakiPackageName(name)) continue;
@@ -191,7 +211,10 @@ export async function prepareCompilerPluginsForProject(
 
     const relEntry = extractPluginEntry(found.pkg, found.pkg.draki.compilerPlugin);
     const entryPath = resolve(found.dir, relEntry);
-    const mod = (await import(pathToFileURL(entryPath).href)) as Partial<CompilerPluginModule>;
+    stamps.push([entryPath, fileStamp(entryPath)]);
+    const mod = (await import(
+      `${pathToFileURL(entryPath).href}?draki_mtime=${fileStamp(entryPath)}`
+    )) as Partial<CompilerPluginModule>;
     if (typeof mod.createCompilerPlugin !== "function") {
       throw new StaticEvalError(
         `Compiler plugin "${name}" (${entryPath}) must export createCompilerPlugin().`,
@@ -222,6 +245,6 @@ export async function prepareCompilerPluginsForProject(
     loaded.push(plugin);
   }
 
-  COMPILER_PLUGIN_CACHE.set(cacheKey, loaded);
+  COMPILER_PLUGIN_CACHE.set(cacheKey, { plugins: loaded, stamps });
   return loaded;
 }

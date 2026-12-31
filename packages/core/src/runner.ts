@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { buildProject, loadDrakiConfig } from "./config.ts";
+import { buildProject, clearRegisteredAssets, loadDrakiConfig } from "./config.ts";
 import { evaluatePageFile } from "./eval.ts";
 import { tryPrepareMdxFile, tryPrepareMdxProject } from "./mdx_hook.ts";
 import { type DrakiEngine } from "./plugin.ts";
@@ -434,14 +434,28 @@ async function loadJsonConfig(
   };
 }
 
+function requireFlagValue(flag: string, rest: string[], index: number): string {
+  const value = rest[index + 1];
+  if (!value || value.startsWith("-")) {
+    throw new StaticEvalError(`Runner flag "${flag}" requires a value.`);
+  }
+  return value;
+}
+
 async function runBuild(rest: string[]): Promise<void> {
   let configArg = "draki.json";
   let forceDevtools = false;
   for (let i = 0; i < rest.length; i++) {
-    if ((rest[i] === "--config" || rest[i] === "-c") && rest[i + 1]) {
-      configArg = rest[++i]!;
-    } else if (rest[i] === "--devtools") {
+    const flag = rest[i]!;
+    if (flag === "--config" || flag === "-c") {
+      configArg = requireFlagValue(flag, rest, i);
+      i++;
+    } else if (flag === "--devtools") {
       forceDevtools = true;
+    } else if (flag.startsWith("-")) {
+      throw new StaticEvalError(`Unknown runner flag "${flag}".`);
+    } else {
+      throw new StaticEvalError(`Unexpected runner argument "${flag}".`);
     }
   }
 
@@ -469,21 +483,28 @@ async function runEval(rest: string[]): Promise<void> {
   let xml = false;
 
   for (let i = 0; i < rest.length; i++) {
-    const flag = rest[i];
-    if (flag === "--entry" && rest[i + 1]) {
-      entry = rest[++i];
-    } else if (flag === "--kind" && rest[i + 1]) {
-      const k = rest[++i];
+    const flag = rest[i]!;
+    if (flag === "--entry") {
+      entry = requireFlagValue(flag, rest, i);
+      i++;
+    } else if (flag === "--kind") {
+      const k = requireFlagValue(flag, rest, i);
+      i++;
       if (k !== "page" && k !== "layout") {
         throw new StaticEvalError(
           `Invalid --kind "${k}"; expected "page" or "layout".`,
         );
       }
       kind = k;
-    } else if (flag === "--engine" && rest[i + 1]) {
-      engine = rest[++i];
+    } else if (flag === "--engine") {
+      engine = requireFlagValue(flag, rest, i);
+      i++;
     } else if (flag === "--xml") {
       xml = true;
+    } else if (flag.startsWith("-")) {
+      throw new StaticEvalError(`Unknown runner flag "${flag}".`);
+    } else {
+      throw new StaticEvalError(`Unexpected runner argument "${flag}".`);
     }
   }
 
@@ -503,6 +524,7 @@ async function runEval(rest: string[]): Promise<void> {
     ...(engine ? { engine, engines: [engine] } : {}),
   });
 
+  clearRegisteredAssets();
   const doc = await evaluatePageFile({
     entry,
     kind,

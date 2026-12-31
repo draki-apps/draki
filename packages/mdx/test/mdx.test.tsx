@@ -33,6 +33,7 @@ import {
   prepareShiki,
   prose,
   resetMdxConfig,
+  useMDXComponents,
   withMDXComponents,
 } from "../src/index.ts";
 
@@ -612,5 +613,53 @@ export const Hello = () => <Text>Hi</Text>;
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("keeps MDX component children, scopes <Prose> overrides, and parses quoted TOML", async () => {
+    let calls = 0;
+    function table() {
+      calls += 1;
+      return <Text>user-table</Text>;
+    }
+    const UserTable = table;
+    const lazy = <Container><UserTable /></Container>;
+    assert.equal(calls, 0);
+    const userTable = validateAndLowerNode(lazy);
+    assert.equal(calls, 1);
+    assert.deepEqual(collectNodes(userTable, "Text")[0]?.children[0], { kind: "text", value: "user-table" });
+
+    function Callout({ children }: { children?: unknown }) {
+      return <Container class="p-2">{children as never}</Container>;
+    }
+    const components = prose("sm");
+    const Paragraph = components.p!;
+    const mixed = validateAndLowerNode(
+      <Paragraph>
+        Hello <Callout>Hi</Callout> there
+      </Paragraph>,
+    );
+    const mixedText = JSON.stringify(mixed);
+    assert.equal(mixed.tag, "Column");
+    assert.match(mixedText, /Hello/);
+    assert.match(mixedText, /Hi/);
+    assert.match(mixedText, /there/);
+
+    function Guide() {
+      const active = useMDXComponents();
+      const H1 = active.h1!;
+      return <H1>Scoped Title</H1>;
+    }
+    const proseIr = validateAndLowerNode(
+      <Prose size="lg">
+        <Guide />
+      </Prose>,
+    );
+    assert.match(JSON.stringify(proseIr), /text-4xl/);
+    assert.match(JSON.stringify(proseIr), /Scoped Title/);
+
+    const compiled = await compileMdxSource(
+      `+++\ntitle = "Guide" # inline\ntags = ["a,b", "c\\"d"]\n+++\n\n# Hello\n`,
+    );
+    assert.deepEqual(compiled.frontmatter, { title: "Guide", tags: ["a,b", 'c"d'] });
   });
 });

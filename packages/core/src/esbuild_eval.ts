@@ -1,6 +1,8 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { readFile, unlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync, realpathSync, rmSync, statSync } from "node:fs";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
@@ -22,7 +24,47 @@ const CORE_SPECIFIER_URLS: Readonly<Record<string, string>> = {
 };
 
 let sourceMapsEnabledInitialized = false;
-let evalBundleNonce = 0;
+const EVAL_BUNDLE_DIR = join(
+  (() => {
+    try {
+      return realpathSync(tmpdir());
+    } catch {
+      return tmpdir();
+    }
+  })(),
+  `draki-esbuild-eval-${process.pid}`,
+);
+const EVAL_BUNDLE_CACHE_LIMIT = 32;
+const loadedEvalBundles = new Map<string, string>();
+let evalBundleCleanupRegistered = false;
+
+function ensureEvalBundleCleanup(): void {
+  if (evalBundleCleanupRegistered) return;
+  evalBundleCleanupRegistered = true;
+  process.once("exit", () => {
+    try {
+      rmSync(EVAL_BUNDLE_DIR, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of ephemeral eval bundles.
+    }
+  });
+}
+
+function rememberEvalBundle(hash: string, filePath: string): void {
+  if (loadedEvalBundles.has(hash)) {
+    loadedEvalBundles.delete(hash);
+    loadedEvalBundles.set(hash, filePath);
+    return;
+  }
+  loadedEvalBundles.set(hash, filePath);
+  while (loadedEvalBundles.size > EVAL_BUNDLE_CACHE_LIMIT) {
+    const oldest = loadedEvalBundles.keys().next().value;
+    if (!oldest) break;
+    const oldPath = loadedEvalBundles.get(oldest);
+    loadedEvalBundles.delete(oldest);
+    if (oldPath) void unlink(oldPath).catch(() => {});
+  }
+}
 
 function ensureSourceMapsEnabled(): void {
   if (sourceMapsEnabledInitialized) return;
@@ -406,10 +448,9 @@ export async function bundleWithEsbuild(
   const guardBranching = options.guardBranching ?? true;
   const projectRoot = findEnclosingPackageRoot(absEntry);
   const entryDir = dirname(absEntry);
-  const virtualOutfile = join(
-    entryDir,
-    `.__draki_esbuild_${process.pid}_${++evalBundleNonce}__.mjs`,
-  );
+  // Keep the esbuild outfile name out of the user's source tree. The file is
+  // only materialized later, under os.tmpdir(), when the bundle is imported.
+  const virtualOutfile = join(EVAL_BUNDLE_DIR, "bundle.mjs");
 
   let result: esbuild.BuildResult<{ write: false; metafile: true }>;
   try {
@@ -474,12 +515,26 @@ export async function evaluateModuleWithEsbuild<T = Record<string, unknown>>(
   options: EsbuildBundleOptions,
 ): Promise<{ module: T; artifact: BundledPageArtifact }> {
   ensureSourceMapsEnabled();
+  ensureEvalBundleCleanup();
   const artifact = await bundleWithEsbuild(options);
-  await writeFile(artifact.virtualOutfile, artifact.code, "utf8");
+  const hash = createHash("sha256").update(artifact.code).digest("hex");
+  const filePath = join(EVAL_BUNDLE_DIR, `${hash}.mjs`);
+  await mkdir(EVAL_BUNDLE_DIR, { recursive: true });
+  const reused = loadedEvalBundles.has(hash);
+  let wrote = false;
   try {
-    const mod = (await import(pathToFileURL(artifact.virtualOutfile).href)) as T;
-    return { module: mod, artifact };
+    if (!reused) {
+      await writeFile(filePath, artifact.code, "utf8");
+      wrote = true;
+    }
+    const mod = (await import(pathToFileURL(filePath).href)) as T;
+    rememberEvalBundle(hash, filePath);
+    wrote = false;
+    return {
+      module: mod,
+      artifact: { ...artifact, virtualOutfile: filePath },
+    };
   } finally {
-    await unlink(artifact.virtualOutfile).catch(() => {});
+    if (wrote) await unlink(filePath).catch(() => {});
   }
 }

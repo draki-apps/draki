@@ -1,6 +1,9 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { evaluateModuleWithEsbuild } from "./esbuild_eval.ts";
+import { clearRegisteredFonts } from "./fonts.ts";
+import { clearRegisteredImages } from "./images.ts";
+import { clearRegisteredLotties } from "./lottie/bake.ts";
 import { tryPrepareMdxProject } from "./mdx_hook.ts";
 import { getCompilerPlugins, withCompilerPluginsAsync } from "./plugin.ts";
 import { prepareCompilerPluginsForProject } from "./plugin_loader.ts";
@@ -17,6 +20,13 @@ import {
 
 export function defineConfig(config: DrakiConfig): DrakiConfig {
   return config;
+}
+
+/** Drops font, image, and lottie registries so a new build cannot see the previous session. */
+export function clearRegisteredAssets(): void {
+  clearRegisteredFonts();
+  clearRegisteredImages();
+  clearRegisteredLotties();
 }
 
 function normalizeTargets(target: DrakiTarget | DrakiTarget[]): DrakiTarget[] {
@@ -42,6 +52,7 @@ export async function buildProject(
   config: DrakiConfig,
   projectDir: string,
 ): Promise<BuildResult> {
+  clearRegisteredAssets();
   const absProjectDir = resolve(projectDir);
   const targets = normalizeTargets(config.target);
 

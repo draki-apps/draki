@@ -439,46 +439,143 @@ function parseModuleImports(lexed: LexedSource): ParsedModuleImports {
   return { relativeSpecifiers, genModelAliases, genNamespaceAliases };
 }
 
+function findInitializerEq(s: string, startIdx: number): number {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let angleDepth = 0;
+  for (let i = startIdx; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") {
+      if (parenDepth === 0) return -1;
+      parenDepth--;
+    } else if (ch === "[") bracketDepth++;
+    else if (ch === "]") {
+      if (bracketDepth === 0) return -1;
+      bracketDepth--;
+    } else if (ch === "{") braceDepth++;
+    else if (ch === "}") {
+      if (braceDepth === 0) return -1;
+      braceDepth--;
+    } else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      if (ch === "<") angleDepth++;
+      else if (ch === ">" && angleDepth > 0 && s[i - 1] !== "=" && s[i - 1] !== "-") angleDepth--;
+      else if (angleDepth === 0 && ch === "=") {
+        const next = s[i + 1];
+        if (next === "=" || next === ">") continue;
+        return i;
+      } else if (angleDepth === 0 && (ch === ";" || ch === "\n")) {
+        return -1;
+      }
+    }
+  }
+  return -1;
+}
+
+function readSimpleRhsEnd(s: string, startIdx: number): number {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  for (let i = startIdx; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") {
+      if (parenDepth === 0) return i;
+      parenDepth--;
+    } else if (ch === "[") bracketDepth++;
+    else if (ch === "]") {
+      if (bracketDepth === 0) return i;
+      bracketDepth--;
+    } else if (ch === "{") braceDepth++;
+    else if (ch === "}") {
+      if (braceDepth === 0) return i;
+      braceDepth--;
+    } else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0 && (ch === ";" || ch === "," || ch === "\n")) {
+      return i;
+    }
+  }
+  return s.length;
+}
+
+function isHookCallAt(s: string, idx: number, names: readonly string[]): boolean {
+  for (const name of names) {
+    if (!s.startsWith(name, idx)) continue;
+    const afterName = idx + name.length;
+    if (afterName < s.length && /[\w$]/.test(s[afterName]!)) continue;
+    const next = skipWhitespace(s, afterName);
+    return s[next] === "(" || s[next] === "<";
+  }
+  return false;
+}
+
 function collectDynamicHookIdentifiers(
   cleaned: string,
   explicitDynamicIdents: Set<string>,
 ): void {
-  // const [x, setX] = useUiState(...)
-  const uiStateRe =
-    /(?<![.$\w])(?:const|let|var)\s*\[\s*([A-Za-z_$][\w$]*)(?:\s*,[^\]]*)?\]\s*(?::[^=]+)?=\s*useUiState\b(?=\s*[<(])/g;
+  const declRe = /(?<![.$\w])(?:const|let|var)\s*/g;
   let m: RegExpExecArray | null;
-  while ((m = uiStateRe.exec(cleaned)) !== null) {
-    explicitDynamicIdents.add(m[1]!);
-  }
-
-  // const x = useTheme() / useRoute() / useSearchParams() / useParams() / usePathname()
-  const hookVarRe =
-    /(?<![.$\w])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:useTheme|useRoute|useSearchParams|useParams|usePathname)\b(?=\s*[<(])/g;
-  while ((m = hookVarRe.exec(cleaned)) !== null) {
-    explicitDynamicIdents.add(m[1]!);
-  }
-
-  // const { a, b: alias } = useTheme() / useRoute() / useSearchParams() / useParams()
-  const hookDestructRe =
-    /(?<![.$\w])(?:const|let|var)\s*\{([^}]*)\}\s*(?::[^=]+)?=\s*(useTheme|useRoute|useSearchParams|useParams)\b(?=\s*[<(])/g;
-  while ((m = hookDestructRe.exec(cleaned)) !== null) {
-    const rawBody = m[1]!;
-    const hookName = m[2]!;
-    for (const rawPart of rawBody.split(",")) {
-      const part = rawPart.trim();
-      if (!part || part.startsWith("...")) continue;
-      const withoutDefault = part.split("=")[0]!.trim();
-      const aliasMatch = /^([A-Za-z_$][\w$]*)\s*:\s*([A-Za-z_$][\w$]*)$/.exec(withoutDefault);
-      if (aliasMatch) {
-        const propName = aliasMatch[1]!;
-        const localName = aliasMatch[2]!;
-        if (hookName === "useTheme" && THEME_ACTION_PROPS.has(propName)) continue;
-        explicitDynamicIdents.add(localName);
-      } else if (/^[A-Za-z_$][\w$]*$/.test(withoutDefault)) {
-        if (hookName === "useTheme" && THEME_ACTION_PROPS.has(withoutDefault)) continue;
-        explicitDynamicIdents.add(withoutDefault);
+  while ((m = declRe.exec(cleaned)) !== null) {
+    let pos = skipWhitespace(cleaned, m.index + m[0].length);
+    if (cleaned[pos] === "[") {
+      const close = findMatchingBracket(cleaned, pos, "[", "]");
+      if (close === -1) continue;
+      const first = /^\s*([A-Za-z_$][\w$]*)/.exec(cleaned.slice(pos + 1, close));
+      const eq = findInitializerEq(cleaned, close + 1);
+      if (first && eq !== -1) {
+        const rhs = skipWhitespace(cleaned, eq + 1);
+        if (isHookCallAt(cleaned, rhs, ["useUiState"])) explicitDynamicIdents.add(first[1]!);
       }
+      declRe.lastIndex = close + 1;
+      continue;
     }
+    if (cleaned[pos] === "{") {
+      const close = findMatchingBracket(cleaned, pos, "{", "}");
+      if (close === -1) continue;
+      const eq = findInitializerEq(cleaned, close + 1);
+      if (eq !== -1) {
+        const rhs = skipWhitespace(cleaned, eq + 1);
+        const hookNames = ["useTheme", "useRoute", "useSearchParams", "useParams"] as const;
+        const matched = hookNames.find((name) => isHookCallAt(cleaned, rhs, [name]));
+        if (matched) {
+          const rawBody = cleaned.slice(pos + 1, close);
+          for (const rawPart of rawBody.split(",")) {
+            const part = rawPart.trim();
+            if (!part || part.startsWith("...")) continue;
+            const withoutDefault = part.split("=")[0]!.trim();
+            const aliasMatch = /^([A-Za-z_$][\w$]*)\s*:\s*([A-Za-z_$][\w$]*)$/.exec(withoutDefault);
+            if (aliasMatch) {
+              const propName = aliasMatch[1]!;
+              const localName = aliasMatch[2]!;
+              if (matched === "useTheme" && THEME_ACTION_PROPS.has(propName)) continue;
+              explicitDynamicIdents.add(localName);
+            } else if (/^[A-Za-z_$][\w$]*$/.test(withoutDefault)) {
+              if (matched === "useTheme" && THEME_ACTION_PROPS.has(withoutDefault)) continue;
+              explicitDynamicIdents.add(withoutDefault);
+            }
+          }
+        }
+      }
+      declRe.lastIndex = close + 1;
+      continue;
+    }
+    const idMatch = /^([A-Za-z_$][\w$]*)/.exec(cleaned.slice(pos));
+    if (!idMatch) continue;
+    const eq = findInitializerEq(cleaned, pos + idMatch[1]!.length);
+    if (eq === -1) continue;
+    const rhs = skipWhitespace(cleaned, eq + 1);
+    if (
+      isHookCallAt(cleaned, rhs, [
+        "useTheme",
+        "useRoute",
+        "useSearchParams",
+        "useParams",
+        "usePathname",
+      ])
+    ) {
+      explicitDynamicIdents.add(idMatch[1]!);
+    }
+    declRe.lastIndex = eq + 1;
   }
 }
 
@@ -715,13 +812,16 @@ function splitTopLevelParams(paramList: string): string[] {
   return parts;
 }
 
-function extractDirectShadowedParams(paramList: string): Set<string> {
+function extractDirectShadowedParams(
+  paramList: string,
+  shadowable: ReadonlySet<string>,
+): Set<string> {
   const out = new Set<string>();
   for (const rawPart of splitTopLevelParams(paramList)) {
     const trimmed = rawPart.trim().replace(/^\.\.\.\s*/, "");
     if (!trimmed || trimmed.startsWith("{") || trimmed.startsWith("[")) continue;
     const idMatch = /^([A-Za-z_$][\w$]*)\s*(?:\?|[:=]|$)/.exec(trimmed);
-    if (idMatch && SHADOWABLE_AMBIENT_IDENTS.has(idMatch[1]!)) {
+    if (idMatch && shadowable.has(idMatch[1]!)) {
       out.add(idMatch[1]!);
     }
   }
@@ -807,7 +907,7 @@ function findArrowExprBodyEnd(s: string, start: number): number {
   return s.length;
 }
 
-function collectLocalShadowScopes(cleaned: string): LocalShadowScope[] {
+function collectLocalShadowScopes(cleaned: string, shadowable: ReadonlySet<string>): LocalShadowScope[] {
   const scopes: LocalShadowScope[] = [];
 
   // 1. Non-default-export `function` declarations/expressions with direct `params` / `state` / `model` parameters.
@@ -829,7 +929,7 @@ function collectLocalShadowScopes(cleaned: string): LocalShadowScope[] {
     if (cleaned[pos] !== "(") continue;
     const closeParen = findMatchingBracket(cleaned, pos, "(", ")");
     if (closeParen === -1) continue;
-    const shadowed = extractDirectShadowedParams(cleaned.slice(pos + 1, closeParen));
+    const shadowed = extractDirectShadowedParams(cleaned.slice(pos + 1, closeParen), shadowable);
     if (shadowed.size === 0) continue;
     const bodyStart = findFunctionBodyBrace(cleaned, closeParen + 1);
     if (bodyStart === -1) continue;
@@ -851,7 +951,7 @@ function collectLocalShadowScopes(cleaned: string): LocalShadowScope[] {
       const openParen = findMatchingOpenParen(cleaned, prevIdx);
       if (openParen !== -1) {
         paramStart = openParen;
-        shadowed = extractDirectShadowedParams(cleaned.slice(openParen + 1, prevIdx));
+        shadowed = extractDirectShadowedParams(cleaned.slice(openParen + 1, prevIdx), shadowable);
       }
     } else if (/[\w$]/.test(cleaned[prevIdx]!)) {
       let wStart = prevIdx;
@@ -859,7 +959,7 @@ function collectLocalShadowScopes(cleaned: string): LocalShadowScope[] {
       const word = cleaned.slice(wStart, prevIdx + 1);
       const beforeWord = prevNonWhitespaceIndex(cleaned, wStart);
       if (
-        SHADOWABLE_AMBIENT_IDENTS.has(word) &&
+        shadowable.has(word) &&
         (beforeWord < 0 || (cleaned[beforeWord] !== "." && cleaned[beforeWord] !== ":"))
       ) {
         paramStart = wStart;
@@ -884,7 +984,7 @@ function collectLocalShadowScopes(cleaned: string): LocalShadowScope[] {
                 const openParen = findMatchingOpenParen(cleaned, beforeColon);
                 if (openParen !== -1) {
                   paramStart = openParen;
-                  shadowed = extractDirectShadowedParams(cleaned.slice(openParen + 1, beforeColon));
+                  shadowed = extractDirectShadowedParams(cleaned.slice(openParen + 1, beforeColon), shadowable);
                 }
               }
               break;
@@ -958,6 +1058,47 @@ function containsDynamicTarget(
  * `useParams`, `usePathname`), and aliased `.draki/*.gen` model imports,
  * which Proxy/object traps alone cannot intercept because every object is truthy in JS.
  */
+function propagateDynamicAliases(
+  cleaned: string,
+  explicitDynamicIdents: Set<string>,
+  ambientRootIdents: ReadonlySet<string>,
+  shadowScopes: readonly LocalShadowScope[],
+): void {
+  let changed = true;
+  for (let pass = 0; changed && pass < 8; pass++) {
+    changed = false;
+    const declRe = /(?<![.$\w])(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
+    let m: RegExpExecArray | null;
+    while ((m = declRe.exec(cleaned)) !== null) {
+      const name = m[1]!;
+      if (explicitDynamicIdents.has(name)) continue;
+      const eq = findInitializerEq(cleaned, m.index + m[0].length);
+      if (eq === -1) continue;
+      const rhsStart = eq + 1;
+      const rhsEnd = readSimpleRhsEnd(cleaned, rhsStart);
+      const rhs = cleaned.slice(rhsStart, rhsEnd);
+      if (
+        containsDynamicTarget(
+          rhs,
+          explicitDynamicIdents,
+          ambientRootIdents,
+          rhsStart,
+          shadowScopes,
+        )
+      ) {
+        explicitDynamicIdents.add(name);
+        changed = true;
+      }
+    }
+  }
+}
+
+function shadowableIdents(
+  explicitDynamicIdents: ReadonlySet<string>,
+): Set<string> {
+  return new Set([...SHADOWABLE_AMBIENT_IDENTS, ...explicitDynamicIdents]);
+}
+
 export function assertNoDynamicStateBranching(
   sourceCode: string,
   filePath: string,
@@ -975,7 +1116,9 @@ export function assertNoDynamicStateBranching(
     "params",
     ...genNamespaceAliases,
   ]);
-  const shadowScopes = collectLocalShadowScopes(cleaned);
+  let shadowScopes = collectLocalShadowScopes(cleaned, shadowableIdents(explicitDynamicIdents));
+  propagateDynamicAliases(cleaned, explicitDynamicIdents, ambientRootIdents, shadowScopes);
+  shadowScopes = collectLocalShadowScopes(cleaned, shadowableIdents(explicitDynamicIdents));
 
   // 1. Check `if (...)` conditions using balanced parentheses.
   const ifRe = /(?<![.$\w])if\s*\(/g;
@@ -997,6 +1140,50 @@ export function assertNoDynamicStateBranching(
       throw new StaticEvalError(
         `Static guard violation in ${filePath}: detected JS 'if' statement branching on symbolic state/model/params ("if (${cond.trim()})"). ` +
           `Use .branch(whenTrue, whenFalse) or <Show when={...}> instead.`,
+      );
+    }
+  }
+
+  const switchRe = /(?<![.\w$])switch\s*\(/g;
+  while ((m = switchRe.exec(cleaned)) !== null) {
+    const openIdx = m.index + m[0].length - 1;
+    const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
+    if (closeIdx === -1) continue;
+    const cond = cleaned.slice(openIdx + 1, closeIdx);
+    if (
+      containsDynamicTarget(
+        cond,
+        explicitDynamicIdents,
+        ambientRootIdents,
+        openIdx + 1,
+        shadowScopes,
+      )
+    ) {
+      throw new StaticEvalError(
+        `Static guard violation in ${filePath}: detected JS 'switch' statement on symbolic state/model/params ("switch (${cond.trim()})"). ` +
+          `Use .eq()/.branch() or <Show when={...}> instead.`,
+      );
+    }
+  }
+
+  const booleanRe = /(?<![.\w$])Boolean\s*\(/g;
+  while ((m = booleanRe.exec(cleaned)) !== null) {
+    const openIdx = m.index + m[0].length - 1;
+    const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
+    if (closeIdx === -1) continue;
+    const inner = cleaned.slice(openIdx + 1, closeIdx);
+    if (
+      containsDynamicTarget(
+        inner,
+        explicitDynamicIdents,
+        ambientRootIdents,
+        openIdx + 1,
+        shadowScopes,
+      )
+    ) {
+      throw new StaticEvalError(
+        `Static guard violation in ${filePath}: detected JS Boolean() coercion on symbolic state/model/params ("Boolean(${inner.trim()})"). ` +
+          `Use .eq()/.not() or <Show when={...}> instead.`,
       );
     }
   }
@@ -1058,6 +1245,7 @@ export function assertNoDynamicStateBranching(
     let branchPos = skipWhitespace(cleaned, chainEnd);
     let branchSnippet = baseSnippet;
 
+    let consumedComparison = false;
     if (eligibleForStrictChecks) {
       for (const cmpOp of COMPARISON_OPS) {
         if (cleaned.startsWith(cmpOp, branchPos)) {
@@ -1065,6 +1253,7 @@ export function assertNoDynamicStateBranching(
           if (rhsEnd !== null) {
             branchSnippet = cleaned.slice(start, rhsEnd).trim();
             branchPos = skipWhitespace(cleaned, rhsEnd);
+            consumedComparison = true;
           }
           break;
         }
@@ -1096,6 +1285,20 @@ export function assertNoDynamicStateBranching(
       throw new StaticEvalError(
         `Static guard violation in ${filePath}: detected JS logical branching on symbolic state/model/params ("${branchSnippet} ${op}"). ` +
           `Use .and()/.or()/.branch() or <Show when={...}> instead.`,
+      );
+    }
+
+    if (cleaned.startsWith("??", branchPos)) {
+      throw new StaticEvalError(
+        `Static guard violation in ${filePath}: detected JS nullish coalescing on symbolic state/model/params ("${branchSnippet} ??"). ` +
+          `Use .unwrapOr() or <Show when={...}> instead.`,
+      );
+    }
+
+    if (consumedComparison) {
+      throw new StaticEvalError(
+        `Static guard violation in ${filePath}: detected JS comparison on symbolic state/model/params ("${branchSnippet}"). ` +
+          `Use .eq()/.gt()/.lt() (or another draki_ops comparison) instead of JS comparison operators.`,
       );
     }
   }

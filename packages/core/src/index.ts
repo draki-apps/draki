@@ -104,7 +104,7 @@ export {
   type DrakiWindowConfig,
 } from "./types.ts";
 
-export { buildProject, defineConfig, loadDrakiConfig } from "./config.ts";
+export { buildProject, clearRegisteredAssets, defineConfig, loadDrakiConfig } from "./config.ts";
 export {
   assignDebugNodeIds,
   collectDevToolsManifest,

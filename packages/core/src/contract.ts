@@ -164,6 +164,23 @@ function toFluentInputType(
 }
 
 export function generateContractTs(spec: RustContractSpec): string {
+  for (const entry of spec.enums) {
+    if (entry.name === "Model") {
+      throw new StaticEvalError(
+        `#[draki_enum] "Model" in ${spec.rsPath} collides with the generated Model interface. Rename the enum.`,
+      );
+    }
+  }
+  const claimedActionKeys = new Map<string, string>();
+  const claimActionKey = (key: string, origin: string): void => {
+    const prev = claimedActionKeys.get(key);
+    if (prev) {
+      throw new StaticEvalError(
+        `Generated actions key "${key}" in ${spec.rsPath} collides between ${prev} and ${origin}. Rename one of them.`,
+      );
+    }
+    claimedActionKeys.set(key, origin);
+  };
   const enumNames = new Set(spec.enums.map((e) => e.name));
   const structList = spec.structs ?? [];
   const structByName = new Map(structList.map((s) => [s.name, s]));
@@ -246,8 +263,10 @@ export function generateContractTs(spec: RustContractSpec): string {
   for (const f of spec.fields) {
     const pascal = toPascalCase(f.name);
     if (f.autoToggle) {
+      const key = toCamelCase(`toggle_${f.name}`);
+      claimActionKey(key, `field ${f.name} toggle`);
       actionEntries.push(
-        `  ${toCamelCase(`toggle_${f.name}`)}: createContractAction<[]>("Toggle${pascal}"),`,
+        `  ${key}: createContractAction<[]>("Toggle${pascal}"),`,
       );
     }
     if (f.autoSet) {
@@ -255,14 +274,17 @@ export function generateContractTs(spec: RustContractSpec): string {
       const opts = f.enumName
         ? `{ payload: true, enumType: ${JSON.stringify(f.enumName)} }`
         : "{ payload: true }";
+      const key = toCamelCase(`set_${f.name}`);
+      claimActionKey(key, `field ${f.name} set`);
       actionEntries.push(
-        `  ${toCamelCase(`set_${f.name}`)}: createContractAction<[value: ${inputType}]>("Set${pascal}", ${opts}),`,
+        `  ${key}: createContractAction<[value: ${inputType}]>("Set${pascal}", ${opts}),`,
       );
     }
   }
   for (const m of spec.methods) {
     if (m.kind !== "action" && m.kind !== "async_action") continue;
     const key = toCamelCase(m.name);
+    claimActionKey(key, `method ${m.name}`);
     const variant = JSON.stringify(toPascalCase(m.name));
     if (m.params.length === 0) {
       actionEntries.push(`  ${key}: createContractAction<[]>(${variant}),`);

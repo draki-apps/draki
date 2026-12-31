@@ -37,37 +37,10 @@ type ComponentFn = ((props: any) => unknown) & {
 };
 
 /**
- * Built-in lowercase MDX Prose tag helpers from `@draki/mdx` (and `@mdx-js/mdx`'s
- * `_createMdxContent`) rely on parent tags inspecting already-evaluated tagged
- * child `RawHNode`s (e.g. `pre` reading `code`, `ol` reading `li`, `tr` reading `td`).
- * Keeping these exact internal MDX functions eager preserves 100% compatibility
- * while all user components and `Context.Provider` expand lazily top-down.
+ * `@draki/mdx` marks prose components and compiled `_createMdxContent` with this
+ * symbol. User components that happen to share those names stay lazy.
  */
-const EAGER_MDX_COMPONENT_NAMES = new Set([
-  "_createMdxContent",
-  "wrapper",
-  "p",
-  "strong",
-  "em",
-  "del",
-  "a",
-  "br",
-  "code",
-  "pre",
-  "blockquote",
-  "hr",
-  "input",
-  "li",
-  "ul",
-  "ol",
-  "img",
-  "th",
-  "td",
-  "tr",
-  "thead",
-  "tbody",
-  "table",
-]);
+const DRAKI_MDX_EAGER_SYMBOL = Symbol.for("draki.mdx.eager");
 
 const COMPONENT_STACK_KEY = Symbol.for("draki.componentEvalStack");
 const globalStore = globalThis as Record<symbol, string[] | undefined>;
@@ -287,11 +260,8 @@ function createElementInternal(
 
     const componentName = type.displayName || type.name || "Anonymous";
 
-    if (
-      type[DRAKI_CONTEXT_PROVIDER_SYMBOL] === undefined &&
-      !type.displayName &&
-      EAGER_MDX_COMPONENT_NAMES.has(type.name)
-    ) {
+    const eagerMarked = (type as { [DRAKI_MDX_EAGER_SYMBOL]?: boolean })[DRAKI_MDX_EAGER_SYMBOL] === true;
+    if (type[DRAKI_CONTEXT_PROVIDER_SYMBOL] === undefined && eagerMarked) {
       let evaluated: unknown;
       componentEvalStack.push(componentName);
       try {

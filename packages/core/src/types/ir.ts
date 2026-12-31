@@ -206,7 +206,7 @@ export type EffectArgExpr =
   | { kind: "string"; value: string }
   | { kind: "number"; value: number }
   | { kind: "boolean"; value: boolean }
-  | { kind: "state"; field: string; index_var?: string; key_expr?: IrExpr }
+  | { kind: "state"; field: string; source?: StateSource; index_var?: string; key_expr?: IrExpr }
   | { kind: "param"; name: string }
   | { kind: "route_pathname" };
 
@@ -229,6 +229,8 @@ export type LocalStateOp =
       op: "push_from";
       field: string;
       source_field: string;
+      /** Set when the source field lives on the contract model (`source: "data"`). */
+      source?: StateSource;
       trim: boolean;
       skip_empty: boolean;
       index_var?: string;

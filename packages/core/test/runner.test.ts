@@ -229,4 +229,15 @@ describe("draki runner draki.json parsing & bundle.wasm.mountId forwarding", () 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("rejects unknown runner flags instead of ignoring them", async () => {
+    await assert.rejects(
+      () => runRunner(["build", "--not-a-flag"]),
+      (err: unknown) => err instanceof StaticEvalError && /Unknown runner flag/.test(err.message),
+    );
+    await assert.rejects(
+      () => runRunner(["eval", "--entry"]),
+      (err: unknown) => err instanceof StaticEvalError && /requires a value/.test(err.message),
+    );
+  });
 });

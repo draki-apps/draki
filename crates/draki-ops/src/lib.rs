@@ -62,7 +62,32 @@ pub fn str_fmt(prefix: impl AsRef<str>, val: impl Display, suffix: impl AsRef<st
 }
 
 pub fn num_fmt(val: f32, suffix: impl AsRef<str>) -> String {
-    format!("{val:.0}{}", suffix.as_ref())
+    let suffix = suffix.as_ref();
+    format!("{}{suffix}", format_num_fmt_value(val))
+}
+
+fn format_num_fmt_value(val: f32) -> String {
+    if val.is_finite() {
+        let nearest = val.round();
+        if (val - nearest).abs() <= 1e-4 && nearest.abs() < 1.0e15 {
+            return format!("{}", nearest as i64);
+        }
+        let mut text = format!("{val:.4}");
+        if text.contains('.') {
+            while text.ends_with('0') {
+                text.pop();
+            }
+            if text.ends_with('.') {
+                text.pop();
+            }
+        }
+        return text;
+    }
+    format!("{val}")
+}
+
+pub fn unwrap_or<T: Clone>(opt: Option<T>, default: T) -> T {
+    opt.unwrap_or(default)
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +270,12 @@ mod tests {
         assert!(opt_str_eq(get(["a".to_string()], 0), "a"));
         assert_eq!(unwrap_or_str(None::<String>, "Direct"), "Direct");
         assert_eq!(num_fmt(14.0, "px"), "14px");
+        assert_eq!(num_fmt(42.0, "%"), "42%");
+        assert_eq!(num_fmt(1.5, "px"), "1.5px");
+        assert_eq!(num_fmt(99.6, "%"), "99.6%");
+        assert_eq!(unwrap_or(Some(3_i32), 0), 3);
+        assert!(unwrap_or(None::<bool>, true));
+        assert_eq!(unwrap_or(Some("ok".to_string()), "no".to_string()), "ok");
     }
 
     #[test]

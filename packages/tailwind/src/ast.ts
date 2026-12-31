@@ -86,7 +86,7 @@ function extractDirectDeclarationsFromSlice(css: string, startIdx: number): CssD
     const colon = trimmed.indexOf(":");
     if (colon <= 0) return;
     const property = trimmed.slice(0, colon).trim();
-    const value = trimmed.slice(colon + 1).trim();
+    const value = trimmed.slice(colon + 1).trim().replace(/\s*!important\s*$/i, "").trim();
     if (property.length > 0) {
       decls.push({ property, value });
     }
@@ -151,17 +151,33 @@ function extractDirectDeclarationsFromSlice(css: string, startIdx: number): CssD
  * Extracts declarations from a LightningCSS `style` rule including any nested
  * `@supports (...) { ... }` progressive-enhancement blocks in source order.
  */
+interface CssSourceLoc {
+  line: number;
+  column: number;
+}
+
+interface NestedCssRule {
+  type?: string;
+  value?: {
+    loc?: CssSourceLoc;
+    rules?: NestedCssRule[];
+    selectors?: unknown[];
+    name?: string | string[];
+    query?: unknown;
+  };
+}
+
 function extractRuleDeclarations(
   css: string,
   lineOffsets: readonly number[],
-  styleRuleValue: Record<string, any>,
+  styleRuleValue: { loc?: CssSourceLoc; rules?: NestedCssRule[] },
 ): CssDeclaration[] {
   const decls = extractDirectDeclarationsFromSlice(css, offsetFromLoc(lineOffsets, styleRuleValue.loc));
 
-  const walkNested = (nestedRules: any[] | undefined): void => {
+  const walkNested = (nestedRules: readonly NestedCssRule[] | undefined): void => {
     if (!Array.isArray(nestedRules)) return;
     for (const sub of nestedRules) {
-      if (sub.type === "supports") {
+      if (sub.type === "style" || sub.type === "supports" || sub.type === "media") {
         decls.push(
           ...extractDirectDeclarationsFromSlice(css, offsetFromLoc(lineOffsets, sub.value?.loc)),
         );
@@ -193,7 +209,7 @@ function extractRuleDeclarations(
   return decls;
 }
 
-function isRootOrHostSelector(selectors: any[]): boolean {
+function isRootOrHostSelector(selectors: unknown[]): boolean {
   if (!Array.isArray(selectors) || selectors.length === 0) return false;
   return selectors.some(
     (sel) =>
@@ -205,14 +221,26 @@ function isRootOrHostSelector(selectors: any[]): boolean {
 }
 
 function parseMediaContext(
-  mediaValue: any,
+  mediaValue: NestedCssRule["value"],
   inheritedDark: boolean,
 ): { dark: boolean; unsupportedMedia?: string } {
-  const queries = mediaValue?.query?.mediaQueries;
+  const query = mediaValue?.query as { mediaQueries?: unknown[] } | undefined;
+  const queries = query?.mediaQueries;
   if (!Array.isArray(queries) || queries.length !== 1) {
     return { dark: inheritedDark, unsupportedMedia: "complex @media query" };
   }
-  const q = queries[0];
+  const q = queries[0] as {
+    qualifier?: unknown;
+    mediaType?: string;
+    condition?: {
+      type?: string;
+      value?: {
+        type?: string;
+        name?: string;
+        value?: { type?: string; value?: string };
+      };
+    };
+  };
   if (q.qualifier !== null || (q.mediaType !== "all" && q.mediaType !== "screen")) {
     return { dark: inheritedDark, unsupportedMedia: `@media ${q.mediaType}` };
   }
@@ -233,7 +261,7 @@ function parseMediaContext(
 }
 
 function parseUtilitySelector(
-  selectorComponents: any[],
+  selectorComponents: unknown,
   mediaDark: boolean,
   unsupportedMedia?: string,
 ): { token: string; selector?: CssRuleSelector; error?: string } | null {
@@ -250,7 +278,15 @@ function parseUtilitySelector(
     errorReason ??= reason;
   };
 
-  for (const comp of selectorComponents) {
+  for (const rawComp of selectorComponents) {
+    const comp = rawComp as {
+      type?: string;
+      name?: string;
+      kind?: string;
+      selectors?: unknown[][];
+      argument?: unknown;
+      operation?: { operator?: string; value?: unknown };
+    };
     if (comp.type === "class") {
       if (token !== undefined) recordError(`chained class ".${comp.name}"`);
       else token = comp.name;
@@ -276,8 +312,8 @@ function parseUtilitySelector(
           innerSels.length === 1 &&
           Array.isArray(innerSels[0]) &&
           innerSels[0].length === 1 &&
-          innerSels[0][0]?.type === "attribute" &&
-          innerSels[0][0]?.name === "data-draki-dark"
+          (innerSels[0][0] as { type?: string; name?: string } | undefined)?.type === "attribute" &&
+          (innerSels[0][0] as { type?: string; name?: string } | undefined)?.name === "data-draki-dark"
         ) {
           dark = true;
           continue;
@@ -291,7 +327,7 @@ function parseUtilitySelector(
     }
 
     if (comp.type === "attribute") {
-      const attrName: string = comp.name;
+      const attrName = comp.name ?? "";
       if (attrName === "data-draki-dark") {
         dark = true;
         continue;
@@ -315,7 +351,7 @@ function parseUtilitySelector(
       continue;
     }
 
-    recordError(comp.type);
+    recordError(comp.type ?? "selector");
   }
 
   if (!token) return null;
@@ -348,27 +384,20 @@ function parseUtilitySelector(
  * and cascade-ordered `CompiledStyleRule` entries indexed by unescaped candidate token.
  */
 export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
-  const normCss = lightningcss
-    .transform({
-      filename: "draki-tailwind.css",
-      code: Buffer.from(rawCss),
-      minify: false,
-    })
-    .code.toString();
-
-  const lineOffsets = buildLineOffsets(normCss);
+  const lineOffsets = buildLineOffsets(rawCss);
   const themeVars = new Map<string, string>();
   const rulesByToken = new Map<string, Array<{ order: number; rule: CompiledStyleRule }>>();
   const errorsByToken = new Map<string, string>();
   let orderCounter = 0;
 
-  let ast: any;
+  let ast: { rules?: NestedCssRule[] } | undefined;
   lightningcss.transform({
     filename: "draki-tailwind.css",
-    code: Buffer.from(normCss),
+    code: Buffer.from(rawCss),
+    minify: false,
     visitor: {
       StyleSheet(sheet) {
-        ast = sheet;
+        ast = sheet as { rules?: NestedCssRule[] };
       },
     },
   });
@@ -378,7 +407,7 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
   }
 
   const walkRules = (
-    rules: any[],
+    rules: NestedCssRule[],
     layerName: string | null,
     mediaDark: boolean,
     unsupportedMedia?: string,
@@ -396,7 +425,7 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
         const propName = rule.value?.name;
         if (typeof propName === "string" && propName.startsWith("--")) {
           const decls = extractDirectDeclarationsFromSlice(
-            normCss,
+            rawCss,
             offsetFromLoc(lineOffsets, rule.value?.loc),
           );
           const initDecl = decls.find((d) => d.property === "initial-value");
@@ -428,8 +457,9 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
         if (!Array.isArray(selectors)) continue;
 
         // Collect theme / `:root` custom properties.
+        if (!rule.value) continue;
         if (isRootOrHostSelector(selectors)) {
-          const decls = extractRuleDeclarations(normCss, lineOffsets, rule.value);
+          const decls = extractRuleDeclarations(rawCss, lineOffsets, rule.value);
           for (const d of decls) {
             if (d.property.startsWith("--")) {
               themeVars.set(d.property, d.value);
@@ -441,7 +471,7 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
         // Skip keyframes/base resets outside utilities & unlayered user rules.
         if (layerName === "base" || layerName === "theme") continue;
 
-        const decls = extractRuleDeclarations(normCss, lineOffsets, rule.value);
+        const decls = extractRuleDeclarations(rawCss, lineOffsets, rule.value);
         for (const selComponents of selectors) {
           const parsedSel = parseUtilitySelector(selComponents, mediaDark, unsupportedMedia);
           if (!parsedSel) continue;

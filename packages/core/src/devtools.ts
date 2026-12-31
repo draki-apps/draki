@@ -325,12 +325,54 @@ function summarizeExpr(expr: IrExpr): string {
       return JSON.stringify(expr.value);
     case "literal_string_list":
       return JSON.stringify(expr.values);
+    case "literal_struct": {
+      const fields = Object.entries(expr.fields)
+        .map(([key, value]) => `${key}:${summarizeExpr(value)}`)
+        .join(",");
+      return expr.struct_name ? `${expr.struct_name}{${fields}}` : `{${fields}}`;
+    }
+    case "literal_struct_list":
+      return `${expr.struct_name ?? "struct"}[${expr.items.length}]`;
     case "method_call":
       return `call:${expr.method}()`;
     case "op_call":
       return `op:${expr.op}()`;
+    case "op_lambda":
+      return `(${expr.params.join(",")}) => ${summarizeExpr(expr.body)}`;
+    case "op_var":
+      return expr.path && expr.path.length > 0 ? `${expr.name}.${expr.path.join(".")}` : expr.name;
+    case "route_pathname":
+      return "route.pathname";
+    case "route_hash":
+      return "route.hash";
+    case "route_query":
+      return `query.${expr.key}`;
+    case "route_query_has":
+      return `has_query(${expr.key})`;
+    case "route_is":
+      return `route.is(${expr.href})`;
+    case "route_starts_with":
+      return `route.startsWith(${expr.prefix})`;
+    case "route_can_go_back":
+      return "route.canGoBack";
+    case "route_can_go_forward":
+      return "route.canGoForward";
+    case "route_is_loading":
+      return "route.isLoading";
+    case "route_has_error":
+      return "route.hasError";
+    case "route_error_message":
+      return "route.errorMessage";
+    case "theme_is_dark":
+      return "theme.isDark";
+    case "theme_is_light":
+      return "theme.isLight";
+    case "theme_is_system":
+      return "theme.isSystem";
+    case "theme_name":
+      return "theme.current";
     default:
-      return expr.kind;
+      return "expr";
   }
 }
 

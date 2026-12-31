@@ -9,7 +9,9 @@ import {
   Row,
   Span,
   Text,
+  createContext,
   opener,
+  useContext,
   type DrakiChild,
   type DrakiElement,
   type RawFragment,
@@ -20,9 +22,6 @@ import {
   DRAKI_MDX_CHECKBOX_SYMBOL,
   DRAKI_MDX_CODE_SYMBOL,
   DRAKI_MDX_LI_SYMBOL,
-  DRAKI_MDX_TABLE_CELL_SYMBOL,
-  DRAKI_MDX_TABLE_ROW_SYMBOL,
-  DRAKI_MDX_TABLE_SECTION_SYMBOL,
   extractLanguageFromClassName,
   extractPlainText,
   parseCodeMeta,
@@ -39,6 +38,16 @@ import {
 const DRAKI_HNODE_SYMBOL = Symbol.for("draki.hnode");
 const DRAKI_FRAGMENT_SYMBOL = Symbol.for("draki.fragment");
 const DRAKI_BINDING_SYMBOL = Symbol.for("draki.binding");
+const DRAKI_MDX_EAGER_SYMBOL = Symbol.for("draki.mdx.eager");
+
+function markMdxEager<T extends (...args: never[]) => unknown>(fn: T): T {
+  Object.defineProperty(fn, DRAKI_MDX_EAGER_SYMBOL, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+  return fn;
+}
 
 export type MdxComponentFn = (props: any) => RawHNode | RawFragment | DrakiChild;
 export type MdxComponents = Record<string, MdxComponentFn>;
@@ -84,12 +93,16 @@ export function resetMdxConfig(): void {
  * Merges Tailwind-Typography-style Prose defaults, build-wide overrides, active scoped overrides,
  * and caller-provided `components`.
  */
+const mdxComponentsContext = createContext<MdxComponents | undefined>(undefined);
+
 export function useMDXComponents(overrides?: MdxComponents): MdxComponents {
   const cfg = getMdxConfig();
   const base = createProseComponents(cfg.prose, cfg.components);
   const stack = getComponentStack();
   const merged: MdxComponents = { ...base };
   for (const frame of stack) Object.assign(merged, frame);
+  const fromContext = useContext(mdxComponentsContext);
+  if (fromContext) Object.assign(merged, fromContext);
   if (overrides) Object.assign(merged, overrides);
   return merged;
 }
@@ -147,6 +160,9 @@ function isInlineRichChild(item: unknown): boolean {
   if (typeof item === "string" || typeof item === "number") return true;
   if (isBinding(item)) return true;
   if (isHNode(item) && item.tag === "Span") return true;
+  // MDX component nodes (Callout, custom widgets) are block children.
+  // Pushing them into <RichText> drops or rejects them; flush the inline
+  // buffer and render them beside the surrounding text instead.
   return false;
 }
 
@@ -202,9 +218,9 @@ function renderMixedInlineOrBlock(
   for (const item of flat) {
     if (isInlineRichChild(item)) {
       inlineBuf.push(item);
-    } else if (isHNode(item)) {
+    } else {
       flushInline();
-      blocks.push(item);
+      blocks.push(item as DrakiElement);
     }
   }
   flushInline();
@@ -264,21 +280,6 @@ function buildTaskMarker(checked: boolean): DrakiElement {
       )}
     </Container>
   );
-}
-
-interface TableCellMeta {
-  isHeader: boolean;
-  align?: "start" | "center" | "end";
-  children: unknown;
-}
-
-interface TableRowMeta {
-  cells: TableCellMeta[];
-}
-
-interface TableSectionMeta {
-  kind: "head" | "body";
-  rows: TableRowMeta[];
 }
 
 /**
@@ -504,64 +505,40 @@ export function createProseComponents(
 
     th: (props: { children?: DrakiChild; style?: { textAlign?: string }; align?: string }) => {
       const align = parseCellAlign(props);
-      const cell = (
+      return (
         <Container class="flex-1 px-3 py-2.5">
           {renderMixedInlineOrBlock(props.children, `${t.codeTextSize} font-semibold ${t.headingColor}`, {
             alignX: align,
           })}
         </Container>
       );
-      return tagObject(cell, DRAKI_MDX_TABLE_CELL_SYMBOL, {
-        isHeader: true,
-        align,
-        children: props.children,
-      } satisfies TableCellMeta);
     },
 
     td: (props: { children?: DrakiChild; style?: { textAlign?: string }; align?: string }) => {
       const align = parseCellAlign(props);
-      const cell = (
+      return (
         <Container class="flex-1 px-3 py-2.5">
           {renderMixedInlineOrBlock(props.children, t.bodyText, { alignX: align })}
         </Container>
       );
-      return tagObject(cell, DRAKI_MDX_TABLE_CELL_SYMBOL, {
-        isHeader: false,
-        align,
-        children: props.children,
-      } satisfies TableCellMeta);
     },
 
     tr: ({ children }: { children?: DrakiChild }) => {
       const flat = flattenRawChildren(children).filter((c) => !isWhitespaceOnly(c));
-      const cells = flat
-        .map((c) => readTag<TableCellMeta>(c, DRAKI_MDX_TABLE_CELL_SYMBOL))
-        .filter((m): m is TableCellMeta => m !== undefined);
-      const rowNode = <Row class="w-full items-center">{flat as DrakiChild}</Row>;
-      return tagObject(rowNode, DRAKI_MDX_TABLE_ROW_SYMBOL, { cells } satisfies TableRowMeta);
+      return <Row class="w-full items-center">{flat as DrakiChild}</Row>;
     },
 
     thead: ({ children }: { children?: DrakiChild }) => {
       const flat = flattenRawChildren(children).filter((c) => !isWhitespaceOnly(c));
-      const rows = flat
-        .map((r) => readTag<TableRowMeta>(r, DRAKI_MDX_TABLE_ROW_SYMBOL))
-        .filter((m): m is TableRowMeta => m !== undefined);
-      const sec = (
+      return (
         <Container class={`w-full ${t.tableHeaderBg} ${t.tableRowBorder}`}>
           <Column class="w-full">{flat as DrakiChild}</Column>
         </Container>
       );
-      return tagObject(sec, DRAKI_MDX_TABLE_SECTION_SYMBOL, {
-        kind: "head",
-        rows,
-      } satisfies TableSectionMeta);
     },
 
     tbody: ({ children }: { children?: DrakiChild }) => {
       const flat = flattenRawChildren(children).filter((c) => !isWhitespaceOnly(c));
-      const rows = flat
-        .map((r) => readTag<TableRowMeta>(r, DRAKI_MDX_TABLE_ROW_SYMBOL))
-        .filter((m): m is TableRowMeta => m !== undefined);
       const wrappedRows = flat.map((row, idx) =>
         idx < flat.length - 1 ? (
           <Container key={idx} class={`w-full ${t.tableRowBorder}`}>
@@ -573,11 +550,7 @@ export function createProseComponents(
           </Container>
         ),
       );
-      const sec = <Column class="w-full">{wrappedRows}</Column>;
-      return tagObject(sec, DRAKI_MDX_TABLE_SECTION_SYMBOL, {
-        kind: "body",
-        rows,
-      } satisfies TableSectionMeta);
+      return <Column class="w-full">{wrappedRows}</Column>;
     },
 
     table: ({ children }: { children?: DrakiChild }) => {
@@ -589,6 +562,10 @@ export function createProseComponents(
       );
     },
   };
+
+  for (const fn of Object.values(components)) {
+    if (typeof fn === "function") markMdxEager(fn);
+  }
 
   return { ...components, ...overrides };
 }
@@ -661,12 +638,14 @@ export function Prose({
   } else if (typeof children === "function") {
     body = withMDXComponents(proseMap, () => children(proseMap)) as DrakiChild;
   } else {
-    body = children;
+    body = withMDXComponents(proseMap, () => children) as DrakiChild;
   }
 
   return (
-    <Container class={`w-full ${resolved.maxWidth} ${extraClass}`.trim()}>
-      <Column class={`w-full ${resolved.rootGap}`}>{body}</Column>
-    </Container>
+    <mdxComponentsContext.Provider value={proseMap}>
+      <Container class={`w-full ${resolved.maxWidth} ${extraClass}`.trim()}>
+        <Column class={`w-full ${resolved.rootGap}`}>{body}</Column>
+      </Container>
+    </mdxComponentsContext.Provider>
   );
 }

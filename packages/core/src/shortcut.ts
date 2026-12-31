@@ -262,11 +262,14 @@ function getExprKind(value: unknown): unknown {
   return (value as Record<symbol, unknown>)[DRAKI_EXPR_KIND_SYMBOL];
 }
 
-function assertNoLoopScopedIrExpr(
+function shortcutScope(keysLabel: string, part: "action" | "when"): string {
+  return `useShortcut("${keysLabel}") ${part}`;
+}
+
+export function assertNoLoopScopedIrExpr(
   expr: IrExpr,
-  keysLabel: string,
-  contextLabel: "action" | "when",
-  boundVars: ReadonlySet<string>,
+  context: string,
+  boundVars: ReadonlySet<string> = EMPTY_BOUND_VARS,
 ): void {
   switch (expr.kind) {
     case "state":
@@ -274,29 +277,29 @@ function assertNoLoopScopedIrExpr(
         const scopeDesc =
           expr.index_var !== undefined ? `index "${expr.index_var}"` : "keyed loop scope";
         throw new StaticEvalError(
-          `useShortcut("${keysLabel}") ${contextLabel} cannot reference loop-scoped state "${expr.path.join(".")}" (${scopeDesc}) because shortcuts are registered at page/layout scope outside <For> loops.`,
+          `${context} cannot reference loop-scoped state "${expr.path.join(".")}" (${scopeDesc}) because it is registered outside <For> loops.`,
         );
       }
       return;
     case "loop_item":
       throw new StaticEvalError(
-        `useShortcut("${keysLabel}") ${contextLabel} cannot reference loop-scoped item "${expr.var_name}" because shortcuts are registered at page/layout scope outside <For> loops.`,
+        `${context} cannot reference loop-scoped item "${expr.var_name}" because it is registered outside <For> loops.`,
       );
     case "loop_index":
       throw new StaticEvalError(
-        `useShortcut("${keysLabel}") ${contextLabel} cannot reference loop-scoped index "${expr.var_name}" because shortcuts are registered at page/layout scope outside <For> loops.`,
+        `${context} cannot reference loop-scoped index "${expr.var_name}" because it is registered outside <For> loops.`,
       );
     case "op_var":
       if (!boundVars.has(expr.name)) {
         throw new StaticEvalError(
-          `useShortcut("${keysLabel}") ${contextLabel} cannot reference unbound lambda variable "${expr.name}" outside its enclosing expression.`,
+          `${context} cannot reference unbound lambda variable "${expr.name}" outside its enclosing expression.`,
         );
       }
       return;
     case "op_call":
     case "method_call":
       for (const arg of expr.args) {
-        assertNoLoopScopedIrExpr(arg, keysLabel, contextLabel, boundVars);
+        assertNoLoopScopedIrExpr(arg, context, boundVars);
       }
       return;
     case "op_lambda": {
@@ -304,18 +307,18 @@ function assertNoLoopScopedIrExpr(
       for (const param of expr.params) {
         nextBound.add(param);
       }
-      assertNoLoopScopedIrExpr(expr.body, keysLabel, contextLabel, nextBound);
+      assertNoLoopScopedIrExpr(expr.body, context, nextBound);
       return;
     }
     case "literal_struct":
       for (const fieldExpr of Object.values(expr.fields)) {
-        assertNoLoopScopedIrExpr(fieldExpr, keysLabel, contextLabel, boundVars);
+        assertNoLoopScopedIrExpr(fieldExpr, context, boundVars);
       }
       return;
     case "literal_struct_list":
       for (const itemFields of expr.items) {
         for (const fieldExpr of Object.values(itemFields)) {
-          assertNoLoopScopedIrExpr(fieldExpr, keysLabel, contextLabel, boundVars);
+          assertNoLoopScopedIrExpr(fieldExpr, context, boundVars);
         }
       }
       return;
@@ -332,7 +335,7 @@ function validateShortcutAction(action: ShortcutActionIrValue, keysLabel: string
       );
     }
     for (const arg of action.args ?? []) {
-      assertNoLoopScopedIrExpr(arg, keysLabel, "action", EMPTY_BOUND_VARS);
+      assertNoLoopScopedIrExpr(arg, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
     }
     return;
   }
@@ -351,7 +354,7 @@ function validateShortcutAction(action: ShortcutActionIrValue, keysLabel: string
         );
       }
       if (op.op === "remove_at" && op.index_expr !== undefined) {
-        assertNoLoopScopedIrExpr(op.index_expr, keysLabel, "action", EMPTY_BOUND_VARS);
+        assertNoLoopScopedIrExpr(op.index_expr, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
       }
       if ("index_var" in op && op.index_var !== undefined) {
         throw new StaticEvalError(
@@ -376,32 +379,32 @@ function validateShortcutAction(action: ShortcutActionIrValue, keysLabel: string
         );
       }
       if (op.op === "set_expr") {
-        assertNoLoopScopedIrExpr(op.expr, keysLabel, "action", EMPTY_BOUND_VARS);
+        assertNoLoopScopedIrExpr(op.expr, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
       }
       if (op.op === "set_struct_field") {
-        assertNoLoopScopedIrExpr(op.value, keysLabel, "action", EMPTY_BOUND_VARS);
+        assertNoLoopScopedIrExpr(op.value, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
       }
       if (op.op === "set_struct") {
-        assertNoLoopScopedIrExpr(op.value, keysLabel, "action", EMPTY_BOUND_VARS);
+        assertNoLoopScopedIrExpr(op.value, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
       }
       if (op.op === "push_struct") {
         for (const valExpr of Object.values(op.fields)) {
-          assertNoLoopScopedIrExpr(valExpr, keysLabel, "action", EMPTY_BOUND_VARS);
+          assertNoLoopScopedIrExpr(valExpr, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
         }
       }
       if (op.op === "update_struct_at") {
-        assertNoLoopScopedIrExpr(op.index, keysLabel, "action", EMPTY_BOUND_VARS);
+        assertNoLoopScopedIrExpr(op.index, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
         for (const valExpr of Object.values(op.fields)) {
-          assertNoLoopScopedIrExpr(valExpr, keysLabel, "action", EMPTY_BOUND_VARS);
+          assertNoLoopScopedIrExpr(valExpr, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
         }
         if (op.nested_fields) {
           for (const nested of op.nested_fields) {
-            assertNoLoopScopedIrExpr(nested.value, keysLabel, "action", EMPTY_BOUND_VARS);
+            assertNoLoopScopedIrExpr(nested.value, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
           }
         }
       }
       if (op.op === "toggle_struct_at") {
-        assertNoLoopScopedIrExpr(op.index, keysLabel, "action", EMPTY_BOUND_VARS);
+        assertNoLoopScopedIrExpr(op.index, shortcutScope(keysLabel, "action"), EMPTY_BOUND_VARS);
       }
     }
     return;
@@ -545,7 +548,7 @@ export function lowerShortcutWhen(
         `useShortcut("${keysLabel}", ..., { when }) requires a boolean expression, received untyped expression.`,
       );
     }
-    assertNoLoopScopedIrExpr(binding.expr, keysLabel, "when", EMPTY_BOUND_VARS);
+    assertNoLoopScopedIrExpr(binding.expr, shortcutScope(keysLabel, "when"), EMPTY_BOUND_VARS);
     return { skip: false, value: { kind: "expr", expr: binding.expr } };
   }
   if (

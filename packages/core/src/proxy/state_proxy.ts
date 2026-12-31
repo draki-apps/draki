@@ -24,9 +24,25 @@ function formatStatePath(path: string[]): string {
   return path.length === 0 ? "state" : `state.${path.join(".")}`;
 }
 
+function loopProxyTraps(label: string): Pick<ProxyHandler<object>, "set" | "has"> {
+  return {
+    set() {
+      throw new StaticEvalError(
+        `Cannot mutate symbolic ${label} during compile-time evaluation.`,
+      );
+    },
+    has() {
+      throw new StaticEvalError(
+        `Cannot use 'in' on symbolic ${label} during compile-time evaluation.`,
+      );
+    },
+  };
+}
+
 export function createLoopIndexProxy(varName = "index"): number {
   const binding: LoopIndexBinding = { kind: "loop_index", varName };
   return new Proxy(Object.create(null), {
+    ...loopProxyTraps(`loop index "${varName}"`),
     get(_target, prop) {
       if (prop === DRAKI_BINDING_SYMBOL) return binding;
       if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
@@ -36,7 +52,13 @@ export function createLoopIndexProxy(varName = "index"): number {
           );
         };
       }
-      if (prop === "then" || typeof prop === "symbol") return undefined;
+      if (prop === Symbol.iterator) {
+        throw new StaticEvalError(
+          `Cannot iterate symbolic loop index "${varName}" during compile-time evaluation.`,
+        );
+      }
+      if (prop === "then") return undefined;
+      if (typeof prop === "symbol") return undefined;
       throw new StaticEvalError(
         `Cannot access property "${String(prop)}" on symbolic loop index "${varName}".`,
       );
@@ -49,18 +71,26 @@ export function createLoopItemProxy<T = Record<string, unknown>>(
   path: string[] = [],
 ): T {
   const binding: LoopItemBinding = { kind: "loop_item", varName, path };
+  const expr = path.length > 0 ? `${varName}.${path.join(".")}` : varName;
   return new Proxy(Object.create(null), {
+    ...loopProxyTraps(`loop item "${expr}"`),
     get(_target, prop) {
       if (prop === DRAKI_BINDING_SYMBOL) return binding;
       if (prop === Symbol.toPrimitive || prop === "valueOf" || prop === "toString") {
-        const expr = path.length > 0 ? `${varName}.${path.join(".")}` : varName;
+        return () => {
+          throw new StaticEvalError(
+            `Forbidden implicit JS coercion on symbolic loop item "${expr}". ` +
+              `Pass loop items directly as JSX children or props (e.g. <Text>{${expr}}</Text>).`,
+          );
+        };
+      }
+      if (prop === Symbol.iterator) {
         throw new StaticEvalError(
-          `Forbidden implicit JS coercion on symbolic loop item "${expr}". ` +
-            `Pass loop items directly as JSX children or props (e.g. <Text>{${expr}}</Text>).`,
+          `Cannot iterate symbolic loop item "${expr}" during compile-time evaluation. Use <For> instead.`,
         );
       }
-      if (typeof prop === "symbol") return undefined;
-      return createLoopItemProxy(varName, [...path, prop]);
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      return createLoopItemProxy(varName, [...path, String(prop)]);
     },
   }) as T;
 }

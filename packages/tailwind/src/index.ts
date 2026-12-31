@@ -21,13 +21,18 @@ const DEFAULT_TAILWIND_ENTRY_CSS = [
 
 const req = createRequire(import.meta.url);
 
+function stripCssComments(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, " ");
+}
+
 function buildEntryStylesheet(userCss?: string): string {
   if (!userCss || userCss.trim().length === 0) {
     return DEFAULT_TAILWIND_ENTRY_CSS;
   }
 
-  const hasTailwindImport = /@import\s+["']tailwindcss(?:\/[^"']*)?["']/.test(userCss);
-  const hasDarkVariant = /@custom-variant\s+dark\b/.test(userCss);
+  const detectable = stripCssComments(userCss);
+  const hasTailwindImport = /@import\s+["']tailwindcss(?:\/[^"']*)?["']/.test(detectable);
+  const hasDarkVariant = /@custom-variant\s+dark\b/.test(detectable);
 
   const parts: string[] = [];
   if (!hasTailwindImport) {

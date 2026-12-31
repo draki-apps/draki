@@ -1,4 +1,4 @@
-import type { Alignment, FontWeight, IrGradientStop, IrValue } from "../types.ts";
+import { StaticEvalError, type Alignment, type FontWeight, type IrGradientStop, type IrValue } from "../types.ts";
 import { parseCssColor, splitTopLevelCommas } from "./color.ts";
 
 const ROOT_FONT_SIZE_PX = 16;
@@ -125,6 +125,17 @@ function evalCalcExpr(expr: string): CalcValue | null {
   const parseAtom = (): CalcValue | null => {
     skipWs();
     if (pos >= s.length) return null;
+    if (s[pos] === "+" || s[pos] === "-") {
+      const next = s[pos + 1];
+      const unary = next === "(" || next === "+" || next === "-" || (next !== undefined && /\s/.test(next));
+      if (unary) {
+        const sign = s[pos] === "-" ? -1 : 1;
+        pos++;
+        const inner = parseAtom();
+        if (!inner) return null;
+        return { value: sign * inner.value, unit: inner.unit };
+      }
+    }
     if (s[pos] === "(") {
       pos++;
       const inner = parseAddSub();
@@ -185,6 +196,11 @@ function evalCalcExpr(expr: string): CalcValue | null {
       pos++;
       const right = parseMulDiv();
       if (!right) return null;
+      if (left.unit !== "none" && right.unit !== "none" && left.unit !== right.unit) {
+        throw new StaticEvalError(
+          `Mixed-unit calc() ${op === "+" ? "addition" : "subtraction"} is not supported (${left.unit} ${op} ${right.unit}). Convert both sides to the same unit.`,
+        );
+      }
       const unit: CalcValue["unit"] = left.unit !== "none" ? left.unit : right.unit;
       left = { value: op === "+" ? left.value + right.value : left.value - right.value, unit };
     }

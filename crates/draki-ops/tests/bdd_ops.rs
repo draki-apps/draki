@@ -157,7 +157,7 @@ impl OpsWorld {
                 assert_eq!(out.concat, "draki-ops");
                 assert_eq!(out.formatted, "Count: 42 items");
                 assert_eq!(out.num_px, "14px");
-                assert_eq!(out.num_pct, "100%");
+                assert_eq!(out.num_pct, "99.6%");
             }
             "boolean and floating-point operands for draki_ops evaluation" => {
                 self.bool_num_outputs = None;

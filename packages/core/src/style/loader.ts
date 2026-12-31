@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -126,7 +126,24 @@ function detectCssPath(projectDir: string, explicitCss?: string): string | undef
   return undefined;
 }
 
-const PLUGIN_CACHE = new Map<string, StylePlugin | null>();
+interface StylePluginCacheEntry {
+  plugin: StylePlugin | null;
+  stamps: ReadonlyArray<readonly [string, number]>;
+}
+
+const PLUGIN_CACHE = new Map<string, StylePluginCacheEntry>();
+
+function fileStamp(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+function stampsCurrent(stamps: ReadonlyArray<readonly [string, number]>): boolean {
+  return stamps.every(([path, mtime]) => fileStamp(path) === mtime);
+}
 
 export function clearStylePluginCache(): void {
   PLUGIN_CACHE.clear();
@@ -154,10 +171,10 @@ export async function prepareStylePluginForProject(
   const resolvedCssPath = detectCssPath(absProjectDir, options.cssPath);
   const cacheKey = `${absProjectDir}::${resolvedCssPath ?? ""}::${options.stylePlugin ?? ""}`;
 
-  if (PLUGIN_CACHE.has(cacheKey)) {
-    const cached = PLUGIN_CACHE.get(cacheKey)!;
-    setActiveStylePlugin(cached);
-    return cached;
+  const cached = PLUGIN_CACHE.get(cacheKey);
+  if (cached && stampsCurrent(cached.stamps)) {
+    setActiveStylePlugin(cached.plugin);
+    return cached.plugin;
   }
 
   const projectPkg = await readJsonFile(join(absProjectDir, "package.json"));
@@ -197,13 +214,20 @@ export async function prepareStylePluginForProject(
     );
   }
 
+  const pkgPath = join(absProjectDir, "package.json");
+  const stamps: Array<readonly [string, number]> = [[pkgPath, fileStamp(pkgPath)]];
+  if (resolvedCssPath) stamps.push([resolvedCssPath, fileStamp(resolvedCssPath)]);
+
   if (!chosen) {
-    PLUGIN_CACHE.set(cacheKey, null);
+    PLUGIN_CACHE.set(cacheKey, { plugin: null, stamps });
     setActiveStylePlugin(null);
     return null;
   }
 
-  const mod = (await import(pathToFileURL(chosen.entryPath).href)) as Partial<StylePluginModule>;
+  stamps.push([chosen.entryPath, fileStamp(chosen.entryPath)]);
+  const mod = (await import(
+    `${pathToFileURL(chosen.entryPath).href}?draki_mtime=${fileStamp(chosen.entryPath)}`
+  )) as Partial<StylePluginModule>;
   if (typeof mod.createStylePlugin !== "function") {
     throw new StaticEvalError(
       `Style plugin "${chosen.name}" (${chosen.entryPath}) must export createStylePlugin().`,
@@ -215,7 +239,7 @@ export async function prepareStylePluginForProject(
     ...(resolvedCssPath ? { cssPath: resolvedCssPath } : {}),
   });
 
-  PLUGIN_CACHE.set(cacheKey, plugin);
+  PLUGIN_CACHE.set(cacheKey, { plugin, stamps });
   setActiveStylePlugin(plugin);
   return plugin;
 }

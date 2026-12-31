@@ -267,6 +267,31 @@ function renderNode(node: IrNode, indent: number): string {
     }
   }
 
+  if (node.attrs) {
+    for (const [key, val] of Object.entries(node.attrs)) {
+      const formatted = formatAttrValue(val);
+      if (formatted !== null) {
+        attrs.push(`${key}="${escapeXml(formatted)}"`);
+      }
+    }
+  }
+
+  if (node.data_styles) {
+    for (const rule of node.data_styles) {
+      const bits: string[] = [];
+      const cond = formatAttrValue(rule.cond);
+      if (cond !== null) bits.push(`when ${cond}`);
+      if (rule.value !== undefined) bits.push(`=${rule.value}`);
+      if (rule.props) {
+        for (const [key, val] of Object.entries(rule.props)) {
+          const formatted = formatAttrValue(val);
+          if (formatted !== null) bits.push(`${key}=${formatted}`);
+        }
+      }
+      attrs.push(`data-style-${rule.attr}="${escapeXml(bits.join(" "))}"`);
+    }
+  }
+
   if (node.states) {
     const prefixMap: Record<string, string> = {
       hovered: "hover",
