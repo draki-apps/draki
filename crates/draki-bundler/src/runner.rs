@@ -375,21 +375,20 @@ fn find_tool_in_dirs<'a>(tool: &str, dirs: impl IntoIterator<Item = &'a Path>) -
     None
 }
 
+#[cfg(unix)]
 fn is_executable_candidate(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|meta| meta.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|meta| meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_candidate(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// WASM crate layout derived from `Cargo.toml` `[lib]` / `src/lib.rs`.
@@ -402,7 +401,7 @@ pub struct WasmCargoLayout {
 /// Inspects `project_dir/Cargo.toml` so WASM builds use the cdylib/`[lib]` name, never an auxiliary bin.
 pub fn inspect_wasm_cargo_layout(project_dir: &Path) -> Option<WasmCargoLayout> {
     let manifest = project_dir.join("Cargo.toml");
-    let raw = std::fs::read_to_string(&manifest).ok()?;
+    let raw = fs::read_to_string(&manifest).ok()?;
     let doc: toml::Value = toml::from_str(&raw).ok()?;
     let package_name = doc
         .get("package")
