@@ -556,11 +556,21 @@ fn icu_message_formatter_handles_variables_escapes_plurals_selects_and_boundarie
     );
     // Lookahead separates local `{{` from enclosing `{{` across sibling branches.
     assert_eq!(
-        format_template(&en, "{{ {n, plural, one {a}}} other {b}}", &i18n_args!("n" => 1)).unwrap(),
+        format_template(
+            &en,
+            "{{ {n, plural, one {a}}} other {b}}",
+            &i18n_args!("n" => 1)
+        )
+        .unwrap(),
         "{ a}"
     );
     assert_eq!(
-        format_template(&en, "{{ {n, plural, one {a}}} other {b}}", &i18n_args!("n" => 2)).unwrap(),
+        format_template(
+            &en,
+            "{{ {n, plural, one {a}}} other {b}}",
+            &i18n_args!("n" => 2)
+        )
+        .unwrap(),
         "{ b"
     );
     assert_eq!(
@@ -668,6 +678,7 @@ fn engine_supports_nested_json_files_fallbacks_overrides_direction_and_missing_p
     );
 
     let temp_tw = TempFileGuard::new("zh_hant_tw.json", r#"{"greeting":"哈囉，{name}！"}"#);
+    engine.set_allowed_roots(vec![temp_tw.path.parent().unwrap().to_path_buf()]);
     assert_eq!(
         engine
             .load_catalog_file("zh_hant_tw", &temp_tw.path)
@@ -777,6 +788,7 @@ fn engine_supports_nested_json_files_fallbacks_overrides_direction_and_missing_p
         Err(I18nError::InvalidLocale { .. })
     ));
     let missing_path = Path::new("/nonexistent/draki/i18n/catalog.json");
+    engine.set_allowed_roots(vec![PathBuf::from("/")]);
     match engine.load_catalog_file("en", missing_path) {
         Err(I18nError::Io { path, source }) => {
             assert_eq!(path, missing_path);
@@ -872,6 +884,7 @@ fn plugin_integrates_with_lifecycle_and_handles_plugin_effect_commands_across_ta
         "ja.json",
         r#"{"banner":"動的カタログ","items":"{count, plural, other {# 件}}"}"#,
     );
+    engine.set_allowed_roots(vec![temp_ja.path.parent().unwrap().to_path_buf()]);
 
     let mut host = AppLifecycle::with_target_and_capacity(
         "DrakiI18nApp",
@@ -1154,6 +1167,7 @@ fn json_plugin_payloads_typed_arg_hints_drop_raii_and_concurrent_access() {
     host.boot().unwrap();
 
     let temp_de = TempFileGuard::new("de.json", r#"{"hello":"Hallo {name} ({code})!"}"#);
+    engine.set_allowed_roots(vec![temp_de.path.parent().unwrap().to_path_buf()]);
 
     host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
         PLUGIN_NAME,
@@ -1556,9 +1570,18 @@ fn json_resolve_supports_typed_pair_arrays_and_blocks_newline_parameter_smugglin
             r#"{"key":"banner","args":123}"#,
             "must be an object or array",
         ),
-        (r#"{"key":"banner","args":[["only_key"]]}"#, "[key, value] pairs"),
-        (r#"{"key":"banner","args":[[123,"val"]]}"#, "pair key must be a string"),
-        (r#"{"key":"banner","locale":123}"#, "field `locale` must be a string"),
+        (
+            r#"{"key":"banner","args":[["only_key"]]}"#,
+            "[key, value] pairs",
+        ),
+        (
+            r#"{"key":"banner","args":[[123,"val"]]}"#,
+            "pair key must be a string",
+        ),
+        (
+            r#"{"key":"banner","locale":123}"#,
+            "field `locale` must be a string",
+        ),
         (r#"{"args":{"name":"Ada"}}"#, "missing string field `key`"),
     ];
     for (payload, _) in &malformed_cases {

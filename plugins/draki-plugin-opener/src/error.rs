@@ -18,6 +18,12 @@ pub enum OpenerError {
     #[error("target path does not exist: `{}`", path.display())]
     PathNotFound { path: PathBuf },
 
+    #[error("opening executable or script paths is blocked by opener policy: `{}`", path.display())]
+    BlockedExecutable { path: PathBuf },
+
+    #[error("path is outside the configured opener roots: `{}`", path.display())]
+    OutsideAllowedRoot { path: PathBuf },
+
     #[error("failed to launch system opener for `{target}`: {message}")]
     ExecutionFailed { target: String, message: String },
 

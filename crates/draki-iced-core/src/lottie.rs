@@ -32,12 +32,15 @@ pub struct DrakiLottieProgram {
     pub playing: bool,
 }
 
+const MAX_TICK_DT_SECS: f32 = 0.25;
+
 #[derive(Debug)]
 pub struct DrakiLottieState {
     accumulated_secs: f32,
     last_tick: Option<iced::time::Instant>,
     last_replay_epoch: u64,
     cached_frame: Option<usize>,
+    spec_ptr: usize,
     cache: iced::widget::canvas::Cache,
 }
 
@@ -48,6 +51,7 @@ impl Default for DrakiLottieState {
             last_tick: None,
             last_replay_epoch: draki_runtime::anim_debug::anim_replay_epoch(),
             cached_frame: None,
+            spec_ptr: 0,
             cache: iced::widget::canvas::Cache::default(),
         }
     }
@@ -55,25 +59,47 @@ impl Default for DrakiLottieState {
 
 impl DrakiLottieProgram {
     pub fn resolve_frame(&self, elapsed_secs: f32) -> (usize, bool) {
+        self.resolve_frame_with_speed(elapsed_secs, self.speed)
+    }
+
+    /// Resolves a playhead that already includes `dt * speed`, so speed is not applied again.
+    fn resolve_baked_playhead(&self, playhead_secs: f32) -> (usize, bool) {
+        self.resolve_frame_with_speed(playhead_secs, 1.0)
+    }
+
+    fn resolve_frame_with_speed(&self, elapsed_secs: f32, speed: f32) -> (usize, bool) {
         let spec = self.spec;
-        if spec.timeline.is_empty() {
+        let len = spec.timeline.len();
+        if len == 0 {
             return (0, false);
         }
-        let raw_tick = (elapsed_secs * spec.fps * self.speed).max(0.0) as usize;
+        let first = spec.timeline[0];
+        if len <= 1
+            || !spec.fps.is_finite()
+            || spec.fps <= 0.0
+            || !speed.is_finite()
+            || speed <= 0.0
+            || !elapsed_secs.is_finite()
+        {
+            return (first, false);
+        }
+        let elapsed = f64::from(elapsed_secs.max(0.0));
+        let raw_tick_f = (elapsed * f64::from(spec.fps) * f64::from(speed)).floor();
+        if !raw_tick_f.is_finite() || raw_tick_f < 0.0 {
+            return (first, false);
+        }
         if self.looping {
-            let frame_idx = spec
-                .timeline
-                .get(raw_tick % spec.timeline.len())
-                .copied()
-                .unwrap_or(0);
+            let wrapped = (raw_tick_f % (len as f64)) as usize;
+            let frame_idx = spec.timeline.get(wrapped).copied().unwrap_or(first);
             (frame_idx, true)
         } else {
-            let last = spec.timeline.len() - 1;
-            let frame_idx = spec
-                .timeline
-                .get(raw_tick.min(last))
-                .copied()
-                .unwrap_or(0);
+            let last = len - 1;
+            let raw_tick = if raw_tick_f >= last as f64 {
+                last
+            } else {
+                raw_tick_f as usize
+            };
+            let frame_idx = spec.timeline.get(raw_tick).copied().unwrap_or(first);
             (frame_idx, raw_tick < last)
         }
     }
@@ -82,23 +108,40 @@ impl DrakiLottieProgram {
         draki_runtime::anim_debug::anim_scrub_secs().unwrap_or(state.accumulated_secs)
     }
 
+    fn invalidate_for_spec(&self, state: &mut DrakiLottieState) {
+        let spec_ptr = std::ptr::from_ref(self.spec) as usize;
+        if state.spec_ptr == spec_ptr {
+            return;
+        }
+        state.spec_ptr = spec_ptr;
+        state.accumulated_secs = 0.0;
+        state.last_tick = None;
+        state.cached_frame = None;
+        state.cache.clear();
+    }
+
+    fn remember_frame(state: &mut DrakiLottieState, frame_idx: usize) {
+        if state.cached_frame != Some(frame_idx) {
+            state.cache.clear();
+            state.cached_frame = Some(frame_idx);
+        }
+    }
+
     fn tick(&self, state: &mut DrakiLottieState, now: iced::time::Instant) -> bool {
+        self.invalidate_for_spec(state);
         let replay_epoch = draki_runtime::anim_debug::anim_replay_epoch();
         if replay_epoch != state.last_replay_epoch {
             state.last_replay_epoch = replay_epoch;
             state.accumulated_secs = 0.0;
             let scrubbed = draki_runtime::anim_debug::anim_scrub_secs();
             let paused = draki_runtime::anim_debug::is_anim_paused();
-            state.last_tick = if self.playing && !paused && scrubbed.is_none() {
-                Some(now)
-            } else {
-                None
-            };
             let elapsed = scrubbed.unwrap_or(0.0);
             let (frame_idx, still_running) = self.resolve_frame(elapsed);
             state.cache.clear();
             state.cached_frame = Some(frame_idx);
-            return self.playing && !paused && scrubbed.is_none() && still_running;
+            let running = self.playing && !paused && scrubbed.is_none() && still_running;
+            state.last_tick = if running { Some(now) } else { None };
+            return running;
         }
 
         if let Some(scrub) = draki_runtime::anim_debug::anim_scrub_secs() {
@@ -113,23 +156,51 @@ impl DrakiLottieProgram {
 
         if !self.playing || draki_runtime::anim_debug::is_anim_paused() {
             state.last_tick = None;
-            let (frame_idx, _) = self.resolve_frame(state.accumulated_secs);
-            if state.cached_frame != Some(frame_idx) {
-                state.cache.clear();
-                state.cached_frame = Some(frame_idx);
-            }
+            let (frame_idx, _) = self.resolve_baked_playhead(state.accumulated_secs);
+            Self::remember_frame(state, frame_idx);
+            return false;
+        }
+
+        let speed = if self.speed.is_finite() && self.speed > 0.0 {
+            self.speed
+        } else {
+            0.0
+        };
+        let fps_ok = self.spec.fps.is_finite() && self.spec.fps > 0.0;
+        if speed == 0.0 || !fps_ok || self.spec.timeline.len() <= 1 {
+            state.last_tick = None;
+            let (frame_idx, _) = self.resolve_frame(0.0);
+            Self::remember_frame(state, frame_idx);
             return false;
         }
 
         let scale = draki_runtime::anim_debug::anim_time_scale();
+        let scale = if scale.is_finite() && scale >= 0.0 {
+            scale
+        } else {
+            0.0
+        };
         if let Some(last) = state.last_tick {
-            state.accumulated_secs += now.saturating_duration_since(last).as_secs_f32() * scale;
+            let dt = now.saturating_duration_since(last).as_secs_f32();
+            let dt = if dt.is_finite() {
+                dt.clamp(0.0, MAX_TICK_DT_SECS)
+            } else {
+                0.0
+            };
+            state.accumulated_secs += dt * scale * speed;
+            if !state.accumulated_secs.is_finite() {
+                state.accumulated_secs = 0.0;
+            } else if self.looping {
+                let duration = self.spec.timeline.len() as f32 / self.spec.fps;
+                if duration.is_finite() && duration > 0.0 {
+                    state.accumulated_secs = state.accumulated_secs.rem_euclid(duration);
+                }
+            }
         }
-        state.last_tick = Some(now);
-        let (frame_idx, still_running) = self.resolve_frame(state.accumulated_secs);
-        if state.cached_frame != Some(frame_idx) {
-            state.cache.clear();
-            state.cached_frame = Some(frame_idx);
+        let (frame_idx, still_running) = self.resolve_baked_playhead(state.accumulated_secs);
+        Self::remember_frame(state, frame_idx);
+        if still_running {
+            state.last_tick = Some(now);
         }
         still_running
     }
@@ -343,7 +414,11 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiLottieProgram {
         bounds: iced::Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<iced::widget::canvas::Geometry> {
-        let (frame_idx, _) = self.resolve_frame(self.effective_elapsed(state));
+        let (frame_idx, _) = if draki_runtime::anim_debug::anim_scrub_secs().is_some() {
+            self.resolve_frame(self.effective_elapsed(state))
+        } else {
+            self.resolve_baked_playhead(state.accumulated_secs)
+        };
         let geom = state.cache.draw(renderer, bounds.size(), |frame| {
             paint_lottie_frame(frame, self.spec, frame_idx, bounds);
         });
@@ -364,6 +439,17 @@ mod tests {
         shapes: &[],
         frames: &[(0, 0), (0, 0), (0, 0)],
         timeline: &[2, 0, 1],
+    };
+
+    const ALT_SPEC: DrakiLottieSpec = DrakiLottieSpec {
+        width: 80.0,
+        height: 60.0,
+        fps: 20.0,
+        ops: &[],
+        pts: &[],
+        shapes: &[],
+        frames: &[(0, 0), (0, 0)],
+        timeline: &[1, 0],
     };
 
     const EMPTY_SPEC: DrakiLottieSpec = DrakiLottieSpec {
@@ -627,6 +713,90 @@ mod tests {
     }
 
     #[test]
+    fn static_and_invalid_lottie_does_not_keep_running_and_speed_is_incremental() {
+        let still = DrakiLottieProgram {
+            spec: &SAMPLE_SPEC,
+            speed: 1.0,
+            looping: true,
+            playing: true,
+        };
+        // timeline length 1 must not request continuous redraws.
+        const SINGLE: DrakiLottieSpec = DrakiLottieSpec {
+            width: 64.0,
+            height: 64.0,
+            fps: 24.0,
+            ops: &[],
+            pts: &[],
+            shapes: &[],
+            frames: &[(0, 0)],
+            timeline: &[0],
+        };
+        let single_prog = DrakiLottieProgram {
+            spec: &SINGLE,
+            ..still
+        };
+        assert_eq!(single_prog.resolve_frame(1.0), (0, false));
+        for bad_speed in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let bad = DrakiLottieProgram {
+                speed: bad_speed,
+                ..still
+            };
+            assert_eq!(bad.resolve_frame(0.4).1, false, "{bad_speed}");
+        }
+        const BAD_FPS: DrakiLottieSpec = DrakiLottieSpec {
+            fps: 0.0,
+            ..SAMPLE_SPEC
+        };
+        let bad_fps_prog = DrakiLottieProgram {
+            spec: &BAD_FPS,
+            ..still
+        };
+        assert_eq!(bad_fps_prog.resolve_frame(0.4).1, false);
+
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        draki_runtime::anim_debug::reset_anim_debug();
+        let t0 = iced::time::Instant::now();
+        let mut state = DrakiLottieState::default();
+        let slow = DrakiLottieProgram {
+            spec: &SAMPLE_SPEC,
+            speed: 1.0,
+            looping: true,
+            playing: true,
+        };
+        assert!(slow.tick(&mut state, t0));
+        assert!(slow.tick(&mut state, t0 + std::time::Duration::from_millis(50)));
+        assert!((state.accumulated_secs - 0.05).abs() < 1e-3);
+        let fast = DrakiLottieProgram { speed: 2.0, ..slow };
+        assert!(fast.tick(&mut state, t0 + std::time::Duration::from_millis(100)));
+        assert!(
+            (state.accumulated_secs - 0.15).abs() < 1e-3,
+            "speed change must not rescale history, got {}",
+            state.accumulated_secs
+        );
+        let swapped = DrakiLottieProgram {
+            spec: &ALT_SPEC,
+            speed: 1.0,
+            looping: true,
+            playing: true,
+        };
+        assert!(swapped.tick(&mut state, t0 + std::time::Duration::from_millis(120)));
+        assert!(state.accumulated_secs.abs() < 1e-5);
+        assert_eq!(state.cached_frame, Some(1));
+        assert!(state.last_tick.is_some());
+        let finished = DrakiLottieProgram {
+            spec: &SAMPLE_SPEC,
+            speed: 1.0,
+            looping: false,
+            playing: true,
+        };
+        let mut done = DrakiLottieState::default();
+        assert!(finished.tick(&mut done, t0));
+        let before = done.last_tick;
+        assert!(!finished.tick(&mut done, t0 + std::time::Duration::from_millis(500)));
+        assert_eq!(done.last_tick, before);
+    }
+
+    #[test]
     fn bounds_safe_lottie_decoding_handles_empty_out_of_range_truncated_and_valid_specs() {
         // Empty frames or out-of-range frame indices must return None without panicking.
         assert!(resolve_frame_shapes(&EMPTY_FRAMES_SPEC, 0).is_none());
@@ -693,9 +863,14 @@ mod tests {
             pt_start: usize::MAX,
             ..VALID_SHAPE
         };
-        let (_, move_overflow_ops) =
-            build_shape_path(&TRUNCATED_OPS_AND_PTS_SPEC, &move_overflow_shape, 0.0, 0.0, 1.0)
-                .expect("move overflow path");
+        let (_, move_overflow_ops) = build_shape_path(
+            &TRUNCATED_OPS_AND_PTS_SPEC,
+            &move_overflow_shape,
+            0.0,
+            0.0,
+            1.0,
+        )
+        .expect("move overflow path");
         assert_eq!(move_overflow_ops, 0);
 
         let cubic_overflow_shape = DrakiLottieShape {
@@ -704,9 +879,14 @@ mod tests {
             pt_start: usize::MAX - 3,
             ..VALID_SHAPE
         };
-        let (_, cubic_overflow_ops) =
-            build_shape_path(&TRUNCATED_OPS_AND_PTS_SPEC, &cubic_overflow_shape, 0.0, 0.0, 1.0)
-                .expect("cubic overflow path");
+        let (_, cubic_overflow_ops) = build_shape_path(
+            &TRUNCATED_OPS_AND_PTS_SPEC,
+            &cubic_overflow_shape,
+            0.0,
+            0.0,
+            1.0,
+        )
+        .expect("cubic overflow path");
         assert_eq!(cubic_overflow_ops, 0);
 
         // Non-finite points and transformed coordinate overflow break before trailing Close.

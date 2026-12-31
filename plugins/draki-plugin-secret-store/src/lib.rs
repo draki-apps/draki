@@ -60,7 +60,7 @@ impl PartialEq for SecretValue {
         }
         let mut diff = 0u8;
         for (&a, &b) in lhs.iter().zip(rhs.iter()) {
-            diff |= a ^ b;
+            diff |= std::hint::black_box(a ^ b);
         }
         std::hint::black_box(diff) == 0
     }
@@ -117,6 +117,23 @@ pub trait SecretBackend: Send + Sync {
     fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError>;
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError>;
 
+    /// Replaces `key` and returns the previous value. Backends should hold one lock across the
+    /// read and write. The default implementation is get-then-set.
+    fn rotate(
+        &self,
+        service: &str,
+        key: &str,
+        value: &SecretValue,
+    ) -> Result<Option<SecretValue>, SecretStoreError> {
+        let previous = match self.get(service, key) {
+            Ok(existing) => Some(existing),
+            Err(SecretStoreError::NotFound { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        self.set(service, key, value)?;
+        Ok(previous)
+    }
+
     /// Declares the target platforms supported by this backend.
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         ALL_TARGETS
@@ -141,6 +158,15 @@ impl<B: SecretBackend + ?Sized> SecretBackend for Arc<B> {
         (**self).delete(service, key)
     }
 
+    fn rotate(
+        &self,
+        service: &str,
+        key: &str,
+        value: &SecretValue,
+    ) -> Result<Option<SecretValue>, SecretStoreError> {
+        (**self).rotate(service, key, value)
+    }
+
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         (**self).supported_targets()
     }
@@ -161,17 +187,26 @@ fn map_keyring_error(
     service: &str,
     key: &str,
     err: keyring::Error,
+    secret: Option<&str>,
 ) -> SecretStoreError {
     match err {
         keyring::Error::NoEntry => SecretStoreError::NotFound {
             service: service.to_string(),
             key: key.to_string(),
         },
-        other => SecretStoreError::BackendFailed {
-            operation,
-            message: other.to_string(),
-        },
+        other => {
+            let mut message = other.to_string();
+            if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
+                message = message.replace(secret, "[redacted]");
+            }
+            SecretStoreError::BackendFailed { operation, message }
+        }
     }
+}
+
+fn os_keyring_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().expect("os keyring operation lock poisoned")
 }
 
 impl SecretBackend for OsKeyringBackend {
@@ -179,11 +214,11 @@ impl SecretBackend for OsKeyringBackend {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let entry = keyring::Entry::new(service, key)
-                .map_err(|err| map_keyring_error("get", service, key, err))?;
+                .map_err(|err| map_keyring_error("get", service, key, err, None))?;
             entry
                 .get_password()
                 .map(SecretValue::new)
-                .map_err(|err| map_keyring_error("get", service, key, err))
+                .map_err(|err| map_keyring_error("get", service, key, err, None))
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -199,10 +234,10 @@ impl SecretBackend for OsKeyringBackend {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let entry = keyring::Entry::new(service, key)
-                .map_err(|err| map_keyring_error("set", service, key, err))?;
+                .map_err(|err| map_keyring_error("set", service, key, err, Some(value.expose())))?;
             entry
                 .set_password(value.expose())
-                .map_err(|err| map_keyring_error("set", service, key, err))
+                .map_err(|err| map_keyring_error("set", service, key, err, Some(value.expose())))
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -218,10 +253,10 @@ impl SecretBackend for OsKeyringBackend {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let entry = keyring::Entry::new(service, key)
-                .map_err(|err| map_keyring_error("delete", service, key, err))?;
+                .map_err(|err| map_keyring_error("delete", service, key, err, None))?;
             entry
                 .delete_credential()
-                .map_err(|err| map_keyring_error("delete", service, key, err))
+                .map_err(|err| map_keyring_error("delete", service, key, err, None))
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -231,6 +266,22 @@ impl SecretBackend for OsKeyringBackend {
                 message: "OS keyring is unsupported on wasm32".to_string(),
             })
         }
+    }
+
+    fn rotate(
+        &self,
+        service: &str,
+        key: &str,
+        value: &SecretValue,
+    ) -> Result<Option<SecretValue>, SecretStoreError> {
+        let _guard = os_keyring_lock();
+        let previous = match self.get(service, key) {
+            Ok(existing) => Some(existing),
+            Err(SecretStoreError::NotFound { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        self.set(service, key, value)?;
+        Ok(previous)
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
@@ -294,7 +345,10 @@ impl WebSessionSecretBackend {
     /// Formats a collision-free length-prefixed storage key
     /// `"draki:secret:<service_byte_len>:<service>:<account>"`.
     pub fn storage_key(service: &str, account: &str) -> String {
-        format!("{WEB_SECRET_KEY_PREFIX}{}:{service}:{account}", service.len())
+        format!(
+            "{WEB_SECRET_KEY_PREFIX}{}:{service}:{account}",
+            service.len()
+        )
     }
 }
 
@@ -423,27 +477,38 @@ impl SecretBackend for WebSessionSecretBackend {
         if self.use_session_storage {
             let result = (|| {
                 let storage = browser_session_storage("delete")?;
-                let existing = storage.get_item(&namespaced).map_err(|err| {
-                    SecretStoreError::BackendFailed {
+                let len = storage
+                    .length()
+                    .map_err(|err| SecretStoreError::BackendFailed {
                         operation: "delete",
-                        message: format!("sessionStorage.getItem failed: {err:?}"),
-                    }
-                })?;
-                match existing {
-                    Some(mut previous) => {
-                        previous.zeroize();
-                        storage.remove_item(&namespaced).map_err(|err| {
-                            SecretStoreError::BackendFailed {
+                        message: format!("sessionStorage.length failed: {err:?}"),
+                    })?;
+                let mut found = false;
+                for index in 0..len {
+                    let key_name =
+                        storage
+                            .key(index)
+                            .map_err(|err| SecretStoreError::BackendFailed {
                                 operation: "delete",
-                                message: format!("sessionStorage.removeItem failed: {err:?}"),
-                            }
-                        })
+                                message: format!("sessionStorage.key failed: {err:?}"),
+                            })?;
+                    if key_name.as_deref() == Some(namespaced.as_str()) {
+                        found = true;
+                        break;
                     }
-                    None => Err(SecretStoreError::NotFound {
+                }
+                if !found {
+                    return Err(SecretStoreError::NotFound {
                         service: service.to_string(),
                         key: key.to_string(),
-                    }),
+                    });
                 }
+                storage
+                    .remove_item(&namespaced)
+                    .map_err(|err| SecretStoreError::BackendFailed {
+                        operation: "delete",
+                        message: format!("sessionStorage.removeItem failed: {err:?}"),
+                    })
             })();
             namespaced.zeroize();
             return result;
@@ -529,6 +594,22 @@ impl SecretBackend for InMemorySecretBackend {
             guard.insert(entry_key, secret)
         };
         Ok(())
+    }
+
+    fn rotate(
+        &self,
+        service: &str,
+        key: &str,
+        value: &SecretValue,
+    ) -> Result<Option<SecretValue>, SecretStoreError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .expect("in-memory secret backend mutex poisoned");
+        let entry_key = (service.to_string(), key.to_string());
+        let previous = guard.get(&entry_key).cloned();
+        guard.insert(entry_key, value.clone());
+        Ok(previous)
     }
 
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
@@ -640,14 +721,8 @@ impl<B: SecretBackend> SecretStore<B> {
         new_value: impl Into<SecretValue>,
     ) -> Result<Option<SecretValue>, SecretStoreError> {
         validate_key(key)?;
-        let previous = match self.backend.get(&self.service, key) {
-            Ok(existing) => Some(existing),
-            Err(SecretStoreError::NotFound { .. }) => None,
-            Err(err) => return Err(err),
-        };
         let next = new_value.into();
-        self.backend.set(&self.service, key, &next)?;
-        Ok(previous)
+        self.backend.rotate(&self.service, key, &next)
     }
 }
 
@@ -656,6 +731,7 @@ pub struct SecretStorePlugin<B: SecretBackend = OsKeyringBackend> {
     store: SecretStore<B>,
     keychain_access_group: Option<String>,
     allow_event_get: bool,
+    allow_event_write: bool,
 }
 
 impl SecretStorePlugin<OsKeyringBackend> {
@@ -673,7 +749,9 @@ impl SecretStorePlugin<WebSessionSecretBackend> {
 
 impl<B: SecretBackend> SecretStorePlugin<B> {
     pub fn with_backend(service: impl Into<String>, backend: B) -> Result<Self, SecretStoreError> {
-        Ok(Self::from_store(SecretStore::with_backend(service, backend)?))
+        Ok(Self::from_store(SecretStore::with_backend(
+            service, backend,
+        )?))
     }
 
     pub fn from_store(store: SecretStore<B>) -> Self {
@@ -681,6 +759,7 @@ impl<B: SecretBackend> SecretStorePlugin<B> {
             store,
             keychain_access_group: None,
             allow_event_get: false,
+            allow_event_write: false,
         }
     }
 
@@ -707,6 +786,17 @@ impl<B: SecretBackend> SecretStorePlugin<B> {
 
     pub fn allows_event_get(&self) -> bool {
         self.allow_event_get
+    }
+
+    /// Controls whether broadcast `set` and `delete` events may mutate secrets. Defaults to
+    /// `false` so plaintext secrets are not written through the shared event bus.
+    pub fn with_allow_event_write(mut self, allow: bool) -> Self {
+        self.allow_event_write = allow;
+        self
+    }
+
+    pub fn allows_event_write(&self) -> bool {
+        self.allow_event_write
     }
 
     pub fn store(&self) -> &SecretStore<B> {
@@ -822,8 +912,7 @@ impl<'a> JsonCursor<'a> {
                                 return None;
                             }
                             let combined = 0x10000
-                                + (((u32::from(code) - 0xD800) << 10)
-                                    | (u32::from(low) - 0xDC00));
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
                             out.push(char::from_u32(combined)?);
                         } else if (0xDC00..=0xDFFF).contains(&code) {
                             return None;
@@ -985,9 +1074,7 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
                     }
                 },
                 Err(reason) => {
-                    let _ = ctx
-                        .handle()
-                        .emit_plugin_event(PLUGIN_NAME, "error", reason);
+                    let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", reason);
                 }
             },
             "get" => {
@@ -1018,53 +1105,69 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
                         }
                     },
                     Err(reason) => {
-                        let _ = ctx
-                            .handle()
-                            .emit_plugin_event(PLUGIN_NAME, "error", reason);
+                        let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", reason);
                     }
                 }
             }
-            "set" => match parse_set_payload(&plugin_event.payload) {
-                Ok((key, secret)) => match self.store.set(&key, secret.clone()) {
-                    Ok(()) => {
-                        let _ = ctx
-                            .handle()
-                            .emit_plugin_event(PLUGIN_NAME, "set_result", "true");
-                    }
-                    Err(err) => {
-                        let sanitized = sanitize_error_message(&err.to_string(), Some(&secret));
-                        let _ = ctx
-                            .handle()
-                            .emit_plugin_event(PLUGIN_NAME, "error", sanitized);
-                    }
-                },
-                Err(reason) => {
-                    let _ = ctx
-                        .handle()
-                        .emit_plugin_event(PLUGIN_NAME, "error", reason);
+            "set" => {
+                if !self.allow_event_write {
+                    let _ = ctx.handle().emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        "secret-store `set` over broadcast plugin events is disabled; use SecretStore::set() directly or enable via with_allow_event_write(true)",
+                    );
+                    return;
                 }
-            },
-            "delete" => match parse_key_payload(&plugin_event.payload) {
-                Ok(key) => match self.store.delete(&key) {
-                    Ok(()) => {
-                        let _ = ctx
-                            .handle()
-                            .emit_plugin_event(PLUGIN_NAME, "delete_result", "true");
+                match parse_set_payload(&plugin_event.payload) {
+                    Ok((key, secret)) => match self.store.set(&key, secret.clone()) {
+                        Ok(()) => {
+                            let _ =
+                                ctx.handle()
+                                    .emit_plugin_event(PLUGIN_NAME, "set_result", "true");
+                        }
+                        Err(err) => {
+                            let sanitized = sanitize_error_message(&err.to_string(), Some(&secret));
+                            let _ = ctx
+                                .handle()
+                                .emit_plugin_event(PLUGIN_NAME, "error", sanitized);
+                        }
+                    },
+                    Err(reason) => {
+                        let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", reason);
                     }
-                    Err(err) => {
-                        let _ = ctx.handle().emit_plugin_event(
-                            PLUGIN_NAME,
-                            "error",
-                            sanitize_error_message(&err.to_string(), None),
-                        );
-                    }
-                },
-                Err(reason) => {
-                    let _ = ctx
-                        .handle()
-                        .emit_plugin_event(PLUGIN_NAME, "error", reason);
                 }
-            },
+            }
+            "delete" => {
+                if !self.allow_event_write {
+                    let _ = ctx.handle().emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        "secret-store `delete` over broadcast plugin events is disabled; use SecretStore::delete() directly or enable via with_allow_event_write(true)",
+                    );
+                    return;
+                }
+                match parse_key_payload(&plugin_event.payload) {
+                    Ok(key) => match self.store.delete(&key) {
+                        Ok(()) => {
+                            let _ = ctx.handle().emit_plugin_event(
+                                PLUGIN_NAME,
+                                "delete_result",
+                                "true",
+                            );
+                        }
+                        Err(err) => {
+                            let _ = ctx.handle().emit_plugin_event(
+                                PLUGIN_NAME,
+                                "error",
+                                sanitize_error_message(&err.to_string(), None),
+                            );
+                        }
+                    },
+                    Err(reason) => {
+                        let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", reason);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1072,9 +1175,7 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
 
 #[cfg(test)]
 mod tests {
-    use draki_runtime::{
-        AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, PluginEvent,
-    };
+    use draki_runtime::{AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, PluginEvent};
 
     use super::*;
 
@@ -1187,7 +1288,14 @@ mod tests {
     fn rejects_empty_whitespace_and_control_char_services_and_keys() {
         let backend = Arc::new(InMemorySecretBackend::new());
 
-        for bad_service in ["", "   ", " dev.draki", "dev.draki ", "bad\nservice", "bad\0svc"] {
+        for bad_service in [
+            "",
+            "   ",
+            " dev.draki",
+            "dev.draki ",
+            "bad\nservice",
+            "bad\0svc",
+        ] {
             let err = SecretStore::with_backend(bad_service, Arc::clone(&backend))
                 .err()
                 .expect("invalid service must fail");
@@ -1285,12 +1393,12 @@ mod tests {
             operation,
             message: "keychain locked".to_string(),
         };
-        assert_eq!(failing.set("token", "val").unwrap_err(), expected_err("set"));
-        assert_eq!(failing.get("token").unwrap_err(), expected_err("get"));
         assert_eq!(
-            failing.delete("token").unwrap_err(),
-            expected_err("delete")
+            failing.set("token", "val").unwrap_err(),
+            expected_err("set")
         );
+        assert_eq!(failing.get("token").unwrap_err(), expected_err("get"));
+        assert_eq!(failing.delete("token").unwrap_err(), expected_err("delete"));
         assert_eq!(failing.exists("token").unwrap_err(), expected_err("get"));
         assert_eq!(
             failing.rotate("token", "next").unwrap_err(),
@@ -1396,7 +1504,10 @@ mod tests {
             vec!["keychain-access-groups:TEAM123.dev.draki.app"]
         );
         assert_eq!(
-            backend.get("dev.draki.app", "refresh_token").unwrap().expose(),
+            backend
+                .get("dev.draki.app", "refresh_token")
+                .unwrap()
+                .expose(),
             "tok-abc"
         );
     }
@@ -1488,11 +1599,9 @@ mod tests {
             16,
         );
         let default_rx = default_host.command_receiver();
-        let default_plugin = SecretStorePlugin::with_backend(
-            "dev.draki.secret.default",
-            Arc::clone(&backend),
-        )
-        .expect("create default secret-store plugin");
+        let default_plugin =
+            SecretStorePlugin::with_backend("dev.draki.secret.default", Arc::clone(&backend))
+                .expect("create default secret-store plugin");
         assert!(!default_plugin.allows_event_get());
         default_plugin
             .store()
@@ -1526,12 +1635,11 @@ mod tests {
             16,
         );
         let cmd_rx = host.command_receiver();
-        let plugin = SecretStorePlugin::with_backend(
-            "dev.draki.secret.events",
-            Arc::clone(&backend),
-        )
-        .expect("create secret-store plugin")
-        .with_allow_event_get(true);
+        let plugin =
+            SecretStorePlugin::with_backend("dev.draki.secret.events", Arc::clone(&backend))
+                .expect("create secret-store plugin")
+                .with_allow_event_get(true)
+                .with_allow_event_write(true);
         assert!(plugin.allows_event_get());
         host.register_plugin(plugin).expect("register plugin");
         host.boot().expect("boot lifecycle");
@@ -1661,7 +1769,8 @@ mod tests {
         let cmd_rx = host.command_receiver();
         let plugin =
             SecretStorePlugin::with_backend("dev.draki.secret.redact", SecretLeakingErrorBackend)
-                .expect("create plugin");
+                .expect("create plugin")
+                .with_allow_event_write(true);
         host.register_plugin(plugin).expect("register plugin");
         host.boot().expect("boot lifecycle");
 
@@ -1748,21 +1857,29 @@ mod tests {
             Some("A\u{1F600}/\u{0008}\u{000c}\t\r\n")
         );
         for malformed in [
-            r#""\uD83D""#,         // lone high surrogate
-            r#""\uDE00""#,         // lone low surrogate
-            r#""\uD83D\u0041""#,   // high surrogate followed by non-low
-            "\"\\u\u{1F600}\"",    // multi-byte UTF-8 after \u (char boundary check)
-            "\"raw\nnewline\"",    // unescaped control char
-            "\"raw\0nul\"",        // unescaped NUL
-            r#""\q""#,             // unknown escape
+            r#""\uD83D""#,       // lone high surrogate
+            r#""\uDE00""#,       // lone low surrogate
+            r#""\uD83D\u0041""#, // high surrogate followed by non-low
+            "\"\\u\u{1F600}\"",  // multi-byte UTF-8 after \u (char boundary check)
+            "\"raw\nnewline\"",  // unescaped control char
+            "\"raw\0nul\"",      // unescaped NUL
+            r#""\q""#,           // unknown escape
         ] {
             assert!(
                 JsonCursor::new(malformed).parse_string().is_none(),
                 "malformed JSON string `{malformed:?}` must be rejected"
             );
         }
-        assert!(JsonCursor::new(r#"{"key":"a","key":"b"}"#).parse_string_object().is_none());
-        assert!(JsonCursor::new(r#"{"key":"a"} trailing"#).parse_string_object().is_none());
+        assert!(
+            JsonCursor::new(r#"{"key":"a","key":"b"}"#)
+                .parse_string_object()
+                .is_none()
+        );
+        assert!(
+            JsonCursor::new(r#"{"key":"a"} trailing"#)
+                .parse_string_object()
+                .is_none()
+        );
         assert!(parse_key_payload(r#"{"other":"x"}"#).is_err());
         assert!(parse_key_payload(r#""k" extra"#).is_err());
         assert!(parse_set_payload(r#"{"value":"only-val"}"#).is_err());
@@ -1770,7 +1887,7 @@ mod tests {
 
     #[test]
     fn web_secret_backend_prevents_key_collisions_defaults_ephemeral_and_os_keyring_is_desktop_only()
-    {
+     {
         // Length-prefixed keys prevent `(service="a:b", key="c")` from colliding with `(service="a", key="b:c")`.
         assert_eq!(
             WebSessionSecretBackend::storage_key("a:b", "c"),

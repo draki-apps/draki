@@ -257,6 +257,7 @@ fn build_signed_update(
             blockmap_url: blockmap_url.map(str::to_string),
             blockmap_sha256,
             signature: Some(signature),
+            manifest_signature: None,
         },
     }
 }
@@ -288,20 +289,19 @@ fn end_to_end_differential_update_on_512kib_artifact_reuses_blocks_and_verifies_
     let bm_sha256 = compute_sha256_hex(&bm_gzip);
 
     let (key_pair, pub_key) = deterministic_keypair();
-    let expected_update =
-        build_signed_update(&v2, Some(BLOCKMAP_URL), Some(bm_sha256), &key_pair);
+    let expected_update = build_signed_update(&v2, Some(BLOCKMAP_URL), Some(bm_sha256), &key_pair);
     let manifest_json =
         manifest_json_for_release(Version::new(2, 0, 0), expected_update.release.clone());
 
-    let transport = Arc::new(
-        DifferentialMockTransport::new(bm_gzip, v2.clone()).with_manifest(manifest_json),
-    );
+    let transport =
+        Arc::new(DifferentialMockTransport::new(bm_gzip, v2.clone()).with_manifest(manifest_json));
     let installer = Arc::new(RecordingInstaller::new());
     let listener = Arc::new(RecordingUpdateListener::new());
 
     let config = UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
         .unwrap()
         .with_platform_key(PLATFORM)
+        .allow_legacy_unsigned_manifest(true)
         .with_verifying_key(pub_key);
     let engine = UpdaterEngine::new(
         config,
@@ -344,7 +344,10 @@ fn end_to_end_differential_update_on_512kib_artifact_reuses_blocks_and_verifies_
     assert!(summary.used_differential);
     assert_eq!(summary.total_bytes, ARTIFACT_LEN as u64);
     assert_eq!(summary.downloaded_bytes, actual_range_bytes);
-    assert_eq!(summary.reused_bytes, ARTIFACT_LEN as u64 - actual_range_bytes);
+    assert_eq!(
+        summary.reused_bytes,
+        ARTIFACT_LEN as u64 - actual_range_bytes
+    );
 
     assert_eq!(transport.blockmap_count(), 1);
     assert_eq!(transport.range_count(), 1);
@@ -377,13 +380,16 @@ fn end_to_end_differential_update_on_512kib_artifact_reuses_blocks_and_verifies_
         .to_gzip_bytes()
         .unwrap();
     let shifted_update = build_signed_update(&v2_shifted, Some(BLOCKMAP_URL), None, &key_pair);
-    let shifted_transport =
-        Arc::new(DifferentialMockTransport::new(shifted_bm, v2_shifted.clone()));
+    let shifted_transport = Arc::new(DifferentialMockTransport::new(
+        shifted_bm,
+        v2_shifted.clone(),
+    ));
     let shifted_installer = Arc::new(RecordingInstaller::new());
     let shifted_engine = UpdaterEngine::new(
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&shifted_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&shifted_installer) as Arc<dyn UpdateInstaller>,
@@ -419,6 +425,7 @@ fn end_to_end_differential_update_on_512kib_artifact_reuses_blocks_and_verifies_
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&zero_delta_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&zero_delta_installer) as Arc<dyn UpdateInstaller>,
@@ -464,6 +471,7 @@ fn differential_update_rejects_missing_and_forged_ed25519_signatures_fail_closed
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(expected_pub_key),
         Arc::clone(&transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
@@ -505,6 +513,7 @@ fn differential_update_rejects_missing_and_forged_ed25519_signatures_fail_closed
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(expected_pub_key),
         Arc::clone(&upfront_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&upfront_installer) as Arc<dyn UpdateInstaller>,
@@ -550,6 +559,7 @@ fn high_delta_artifact_triggers_automatic_fallback_and_max_range_gap_coalesces_r
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
@@ -604,13 +614,16 @@ fn high_delta_artifact_triggers_automatic_fallback_and_max_range_gap_coalesces_r
     );
 
     let run_with_gap = |max_gap: u64| {
-        let transport =
-            Arc::new(DifferentialMockTransport::new(mutated_bm.clone(), mutated.clone()));
+        let transport = Arc::new(DifferentialMockTransport::new(
+            mutated_bm.clone(),
+            mutated.clone(),
+        ));
         let installer = Arc::new(RecordingInstaller::new());
         let engine = UpdaterEngine::new(
             UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
                 .unwrap()
                 .with_platform_key(PLATFORM)
+                .allow_legacy_unsigned_manifest(true)
                 .with_verifying_key(pub_key)
                 .with_max_range_gap(max_gap),
             Arc::clone(&transport) as Arc<dyn UpdateTransport>,
@@ -684,6 +697,7 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&fallback_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&fallback_installer) as Arc<dyn UpdateInstaller>,
@@ -731,6 +745,7 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&double_tampered_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&double_tampered_installer) as Arc<dyn UpdateInstaller>,
@@ -750,7 +765,10 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
     assert_eq!(double_tampered_installer.call_count(), 0);
     let dt_stages = double_tampered_listener.stages();
     assert_eq!(dt_stages.len(), 2);
-    assert_eq!(dt_stages[0], format!("progress:{ARTIFACT_LEN}/{ARTIFACT_LEN}"));
+    assert_eq!(
+        dt_stages[0],
+        format!("progress:{ARTIFACT_LEN}/{ARTIFACT_LEN}")
+    );
     assert!(
         dt_stages[1].starts_with("error:artifact SHA-256 mismatch:"),
         "expected terminal integrity error stage, got {:?}",
@@ -764,6 +782,7 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&legacy_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&legacy_installer) as Arc<dyn UpdateInstaller>,
@@ -789,8 +808,7 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
             .with_blockmap_error("blockmap 503"),
     );
     let range_err_transport = Arc::new(
-        DifferentialMockTransport::new(bm_gzip.clone(), v2.clone())
-            .with_range_error("range 416"),
+        DifferentialMockTransport::new(bm_gzip.clone(), v2.clone()).with_range_error("range 416"),
     );
     let corrupt_bm = b"not-a-valid-gzip-or-json-blockmap".to_vec();
     let corrupt_bm_update = build_signed_update(
@@ -802,15 +820,31 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
     let corrupt_bm_transport = Arc::new(DifferentialMockTransport::new(corrupt_bm, v2.clone()));
 
     for (case_name, case_transport, case_update, expected_range_calls) in [
-        ("blockmap transport error", bm_err_transport, &update, 0usize),
-        ("range transport error", range_err_transport, &update, 1usize),
-        ("corrupt blockmap decode", corrupt_bm_transport, &corrupt_bm_update, 0usize),
+        (
+            "blockmap transport error",
+            bm_err_transport,
+            &update,
+            0usize,
+        ),
+        (
+            "range transport error",
+            range_err_transport,
+            &update,
+            1usize,
+        ),
+        (
+            "corrupt blockmap decode",
+            corrupt_bm_transport,
+            &corrupt_bm_update,
+            0usize,
+        ),
     ] {
         let case_installer = Arc::new(RecordingInstaller::new());
         let case_engine = UpdaterEngine::new(
             UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
                 .unwrap()
                 .with_platform_key(PLATFORM)
+                .allow_legacy_unsigned_manifest(true)
                 .with_verifying_key(pub_key),
             Arc::clone(&case_transport) as Arc<dyn UpdateTransport>,
             Arc::clone(&case_installer) as Arc<dyn UpdateInstaller>,
@@ -840,6 +874,7 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::new(DifferentialMockTransport::new(bm_gzip, v2)),
         Arc::new(RecordingInstaller::failing("disk full")),
@@ -850,7 +885,11 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
         Err(UpdaterError::InstallFailed(ref msg)) if msg == "disk full"
     ));
     let fail_stages = fail_install_listener.stages();
-    assert!(fail_stages.iter().any(|s| s == &format!("verified:{}", update.release.sha256)));
+    assert!(
+        fail_stages
+            .iter()
+            .any(|s| s == &format!("verified:{}", update.release.sha256))
+    );
     assert!(!fail_stages.iter().any(|s| s.starts_with("installed:")));
     assert!(fail_stages.last().is_some_and(|s| s.contains("disk full")));
 }
@@ -880,14 +919,14 @@ fn plaintext_http_blockmap_url_rejected_upfront_and_bad_blockmap_sha256_falls_ba
         manifest_json_for_release(Version::new(2, 0, 0), http_bm_update.release.clone());
 
     let blocked_transport = Arc::new(
-        DifferentialMockTransport::new(bm_gzip.clone(), v2.clone())
-            .with_manifest(http_bm_manifest),
+        DifferentialMockTransport::new(bm_gzip.clone(), v2.clone()).with_manifest(http_bm_manifest),
     );
     let blocked_installer = Arc::new(RecordingInstaller::new());
     let blocked_engine = UpdaterEngine::new(
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&blocked_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&blocked_installer) as Arc<dyn UpdateInstaller>,
@@ -908,12 +947,14 @@ fn plaintext_http_blockmap_url_rejected_upfront_and_bad_blockmap_sha256_falls_ba
     assert_eq!(blocked_installer.call_count(), 0);
 
     // Opting in via allow_insecure_http(true) permits http:// blockmap_url on differential path.
-    let insecure_ok_transport = Arc::new(DifferentialMockTransport::new(bm_gzip.clone(), v2.clone()));
+    let insecure_ok_transport =
+        Arc::new(DifferentialMockTransport::new(bm_gzip.clone(), v2.clone()));
     let insecure_ok_installer = Arc::new(RecordingInstaller::new());
     let insecure_ok_engine = UpdaterEngine::new(
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key)
             .allow_insecure_http(true),
         Arc::clone(&insecure_ok_transport) as Arc<dyn UpdateTransport>,
@@ -950,6 +991,7 @@ fn plaintext_http_blockmap_url_rejected_upfront_and_bad_blockmap_sha256_falls_ba
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&malformed_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&malformed_installer) as Arc<dyn UpdateInstaller>,
@@ -981,6 +1023,7 @@ fn plaintext_http_blockmap_url_rejected_upfront_and_bad_blockmap_sha256_falls_ba
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&fallback_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&fallback_installer) as Arc<dyn UpdateInstaller>,
@@ -1029,6 +1072,7 @@ fn full_download_threshold_validation_and_runtime_enforcement() {
         let cfg = UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key)
             .with_full_download_threshold(bad_threshold);
         assert!(
@@ -1075,6 +1119,7 @@ fn full_download_threshold_validation_and_runtime_enforcement() {
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key)
             .with_full_download_threshold(0.30),
         Arc::clone(&strict_transport) as Arc<dyn UpdateTransport>,
@@ -1099,6 +1144,7 @@ fn full_download_threshold_validation_and_runtime_enforcement() {
             UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
                 .unwrap()
                 .with_platform_key(PLATFORM)
+                .allow_legacy_unsigned_manifest(true)
                 .with_verifying_key(pub_key)
                 .with_full_download_threshold(permissive_threshold),
             Arc::clone(&transport) as Arc<dyn UpdateTransport>,
@@ -1108,8 +1154,15 @@ fn full_download_threshold_validation_and_runtime_enforcement() {
         let summary = engine
             .download_and_install_differential(&update, Some(&v1))
             .expect("permissive threshold must allow differential update");
-        assert!(summary.used_differential, "threshold {permissive_threshold}");
-        assert_eq!(transport.range_count(), 1, "threshold {permissive_threshold}");
+        assert!(
+            summary.used_differential,
+            "threshold {permissive_threshold}"
+        );
+        assert_eq!(
+            transport.range_count(),
+            1,
+            "threshold {permissive_threshold}"
+        );
         assert_eq!(
             transport.full_download_count(),
             0,

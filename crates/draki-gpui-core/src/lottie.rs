@@ -132,12 +132,8 @@ impl GpuiLottieState {
 
         if !playback.playing || draki_runtime::anim_debug::is_anim_paused() {
             self.last_tick = None;
-            let (frame_idx, _) = resolve_lottie_frame(
-                playback.spec,
-                playback.speed,
-                playback.looping,
-                self.accumulated_secs,
-            );
+            let (frame_idx, _) =
+                resolve_lottie_frame(playback.spec, 1.0, playback.looping, self.accumulated_secs);
             return (frame_idx, false);
         }
 
@@ -147,22 +143,49 @@ impl GpuiLottieState {
         } else {
             0.0
         };
+        let speed = if playback.speed.is_finite() && playback.speed > 0.0 {
+            playback.speed
+        } else {
+            0.0
+        };
+        if speed == 0.0 {
+            self.last_tick = None;
+            let (frame_idx, _) =
+                resolve_lottie_frame(playback.spec, 1.0, playback.looping, self.accumulated_secs);
+            return (frame_idx, false);
+        }
         if let Some(last) = self.last_tick {
-            let dt = now
-                .saturating_duration_since(last)
-                .as_secs_f32()
-                .clamp(0.0, MAX_TICK_DT_SECS);
-            self.accumulated_secs += dt * safe_scale;
+            let dt = now.saturating_duration_since(last).as_secs_f32();
+            let dt = if dt.is_finite() {
+                dt.clamp(0.0, MAX_TICK_DT_SECS)
+            } else {
+                0.0
+            };
+            // Speed is applied to this tick only so changing it does not rescale history.
+            self.accumulated_secs += dt * safe_scale * speed;
+            if playback.looping {
+                wrap_looping_playhead(&mut self.accumulated_secs, playback.spec);
+            }
         }
 
-        let (frame_idx, still_running) = resolve_lottie_frame(
-            playback.spec,
-            playback.speed,
-            playback.looping,
-            self.accumulated_secs,
-        );
+        let (frame_idx, still_running) =
+            resolve_lottie_frame(playback.spec, 1.0, playback.looping, self.accumulated_secs);
         self.last_tick = if still_running { Some(now) } else { None };
         (frame_idx, still_running)
+    }
+}
+
+fn wrap_looping_playhead(playhead: &mut f32, spec: &DrakiLottieSpec) {
+    if !playhead.is_finite() {
+        *playhead = 0.0;
+        return;
+    }
+    if spec.timeline.len() <= 1 || !spec.fps.is_finite() || spec.fps <= 0.0 {
+        return;
+    }
+    let duration = spec.timeline.len() as f32 / spec.fps;
+    if duration.is_finite() && duration > 0.0 {
+        *playhead = playhead.rem_euclid(duration);
     }
 }
 
@@ -364,12 +387,7 @@ pub fn resolve_lottie_frame(
         return (0, false);
     }
     let first = spec.timeline[0];
-    if len == 1
-        || !spec.fps.is_finite()
-        || spec.fps <= 0.0
-        || !speed.is_finite()
-        || speed <= 0.0
-    {
+    if len == 1 || !spec.fps.is_finite() || spec.fps <= 0.0 || !speed.is_finite() || speed <= 0.0 {
         return (first, false);
     }
 
@@ -883,7 +901,10 @@ mod tests {
 
     #[test]
     fn resolve_lottie_frame_handles_looping_oneshot_speed_empty_and_invalid_inputs() {
-        assert_eq!(resolve_lottie_frame(&EMPTY_SPEC, 1.0, true, 0.5), (0, false));
+        assert_eq!(
+            resolve_lottie_frame(&EMPTY_SPEC, 1.0, true, 0.5),
+            (0, false)
+        );
         for elapsed in [0.0, 0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(
                 resolve_lottie_frame(&SINGLE_FRAME_SPEC, 1.0, true, elapsed),
@@ -896,18 +917,48 @@ mod tests {
         }
 
         // Looping across non-identity timeline [2, 0, 1] at 10 fps (exact wrap at t = 0.3s).
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, -0.5), (2, true));
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, 0.0), (2, true));
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, 0.15), (0, true));
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, 0.3), (2, true));
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, 0.4), (0, true));
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, -0.5),
+            (2, true)
+        );
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, 0.0),
+            (2, true)
+        );
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, 0.15),
+            (0, true)
+        );
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, 0.3),
+            (2, true)
+        );
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 1.0, true, 0.4),
+            (0, true)
+        );
 
         // One-shot with 2x speed clamps negative elapsed to frame 0 and completes at tick 2 (0.1s).
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, -0.5), (2, true));
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, 0.0), (2, true));
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, 0.05), (0, true));
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, 0.1), (1, false));
-        assert_eq!(resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, 0.5), (1, false));
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, -0.5),
+            (2, true)
+        );
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, 0.0),
+            (2, true)
+        );
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, 0.05),
+            (0, true)
+        );
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, 0.1),
+            (1, false)
+        );
+        assert_eq!(
+            resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, 0.5),
+            (1, false)
+        );
         assert_eq!(
             resolve_lottie_frame(&SAMPLE_SPEC, 2.0, false, f32::MAX),
             (1, false)
@@ -1110,6 +1161,42 @@ mod tests {
     }
 
     #[test]
+    fn playhead_applies_speed_incrementally_and_wraps_modulo_loop_duration() {
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        draki_runtime::anim_debug::set_anim_time_scale(1.0);
+        draki_runtime::anim_debug::set_anim_paused(false);
+        draki_runtime::anim_debug::set_anim_scrub_secs(None);
+        let t0 = Instant::now();
+        let mut state = GpuiLottieState::new(&SAMPLE_SPEC);
+        let slow = LottiePlayback {
+            spec: &SAMPLE_SPEC,
+            speed: 1.0,
+            looping: true,
+            playing: true,
+        };
+        assert_eq!(state.tick(slow, t0).0, 2);
+        let t1 = t0 + Duration::from_millis(50);
+        state.tick(slow, t1);
+        assert!((state.accumulated_secs - 0.05).abs() < 1e-4);
+        let fast = LottiePlayback { speed: 2.0, ..slow };
+        // 50ms at 2x adds 0.1s. Reinterpreting the whole 0.1s wall clock at 2x would yield 0.2s.
+        state.tick(fast, t1 + Duration::from_millis(50));
+        assert!((state.accumulated_secs - 0.15).abs() < 1e-3);
+        let mut now = t1 + Duration::from_millis(50);
+        for _ in 0..40 {
+            now += Duration::from_millis(100);
+            state.tick(fast, now);
+            assert!(state.accumulated_secs.is_finite());
+            assert!(state.accumulated_secs >= 0.0);
+            assert!(
+                state.accumulated_secs < 0.3 + 1e-3,
+                "looping playhead must stay modulo 0.3s, got {}",
+                state.accumulated_secs
+            );
+        }
+    }
+
+    #[test]
     fn shape_decoding_builds_fill_stroke_and_cubic_paths_and_guards_corrupt_data() {
         assert!(resolve_frame_shapes(&EMPTY_FRAMES_SPEC, 0).is_none());
         assert!(resolve_frame_shapes(&VALID_SPEC, 99).is_none());
@@ -1141,7 +1228,8 @@ mod tests {
             line_join: 2,
             ..VALID_SHAPE
         };
-        let hairline_opts = resolve_stroke_options(&hairline, 1.0).expect("hairline stroke options");
+        let hairline_opts =
+            resolve_stroke_options(&hairline, 1.0).expect("hairline stroke options");
         assert_eq!(hairline_opts.line_width, MIN_STROKE_WIDTH_PX);
         assert_eq!(hairline_opts.line_cap, LineCap::Square);
         assert_eq!(hairline_opts.line_join, LineJoin::Bevel);
@@ -1163,7 +1251,10 @@ mod tests {
 
         // Valid shape builds both fill and stroke GPUI paths and applies all 4 ops.
         let vp = LottieViewport::new(10.0, 20.0, 1.5).expect("valid viewport");
-        assert_eq!(vp.transform_point(4.0, 6.0), Some(point(px(16.0), px(29.0))));
+        assert_eq!(
+            vp.transform_point(4.0, 6.0),
+            Some(point(px(16.0), px(29.0)))
+        );
         let valid_shapes = resolve_frame_shapes(&VALID_SPEC, 0).expect("valid frame shapes");
         assert_eq!(valid_shapes.len(), 1);
         let (_, fill_ops) =
@@ -1212,7 +1303,9 @@ mod tests {
             ),
             Some(0)
         );
-        assert!(build_shape_fill_path(&TRUNCATED_OPS_AND_PTS_SPEC, &bad_shapes[1], unit_vp).is_none());
+        assert!(
+            build_shape_fill_path(&TRUNCATED_OPS_AND_PTS_SPEC, &bad_shapes[1], unit_vp).is_none()
+        );
         assert_eq!(
             apply_shape_ops(
                 &TRUNCATED_OPS_AND_PTS_SPEC,
@@ -1269,11 +1362,21 @@ mod tests {
         let nf_shapes =
             resolve_frame_shapes(&NON_FINITE_PTS_SPEC, 0).expect("non-finite frame shapes");
         assert_eq!(
-            apply_shape_ops(&NON_FINITE_PTS_SPEC, &nf_shapes[0], unit_vp, &mut PathBuilder::fill()),
+            apply_shape_ops(
+                &NON_FINITE_PTS_SPEC,
+                &nf_shapes[0],
+                unit_vp,
+                &mut PathBuilder::fill()
+            ),
             Some(0)
         );
         assert_eq!(
-            apply_shape_ops(&NON_FINITE_PTS_SPEC, &nf_shapes[1], unit_vp, &mut PathBuilder::fill()),
+            apply_shape_ops(
+                &NON_FINITE_PTS_SPEC,
+                &nf_shapes[1],
+                unit_vp,
+                &mut PathBuilder::fill()
+            ),
             Some(0)
         );
         assert_eq!(
@@ -1286,7 +1389,12 @@ mod tests {
             Some(1)
         );
         assert_eq!(
-            apply_shape_ops(&NON_FINITE_PTS_SPEC, &nf_shapes[3], unit_vp, &mut PathBuilder::fill()),
+            apply_shape_ops(
+                &NON_FINITE_PTS_SPEC,
+                &nf_shapes[3],
+                unit_vp,
+                &mut PathBuilder::fill()
+            ),
             Some(1)
         );
 
@@ -1356,7 +1464,11 @@ mod tests {
         }
 
         impl Render for LottieTestView {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let spec = if self.use_alt {
                     &VALID_SPEC
                 } else {

@@ -4,7 +4,9 @@ use derive_more::Display;
 use serde::{Deserialize, Serialize};
 
 /// Target operating system / runtime platform supported by Draki applications.
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Display, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[display("{}", self.as_str())]
 #[serde(rename_all = "lowercase")]
 pub enum TargetPlatform {
@@ -103,7 +105,9 @@ pub const ALL_TARGETS: &[TargetPlatform] = &[
 ];
 
 /// Distributable package/bundle output formats produced by `draki bundle`.
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Display, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[display("{}", self.as_str())]
 #[serde(rename_all = "lowercase")]
 pub enum BundleFormat {
@@ -166,7 +170,9 @@ impl BundleFormat {
 pub const CARGO_ENCODED_RUSTFLAGS_SEP: char = '\x1f';
 
 /// Supported rendering engines for Draki applications.
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Display, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[display("{}", self.as_str())]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
@@ -176,20 +182,16 @@ pub enum EngineKind {
 }
 
 /// All supported Draki rendering engines (`iced`, `gpui`, `web`).
-pub const ALL_ENGINES: &[EngineKind] = &[
-    EngineKind::Iced,
-    EngineKind::Gpui,
-    EngineKind::Web,
-];
+pub const ALL_ENGINES: &[EngineKind] = &[EngineKind::Iced, EngineKind::Gpui, EngineKind::Web];
 
 /// Desktop-capable rendering engines (`iced`, `gpui`).
 pub const DESKTOP_ENGINES: &[EngineKind] = &[EngineKind::Iced, EngineKind::Gpui];
 
-/// Graphical UI rendering engines (`iced`, `gpui`, `web`).
-pub const GUI_ENGINES: &[EngineKind] = &[EngineKind::Iced, EngineKind::Gpui, EngineKind::Web];
+/// Graphical UI engines. Alias of [`ALL_ENGINES`] so the two lists cannot drift.
+pub const GUI_ENGINES: &[EngineKind] = ALL_ENGINES;
 
-/// Native desktop GUI rendering engines (`iced`, `gpui`).
-pub const NATIVE_GUI_ENGINES: &[EngineKind] = &[EngineKind::Iced, EngineKind::Gpui];
+/// Native desktop GUI engines. Alias of [`DESKTOP_ENGINES`] so the two lists cannot drift.
+pub const NATIVE_GUI_ENGINES: &[EngineKind] = DESKTOP_ENGINES;
 
 /// Declared build and bundle capabilities for a Draki rendering engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,7 +276,9 @@ impl EngineKind {
         }
         match target {
             TargetPlatform::Macos => &[BundleFormat::App, BundleFormat::Dmg],
-            TargetPlatform::Linux => &[BundleFormat::Deb, BundleFormat::Rpm, BundleFormat::AppImage],
+            TargetPlatform::Linux => {
+                &[BundleFormat::Deb, BundleFormat::Rpm, BundleFormat::AppImage]
+            }
             TargetPlatform::Windows => &[
                 BundleFormat::PortableZip,
                 BundleFormat::Nsis,
@@ -436,7 +440,10 @@ mod tests {
             TargetPlatform::from_triple("wasm32-unknown-unknown"),
             Some(TargetPlatform::Wasm)
         );
-        assert_eq!(TargetPlatform::from_triple("wasm"), Some(TargetPlatform::Wasm));
+        assert_eq!(
+            TargetPlatform::from_triple("wasm"),
+            Some(TargetPlatform::Wasm)
+        );
         assert_eq!(TargetPlatform::from_triple("freebsd-amd64"), None);
     }
 
@@ -539,7 +546,10 @@ mod tests {
     #[test]
     fn bundle_format_parsing_and_platform_mapping() {
         assert_eq!(BundleFormat::parse("dmg"), Some(BundleFormat::Dmg));
-        assert_eq!(BundleFormat::parse("AppImage"), Some(BundleFormat::AppImage));
+        assert_eq!(
+            BundleFormat::parse("AppImage"),
+            Some(BundleFormat::AppImage)
+        );
         assert_eq!(BundleFormat::parse("zip"), Some(BundleFormat::PortableZip));
         assert_eq!(BundleFormat::parse("web"), Some(BundleFormat::Wasm));
         assert_eq!(BundleFormat::parse("unknown"), None);
@@ -554,11 +564,7 @@ mod tests {
     fn engine_rustc_cfg_flags_emit_both_kv_and_bare_cfg_with_check_cfg() {
         assert_eq!(
             EngineKind::all(),
-            &[
-                EngineKind::Iced,
-                EngineKind::Gpui,
-                EngineKind::Web,
-            ]
+            &[EngineKind::Iced, EngineKind::Gpui, EngineKind::Web,]
         );
 
         let expected_check_cfgs = [
@@ -619,10 +625,15 @@ mod tests {
         );
 
         // CARGO_ENCODED_RUSTFLAGS takes precedence over RUSTFLAGS and preserves internal spaces.
-        let encoded_in = ["-C", "link-arg=/my path/libfoo.a", "--cfg", "tokio_unstable"]
-            .join(&sep.to_string());
-        let from_encoded = EngineKind::Iced
-            .merge_cargo_encoded_rustflags(Some(&encoded_in), Some("-D ignored"));
+        let encoded_in = [
+            "-C",
+            "link-arg=/my path/libfoo.a",
+            "--cfg",
+            "tokio_unstable",
+        ]
+        .join(&sep.to_string());
+        let from_encoded =
+            EngineKind::Iced.merge_cargo_encoded_rustflags(Some(&encoded_in), Some("-D ignored"));
         let mut expected_from_encoded = vec![
             "-C",
             "link-arg=/my path/libfoo.a",
@@ -672,10 +683,7 @@ mod tests {
             "cfg(engine, values(\"custom\"))",
         ];
         expected_switched.extend(gpui_flags.iter().map(String::as_str));
-        assert_eq!(
-            switched.split(sep).collect::<Vec<_>>(),
-            expected_switched
-        );
+        assert_eq!(switched.split(sep).collect::<Vec<_>>(), expected_switched);
 
         // Merging twice for the same engine is idempotent.
         let twice = EngineKind::Gpui.merge_cargo_encoded_rustflags(Some(&switched), None);

@@ -162,7 +162,11 @@ impl Element for DrakiMotion {
         }
 
         let mut wrapper = if !mounted {
-            div().w(px(0.0)).h(px(0.0)).flex_shrink_0().into_any_element()
+            div()
+                .w(px(0.0))
+                .h(px(0.0))
+                .flex_shrink_0()
+                .into_any_element()
         } else {
             let mut box_el = div().flex().flex_col();
             if config.should_clip() {
@@ -180,8 +184,13 @@ impl Element for DrakiMotion {
             } else if self.fill_height {
                 box_el = box_el.h_full();
             }
-            if pose.opacity < 0.999 {
-                box_el = box_el.opacity(pose.opacity.clamp(0.0, 1.0));
+            if !pose.opacity.is_finite() || pose.opacity < 0.999 {
+                let opacity = if pose.opacity.is_finite() {
+                    pose.opacity.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                box_el = box_el.opacity(opacity);
             }
             if let Some(child) = self.child.take() {
                 box_el = box_el.child(child);

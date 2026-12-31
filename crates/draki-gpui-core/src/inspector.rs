@@ -59,8 +59,9 @@ mod detail {
         cx: &mut Context<Inspector>,
     ) -> AnyElement {
         let active_el = inspector.active_element_id().cloned();
-        let rust_source_loc =
-            active_el.as_ref().map(|id| SharedString::new(format!("{}", id.path.source_location)));
+        let rust_source_loc = active_el
+            .as_ref()
+            .map(|id| SharedString::new(format!("{}", id.path.source_location)));
         let element_global_id = active_el
             .as_ref()
             .map(|id| SharedString::new(format!("{}", id.path.global_id)));
@@ -113,21 +114,16 @@ mod detail {
                         hub.as_ref(),
                         cx,
                     ))
-                    .when_some(
-                        hub.as_ref().zip(snapshot.as_ref()),
-                        |this, (h, snap)| this.child(render_router_section(h, snap, cx)),
-                    )
-                    .when_some(
-                        hub.as_ref().zip(snapshot.as_ref()),
-                        |this, (h, snap)| this.child(render_recorder_section(h, snap, cx)),
-                    )
+                    .when_some(hub.as_ref().zip(snapshot.as_ref()), |this, (h, snap)| {
+                        this.child(render_router_section(h, snap, cx))
+                    })
+                    .when_some(hub.as_ref().zip(snapshot.as_ref()), |this, (h, snap)| {
+                        this.child(render_recorder_section(h, snap, cx))
+                    })
                     .child(render_controls_section(hub.as_ref(), snapshot.as_ref(), cx))
-                    .when_some(
-                        hub.as_ref().zip(snapshot.as_ref()),
-                        |this, (h, snap)| {
-                            this.child(render_actions_and_state_section(h, snap, cx))
-                        },
-                    )
+                    .when_some(hub.as_ref().zip(snapshot.as_ref()), |this, (h, snap)| {
+                        this.child(render_actions_and_state_section(h, snap, cx))
+                    })
                     .when(!div_states.is_empty(), |this| {
                         this.child(
                             v_flex()
@@ -170,7 +166,9 @@ mod detail {
         cx: &Context<Inspector>,
     ) -> AnyElement {
         let title = match snapshot {
-            Some(snap) if !snap.app_title.is_empty() => format!("Draki Inspector · {}", snap.app_title),
+            Some(snap) if !snap.app_title.is_empty() => {
+                format!("Draki Inspector · {}", snap.app_title)
+            }
             _ => "Draki Inspector".to_string(),
         };
 
@@ -502,7 +500,11 @@ mod detail {
         let toggle_hub = Arc::clone(hub);
         let is_recording = rec.recording;
         let mut toggle_btn = Button::new("draki-rec-toggle")
-            .label(if is_recording { "Stop Rec" } else { "Start Rec" })
+            .label(if is_recording {
+                "Stop Rec"
+            } else {
+                "Start Rec"
+            })
             .xsmall()
             .on_click(move |_, window, _| {
                 if is_recording {
@@ -546,10 +548,13 @@ mod detail {
             .outline()
             .disabled(!has_data)
             .on_click(move |_, window, _| {
-                trace_hub.apply_command(DevToolsCommand::RecordExport {
-                    format: "trace".to_string(),
-                    path: None,
-                    draw_cursor: Some(true),
+                let hub = Arc::clone(&trace_hub);
+                std::thread::spawn(move || {
+                    hub.apply_command(DevToolsCommand::RecordExport {
+                        format: "trace".to_string(),
+                        path: None,
+                        draw_cursor: Some(true),
+                    });
                 });
                 window.refresh();
             });
@@ -561,10 +566,14 @@ mod detail {
             .outline()
             .disabled(rec.frame_count == 0 || !rec.ffmpeg_available)
             .on_click(move |_, window, _| {
-                mp4_hub.apply_command(DevToolsCommand::RecordExport {
-                    format: "mp4".to_string(),
-                    path: None,
-                    draw_cursor: Some(true),
+                let hub = Arc::clone(&mp4_hub);
+                // ffmpeg MP4/GIF encode must not run on the GPUI UI thread.
+                std::thread::spawn(move || {
+                    hub.apply_command(DevToolsCommand::RecordExport {
+                        format: "mp4".to_string(),
+                        path: None,
+                        draw_cursor: Some(true),
+                    });
                 });
                 window.refresh();
             });
@@ -592,10 +601,7 @@ mod detail {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "{}f • {} clicks",
-                        rec.frame_count, rec.click_count
-                    ))
+                    .child(format!("{}f • {} clicks", rec.frame_count, rec.click_count))
                     .into_any_element(),
             )
         } else {
@@ -698,7 +704,11 @@ mod detail {
         let pause_hub = hub.cloned();
         let next_paused = !anim.paused;
         let pause_btn = Button::new("draki-ctrl-anim-pause")
-            .label(if anim.paused { "Play Anim" } else { "Pause Anim" })
+            .label(if anim.paused {
+                "Play Anim"
+            } else {
+                "Pause Anim"
+            })
             .xsmall()
             .selected(anim.paused)
             .outline()
@@ -931,13 +941,22 @@ mod tests {
     #[cfg(all(feature = "devtools", any(feature = "inspector", debug_assertions)))]
     #[test]
     fn truncate_preview_trims_and_truncates_on_utf8_char_boundaries() {
-        assert_eq!(detail::truncate_preview("  hello world  ", 20), "hello world");
+        assert_eq!(
+            detail::truncate_preview("  hello world  ", 20),
+            "hello world"
+        );
         assert_eq!(detail::truncate_preview("abcdef", 6), "abcdef");
         assert_eq!(detail::truncate_preview("abcdefg", 6), "abcdef...");
         assert_eq!(detail::truncate_preview("", 0), "");
         assert_eq!(detail::truncate_preview("   \t\n ", 0), "");
         assert_eq!(detail::truncate_preview("abc", 0), "...");
-        assert_eq!(detail::truncate_preview("  你好世界🚀✨  ", 6), "你好世界🚀✨");
-        assert_eq!(detail::truncate_preview("  你好世界🚀✨  ", 5), "你好世界🚀...");
+        assert_eq!(
+            detail::truncate_preview("  你好世界🚀✨  ", 6),
+            "你好世界🚀✨"
+        );
+        assert_eq!(
+            detail::truncate_preview("  你好世界🚀✨  ", 5),
+            "你好世界🚀..."
+        );
     }
 }

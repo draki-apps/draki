@@ -9,7 +9,7 @@
 //! automatically without user bookkeeping.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -25,9 +25,77 @@ use crate::window::{
     VirtualLaneSlice, VirtualWindowConfig, compute_virtual_window, sanitize_non_negative,
 };
 
+const GPUI_ITEM_SIZE_CACHE_CAP: usize = 256;
+
+struct GpuiSizeCacheStore {
+    map: HashMap<ElementId, VirtualItemSizeCache>,
+    order: VecDeque<ElementId>,
+}
+
+impl GpuiSizeCacheStore {
+    fn touch(&mut self, id: &ElementId) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == id) {
+            let existing = self.order.remove(pos).expect("indexed cache id");
+            self.order.push_back(existing);
+        } else {
+            self.order.push_back(id.clone());
+        }
+        while self.order.len() > GPUI_ITEM_SIZE_CACHE_CAP {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if &evicted == id {
+                self.order.push_back(evicted);
+                break;
+            }
+            self.map.remove(&evicted);
+        }
+    }
+
+    fn get_mut(&mut self, id: &ElementId) -> Option<&mut VirtualItemSizeCache> {
+        if !self.map.contains_key(id) {
+            return None;
+        }
+        self.touch(id);
+        self.map.get_mut(id)
+    }
+
+    fn get_or_insert(&mut self, id: &ElementId) -> &mut VirtualItemSizeCache {
+        if !self.map.contains_key(id) {
+            self.map.insert(id.clone(), VirtualItemSizeCache::default());
+        }
+        self.touch(id);
+        self.map.get_mut(id).expect("gpui item size cache inserted")
+    }
+
+    fn remove(&mut self, id: &ElementId) {
+        self.map.remove(id);
+        self.order.retain(|existing| existing != id);
+    }
+
+    fn snapshot(&mut self, id: &ElementId) -> BTreeMap<usize, f32> {
+        if self.map.contains_key(id) {
+            self.touch(id);
+        }
+        self.map
+            .get(id)
+            .map(VirtualItemSizeCache::snapshot)
+            .unwrap_or_default()
+    }
+}
+
+impl Default for GpuiSizeCacheStore {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
 thread_local! {
-    static GPUI_ITEM_SIZE_CACHES: RefCell<HashMap<ElementId, VirtualItemSizeCache>> =
-        RefCell::new(HashMap::new());
+    static GPUI_ITEM_SIZE_CACHES: RefCell<GpuiSizeCacheStore> =
+        RefCell::new(GpuiSizeCacheStore::default());
 }
 
 #[derive(Clone)]
@@ -38,27 +106,27 @@ enum GpuiMeasureSink {
 }
 
 impl GpuiMeasureSink {
-    fn apply_cached_sizes(&self, cfg: VirtualWindowConfig, item_count: usize) -> VirtualWindowConfig {
+    fn apply_cached_sizes(
+        &self,
+        cfg: VirtualWindowConfig,
+        item_count: usize,
+    ) -> VirtualWindowConfig {
         match self {
             Self::None => cfg,
             Self::ThreadLocal(id) => GPUI_ITEM_SIZE_CACHES.with(|slot| {
-                let Ok(mut map) = slot.try_borrow_mut() else {
+                let Ok(mut store) = slot.try_borrow_mut() else {
                     return cfg;
                 };
-                if let Some(cache) = map.get_mut(id) {
-                    cache.retain_in_bounds(item_count);
-                    cache.apply_to_config(cfg)
-                } else {
-                    cfg
-                }
+                let Some(cache) = store.get_mut(id) else {
+                    return cfg;
+                };
+                cache.retain_in_bounds(item_count);
+                cache.apply_to_config(cfg)
             }),
             Self::Shared(cache) => {
-                if let Ok(mut guard) = cache.lock() {
-                    guard.retain_in_bounds(item_count);
-                    guard.apply_to_config(cfg)
-                } else {
-                    cfg
-                }
+                let mut guard = cache.lock().expect("gpui item size cache mutex poisoned");
+                guard.retain_in_bounds(item_count);
+                guard.apply_to_config(cfg)
             }
         }
     }
@@ -67,10 +135,10 @@ impl GpuiMeasureSink {
         match self {
             Self::None => false,
             Self::ThreadLocal(id) => GPUI_ITEM_SIZE_CACHES.with(|slot| {
-                let Ok(mut map) = slot.try_borrow_mut() else {
+                let Ok(mut store) = slot.try_borrow_mut() else {
                     return false;
                 };
-                let cache = map.entry(id.clone()).or_default();
+                let cache = store.get_or_insert(id);
                 let mut changed = false;
                 for &(idx, size) in measurements {
                     if cache.record(idx, size) {
@@ -80,9 +148,7 @@ impl GpuiMeasureSink {
                 changed
             }),
             Self::Shared(cache) => {
-                let Ok(mut guard) = cache.lock() else {
-                    return false;
-                };
+                let mut guard = cache.lock().expect("gpui item size cache mutex poisoned");
                 let mut changed = false;
                 for &(idx, size) in measurements {
                     if guard.record(idx, size) {
@@ -113,9 +179,8 @@ pub fn gpui_record_item_measurements(
 pub fn gpui_cached_item_sizes(id: impl Into<ElementId>) -> BTreeMap<usize, f32> {
     let key = id.into();
     GPUI_ITEM_SIZE_CACHES.with(|slot| {
-        slot.try_borrow()
-            .ok()
-            .and_then(|map| map.get(&key).map(VirtualItemSizeCache::snapshot))
+        slot.try_borrow_mut()
+            .map(|mut store| store.snapshot(&key))
             .unwrap_or_default()
     })
 }
@@ -124,8 +189,8 @@ pub fn gpui_cached_item_sizes(id: impl Into<ElementId>) -> BTreeMap<usize, f32> 
 pub fn clear_gpui_item_size_cache(id: impl Into<ElementId>) {
     let key = id.into();
     GPUI_ITEM_SIZE_CACHES.with(|slot| {
-        if let Ok(mut map) = slot.try_borrow_mut() {
-            map.remove(&key);
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(&key);
         }
     });
 }
@@ -216,10 +281,10 @@ fn attach_prepaint_measurement(
             GpuiMeasureSink::None => {}
             GpuiMeasureSink::ThreadLocal(id) => {
                 GPUI_ITEM_SIZE_CACHES.with(|slot| {
-                    let Ok(mut map) = slot.try_borrow_mut() else {
+                    let Ok(mut store) = slot.try_borrow_mut() else {
                         return;
                     };
-                    let cache = map.entry(id.clone()).or_default();
+                    let cache = store.get_or_insert(id);
                     for (&index, bounds) in item_indices.iter().zip(child_bounds.iter()) {
                         let measured = if horizontal {
                             f32::from(bounds.size.width)
@@ -233,7 +298,8 @@ fn attach_prepaint_measurement(
                 });
             }
             GpuiMeasureSink::Shared(cache) => {
-                if let Ok(mut guard) = cache.lock() {
+                let mut guard = cache.lock().expect("gpui item size cache mutex poisoned");
+                {
                     for (&index, bounds) in item_indices.iter().zip(child_bounds.iter()) {
                         let measured = if horizontal {
                             f32::from(bounds.size.width)
@@ -423,8 +489,7 @@ where
             .child(track)
             .into_any_element()
     } else {
-        let lane_content =
-            build_lane_column(flow_lane, items, gap, false, &sink, &mut render_item);
+        let lane_content = build_lane_column(flow_lane, items, gap, false, &sink, &mut render_item);
         div()
             .id(id)
             .track_scroll(scroll_handle)
@@ -713,4 +778,47 @@ where
         list = list.track_scroll(handle);
     }
     list.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn gpui_item_size_cache_is_lru_capped_and_poison_panics() {
+        let mut store = GpuiSizeCacheStore::default();
+        for idx in 0..=GPUI_ITEM_SIZE_CACHE_CAP {
+            let id = ElementId::Integer(idx as u64);
+            assert!(store.get_or_insert(&id).record(0, idx as f32));
+        }
+        assert!(store.map.get(&ElementId::Integer(0)).is_none());
+        assert!(store.map.get(&ElementId::Integer(1)).is_some());
+        assert!(
+            store
+                .map
+                .get(&ElementId::Integer(GPUI_ITEM_SIZE_CACHE_CAP as u64))
+                .is_some()
+        );
+        assert_eq!(store.map.len(), GPUI_ITEM_SIZE_CACHE_CAP);
+
+        let keep = ElementId::Integer(1);
+        assert!(store.get_mut(&keep).is_some());
+        let extra = ElementId::Integer(10_000);
+        store.get_or_insert(&extra);
+        assert!(store.map.get(&keep).is_some());
+        assert!(store.map.get(&ElementId::Integer(2)).is_none());
+
+        let cache = Arc::new(Mutex::new(VirtualItemSizeCache::default()));
+        let poisoned = Arc::clone(&cache);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = poisoned.lock().expect("lock");
+            panic!("poison gpui cache");
+        }));
+        let sink = GpuiMeasureSink::Shared(cache);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            sink.record_batch(&[(0, 1.0)]);
+        }));
+        assert!(panicked.is_err(), "poisoned size cache must panic");
+    }
 }

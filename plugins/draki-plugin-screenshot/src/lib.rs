@@ -260,10 +260,7 @@ impl Default for ScreenshotPlugin {
 fn next_temp_screenshot_path(output_dir: &Path) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    output_dir.join(format!(
-        "draki-screenshot-{}-{seq}.png",
-        std::process::id()
-    ))
+    output_dir.join(format!("draki-screenshot-{}-{seq}.png", std::process::id()))
 }
 
 fn encode_base64_std(bytes: &[u8]) -> String {
@@ -507,11 +504,30 @@ fn create_new_private_file(path: &Path) -> Result<std::fs::File, ScreenshotError
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn ensure_output_parent(target_path: &Path) -> Result<(), ScreenshotError> {
+    let Some(parent) = target_path.parent() else {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path missing parent directory".to_string(),
+        ));
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)?;
+    if std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path must not traverse a symlink".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn write_png_no_symlink_follow(
     target_path: &Path,
     is_auto: bool,
     png_bytes: &[u8],
 ) -> Result<(), ScreenshotError> {
+    ensure_output_parent(target_path)?;
     if is_auto {
         let write_result = {
             let mut file = create_new_private_file(target_path)?;
@@ -633,9 +649,9 @@ impl DrakiPlugin for ScreenshotPlugin {
                 ) {
                     Ok(resolved) => resolved,
                     Err(err) => {
-                        let _ = ctx
-                            .handle()
-                            .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
+                        let _ =
+                            ctx.handle()
+                                .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
                         return;
                     }
                 };
@@ -648,9 +664,9 @@ impl DrakiPlugin for ScreenshotPlugin {
                 match write_result {
                     Ok(()) => match serde_json::to_string(&target_path) {
                         Ok(serialized) => {
-                            let _ = ctx
-                                .handle()
-                                .emit_plugin_event(PLUGIN_NAME, "captured", serialized);
+                            let _ =
+                                ctx.handle()
+                                    .emit_plugin_event(PLUGIN_NAME, "captured", serialized);
                         }
                         Err(err) => {
                             let _ = ctx.handle().emit_plugin_event(
@@ -661,9 +677,9 @@ impl DrakiPlugin for ScreenshotPlugin {
                         }
                     },
                     Err(err) => {
-                        let _ = ctx
-                            .handle()
-                            .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
+                        let _ =
+                            ctx.handle()
+                                .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
                     }
                 }
             }
@@ -750,9 +766,10 @@ mod tests {
     fn png_and_jpeg_encoding_and_image_validation_boundaries() {
         let original = sample_image_4x3();
         let encoded_png = original.to_png_bytes().expect("PNG encoding must succeed");
-        let decoded_png = image::load_from_memory_with_format(&encoded_png, image::ImageFormat::Png)
-            .expect("encoded bytes must decode as PNG")
-            .to_rgba8();
+        let decoded_png =
+            image::load_from_memory_with_format(&encoded_png, image::ImageFormat::Png)
+                .expect("encoded bytes must decode as PNG")
+                .to_rgba8();
         assert_eq!(decoded_png.dimensions(), (original.width, original.height));
         assert_eq!(decoded_png.into_raw(), original.rgba);
 
@@ -807,7 +824,9 @@ mod tests {
         let image = sample_image_4x3();
 
         assert_eq!(
-            image.crop(0, 0, 4, 3).expect("full-image crop must match original"),
+            image
+                .crop(0, 0, 4, 3)
+                .expect("full-image crop must match original"),
             image
         );
 
@@ -816,9 +835,7 @@ mod tests {
             .expect("1x1 bottom-right crop must succeed");
         assert_eq!(bottom_right.rgba, vec![150, 160, 5, 255]);
 
-        let cropped = image
-            .crop(1, 1, 2, 2)
-            .expect("in-bounds crop must succeed");
+        let cropped = image.crop(1, 1, 2, 2).expect("in-bounds crop must succeed");
         assert_eq!(cropped.width, 2);
         assert_eq!(cropped.height, 2);
         // Expected pixels: (1,1), (2,1), (1,2), (2,2) from [x*50, y*80, x+y, 255].
@@ -903,7 +920,10 @@ mod tests {
         let plugin = ScreenshotPlugin::with_backend(backend_with_primary);
 
         assert!(plugin.has_screen_permission());
-        assert_eq!(plugin.list_monitors().unwrap(), vec![secondary.clone(), primary]);
+        assert_eq!(
+            plugin.list_monitors().unwrap(),
+            vec![secondary.clone(), primary]
+        );
         assert_eq!(plugin.list_windows().unwrap(), vec![window_info]);
         assert_eq!(plugin.capture_primary().unwrap(), img_20);
         assert_eq!(plugin.capture_monitor(10).unwrap(), img_10);
@@ -1077,11 +1097,16 @@ mod tests {
         let custom_surface = sample_image_4x3();
         let expected_png = custom_surface.to_png_bytes().unwrap();
 
-        let backend = Arc::new(WebCanvasCaptureBackend::with_surface(custom_surface.clone()));
+        let backend = Arc::new(WebCanvasCaptureBackend::with_surface(
+            custom_surface.clone(),
+        ));
         assert!(backend.has_screen_permission());
         let monitors = backend.list_monitors().unwrap();
         assert_eq!(monitors.len(), 1);
-        assert_eq!((monitors[0].id, monitors[0].width, monitors[0].height), (0, 4, 3));
+        assert_eq!(
+            (monitors[0].id, monitors[0].width, monitors[0].height),
+            (0, 4, 3)
+        );
         assert!(monitors[0].is_primary);
         assert_eq!(backend.capture_monitor(0).unwrap(), custom_surface);
         assert_eq!(backend.capture_window(0).unwrap(), custom_surface);
@@ -1096,7 +1121,10 @@ mod tests {
 
         let named_backend = WebCanvasCaptureBackend::for_canvas_id("draki-stage");
         assert_eq!(named_backend.canvas_id(), Some("draki-stage"));
-        assert_eq!(named_backend.list_monitors().unwrap()[0].name, "Canvas #draki-stage");
+        assert_eq!(
+            named_backend.list_monitors().unwrap()[0].name,
+            "Canvas #draki-stage"
+        );
 
         let denied_backend = WebCanvasCaptureBackend::new().with_permission(false);
         assert!(matches!(
@@ -1284,6 +1312,28 @@ mod tests {
                         .expect("explicit output must be a valid PNG")
                         .to_rgba8();
                 assert_eq!(decoded.into_raw(), primary_img.rgba);
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+
+        // Nested paths such as captures/shot.png must create the parent under allowed_output_dir.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "capture_primary",
+            "captures/shot.png",
+        )));
+        match cmd_rx.try_recv().expect("expected nested captured event") {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, "captured");
+                let emitted_path: PathBuf =
+                    serde_json::from_str(&payload).expect("valid JSON PathBuf");
+                assert_eq!(emitted_path, canonical_temp_dir.join("captures/shot.png"));
+                assert!(emitted_path.is_file(), "nested PNG parent must be created");
             }
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
@@ -1500,9 +1550,18 @@ mod tests {
         let outside_png = outside_dir.join("escaped.png");
         let nonexistent_external = outside_dir.join("missing_nested/deep/escaped.png");
         let rejected_payloads = [
-            ("../outside/escaped.png".to_string(), "parent directory traversal"),
-            ("nested/../../outside/escaped.png".to_string(), "parent directory traversal"),
-            (outside_png.to_string_lossy().into_owned(), "outside allowed_output_dir"),
+            (
+                "../outside/escaped.png".to_string(),
+                "parent directory traversal",
+            ),
+            (
+                "nested/../../outside/escaped.png".to_string(),
+                "parent directory traversal",
+            ),
+            (
+                outside_png.to_string_lossy().into_owned(),
+                "outside allowed_output_dir",
+            ),
             (
                 nonexistent_external.to_string_lossy().into_owned(),
                 "outside allowed_output_dir",
@@ -1535,7 +1594,10 @@ mod tests {
                 other => panic!("expected AppCommand::Plugin error, got {other:?}"),
             }
         }
-        assert!(!outside_png.exists(), "rejected traversal must never write outside file");
+        assert!(
+            !outside_png.exists(),
+            "rejected traversal must never write outside file"
+        );
         assert!(existing_dir_named_png.is_dir());
 
         #[cfg(unix)]
@@ -1675,7 +1737,11 @@ mod tests {
             let native_plugin = ScreenshotPlugin::new();
             assert_eq!(native_plugin.supported_targets(), DESKTOP_TARGETS);
             assert_eq!(native_plugin.supported_engines(), NATIVE_GUI_ENGINES);
-            assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
+            assert!(
+                !native_plugin
+                    .metadata()
+                    .supports_target(TargetPlatform::Wasm)
+            );
             assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
 
             let mut wasm_host = AppLifecycle::with_target_and_capacity(

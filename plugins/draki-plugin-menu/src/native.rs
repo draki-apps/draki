@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 
-use draki_runtime::{DESKTOP_TARGETS, EngineKind, NATIVE_GUI_ENGINES, TargetPlatform, WindowHandleRef};
+use draki_runtime::{
+    EngineKind, NATIVE_GUI_ENGINES, TargetPlatform, WindowHandleRef, with_menu_event_handler_lock,
+};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use muda::ContextMenu;
 
@@ -27,7 +29,7 @@ fn lock_for_drop<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Option<MutexGuard<'
 struct RouteEntry {
     handle_id: u64,
     tx: flume::Sender<MenuEvent>,
-    checked: Option<bool>,
+    is_check: bool,
 }
 
 #[derive(Default)]
@@ -40,7 +42,7 @@ impl NativeMenuRouter {
         &self,
         handle_id: u64,
         item_ids: &HashSet<String>,
-        check_states: &HashMap<String, bool>,
+        check_ids: &HashSet<String>,
         tx: flume::Sender<MenuEvent>,
     ) {
         let mut guard = self
@@ -51,22 +53,8 @@ impl NativeMenuRouter {
             guard.entry(item_id.clone()).or_default().push(RouteEntry {
                 handle_id,
                 tx: tx.clone(),
-                checked: check_states.get(item_id).copied(),
+                is_check: check_ids.contains(item_id),
             });
-        }
-    }
-
-    fn set_check_state(&self, handle_id: u64, item_id: &str, checked: bool) {
-        let mut guard = self
-            .routes
-            .lock()
-            .expect("native menu router mutex poisoned");
-        if let Some(entries) = guard.get_mut(item_id) {
-            for entry in entries {
-                if entry.handle_id == handle_id && entry.checked.is_some() {
-                    entry.checked = Some(checked);
-                }
-            }
         }
     }
 
@@ -85,39 +73,49 @@ impl NativeMenuRouter {
 
     fn dispatch_menu_event(&self, event: &muda::MenuEvent) -> bool {
         let item_id = event.id().as_ref();
-        let dispatches: Vec<(flume::Sender<MenuEvent>, MenuEvent)> = {
-            let mut guard = self
+        let routes: Vec<RouteEntry> = {
+            let guard = self
                 .routes
                 .lock()
                 .expect("native menu router mutex poisoned");
-            let Some(entries) = guard.get_mut(item_id) else {
+            let Some(entries) = guard.get(item_id) else {
                 return false;
             };
-            entries
-                .iter_mut()
-                .map(|entry| {
-                    let mapped = match &mut entry.checked {
-                        Some(state) => {
-                            *state = !*state;
-                            MenuEvent::CheckToggled {
-                                id: item_id.to_owned(),
-                                checked: *state,
-                            }
-                        }
-                        None => MenuEvent::ItemClicked {
-                            id: item_id.to_owned(),
-                        },
-                    };
-                    (entry.tx.clone(), mapped)
-                })
-                .collect()
+            entries.clone()
         };
 
-        for (tx, mapped) in dispatches {
-            let _ = tx.try_send(mapped);
+        // Read `CheckMenuItem::is_checked()` after releasing the router lock. muda already
+        // toggles the item before emitting the event, so flipping a cached bool reports a stale
+        // opposite state whenever `set_checked` and the platform disagree.
+        for entry in routes {
+            let mapped = if entry.is_check {
+                MenuEvent::CheckToggled {
+                    id: item_id.to_owned(),
+                    checked: check_item_is_checked(entry.handle_id, item_id).unwrap_or(false),
+                }
+            } else {
+                MenuEvent::ItemClicked {
+                    id: item_id.to_owned(),
+                }
+            };
+            let _ = entry.tx.try_send(mapped);
         }
         true
     }
+}
+
+fn check_item_is_checked(handle_id: u64, item_id: &str) -> Option<bool> {
+    MAIN_THREAD_MENUS
+        .try_with(|tls| {
+            let borrow = tls.try_borrow().ok()?;
+            let store = borrow.stores.get(&handle_id)?;
+            match store.items.get(item_id)? {
+                NativeItemRef::Check(item) => Some(item.is_checked()),
+                NativeItemRef::Action(_) | NativeItemRef::Submenu(_) => None,
+            }
+        })
+        .ok()
+        .flatten()
 }
 
 static NATIVE_MENU_ROUTER: OnceLock<Arc<NativeMenuRouter>> = OnceLock::new();
@@ -126,14 +124,18 @@ fn native_menu_router() -> &'static Arc<NativeMenuRouter> {
     NATIVE_MENU_ROUTER.get_or_init(|| {
         let router = Arc::new(NativeMenuRouter::default());
         let menu_router = Arc::clone(&router);
-        let previous = muda::MenuEvent::set_event_handler(None);
-        muda::MenuEvent::set_event_handler(Some(Arc::new(move |event| {
-            if !menu_router.dispatch_menu_event(&event)
-                && let Some(prev) = &previous
-            {
-                prev(event);
-            }
-        })));
+        // Hold the process-wide lock for the whole swap. `set_event_handler` replaces the only
+        // handler muda keeps, so we chain `previous` instead of dropping tray (or another plugin).
+        with_menu_event_handler_lock(|| {
+            let previous = muda::MenuEvent::set_event_handler(None);
+            muda::MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+                if !menu_router.dispatch_menu_event(&event)
+                    && let Some(prev) = &previous
+                {
+                    prev(event);
+                }
+            })));
+        });
         router
     })
 }
@@ -211,7 +213,11 @@ impl PendingMenuReaps {
             return false;
         }
         guard.owners.remove(&handle_id);
-        guard.pending.entry(owner_thread).or_default().push(handle_id);
+        guard
+            .pending
+            .entry(owner_thread)
+            .or_default()
+            .push(handle_id);
         true
     }
 
@@ -251,10 +257,7 @@ enum NativeItemRef {
 }
 
 struct NativeMenuStore {
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     menu_bar: Option<muda::Menu>,
     context_menus: HashMap<String, muda::Menu>,
     items: HashMap<String, NativeItemRef>,
@@ -394,8 +397,8 @@ impl Drop for NativeMenuHandle {
                 }
             }
         } else {
-            let _ = pending_menu_reaps()
-                .enqueue_if_live_for_drop(self.owner_thread, self.handle_id);
+            let _ =
+                pending_menu_reaps().enqueue_if_live_for_drop(self.owner_thread, self.handle_id);
         }
     }
 }
@@ -487,7 +490,6 @@ impl MenuHandle for NativeMenuHandle {
                 }
             }
         })?;
-        self.router.set_check_state(self.handle_id, id, checked);
         Ok(())
     }
 
@@ -570,9 +572,6 @@ impl MenuHandle for NativeMenuHandle {
         let Some(event) = maybe_event else {
             return Ok(false);
         };
-        if let MenuEvent::CheckToggled { checked, .. } = &event {
-            self.router.set_check_state(self.handle_id, id, *checked);
-        }
         self.event_tx
             .try_send(event)
             .map_err(|err| MenuError::BackendFailed(err.to_string()))?;
@@ -587,9 +586,10 @@ fn attach_platform_window(
     raw: raw_window_handle::RawWindowHandle,
 ) -> Result<(), MenuError> {
     if let raw_window_handle::RawWindowHandle::AppKit(handle) = raw {
-        store
-            .nsviews
-            .attach(window_id, handle.ns_view.as_ptr().cast::<std::ffi::c_void>());
+        store.nsviews.attach(
+            window_id,
+            handle.ns_view.as_ptr().cast::<std::ffi::c_void>(),
+        );
         if let Some(menu_bar) = &store.menu_bar
             && !store.attached_nsapp
         {
@@ -769,6 +769,10 @@ fn show_platform_context_menu(
     ))
 }
 
+/// Native `muda` menus are implemented for macOS and Windows only.
+pub const NATIVE_MENU_TARGETS: &[TargetPlatform] =
+    &[TargetPlatform::Macos, TargetPlatform::Windows];
+
 /// Native desktop menu backend wrapping `muda` for menu bars and context menus.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeMenuBackend;
@@ -805,7 +809,7 @@ impl MenuBackend for NativeMenuBackend {
         let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         let owner_thread = std::thread::current().id();
         let item_ids = config.collect_clickable_item_ids();
-        let check_states = config.collect_check_item_states();
+        let check_ids: HashSet<String> = config.collect_check_item_states().into_keys().collect();
         let (tx, rx) = flume::bounded(NATIVE_EVENT_CHANNEL_CAPACITY);
 
         let store = NativeMenuStore {
@@ -842,7 +846,7 @@ impl MenuBackend for NativeMenuBackend {
             })?;
 
         pending_menu_reaps().record_owner(handle_id, owner_thread);
-        router.register(handle_id, &item_ids, &check_states, tx.clone());
+        router.register(handle_id, &item_ids, &check_ids, tx.clone());
 
         Ok(CreatedMenu {
             handle: Box::new(NativeMenuHandle {
@@ -857,7 +861,8 @@ impl MenuBackend for NativeMenuBackend {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        DESKTOP_TARGETS
+        // Linux native menus are not implemented (`show_context_menu` returns BackendFailed).
+        NATIVE_MENU_TARGETS
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
@@ -971,19 +976,64 @@ fn build_predefined_item(item: PredefinedMenuItem) -> muda::PredefinedMenuItem {
 mod tests {
     use super::*;
 
+    fn empty_native_store() -> NativeMenuStore {
+        NativeMenuStore {
+            menu_bar: None,
+            context_menus: HashMap::new(),
+            items: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            nsviews: AttachedWindows::default(),
+            #[cfg(target_os = "macos")]
+            attached_nsapp: false,
+            #[cfg(target_os = "windows")]
+            hwnds: AttachedWindows::default(),
+            #[cfg(target_os = "windows")]
+            attached_menu_window: None,
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            windows: AttachedWindows::default(),
+        }
+    }
+
+    fn install_check_item(handle_id: u64, id: &str, checked: bool) -> muda::CheckMenuItem {
+        let item = muda::CheckMenuItem::with_id(id, id, true, checked, None);
+        MAIN_THREAD_MENUS.with(|tls| {
+            let mut borrow = tls.borrow_mut();
+            let store = borrow
+                .stores
+                .entry(handle_id)
+                .or_insert_with(empty_native_store);
+            store
+                .items
+                .insert(id.to_string(), NativeItemRef::Check(item.clone()));
+        });
+        item
+    }
+
+    fn remove_test_stores(ids: &[u64]) {
+        MAIN_THREAD_MENUS.with(|tls| {
+            let mut borrow = tls.borrow_mut();
+            for id in ids {
+                borrow.stores.remove(id);
+            }
+        });
+    }
+
     #[test]
-    fn native_menu_router_dispatches_actions_and_toggles_check_items_and_isolates_handles() {
+    fn native_menu_router_reports_live_check_state_without_flipping_a_cache() {
+        let handle_a = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        let handle_b = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         let router = NativeMenuRouter::default();
         let (tx_a, rx_a) = flume::bounded(8);
         let (tx_b, rx_b) = flume::bounded(8);
 
+        let wrap = install_check_item(handle_a, "wrap", false);
         let items_a = HashSet::from(["save".to_string(), "wrap".to_string()]);
-        let checks_a = HashMap::from([("wrap".to_string(), false)]);
+        let checks_a = HashSet::from(["wrap".to_string()]);
         let items_b = HashSet::from(["export".to_string()]);
-        let checks_b = HashMap::new();
+        let checks_b = HashSet::new();
 
-        router.register(1, &items_a, &checks_a, tx_a);
-        router.register(2, &items_b, &checks_b, tx_b);
+        router.register(handle_a, &items_a, &checks_a, tx_a);
+        router.register(handle_b, &items_b, &checks_b, tx_b);
 
         assert!(router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("save"),
@@ -991,10 +1041,11 @@ mod tests {
         assert!(router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("wrap"),
         }));
+        // A second event must keep reporting the live checked bit, not toggle a cached bool.
         assert!(router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("wrap"),
         }));
-        router.set_check_state(1, "wrap", true);
+        wrap.set_checked(true);
         assert!(router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("wrap"),
         }));
@@ -1015,21 +1066,21 @@ mod tests {
             rx_a.try_recv(),
             Ok(MenuEvent::CheckToggled {
                 id: "wrap".to_string(),
+                checked: false
+            })
+        );
+        assert_eq!(
+            rx_a.try_recv(),
+            Ok(MenuEvent::CheckToggled {
+                id: "wrap".to_string(),
+                checked: false
+            })
+        );
+        assert_eq!(
+            rx_a.try_recv(),
+            Ok(MenuEvent::CheckToggled {
+                id: "wrap".to_string(),
                 checked: true
-            })
-        );
-        assert_eq!(
-            rx_a.try_recv(),
-            Ok(MenuEvent::CheckToggled {
-                id: "wrap".to_string(),
-                checked: false
-            })
-        );
-        assert_eq!(
-            rx_a.try_recv(),
-            Ok(MenuEvent::CheckToggled {
-                id: "wrap".to_string(),
-                checked: false
             })
         );
         assert_eq!(rx_a.try_recv(), Err(flume::TryRecvError::Empty));
@@ -1042,7 +1093,7 @@ mod tests {
         );
         assert_eq!(rx_b.try_recv(), Err(flume::TryRecvError::Empty));
 
-        router.unregister(1, &items_a);
+        router.unregister(handle_a, &items_a);
         assert!(!router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("save"),
         }));
@@ -1055,36 +1106,31 @@ mod tests {
                 id: "export".to_string()
             })
         );
+        remove_test_stores(&[handle_a, handle_b]);
     }
 
     #[test]
-    fn native_menu_router_isolates_shared_ids_ignores_non_check_set_and_handles_full_channels() {
+    fn native_menu_router_isolates_shared_ids_and_handles_full_channels() {
+        let handle_a = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        let handle_b = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         let router = NativeMenuRouter::default();
         let (tx_a, rx_a) = flume::bounded(1);
         let (tx_b, rx_b) = flume::bounded(4);
 
+        let wrap_a = install_check_item(handle_a, "wrap", false);
+        let _wrap_b = install_check_item(handle_b, "wrap", true);
         let shared = HashSet::from(["save".to_string(), "wrap".to_string()]);
-        router.register(
-            1,
-            &shared,
-            &HashMap::from([("wrap".to_string(), false)]),
-            tx_a,
-        );
-        router.register(
-            2,
-            &shared,
-            &HashMap::from([("wrap".to_string(), true)]),
-            tx_b,
-        );
+        let checks = HashSet::from(["wrap".to_string()]);
+        router.register(handle_a, &shared, &checks, tx_a);
+        router.register(handle_b, &shared, &checks, tx_b);
 
-        // Updating handle 1 check state must not affect handle 2, and updating an action is a no-op.
-        router.set_check_state(1, "wrap", true);
-        router.set_check_state(1, "save", true);
+        // Platform state is per item. Updating handle A must not change handle B's check.
+        wrap_a.set_checked(true);
 
         assert!(router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("wrap"),
         }));
-        // rx_a is now full (capacity 1); handle 2 must still receive subsequent events cleanly.
+        // rx_a is now full (capacity 1); handle B must still receive subsequent events cleanly.
         assert!(router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("save"),
         }));
@@ -1093,7 +1139,7 @@ mod tests {
             rx_a.try_recv(),
             Ok(MenuEvent::CheckToggled {
                 id: "wrap".to_string(),
-                checked: false
+                checked: true
             })
         );
         assert_eq!(rx_a.try_recv(), Err(flume::TryRecvError::Empty));
@@ -1102,7 +1148,7 @@ mod tests {
             rx_b.try_recv(),
             Ok(MenuEvent::CheckToggled {
                 id: "wrap".to_string(),
-                checked: false
+                checked: true
             })
         );
         assert_eq!(
@@ -1113,8 +1159,7 @@ mod tests {
         );
         assert_eq!(rx_b.try_recv(), Err(flume::TryRecvError::Empty));
 
-        // Unregistering handle 1 drops its senders while retaining handle 2's routes for shared IDs.
-        router.unregister(1, &shared);
+        router.unregister(handle_a, &shared);
         assert!(router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("save"),
         }));
@@ -1125,6 +1170,7 @@ mod tests {
                 id: "save".to_string()
             })
         );
+        remove_test_stores(&[handle_a, handle_b]);
     }
 
     #[test]
@@ -1153,7 +1199,7 @@ mod tests {
         let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         let item_ids = HashSet::from(["save".to_string()]);
         let (tx, _rx) = flume::bounded(4);
-        router.register(handle_id, &item_ids, &HashMap::new(), tx.clone());
+        router.register(handle_id, &item_ids, &HashSet::new(), tx.clone());
 
         let owner_thread = std::thread::current().id();
         pending_menu_reaps().record_owner(handle_id, owner_thread);
@@ -1311,20 +1357,19 @@ mod tests {
             raw_window_handle::AppKitWindowHandle::new(ptr_b),
         );
 
-        handle
-            .attach_window(&WindowHandleRef::new("win-a", Some(raw_a), None))
-            .unwrap();
-        handle
-            .attach_window(&WindowHandleRef::new("win-b", Some(raw_b), None))
-            .unwrap();
+        // SAFETY: `dummy_a` outlives this handle. The pointer is stored and never dereferenced
+        // as an AppKit object.
+        let win_a = unsafe { WindowHandleRef::new("win-a", Some(raw_a), None) };
+        // SAFETY: `dummy_b` outlives this handle. The pointer is stored and never dereferenced
+        // as an AppKit object.
+        let win_b = unsafe { WindowHandleRef::new("win-b", Some(raw_b), None) };
+        handle.attach_window(&win_a).unwrap();
+        handle.attach_window(&win_b).unwrap();
 
         MAIN_THREAD_MENUS.with(|tls| {
             let borrow = tls.borrow();
             let st = borrow.stores.get(&handle_id).unwrap();
-            assert_eq!(
-                resolve_live_nsview(st).unwrap(),
-                ptr_b.as_ptr() as *const _
-            );
+            assert_eq!(resolve_live_nsview(st).unwrap(), ptr_b.as_ptr() as *const _);
         });
 
         // Detaching "win-b" preserves live "win-a".
@@ -1332,10 +1377,7 @@ mod tests {
         MAIN_THREAD_MENUS.with(|tls| {
             let borrow = tls.borrow();
             let st = borrow.stores.get(&handle_id).unwrap();
-            assert_eq!(
-                resolve_live_nsview(st).unwrap(),
-                ptr_a.as_ptr() as *const _
-            );
+            assert_eq!(resolve_live_nsview(st).unwrap(), ptr_a.as_ptr() as *const _);
             assert_eq!(st.nsviews.handles.get("win-b").copied(), None);
         });
 
@@ -1363,7 +1405,7 @@ mod tests {
             let (tx, _rx) = flume::bounded(4);
             let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
 
-            router.register(handle_id, &item_ids, &HashMap::new(), tx.clone());
+            router.register(handle_id, &item_ids, &HashSet::new(), tx.clone());
             pending_menu_reaps().record_owner(handle_id, owner_thread);
             let store = NativeMenuStore {
                 menu_bar: None,
@@ -1402,16 +1444,12 @@ mod tests {
                 id: muda::MenuId::new("cross.save"),
             }));
             // TLS store remains until owner thread drains pending reaps.
-            assert!(
-                MAIN_THREAD_MENUS.with(|tls| tls.borrow().stores.contains_key(&handle_id))
-            );
+            assert!(MAIN_THREAD_MENUS.with(|tls| tls.borrow().stores.contains_key(&handle_id)));
 
             // Draining on the owner thread reaps the store cleanly.
             let reaped = NativeMenuBackend::drain_pending_reaps();
             assert_eq!(reaped, 1);
-            assert!(
-                !MAIN_THREAD_MENUS.with(|tls| tls.borrow().stores.contains_key(&handle_id))
-            );
+            assert!(!MAIN_THREAD_MENUS.with(|tls| tls.borrow().stores.contains_key(&handle_id)));
             assert_eq!(NativeMenuBackend::drain_pending_reaps(), 0);
         })
         .join()
@@ -1453,7 +1491,7 @@ mod tests {
             let (tx, _rx) = flume::bounded(2);
             insert_empty_store(handle_id);
             pending_menu_reaps().record_owner(handle_id, tid);
-            router_a_clone.register(handle_id, &items_a_clone, &HashMap::new(), tx.clone());
+            router_a_clone.register(handle_id, &items_a_clone, &HashSet::new(), tx.clone());
             let handle = NativeMenuHandle {
                 handle_id,
                 owner_thread: tid,
@@ -1488,7 +1526,7 @@ mod tests {
             let (tx, _rx) = flume::bounded(2);
             insert_empty_store(handle_id);
             pending_menu_reaps().record_owner(handle_id, tid);
-            router_b_clone.register(handle_id, &item_ids, &HashMap::new(), tx.clone());
+            router_b_clone.register(handle_id, &item_ids, &HashSet::new(), tx.clone());
             let handle = NativeMenuHandle {
                 handle_id,
                 owner_thread: tid,

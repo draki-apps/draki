@@ -2,7 +2,7 @@
 //! defaults and full [`draki_runtime::AppLifecycle`] integration.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future as _;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, Waker};
@@ -260,7 +260,10 @@ fn build_window_options_with_bounds(
 /// Builds GPUI [`WindowOptions`] from a [`WindowConfig`].
 pub fn build_window_options(config: &WindowConfig, cx: &App) -> WindowOptions {
     let bounds = if let Some((x, y)) = config.position {
-        Bounds::new(point(px(x), px(y)), size(px(config.width), px(config.height)))
+        Bounds::new(
+            point(px(x), px(y)),
+            size(px(config.width), px(config.height)),
+        )
     } else {
         Bounds::centered(None, size(px(config.width), px(config.height)), cx)
     };
@@ -452,14 +455,14 @@ fn notify_window_ready_with_label(
         .ok()
         .map(|h| h.as_raw());
     let handle_ref = if raw_win.is_some() || raw_disp.is_some() {
-        WindowHandleRef::new(label, raw_win, raw_disp)
+        // SAFETY: `window` is borrowed for this call and outlives `handle_ref`.
+        // The raw handles are only used while that borrow is live.
+        unsafe { WindowHandleRef::new(label, raw_win, raw_disp) }
     } else {
         WindowHandleRef::headless(label)
     };
     let res = {
-        let mut guard = lifecycle
-            .lock()
-            .expect("gpui app lifecycle mutex poisoned");
+        let mut guard = lifecycle.lock().expect("gpui app lifecycle mutex poisoned");
         guard.notify_window_ready(&handle_ref)
     };
     if let Err(err) = res {
@@ -628,16 +631,11 @@ where
 {
     let shared = Arc::new(Mutex::new(lifecycle));
     let theme_lifecycle = Arc::downgrade(&shared);
-    run_app_with_shared_lifecycle(
-        config,
-        shared,
-        build_view,
-        move |_view, cmd, window, cx| {
-            if let AppCommand::Theme(theme_msg) = cmd {
-                apply_standalone_theme_command(theme_msg, window, cx, &theme_lifecycle);
-            }
-        },
-    );
+    run_app_with_shared_lifecycle(config, shared, build_view, move |_view, cmd, window, cx| {
+        if let AppCommand::Theme(theme_msg) = cmd {
+            apply_standalone_theme_command(theme_msg, window, cx, &theme_lifecycle);
+        }
+    });
 }
 
 /// Launches a GPUI 0.3 application with an [`AppLifecycle`] and a custom view command handler
@@ -656,7 +654,12 @@ pub fn run_app_with_command_handler<V, F, H>(
     F: FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
     H: FnMut(&mut V, AppCommand, &mut Window, &mut Context<V>) + 'static,
 {
-    run_app_with_shared_lifecycle(config, Arc::new(Mutex::new(lifecycle)), build_view, on_command);
+    run_app_with_shared_lifecycle(
+        config,
+        Arc::new(Mutex::new(lifecycle)),
+        build_view,
+        on_command,
+    );
 }
 
 /// Launches a GPUI 0.3 application with a shared [`Arc<Mutex<AppLifecycle>>`] and custom view
@@ -686,9 +689,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
         apply_theme(config.default_theme, None, cx);
 
         let boot_result = {
-            let mut guard = lifecycle
-                .lock()
-                .expect("gpui app lifecycle mutex poisoned");
+            let mut guard = lifecycle.lock().expect("gpui app lifecycle mutex poisoned");
             guard.boot()
         };
         if let Err(err) = boot_result {
@@ -700,18 +701,34 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
         let shutdown = ShutdownSignal::new();
         let main_window_id: Arc<Mutex<Option<WindowId>>> = Arc::new(Mutex::new(None));
 
+        let close_lifecycle = Arc::downgrade(&lifecycle);
         let close_window_id = Arc::clone(&main_window_id);
         let close_shutdown = shutdown.clone();
-        cx.on_window_closed(move |_cx, closed_id| {
+        cx.on_window_closed(move |cx, closed_id| {
             let is_main = {
-                let guard = close_window_id
+                let mut guard = close_window_id
                     .lock()
                     .expect("gpui main window id mutex poisoned");
-                *guard == Some(closed_id)
+                let is_main = *guard == Some(closed_id);
+                if is_main {
+                    *guard = None;
+                }
+                is_main
             };
-            if is_main {
-                close_shutdown.trigger();
+            if !is_main {
+                return;
             }
+            // Release the lifecycle mutex before `cx.quit()`. `WindowClosed` runs first so
+            // plugins (menu) can detach cached native views before shutdown tears them down.
+            if let Some(lc) = close_lifecycle.upgrade() {
+                let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+                guard.dispatch_event(&SystemEvent::WindowClosed {
+                    window_id: PRIMARY_WINDOW_LABEL.to_string(),
+                });
+                guard.shutdown();
+            }
+            close_shutdown.trigger();
+            cx.quit();
         })
         .detach();
 
@@ -735,9 +752,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
         .detach();
 
         let rx = {
-            let guard = lifecycle
-                .lock()
-                .expect("gpui app lifecycle mutex poisoned");
+            let guard = lifecycle.lock().expect("gpui app lifecycle mutex poisoned");
             guard.command_receiver()
         };
 
@@ -784,9 +799,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
             };
             let any_window: AnyWindowHandle = *win_handle;
             let view_entity = {
-                let mut guard = view_slot
-                    .lock()
-                    .expect("gpui view slot mutex poisoned");
+                let mut guard = view_slot.lock().expect("gpui view slot mutex poisoned");
                 guard.take()
             };
             let dispatch_ctx = CommandDispatchContext {
@@ -825,6 +838,8 @@ struct ManagedGpuiWindow<V: Render + 'static> {
 struct WindowSlotMap<Id: Copy + Eq + std::hash::Hash, E> {
     by_label: HashMap<String, (Id, E)>,
     by_id: HashMap<Id, String>,
+    /// Native ids whose close event arrived before `insert`.
+    closed_before_insert: HashSet<Id>,
 }
 
 impl<Id: Copy + Eq + std::hash::Hash, E> Default for WindowSlotMap<Id, E> {
@@ -832,12 +847,17 @@ impl<Id: Copy + Eq + std::hash::Hash, E> Default for WindowSlotMap<Id, E> {
         Self {
             by_label: HashMap::new(),
             by_id: HashMap::new(),
+            closed_before_insert: HashSet::new(),
         }
     }
 }
 
 impl<Id: Copy + Eq + std::hash::Hash, E> WindowSlotMap<Id, E> {
-    fn insert(&mut self, label: String, id: Id, entry: E) {
+    /// Registers `id` unless it already closed. Returns `false` when the close won the race.
+    fn insert(&mut self, label: String, id: Id, entry: E) -> bool {
+        if self.closed_before_insert.remove(&id) {
+            return false;
+        }
         if let Some((old_id, _)) = self.by_label.insert(label.clone(), (id, entry))
             && old_id != id
         {
@@ -848,6 +868,14 @@ impl<Id: Copy + Eq + std::hash::Hash, E> WindowSlotMap<Id, E> {
         {
             self.by_label.remove(&prev_label);
         }
+        true
+    }
+
+    /// Records a close. The id is tombstoned so a later `insert` cannot resurrect it.
+    fn note_closed(&mut self, id: Id) -> Option<String> {
+        let label = self.remove_by_id(id);
+        self.closed_before_insert.insert(id);
+        label
     }
 
     fn get(&self, label: &str) -> Option<&E> {
@@ -908,8 +936,8 @@ fn dispatch_targeted_window_command<V, H>(
     let Some((any_window, view)) = registry_get(registry, label) else {
         return;
     };
-    let view_cmd = matches!(win_cmd, WindowCommand::SetTitle(_))
-        .then(|| AppCommand::Window(win_cmd.clone()));
+    let view_cmd =
+        matches!(win_cmd, WindowCommand::SetTitle(_)).then(|| AppCommand::Window(win_cmd.clone()));
     let _ = cx.update_window(any_window, |_root, window, cx| {
         apply_window_command(win_cmd, window, cx);
         if let Some(vc) = view_cmd {
@@ -918,11 +946,33 @@ fn dispatch_targeted_window_command<V, H>(
     });
 }
 
+fn publish_window_closed(
+    label: String,
+    remaining: usize,
+    lifecycle: &Weak<Mutex<AppLifecycle>>,
+    shutdown: &ShutdownSignal,
+    cx: &mut App,
+) {
+    let has_multi_window = if let Some(lc) = lifecycle.upgrade() {
+        let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+        let has = guard.plugin_names().contains(&"multi-window");
+        guard.dispatch_event(&SystemEvent::WindowClosed { window_id: label });
+        has
+    } else {
+        false
+    };
+    if !has_multi_window && remaining == 0 {
+        shutdown.trigger();
+        cx.quit();
+    }
+}
+
 fn build_tracked_root<V, F>(
     open_ctx: WindowOpenContext,
     lifecycle: &Weak<Mutex<AppLifecycle>>,
     build_view: &Arc<F>,
-    view_slot: &Arc<Mutex<Option<Entity<V>>>>,
+    registry: &Arc<Mutex<GpuiWindowRegistry<V>>>,
+    shutdown: &ShutdownSignal,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<Root>
@@ -935,11 +985,13 @@ where
     }
     let focus_lc = Weak::clone(lifecycle);
     let focus_label = open_ctx.label.clone();
+    let label = open_ctx.label.clone();
     let view = cx.new(|cx| {
         cx.observe_window_activation(window, move |_v, window, _cx| {
             if window.is_window_active()
                 && let Some(lc) = focus_lc.upgrade()
             {
+                // Lock only for the event dispatch; activation callbacks must not run under it.
                 let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
                 guard.dispatch_event(&SystemEvent::WindowFocused {
                     window_id: focus_label.clone(),
@@ -949,9 +1001,23 @@ where
         .detach();
         build_view(open_ctx, window, cx)
     });
-    {
-        let mut guard = view_slot.lock().expect("gpui view slot mutex poisoned");
-        *guard = Some(view.clone());
+    let any_handle = Window::window_handle(window);
+    let (registered, remaining) = {
+        let mut guard = registry
+            .lock()
+            .expect("gpui window registry mutex poisoned");
+        let registered = guard.insert(
+            label.clone(),
+            any_handle.window_id(),
+            ManagedGpuiWindow {
+                handle: any_handle,
+                view: view.clone(),
+            },
+        );
+        (registered, guard.len())
+    };
+    if !registered {
+        publish_window_closed(label, remaining, lifecycle, shutdown, cx);
     }
     cx.new(|cx| Root::new(view, window, cx))
 }
@@ -962,6 +1028,7 @@ struct MultiWindowLoopContext<V: Render + 'static, F> {
     lifecycle: Weak<Mutex<AppLifecycle>>,
     registry: Arc<Mutex<GpuiWindowRegistry<V>>>,
     build_view: Arc<F>,
+    shutdown: ShutdownSignal,
 }
 
 async fn handle_multi_window_command<V, F, H>(
@@ -1006,35 +1073,24 @@ where
             };
             let sec_lc = Weak::clone(&ctx.lifecycle);
             let sec_builder = Arc::clone(&ctx.build_view);
-            let sec_slot: Arc<Mutex<Option<Entity<V>>>> = Arc::new(Mutex::new(None));
-            let sec_slot_init = Arc::clone(&sec_slot);
-
+            let sec_registry = Arc::clone(&ctx.registry);
+            let sec_shutdown = ctx.shutdown.clone();
+            // The open callback registers the window before this await resumes, so a close
+            // delivered in between cannot insert a stale handle. Tombstoned ids emit WindowClosed.
             let open_sec = cx.open_window(sec_options, move |window, cx| {
-                build_tracked_root(open_ctx, &sec_lc, &sec_builder, &sec_slot_init, window, cx)
+                build_tracked_root(
+                    open_ctx,
+                    &sec_lc,
+                    &sec_builder,
+                    &sec_registry,
+                    &sec_shutdown,
+                    window,
+                    cx,
+                )
             });
 
             match open_sec.await {
-                Ok(handle) => {
-                    let view = {
-                        let mut guard = sec_slot.lock().expect("gpui view slot mutex poisoned");
-                        guard.take()
-                    };
-                    if let Some(view) = view {
-                        let any_handle: AnyWindowHandle = *handle;
-                        let mut guard = ctx
-                            .registry
-                            .lock()
-                            .expect("gpui window registry mutex poisoned");
-                        guard.insert(
-                            sec_label,
-                            any_handle.window_id(),
-                            ManagedGpuiWindow {
-                                handle: any_handle,
-                                view,
-                            },
-                        );
-                    }
-                }
+                Ok(_) => {}
                 Err(err) => {
                     eprintln!("draki gpui failed to open secondary window `{sec_label}`: {err}");
                 }
@@ -1127,9 +1183,7 @@ pub fn run_multi_window_app<V, F, H>(
         apply_theme(primary_config.default_theme, None, cx);
 
         let boot_result = {
-            let mut guard = lifecycle
-                .lock()
-                .expect("gpui app lifecycle mutex poisoned");
+            let mut guard = lifecycle.lock().expect("gpui app lifecycle mutex poisoned");
             guard.boot()
         };
         if let Err(err) = boot_result {
@@ -1170,46 +1224,35 @@ pub fn run_multi_window_app<V, F, H>(
                 let mut guard = close_registry
                     .lock()
                     .expect("gpui window registry mutex poisoned");
-                let label = guard.remove_by_id(window_id);
+                let label = guard.note_closed(window_id);
                 (label, guard.len())
             };
             if let Some(label) = closed_label {
-                let has_multi_window = if let Some(lc) = close_lifecycle.upgrade() {
-                    let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
-                    let has = guard.plugin_names().contains(&"multi-window");
-                    guard.dispatch_event(&SystemEvent::WindowClosed { window_id: label });
-                    has
-                } else {
-                    false
-                };
-                if !has_multi_window && remaining == 0 {
-                    close_shutdown.trigger();
-                    cx.quit();
-                }
+                publish_window_closed(label, remaining, &close_lifecycle, &close_shutdown, cx);
             }
         })
         .detach();
 
         let rx = {
-            let guard = lifecycle
-                .lock()
-                .expect("gpui app lifecycle mutex poisoned");
+            let guard = lifecycle.lock().expect("gpui app lifecycle mutex poisoned");
             guard.command_receiver()
         };
 
+        let loop_shutdown = shutdown.clone();
         let loop_ctx = MultiWindowLoopContext {
             primary_app_id: primary_config.app_id.clone(),
             primary_title: primary_config.title.clone(),
             lifecycle: Arc::downgrade(&lifecycle),
             registry: Arc::clone(&registry),
             build_view: Arc::clone(&build_view),
+            shutdown: shutdown.clone(),
         };
 
         let primary_options = build_window_options(&primary_config, cx);
-        let primary_slot: Arc<Mutex<Option<Entity<V>>>> = Arc::new(Mutex::new(None));
-        let primary_slot_init = Arc::clone(&primary_slot);
         let primary_lc = Arc::downgrade(&lifecycle);
         let primary_builder = Arc::clone(&build_view);
+        let primary_registry = Arc::clone(&registry);
+        let primary_shutdown = shutdown.clone();
 
         let open_primary = cx.open_window(primary_options, move |window, cx| {
             let open_ctx = WindowOpenContext {
@@ -1221,16 +1264,16 @@ pub fn run_multi_window_app<V, F, H>(
                 open_ctx,
                 &primary_lc,
                 &primary_builder,
-                &primary_slot_init,
+                &primary_registry,
+                &primary_shutdown,
                 window,
                 cx,
             )
         });
 
-        let loop_shutdown = shutdown;
         cx.spawn(async move |cx: &mut AsyncApp| {
-            let primary_handle = match open_primary.await {
-                Ok(handle) => handle,
+            match open_primary.await {
+                Ok(_) => {}
                 Err(err) => {
                     eprintln!("draki gpui failed to open primary window: {err}");
                     loop_shutdown.trigger();
@@ -1238,27 +1281,6 @@ pub fn run_multi_window_app<V, F, H>(
                     cx.update(|cx| cx.quit());
                     return;
                 }
-            };
-            let primary_view = {
-                let mut guard = primary_slot
-                    .lock()
-                    .expect("gpui view slot mutex poisoned");
-                guard.take()
-            };
-            if let Some(view) = primary_view {
-                let any_handle: AnyWindowHandle = *primary_handle;
-                let mut guard = loop_ctx
-                    .registry
-                    .lock()
-                    .expect("gpui window registry mutex poisoned");
-                guard.insert(
-                    PRIMARY_WINDOW_LABEL.to_string(),
-                    any_handle.window_id(),
-                    ManagedGpuiWindow {
-                        handle: any_handle,
-                        view,
-                    },
-                );
             }
 
             while let Some(cmd) = recv_command_or_shutdown(&rx, &loop_shutdown).await {
@@ -1803,13 +1825,19 @@ mod tests {
             y: None,
             ..WindowOpenOptions::new("p1")
         };
-        assert_eq!(WindowConfig::from_open_options(&partial_x, "P1").position, None);
+        assert_eq!(
+            WindowConfig::from_open_options(&partial_x, "P1").position,
+            None
+        );
         let partial_y = WindowOpenOptions {
             x: None,
             y: Some(200.0),
             ..WindowOpenOptions::new("p2")
         };
-        assert_eq!(WindowConfig::from_open_options(&partial_y, "P2").position, None);
+        assert_eq!(
+            WindowConfig::from_open_options(&partial_y, "P2").position,
+            None
+        );
 
         let glass = WindowOpenOptions::new("glass")
             .decorations(true)
@@ -1819,7 +1847,9 @@ mod tests {
             Some((14.0, 14.0))
         );
         assert_eq!(
-            WindowConfig::new("Positioned").position(40.0, 50.0).position,
+            WindowConfig::new("Positioned")
+                .position(40.0, 50.0)
+                .position,
             Some((40.0, 50.0))
         );
     }
@@ -1841,5 +1871,20 @@ mod tests {
         assert_eq!(slots.remove_by_id(3).as_deref(), Some("inspector"));
         assert_eq!(slots.get("inspector"), None);
         assert_eq!(slots.len(), 1);
+    }
+
+    #[test]
+    fn window_slot_map_rejects_insert_after_close_and_emits_once() {
+        let mut slots: WindowSlotMap<u64, &'static str> = WindowSlotMap::default();
+        assert_eq!(slots.note_closed(7), None);
+        assert!(!slots.insert("ghost".into(), 7, "closed-view"));
+        assert_eq!(slots.get("ghost"), None);
+        assert_eq!(slots.len(), 0);
+        assert_eq!(slots.note_closed(7), None);
+
+        assert!(slots.insert("main".into(), 8, "live"));
+        assert_eq!(slots.note_closed(8).as_deref(), Some("main"));
+        assert!(!slots.insert("main".into(), 8, "revived"));
+        assert_eq!(slots.len(), 0);
     }
 }

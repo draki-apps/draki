@@ -1,13 +1,13 @@
 //! Platform-specific single-instance IPC listener and client forwarding.
 
 #[cfg(any(unix, windows))]
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(any(unix, windows))]
 use std::thread::{self, JoinHandle};
 #[cfg(any(unix, windows))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use draki_runtime::AppHandle;
 #[cfg(any(unix, windows))]
@@ -25,6 +25,10 @@ const MAX_ACK_BYTES: u64 = 16;
 const ACK_MESSAGE: &[u8] = b"OK\n";
 #[cfg(any(unix, windows))]
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(unix, windows))]
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(2);
+#[cfg(any(unix, windows))]
+const MAX_INFLIGHT_CONNECTIONS: usize = 4;
 #[cfg(any(unix, windows))]
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 #[cfg(any(unix, windows))]
@@ -254,10 +258,11 @@ fn ensure_secure_unix_dir_for_uid(
     if mode & 0o077 != 0 {
         // Open the directory and verify its inode matches the non-symlink `symlink_metadata`
         // result before issuing `fchmod` via the file descriptor, eliminating symlink-swap TOCTOU.
-        let dir_fd = std::fs::File::open(dir).map_err(|source| SingleInstanceError::LockFailed {
-            path: dir.to_path_buf(),
-            source,
-        })?;
+        let dir_fd =
+            std::fs::File::open(dir).map_err(|source| SingleInstanceError::LockFailed {
+                path: dir.to_path_buf(),
+                source,
+            })?;
         let fd_meta = dir_fd
             .metadata()
             .map_err(|source| SingleInstanceError::LockFailed {
@@ -284,12 +289,11 @@ fn ensure_secure_unix_dir_for_uid(
                 path: dir.to_path_buf(),
                 source,
             })?;
-        let verified = std::fs::symlink_metadata(dir).map_err(|source| {
-            SingleInstanceError::LockFailed {
+        let verified =
+            std::fs::symlink_metadata(dir).map_err(|source| SingleInstanceError::LockFailed {
                 path: dir.to_path_buf(),
                 source,
-            }
-        })?;
+            })?;
         if verified.file_type().is_symlink()
             || !verified.is_dir()
             || verified.dev() != fd_meta.dev()
@@ -339,10 +343,160 @@ fn serialize_payload_line(payload: &SecondInstancePayload) -> Result<Vec<u8>, Si
 }
 
 #[cfg(any(unix, windows))]
-fn dispatch_and_ack<S: Write>(
+trait DeadlineStream: Read + Write {
+    fn arm_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn arm_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+}
+
+#[cfg(unix)]
+impl DeadlineStream for std::os::unix::net::UnixStream {
+    fn arm_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+
+    fn arm_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_write_timeout(timeout)
+    }
+}
+
+#[cfg(windows)]
+impl DeadlineStream for std::net::TcpStream {
+    fn arm_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+
+    fn arm_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_write_timeout(timeout)
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct ConnectionWorkers {
+    handles: Vec<JoinHandle<()>>,
+}
+
+#[cfg(any(unix, windows))]
+impl ConnectionWorkers {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn try_spawn(&mut self, work: impl FnOnce() + Send + 'static) -> bool {
+        self.handles.retain(|handle| !handle.is_finished());
+        if self.handles.len() >= MAX_INFLIGHT_CONNECTIONS {
+            return false;
+        }
+        match thread::Builder::new()
+            .name("draki-single-instance-conn".to_string())
+            .spawn(work)
+        {
+            Ok(handle) => {
+                self.handles.push(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn join_all(mut self) {
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn remaining_until(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(remaining.min(IO_TIMEOUT))
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn read_line_until_deadline<S: DeadlineStream>(
+    stream: &mut S,
+    max_bytes: u64,
+    deadline: Instant,
+) -> std::io::Result<String> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        let Some(timeout) = remaining_until(deadline) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "single-instance connection deadline exceeded",
+            ));
+        };
+        stream.arm_read_timeout(Some(timeout))?;
+        if raw.len() as u64 >= max_bytes {
+            break;
+        }
+        let read = match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let room = (max_bytes as usize).saturating_sub(raw.len());
+        raw.extend_from_slice(&buf[..read.min(room)]);
+        if raw.contains(&b'\n') {
+            break;
+        }
+    }
+    if let Some(pos) = raw.iter().position(|byte| *byte == b'\n') {
+        raw.truncate(pos + 1);
+    }
+    String::from_utf8(raw).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(any(unix, windows))]
+fn write_all_until_deadline<S: DeadlineStream>(
+    stream: &mut S,
+    bytes: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let Some(timeout) = remaining_until(deadline) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "single-instance connection deadline exceeded",
+            ));
+        };
+        stream.arm_write_timeout(Some(timeout))?;
+        match stream.write(&bytes[offset..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "single-instance write stalled before the connection deadline",
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let Some(timeout) = remaining_until(deadline) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "single-instance connection deadline exceeded",
+        ));
+    };
+    stream.arm_write_timeout(Some(timeout))?;
+    stream.flush()
+}
+
+#[cfg(any(unix, windows))]
+fn dispatch_and_ack<S: DeadlineStream>(
     stream: &mut S,
     payload: SecondInstancePayload,
     ctx: &ListenerContext,
+    deadline: Instant,
 ) {
     let Ok(canonical_json) = serde_json::to_string(&payload) else {
         return;
@@ -356,47 +510,41 @@ fn dispatch_and_ack<S: Write>(
     }
     ctx.listener.on_second_instance(&payload);
 
-    let _ = stream.write_all(ACK_MESSAGE);
-    let _ = stream.flush();
+    let _ = write_all_until_deadline(stream, ACK_MESSAGE, deadline);
 }
 
 #[cfg(unix)]
-fn handle_incoming_stream<S: Read + Write>(mut stream: S, ctx: &ListenerContext) {
-    let mut raw_line = String::new();
-    let read_result = {
-        let limited = (&mut stream).take(MAX_PAYLOAD_BYTES);
-        let mut reader = BufReader::new(limited);
-        reader.read_line(&mut raw_line)
-    };
-    let Ok(bytes_read) = read_result else {
+fn handle_incoming_stream<S: DeadlineStream>(mut stream: S, ctx: &ListenerContext) {
+    let deadline = Instant::now() + CONNECTION_DEADLINE;
+    let Ok(raw_line) = read_line_until_deadline(&mut stream, MAX_PAYLOAD_BYTES, deadline) else {
         return;
     };
     let trimmed = raw_line.trim();
-    if bytes_read == 0 || trimmed.is_empty() {
+    if trimmed.is_empty() {
         return;
     }
 
     let Ok(payload) = serde_json::from_str::<SecondInstancePayload>(trimmed) else {
         return;
     };
-    dispatch_and_ack(&mut stream, payload, ctx);
+    dispatch_and_ack(&mut stream, payload, ctx, deadline);
 }
 
 #[cfg(any(unix, windows))]
-fn forward_over_stream<S: Read + Write>(
+fn forward_over_stream<S: DeadlineStream>(
     mut stream: S,
     encoded_line: &[u8],
     shutdown_write: impl FnOnce(&mut S),
 ) -> bool {
-    if stream.write_all(encoded_line).is_err() || stream.flush().is_err() {
+    let deadline = Instant::now() + CONNECTION_DEADLINE;
+    if write_all_until_deadline(&mut stream, encoded_line, deadline).is_err() {
         return false;
     }
     shutdown_write(&mut stream);
-
-    let mut ack = String::new();
-    let limited = (&mut stream).take(MAX_ACK_BYTES);
-    let mut reader = BufReader::new(limited);
-    matches!(reader.read_line(&mut ack), Ok(n) if n > 0 && ack.trim() == "OK")
+    match read_line_until_deadline(&mut stream, MAX_ACK_BYTES, deadline) {
+        Ok(ack) => !ack.is_empty() && ack.trim() == "OK",
+        Err(_) => false,
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -419,7 +567,12 @@ fn probe_existing_unix_socket(
 
     match UnixStream::connect(endpoint_path) {
         Ok(stream) => Ok(ExistingSocketState::Connected(stream)),
-        Err(err) if matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::NotFound
+            ) =>
+        {
             let _ = std::fs::remove_file(endpoint_path);
             Ok(ExistingSocketState::StaleRemoved)
         }
@@ -448,15 +601,18 @@ fn acquire_unix_init_lock(lock_path: &Path) -> Result<std::fs::File, SingleInsta
                 path: lock_path.to_path_buf(),
                 source,
             })?;
-        file.lock().map_err(|source| SingleInstanceError::LockFailed {
-            path: lock_path.to_path_buf(),
-            source,
-        })?;
+        file.lock()
+            .map_err(|source| SingleInstanceError::LockFailed {
+                path: lock_path.to_path_buf(),
+                source,
+            })?;
 
-        let fd_meta = file.metadata().map_err(|source| SingleInstanceError::LockFailed {
-            path: lock_path.to_path_buf(),
-            source,
-        })?;
+        let fd_meta = file
+            .metadata()
+            .map_err(|source| SingleInstanceError::LockFailed {
+                path: lock_path.to_path_buf(),
+                source,
+            })?;
         match std::fs::metadata(lock_path) {
             Ok(path_meta)
                 if fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino() =>
@@ -585,6 +741,8 @@ fn spawn_unix_listener(
     let thread = thread::Builder::new()
         .name("draki-single-instance".to_string())
         .spawn(move || {
+            let ctx = Arc::new(ctx);
+            let mut workers = ConnectionWorkers::new();
             let _ = ready_tx.send(());
             loop {
                 if is_stop_signaled(&stop_rx) {
@@ -599,9 +757,10 @@ fn spawn_unix_listener(
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
-                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                        handle_incoming_stream(stream, &ctx);
+                        let ctx = Arc::clone(&ctx);
+                        // When the inflight cap is full, try_spawn drops the closure and its socket.
+                        let _accepted =
+                            workers.try_spawn(move || handle_incoming_stream(stream, &ctx));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         match stop_rx.recv_timeout(POLL_INTERVAL) {
@@ -613,6 +772,8 @@ fn spawn_unix_listener(
                     Err(_) => break,
                 }
             }
+            // Each worker enforces CONNECTION_DEADLINE, so join cannot hang on a slow peer.
+            workers.join_all();
         })
         .map_err(|source| {
             let _ = std::fs::remove_file(&endpoint_path);
@@ -675,7 +836,36 @@ fn parse_authenticated_payload<'a>(line: &'a str, expected_token: &str) -> Optio
 }
 
 #[cfg(windows)]
-fn generate_auth_token() -> Result<String, SingleInstanceError> {
+struct ZeroizingString(String);
+
+#[cfg(windows)]
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        for byte in &mut bytes {
+            *byte = 0;
+        }
+        std::hint::black_box(bytes);
+    }
+}
+
+#[cfg(windows)]
+impl ZeroizingString {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(windows)]
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        *byte = 0;
+    }
+    std::hint::black_box(&bytes);
+}
+
+#[cfg(windows)]
+fn generate_auth_token() -> Result<ZeroizingString, SingleInstanceError> {
     use std::fmt::Write as _;
 
     let mut bytes = [0u8; AUTH_TOKEN_BYTES];
@@ -686,7 +876,11 @@ fn generate_auth_token() -> Result<String, SingleInstanceError> {
     for byte in bytes {
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    Ok(hex)
+    for byte in &mut bytes {
+        *byte = 0;
+    }
+    std::hint::black_box(bytes);
+    Ok(ZeroizingString(hex))
 }
 
 #[cfg(windows)]
@@ -704,17 +898,12 @@ fn handle_windows_incoming_stream(
     expected_token: &str,
     ctx: &ListenerContext,
 ) {
+    let deadline = Instant::now() + CONNECTION_DEADLINE;
     let max_frame_bytes = MAX_PAYLOAD_BYTES + expected_token.len() as u64 + 1;
-    let mut raw_line = String::new();
-    let read_result = {
-        let limited = (&mut stream).take(max_frame_bytes);
-        let mut reader = BufReader::new(limited);
-        reader.read_line(&mut raw_line)
-    };
-    let Ok(bytes_read) = read_result else {
+    let Ok(raw_line) = read_line_until_deadline(&mut stream, max_frame_bytes, deadline) else {
         return;
     };
-    if bytes_read == 0 {
+    if raw_line.is_empty() {
         return;
     }
 
@@ -724,7 +913,7 @@ fn handle_windows_incoming_stream(
     let Ok(payload) = serde_json::from_str::<SecondInstancePayload>(json_slice) else {
         return;
     };
-    dispatch_and_ack(&mut stream, payload, ctx);
+    dispatch_and_ack(&mut stream, payload, ctx, deadline);
 }
 
 #[cfg(windows)]
@@ -756,28 +945,96 @@ fn open_windows_lock_file(path: &Path) -> Result<std::fs::File, SingleInstanceEr
     unreachable!("retry loop returns on final attempt")
 }
 
-#[cfg(windows)]
-fn write_windows_endpoint(addr_path: &Path, port: u16, token: &str) -> Result<(), SingleInstanceError> {
-    use std::io::{Seek, SeekFrom};
+#[cfg(any(windows, test))]
+fn write_windows_endpoint(
+    addr_path: &Path,
+    port: u16,
+    token: &str,
+) -> Result<(), SingleInstanceError> {
+    if let Ok(meta) = std::fs::symlink_metadata(addr_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(SingleInstanceError::LockFailed {
+            path: addr_path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "single-instance addr path must not be a symlink",
+            ),
+        });
+    }
 
-    let mut addr_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(addr_path)
-        .map_err(|source| SingleInstanceError::LockFailed {
+    let tmp_name = format!(
+        ".{}.tmp-{}-{}",
+        addr_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("addr"),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = match addr_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    if std::fs::symlink_metadata(&tmp_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(SingleInstanceError::LockFailed {
+            path: tmp_path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "single-instance addr temp path must not be a symlink",
+            ),
+        });
+    }
+
+    let write_tmp = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(format!("{port} {token}\n").as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(source) = write_tmp {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(SingleInstanceError::LockFailed {
             path: addr_path.to_path_buf(),
             source,
-        })?;
-    addr_file
-        .seek(SeekFrom::Start(0))
-        .and_then(|_| addr_file.write_all(format!("{port} {token}\n").as_bytes()))
-        .and_then(|_| addr_file.flush())
-        .and_then(|_| addr_file.sync_all())
-        .map_err(|source| SingleInstanceError::LockFailed {
+        });
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(addr_path) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(SingleInstanceError::LockFailed {
+                path: addr_path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "single-instance addr path must not be a symlink",
+                ),
+            });
+        }
+        if meta.is_file()
+            && let Err(source) = std::fs::remove_file(addr_path)
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(SingleInstanceError::LockFailed {
+                path: addr_path.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    if let Err(source) = std::fs::rename(&tmp_path, addr_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(SingleInstanceError::LockFailed {
             path: addr_path.to_path_buf(),
             source,
-        })
+        });
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -836,7 +1093,7 @@ pub(crate) fn acquire_transport(
                 let token = generate_auth_token().inspect_err(|_| {
                     let _ = std::fs::remove_file(&endpoint_path);
                 })?;
-                write_windows_endpoint(&addr_path, port, &token).inspect_err(|_| {
+                write_windows_endpoint(&addr_path, port, token.as_str()).inspect_err(|_| {
                     let _ = std::fs::remove_file(&addr_path);
                     let _ = std::fs::remove_file(&endpoint_path);
                 })?;
@@ -858,15 +1115,21 @@ pub(crate) fn acquire_transport(
                 for _ in 0..WINDOWS_ADDR_POLL_ATTEMPTS {
                     if let Ok(raw) = std::fs::read_to_string(&addr_path)
                         && let Some((target_port, target_token)) = parse_windows_endpoint(&raw)
-                        && let Ok(stream) = TcpStream::connect(("127.0.0.1", target_port))
                     {
-                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                        let frame = format_authenticated_frame(&target_token, &encoded_line);
-                        let forwarded = forward_over_stream(stream, &frame, |s| {
-                            let _ = s.shutdown(Shutdown::Write);
-                        });
-                        return Err(SingleInstanceError::AlreadyRunning { forwarded });
+                        let target_token = ZeroizingString(target_token);
+                        if let Ok(stream) = TcpStream::connect(("127.0.0.1", target_port)) {
+                            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                            let mut frame =
+                                format_authenticated_frame(target_token.as_str(), &encoded_line);
+                            let forwarded = forward_over_stream(stream, &frame, |s| {
+                                let _ = s.shutdown(Shutdown::Write);
+                            });
+                            zeroize_bytes(&mut frame);
+                            drop(target_token);
+                            return Err(SingleInstanceError::AlreadyRunning { forwarded });
+                        }
+                        drop(target_token);
                     }
                     thread::sleep(WINDOWS_ADDR_POLL_INTERVAL);
                 }
@@ -895,7 +1158,7 @@ fn spawn_windows_listener(
     endpoint_path: PathBuf,
     addr_path: PathBuf,
     lock_file: std::fs::File,
-    token: String,
+    token: ZeroizingString,
     ctx: ListenerContext,
 ) -> Result<ActiveTransport, SingleInstanceError> {
     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
@@ -904,6 +1167,8 @@ fn spawn_windows_listener(
     let thread = match thread::Builder::new()
         .name("draki-single-instance".to_string())
         .spawn(move || {
+            let ctx = Arc::new(ctx);
+            let mut workers = ConnectionWorkers::new();
             let _ = ready_tx.send(());
             loop {
                 if is_stop_signaled(&stop_rx) {
@@ -917,9 +1182,13 @@ fn spawn_windows_listener(
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
-                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                        handle_windows_incoming_stream(stream, &token, &ctx);
+                        let ctx = Arc::clone(&ctx);
+                        let token = token.as_str().to_string();
+                        // When the inflight cap is full, try_spawn drops the closure and its socket.
+                        let _accepted = workers.try_spawn(move || {
+                            let token = ZeroizingString(token);
+                            handle_windows_incoming_stream(stream, token.as_str(), &ctx);
+                        });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         match stop_rx.recv_timeout(POLL_INTERVAL) {
@@ -931,6 +1200,8 @@ fn spawn_windows_listener(
                     Err(_) => break,
                 }
             }
+            workers.join_all();
+            drop(token);
         }) {
         Ok(thread) => thread,
         Err(source) => {
@@ -992,7 +1263,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_endpoint_and_authenticated_frame_parsing_reject_malformed_or_unauthenticated_input() {
+    fn windows_endpoint_and_authenticated_frame_parsing_reject_malformed_or_unauthenticated_input()
+    {
         assert_eq!(
             parse_windows_endpoint("45123 deadbeef01234567\n"),
             Some((45123, "deadbeef01234567".to_string()))
@@ -1010,7 +1282,10 @@ mod tests {
             Some(payload_json)
         );
         assert_eq!(
-            parse_authenticated_payload(&format!("ffffffffffffffffffffffffffffffff {payload_json}\n"), token),
+            parse_authenticated_payload(
+                &format!("ffffffffffffffffffffffffffffffff {payload_json}\n"),
+                token
+            ),
             None
         );
         assert_eq!(
@@ -1021,7 +1296,10 @@ mod tests {
             parse_authenticated_payload(&format!("{payload_json}\n"), token),
             None
         );
-        assert_eq!(parse_authenticated_payload(&format!("{token}   \n"), token), None);
+        assert_eq!(
+            parse_authenticated_payload(&format!("{token}   \n"), token),
+            None
+        );
 
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secrex"));
@@ -1030,7 +1308,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_default_socket_dir_uses_private_per_user_subdir_when_xdg_runtime_dir_is_absent_or_relative() {
+    fn unix_default_socket_dir_uses_private_per_user_subdir_when_xdg_runtime_dir_is_absent_or_relative()
+     {
         use std::ffi::OsStr;
 
         let shared_tmp = Path::new("/tmp");
@@ -1055,7 +1334,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ensure_secure_unix_dir_creates_0700_and_rejects_symlinks_files_wrong_uid_and_writable_modes() {
+    fn ensure_secure_unix_dir_creates_0700_and_rejects_symlinks_files_wrong_uid_and_writable_modes()
+    {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let root = tempfile::tempdir().expect("create test tempdir");
@@ -1151,5 +1431,98 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(tightened_mode, 0o700);
+    }
+
+    #[test]
+    fn read_line_enforces_total_deadline_when_bytes_trickle() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        struct ChunkStream {
+            data: Vec<u8>,
+            pos: usize,
+            reads: u32,
+        }
+
+        impl Read for ChunkStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.pos >= self.data.len() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+
+        impl Write for ChunkStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl DeadlineStream for ChunkStream {
+            fn arm_read_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn arm_write_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut expired = ChunkStream {
+            data: b"hello\n".to_vec(),
+            pos: 0,
+            reads: 0,
+        };
+        let err =
+            read_line_until_deadline(&mut expired, 1024, Instant::now() - Duration::from_secs(1))
+                .expect_err("expired deadline must fail before reading");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(expired.reads, 0);
+
+        let mut live = ChunkStream {
+            data: b"{\"ok\":true}\n".to_vec(),
+            pos: 0,
+            reads: 0,
+        };
+        let line =
+            read_line_until_deadline(&mut live, 1024, Instant::now() + Duration::from_secs(1))
+                .expect("finite payload within the deadline");
+        assert_eq!(line, "{\"ok\":true}\n");
+    }
+
+    #[test]
+    fn windows_endpoint_write_is_atomic_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = dir.path().join("app.addr");
+        write_windows_endpoint(&addr, 45123, "deadbeef").expect("atomic write");
+        assert_eq!(
+            std::fs::read_to_string(&addr).expect("read addr"),
+            "45123 deadbeef\n"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp addr file must be renamed away");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.addr");
+            symlink(&addr, &link).expect("symlink addr");
+            let err = write_windows_endpoint(&link, 9, "aa")
+                .expect_err("symlink addr path must be rejected");
+            assert!(matches!(err, SingleInstanceError::LockFailed { .. }));
+            assert_eq!(std::fs::read_to_string(&addr).unwrap(), "45123 deadbeef\n");
+        }
     }
 }

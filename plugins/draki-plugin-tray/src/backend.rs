@@ -109,10 +109,9 @@ impl NativeTrayRouter {
     }
 
     fn unregister(&self, handle_id: u64, tray_id: &str, menu_item_ids: &HashSet<String>) {
-        let mut guard = self
-            .routes
-            .lock()
-            .expect("native tray router mutex poisoned");
+        let Some(mut guard) = lock_for_drop(&self.routes, "native tray router") else {
+            return;
+        };
         if let Some(entries) = guard.tray_routes.get_mut(tray_id) {
             entries.retain(|(id, _)| *id != handle_id);
             if entries.is_empty() {
@@ -143,10 +142,9 @@ impl NativeTrayRouter {
 
     fn remove_tray_event_handler(&self, handler_id: u64) {
         let _removed: Vec<TrayEventHandlerFn> = {
-            let mut guard = self
-                .routes
-                .lock()
-                .expect("native tray router mutex poisoned");
+            let Some(mut guard) = lock_for_drop(&self.routes, "native tray router") else {
+                return;
+            };
             let mut removed = Vec::new();
             let mut idx = 0;
             while idx < guard.tray_handlers.len() {
@@ -250,14 +248,18 @@ fn native_tray_router() -> &'static Arc<NativeTrayRouter> {
         }));
 
         let menu_router = Arc::clone(&router);
-        let previous_menu_handler = muda::MenuEvent::set_event_handler(None);
-        muda::MenuEvent::set_event_handler(Some(Arc::new(move |event| {
-            if !menu_router.dispatch_menu_event(&event)
-                && let Some(prev) = &previous_menu_handler
-            {
-                prev(event);
-            }
-        })));
+        // Same process-wide lock as the menu plugin. Chain the previous handler so installing
+        // the tray router cannot drop menu events (muda keeps only one handler).
+        draki_runtime::with_menu_event_handler_lock(|| {
+            let previous_menu_handler = muda::MenuEvent::set_event_handler(None);
+            muda::MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+                if !menu_router.dispatch_menu_event(&event)
+                    && let Some(prev) = &previous_menu_handler
+                {
+                    prev(event);
+                }
+            })));
+        });
         router
     })
 }
@@ -277,50 +279,64 @@ struct DeferredDropQueue {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DeferredDropQueue {
+    fn lock_state(&self) -> Option<std::sync::MutexGuard<'_, DeferredDropState>> {
+        lock_for_drop(&self.state, "native tray deferred drop queue")
+    }
+
     fn record_owner(&self, handle_id: u64, owner_thread: ThreadId) {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("native tray deferred drop queue mutex poisoned");
+        let Some(mut guard) = self.lock_state() else {
+            return;
+        };
         guard.owners.insert(handle_id, owner_thread);
     }
 
     fn remove_owner(&self, handle_id: u64) {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("native tray deferred drop queue mutex poisoned");
+        let Some(mut guard) = self.lock_state() else {
+            return;
+        };
         guard.owners.remove(&handle_id);
     }
 
     fn enqueue_if_live(&self, owner_thread: ThreadId, handle_id: u64) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("native tray deferred drop queue mutex poisoned");
+        let Some(mut guard) = self.lock_state() else {
+            return false;
+        };
         if guard.owners.get(&handle_id) != Some(&owner_thread) {
             return false;
         }
         guard.owners.remove(&handle_id);
-        guard.pending.entry(owner_thread).or_default().push(handle_id);
+        guard
+            .pending
+            .entry(owner_thread)
+            .or_default()
+            .push(handle_id);
         true
     }
 
     fn take_for_thread(&self, thread_id: ThreadId) -> Vec<u64> {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("native tray deferred drop queue mutex poisoned");
+        let Some(mut guard) = self.lock_state() else {
+            return Vec::new();
+        };
         guard.pending.remove(&thread_id).unwrap_or_default()
     }
 
     fn clear_thread(&self, thread_id: ThreadId) {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("native tray deferred drop queue mutex poisoned");
+        let Some(mut guard) = self.lock_state() else {
+            return;
+        };
         guard.owners.retain(|_, owner| *owner != thread_id);
         guard.pending.remove(&thread_id);
+    }
+}
+
+fn lock_for_drop<'a, T>(
+    mutex: &'a std::sync::Mutex<T>,
+    label: &str,
+) -> Option<std::sync::MutexGuard<'a, T>> {
+    match mutex.lock() {
+        Ok(guard) => Some(guard),
+        Err(_) if std::thread::panicking() => None,
+        Err(poisoned) => panic!("{label} mutex poisoned: {poisoned}"),
     }
 }
 
@@ -361,13 +377,14 @@ static NEXT_TRAY_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(target_arch = "wasm32"))]
 fn drain_deferred_drops_on_current_thread() -> usize {
-    let pending = deferred_tray_drops().take_for_thread(std::thread::current().id());
-    if pending.is_empty() {
-        return 0;
-    }
+    let thread_id = std::thread::current().id();
+    // Borrow TLS before taking pending ids so a re-entrant drop cannot discard them.
     let removed_trays: Vec<tray_icon::TrayIcon> = MAIN_THREAD_TRAYS
         .try_with(|store| {
-            let mut map = store.borrow_mut();
+            let Ok(mut map) = store.try_borrow_mut() else {
+                return Vec::new();
+            };
+            let pending = deferred_tray_drops().take_for_thread(thread_id);
             pending
                 .into_iter()
                 .filter_map(|handle_id| map.trays.remove(&handle_id))
@@ -400,7 +417,12 @@ impl Drop for NativeTrayInstance {
             deferred_tray_drops().remove_owner(self.handle_id);
             // Move the native tray handle out of TLS before dropping to prevent RefCell re-entrancy.
             let _removed = MAIN_THREAD_TRAYS
-                .try_with(|store| store.borrow_mut().trays.remove(&self.handle_id))
+                .try_with(|store| {
+                    let Ok(mut map) = store.try_borrow_mut() else {
+                        return None;
+                    };
+                    map.trays.remove(&self.handle_id)
+                })
                 .ok()
                 .flatten();
             let _ = drain_deferred_drops_on_current_thread();
@@ -767,12 +789,21 @@ mod tests {
             };
             drop(same_instance);
             assert!(!router.dispatch_tray_event(make_click("same-thread-tray", MouseButton::Left)));
-            assert!(deferred_tray_drops().take_for_thread(owner_thread).is_empty());
+            assert!(
+                deferred_tray_drops()
+                    .take_for_thread(owner_thread)
+                    .is_empty()
+            );
 
             // 2. Cross-thread drop unregisters routes immediately and queues exact handle_id for owner.
             let cross_id = NEXT_TRAY_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
             let (tx_cross, _rx_cross) = flume::bounded(2);
-            router.register(cross_id, "cross-thread-tray".to_string(), &menu_ids, tx_cross);
+            router.register(
+                cross_id,
+                "cross-thread-tray".to_string(),
+                &menu_ids,
+                tx_cross,
+            );
             deferred_tray_drops().record_owner(cross_id, owner_thread);
             let cross_instance = NativeTrayInstance {
                 handle_id: cross_id,
@@ -785,12 +816,18 @@ mod tests {
                 .join()
                 .expect("cross-thread drop must not panic");
 
-            assert!(!router.dispatch_tray_event(make_click("cross-thread-tray", MouseButton::Left)));
+            assert!(
+                !router.dispatch_tray_event(make_click("cross-thread-tray", MouseButton::Left))
+            );
             assert_eq!(
                 deferred_tray_drops().take_for_thread(owner_thread),
                 vec![cross_id]
             );
-            assert!(deferred_tray_drops().take_for_thread(owner_thread).is_empty());
+            assert!(
+                deferred_tray_drops()
+                    .take_for_thread(owner_thread)
+                    .is_empty()
+            );
         })
         .join()
         .expect("owner thread test must not panic");

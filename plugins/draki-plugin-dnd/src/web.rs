@@ -196,8 +196,7 @@ impl WebDndSession {
             tree.draggables.iter().map(|d| d.id.clone()).collect();
         let new_tree_drops: HashSet<String> =
             tree.droppables.iter().map(|d| d.id.clone()).collect();
-        let new_tree_sorts: HashSet<String> =
-            tree.sortables.iter().map(|s| s.id.clone()).collect();
+        let new_tree_sorts: HashSet<String> = tree.sortables.iter().map(|s| s.id.clone()).collect();
 
         self.engine.begin_measure_frame();
 
@@ -511,9 +510,7 @@ fn measure_dom_geometry(context_id: &str) -> Option<DomGeometrySnapshot> {
         .and_then(|v| v.as_f64())
         .zip(window.inner_height().ok().and_then(|v| v.as_f64()))
         .map(|(w, h)| Rect::new(0.0, 0.0, w as f32, h as f32));
-    let now_ms = window
-        .performance()
-        .map(|perf| perf.now().max(0.0) as u64);
+    let now_ms = window.performance().map(|perf| perf.now().max(0.0) as u64);
 
     let mut draggables = Vec::new();
     if let Ok(nodes) = context_el.query_selector_all("[data-dnd-draggable]") {
@@ -692,9 +689,15 @@ struct PendingDroppableRegistration<M> {
     on_drop: Option<DragEndCb<M>>,
 }
 
+struct PendingSlot {
+    id: String,
+    mounted: bool,
+    value: Box<dyn Any>,
+}
+
 struct PendingDropStore {
     next_token: u64,
-    entries: BTreeMap<u64, Box<dyn Any>>,
+    entries: BTreeMap<u64, PendingSlot>,
 }
 
 impl PendingDropStore {
@@ -706,21 +709,56 @@ impl PendingDropStore {
     }
 
     fn insert<M: 'static>(&mut self, reg: PendingDroppableRegistration<M>) -> u64 {
+        let id = reg.id.clone();
+        for slot in self.entries.values_mut() {
+            if slot.id == id {
+                slot.mounted = false;
+            }
+        }
+        self.evict_to_fit();
         self.next_token = self.next_token.wrapping_add(1);
         let token = self.next_token;
-        while self.entries.len() >= MAX_PENDING_DROP_REGISTRATIONS {
-            let _ = self.entries.pop_first();
-        }
-        self.entries.insert(token, Box::new(reg));
+        self.entries.insert(
+            token,
+            PendingSlot {
+                id,
+                mounted: true,
+                value: Box::new(reg),
+            },
+        );
         token
     }
 
+    /// Prefer dropping registrations whose nodes are gone. Mounted droppables stay until the
+    /// store has no unmounted entries left to prune.
+    fn evict_to_fit(&mut self) {
+        while self.entries.len() >= MAX_PENDING_DROP_REGISTRATIONS {
+            if let Some(token) = self
+                .entries
+                .iter()
+                .find(|(_, slot)| !slot.mounted)
+                .map(|(token, _)| *token)
+            {
+                self.entries.remove(&token);
+                continue;
+            }
+            let _ = self.entries.pop_first();
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_unmounted(&mut self, token: u64) {
+        if let Some(slot) = self.entries.get_mut(&token) {
+            slot.mounted = false;
+        }
+    }
+
     fn take<M: 'static>(&mut self, token: u64) -> Option<PendingDroppableRegistration<M>> {
-        let boxed = self.entries.remove(&token)?;
-        boxed
+        let slot = self.entries.remove(&token)?;
+        slot.value
             .downcast::<PendingDroppableRegistration<M>>()
             .ok()
-            .map(|b| *b)
+            .map(|boxed| *boxed)
     }
 }
 
@@ -1210,7 +1248,10 @@ impl<M> Draggable<M> {
         // pointer-event dragging.
         let mut node = container(self.child)
             .data("dnd-draggable", self.id)
-            .data("dnd-dragging-opacity", format!("{:.3}", self.dragging_opacity))
+            .data(
+                "dnd-dragging-opacity",
+                format!("{:.3}", self.dragging_opacity),
+            )
             .aria("roledescription", "draggable")
             .aria("disabled", if self.disabled { "true" } else { "false" });
 
@@ -1330,9 +1371,7 @@ impl<M: 'static> Droppable<M> {
 
         node = apply_drag_data_attrs(node, &data);
 
-        if self.on_drop.is_some()
-            || self.accepts.iter().any(|g| g.is_empty() || g.contains(','))
-        {
+        if self.on_drop.is_some() || self.accepts.iter().any(|g| g.is_empty() || g.contains(',')) {
             let token = PENDING_DROP_STORE.with(|store| {
                 store.borrow_mut().insert(PendingDroppableRegistration {
                     id,
@@ -1379,8 +1418,7 @@ impl<M> SortableContext<M> {
     }
 
     pub fn into_web_node(self) -> WebNode<M> {
-        let encoded_items =
-            serde_json::to_string(&self.items).unwrap_or_else(|_| "[]".to_string());
+        let encoded_items = serde_json::to_string(&self.items).unwrap_or_else(|_| "[]".to_string());
         container(self.child)
             .data("dnd-sortable-context", self.id)
             .data("dnd-sortable-items", encoded_items)
@@ -1444,7 +1482,10 @@ impl<M> SortableItem<M> {
             .data("dnd-sortable-item", self.id.clone())
             .data("dnd-draggable", self.id.clone())
             .data("dnd-droppable", self.id)
-            .data("dnd-dragging-opacity", format!("{:.3}", self.dragging_opacity))
+            .data(
+                "dnd-dragging-opacity",
+                format!("{:.3}", self.dragging_opacity),
+            )
             .aria("roledescription", "sortable")
             .aria("disabled", if self.disabled { "true" } else { "false" });
 
@@ -1505,7 +1546,9 @@ mod tests {
     use crate::sensor::{KeyboardSensorConfig, PointerSensorConfig};
     use crate::types::{AutoScrollVelocity, DragCancelReason};
     use draki_runtime::{DrakiPlugin, EngineKind, GUI_ENGINES};
-    use draki_web_core::{WebApplication, WebEffect, WebTestDriver, column, fragment, render_tree, text};
+    use draki_web_core::{
+        WebApplication, WebEffect, WebTestDriver, column, fragment, render_tree, text,
+    };
     use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     // Coordinates parallel tests touching the global session registry so the exclusive
@@ -1513,9 +1556,7 @@ mod tests {
     static REGISTRY_TEST_GATE: RwLock<()> = RwLock::new(());
 
     fn lock_registry_read() -> RwLockReadGuard<'static, ()> {
-        REGISTRY_TEST_GATE
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        REGISTRY_TEST_GATE.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn lock_registry_write() -> RwLockWriteGuard<'static, ()> {
@@ -1671,15 +1712,24 @@ mod tests {
         let ctx_els = rendered.find_by_attr("data-dnd-context", ctx_id);
         assert_eq!(ctx_els.len(), 1);
         assert_eq!(
-            ctx_els[0].attrs.get("data-dnd-collision").map(String::as_str),
+            ctx_els[0]
+                .attrs
+                .get("data-dnd-collision")
+                .map(String::as_str),
             Some("closest_corners")
         );
         assert_eq!(
-            ctx_els[0].attrs.get("data-dnd-auto-scroll").map(String::as_str),
+            ctx_els[0]
+                .attrs
+                .get("data-dnd-auto-scroll")
+                .map(String::as_str),
             Some("true")
         );
         assert_eq!(
-            ctx_els[0].attrs.get("aria-roledescription").map(String::as_str),
+            ctx_els[0]
+                .attrs
+                .get("aria-roledescription")
+                .map(String::as_str),
             Some("drag and drop context")
         );
 
@@ -1728,12 +1778,18 @@ mod tests {
         let item2 = rendered.find_by_attr("data-dnd-sortable-item", "card-2");
         assert_eq!(item2.len(), 1);
         assert_eq!(
-            item2[0].attrs.get("data-dnd-handle-only").map(String::as_str),
+            item2[0]
+                .attrs
+                .get("data-dnd-handle-only")
+                .map(String::as_str),
             Some("true")
         );
         assert_eq!(item2[0].attrs.get("draggable"), None);
         assert_eq!(
-            item2[0].attrs.get("data-dnd-attr-priority").map(String::as_str),
+            item2[0]
+                .attrs
+                .get("data-dnd-attr-priority")
+                .map(String::as_str),
             Some("high")
         );
         let item2_tag = extract_element_open_tag(&rendered.html, &item2[0].draki_id);
@@ -1784,7 +1840,10 @@ mod tests {
         let disabled_free = rendered.find_by_attr("data-dnd-draggable", "free-card");
         assert_eq!(disabled_free.len(), 1);
         assert_eq!(
-            disabled_free[0].attrs.get("aria-disabled").map(String::as_str),
+            disabled_free[0]
+                .attrs
+                .get("aria-disabled")
+                .map(String::as_str),
             Some("true")
         );
         assert_eq!(disabled_free[0].attrs.get("draggable"), None);
@@ -1810,7 +1869,10 @@ mod tests {
             "internal drop token must be stripped before rendering"
         );
         assert_eq!(
-            droppable[0].attrs.get("data-dnd-accepts").map(String::as_str),
+            droppable[0]
+                .attrs
+                .get("data-dnd-accepts")
+                .map(String::as_str),
             Some("card")
         );
 
@@ -1908,8 +1970,7 @@ mod tests {
             });
         }
 
-        let ctx_draki_id = driver
-            .find_by_attr("data-dnd-context", ctx_id)[0]
+        let ctx_draki_id = driver.find_by_attr("data-dnd-context", ctx_id)[0]
             .draki_id
             .clone();
 
@@ -1920,8 +1981,7 @@ mod tests {
         assert_eq!(driver.app().events, vec![TestMsg::Start("card-1".into())]);
 
         // Render 2 (brand new DndContext::new without with_session!) -> pointer_move emits BOTH Move and Over.
-        let ctx_draki_id_2 = driver
-            .find_by_attr("data-dnd-context", ctx_id)[0]
+        let ctx_draki_id_2 = driver.find_by_attr("data-dnd-context", ctx_id)[0]
             .draki_id
             .clone();
         assert!(driver.pointer_move(&ctx_draki_id_2, pointer_event(220.0, 20.0, 0)));
@@ -1935,8 +1995,7 @@ mod tests {
         );
 
         // Render 3 -> pointer_up finishes drag, fires Move, Droppable::on_drop, and DndContext::on_drag_end.
-        let ctx_draki_id_3 = driver
-            .find_by_attr("data-dnd-context", ctx_id)[0]
+        let ctx_draki_id_3 = driver.find_by_attr("data-dnd-context", ctx_id)[0]
             .draki_id
             .clone();
         assert!(driver.pointer_up(&ctx_draki_id_3, pointer_event(230.0, 25.0, 0)));
@@ -1968,7 +2027,14 @@ mod tests {
                 },
             ]
         );
-        assert!(session.lock().expect("session mutex poisoned").engine().active().is_none());
+        assert!(
+            session
+                .lock()
+                .expect("session mutex poisoned")
+                .engine()
+                .active()
+                .is_none()
+        );
     }
 
     #[test]
@@ -2048,8 +2114,7 @@ mod tests {
             });
         }
 
-        let ctx_draki_id = driver
-            .find_by_attr("data-dnd-context", ctx_id)[0]
+        let ctx_draki_id = driver.find_by_attr("data-dnd-context", ctx_id)[0]
             .draki_id
             .clone();
         let initial_rev = driver.app().render_count.get();
@@ -2084,8 +2149,7 @@ mod tests {
 
         // During an active drag, secondary-button pointer_up (button == 2) must be ignored.
         assert!(driver.pointer_down(&ctx_draki_id, pointer_event(20.0, 20.0, 0)));
-        let active_ctx_id = driver
-            .find_by_attr("data-dnd-context", ctx_id)[0]
+        let active_ctx_id = driver.find_by_attr("data-dnd-context", ctx_id)[0]
             .draki_id
             .clone();
         let rev_after_start = driver.app().render_count.get();
@@ -2102,8 +2166,7 @@ mod tests {
 
         // Cancel drag, then verify clicking empty space clears focused_draggable so Space does not re-start.
         assert!(driver.key_down(&active_ctx_id, key_event("Escape")));
-        let idle_ctx_id = driver
-            .find_by_attr("data-dnd-context", ctx_id)[0]
+        let idle_ctx_id = driver.find_by_attr("data-dnd-context", ctx_id)[0]
             .draki_id
             .clone();
         assert!(!driver.pointer_down(&idle_ctx_id, pointer_event(500.0, 500.0, 0)));
@@ -2131,7 +2194,9 @@ mod tests {
         }
 
         let node: WebNode<TestMsg> = DndContext::new("multi-ev", text("Board"))
-            .sensors(SensorConfig::Pointer(PointerSensorConfig::with_distance(5.0)))
+            .sensors(SensorConfig::Pointer(PointerSensorConfig::with_distance(
+                5.0,
+            )))
             .with_session(Rc::clone(&session))
             .on_drag_start(|ev| TestMsg::Start(ev.active_id))
             .on_drag_move(|ev| TestMsg::Move(ev.delta.x, ev.delta.y))
@@ -2144,8 +2209,7 @@ mod tests {
             .into_web_node();
 
         let rendered = render_tree(&node, None);
-        let ctx_id = rendered
-            .find_by_attr("data-dnd-context", "multi-ev")[0]
+        let ctx_id = rendered.find_by_attr("data-dnd-context", "multi-ev")[0]
             .draki_id
             .clone();
         let handlers = rendered
@@ -2209,7 +2273,9 @@ mod tests {
 
     #[test]
     fn droppable_on_drop_respects_disabled_accepts_and_keyboard_drop() {
-        let session = Rc::new(RefCell::new(WebDndSession::new(DndConfig::new("drop-rules"))));
+        let session = Rc::new(RefCell::new(WebDndSession::new(DndConfig::new(
+            "drop-rules",
+        ))));
         {
             let mut st = session.borrow_mut();
             st.engine_mut().register_draggable(DraggableNode::new(
@@ -2263,8 +2329,7 @@ mod tests {
         .into_web_node();
 
         let rendered = render_tree(&node, None);
-        let ctx_id = rendered
-            .find_by_attr("data-dnd-context", "drop-rules")[0]
+        let ctx_id = rendered.find_by_attr("data-dnd-context", "drop-rules")[0]
             .draki_id
             .clone();
         let handlers = rendered.handlers.get(&ctx_id).expect("handlers");
@@ -2357,17 +2422,25 @@ mod tests {
         let inner_session = Rc::new(RefCell::new(WebDndSession::new(DndConfig::new("inner"))));
         {
             let mut st = outer_session.borrow_mut();
-            st.engine_mut()
-                .register_draggable(DraggableNode::new("outer-card", Rect::new(0.0, 0.0, 60.0, 40.0)));
-            st.engine_mut()
-                .register_droppable(DroppableNode::new("shared-zone", Rect::new(100.0, 0.0, 80.0, 60.0)));
+            st.engine_mut().register_draggable(DraggableNode::new(
+                "outer-card",
+                Rect::new(0.0, 0.0, 60.0, 40.0),
+            ));
+            st.engine_mut().register_droppable(DroppableNode::new(
+                "shared-zone",
+                Rect::new(100.0, 0.0, 80.0, 60.0),
+            ));
         }
         {
             let mut st = inner_session.borrow_mut();
-            st.engine_mut()
-                .register_draggable(DraggableNode::new("inner-card", Rect::new(0.0, 0.0, 60.0, 40.0)));
-            st.engine_mut()
-                .register_droppable(DroppableNode::new("shared-zone", Rect::new(100.0, 0.0, 80.0, 60.0)));
+            st.engine_mut().register_draggable(DraggableNode::new(
+                "inner-card",
+                Rect::new(0.0, 0.0, 60.0, 40.0),
+            ));
+            st.engine_mut().register_droppable(DroppableNode::new(
+                "shared-zone",
+                Rect::new(100.0, 0.0, 80.0, 60.0),
+            ));
         }
 
         let inner_node: WebNode<TestMsg> = DndContext::new(
@@ -2469,7 +2542,10 @@ mod tests {
 
         // Escape cancels an active drag with KeyboardEscape and clears active state.
         let _ = (outer_h.on_pointer_down_many.as_ref().unwrap())(pointer_event(10.0, 10.0, 0));
-        assert_eq!(outer_session.borrow().engine().active_id(), Some("outer-card"));
+        assert_eq!(
+            outer_session.borrow().engine().active_id(),
+            Some("outer-card")
+        );
         let cancel_msgs = (outer_h.on_key_down_many.as_ref().unwrap())(key_event("Escape"));
         assert_eq!(
             cancel_msgs,
@@ -2518,7 +2594,9 @@ mod tests {
     fn apply_dom_geometry_updates_handle_only_activators_bounds_and_dom_focus() {
         let mut session = WebDndSession::new(
             DndConfig::new("geom")
-                .with_sensors(vec![SensorConfig::Pointer(PointerSensorConfig::immediate())])
+                .with_sensors(vec![
+                    SensorConfig::Pointer(PointerSensorConfig::immediate()),
+                ])
                 .with_auto_scroll(AutoScrollConfig {
                     enabled: true,
                     threshold_px: 40.0,
@@ -2553,7 +2631,11 @@ mod tests {
         assert_eq!(session.focused_draggable(), Some("card-h"));
 
         // Clicking body outside handle must NOT start drag because handle_only=true.
-        assert!(session.handle_pointer_down(pointer_event(80.0, 20.0, 0), 116).is_empty());
+        assert!(
+            session
+                .handle_pointer_down(pointer_event(80.0, 20.0, 0), 116)
+                .is_empty()
+        );
 
         // Clicking inside handle rect MUST start drag with preserved DragData metadata.
         let started = session.handle_pointer_down(pointer_event(10.0, 10.0, 0), 132);
@@ -2618,7 +2700,11 @@ mod tests {
             handles: vec![("card-h".into(), Rect::new(90.0, 4.0, 20.0, 20.0))],
             ..DomGeometrySnapshot::default()
         });
-        assert!(session.handle_pointer_down(pointer_event(10.0, 10.0, 0), 148).is_empty());
+        assert!(
+            session
+                .handle_pointer_down(pointer_event(10.0, 10.0, 0), 148)
+                .is_empty()
+        );
         assert!(matches!(
             session.handle_pointer_down(pointer_event(100.0, 10.0, 0), 164).as_slice(),
             [DndEvent::Start(ev)] if ev.active_id == "card-h"
@@ -2635,11 +2721,17 @@ mod tests {
 
     #[test]
     fn droppable_without_on_drop_comma_accepts_sortable_inheritance_and_tree_pruning() {
-        let session = Rc::new(RefCell::new(WebDndSession::new(DndConfig::new("tree-sync"))));
+        let session = Rc::new(RefCell::new(WebDndSession::new(DndConfig::new(
+            "tree-sync",
+        ))));
         // Register a manual node outside the tree to verify sync_tree_metadata preserves it.
-        session.borrow_mut().engine_mut().register_draggable(
-            DraggableNode::new("manual-drag", Rect::new(500.0, 500.0, 40.0, 40.0)),
-        );
+        session
+            .borrow_mut()
+            .engine_mut()
+            .register_draggable(DraggableNode::new(
+                "manual-drag",
+                Rect::new(500.0, 500.0, 40.0, 40.0),
+            ));
 
         let v1: WebNode<TestMsg> = DndContext::new(
             "tree-sync",
@@ -2727,8 +2819,7 @@ mod tests {
         let empty_el = rendered.find_by_attr("data-dnd-droppable", "empty-accept")[0];
         assert!(!empty_el.attrs.contains_key(INTERNAL_DROP_TOKEN_ATTR));
 
-        let ctx_id = rendered
-            .find_by_attr("data-dnd-context", "tree-sync")[0]
+        let ctx_id = rendered.find_by_attr("data-dnd-context", "tree-sync")[0]
             .draki_id
             .clone();
         let handlers = rendered.handlers.get(&ctx_id).unwrap();
@@ -2736,8 +2827,7 @@ mod tests {
             (handlers.on_pointer_down_many.as_ref().unwrap())(pointer_event(20.0, 20.0, 0)),
             Vec::new()
         );
-        let up_msgs =
-            (handlers.on_pointer_up_many.as_ref().unwrap())(pointer_event(20.0, 70.0, 0));
+        let up_msgs = (handlers.on_pointer_up_many.as_ref().unwrap())(pointer_event(20.0, 70.0, 0));
         assert_eq!(
             up_msgs,
             vec![TestMsg::FullEnd(Box::new(DragEndEvent {
@@ -2768,10 +2858,25 @@ mod tests {
         .into_web_node();
 
         let st = session.borrow();
-        assert!(st.engine().droppables().iter().all(|d| d.id != "comma-zone"));
+        assert!(
+            st.engine()
+                .droppables()
+                .iter()
+                .all(|d| d.id != "comma-zone")
+        );
         assert!(st.engine().draggables().iter().all(|d| d.id != "s2"));
-        assert!(st.engine().draggables().iter().any(|d| d.id == "manual-drag"));
-        let s1_after = st.engine().draggables().iter().find(|d| d.id == "s1").unwrap();
+        assert!(
+            st.engine()
+                .draggables()
+                .iter()
+                .any(|d| d.id == "manual-drag")
+        );
+        let s1_after = st
+            .engine()
+            .draggables()
+            .iter()
+            .find(|d| d.id == "s1")
+            .unwrap();
         assert_eq!(s1_after.rect, Rect::new(0.0, 0.0, 100.0, 40.0));
     }
 
@@ -2786,18 +2891,27 @@ mod tests {
         assert_eq!(map_web_key(&key_event("Enter")), Some(KeyboardKey::Enter));
         assert_eq!(map_web_key(&key_event("Escape")), Some(KeyboardKey::Escape));
         assert_eq!(map_web_key(&key_event("Esc")), Some(KeyboardKey::Escape));
-        assert_eq!(map_web_key(&key_event("ArrowUp")), Some(KeyboardKey::ArrowUp));
+        assert_eq!(
+            map_web_key(&key_event("ArrowUp")),
+            Some(KeyboardKey::ArrowUp)
+        );
         assert_eq!(map_web_key(&key_event("Up")), Some(KeyboardKey::ArrowUp));
         assert_eq!(
             map_web_key(&key_event("ArrowDown")),
             Some(KeyboardKey::ArrowDown)
         );
-        assert_eq!(map_web_key(&key_event("Down")), Some(KeyboardKey::ArrowDown));
+        assert_eq!(
+            map_web_key(&key_event("Down")),
+            Some(KeyboardKey::ArrowDown)
+        );
         assert_eq!(
             map_web_key(&key_event("ArrowLeft")),
             Some(KeyboardKey::ArrowLeft)
         );
-        assert_eq!(map_web_key(&key_event("Left")), Some(KeyboardKey::ArrowLeft));
+        assert_eq!(
+            map_web_key(&key_event("Left")),
+            Some(KeyboardKey::ArrowLeft)
+        );
         assert_eq!(
             map_web_key(&key_event("ArrowRight")),
             Some(KeyboardKey::ArrowRight)
@@ -2814,12 +2928,16 @@ mod tests {
 
     #[test]
     fn delay_sensor_and_monotonic_clock_drive_pending_activation_and_abort() {
-        let mut session = WebDndSession::new(DndConfig::new("delay").with_sensors(vec![
-            SensorConfig::Pointer(PointerSensorConfig::with_delay(100, 5.0)),
-        ]));
-        session
-            .engine_mut()
-            .register_draggable(DraggableNode::new("card-d", Rect::new(0.0, 0.0, 80.0, 40.0)));
+        let mut session =
+            WebDndSession::new(
+                DndConfig::new("delay").with_sensors(vec![SensorConfig::Pointer(
+                    PointerSensorConfig::with_delay(100, 5.0),
+                )]),
+            );
+        session.engine_mut().register_draggable(DraggableNode::new(
+            "card-d",
+            Rect::new(0.0, 0.0, 80.0, 40.0),
+        ));
 
         // Monotonic clock clamps backwards measured timestamps and increments by 16ms when None.
         assert_eq!(session.next_tick_ms(Some(500)), 500);
@@ -2827,15 +2945,31 @@ mod tests {
         assert_eq!(session.next_tick_ms(None), 516);
 
         // Moving beyond tolerance (5px) before delay elapses aborts the pending drag.
-        assert!(session.handle_pointer_down(pointer_event(10.0, 10.0, 0), 600).is_empty());
+        assert!(
+            session
+                .handle_pointer_down(pointer_event(10.0, 10.0, 0), 600)
+                .is_empty()
+        );
         assert!(session.engine().has_pending());
-        assert!(session.handle_pointer_move(pointer_event(25.0, 10.0, 0), 650).is_empty());
+        assert!(
+            session
+                .handle_pointer_move(pointer_event(25.0, 10.0, 0), 650)
+                .is_empty()
+        );
         assert!(!session.engine().has_pending());
         assert!(session.engine().active().is_none());
 
         // Holding within tolerance until delay elapses activates drag and emits Start + Move.
-        assert!(session.handle_pointer_down(pointer_event(10.0, 10.0, 0), 700).is_empty());
-        assert!(session.handle_pointer_move(pointer_event(12.0, 10.0, 0), 750).is_empty());
+        assert!(
+            session
+                .handle_pointer_down(pointer_event(10.0, 10.0, 0), 700)
+                .is_empty()
+        );
+        assert!(
+            session
+                .handle_pointer_move(pointer_event(12.0, 10.0, 0), 750)
+                .is_empty()
+        );
         assert!(session.engine().has_pending());
         let activated = session.handle_pointer_move(pointer_event(13.0, 10.0, 0), 800);
         assert_eq!(
@@ -2901,7 +3035,53 @@ mod tests {
     }
 
     #[test]
-    fn collect_tree_metadata_traverses_fragment_preserves_handles_and_applies_multi_handle_and_viewport_bounds() {
+    fn pending_drop_store_prunes_unmounted_before_mounted_droppables() {
+        let mut store = PendingDropStore::new();
+        let mounted = store.insert(PendingDroppableRegistration::<TestMsg> {
+            id: "mounted".into(),
+            disabled: false,
+            accepts: Vec::new(),
+            data: DragData::default(),
+            on_drop: None,
+        });
+        let stale = store.insert(PendingDroppableRegistration::<TestMsg> {
+            id: "stale".into(),
+            disabled: false,
+            accepts: Vec::new(),
+            data: DragData::default(),
+            on_drop: None,
+        });
+        store.mark_unmounted(stale);
+        for idx in 0..(MAX_PENDING_DROP_REGISTRATIONS - 2) {
+            store.insert(PendingDroppableRegistration::<TestMsg> {
+                id: format!("live-{idx}"),
+                disabled: false,
+                accepts: Vec::new(),
+                data: DragData::default(),
+                on_drop: None,
+            });
+        }
+        assert_eq!(store.entries.len(), MAX_PENDING_DROP_REGISTRATIONS);
+        let _extra = store.insert(PendingDroppableRegistration::<TestMsg> {
+            id: "extra".into(),
+            disabled: false,
+            accepts: Vec::new(),
+            data: DragData::default(),
+            on_drop: None,
+        });
+        assert!(
+            store.take::<TestMsg>(stale).is_none(),
+            "unmounted registration must be evicted first"
+        );
+        let kept = store
+            .take::<TestMsg>(mounted)
+            .expect("mounted droppable must survive eviction");
+        assert_eq!(kept.id, "mounted");
+    }
+
+    #[test]
+    fn collect_tree_metadata_traverses_fragment_preserves_handles_and_applies_multi_handle_and_viewport_bounds()
+     {
         let session = Rc::new(RefCell::new(WebDndSession::new(DndConfig::new("frag-ctx"))));
         let build_tree = |disabled: bool| -> WebNode<TestMsg> {
             DndContext::new(
@@ -2951,8 +3131,7 @@ mod tests {
 
         // Both handle rects activate drag; viewport_bounds clamps movement to [0..200, 0..150].
         let rendered = render_tree(&v2, None);
-        let ctx_id = rendered
-            .find_by_attr("data-dnd-context", "frag-ctx")[0]
+        let ctx_id = rendered.find_by_attr("data-dnd-context", "frag-ctx")[0]
             .draki_id
             .clone();
         let handlers = rendered.handlers.get(&ctx_id).unwrap();
@@ -2965,11 +3144,17 @@ mod tests {
         let _ = (handlers.on_pointer_up_many.as_ref().unwrap())(pointer_event(500.0, 500.0, 0));
 
         // Measuring draggables with 0 handles clears stale handle_rects.
-        session.borrow_mut().apply_dom_geometry(DomGeometrySnapshot {
-            draggables: vec![("multi-h".into(), Rect::new(10.0, 10.0, 100.0, 40.0))],
-            ..DomGeometrySnapshot::default()
-        });
-        assert!(session.borrow().engine().draggables()[0].handle_rects.is_empty());
+        session
+            .borrow_mut()
+            .apply_dom_geometry(DomGeometrySnapshot {
+                draggables: vec![("multi-h".into(), Rect::new(10.0, 10.0, 100.0, 40.0))],
+                ..DomGeometrySnapshot::default()
+            });
+        assert!(
+            session.borrow().engine().draggables()[0]
+                .handle_rects
+                .is_empty()
+        );
 
         // Re-rendering with disabled=true updates both draggable and droppable disabled state.
         let _v3 = build_tree(true);

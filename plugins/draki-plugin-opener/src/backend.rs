@@ -129,25 +129,20 @@ impl OpenerBackend for SystemOpener {
         {
             use std::process::{Command, Stdio};
 
-            let status = Command::new("/usr/bin/open")
+            // Detach with `spawn` so revealing a file never blocks the UI thread on `open`.
+            Command::new("/usr/bin/open")
                 .arg("-R")
                 .arg("--")
                 .arg(path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
+                .spawn()
+                .map(|_| ())
                 .map_err(|err| OpenerError::ExecutionFailed {
                     target: path.display().to_string(),
                     message: err.to_string(),
-                })?;
-            if !status.success() {
-                return Err(OpenerError::ExecutionFailed {
-                    target: path.display().to_string(),
-                    message: format!("`/usr/bin/open -R` exited with {status}"),
-                });
-            }
-            Ok(())
+                })
         }
 
         #[cfg(target_os = "windows")]
@@ -163,7 +158,7 @@ impl OpenerBackend for SystemOpener {
             })?;
             let select_arg = format_windows_explorer_select_arg(&abs.to_string_lossy())?;
 
-            Command::new("explorer.exe")
+            Command::new(windows_explorer_program())
                 .raw_arg(select_arg)
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
@@ -374,9 +369,30 @@ fn normalize_windows_explorer_path(raw: &str) -> String {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn windows_explorer_program() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("explorer.exe")
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn format_windows_explorer_select_arg(raw: &str) -> Result<String, OpenerError> {
+    if raw.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
+        return Err(OpenerError::ExecutionFailed {
+            target: raw.to_string(),
+            message: "Windows Explorer path must not contain CR, LF, or NUL".to_string(),
+        });
+    }
     let normalized = normalize_windows_explorer_path(raw);
+    if normalized.ends_with('\\') {
+        return Err(OpenerError::ExecutionFailed {
+            target: raw.to_string(),
+            message: "Windows Explorer path must not have a trailing separator".to_string(),
+        });
+    }
     if normalized.contains('"') {
         return Err(OpenerError::ExecutionFailed {
             target: raw.to_string(),
@@ -433,5 +449,20 @@ mod tests {
             OpenerError::ExecutionFailed { ref target, ref message }
                 if target == quoted && message.contains("double quotes")
         ));
+
+        for (raw, expected) in [
+            ("C:\\dir\\file\r.txt", "CR, LF, or NUL"),
+            ("C:\\dir\\file\n.txt", "CR, LF, or NUL"),
+            ("C:\\dir\\file\0.txt", "CR, LF, or NUL"),
+            ("C:\\dir\\", "trailing separator"),
+            ("C:/dir/", "trailing separator"),
+        ] {
+            let err = format_windows_explorer_select_arg(raw)
+                .expect_err("unsafe explorer arguments must be rejected");
+            assert!(
+                matches!(err, OpenerError::ExecutionFailed { ref message, .. } if message.contains(expected)),
+                "expected `{expected}` for {raw:?}, got {err:?}"
+            );
+        }
     }
 }

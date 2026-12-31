@@ -7,13 +7,14 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use web_time::Instant;
 
 pub use draki_chart::{
-    AxisScale, AxisSide, AxisSpec, ChartClickEvent, ChartColor, ChartKind, ChartScene,
-    ChartSeries, ChartSpec, ChartState, CurveMode, DrawCommand, LegendPosition, NumericScale,
-    PathCmd, Point, Rect, RefAxis, ReferenceBand, ReferenceLine, SeriesKind, Size, StackingMode,
-    StrokeStyle, TextAlignH, TextAlignV, ValueFormat, ValueNotation, apply_chart_override,
+    AxisScale, AxisSide, AxisSpec, ChartClickEvent, ChartColor, ChartKind, ChartScene, ChartSeries,
+    ChartSpec, ChartState, CurveMode, DrawCommand, LegendPosition, NumericScale, PathCmd, Point,
+    Rect, RefAxis, ReferenceBand, ReferenceLine, SeriesKind, Size, StackingMode, StrokeStyle,
+    TextAlignH, TextAlignV, ValueFormat, ValueNotation, apply_chart_override,
     build_live_chart_snapshot, default_dark_palette, default_light_palette, effective_chart_spec,
     effective_chart_spec_cow, render_chart_scene, scene_to_svg,
 };
@@ -28,10 +29,62 @@ use gpui::{
 /// Callback invoked when the user clicks a point, bar, or slice inside a GPUI [`DrakiChart`].
 pub type ChartClickCallback = Box<dyn Fn(ChartClickEvent, &mut Window, &mut App)>;
 
+#[derive(Clone, PartialEq)]
+struct ChartSceneCacheKey {
+    size_w: u32,
+    size_h: u32,
+    cursor: Option<(u32, u32)>,
+    spec_ptr: usize,
+    is_dark: bool,
+    elapsed: u32,
+    zoom_start: u32,
+    zoom_end: u32,
+    hidden_series: Vec<bool>,
+    replay_epoch: u64,
+}
+
+fn scene_cache_key(
+    state: &ChartState,
+    size: Size,
+    spec: &Arc<ChartSpec>,
+    is_dark: bool,
+) -> ChartSceneCacheKey {
+    ChartSceneCacheKey {
+        size_w: size.width.to_bits(),
+        size_h: size.height.to_bits(),
+        cursor: state.cursor.map(|p| (p.x.to_bits(), p.y.to_bits())),
+        spec_ptr: Arc::as_ptr(spec) as usize,
+        is_dark,
+        elapsed: state.elapsed.to_bits(),
+        zoom_start: state.zoom_start.to_bits(),
+        zoom_end: state.zoom_end.to_bits(),
+        hidden_series: state.hidden_series.clone(),
+        replay_epoch: state.last_replay_epoch,
+    }
+}
+
+fn cached_or_render(
+    state: &mut GpuiChartState,
+    spec: &Arc<ChartSpec>,
+    size: Size,
+    is_dark: bool,
+) -> Rc<ChartScene> {
+    let key = scene_cache_key(&state.inner, size, spec, is_dark);
+    if let Some((cached_key, scene)) = &state.cached_scene
+        && cached_key == &key
+    {
+        return Rc::clone(scene);
+    }
+    let scene = Rc::new(render_chart_scene(spec, &state.inner, size, is_dark));
+    state.cached_scene = Some((key, Rc::clone(&scene)));
+    scene
+}
+
 #[derive(Default)]
 struct GpuiChartState {
     inner: ChartState,
     last_tick: Option<Instant>,
+    cached_scene: Option<(ChartSceneCacheKey, Rc<ChartScene>)>,
 }
 
 impl GpuiChartState {
@@ -98,7 +151,7 @@ impl DrakiChart {
 pub struct DrakiChartLayoutState {
     box_el: AnyElement,
     state_rc: Rc<RefCell<GpuiChartState>>,
-    effective_spec: ChartSpec,
+    effective_spec: Arc<ChartSpec>,
 }
 
 impl Element for DrakiChart {
@@ -120,7 +173,7 @@ impl Element for DrakiChart {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let effective_spec = effective_chart_spec(&self.spec, self.debug_id.as_deref());
+        let effective_spec = Arc::new(effective_chart_spec(&self.spec, self.debug_id.as_deref()));
         let now = Instant::now();
 
         let state_rc = if let Some(gid) = global_id {
@@ -194,7 +247,7 @@ impl Element for DrakiChart {
         // Register pointer move / click / release / scroll handlers for interactive charts.
         {
             let state_move = Rc::clone(&layout_state.state_rc);
-            let spec_move = effective.clone();
+            let spec_move = Arc::clone(effective);
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
@@ -217,7 +270,7 @@ impl Element for DrakiChart {
             });
 
             let state_down = Rc::clone(&layout_state.state_rc);
-            let spec_down = effective.clone();
+            let spec_down = Arc::clone(effective);
             let is_dark = self.is_dark;
             let on_click = self.on_point_click.clone();
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
@@ -234,8 +287,7 @@ impl Element for DrakiChart {
                 let outcome = {
                     let mut st = state_down.borrow_mut();
                     st.inner.cursor = Some(local);
-                    let hit_scene =
-                        render_chart_scene(&spec_down, &st.inner, chart_size, is_dark);
+                    let hit_scene = cached_or_render(&mut st, &spec_down, chart_size, is_dark);
                     st.inner.on_pointer_down(
                         local,
                         &hit_scene,
@@ -265,7 +317,7 @@ impl Element for DrakiChart {
 
             if effective.zoomable {
                 let state_scroll = Rc::clone(&layout_state.state_rc);
-                let spec_scroll = effective.clone();
+                let spec_scroll = Arc::clone(effective);
                 window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble || !bounds.contains(&ev.position) {
                         return;
@@ -278,11 +330,12 @@ impl Element for DrakiChart {
                         f32::from(ev.position.x - bounds.origin.x),
                         f32::from(ev.position.y - bounds.origin.y),
                     );
-                    if state_scroll
-                        .borrow_mut()
-                        .inner
-                        .on_scroll(local, dy, chart_size, &spec_scroll)
-                    {
+                    if state_scroll.borrow_mut().inner.on_scroll(
+                        local,
+                        dy,
+                        chart_size,
+                        &spec_scroll,
+                    ) {
                         cx.stop_propagation();
                         window.refresh();
                     }
@@ -291,8 +344,8 @@ impl Element for DrakiChart {
         }
 
         let scene = {
-            let st = layout_state.state_rc.borrow();
-            render_chart_scene(effective, &st.inner, chart_size, self.is_dark)
+            let mut st = layout_state.state_rc.borrow_mut();
+            cached_or_render(&mut st, effective, chart_size, self.is_dark)
         };
         paint_gpui_chart_scene(&scene, bounds.origin, window, cx);
     }
@@ -314,11 +367,7 @@ fn to_gpui_pt(p: Point, origin: gpui::Point<Pixels>) -> gpui::Point<Pixels> {
     point(origin.x + px(p.x), origin.y + px(p.y))
 }
 
-fn build_gpui_path(
-    builder: &mut PathBuilder,
-    cmds: &[PathCmd],
-    origin: gpui::Point<Pixels>,
-) {
+fn build_gpui_path(builder: &mut PathBuilder, cmds: &[PathCmd], origin: gpui::Point<Pixels>) {
     for cmd in cmds {
         match *cmd {
             PathCmd::MoveTo(p) => builder.move_to(to_gpui_pt(p, origin)),
@@ -384,21 +433,33 @@ fn paint_gpui_commands(
                     point(origin.x + px(rect.x), origin.y + px(rect.y)),
                     size(px(rect.width.max(0.0)), px(rect.height.max(0.0))),
                 );
-                window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
-                    paint_gpui_commands(commands, idx, origin, window, cx);
-                });
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: clip_bounds,
+                    }),
+                    |window| {
+                        paint_gpui_commands(commands, idx, origin, window, cx);
+                    },
+                );
             }
             DrawCommand::PopClip => {
                 return;
             }
-            DrawCommand::FillPath { commands: pcmds, color } => {
-                let mut builder = PathBuilder::default().with_style(PathStyle::Fill(FillOptions::default()));
+            DrawCommand::FillPath {
+                commands: pcmds,
+                color,
+            } => {
+                let mut builder =
+                    PathBuilder::default().with_style(PathStyle::Fill(FillOptions::default()));
                 build_gpui_path(&mut builder, pcmds, origin);
                 if let Ok(path) = builder.build() {
                     window.paint_path(path, to_hsla(*color));
                 }
             }
-            DrawCommand::StrokePath { commands: pcmds, stroke } => {
+            DrawCommand::StrokePath {
+                commands: pcmds,
+                stroke,
+            } => {
                 let mut builder = new_stroke_builder(stroke);
                 build_gpui_path(&mut builder, pcmds, origin);
                 if let Ok(path) = builder.build() {
@@ -608,6 +669,9 @@ mod tests {
             point(px(10.0), px(20.0)),
         );
         let built = builder.build();
-        assert!(built.is_ok(), "dashed cubic bezier path should build cleanly");
+        assert!(
+            built.is_ok(),
+            "dashed cubic bezier path should build cleanly"
+        );
     }
 }

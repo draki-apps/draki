@@ -1,5 +1,6 @@
 //! Application lifecycle host, bounded command handle, and engine-agnostic window config.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -84,9 +85,17 @@ struct AppHandleInner {
     target: TargetPlatform,
     #[debug(skip)]
     tx: flume::Sender<AppCommand>,
+    next_listener_id: AtomicU64,
     #[debug(skip)]
-    listeners: Mutex<Vec<Arc<dyn SystemEventListener>>>,
+    listeners: Mutex<Vec<(ListenerId, Arc<dyn SystemEventListener>)>>,
 }
+
+/// Opaque id returned by [`AppHandle::add_listener`].
+///
+/// Pass it to [`AppHandle::remove_listener`] to unsubscribe. Ids are unique for the
+/// lifetime of the process-local handle and are not reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ListenerId(u64);
 
 /// Thread-safe handle allowing user hooks, plugins, and background tasks to command the running app.
 #[derive(Debug, Clone)]
@@ -109,6 +118,7 @@ impl AppHandle {
                 engine,
                 target,
                 tx,
+                next_listener_id: AtomicU64::new(1),
                 listeners: Mutex::new(Vec::new()),
             }),
         }
@@ -131,13 +141,40 @@ impl AppHandle {
     }
 
     /// Registers an observer notified whenever [`AppLifecycle::dispatch_event`] fires.
-    pub fn add_listener(&self, listener: Arc<dyn SystemEventListener>) {
+    ///
+    /// The returned [`ListenerId`] can be passed to [`Self::remove_listener`]. Ignoring the
+    /// id preserves the historical fire-and-forget behavior. Prefer
+    /// [`Self::add_listener_guarded`] when the subscription should end with a scope.
+    pub fn add_listener(&self, listener: Arc<dyn SystemEventListener>) -> ListenerId {
+        let id = ListenerId(self.inner.next_listener_id.fetch_add(1, Ordering::Relaxed));
         let mut guard = self
             .inner
             .listeners
             .lock()
             .expect("app handle listeners mutex poisoned");
-        guard.push(listener);
+        guard.push((id, listener));
+        id
+    }
+
+    /// Removes a previously registered listener. Returns `true` when an entry was removed.
+    pub fn remove_listener(&self, id: ListenerId) -> bool {
+        let mut guard = self
+            .inner
+            .listeners
+            .lock()
+            .expect("app handle listeners mutex poisoned");
+        let before = guard.len();
+        guard.retain(|(existing, _)| *existing != id);
+        guard.len() != before
+    }
+
+    /// Registers a listener that is removed when the returned guard is dropped.
+    pub fn add_listener_guarded(&self, listener: Arc<dyn SystemEventListener>) -> ListenerGuard {
+        ListenerGuard {
+            handle: self.clone(),
+            id: self.add_listener(listener),
+            active: true,
+        }
     }
 
     /// Enqueues a command on the bounded host channel without blocking.
@@ -183,11 +220,7 @@ impl AppHandle {
     }
 
     /// Navigates the router of the window identified by `label` to `url`.
-    pub fn navigate_window(
-        &self,
-        label: impl Into<String>,
-        url: &str,
-    ) -> Result<(), PluginError> {
+    pub fn navigate_window(&self, label: impl Into<String>, url: &str) -> Result<(), PluginError> {
         self.window(WindowCommand::NavigateWindow {
             label: label.into(),
             location: Location::parse(url),
@@ -216,10 +249,43 @@ impl AppHandle {
                 .listeners
                 .lock()
                 .expect("app handle listeners mutex poisoned");
-            guard.clone()
+            guard
+                .iter()
+                .map(|(_, listener)| Arc::clone(listener))
+                .collect()
         };
         for listener in snapshot {
             listener.on_system_event(event);
+        }
+    }
+}
+
+/// RAII subscription that removes its listener from [`AppHandle`] on drop.
+///
+/// Call [`ListenerGuard::detach`] to keep the listener registered after the guard is dropped.
+#[derive(Debug)]
+pub struct ListenerGuard {
+    handle: AppHandle,
+    id: ListenerId,
+    active: bool,
+}
+
+impl ListenerGuard {
+    pub fn id(&self) -> ListenerId {
+        self.id
+    }
+
+    /// Keeps the listener registered and returns its id without unsubscribing on drop.
+    pub fn detach(mut self) -> ListenerId {
+        self.active = false;
+        self.id
+    }
+}
+
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.handle.remove_listener(self.id);
         }
     }
 }
@@ -293,7 +359,10 @@ impl AppLifecycle {
         target: TargetPlatform,
         capacity: usize,
     ) -> Self {
-        assert!(capacity > 0, "command queue capacity must be greater than 0");
+        assert!(
+            capacity > 0,
+            "command queue capacity must be greater than 0"
+        );
         let (tx, rx) = flume::bounded(capacity);
         let handle = AppHandle::new(app_name.into(), app_id.into(), engine, target, tx);
         Self {
@@ -448,10 +517,22 @@ impl AppLifecycle {
     }
 
     /// Notifies plugins and user hooks that a native window handle is ready.
-    pub fn notify_window_ready(
-        &mut self,
-        window: &WindowHandleRef<'_>,
-    ) -> Result<(), PluginError> {
+    ///
+    /// Returns an error when called before a successful [`Self::boot`] or after
+    /// [`Self::shutdown`]. Window-ready hooks are not invoked in those states.
+    pub fn notify_window_ready(&mut self, window: &WindowHandleRef<'_>) -> Result<(), PluginError> {
+        if self.shut_down {
+            return Err(PluginError::OperationFailed {
+                plugin: "lifecycle",
+                message: "cannot notify window ready after shutdown".to_string(),
+            });
+        }
+        if !self.booted {
+            return Err(PluginError::OperationFailed {
+                plugin: "lifecycle",
+                message: "cannot notify window ready before boot".to_string(),
+            });
+        }
         let ctx = BootContext::new(self.handle.clone());
         for plugin in &mut self.plugins {
             plugin.on_window_ready(&ctx, window)?;
@@ -499,6 +580,11 @@ impl AppLifecycle {
 
 impl Drop for AppLifecycle {
     fn drop(&mut self) {
+        // Shutdown hooks and plugins can panic. Running them while already unwinding
+        // aborts the process, so skip cleanup on the panic path.
+        if std::thread::panicking() {
+            return;
+        }
         self.shutdown();
     }
 }
@@ -532,10 +618,11 @@ mod tests {
         }
 
         fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
-            self.log
-                .lock()
-                .expect("log mutex poisoned")
-                .push(format!("boot:{}:{}", self.name, ctx.app_id()));
+            self.log.lock().expect("log mutex poisoned").push(format!(
+                "boot:{}:{}",
+                self.name,
+                ctx.app_id()
+            ));
             if self.fail_boot {
                 return Err(PluginError::InitFailed {
                     plugin: self.name,
@@ -550,10 +637,11 @@ mod tests {
             _ctx: &BootContext,
             window: &WindowHandleRef<'_>,
         ) -> Result<(), PluginError> {
-            self.log
-                .lock()
-                .expect("log mutex poisoned")
-                .push(format!("window:{}:{}", self.name, window.window_id()));
+            self.log.lock().expect("log mutex poisoned").push(format!(
+                "window:{}:{}",
+                self.name,
+                window.window_id()
+            ));
             Ok(())
         }
 
@@ -710,7 +798,10 @@ mod tests {
         .unwrap();
 
         let err = host.boot().expect_err("beta boot failure must propagate");
-        assert!(matches!(err, PluginError::InitFailed { plugin: "beta", .. }));
+        assert!(matches!(
+            err,
+            PluginError::InitFailed { plugin: "beta", .. }
+        ));
         host.shutdown();
         drop(host);
         assert_eq!(
@@ -748,8 +839,13 @@ mod tests {
             })
         });
 
-        let err = host.boot().expect_err("user boot failure must roll back plugins");
-        assert!(matches!(err, PluginError::InitFailed { plugin: "user", .. }));
+        let err = host
+            .boot()
+            .expect_err("user boot failure must roll back plugins");
+        assert!(matches!(
+            err,
+            PluginError::InitFailed { plugin: "user", .. }
+        ));
         assert_eq!(
             *log.lock().expect("log mutex poisoned"),
             vec!["boot:alpha:dev.draki.app", "shutdown:alpha"]
@@ -842,7 +938,9 @@ mod tests {
         let handle = host.handle();
         let rx = host.command_receiver();
         handle.navigate("/one").unwrap();
-        handle.emit_plugin_event("clipboard", "changed", "hi").unwrap();
+        handle
+            .emit_plugin_event("clipboard", "changed", "hi")
+            .unwrap();
         let full = handle
             .navigate("/three")
             .expect_err("bounded queue must report full at capacity 2");
@@ -925,7 +1023,10 @@ mod tests {
             .unwrap();
         handle.navigate_window("inspector", "/about").unwrap();
 
-        assert_eq!(rx.try_recv().unwrap(), AppCommand::Window(WindowCommand::Open(opts)));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Open(opts))
+        );
         assert_eq!(
             rx.try_recv().unwrap(),
             AppCommand::Window(WindowCommand::Target {
@@ -1039,5 +1140,89 @@ mod tests {
         assert!(metadata[0].supports_engine(EngineKind::Iced));
         assert!(metadata[0].supports_engine(EngineKind::Gpui));
         assert!(metadata[0].supports_target(TargetPlatform::Wasm));
+    }
+
+    #[test]
+    fn listeners_can_be_removed_and_guards_unsubscribe_on_drop() {
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "Listen",
+            "dev.draki.listen",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            4,
+        );
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let id = host
+            .handle()
+            .add_listener(Arc::new(VecListener(Arc::clone(&observed))));
+        let guarded_events = Arc::new(Mutex::new(Vec::new()));
+        let guard = host
+            .handle()
+            .add_listener_guarded(Arc::new(VecListener(Arc::clone(&guarded_events))));
+        host.boot().unwrap();
+        assert_eq!(observed.lock().expect("events").len(), 1);
+        assert_eq!(guarded_events.lock().expect("events").len(), 1);
+
+        assert!(host.handle().remove_listener(id));
+        assert!(!host.handle().remove_listener(id));
+        drop(guard);
+        host.dispatch_event(&SystemEvent::CloseRequested);
+        assert_eq!(
+            observed.lock().expect("events").len(),
+            1,
+            "removed listener must not observe later events"
+        );
+        assert_eq!(
+            guarded_events.lock().expect("events").len(),
+            1,
+            "dropped guard must unsubscribe"
+        );
+
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let kept_id = host
+            .handle()
+            .add_listener_guarded(Arc::new(VecListener(Arc::clone(&kept))))
+            .detach();
+        host.dispatch_event(&SystemEvent::CloseRequested);
+        assert_eq!(kept.lock().expect("events").len(), 1);
+        assert!(host.handle().remove_listener(kept_id));
+    }
+
+    #[test]
+    fn notify_window_ready_rejects_calls_before_boot_and_after_shutdown() {
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "Ready",
+            "dev.draki.ready",
+            EngineKind::Gpui,
+            TargetPlatform::Linux,
+            4,
+        );
+        let before = host
+            .notify_window_ready(&WindowHandleRef::headless("main"))
+            .expect_err("window ready before boot must fail");
+        assert!(matches!(
+            before,
+            PluginError::OperationFailed {
+                plugin: "lifecycle",
+                ..
+            }
+        ));
+        assert!(before.to_string().contains("before boot"));
+
+        host.boot().unwrap();
+        host.notify_window_ready(&WindowHandleRef::headless("main"))
+            .expect("window ready after boot");
+        host.shutdown();
+        let after = host
+            .notify_window_ready(&WindowHandleRef::headless("main"))
+            .expect_err("window ready after shutdown must fail");
+        assert!(matches!(
+            after,
+            PluginError::OperationFailed {
+                plugin: "lifecycle",
+                ..
+            }
+        ));
+        assert!(after.to_string().contains("after shutdown"));
     }
 }

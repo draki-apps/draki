@@ -100,12 +100,9 @@ fn execute_step(world: &mut I18nWorld, step: &Step) {
         }
         "cardinal plural and select templates are evaluated across language families" => {
             let en = Locale::parse("en").expect("en");
-            let formatted = format_template(
-                &en,
-                &world.plural_template_en,
-                &i18n_args!("count" => 2),
-            )
-            .expect("format en plural");
+            let formatted =
+                format_template(&en, &world.plural_template_en, &i18n_args!("count" => 2))
+                    .expect("format en plural");
             world.en_plural_two = Some(formatted);
         }
         "English and German match 1 as one and 0 or 2+ as other while honoring explicit zero and =0/=1 exact matches" =>
@@ -129,16 +126,14 @@ fn execute_step(world: &mut I18nWorld, step: &Step) {
                     .expect("=1 exact"),
                 "Exact one"
             );
-            let zero_branch_tpl =
-                "{count, plural, zero {No items} one {# item} other {# items}}";
+            let zero_branch_tpl = "{count, plural, zero {No items} one {# item} other {# items}}";
             assert_eq!(
                 format_template(&en, zero_branch_tpl, &i18n_args!("count" => 0))
                     .expect("explicit zero branch"),
                 "No items"
             );
             assert_eq!(
-                format_template(&de, zero_branch_tpl, &i18n_args!("count" => 1))
-                    .expect("de one"),
+                format_template(&de, zero_branch_tpl, &i18n_args!("count" => 1)).expect("de one"),
                 "1 item"
             );
         }
@@ -263,6 +258,9 @@ fn execute_step(world: &mut I18nWorld, step: &Step) {
                 "ja.json",
                 r#"{"nav":{"home":"ホーム","settings":"設定"},"greeting":"こんにちは、{name}！"}"#,
             );
+            world
+                .engine()
+                .set_allowed_roots(vec![temp.path.parent().unwrap().to_path_buf()]);
             let payload = format!("ja\n{}", temp.path.display());
             let host = world.host.as_mut().expect("host");
             host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
@@ -591,6 +589,7 @@ fn execute_step(world: &mut I18nWorld, step: &Step) {
                 missing_seq
             ));
             let _ = std::fs::remove_file(&missing);
+            engine.set_allowed_roots(vec![std::env::temp_dir()]);
             match engine.load_catalog_file("en", &missing) {
                 Err(I18nError::Io { path, source }) => {
                     assert_eq!(path, missing);

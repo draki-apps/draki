@@ -273,11 +273,7 @@ pub fn window_command_to_task<M: Send + 'static>(
 }
 
 #[cfg(feature = "host")]
-fn dispatch_for_label<M, F>(
-    label: &str,
-    target: Option<iced::window::Id>,
-    f: F,
-) -> iced::Task<M>
+fn dispatch_for_label<M, F>(label: &str, target: Option<iced::window::Id>, f: F) -> iced::Task<M>
 where
     M: Send + 'static,
     F: Fn(iced::window::Id) -> iced::Task<M> + Send + 'static,
@@ -305,6 +301,11 @@ fn window_command_for_label_to_task<M: Send + 'static>(
             command: inner_cmd,
         } => window_command_for_label_to_task(state, &inner_label, *inner_cmd, on_screenshot),
         WindowCommand::Open(options) => {
+            if options.focus_if_exists
+                && let Some(existing) = state.window_id_for(&options.label)
+            {
+                return iced::window::gain_focus(existing);
+            }
             let settings = window_settings_from_open_options(&options);
             let (id, open_task) = iced::window::open(settings);
             state.register_secondary_window(options.label.clone(), id, &options);
@@ -323,12 +324,12 @@ fn window_command_for_label_to_task<M: Send + 'static>(
             let pt = iced::Point::new(x, y);
             dispatch_for_label(label, target, move |id| iced::window::move_to(id, pt))
         }
-        WindowCommand::SetMinimized(minimized) => {
-            dispatch_for_label(label, target, move |id| iced::window::minimize(id, minimized))
-        }
-        WindowCommand::SetMaximized(maximized) => {
-            dispatch_for_label(label, target, move |id| iced::window::maximize(id, maximized))
-        }
+        WindowCommand::SetMinimized(minimized) => dispatch_for_label(label, target, move |id| {
+            iced::window::minimize(id, minimized)
+        }),
+        WindowCommand::SetMaximized(maximized) => dispatch_for_label(label, target, move |id| {
+            iced::window::maximize(id, maximized)
+        }),
         WindowCommand::SetVisible(visible) => {
             let mode = if visible {
                 iced::window::Mode::Windowed
@@ -423,7 +424,8 @@ pub fn notify_window_ready_for_label_task<M: Send + Clone + 'static>(
     iced::window::run(id, move |win| {
         let raw_win = win.window_handle().ok().map(|h| h.as_raw());
         let raw_disp = win.display_handle().ok().map(|h| h.as_raw());
-        let handle_ref = WindowHandleRef::new(&label, raw_win, raw_disp);
+        // SAFETY: `win` is borrowed for this UI-thread callback and outlives `handle_ref`.
+        let handle_ref = unsafe { WindowHandleRef::new(&label, raw_win, raw_disp) };
         let res = {
             let mut guard = lifecycle.lock().expect("iced lifecycle mutex poisoned");
             guard.notify_window_ready(&handle_ref)
@@ -450,7 +452,7 @@ pub fn notify_window_ready_task<M: Send + Clone + 'static>(
 pub struct IcedLifecycleHost {
     lifecycle: Arc<Mutex<AppLifecycle>>,
     window_config: HostWindowConfig,
-    window_state: IcedWindowState,
+    window_state: Arc<Mutex<IcedWindowState>>,
 }
 
 impl IcedLifecycleHost {
@@ -460,7 +462,7 @@ impl IcedLifecycleHost {
         Self {
             lifecycle: Arc::new(Mutex::new(lifecycle)),
             window_config,
-            window_state,
+            window_state: Arc::new(Mutex::new(window_state)),
         }
     }
 
@@ -482,12 +484,14 @@ impl IcedLifecycleHost {
         &self.window_config
     }
 
-    pub fn window_state(&self) -> &IcedWindowState {
-        &self.window_state
+    pub fn window_state(&self) -> std::sync::MutexGuard<'_, IcedWindowState> {
+        self.window_state
+            .lock()
+            .expect("iced window state mutex poisoned")
     }
 
-    pub fn window_state_mut(&mut self) -> &mut IcedWindowState {
-        &mut self.window_state
+    pub fn window_state_mut(&mut self) -> std::sync::MutexGuard<'_, IcedWindowState> {
+        self.window_state()
     }
 
     #[cfg(feature = "host")]
@@ -526,7 +530,11 @@ impl IcedLifecycleHost {
         command: WindowCommand,
         on_screenshot: Option<fn(u64, iced::window::Screenshot) -> M>,
     ) -> iced::Task<M> {
-        window_command_to_task(&mut self.window_state, command, on_screenshot)
+        let mut state = self
+            .window_state
+            .lock()
+            .expect("iced window state mutex poisoned");
+        window_command_to_task(&mut state, command, on_screenshot)
     }
 
     /// Returns a subscription streaming [`AppCommand`]s from the bounded lifecycle queue.
@@ -546,16 +554,83 @@ impl IcedLifecycleHost {
         id: iced::window::Id,
         done: M,
     ) -> iced::Task<M> {
-        self.window_state.set_primary_window(id);
-        if !self.window_state.mark_window_ready() {
+        let mut state = self
+            .window_state
+            .lock()
+            .expect("iced window state mutex poisoned");
+        state.set_primary_window(id);
+        if !state.mark_window_ready() {
             return iced::Task::none();
         }
         notify_window_ready_task(id, Arc::clone(&self.lifecycle), done)
     }
+
+    /// Untracks `id` and emits [`SystemEvent::WindowClosed`] when it was a known window.
+    #[cfg(feature = "host")]
+    pub fn note_window_closed(&self, id: iced::window::Id) -> Option<SystemEvent> {
+        note_tracked_window_closed(&self.window_state, &self.lifecycle, id)
+    }
+
+    /// Subscribes to native window closes, untracks them, and emits [`SystemEvent::WindowClosed`].
+    #[cfg(feature = "host")]
+    pub fn window_close_subscription(&self) -> iced::Subscription<SystemEvent> {
+        let watch = CloseWatch {
+            windows: Arc::clone(&self.window_state),
+            lifecycle: Arc::clone(&self.lifecycle),
+        };
+        // `filter_map` cannot capture, so the watch is attached with `with`.
+        iced::window::close_events()
+            .with(watch)
+            .filter_map(|(watch, id)| {
+                note_tracked_window_closed(&watch.windows, &watch.lifecycle, id)
+            })
+    }
+}
+
+#[cfg(feature = "host")]
+#[derive(Clone)]
+struct CloseWatch {
+    windows: Arc<Mutex<IcedWindowState>>,
+    lifecycle: Arc<Mutex<AppLifecycle>>,
+}
+
+#[cfg(feature = "host")]
+impl std::hash::Hash for CloseWatch {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.lifecycle).hash(state);
+    }
+}
+
+#[cfg(feature = "host")]
+fn note_tracked_window_closed(
+    windows: &Mutex<IcedWindowState>,
+    lifecycle: &Mutex<AppLifecycle>,
+    id: iced::window::Id,
+) -> Option<SystemEvent> {
+    let label = {
+        let mut state = windows.lock().expect("iced window state mutex poisoned");
+        let label = state.label_for_window(id)?.to_string();
+        if label == PRIMARY_WINDOW_LABEL {
+            state.primary_window = None;
+            state.window_ready_notified = false;
+        } else {
+            state.remove_secondary_window(&label);
+        }
+        label
+    };
+    let event = SystemEvent::WindowClosed { window_id: label };
+    lifecycle
+        .lock()
+        .expect("iced lifecycle mutex poisoned")
+        .dispatch_event(&event);
+    Some(event)
 }
 
 impl Drop for IcedLifecycleHost {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
         self.shutdown();
     }
 }
@@ -752,7 +827,12 @@ mod tests {
         }
 
         assert_eq!(shutdown_count.load(Ordering::SeqCst), 0);
-        assert!(events.lock().expect("event recorder mutex poisoned").is_empty());
+        assert!(
+            events
+                .lock()
+                .expect("event recorder mutex poisoned")
+                .is_empty()
+        );
     }
 
     #[cfg(feature = "host")]
@@ -894,7 +974,10 @@ mod tests {
             .window_state()
             .window_id_for("inspector")
             .expect("secondary window id must be tracked");
-        assert_eq!(host.window_state().label_for_window(sec_id), Some("inspector"));
+        assert_eq!(
+            host.window_state().label_for_window(sec_id),
+            Some("inspector")
+        );
 
         let _rename: iced::Task<()> = host.handle_window_command(
             WindowCommand::for_window("inspector", WindowCommand::SetTitle("Renamed".to_string())),
@@ -906,7 +989,11 @@ mod tests {
         );
         assert_eq!(host.window_state().title_override(), None);
 
-        assert!(!host.window_state_mut().apply_decorations_for("inspector", false));
+        assert!(
+            !host
+                .window_state_mut()
+                .apply_decorations_for("inspector", false)
+        );
         let _enable_dec: iced::Task<()> = host.handle_window_command(
             WindowCommand::for_window("inspector", WindowCommand::SetDecorations(true)),
             None,
@@ -917,9 +1004,21 @@ mod tests {
         );
         assert!(host.window_state().decorations_enabled());
 
-        assert!(!host.window_state_mut().set_title_for("inspector", "Renamed".to_string()));
-        assert!(!host.window_state_mut().set_title_for("missing", "Noop".to_string()));
-        assert!(!host.window_state_mut().apply_decorations_for("missing", false));
+        assert!(
+            !host
+                .window_state_mut()
+                .set_title_for("inspector", "Renamed".to_string())
+        );
+        assert!(
+            !host
+                .window_state_mut()
+                .set_title_for("missing", "Noop".to_string())
+        );
+        assert!(
+            !host
+                .window_state_mut()
+                .apply_decorations_for("missing", false)
+        );
         assert!(!host.window_state_mut().mark_window_ready_for("missing"));
         assert_eq!(host.window_state().title_override_for("missing"), None);
         assert_eq!(host.window_state().decorations_enabled_for("missing"), None);
@@ -930,5 +1029,60 @@ mod tests {
         assert!(!host.window_state_mut().remove_secondary_window("inspector"));
         assert_eq!(host.window_state().window_id_for("inspector"), None);
         assert_eq!(host.window_state().label_for_window(sec_id), None);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn open_focus_if_exists_reuses_window_and_close_emits_window_closed() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut lc = AppLifecycle::with_target_and_capacity(
+            "Focus",
+            "dev.draki.focus",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            8,
+        );
+        lc.add_listener(Arc::new(EventRecorder(Arc::clone(&events))));
+        let mut host = IcedLifecycleHost::new(lc, HostWindowConfig::default());
+        host.boot().unwrap();
+        let opts = WindowOpenOptions::new("inspector").title("Inspector");
+        let _open: iced::Task<()> = host.handle_window_command(WindowCommand::Open(opts), None);
+        let first = host
+            .window_state()
+            .window_id_for("inspector")
+            .expect("opened");
+        let again = WindowOpenOptions::new("inspector").focus_if_exists(true);
+        let _focus: iced::Task<()> = host.handle_window_command(WindowCommand::Open(again), None);
+        assert_eq!(host.window_state().window_id_for("inspector"), Some(first));
+        let event = host.note_window_closed(first).expect("known window");
+        assert_eq!(
+            event,
+            SystemEvent::WindowClosed {
+                window_id: "inspector".into()
+            }
+        );
+        assert_eq!(host.window_state().window_id_for("inspector"), None);
+        assert!(events.lock().expect("events").iter().any(|ev| {
+            matches!(ev, SystemEvent::WindowClosed { window_id } if window_id == "inspector")
+        }));
+        assert!(host.note_window_closed(first).is_none());
+    }
+
+    #[test]
+    fn drop_during_unwind_does_not_abort() {
+        let result = std::panic::catch_unwind(|| {
+            let mut lc = AppLifecycle::with_target_and_capacity(
+                "Panic",
+                "dev.draki.panic",
+                EngineKind::Iced,
+                TargetPlatform::Linux,
+                4,
+            );
+            lc.on_shutdown(|_| panic!("shutdown must not run during unwind"));
+            let host = IcedLifecycleHost::new(lc, HostWindowConfig::default());
+            host.boot().unwrap();
+            panic!("primary failure");
+        });
+        assert!(result.is_err());
     }
 }

@@ -483,7 +483,12 @@ pub fn apply_devtools_style<E: Styled>(mut el: E, node_id: &str, hub: &DevToolsH
             el = el.rounded(px(r));
         }
         if let Some(op) = ov.opacity {
-            el = el.opacity(op.clamp(0.0, 1.0));
+            let op = if op.is_finite() {
+                op.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            el = el.opacity(op);
         }
         if ov.hidden == Some(true) {
             el = el.invisible();
@@ -589,7 +594,10 @@ impl Element for FrameBoundsScopeElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut child = self.child.take().expect("FrameBoundsScopeElement laid out once");
+        let mut child = self
+            .child
+            .take()
+            .expect("FrameBoundsScopeElement laid out once");
         let layout_id = child.request_layout(window, cx);
         (layout_id, child)
     }
@@ -651,7 +659,10 @@ impl Element for TrackedBoundsElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut child = self.child.take().expect("TrackedBoundsElement laid out once");
+        let mut child = self
+            .child
+            .take()
+            .expect("TrackedBoundsElement laid out once");
         let layout_id = child.request_layout(window, cx);
         (layout_id, child)
     }
@@ -839,9 +850,11 @@ mod tests {
         assert_eq!(normalize_debug_node_id("page:Home#1_0_1"), "page:Home#1");
 
         // Dot-separated GPUI GlobalElementId path resolves innermost matching Draki node.
-        let resolved =
-            resolve_node_meta_from_id_path("view-1.page:Home#0.page:Home#1-3.internal-label", &index)
-                .expect("resolved inner button");
+        let resolved = resolve_node_meta_from_id_path(
+            "view-1.page:Home#0.page:Home#1-3.internal-label",
+            &index,
+        )
+        .expect("resolved inner button");
         assert_eq!(resolved.id, "page:Home#1");
 
         // Falls back to ancestor when leaf is not a Draki node.
@@ -892,7 +905,10 @@ mod tests {
         let standalone = DevToolsHub::new("gpui", "Standalone", SAMPLE_MANIFEST);
         register_active_hub(Arc::clone(&standalone));
         drop(dt_old);
-        assert!(Arc::ptr_eq(&active_hub().expect("standalone hub"), &standalone));
+        assert!(Arc::ptr_eq(
+            &active_hub().expect("standalone hub"),
+            &standalone
+        ));
         assert_eq!(
             active_node_index()
                 .expect("standalone index")
@@ -1034,7 +1050,10 @@ mod tests {
             st.padding.top,
             Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(12.0))))
         );
-        assert_eq!(st.corner_radii.top_left, Some(AbsoluteLength::Pixels(px(8.0))));
+        assert_eq!(
+            st.corner_radii.top_left,
+            Some(AbsoluteLength::Pixels(px(8.0)))
+        );
         assert_eq!(st.border_widths.top, Some(AbsoluteLength::Pixels(px(3.0))));
 
         // Highlight overrides border with crisp 2px #38bdf8 on Stateful<Div>.

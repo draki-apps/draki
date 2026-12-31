@@ -24,7 +24,11 @@ pub fn rgba_f32(r: u8, g: u8, b: u8, a: f32) -> Hsla {
         r: f32::from(r) / 255.0,
         g: f32::from(g) / 255.0,
         b: f32::from(b) / 255.0,
-        a: a.clamp(0.0, 1.0),
+        a: if a.is_finite() {
+            a.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
     }
     .into()
 }
@@ -35,7 +39,11 @@ pub fn rgba_f32(r: u8, g: u8, b: u8, a: f32) -> Hsla {
 /// grayscale and translucent Liquid Glass surfaces.
 #[inline]
 pub fn draki_lerp_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0.0, 1.0);
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let ca = Rgba::from(a);
     let cb = Rgba::from(b);
     Rgba {
@@ -136,7 +144,25 @@ mod tests {
             ("photo.unknown", ImageFormat::Png),
         ];
         for (name, expected) in cases {
-            assert_eq!(image_from_bytes(name, &[1, 2, 3]).format, expected, "file {name}");
+            assert_eq!(
+                image_from_bytes(name, &[1, 2, 3]).format,
+                expected,
+                "file {name}"
+            );
         }
+    }
+
+    #[test]
+    fn non_finite_alpha_and_lerp_t_do_not_propagate_nan() {
+        let color = Rgba::from(rgba_f32(255, 0, 0, f32::NAN));
+        assert!(color.a.is_finite());
+        assert!(color.a.abs() < 0.001);
+        let lerped = Rgba::from(draki_lerp_color(
+            rgba_f32(255, 0, 0, 1.0),
+            rgba_f32(0, 0, 255, 1.0),
+            f32::NAN,
+        ));
+        assert!(lerped.r.is_finite() && lerped.g.is_finite() && lerped.b.is_finite());
+        assert!((lerped.r - 1.0).abs() < 0.01);
     }
 }

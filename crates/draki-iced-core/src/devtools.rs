@@ -80,10 +80,7 @@ impl IcedDevTools {
     /// Uses a bounded single-slot channel without requiring `iced/tokio` or `iced/smol`, and
     /// terminates its background ticker immediately when the subscription drops.
     pub fn poll_subscription<M: Send + 'static>(&self, make: fn() -> M) -> iced::Subscription<M> {
-        if !self.is_server_active()
-            && !self.hub.is_recording()
-            && !self.hub.is_overlay_enabled()
-        {
+        if !self.is_server_active() && !self.hub.is_recording() && !self.hub.is_overlay_enabled() {
             return iced::Subscription::none();
         }
         let key = TickSubKey {
@@ -117,7 +114,9 @@ pub fn map_command(cmd: DevToolsCommand) -> IcedDevToolsPoll {
         }
         DevToolsCommand::RouterBack => IcedDevToolsPoll::Router(RouterMessage::Back),
         DevToolsCommand::RouterForward => IcedDevToolsPoll::Router(RouterMessage::Forward),
-        DevToolsCommand::RouterJump { index } => IcedDevToolsPoll::Router(RouterMessage::Jump(index)),
+        DevToolsCommand::RouterJump { index } => {
+            IcedDevToolsPoll::Router(RouterMessage::Jump(index))
+        }
         DevToolsCommand::ThemeSet { mode } => match mode.trim().to_ascii_lowercase().as_str() {
             "light" => IcedDevToolsPoll::Theme(ThemeMessage::SetLight),
             "dark" => IcedDevToolsPoll::Theme(ThemeMessage::SetDark),
@@ -160,11 +159,16 @@ impl<M: 'static> std::hash::Hash for HubSubKey<M> {
     }
 }
 
+const MAX_PENDING_POLLS: usize = 256;
+
 fn enqueue_coalesced(pending: &mut VecDeque<IcedDevToolsPoll>, item: IcedDevToolsPoll) {
     if matches!(item, IcedDevToolsPoll::Refresh)
         && matches!(pending.back(), Some(IcedDevToolsPoll::Refresh))
     {
         return;
+    }
+    if pending.len() >= MAX_PENDING_POLLS {
+        pending.pop_front();
     }
     pending.push_back(item);
 }
@@ -242,15 +246,17 @@ fn tick_poll_stream<M: Send + 'static>(
     let (mut tx, rx) = iced::futures::channel::mpsc::channel::<M>(1);
     let _ = std::thread::Builder::new()
         .name("draki-iced-devtools-tick".to_string())
-        .spawn(move || loop {
-            std::thread::sleep(DEVTOOLS_POLL_INTERVAL);
-            if tx.is_closed() {
-                break;
-            }
-            match tx.try_send(make()) {
-                Ok(()) => {}
-                Err(err) if err.is_full() => {}
-                Err(_) => break,
+        .spawn(move || {
+            loop {
+                std::thread::sleep(DEVTOOLS_POLL_INTERVAL);
+                if tx.is_closed() {
+                    break;
+                }
+                match tx.try_send(make()) {
+                    Ok(()) => {}
+                    Err(err) if err.is_full() => {}
+                    Err(_) => break,
+                }
             }
         });
     rx
@@ -315,7 +321,12 @@ pub(crate) fn resolve_wrap_style(node_id: &str, hub: &DevToolsHub) -> ResolvedWr
         return ResolvedWrapAction::Passthrough;
     }
 
-    let alpha = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+    let alpha = opacity.unwrap_or(1.0);
+    let alpha = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let background = bg_color.map(|c| c.scale_alpha(alpha));
     let text_color = text_color.map(|c| c.scale_alpha(alpha));
     let highlight_color = iced::Color::from_rgb8(56, 189, 248);
@@ -696,7 +707,10 @@ mod tests {
         assert!(dt.is_server_active());
         let port = dt.port().expect("ephemeral port");
         assert_ne!(port, 0);
-        assert_eq!(dt.url().as_deref(), Some(format!("http://127.0.0.1:{port}").as_str()));
+        assert_eq!(
+            dt.url().as_deref(),
+            Some(format!("http://127.0.0.1:{port}").as_str())
+        );
         assert_eq!(dt.hub().engine(), "iced");
         assert_eq!(dt.hub().snapshot().app_title, "Iced Demo");
     }
@@ -946,7 +960,10 @@ mod tests {
             .into();
         let fixed_ptr = fixed_child.as_widget() as *const _ as *const ();
         let wrapped_fixed = wrap_element(fixed_child, "page:Home#0", &hub);
-        assert_ne!(wrapped_fixed.as_widget() as *const _ as *const (), fixed_ptr);
+        assert_ne!(
+            wrapped_fixed.as_widget() as *const _ as *const (),
+            fixed_ptr
+        );
         assert_eq!(
             wrapped_fixed.as_widget().size(),
             iced::Size::new(iced::Length::Shrink, iced::Length::Shrink)
@@ -1104,10 +1121,8 @@ mod tests {
             Some("Count: 7".into()),
             &hub,
         );
-        let mut root: iced::Element<'_, ()> = wrap_frame_bounds_scope(
-            iced::widget::column![btn, label].spacing(12).into(),
-            &hub,
-        );
+        let mut root: iced::Element<'_, ()> =
+            wrap_frame_bounds_scope(iced::widget::column![btn, label].spacing(12).into(), &hub);
         let mut tree = Tree::new(&root);
         let layout_node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
         let layout = iced::advanced::Layout::new(&layout_node);
@@ -1130,13 +1145,14 @@ mod tests {
         assert!((snap1.nodes[0].height - 40.0).abs() < 0.5);
         assert_eq!(snap1.nodes[1].test_id.as_deref(), Some("counter-text"));
         assert_eq!(snap1.nodes[1].text.as_deref(), Some("Count: 7"));
-        assert!(snap1.nodes[1].y >= 51.0, "expected y >= 52 after 40px btn + 12px spacing");
+        assert!(
+            snap1.nodes[1].y >= 51.0,
+            "expected y >= 52 after 40px btn + 12px spacing"
+        );
 
         // Frame 2: stale nodes vanish when replaced by a different view.
-        let mut root2: iced::Element<'_, ()> = wrap_frame_bounds_scope(
-            iced::widget::text("Empty").into(),
-            &hub,
-        );
+        let mut root2: iced::Element<'_, ()> =
+            wrap_frame_bounds_scope(iced::widget::text("Empty").into(), &hub);
         let mut tree2 = Tree::new(&root2);
         let layout_node2 = root2.as_widget_mut().layout(&mut tree2, &renderer, &limits);
         root2.as_widget().draw(

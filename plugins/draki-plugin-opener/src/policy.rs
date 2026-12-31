@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use url::Url;
 
@@ -82,4 +83,106 @@ fn normalize_scheme(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_ascii_lowercase())
+}
+
+/// File extensions blocked by [`PathPolicy`] unless executable opens are explicitly enabled.
+pub const BLOCKED_EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "ps1", "sh", "command", "app", "msi", "vbs", "scr", "com", "pif",
+];
+
+/// Local-path policy for [`crate::OpenerPlugin::open_path`] and [`crate::OpenerPlugin::reveal_path`].
+///
+/// Executable and script extensions are blocked by default. When `allowed_roots` is non-empty,
+/// the canonical path must stay inside one of those roots (symlink escapes are rejected).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathPolicy {
+    pub(crate) allow_executables: bool,
+    pub(crate) allowed_roots: Vec<PathBuf>,
+}
+
+impl PathPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Opts in to opening executable and script paths. The default is `false`.
+    pub fn allow_executables(mut self, allow: bool) -> Self {
+        self.allow_executables = allow;
+        self
+    }
+
+    /// Restricts local opens to `roots`. An empty list disables the root check.
+    pub fn with_allowed_roots(
+        mut self,
+        roots: impl IntoIterator<Item = impl Into<PathBuf>>,
+    ) -> Self {
+        self.allowed_roots = roots.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn allows_executables(&self) -> bool {
+        self.allow_executables
+    }
+
+    pub fn allowed_roots(&self) -> &[PathBuf] {
+        &self.allowed_roots
+    }
+
+    pub fn validate(&self, path: &Path) -> Result<(), OpenerError> {
+        if !self.allow_executables && path_has_blocked_executable_extension(path) {
+            return Err(OpenerError::BlockedExecutable {
+                path: path.to_path_buf(),
+            });
+        }
+        if self.allowed_roots.is_empty() {
+            return Ok(());
+        }
+
+        let candidate = std::fs::canonicalize(path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                OpenerError::PathNotFound {
+                    path: path.to_path_buf(),
+                }
+            } else {
+                OpenerError::ExecutionFailed {
+                    target: path.display().to_string(),
+                    message: source.to_string(),
+                }
+            }
+        })?;
+
+        let inside = self.allowed_roots.iter().any(|root| {
+            let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+                return false;
+            };
+            if root_meta.file_type().is_symlink() {
+                return false;
+            }
+            let Ok(canonical_root) = std::fs::canonicalize(root) else {
+                return false;
+            };
+            candidate.starts_with(&canonical_root)
+        });
+        if !inside {
+            return Err(OpenerError::OutsideAllowedRoot {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn path_has_blocked_executable_extension(path: &Path) -> bool {
+    path.components().any(|component| {
+        let Some(text) = component.as_os_str().to_str() else {
+            return false;
+        };
+        let Some((_, ext)) = text.rsplit_once('.') else {
+            return false;
+        };
+        !ext.is_empty()
+            && BLOCKED_EXECUTABLE_EXTENSIONS
+                .iter()
+                .any(|blocked| ext.eq_ignore_ascii_case(blocked))
+    })
 }

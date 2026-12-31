@@ -304,13 +304,13 @@ impl DrakiPlugin for MenuPlugin {
         if self.active.is_some() {
             return Ok(());
         }
-        let mut created = self
-            .backend
-            .create(&self.config)
-            .map_err(|err| PluginError::InitFailed {
-                plugin: PLUGIN_NAME,
-                message: err.to_string(),
-            })?;
+        let mut created =
+            self.backend
+                .create(&self.config)
+                .map_err(|err| PluginError::InitFailed {
+                    plugin: PLUGIN_NAME,
+                    message: err.to_string(),
+                })?;
 
         let attach_inline = |handle: &mut Box<dyn MenuHandle>,
                              event_source: Box<dyn MenuEventSource>|
@@ -330,21 +330,24 @@ impl DrakiPlugin for MenuPlugin {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (pump, inline_source) =
-            if !ctx.target().is_desktop() || ctx.engine() == EngineKind::Web {
-                (None, attach_inline(&mut created.handle, created.event_source))
-            } else {
-                let pump = MenuEventPump::start(
-                    created.event_source,
-                    ctx.handle().clone(),
-                    Arc::clone(&self.listener),
-                )
-                .map_err(|err| PluginError::InitFailed {
-                    plugin: PLUGIN_NAME,
-                    message: err.to_string(),
-                })?;
-                (Some(pump), None)
-            };
+        let (pump, inline_source) = if !ctx.target().is_desktop() || ctx.engine() == EngineKind::Web
+        {
+            (
+                None,
+                attach_inline(&mut created.handle, created.event_source),
+            )
+        } else {
+            let pump = MenuEventPump::start(
+                created.event_source,
+                ctx.handle().clone(),
+                Arc::clone(&self.listener),
+            )
+            .map_err(|err| PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                message: err.to_string(),
+            })?;
+            (Some(pump), None)
+        };
 
         #[cfg(target_arch = "wasm32")]
         let inline_source = attach_inline(&mut created.handle, created.event_source);
@@ -398,7 +401,9 @@ impl DrakiPlugin for MenuPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use draki_runtime::{ALL_TARGETS, AppCommand, AppLifecycle, EngineKind, GUI_ENGINES, PluginEvent};
+    use draki_runtime::{
+        ALL_TARGETS, AppCommand, AppLifecycle, EngineKind, GUI_ENGINES, PluginEvent,
+    };
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -1173,19 +1178,28 @@ mod tests {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES};
+            use draki_runtime::NATIVE_GUI_ENGINES;
 
             for native_plugin in [
                 MenuPlugin::new(sample_menu_config()).unwrap(),
-                MenuPlugin::with_backend(
-                    sample_menu_config(),
-                    Box::new(NativeMenuBackend::new()),
-                )
-                .unwrap(),
+                MenuPlugin::with_backend(sample_menu_config(), Box::new(NativeMenuBackend::new()))
+                    .unwrap(),
             ] {
-                assert_eq!(native_plugin.supported_targets(), DESKTOP_TARGETS);
+                assert_eq!(
+                    native_plugin.supported_targets(),
+                    &[TargetPlatform::Macos, TargetPlatform::Windows]
+                );
+                assert!(
+                    !native_plugin
+                        .metadata()
+                        .supports_target(TargetPlatform::Linux)
+                );
                 assert_eq!(native_plugin.supported_engines(), NATIVE_GUI_ENGINES);
-                assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
+                assert!(
+                    !native_plugin
+                        .metadata()
+                        .supports_target(TargetPlatform::Wasm)
+                );
                 assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
 
                 let mut reject_wasm = AppLifecycle::with_target_and_capacity(
@@ -1208,7 +1222,7 @@ mod tests {
                 "WebEngineRejectNativeMenu",
                 "dev.draki.webenginerejectnativemenu",
                 EngineKind::Web,
-                TargetPlatform::Linux,
+                TargetPlatform::Macos,
                 4,
             );
             assert!(matches!(

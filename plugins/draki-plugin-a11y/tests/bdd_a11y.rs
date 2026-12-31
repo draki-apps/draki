@@ -87,9 +87,39 @@ fn execute_step(world: &mut A11yWorld, step: &Step) {
     match step.text.as_str() {
         "a Draki view annotated with a11yProps roles, labels, states, bounds, and heading levels" =>
         {
-            // Rust-side precondition: verify valid bounds and roles construct cleanly.
             let bounds = A11yRect::new(10.0, 20.0, 120.0, 32.0).expect("valid bounds");
-            assert_eq!(bounds.width(), 120.0);
+            let heading = A11yNode::new(id("settings-heading"), A11yRole::Heading)
+                .with_label("Settings")
+                .with_heading_level(2)
+                .expect("heading level");
+            let checkbox =
+                A11yNode::new(id("select-all"), A11yRole::Checkbox).with_state(A11yState {
+                    label: Some("Select All".to_string()),
+                    checked: Some(CheckedState::Mixed),
+                    bounds: Some(bounds),
+                    ..Default::default()
+                });
+            let mut tree =
+                A11yTree::new(A11yNode::new(id("win"), A11yRole::Window).with_label("Draki"));
+            tree.insert_child(&id("win"), heading)
+                .expect("insert heading");
+            tree.insert_child(&id("win"), checkbox)
+                .expect("insert checkbox");
+
+            let stored_heading = tree.node(&id("settings-heading")).expect("heading node");
+            assert_eq!(stored_heading.role, A11yRole::Heading);
+            assert_eq!(stored_heading.state.label.as_deref(), Some("Settings"));
+            assert_eq!(stored_heading.state.level, Some(2));
+
+            let stored_check = tree.node(&id("select-all")).expect("checkbox node");
+            assert_eq!(stored_check.role, A11yRole::Checkbox);
+            assert_eq!(stored_check.state.label.as_deref(), Some("Select All"));
+            assert_eq!(stored_check.state.checked, Some(CheckedState::Mixed));
+            let stored_bounds = stored_check.state.bounds.expect("bounds");
+            assert_eq!(stored_bounds.x(), 10.0);
+            assert_eq!(stored_bounds.y(), 20.0);
+            assert_eq!(stored_bounds.width(), 120.0);
+            assert_eq!(stored_bounds.height(), 32.0);
         }
         "an A11yTree containing window, main landmark, heading, checkbox, slider, and button nodes" =>
         {
@@ -492,7 +522,10 @@ fn execute_step(world: &mut A11yWorld, step: &Step) {
         }
         "the active tab receives tab_index 0 while inactive sibling tabs receive tab_index -1" => {
             let tree = world.tree.as_ref().expect("tree");
-            assert_eq!(tree.node(&id("tab-3")).expect("tab-3").state.tab_index, Some(0));
+            assert_eq!(
+                tree.node(&id("tab-3")).expect("tab-3").state.tab_index,
+                Some(0)
+            );
             assert_eq!(
                 tree.node(&id("tab-1")).expect("tab-1").state.tab_index,
                 Some(-1)
@@ -697,11 +730,8 @@ fn execute_step(world: &mut A11yWorld, step: &Step) {
         {
             let desktop_host = world.desktop_host.as_mut().expect("desktop_host");
             let web_host = world.web_host.as_mut().expect("web_host");
-            let rm_ev = SystemEvent::Plugin(PluginEvent::new(
-                PLUGIN_NAME,
-                "set_reduced_motion",
-                "true",
-            ));
+            let rm_ev =
+                SystemEvent::Plugin(PluginEvent::new(PLUGIN_NAME, "set_reduced_motion", "true"));
             let hc_ev = SystemEvent::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "set_high_contrast",
@@ -726,7 +756,11 @@ fn execute_step(world: &mut A11yWorld, step: &Step) {
                 expected_prefs
             );
             assert_eq!(
-                world.web_backend.as_ref().expect("web_backend").preferences(),
+                world
+                    .web_backend
+                    .as_ref()
+                    .expect("web_backend")
+                    .preferences(),
                 expected_prefs
             );
 
@@ -840,9 +874,18 @@ fn execute_step(world: &mut A11yWorld, step: &Step) {
                 (A11yAuditRule::DuplicateNodeId, A11yAuditSeverity::Error),
                 (A11yAuditRule::HeadingLevelSkip, A11yAuditSeverity::Warning),
                 (A11yAuditRule::InvalidHeadingLevel, A11yAuditSeverity::Error),
-                (A11yAuditRule::MissingAccessibleName, A11yAuditSeverity::Error),
-                (A11yAuditRule::InsufficientContrast, A11yAuditSeverity::Error),
-                (A11yAuditRule::FocusableInsideHidden, A11yAuditSeverity::Error),
+                (
+                    A11yAuditRule::MissingAccessibleName,
+                    A11yAuditSeverity::Error,
+                ),
+                (
+                    A11yAuditRule::InsufficientContrast,
+                    A11yAuditSeverity::Error,
+                ),
+                (
+                    A11yAuditRule::FocusableInsideHidden,
+                    A11yAuditSeverity::Error,
+                ),
                 (A11yAuditRule::ModalMissingLabel, A11yAuditSeverity::Error),
                 (
                     A11yAuditRule::ModalMissingFocusableChild,

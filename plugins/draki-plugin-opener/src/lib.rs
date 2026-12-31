@@ -4,18 +4,21 @@ mod backend;
 mod error;
 mod policy;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use draki_runtime::{BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform};
 
 pub use backend::{DEFAULT_WEB_OPENED_URLS_CAPACITY, OpenerBackend, SystemOpener, WebOpener};
 pub use error::OpenerError;
-pub use policy::{AllowedSchemes, DEFAULT_ALLOWED_SCHEMES};
+pub use policy::{
+    AllowedSchemes, BLOCKED_EXECUTABLE_EXTENSIONS, DEFAULT_ALLOWED_SCHEMES, PathPolicy,
+};
 
 /// Cross-platform opener plugin enforcing URL scheme allowlists and local path existence checks.
 pub struct OpenerPlugin<B: OpenerBackend = SystemOpener> {
     backend: B,
     allowed_schemes: AllowedSchemes,
+    path_policy: PathPolicy,
 }
 
 impl OpenerPlugin<SystemOpener> {
@@ -37,7 +40,33 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
         Self {
             backend,
             allowed_schemes,
+            path_policy: PathPolicy::default(),
         }
+    }
+
+    /// Replaces the local path policy used by [`Self::open_path`] and [`Self::reveal_path`].
+    pub fn with_path_policy(mut self, path_policy: PathPolicy) -> Self {
+        self.path_policy = path_policy;
+        self
+    }
+
+    /// Opts in to opening executable and script paths. Blocked by default.
+    pub fn allow_executable_paths(mut self, allow: bool) -> Self {
+        self.path_policy.allow_executables = allow;
+        self
+    }
+
+    /// Restricts local opens and reveals to `roots` after canonicalization.
+    pub fn with_allowed_roots(
+        mut self,
+        roots: impl IntoIterator<Item = impl Into<PathBuf>>,
+    ) -> Self {
+        self.path_policy.allowed_roots = roots.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn path_policy(&self) -> &PathPolicy {
+        &self.path_policy
     }
 
     pub fn with_allowed_schemes(mut self, allowed_schemes: AllowedSchemes) -> Self {
@@ -70,11 +99,7 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
     /// delegating to the backend.
     pub fn open_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
         let path = path.as_ref();
-        if self.backend.supports_local_paths() && !path.exists() {
-            return Err(OpenerError::PathNotFound {
-                path: path.to_path_buf(),
-            });
-        }
+        self.prepare_local_path(path)?;
         self.backend.open_path(path)
     }
 
@@ -82,12 +107,20 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
     /// revealing it in the OS file manager.
     pub fn reveal_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
         let path = path.as_ref();
-        if self.backend.supports_local_paths() && !path.exists() {
+        self.prepare_local_path(path)?;
+        self.backend.reveal_in_file_manager(path)
+    }
+
+    fn prepare_local_path(&self, path: &Path) -> Result<(), OpenerError> {
+        if !self.backend.supports_local_paths() {
+            return Ok(());
+        }
+        if !path.exists() {
             return Err(OpenerError::PathNotFound {
                 path: path.to_path_buf(),
             });
         }
-        self.backend.reveal_in_file_manager(path)
+        self.path_policy.validate(path)
     }
 }
 
@@ -548,8 +581,18 @@ mod tests {
         // with_allowed_schemes on OpenerPlugin::web() syncs into WebOpener and replaces defaults.
         let replaced_policy =
             OpenerPlugin::web().with_allowed_schemes(AllowedSchemes::from_schemes(["draki"]));
-        assert!(replaced_policy.backend().allowed_schemes().is_allowed("draki"));
-        assert!(!replaced_policy.backend().allowed_schemes().is_allowed("https"));
+        assert!(
+            replaced_policy
+                .backend()
+                .allowed_schemes()
+                .is_allowed("draki")
+        );
+        assert!(
+            !replaced_policy
+                .backend()
+                .allowed_schemes()
+                .is_allowed("https")
+        );
         replaced_policy
             .open_url("draki://synced")
             .expect("synced custom scheme must succeed");
@@ -643,5 +686,75 @@ mod tests {
                 target: TargetPlatform::Wasm,
             })
         ));
+    }
+
+    #[test]
+    fn path_policy_blocks_executables_unless_opted_in_and_enforces_allowed_roots() {
+        let dir = TempDir::new().expect("create temp dir");
+        let other = TempDir::new().expect("create outside dir");
+        let notes = dir.path().join("notes.md");
+        let script = dir.path().join("run.sh");
+        let bundle = dir.path().join("Helper.app");
+        let outside = other.path().join("notes.md");
+        fs::write(&notes, "ok").unwrap();
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        fs::create_dir(&bundle).unwrap();
+        fs::write(&outside, "no").unwrap();
+
+        let mock = Arc::new(MockOpenerBackend::default());
+        let plugin = OpenerPlugin::new(Arc::clone(&mock)).with_allowed_roots([dir.path()]);
+
+        plugin.open_path(&notes).expect("markdown inside root");
+        plugin
+            .reveal_path(&notes)
+            .expect("reveal markdown inside root");
+        for blocked in [&script, &bundle] {
+            assert!(
+                matches!(
+                    plugin.open_path(blocked),
+                    Err(OpenerError::BlockedExecutable { ref path }) if path == blocked
+                ),
+                "open_path must block {blocked:?}"
+            );
+            assert!(
+                matches!(
+                    plugin.reveal_path(blocked),
+                    Err(OpenerError::BlockedExecutable { ref path }) if path == blocked
+                ),
+                "reveal_path must block {blocked:?}"
+            );
+        }
+        assert!(matches!(
+            plugin.open_path(&outside),
+            Err(OpenerError::OutsideAllowedRoot { ref path }) if path == &outside
+        ));
+        assert!(mock.actions().iter().all(|action| matches!(
+            action,
+            RecordedAction::Path(path) | RecordedAction::Reveal(path) if path == &notes
+        )));
+
+        let opted_in = OpenerPlugin::new(Arc::clone(&mock)).allow_executable_paths(true);
+        opted_in
+            .open_path(&script)
+            .expect("explicit opt-in allows scripts");
+        assert!(mock.actions().iter().any(|action| matches!(
+            action,
+            RecordedAction::Path(path) if path == &script
+        )));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("escape-link");
+            symlink(other.path(), &link).expect("symlink");
+            let via_link = link.join("notes.md");
+            assert!(
+                matches!(
+                    plugin.open_path(&via_link),
+                    Err(OpenerError::OutsideAllowedRoot { .. })
+                ),
+                "symlink escaping the allowed root must be rejected"
+            );
+        }
     }
 }

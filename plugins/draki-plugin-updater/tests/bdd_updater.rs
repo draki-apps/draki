@@ -68,11 +68,7 @@ fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
 
 fn keypair_from_seed(seed_byte: u8) -> (Ed25519KeyPair, [u8; 32]) {
     let kp = Ed25519KeyPair::from_seed_unchecked(&[seed_byte; 32]).expect("ed25519 keypair");
-    let pub_key: [u8; 32] = kp
-        .public_key()
-        .as_ref()
-        .try_into()
-        .expect("32-byte pubkey");
+    let pub_key: [u8; 32] = kp.public_key().as_ref().try_into().expect("32-byte pubkey");
     (kp, pub_key)
 }
 
@@ -219,10 +215,7 @@ impl RecordingListener {
     }
 
     fn stages(&self) -> Vec<String> {
-        self.stages
-            .lock()
-            .expect("stages mutex poisoned")
-            .clone()
+        self.stages.lock().expect("stages mutex poisoned").clone()
     }
 }
 
@@ -393,7 +386,9 @@ impl UpdaterWorld {
             .expect("valid updater config")
             .with_platform_key(&self.platform_key);
         if let Some(vk) = self.verifying_key {
-            cfg = cfg.with_verifying_key(vk);
+            cfg = cfg
+                .allow_legacy_unsigned_manifest(true)
+                .with_verifying_key(vk);
         }
         let installer = Arc::new(RecordingInstaller::new());
         let listener = Arc::new(RecordingListener::new());
@@ -434,7 +429,8 @@ impl UpdaterWorld {
                 self.last_install_err = engine.check_and_install().err();
                 return;
             }
-            "the installer runs once with the verified artifact and listener records full lifecycle" => {
+            "the installer runs once with the verified artifact and listener records full lifecycle" =>
+            {
                 let installer = self.last_installer.as_ref().expect("installer");
                 let listener = self.last_listener.as_ref().expect("listener");
                 assert_eq!(installer.call_count(), 1);
@@ -497,7 +493,8 @@ impl UpdaterWorld {
                 assert_eq!(rebuilt, b"HEADER--PATCHTAIL");
                 return;
             }
-            "a 512 KiB baseline artifact and a localized 2 KiB mutated target with valid blockmap and Ed25519 signature" => {
+            "a 512 KiB baseline artifact and a localized 2 KiB mutated target with valid blockmap and Ed25519 signature" =>
+            {
                 let v1 = deterministic_bytes(ARTIFACT_LEN, 0xD4A1_5EED_0000_0001);
                 let mut v2 = v1.clone();
                 for b in &mut v2[256 * 1024..258 * 1024] {
@@ -514,6 +511,7 @@ impl UpdaterWorld {
                     blockmap_url: Some(BLOCKMAP_URL.to_string()),
                     blockmap_sha256: Some(compute_sha256_hex(&bm_gzip)),
                     signature: Some(encode_base64_std(kp.sign(&v2).as_ref())),
+                    manifest_signature: None,
                 };
                 self.current_version = "1.0.0".to_string();
                 self.platform_key = PLATFORM.to_string();
@@ -582,7 +580,8 @@ impl UpdaterWorld {
                     .err();
                 return;
             }
-            "differential update succeeds reusing blocks with zero full downloads and installs exact target bytes" => {
+            "differential update succeeds reusing blocks with zero full downloads and installs exact target bytes" =>
+            {
                 let summary = self.last_summary.expect("install summary");
                 let transport = self.last_transport.as_ref().expect("transport");
                 let installer = self.last_installer.as_ref().expect("installer");
@@ -596,7 +595,8 @@ impl UpdaterWorld {
                 assert_eq!(installer.payloads()[0].1, self.target_v2);
                 return;
             }
-            "updater falls back to full download, verifies Ed25519, and installs exact target bytes" => {
+            "updater falls back to full download, verifies Ed25519, and installs exact target bytes" =>
+            {
                 let summary = self.last_summary.expect("install summary");
                 let transport = self.last_transport.as_ref().expect("transport");
                 let installer = self.last_installer.as_ref().expect("installer");
@@ -626,7 +626,9 @@ impl UpdaterWorld {
             }
             "I invoke check_for_update directly on the engine after shutdown" => {
                 let engine = self.engine.as_ref().expect("engine");
-                let _ = engine.check_for_update().expect("direct check after shutdown");
+                let _ = engine
+                    .check_for_update()
+                    .expect("direct check after shutdown");
                 return;
             }
             "AppHandle receives no further updater events" => {
@@ -703,7 +705,10 @@ impl UpdaterWorld {
             && let Some(url) = rest.strip_suffix("\" by default")
         {
             let cfg = UpdaterConfig::new("1.0.0", url).expect("syntactic parse");
-            assert!(matches!(cfg.validate(), Err(UpdaterError::InvalidEndpoint(_))));
+            assert!(matches!(
+                cfg.validate(),
+                Err(UpdaterError::InvalidEndpoint(_))
+            ));
             return;
         }
 
@@ -729,8 +734,8 @@ impl UpdaterWorld {
             return;
         }
 
-        if let Some(rest) =
-            text.strip_prefix("UpdaterConfig rejects out-of-range full_download_threshold values \"")
+        if let Some(rest) = text
+            .strip_prefix("UpdaterConfig rejects out-of-range full_download_threshold values \"")
             && let Some(vals) = rest.strip_suffix('"')
         {
             for raw in vals.split(',') {
@@ -738,7 +743,10 @@ impl UpdaterWorld {
                 let cfg = UpdaterConfig::new("1.0.0", ENDPOINT)
                     .unwrap()
                     .with_full_download_threshold(threshold);
-                assert!(matches!(cfg.validate(), Err(UpdaterError::InvalidConfig(_))));
+                assert!(matches!(
+                    cfg.validate(),
+                    Err(UpdaterError::InvalidConfig(_))
+                ));
             }
             return;
         }
@@ -773,6 +781,7 @@ impl UpdaterWorld {
                 blockmap_url: None,
                 blockmap_sha256: None,
                 signature: None,
+                manifest_signature: None,
             };
             let manifest = manifest_json(ver, &self.platform_key, release);
             let transport = Arc::new(MockTransport::simple(manifest, artifact));
@@ -885,6 +894,7 @@ impl UpdaterWorld {
                 blockmap_url: None,
                 blockmap_sha256: None,
                 signature: None,
+                manifest_signature: None,
             };
             self.expected_artifact = artifact.clone();
             self.delivered_artifact = artifact;
@@ -906,6 +916,7 @@ impl UpdaterWorld {
                 blockmap_url: None,
                 blockmap_sha256: None,
                 signature: None,
+                manifest_signature: None,
             };
             self.expected_artifact = genuine;
             self.delivered_artifact = tampered;
@@ -927,6 +938,7 @@ impl UpdaterWorld {
                 blockmap_url: None,
                 blockmap_sha256: None,
                 signature: Some(encode_base64_std(kp.sign(&artifact).as_ref())),
+                manifest_signature: None,
             };
             self.expected_artifact = artifact.clone();
             self.delivered_artifact = artifact;
@@ -947,6 +959,7 @@ impl UpdaterWorld {
                 blockmap_url: None,
                 blockmap_sha256: None,
                 signature: None,
+                manifest_signature: None,
             };
             let manifest = manifest_json(avail_ver, PLATFORM, release);
             let cfg = UpdaterConfig::new("1.0.0", ENDPOINT)
@@ -1008,5 +1021,8 @@ fn bdd_plugin_updater_scenarios() {
     );
     let feature = parse_feature_file(&path);
     let executed = run_feature::<UpdaterWorld>(&feature, |world, step| world.exec_step(step));
-    assert_eq!(executed, 7, "expected all 7 updater BDD scenarios to execute");
+    assert_eq!(
+        executed, 7,
+        "expected all 7 updater BDD scenarios to execute"
+    );
 }

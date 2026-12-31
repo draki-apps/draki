@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use draki_runtime::{AppHandle, PluginEvent};
@@ -151,10 +151,13 @@ struct EngineState {
     missing_key_policy: MissingKeyPolicy,
 }
 
+const MAX_CATALOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 struct EngineInner {
     state: RwLock<EngineState>,
     listeners: Mutex<Vec<Arc<dyn I18nEventListener>>>,
     app_handle: Mutex<Option<AppHandle>>,
+    allowed_roots: Mutex<Vec<PathBuf>>,
 }
 
 /// Thread-safe, cloneable dynamic internationalization engine supporting static startup catalogs,
@@ -232,6 +235,7 @@ impl I18nEngine {
                 state: RwLock::new(state),
                 listeners: Mutex::new(Vec::new()),
                 app_handle: Mutex::new(None),
+                allowed_roots: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -246,10 +250,7 @@ impl I18nEngine {
 
     /// Creates an [`I18nEngine`] using `fallback` as the default locale and selecting the first
     /// valid BCP-47 locale from `preferred` as the initial active locale.
-    pub fn from_preferred_locales(
-        preferred: &[String],
-        fallback: &str,
-    ) -> Result<Self, I18nError> {
+    pub fn from_preferred_locales(preferred: &[String], fallback: &str) -> Result<Self, I18nError> {
         let fallback_locale = Locale::parse(fallback)?;
         let current_locale = preferred
             .iter()
@@ -268,6 +269,7 @@ impl I18nEngine {
                 state: RwLock::new(state),
                 listeners: Mutex::new(Vec::new()),
                 app_handle: Mutex::new(None),
+                allowed_roots: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -437,10 +439,21 @@ impl I18nEngine {
         Ok(key_count)
     }
 
+    /// Restricts [`Self::load_catalog_file`] (and the `load_file` plugin event) to files whose
+    /// canonical path is inside one of `roots`. An empty list rejects every load.
+    pub fn set_allowed_roots(&self, roots: Vec<PathBuf>) {
+        *self
+            .inner
+            .allowed_roots
+            .lock()
+            .expect("i18n allowed roots poisoned") = roots;
+    }
+
     /// Dynamically loads a JSON catalog file from disk into `locale`.
     ///
     /// On `wasm32`, returns a clean [`I18nError::Io`] (`ErrorKind::Unsupported`) error instead
-    /// of attempting filesystem I/O.
+    /// of attempting filesystem I/O. On native targets the path must sit inside a configured
+    /// allowed root, must not be a symlink, and must be at most 4 MiB.
     pub fn load_catalog_file(
         &self,
         locale: &str,
@@ -463,8 +476,15 @@ impl I18nEngine {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let raw = std::fs::read_to_string(path_ref).map_err(|source| I18nError::Io {
-                path: path_ref.to_path_buf(),
+            let roots = self
+                .inner
+                .allowed_roots
+                .lock()
+                .expect("i18n allowed roots poisoned")
+                .clone();
+            let safe_path = validate_catalog_file(path_ref, &roots)?;
+            let raw = std::fs::read_to_string(&safe_path).map_err(|source| I18nError::Io {
+                path: safe_path.clone(),
                 source,
             })?;
             self.load_catalog_json(parsed.as_str(), &raw)
@@ -809,4 +829,76 @@ fn json_type_name(val: &Value) -> &'static str {
         Value::Array(_) => "array",
         Value::Object(_) => "object",
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_catalog_file(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18nError> {
+    if roots.is_empty() {
+        return Err(I18nError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "load_file is disabled until allowed roots are configured",
+            ),
+        });
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(I18nError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "catalog path must not be a symlink",
+            ),
+        });
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).map_err(|source| I18nError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let allowed = roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|canon_root| canon_parent.starts_with(&canon_root))
+    });
+    if !allowed {
+        return Err(I18nError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "catalog path is outside the allowed roots",
+            ),
+        });
+    }
+    let file_name = path.file_name().ok_or_else(|| I18nError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "catalog path has no file name",
+        ),
+    })?;
+    let full = canon_parent.join(file_name);
+    if !full.exists() {
+        return Err(I18nError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "catalog file not found"),
+        });
+    }
+    if let Ok(meta) = std::fs::metadata(&full)
+        && meta.len() > MAX_CATALOG_FILE_BYTES
+    {
+        return Err(I18nError::Io {
+            path: full,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "catalog file exceeds 4 MiB",
+            ),
+        });
+    }
+    Ok(full)
 }

@@ -22,12 +22,13 @@ pub use chart_debug::{
 pub use clock::AnimClock;
 pub use lifecycle::{
     AppHandle, AppLifecycle, CommandReceiver, CommandRecvError, CommandRecvTimeoutError,
-    CommandTryRecvError, DEFAULT_COMMAND_CAPACITY, HostWindowConfig,
+    CommandTryRecvError, DEFAULT_COMMAND_CAPACITY, HostWindowConfig, ListenerGuard, ListenerId,
 };
 pub use plugin::{
     AppCommand, BootContext, DrakiPlugin, DummySystemEventListener, PRIMARY_WINDOW_LABEL,
     PluginBundleMetadata, PluginError, PluginEvent, PluginMetadata, SystemEvent,
     SystemEventListener, WindowCommand, WindowHandleRef, WindowOpenOptions,
+    with_menu_event_handler_lock,
 };
 pub use router::{
     DEFAULT_MAX_REDIRECT_HOPS, DrakiRoute, GuardDecision, Location, NavigationResult, RouteEvent,

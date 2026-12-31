@@ -218,8 +218,14 @@ impl WindowOpenOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowCommand {
     SetTitle(String),
-    SetSize { width: f32, height: f32 },
-    SetPosition { x: f32, y: f32 },
+    SetSize {
+        width: f32,
+        height: f32,
+    },
+    SetPosition {
+        x: f32,
+        y: f32,
+    },
     SetMinimized(bool),
     SetMaximized(bool),
     SetVisible(bool),
@@ -227,7 +233,9 @@ pub enum WindowCommand {
     SetDecorations(bool),
     Focus,
     Close,
-    RequestScreenshot { request_id: u64 },
+    RequestScreenshot {
+        request_id: u64,
+    },
     Open(WindowOpenOptions),
     Target {
         label: String,
@@ -298,7 +306,17 @@ pub struct WindowHandleRef<'a> {
 }
 
 impl<'a> WindowHandleRef<'a> {
-    pub fn new(
+    /// Constructs a window handle view that may borrow native window and display handles.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that any [`RawWindowHandle`] or [`RawDisplayHandle`] stored
+    /// in this value remains valid for the entire lifetime `'a`. These handles are `Copy` and
+    /// do not own their native window or display. Destroying, closing, or otherwise
+    /// invalidating the backing objects before `'a` ends is undefined behavior. Pass `None`
+    /// for both handles when no native objects are borrowed; [`Self::headless`] is the safe
+    /// constructor for that case.
+    pub unsafe fn new(
         window_id: &'a str,
         window: Option<RawWindowHandle>,
         display: Option<RawDisplayHandle>,
@@ -310,8 +328,12 @@ impl<'a> WindowHandleRef<'a> {
         }
     }
 
+    /// Headless handle with no native window or display pointer.
+    ///
+    /// This is safe because no `RawWindowHandle` or `RawDisplayHandle` is stored.
     pub fn headless(window_id: &'a str) -> Self {
-        Self::new(window_id, None, None)
+        // SAFETY: both handles are `None`, so this value does not borrow any native object.
+        unsafe { Self::new(window_id, None, None) }
     }
 
     pub fn window_id(&self) -> &'a str {
@@ -473,4 +495,17 @@ pub trait DrakiPlugin: Send + 'static {
 
     /// Invoked during graceful shutdown in reverse registration order.
     fn on_shutdown(&mut self, _ctx: &BootContext) {}
+}
+
+/// Serializes installation of `muda::MenuEvent::set_event_handler`.
+///
+/// `muda` stores a single process-wide handler (`Option<MenuEventHandler>`). Desktop plugins
+/// such as menu and tray must hold this lock across the entire swap, capture the previous
+/// handler, and chain events they do not handle. Without the lock, two plugins can each observe
+/// `None` and the later `set_event_handler` drops the earlier plugin's events.
+pub fn with_menu_event_handler_lock<R>(install: impl FnOnce() -> R) -> R {
+    use std::sync::Mutex;
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    install()
 }

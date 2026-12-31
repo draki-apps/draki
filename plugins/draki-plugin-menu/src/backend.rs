@@ -620,7 +620,10 @@ impl WebMenuBackend {
 
     /// Matches `accelerator` against registered menu shortcuts and triggers the corresponding
     /// item if it is effectively enabled, returning `Ok(Some(item_id))` when triggered.
-    pub fn handle_accelerator(&self, accelerator: Accelerator) -> Result<Option<String>, MenuError> {
+    pub fn handle_accelerator(
+        &self,
+        accelerator: Accelerator,
+    ) -> Result<Option<String>, MenuError> {
         let Some(item_id) = self.match_accelerator(accelerator) else {
             return Ok(None);
         };

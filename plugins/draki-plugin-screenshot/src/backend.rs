@@ -1,12 +1,12 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform};
 #[cfg(not(target_arch = "wasm32"))]
 use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES};
-use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform};
 
-use crate::image_ops::{CapturedImage, MonitorInfo, WindowCaptureInfo};
 use crate::ScreenshotError;
+use crate::image_ops::{CapturedImage, MonitorInfo, WindowCaptureInfo};
 
 /// Platform capture abstraction enabling deterministic unit testing without OS GUI popups.
 pub trait CaptureBackend: Send + Sync {
@@ -153,11 +153,14 @@ impl WebCanvasCaptureBackend {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn resolve_dom_canvas(canvas_id: Option<&str>) -> Result<web_sys::HtmlCanvasElement, ScreenshotError> {
+fn resolve_dom_canvas(
+    canvas_id: Option<&str>,
+) -> Result<web_sys::HtmlCanvasElement, ScreenshotError> {
     use wasm_bindgen::JsCast;
 
-    let window = web_sys::window()
-        .ok_or_else(|| ScreenshotError::CaptureFailed("browser window is unavailable".to_string()))?;
+    let window = web_sys::window().ok_or_else(|| {
+        ScreenshotError::CaptureFailed("browser window is unavailable".to_string())
+    })?;
     let document = window.document().ok_or_else(|| {
         ScreenshotError::CaptureFailed("browser document is unavailable".to_string())
     })?;
@@ -167,14 +170,20 @@ fn resolve_dom_canvas(canvas_id: Option<&str>) -> Result<web_sys::HtmlCanvasElem
         })?,
         None => document
             .query_selector("canvas")
-            .map_err(|err| ScreenshotError::CaptureFailed(format!("querySelector failed: {err:?}")))?
+            .map_err(|err| {
+                ScreenshotError::CaptureFailed(format!("querySelector failed: {err:?}"))
+            })?
             .ok_or_else(|| {
                 ScreenshotError::CaptureFailed("no <canvas> element found in document".to_string())
             })?,
     };
-    element.dyn_into::<web_sys::HtmlCanvasElement>().map_err(|_| {
-        ScreenshotError::CaptureFailed("resolved DOM element is not an HtmlCanvasElement".to_string())
-    })
+    element
+        .dyn_into::<web_sys::HtmlCanvasElement>()
+        .map_err(|_| {
+            ScreenshotError::CaptureFailed(
+                "resolved DOM element is not an HtmlCanvasElement".to_string(),
+            )
+        })
 }
 
 #[cfg(target_arch = "wasm32")]

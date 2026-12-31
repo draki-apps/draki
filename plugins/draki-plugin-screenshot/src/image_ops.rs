@@ -84,9 +84,10 @@ impl CapturedImage {
     /// Encodes this image as RGB JPEG bytes with the given quality (`1..=100`).
     pub fn to_jpeg_bytes(&self, quality: u8) -> Result<Vec<u8>, ScreenshotError> {
         self.validate()?;
-        let rgba_img = RgbaImage::from_raw(self.width, self.height, self.rgba.clone()).ok_or_else(
-            || ScreenshotError::EncodeFailed("failed to construct RGBA image buffer".to_string()),
-        )?;
+        let rgba_img =
+            RgbaImage::from_raw(self.width, self.height, self.rgba.clone()).ok_or_else(|| {
+                ScreenshotError::EncodeFailed("failed to construct RGBA image buffer".to_string())
+            })?;
         let rgb_img = DynamicImage::ImageRgba8(rgba_img).to_rgb8();
         let mut out = Cursor::new(Vec::new());
         let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
@@ -119,13 +120,7 @@ impl CapturedImage {
     }
 
     /// Extracts a rectangular sub-region `(x, y, width, height)` with strict bounds validation.
-    pub fn crop(
-        &self,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, ScreenshotError> {
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Self, ScreenshotError> {
         self.validate()?;
         let right = x.checked_add(width);
         let bottom = y.checked_add(height);

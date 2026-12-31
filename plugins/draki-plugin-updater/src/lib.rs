@@ -16,8 +16,9 @@ use url::Url;
 
 pub use differential::{InstallSummary, plan_download_ranges, reconstruct_artifact};
 pub use manifest::{
-    AvailableUpdate, PlatformRelease, UpdateCheckResult, UpdateManifest, UpdateProgress,
-    compute_sha256_hex, verify_ed25519_signature, verify_sha256_hex,
+    AvailableUpdate, PlatformRelease, UpdateCheckResult, UpdateManifest, UpdatePlatformEntry,
+    UpdateProgress, canonical_manifest_signing_payload, compute_sha256_hex,
+    verify_ed25519_signature, verify_manifest_signature, verify_sha256_hex,
 };
 pub use updater_plus::{
     BlockMap, BlockMapArtifact, BlockMapFile, ByteRange, ChunkerConfig, DownloadPlan,
@@ -32,6 +33,9 @@ pub const DEFAULT_MAX_RANGE_GAP: u64 = 64 * 1024;
 
 /// Default delta-to-total ratio at or above which differential updates fall back to full download.
 pub const DEFAULT_FULL_DOWNLOAD_THRESHOLD: f64 = 0.85;
+
+/// Default maximum accepted artifact or blockmap `total_size` (512 MiB).
+pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Typed errors produced during update discovery, verification, download, and installation.
 #[derive(Debug, Error)]
@@ -143,8 +147,10 @@ pub struct UpdaterConfig {
     allow_downgrade: bool,
     allow_insecure_http: bool,
     verifying_key: Option<[u8; 32]>,
+    allow_legacy_unsigned_manifest: bool,
     max_range_gap: u64,
     full_download_threshold: f64,
+    max_artifact_bytes: u64,
 }
 
 impl UpdaterConfig {
@@ -168,8 +174,10 @@ impl UpdaterConfig {
             allow_downgrade: false,
             allow_insecure_http: false,
             verifying_key: None,
+            allow_legacy_unsigned_manifest: false,
             max_range_gap: DEFAULT_MAX_RANGE_GAP,
             full_download_threshold: DEFAULT_FULL_DOWNLOAD_THRESHOLD,
+            max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
         })
     }
 
@@ -195,6 +203,21 @@ impl UpdaterConfig {
     /// Configures a 32-byte Ed25519 verifying key used to verify downloaded artifacts before install.
     pub fn with_verifying_key(mut self, verifying_key: [u8; 32]) -> Self {
         self.verifying_key = Some(verifying_key);
+        self
+    }
+
+    /// Opts into accepting manifests that omit `manifest_signature` (default `false`).
+    ///
+    /// When a signature is present it is still verified. Artifact signatures stay required
+    /// whenever a verifying key is configured.
+    pub fn allow_legacy_unsigned_manifest(mut self, allow: bool) -> Self {
+        self.allow_legacy_unsigned_manifest = allow;
+        self
+    }
+
+    /// Caps declared artifact and blockmap sizes. Values above this are rejected before allocation.
+    pub fn with_max_artifact_bytes(mut self, max_artifact_bytes: u64) -> Self {
+        self.max_artifact_bytes = max_artifact_bytes;
         self
     }
 
@@ -395,6 +418,22 @@ impl UpdaterEngine {
             return Err(self.report_error(err));
         }
 
+        if release.size > self.config.max_artifact_bytes {
+            return Err(self.report_error(UpdaterError::InvalidManifest(format!(
+                "release size {} exceeds max artifact bytes {}",
+                release.size, self.config.max_artifact_bytes
+            ))));
+        }
+
+        if let Err(err) = self.verify_manifest_binding(
+            &parsed.version.to_string(),
+            parsed.pub_date.as_deref(),
+            &self.config.platform_key,
+            &release,
+        ) {
+            return Err(self.report_error(err));
+        }
+
         let available = AvailableUpdate {
             current_version: self.config.current_version.clone(),
             target_version: parsed.version,
@@ -480,6 +519,36 @@ impl UpdaterEngine {
         Ok(artifact.summary)
     }
 
+    fn verify_manifest_binding(
+        &self,
+        version: &str,
+        pub_date: Option<&str>,
+        platform_key: &str,
+        release: &PlatformRelease,
+    ) -> Result<(), UpdaterError> {
+        let Some(key) = self.config.verifying_key else {
+            return Ok(());
+        };
+        match release.manifest_signature.as_deref() {
+            Some(signature) => manifest::verify_manifest_signature(
+                version,
+                platform_key,
+                &release.url,
+                &release.sha256,
+                release.size,
+                release.blockmap_url.as_deref(),
+                release.blockmap_sha256.as_deref(),
+                pub_date,
+                signature,
+                &key,
+            ),
+            None if self.config.allow_legacy_unsigned_manifest => Ok(()),
+            None => Err(UpdaterError::InvalidSignature(
+                "release is missing required manifest signature".to_string(),
+            )),
+        }
+    }
+
     fn prepare_install(&self, update: &AvailableUpdate) -> Result<PreparedInstall, UpdaterError> {
         self.config.validate_differential_threshold()?;
 
@@ -511,6 +580,20 @@ impl UpdaterEngine {
             manifest::validate_sha256_hex_format(bm_sha)?;
         }
 
+        if update.release.size > self.config.max_artifact_bytes {
+            return Err(UpdaterError::InvalidManifest(format!(
+                "release size {} exceeds max artifact bytes {}",
+                update.release.size, self.config.max_artifact_bytes
+            )));
+        }
+
+        self.verify_manifest_binding(
+            &update.target_version.to_string(),
+            update.pub_date.as_deref(),
+            &update.platform_key,
+            &update.release,
+        )?;
+
         let expected_sig = if self.config.verifying_key.is_some() {
             let sig_raw = update.release.signature.as_deref().ok_or_else(|| {
                 UpdaterError::InvalidSignature(
@@ -537,6 +620,13 @@ impl UpdaterEngine {
         baseline: &[u8],
     ) -> Result<VerifiedArtifact, UpdaterError> {
         let blockmap_bytes = self.transport.download_blockmap(blockmap_url)?;
+        if blockmap_bytes.len() as u64 > self.config.max_artifact_bytes {
+            return Err(UpdaterError::InvalidManifest(format!(
+                "blockmap size {} exceeds max artifact bytes {}",
+                blockmap_bytes.len(),
+                self.config.max_artifact_bytes
+            )));
+        }
         if let Some(expected_bm_sha) = update.release.blockmap_sha256.as_deref() {
             verify_sha256_hex(&blockmap_bytes, expected_bm_sha)?;
         }
@@ -577,7 +667,12 @@ impl UpdaterEngine {
                 .download_ranges(&prepared.download_url, &ranges)?
         };
 
-        let bytes = reconstruct_artifact(baseline, &plan, &downloaded_ranges)?;
+        let bytes = differential::reconstruct_artifact_limited(
+            baseline,
+            &plan,
+            &downloaded_ranges,
+            self.config.max_artifact_bytes,
+        )?;
         let verified_sha = self.verify_artifact(update, &bytes, prepared.expected_sig.as_ref())?;
 
         Ok(VerifiedArtifact {
@@ -860,10 +955,7 @@ mod tests {
         }
 
         pub(super) fn stages(&self) -> Vec<String> {
-            self.stages
-                .lock()
-                .expect("stages mutex poisoned")
-                .clone()
+            self.stages.lock().expect("stages mutex poisoned").clone()
         }
     }
 
@@ -937,6 +1029,7 @@ mod tests {
                 blockmap_url: Some("https://releases.draki.dev/app-v2.blockmap".to_string()),
                 blockmap_sha256: None,
                 signature: None,
+                manifest_signature: None,
             },
         );
         let manifest = UpdateManifest {
@@ -971,8 +1064,11 @@ mod tests {
         assert_eq!(compute_sha256_hex(b"abc"), NIST_SHA256_ABC);
 
         assert_eq!(
-            verify_sha256_hex(b"abc", &format!("  {}  ", NIST_SHA256_ABC.to_ascii_uppercase()))
-                .expect("uppercase padded valid SHA-256 must verify and normalize"),
+            verify_sha256_hex(
+                b"abc",
+                &format!("  {}  ", NIST_SHA256_ABC.to_ascii_uppercase())
+            )
+            .expect("uppercase padded valid SHA-256 must verify and normalize"),
             NIST_SHA256_ABC
         );
 
@@ -1127,7 +1223,11 @@ mod tests {
             .with_platform_key("x86_64-unknown-linux-gnu");
         let engine = UpdaterEngine::new(
             config,
-            Arc::new(MockTransport::ok(manifest_json.clone(), tampered, Vec::new())),
+            Arc::new(MockTransport::ok(
+                manifest_json.clone(),
+                tampered,
+                Vec::new(),
+            )),
             Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
             Arc::clone(&listener) as Arc<dyn UpdateListener>,
         );
@@ -1437,7 +1537,8 @@ mod tests {
     }
 
     #[test]
-    fn plugin_lifecycle_handles_check_events_ignores_others_detaches_on_shutdown_and_rejects_wasm() {
+    fn plugin_lifecycle_handles_check_events_ignores_others_detaches_on_shutdown_and_rejects_wasm()
+    {
         let engine = Arc::new(UpdaterEngine::new(
             UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
                 .unwrap()
@@ -1486,9 +1587,7 @@ mod tests {
 
         // Unrelated plugin and non-"check" updater events must be ignored.
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
-            "other",
-            "check",
-            "{}",
+            "other", "check", "{}",
         )));
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
@@ -1666,6 +1765,17 @@ mod tests {
         let sig_b64 = encode_base64_std(signature.as_ref());
         let sig_hex = manifest::encode_hex_lower(signature.as_ref());
 
+        let manifest_bytes = canonical_manifest_signing_payload(
+            "2.0.0",
+            "aarch64-apple-darwin",
+            "https://releases.draki.dev/app-v2.tar.gz",
+            &sha256,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+        );
+        let manifest_sig = encode_base64_std(key_pair.sign(&manifest_bytes).as_ref());
         let make_update = |sig: Option<String>| AvailableUpdate {
             current_version: Version::new(1, 0, 0),
             target_version: Version::new(2, 0, 0),
@@ -1679,6 +1789,7 @@ mod tests {
                 blockmap_url: None,
                 blockmap_sha256: None,
                 signature: sig,
+                manifest_signature: Some(manifest_sig.clone()),
             },
         };
 
@@ -1694,7 +1805,11 @@ mod tests {
                     .unwrap()
                     .with_platform_key("aarch64-apple-darwin")
                     .with_verifying_key(pub_key),
-                Arc::new(MockTransport::ok(String::new(), payload.clone(), Vec::new())),
+                Arc::new(MockTransport::ok(
+                    String::new(),
+                    payload.clone(),
+                    Vec::new(),
+                )),
                 Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
                 Arc::new(DummyUpdateListener),
             );
@@ -1702,7 +1817,10 @@ mod tests {
                 .download_and_install(&make_update(Some(encoded_sig)))
                 .expect("valid Ed25519 signature must succeed");
             assert_eq!(installer.call_count(), 1);
-            assert_eq!(installer.payloads(), vec![(Version::new(2, 0, 0), payload.clone())]);
+            assert_eq!(
+                installer.payloads(),
+                vec![(Version::new(2, 0, 0), payload.clone())]
+            );
         }
 
         // 2. Missing signature fails closed with InvalidSignature without invoking installer.
@@ -1736,7 +1854,11 @@ mod tests {
         flipped_sig[0] ^= 0x01;
         let forged_flipped = manifest::encode_hex_lower(&flipped_sig);
 
-        for forged in [forged_other_key, forged_flipped, "not-valid-sig".to_string()] {
+        for forged in [
+            forged_other_key,
+            forged_flipped,
+            "not-valid-sig".to_string(),
+        ] {
             let forged_installer = Arc::new(RecordingInstaller::new());
             let forged_listener = Arc::new(RecordingUpdateListener::new());
             let forged_engine = UpdaterEngine::new(
@@ -1744,7 +1866,11 @@ mod tests {
                     .unwrap()
                     .with_platform_key("aarch64-apple-darwin")
                     .with_verifying_key(pub_key),
-                Arc::new(MockTransport::ok(String::new(), payload.clone(), Vec::new())),
+                Arc::new(MockTransport::ok(
+                    String::new(),
+                    payload.clone(),
+                    Vec::new(),
+                )),
                 Arc::clone(&forged_installer) as Arc<dyn UpdateInstaller>,
                 Arc::clone(&forged_listener) as Arc<dyn UpdateListener>,
             );
@@ -1764,11 +1890,35 @@ mod tests {
                 "failed signature must never emit verified stage"
             );
         }
+
+        let mut tampered = make_update(Some(sig_b64.clone()));
+        tampered.release.size += 1;
+        let tamper_engine = UpdaterEngine::new(
+            UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+                .unwrap()
+                .with_platform_key("aarch64-apple-darwin")
+                .with_verifying_key(pub_key),
+            Arc::new(MockTransport::ok(
+                String::new(),
+                payload.clone(),
+                Vec::new(),
+            )),
+            Arc::new(RecordingInstaller::new()) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+        assert!(matches!(
+            tamper_engine.download_and_install(&tampered),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
     }
 
     #[test]
     fn direct_download_and_install_rejects_downgrade_and_bad_sha256_before_downloading() {
-        let transport = Arc::new(MockTransport::ok(String::new(), b"abc".to_vec(), Vec::new()));
+        let transport = Arc::new(MockTransport::ok(
+            String::new(),
+            b"abc".to_vec(),
+            Vec::new(),
+        ));
         let installer = Arc::new(RecordingInstaller::new());
         let engine = UpdaterEngine::new(
             UpdaterConfig::new("2.0.0", "https://releases.draki.dev/latest.json")
@@ -1792,6 +1942,7 @@ mod tests {
                 blockmap_url: None,
                 blockmap_sha256: None,
                 signature: None,
+                manifest_signature: None,
             },
         };
         assert!(matches!(
@@ -1819,6 +1970,7 @@ mod tests {
                 blockmap_url: None,
                 blockmap_sha256: None,
                 signature: None,
+                manifest_signature: None,
             },
         };
         assert!(matches!(
@@ -1834,9 +1986,7 @@ mod tests {
     }
 
     fn encode_base64_url(bytes: &[u8]) -> String {
-        encode_base64_std(bytes)
-            .replace('+', "-")
-            .replace('/', "_")
+        encode_base64_std(bytes).replace('+', "-").replace('/', "_")
     }
 
     #[test]
@@ -1879,7 +2029,9 @@ mod tests {
         }
 
         // Invalid padding lengths and misplaced padding must be rejected.
-        for bad_pad in ["", "=", "==", "Zg=", "Zm8==", "AAAA==", "AAA==", "A===", "A=AA", "===="] {
+        for bad_pad in [
+            "", "=", "==", "Zg=", "Zm8==", "AAAA==", "AAA==", "A===", "A=AA", "====",
+        ] {
             assert!(
                 matches!(
                     manifest::decode_base64(bad_pad),
@@ -2165,7 +2317,10 @@ mod tests {
                 "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_2.0.0_aarch64.dmg.blockmap"
             )
         );
-        assert_eq!(abs_release.blockmap_sha256.as_deref(), Some(abs_bm_sha.as_str()));
+        assert_eq!(
+            abs_release.blockmap_sha256.as_deref(),
+            Some(abs_bm_sha.as_str())
+        );
 
         let abs_transport = Arc::new(UrlCapturingTransport {
             manifest_json: abs_manifest_raw,
@@ -2174,9 +2329,12 @@ mod tests {
         });
         let abs_installer = Arc::new(RecordingInstaller::new());
         let abs_engine = UpdaterEngine::new(
-            UpdaterConfig::new("1.4.2", "https://updates.draki.dev/aarch64-apple-darwin/latest.json")
-                .unwrap()
-                .with_platform_key("aarch64-apple-darwin"),
+            UpdaterConfig::new(
+                "1.4.2",
+                "https://updates.draki.dev/aarch64-apple-darwin/latest.json",
+            )
+            .unwrap()
+            .with_platform_key("aarch64-apple-darwin"),
             Arc::clone(&abs_transport) as Arc<dyn UpdateTransport>,
             Arc::clone(&abs_installer) as Arc<dyn UpdateInstaller>,
             Arc::new(DummyUpdateListener),
@@ -2187,7 +2345,9 @@ mod tests {
         ));
         assert_eq!(
             *abs_transport.downloaded_urls.lock().unwrap(),
-            vec!["https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_2.0.0_aarch64.dmg"]
+            vec![
+                "https://updates.draki.dev/aarch64-apple-darwin/dmg/Draki%20Sample_2.0.0_aarch64.dmg"
+            ]
         );
         assert_eq!(
             abs_installer.payloads(),
@@ -2222,7 +2382,10 @@ mod tests {
             rel_release.blockmap_url.as_deref(),
             Some("dmg/Draki%20Sample_2.0.0_aarch64.dmg.blockmap")
         );
-        assert_eq!(rel_release.blockmap_sha256.as_deref(), Some(rel_bm_sha.as_str()));
+        assert_eq!(
+            rel_release.blockmap_sha256.as_deref(),
+            Some(rel_bm_sha.as_str())
+        );
 
         let rel_transport = Arc::new(UrlCapturingTransport {
             manifest_json: rel_manifest_raw,

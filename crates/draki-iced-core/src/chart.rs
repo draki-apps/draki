@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 pub use draki_chart::{
-    AxisScale, AxisSide, AxisSpec, ChartClickEvent, ChartColor, ChartKind, ChartScene,
-    ChartSeries, ChartSpec, ChartState, CurveMode, DrawCommand, LegendPosition, NumericScale,
-    PathCmd, Point, Rect, RefAxis, ReferenceBand, ReferenceLine, SeriesKind, Size, StackingMode,
-    StrokeStyle, TextAlignH, TextAlignV, ValueFormat, ValueNotation, apply_chart_override,
+    AxisScale, AxisSide, AxisSpec, ChartClickEvent, ChartColor, ChartKind, ChartScene, ChartSeries,
+    ChartSpec, ChartState, CurveMode, DrawCommand, LegendPosition, NumericScale, PathCmd, Point,
+    Rect, RefAxis, ReferenceBand, ReferenceLine, SeriesKind, Size, StackingMode, StrokeStyle,
+    TextAlignH, TextAlignV, ValueFormat, ValueNotation, apply_chart_override,
     build_live_chart_snapshot, default_dark_palette, default_light_palette, effective_chart_spec,
     effective_chart_spec_cow, render_chart_scene, scene_to_svg,
 };
@@ -66,6 +66,15 @@ const THEME_LIGHT: u8 = 1;
 const THEME_DARK: u8 = 2;
 
 /// Persistent Iced canvas state wrapping the engine-agnostic [`ChartState`].
+#[derive(Debug, Debug, Clone)]
+struct ChartHitCache {
+    region_key: u64,
+    cursor: Option<(u32, u32)>,
+    legend_hits: Vec<LegendHitItem>,
+    reset_zoom_rect: Option<Rect>,
+    hovered_click: Option<ChartClickEvent>,
+}
+
 #[derive(Debug)]
 pub struct DrakiChartState {
     pub inner: ChartState,
@@ -73,6 +82,7 @@ pub struct DrakiChartState {
     last_click_at: Option<iced::time::Instant>,
     theme_mode: AtomicU8,
     last_reported_snapshot: Mutex<Option<draki_runtime::chart_debug::LiveChartSnapshot>>,
+    hit_cache: Mutex<Option<ChartHitCache>>,
 }
 
 impl Default for DrakiChartState {
@@ -83,6 +93,7 @@ impl Default for DrakiChartState {
             last_click_at: None,
             theme_mode: AtomicU8::new(THEME_UNOBSERVED),
             last_reported_snapshot: Mutex::new(None),
+            hit_cache: Mutex::new(None),
         }
     }
 }
@@ -179,10 +190,7 @@ fn to_iced_path(cmds: &[PathCmd]) -> iced::widget::canvas::Path {
 }
 
 fn rounded_rect_path(rect: Rect, radius: f32) -> iced::widget::canvas::Path {
-    let r = radius
-        .min(rect.width * 0.5)
-        .min(rect.height * 0.5)
-        .max(0.0);
+    let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
     if r <= 0.1 {
         return iced::widget::canvas::Path::rectangle(
             iced::Point::new(rect.x, rect.y),
@@ -223,7 +231,10 @@ fn rounded_rect_path(rect: Rect, radius: f32) -> iced::widget::canvas::Path {
     })
 }
 
-fn to_iced_stroke<'a>(style: &StrokeStyle, dash_buf: &'a [f32; 2]) -> iced::widget::canvas::Stroke<'a> {
+fn to_iced_stroke<'a>(
+    style: &StrokeStyle,
+    dash_buf: &'a [f32; 2],
+) -> iced::widget::canvas::Stroke<'a> {
     let mut s = iced::widget::canvas::Stroke::default()
         .with_color(to_iced_color(style.color))
         .with_width(style.width)
@@ -273,10 +284,16 @@ fn paint_commands(
             DrawCommand::PopClip => {
                 return;
             }
-            DrawCommand::FillPath { commands: pcmds, color } => {
+            DrawCommand::FillPath {
+                commands: pcmds,
+                color,
+            } => {
                 frame.fill(&to_iced_path(pcmds), to_iced_color(*color));
             }
-            DrawCommand::StrokePath { commands: pcmds, stroke } => {
+            DrawCommand::StrokePath {
+                commands: pcmds,
+                stroke,
+            } => {
                 let dash = stroke.dash.unwrap_or([0.0, 0.0]);
                 frame.stroke(&to_iced_path(pcmds), to_iced_stroke(stroke, &dash));
             }
@@ -378,9 +395,7 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
             iced::widget::canvas::Event::Mouse(
                 iced::mouse::Event::CursorMoved { .. } | iced::mouse::Event::CursorLeft,
             ) => {
-                let rel = cursor
-                    .position_in(bounds)
-                    .map(|p| Point::new(p.x, p.y));
+                let rel = cursor.position_in(bounds).map(|p| Point::new(p.x, p.y));
                 if state.inner.on_pointer_move(rel, size, &effective) {
                     return Some(iced::widget::canvas::Action::request_redraw());
                 }
@@ -399,12 +414,8 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
                 state.last_click_at = Some(now);
                 state.inner.cursor = Some(pt);
 
-                let hit_scene = render_chart_scene(
-                    &effective,
-                    &state.inner,
-                    size,
-                    state.is_dark_or_default(),
-                );
+                let hit_scene =
+                    render_chart_scene(&effective, &state.inner, size, state.is_dark_or_default());
                 let outcome = state
                     .inner
                     .on_pointer_down(pt, &hit_scene, &effective, click_count);
@@ -480,30 +491,89 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
         if state.inner.is_panning {
             return iced::mouse::Interaction::Grabbing;
         }
-        if let Some(rel) = cursor.position_in(bounds) {
-            let effective = effective_chart_spec_cow(&self.spec, self.debug_id.as_deref());
-            if effective.show_legend && effective.interactive_legend {
-                let pt = Point::new(rel.x, rel.y);
-                let size = Size::new(bounds.width, bounds.height);
-                let scene = render_chart_scene(
-                    &effective,
-                    &state.inner,
-                    size,
-                    state.is_dark_or_default(),
-                );
-                if scene.legend_hits.iter().any(|h| h.rect.contains(pt))
-                    || scene.reset_zoom_rect.is_some_and(|r| r.contains(pt))
-                    || (self.on_point_click.is_some() && scene.hovered_click.is_some())
-                {
-                    return iced::mouse::Interaction::Pointer;
-                }
+        let Some(rel) = cursor.position_in(bounds) else {
+            return iced::mouse::Interaction::default();
+        };
+        let effective = effective_chart_spec_cow(&self.spec, self.debug_id.as_deref());
+        let pt = Point::new(rel.x, rel.y);
+        let size = Size::new(bounds.width, bounds.height);
+        let is_dark = state.is_dark_or_default();
+        let cursor_bits = Some((pt.x.to_bits(), pt.y.to_bits()));
+        let region_key = chart_hit_region_key(&state.inner, size, &effective, is_dark);
+        let hits = {
+            let mut cache = state
+                .hit_cache
+                .lock()
+                .expect("iced chart hit cache poisoned");
+            let reusable = cache
+                .as_ref()
+                .is_some_and(|hit| hit.region_key == region_key);
+            if reusable && cache.as_ref().is_some_and(|hit| hit.cursor == cursor_bits) {
+                cache.clone()
+            } else if reusable && self.on_point_click.is_none() {
+                cache.clone()
+            } else {
+                let mut hover = state.inner.clone();
+                hover.cursor = Some(pt);
+                let scene = render_chart_scene(&effective, &hover, size, is_dark);
+                let fresh = ChartHitCache {
+                    region_key,
+                    cursor: cursor_bits,
+                    legend_hits: scene.legend_hits,
+                    reset_zoom_rect: scene.reset_zoom_rect,
+                    hovered_click: scene.hovered_click,
+                };
+                *cache = Some(fresh.clone());
+                Some(fresh)
             }
-            if effective.zoomable && state.inner.is_zoomed() {
-                return iced::mouse::Interaction::Grab;
+        };
+        if let Some(hit) = hits {
+            let over_legend = effective.show_legend
+                && effective.interactive_legend
+                && hit.legend_hits.iter().any(|h| h.rect.contains(pt));
+            let over_reset = hit.reset_zoom_rect.is_some_and(|r| r.contains(pt));
+            let over_point = self.on_point_click.is_some() && hit.hovered_click.is_some();
+            if over_legend || over_reset || over_point {
+                return iced::mouse::Interaction::Pointer;
             }
+        }
+        if effective.zoomable && state.inner.is_zoomed() {
+            return iced::mouse::Interaction::Grab;
         }
         iced::mouse::Interaction::default()
     }
+}
+
+fn mix_hash(hash: &mut u64, value: u64) {
+    *hash = hash.wrapping_mul(0x100000001b3).wrapping_add(value);
+}
+
+fn chart_hit_region_key(state: &ChartState, size: Size, spec: &ChartSpec, is_dark: bool) -> u64 {
+    let mut hash = 0xcbf29ce484222325;
+    mix_hash(&mut hash, size.width.to_bits() as u64);
+    mix_hash(&mut hash, size.height.to_bits() as u64);
+    mix_hash(&mut hash, u64::from(is_dark));
+    mix_hash(&mut hash, state.elapsed.to_bits() as u64);
+    mix_hash(&mut hash, state.zoom_start.to_bits() as u64);
+    mix_hash(&mut hash, state.zoom_end.to_bits() as u64);
+    mix_hash(&mut hash, state.last_replay_epoch);
+    mix_hash(&mut hash, state.hidden_series.len() as u64);
+    for (idx, hidden) in state.hidden_series.iter().enumerate() {
+        if *hidden {
+            mix_hash(&mut hash, idx as u64 + 1);
+        }
+    }
+    mix_hash(&mut hash, spec.labels.len() as u64);
+    mix_hash(&mut hash, spec.series.len() as u64);
+    mix_hash(&mut hash, u64::from(spec.show_legend));
+    mix_hash(&mut hash, u64::from(spec.interactive_legend));
+    mix_hash(&mut hash, u64::from(spec.zoomable));
+    mix_hash(&mut hash, u64::from(spec.show_tooltip));
+    mix_hash(&mut hash, spec.kind.as_str().len() as u64);
+    for series in &spec.series {
+        mix_hash(&mut hash, series.values.len() as u64);
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -585,7 +655,11 @@ mod tests {
         assert_eq!(live[0].series[0].sum, 60.0);
         assert_eq!(live[0].series[1].label, "Empty");
         assert_eq!(
-            (live[0].series[1].min, live[0].series[1].max, live[0].series[1].sum),
+            (
+                live[0].series[1].min,
+                live[0].series[1].max,
+                live[0].series[1].sum
+            ),
             (0.0, 0.0, 0.0)
         );
 
@@ -652,7 +726,8 @@ mod tests {
         assert!(captured.borrow().is_empty());
 
         // Clicking legend toggles visibility WITHOUT firing on_point_click.
-        let base_scene = render_chart_scene(&prog.spec, &state.inner, Size::new(320.0, 200.0), false);
+        let base_scene =
+            render_chart_scene(&prog.spec, &state.inner, Size::new(320.0, 200.0), false);
         let legend_pt = iced::Point::new(
             base_scene.legend_hits[0].rect.x + 5.0,
             base_scene.legend_hits[0].rect.y + 5.0,
@@ -775,7 +850,9 @@ mod tests {
 
         // Snapshot deduplication: if externally removed and spec/theme are unchanged,
         // RedrawRequested must not spuriously re-emit.
-        assert!(draki_runtime::chart_debug::remove_live_chart("page:ThemeChart#1"));
+        assert!(draki_runtime::chart_debug::remove_live_chart(
+            "page:ThemeChart#1"
+        ));
         let _ = iced::widget::canvas::Program::update(
             &prog,
             &mut state,
@@ -807,7 +884,8 @@ mod tests {
         assert_eq!(overridden[0].series[0].color, "#7dd3fc");
 
         // Switching to Iced Light theme updates DevTools snapshot to light series color (#38bdf8).
-        let effective_with_override = effective_chart_spec_cow(&prog.spec, prog.debug_id.as_deref());
+        let effective_with_override =
+            effective_chart_spec_cow(&prog.spec, prog.debug_id.as_deref());
         assert!(!state.sync_theme_and_report_devtools(
             prog.debug_id.as_deref(),
             &effective_with_override,

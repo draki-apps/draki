@@ -13,11 +13,11 @@ use draki_devtools::{
     ClickRipple, DevToolsHub, DevToolsInputEvent, KEY_BADGE_LIFETIME_MS, LivePointerTrailState,
     PointerButton, RIPPLE_LIFETIME_MS, TRAIL_LIFETIME_MS,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use draki_plugin_screenshot::{ScreenshotClient, ScreenshotError, XcapBackend};
 #[cfg(target_arch = "wasm32")]
 use draki_plugin_screenshot::WebCanvasCaptureBackend;
 use draki_plugin_screenshot::{CaptureBackend, WindowCaptureInfo};
+#[cfg(not(target_arch = "wasm32"))]
+use draki_plugin_screenshot::{ScreenshotClient, ScreenshotError, XcapBackend};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, FontWeight,
     InteractiveElement as _, IntoElement as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
@@ -353,9 +353,10 @@ fn paint_click_ripples(
         let label = format!("#{}", ripple.click_index);
         let mut run = window.text_style().to_run(label.len());
         run.color = rgba_f32(248, 250, 252, alpha);
-        let shaped = window
-            .text_system()
-            .shape_line(SharedString::from(label), px(10.0), &[run], None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(SharedString::from(label), px(10.0), &[run], None);
         let badge_w = f32::from(shaped.width) + 8.0;
         let badge_h = 15.0;
         let max_x = (f32::from(bounds.right()) - badge_w - 4.0).max(4.0);
@@ -618,7 +619,10 @@ struct WorkerSlot {
     finished_session_id: Option<u64>,
 }
 
-#[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(
+    feature = "devtools-capture",
+    any(target_os = "macos", target_os = "windows")
+))]
 struct RawGpuFrame {
     width: u32,
     height: u32,
@@ -626,13 +630,19 @@ struct RawGpuFrame {
     rgba: Vec<u8>,
 }
 
-#[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(
+    feature = "devtools-capture",
+    any(target_os = "macos", target_os = "windows")
+))]
 struct GpuFrameEncoder {
     tx: Option<std::sync::mpsc::SyncSender<RawGpuFrame>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
-#[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(
+    feature = "devtools-capture",
+    any(target_os = "macos", target_os = "windows")
+))]
 impl GpuFrameEncoder {
     fn new(hub: Arc<DevToolsHub>) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<RawGpuFrame>(2);
@@ -644,9 +654,8 @@ impl GpuFrameEncoder {
                         continue;
                     }
                     if frame.scale_factor.is_finite() && frame.scale_factor > 1.01 {
-                        let dst_w = ((frame.width as f32) / frame.scale_factor)
-                            .round()
-                            .max(1.0) as u32;
+                        let dst_w =
+                            ((frame.width as f32) / frame.scale_factor).round().max(1.0) as u32;
                         let dst_h = ((frame.height as f32) / frame.scale_factor)
                             .round()
                             .max(1.0) as u32;
@@ -678,7 +687,10 @@ impl GpuFrameEncoder {
     }
 }
 
-#[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(
+    feature = "devtools-capture",
+    any(target_os = "macos", target_os = "windows")
+))]
 impl Drop for GpuFrameEncoder {
     fn drop(&mut self) {
         self.tx.take();
@@ -723,7 +735,10 @@ pub struct GpuiFrameCapturer {
     worker: Mutex<WorkerSlot>,
     use_gpu_capture: bool,
     last_gpu_capture: Mutex<Option<Instant>>,
-    #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+    #[cfg(all(
+        feature = "devtools-capture",
+        any(target_os = "macos", target_os = "windows")
+    ))]
     gpu_encoder: Mutex<Option<GpuFrameEncoder>>,
 }
 
@@ -758,14 +773,20 @@ impl GpuiFrameCapturer {
             worker: Mutex::new(WorkerSlot::default()),
             use_gpu_capture: false,
             last_gpu_capture: Mutex::new(None),
-            #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+            #[cfg(all(
+                feature = "devtools-capture",
+                any(target_os = "macos", target_os = "windows")
+            ))]
             gpu_encoder: Mutex::new(None),
         }
     }
 
     /// Captures one in-process GPU framebuffer frame from `window` if recording is active and the
     /// configured FPS interval has elapsed. Returns `true` when a frame was queued for encoding.
-    #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+    #[cfg(all(
+        feature = "devtools-capture",
+        any(target_os = "macos", target_os = "windows")
+    ))]
     pub fn capture_window_frame_if_due(&self, window: &Window) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -776,17 +797,16 @@ impl GpuiFrameCapturer {
             {
                 // SAFETY: `appkit.ns_view` is our own live GPUI NSView on the main thread.
                 unsafe {
-                    draki_devtools::macos_input::pump_occluded_frame_async(
-                        appkit.ns_view.as_ptr(),
-                    );
+                    draki_devtools::macos_input::pump_occluded_frame_async(appkit.ns_view.as_ptr());
                 }
             }
         }
 
         if !self.use_gpu_capture || !self.hub.is_recording() {
-            if let Ok(mut last) = self.last_gpu_capture.lock() {
-                *last = None;
-            }
+            *self
+                .last_gpu_capture
+                .lock()
+                .expect("capturer last_gpu_capture lock poisoned") = None;
             return false;
         }
 
@@ -826,13 +846,16 @@ impl GpuiFrameCapturer {
             .gpu_encoder
             .lock()
             .expect("capturer gpu_encoder lock poisoned");
-        let encoder = encoder_guard
-            .get_or_insert_with(|| GpuFrameEncoder::new(Arc::clone(&self.hub)));
+        let encoder =
+            encoder_guard.get_or_insert_with(|| GpuFrameEncoder::new(Arc::clone(&self.hub)));
         encoder.try_send(frame)
     }
 
     /// No-op when `devtools-capture` is disabled or on platforms using `XcapBackend`.
-    #[cfg(not(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows"))))]
+    #[cfg(not(all(
+        feature = "devtools-capture",
+        any(target_os = "macos", target_os = "windows")
+    )))]
     pub fn capture_window_frame_if_due(&self, _window: &Window) -> bool {
         let _ = &self.last_gpu_capture;
         false
@@ -912,7 +935,9 @@ impl GpuiFrameCapturer {
             worker.stop_and_join();
         }
 
-        if !should_spawn || !self.hub.is_recording() || self.hub.recording_session_id() != session_id
+        if !should_spawn
+            || !self.hub.is_recording()
+            || self.hub.recording_session_id() != session_id
         {
             return;
         }
@@ -951,7 +976,10 @@ impl GpuiFrameCapturer {
         if let Some(worker) = worker {
             worker.stop_and_join();
         }
-        #[cfg(all(feature = "devtools-capture", any(target_os = "macos", target_os = "windows")))]
+        #[cfg(all(
+            feature = "devtools-capture",
+            any(target_os = "macos", target_os = "windows")
+        ))]
         {
             let encoder = {
                 let mut guard = self
@@ -1137,7 +1165,10 @@ mod tests {
 
         fn list_windows(&self) -> Result<Vec<WindowCaptureInfo>, ScreenshotError> {
             if let Some(tx) = &self.on_list_windows {
-                let _ = tx.lock().expect("on_list_windows lock poisoned").try_send(());
+                let _ = tx
+                    .lock()
+                    .expect("on_list_windows lock poisoned")
+                    .try_send(());
             }
             Ok(self.windows.clone())
         }
@@ -1183,7 +1214,10 @@ mod tests {
 
     #[test]
     fn maps_gpui_mouse_buttons_and_formats_modifiers() {
-        assert_eq!(map_gpui_mouse_button(MouseButton::Left), PointerButton::Left);
+        assert_eq!(
+            map_gpui_mouse_button(MouseButton::Left),
+            PointerButton::Left
+        );
         assert_eq!(
             map_gpui_mouse_button(MouseButton::Right),
             PointerButton::Right
@@ -1373,7 +1407,11 @@ mod tests {
             .expect("second window enumeration tick");
 
         capturer.stop();
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "must not capture foreign windows");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "must not capture foreign windows"
+        );
         assert_eq!(
             monitor_calls.load(Ordering::SeqCst),
             0,

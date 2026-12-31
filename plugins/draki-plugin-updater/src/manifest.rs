@@ -21,7 +21,13 @@ pub struct PlatformRelease {
     pub blockmap_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Ed25519 signature over [`canonical_manifest_signing_payload`] for this platform entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_signature: Option<String>,
 }
+
+/// Platform entry in an update manifest. Alias of [`PlatformRelease`].
+pub type UpdatePlatformEntry = PlatformRelease;
 
 /// Signed/hashed release manifest published by `draki bundle --updater`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +108,67 @@ pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<String, Upd
         });
     }
     Ok(actual_hex)
+}
+
+/// Domain-separated UTF-8 payload signed by `draki bundle` for one platform entry.
+///
+/// `sha256` and `blockmap_sha256` are normalized to lowercase. Missing blockmap or
+/// `pub_date` values are empty strings. Each field is one line ending in `\n`, with no
+/// indentation: `draki-update-manifest-v1`, `version`, `platform`, `url`, `sha256`,
+/// `size`, `blockmap_url`, `blockmap_sha256`, `pub_date`.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_manifest_signing_payload(
+    version: &str,
+    platform_key: &str,
+    url: &str,
+    sha256: &str,
+    size: u64,
+    blockmap_url: Option<&str>,
+    blockmap_sha256: Option<&str>,
+    pub_date: Option<&str>,
+) -> Vec<u8> {
+    let sha256 = sha256.trim().to_ascii_lowercase();
+    let blockmap_url = blockmap_url.unwrap_or("");
+    let blockmap_sha256 = blockmap_sha256.unwrap_or("").trim().to_ascii_lowercase();
+    let pub_date = pub_date.unwrap_or("");
+    let mut payload = String::new();
+    payload.push_str("draki-update-manifest-v1\n");
+    payload.push_str(&format!("version={version}\n"));
+    payload.push_str(&format!("platform={platform_key}\n"));
+    payload.push_str(&format!("url={url}\n"));
+    payload.push_str(&format!("sha256={sha256}\n"));
+    payload.push_str(&format!("size={size}\n"));
+    payload.push_str(&format!("blockmap_url={blockmap_url}\n"));
+    payload.push_str(&format!("blockmap_sha256={blockmap_sha256}\n"));
+    payload.push_str(&format!("pub_date={pub_date}\n"));
+    payload.into_bytes()
+}
+
+/// Verifies `manifest_signature` over [`canonical_manifest_signing_payload`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_manifest_signature(
+    version: &str,
+    platform_key: &str,
+    url: &str,
+    sha256: &str,
+    size: u64,
+    blockmap_url: Option<&str>,
+    blockmap_sha256: Option<&str>,
+    pub_date: Option<&str>,
+    manifest_signature: &str,
+    verifying_key: &[u8; 32],
+) -> Result<(), UpdaterError> {
+    let payload = canonical_manifest_signing_payload(
+        version,
+        platform_key,
+        url,
+        sha256,
+        size,
+        blockmap_url,
+        blockmap_sha256,
+        pub_date,
+    );
+    verify_ed25519_signature(&payload, manifest_signature, verifying_key)
 }
 
 /// Verifies an Ed25519 signature (64 bytes encoded as standard/URL-safe base64 or hex) over
@@ -338,6 +405,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn canonical_manifest_signing_payload_matches_exact_bundler_bytes() {
+        let sha = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        let blockmap_sha = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
+        let bytes = canonical_manifest_signing_payload(
+            "1.4.2",
+            "aarch64-apple-darwin",
+            "https://updates.draki.dev/app.dmg",
+            sha,
+            4096,
+            Some("https://updates.draki.dev/app.dmg.blockmap"),
+            Some(blockmap_sha),
+            Some("2026-12-31T00:00:00Z"),
+        );
+        let expected = concat!(
+            "draki-update-manifest-v1\n",
+            "version=1.4.2\n",
+            "platform=aarch64-apple-darwin\n",
+            "url=https://updates.draki.dev/app.dmg\n",
+            "sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n",
+            "size=4096\n",
+            "blockmap_url=https://updates.draki.dev/app.dmg.blockmap\n",
+            "blockmap_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+            "pub_date=2026-12-31T00:00:00Z\n",
+        );
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(), expected);
+        assert!(!bytes.contains(&b' '));
+
+        let empty = canonical_manifest_signing_payload(
+            "0.1.0",
+            "x86_64-pc-windows-msvc",
+            "https://example.test/a.zip",
+            sha,
+            1,
+            None,
+            None,
+            None,
+        );
+        let expected_empty = concat!(
+            "draki-update-manifest-v1\n",
+            "version=0.1.0\n",
+            "platform=x86_64-pc-windows-msvc\n",
+            "url=https://example.test/a.zip\n",
+            "sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n",
+            "size=1\n",
+            "blockmap_url=\n",
+            "blockmap_sha256=\n",
+            "pub_date=\n",
+        );
+        assert_eq!(std::str::from_utf8(&empty).unwrap(), expected_empty);
+    }
+
+    #[test]
     fn parses_exact_draki_bundler_update_manifest_json_and_ignores_extra_bundler_metadata() {
         let payload_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let blockmap_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -501,7 +620,8 @@ mod tests {
 
     #[test]
     fn resolve_url_handles_relative_absolute_and_scheme_policy() {
-        let base = Url::parse("https://updates.draki.dev/aarch64-apple-darwin/latest.json").unwrap();
+        let base =
+            Url::parse("https://updates.draki.dev/aarch64-apple-darwin/latest.json").unwrap();
 
         assert_eq!(
             resolve_url(&base, "dmg/Draki%20Sample.dmg", false)

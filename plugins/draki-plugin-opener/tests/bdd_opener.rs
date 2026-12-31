@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use draki_bdd_harness::{Step, parse_feature_file, resolve_workspace_file, run_feature};
-use draki_plugin_opener::{
-    AllowedSchemes, OpenerBackend, OpenerError, OpenerPlugin, WebOpener,
-};
+use draki_plugin_opener::{AllowedSchemes, OpenerBackend, OpenerError, OpenerPlugin, WebOpener};
 use draki_runtime::{
     AppCommand, AppLifecycle, CommandReceiver, EngineKind, PluginError, PluginEvent, SystemEvent,
     TargetPlatform,
@@ -114,6 +112,8 @@ fn error_variant(err: &OpenerError) -> &'static str {
         OpenerError::BlockedScheme { .. } => "BlockedScheme",
         OpenerError::PathNotFound { .. } => "PathNotFound",
         OpenerError::ExecutionFailed { .. } => "ExecutionFailed",
+        OpenerError::BlockedExecutable { .. } => "BlockedExecutable",
+        OpenerError::OutsideAllowedRoot { .. } => "OutsideAllowedRoot",
         OpenerError::Unsupported(_) => "Unsupported",
     }
 }
@@ -190,10 +190,7 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
         .strip_prefix("the opener result is \"")
         .and_then(|s| s.strip_suffix('"'))
     {
-        let res = world
-            .last_result
-            .take()
-            .expect("last_result must exist");
+        let res = world.last_result.take().expect("last_result must exist");
         match expected {
             "ok" => res.expect("opener call should succeed"),
             variant => {
@@ -262,10 +259,7 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
         .and_then(|s| s.strip_suffix(" actions"))
     {
         let expected: usize = count_str.parse().expect("count");
-        assert_eq!(
-            world.mock.as_ref().expect("mock").actions().len(),
-            expected
-        );
+        assert_eq!(world.mock.as_ref().expect("mock").actions().len(), expected);
         return;
     }
 
@@ -299,7 +293,9 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
             .host
             .as_mut()
             .expect("host")
-            .dispatch_event(&SystemEvent::Plugin(PluginEvent::new("opener", kind, payload)));
+            .dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                "opener", kind, payload,
+            )));
         return;
     }
 
@@ -343,11 +339,7 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
         .strip_prefix("the mock opener backend is configured to fail with \"")
         .and_then(|s| s.strip_suffix('"'))
     {
-        world
-            .mock
-            .as_ref()
-            .expect("mock")
-            .set_next_error(Some(msg));
+        world.mock.as_ref().expect("mock").set_next_error(Some(msg));
         return;
     }
 
@@ -401,38 +393,36 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
                         assert_eq!(ev.payload, row["contains"]);
                     }
                 }
-                "error" => {
-                    match row["contains"].as_str() {
-                        "javascript" => assert_eq!(
-                            ev.payload,
-                            OpenerError::BlockedScheme {
-                                scheme: "javascript".to_string(),
-                                url: "javascript:void(0)".to_string(),
-                            }
-                            .to_string()
-                        ),
-                        "does not exist" => assert_eq!(
-                            ev.payload,
-                            OpenerError::PathNotFound {
-                                path: missing_file.clone(),
-                            }
-                            .to_string()
-                        ),
-                        "launcher crashed" => assert_eq!(
-                            ev.payload,
-                            OpenerError::ExecutionFailed {
-                                target: "https://failing.example/".to_string(),
-                                message: "launcher crashed".to_string(),
-                            }
-                            .to_string()
-                        ),
-                        needle => assert!(
-                            ev.payload.contains(needle),
-                            "expected `{needle}` in `{}`",
-                            ev.payload
-                        ),
-                    }
-                }
+                "error" => match row["contains"].as_str() {
+                    "javascript" => assert_eq!(
+                        ev.payload,
+                        OpenerError::BlockedScheme {
+                            scheme: "javascript".to_string(),
+                            url: "javascript:void(0)".to_string(),
+                        }
+                        .to_string()
+                    ),
+                    "does not exist" => assert_eq!(
+                        ev.payload,
+                        OpenerError::PathNotFound {
+                            path: missing_file.clone(),
+                        }
+                        .to_string()
+                    ),
+                    "launcher crashed" => assert_eq!(
+                        ev.payload,
+                        OpenerError::ExecutionFailed {
+                            target: "https://failing.example/".to_string(),
+                            message: "launcher crashed".to_string(),
+                        }
+                        .to_string()
+                    ),
+                    needle => assert!(
+                        ev.payload.contains(needle),
+                        "expected `{needle}` in `{}`",
+                        ev.payload
+                    ),
+                },
                 other => panic!("unexpected opener event kind `{other}`"),
             }
         }

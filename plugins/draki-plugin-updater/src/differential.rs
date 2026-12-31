@@ -32,6 +32,28 @@ pub fn reconstruct_artifact(
     plan: &DownloadPlan,
     downloaded_ranges: &[Vec<u8>],
 ) -> Result<Vec<u8>, UpdaterError> {
+    reconstruct_artifact_limited(
+        old_bytes,
+        plan,
+        downloaded_ranges,
+        crate::DEFAULT_MAX_ARTIFACT_BYTES,
+    )
+}
+
+/// Like [`reconstruct_artifact`], but rejects `plan.total_size` above `max_artifact_bytes`
+/// before allocating the output buffer.
+pub fn reconstruct_artifact_limited(
+    old_bytes: &[u8],
+    plan: &DownloadPlan,
+    downloaded_ranges: &[Vec<u8>],
+    max_artifact_bytes: u64,
+) -> Result<Vec<u8>, UpdaterError> {
+    if plan.total_size > max_artifact_bytes {
+        return Err(UpdaterError::DifferentialFailed(format!(
+            "refusing to reconstruct artifact of {} bytes; limit is {max_artifact_bytes}",
+            plan.total_size
+        )));
+    }
     validate_reconstruction_inputs(old_bytes, plan, downloaded_ranges)?;
 
     let total_len = usize::try_from(plan.total_size).map_err(|_| {

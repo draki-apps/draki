@@ -11,15 +11,51 @@ const TRAIL_LIFETIME_MS: f32 = draki_devtools::recorder::TRAIL_LIFETIME_MS as f3
 const RIPPLE_LIFETIME_MS: f32 = draki_devtools::recorder::RIPPLE_LIFETIME_MS as f32;
 const KEY_HUD_LIFETIME_MS: f32 = draki_devtools::recorder::KEY_BADGE_LIFETIME_MS as f32;
 
-const COLOR_CYAN: iced::Color = iced::Color::from_rgb(0x38 as f32 / 255.0, 0xbd as f32 / 255.0, 0xf8 as f32 / 255.0);
-const COLOR_AMBER: iced::Color = iced::Color::from_rgb(0xf5 as f32 / 255.0, 0x9e as f32 / 255.0, 0x0b as f32 / 255.0);
-const COLOR_VIOLET: iced::Color = iced::Color::from_rgb(0xa7 as f32 / 255.0, 0x8b as f32 / 255.0, 0xfa as f32 / 255.0);
-const COLOR_EMERALD: iced::Color = iced::Color::from_rgb(0x34 as f32 / 255.0, 0xd3 as f32 / 255.0, 0x99 as f32 / 255.0);
-const COLOR_REC_RED: iced::Color = iced::Color::from_rgb(0xef as f32 / 255.0, 0x44 as f32 / 255.0, 0x44 as f32 / 255.0);
-const COLOR_HUD_BG: iced::Color = iced::Color::from_rgb(0x0f as f32 / 255.0, 0x17 as f32 / 255.0, 0x2a as f32 / 255.0);
-const COLOR_HUD_CHIP: iced::Color = iced::Color::from_rgb(0x1e as f32 / 255.0, 0x29 as f32 / 255.0, 0x3b as f32 / 255.0);
-const COLOR_HUD_BORDER: iced::Color = iced::Color::from_rgb(0x94 as f32 / 255.0, 0xa3 as f32 / 255.0, 0xb8 as f32 / 255.0);
-const COLOR_HUD_TEXT: iced::Color = iced::Color::from_rgb(0xf8 as f32 / 255.0, 0xfa as f32 / 255.0, 0xfc as f32 / 255.0);
+const COLOR_CYAN: iced::Color = iced::Color::from_rgb(
+    0x38 as f32 / 255.0,
+    0xbd as f32 / 255.0,
+    0xf8 as f32 / 255.0,
+);
+const COLOR_AMBER: iced::Color = iced::Color::from_rgb(
+    0xf5 as f32 / 255.0,
+    0x9e as f32 / 255.0,
+    0x0b as f32 / 255.0,
+);
+const COLOR_VIOLET: iced::Color = iced::Color::from_rgb(
+    0xa7 as f32 / 255.0,
+    0x8b as f32 / 255.0,
+    0xfa as f32 / 255.0,
+);
+const COLOR_EMERALD: iced::Color = iced::Color::from_rgb(
+    0x34 as f32 / 255.0,
+    0xd3 as f32 / 255.0,
+    0x99 as f32 / 255.0,
+);
+const COLOR_REC_RED: iced::Color = iced::Color::from_rgb(
+    0xef as f32 / 255.0,
+    0x44 as f32 / 255.0,
+    0x44 as f32 / 255.0,
+);
+const COLOR_HUD_BG: iced::Color = iced::Color::from_rgb(
+    0x0f as f32 / 255.0,
+    0x17 as f32 / 255.0,
+    0x2a as f32 / 255.0,
+);
+const COLOR_HUD_CHIP: iced::Color = iced::Color::from_rgb(
+    0x1e as f32 / 255.0,
+    0x29 as f32 / 255.0,
+    0x3b as f32 / 255.0,
+);
+const COLOR_HUD_BORDER: iced::Color = iced::Color::from_rgb(
+    0x94 as f32 / 255.0,
+    0xa3 as f32 / 255.0,
+    0xb8 as f32 / 255.0,
+);
+const COLOR_HUD_TEXT: iced::Color = iced::Color::from_rgb(
+    0xf8 as f32 / 255.0,
+    0xfa as f32 / 255.0,
+    0xfc as f32 / 255.0,
+);
 
 /// Tracks the latest cursor position and active keyboard modifiers across Iced runtime events
 /// so mouse button clicks, wheel scrolls, and key presses carry complete context.
@@ -154,13 +190,9 @@ pub fn record_iced_event(
             false
         }
         iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-            // Preserve modifiers previously set via ModifiersChanged when the key event omits them.
-            let effective_modifiers = if modifiers.is_empty() {
-                tracker.modifiers
-            } else {
-                tracker.modifiers = *modifiers;
-                *modifiers
-            };
+            // Trust the key event. An empty modifier set is authoritative, not a missing update.
+            tracker.modifiers = *modifiers;
+            let effective_modifiers = *modifiers;
             if !active {
                 return false;
             }
@@ -389,10 +421,7 @@ fn draw_key_hud(frame: &mut canvas::Frame, size: iced::Size, state: &LivePointer
         return;
     }
 
-    let container_alpha = active_keys
-        .iter()
-        .map(|(_, a)| *a)
-        .fold(0.0_f32, f32::max);
+    let container_alpha = active_keys.iter().map(|(_, a)| *a).fold(0.0_f32, f32::max);
     let gap = 6.0;
     let pad_x = 8.0;
     let chip_widths: Vec<f32> = active_keys
@@ -616,9 +645,7 @@ pub fn should_capture_next_frame(last_capture: Option<Instant>, fps: u32, now: I
 #[cfg(test)]
 mod tests {
     use super::*;
-    use draki_devtools::{
-        RecordedInputKind, RecorderConfig, decode_png_to_rgba,
-    };
+    use draki_devtools::{RecordedInputKind, RecorderConfig, decode_png_to_rgba};
     use iced::keyboard::key::{Code, Named, Physical};
 
     fn key_pressed_event(
@@ -689,12 +716,16 @@ mod tests {
         ));
         assert!(record_iced_event(
             &mut tracker,
-            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right)),
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Right
+            )),
             &hub,
         ));
         assert!(record_iced_event(
             &mut tracker,
-            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Middle)),
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Middle
+            )),
             &hub,
         ));
         assert!(record_iced_event(
@@ -718,7 +749,9 @@ mod tests {
         ));
         assert!(record_iced_event(
             &mut tracker,
-            &iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+            &iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left
+            )),
             &hub,
         ));
 
@@ -737,7 +770,7 @@ mod tests {
             &hub,
         ));
 
-        // ModifiersChanged updates tracker and is preserved when KeyPressed has explicit or empty modifiers.
+        // ModifiersChanged updates the tracker, but KeyPressed reports its own modifiers.
         assert!(!record_iced_event(
             &mut tracker,
             &iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
@@ -880,7 +913,7 @@ mod tests {
             bundle.events[10].event,
             RecordedInputKind::KeyDown {
                 key: "s".into(),
-                modifiers: vec!["Cmd".into(), "Alt".into()],
+                modifiers: Vec::new(),
             }
         );
         assert_eq!(
@@ -1051,9 +1084,8 @@ mod tests {
             ),
             iced::mouse::Interaction::None
         );
-        let click_ev = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
-            iced::mouse::Button::Left,
-        ));
+        let click_ev =
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
         assert!(
             <PointerOverlayProgram as canvas::Program<()>>::update(
                 &program,
@@ -1077,10 +1109,7 @@ mod tests {
                 _ => None,
             }
         }
-        let clean: Vec<u8> = input
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect();
+        let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
         assert_eq!(clean.len() % 4, 0, "base64 length must be multiple of 4");
         let mut out = Vec::with_capacity((clean.len() / 4) * 3);
         for &[c0, c1, c2, c3] in clean.as_chunks::<4>().0 {
@@ -1145,11 +1174,8 @@ mod tests {
             iced::window::Screenshot::new(rgba.clone(), iced::Size::new(width, height), f32::NAN);
         record_screenshot(&shot_nan, &hub);
 
-        let shot_tiny = iced::window::Screenshot::new(
-            vec![10, 20, 30, 255],
-            iced::Size::new(1, 1),
-            2.0,
-        );
+        let shot_tiny =
+            iced::window::Screenshot::new(vec![10, 20, 30, 255], iced::Size::new(1, 1), 2.0);
         record_screenshot(&shot_tiny, &hub);
 
         // Undersized buffer with 2x scale fails cleanly without pushing a corrupt frame.
@@ -1171,14 +1197,20 @@ mod tests {
         assert_eq!(decoded_rgba, rgba);
 
         let retina_frame = &bundle.frames[1];
-        assert_eq!((retina_frame.width, retina_frame.height, retina_frame.seq), (4, 3, 2));
+        assert_eq!(
+            (retina_frame.width, retina_frame.height, retina_frame.seq),
+            (4, 3, 2)
+        );
         let retina_png = decode_standard_base64(&retina_frame.png_base64);
         assert_eq!(&retina_png[..8], b"\x89PNG\r\n\x1a\n");
         let (rw, rh, decoded_retina) = decode_png_to_rgba(&retina_png).expect("valid 2x png");
         assert_eq!((rw, rh), (4, 3));
         assert_eq!(decoded_retina, expected_retina);
 
-        assert_eq!((bundle.frames[2].width, bundle.frames[2].height), (width, height));
+        assert_eq!(
+            (bundle.frames[2].width, bundle.frames[2].height),
+            (width, height)
+        );
         let tiny_png = decode_standard_base64(&bundle.frames[3].png_base64);
         assert_eq!(
             decode_png_to_rgba(&tiny_png).expect("valid 1x1 png"),
