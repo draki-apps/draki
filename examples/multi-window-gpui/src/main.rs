@@ -254,7 +254,10 @@ mod tests {
         assert!(matches!(notes_state.page, PageState::Notes(_)));
         match notes_state.apply(AppMessage::PageNotes(page_notes::Message::PluginMultiWindowClose)) {
             GpuiEffect::PluginEffect { event, on_result } => {
-                assert_eq!(event, PluginEvent::new(PLUGIN_NAME, "close", "notes"));
+                assert_eq!(
+                    event,
+                    PluginEvent::new(PLUGIN_NAME, "close", r#"{"label":"notes"}"#)
+                );
                 assert!(on_result.is_none());
             }
             _ => panic!("expected close PluginEffect from Notes window"),

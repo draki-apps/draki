@@ -741,7 +741,7 @@ mod tests {
                 speed: bad_speed,
                 ..still
             };
-            assert_eq!(bad.resolve_frame(0.4).1, false, "{bad_speed}");
+            assert!(!bad.resolve_frame(0.4).1, "{bad_speed}");
         }
         const BAD_FPS: DrakiLottieSpec = DrakiLottieSpec {
             fps: 0.0,
@@ -751,7 +751,7 @@ mod tests {
             spec: &BAD_FPS,
             ..still
         };
-        assert_eq!(bad_fps_prog.resolve_frame(0.4).1, false);
+        assert!(!bad_fps_prog.resolve_frame(0.4).1);
 
         let _guard = crate::test_support::AnimDebugGuard::lock();
         draki_runtime::anim_debug::reset_anim_debug();

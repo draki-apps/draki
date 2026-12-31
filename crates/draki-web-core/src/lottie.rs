@@ -83,7 +83,7 @@ impl WebLottieProgram {
     }
 }
 
-const MAX_TICK_DT_SECS: f32 = 0.1;
+const MAX_TICK_DT_SECS: f32 = 0.25;
 
 fn loop_duration_secs(spec: &WebLottieSpec) -> f32 {
     if spec.timeline.is_empty() || !spec.fps.is_finite() || spec.fps <= 0.0 {
@@ -520,10 +520,10 @@ mod tests {
         mgr.begin_render();
         let frame = mgr.evaluate("loop", &program);
         mgr.end_render();
-        assert_eq!(frame, 1, "5s tick is clamped to 0.1s");
+        assert_eq!(frame, 2, "5s tick is clamped to 0.25s");
 
-        for _ in 0..9 {
-            let _ = mgr.tick(0.1);
+        for _ in 0..3 {
+            let _ = mgr.tick(0.25);
         }
         mgr.begin_render();
         let wrapped = mgr.evaluate("loop", &program);

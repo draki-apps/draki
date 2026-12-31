@@ -665,23 +665,27 @@ mod tests {
             .approx_eq(MotionPose::transform(50.0, 0.0, 1.0)));
 
         // After repeat = 1 with reverse = true (total_cycles = 2.0 => t >= 2.2s), finishes at initial.
+        assert!(state.tick(cfg, t0 + Duration::from_millis(1500)).0);
         assert!(!state.tick(cfg, t0 + Duration::from_millis(2300)).0);
         assert!(state.controller.current_pose().approx_eq(cfg.initial));
 
         // Hover retargets to while_hover and clears delay; tap takes priority over hover.
         assert!(state.controller.set_hovered(cfg, true));
         state.sync_retarget(true, cfg, t0);
+        assert!(state.tick(cfg, t0 + Duration::from_millis(600)).0);
         assert!(!state.tick(cfg, t0 + Duration::from_millis(1100)).0);
         assert!(state.controller.current_pose().approx_eq(hover_pose));
 
         assert!(state.controller.set_pressed(cfg, true));
         state.sync_retarget(true, cfg, t0);
+        assert!(state.tick(cfg, t0 + Duration::from_millis(600)).0);
         assert!(!state.tick(cfg, t0 + Duration::from_millis(1100)).0);
         assert!(state.controller.current_pose().approx_eq(tap_pose));
 
         // Releasing both returns to base target (`animate` when active_when = true).
         assert!(state.controller.clear_pointer(cfg));
         state.sync_retarget(true, cfg, t0);
+        assert!(state.tick(cfg, t0 + Duration::from_millis(600)).0);
         assert!(!state.tick(cfg, t0 + Duration::from_millis(1100)).0);
         assert!(state.controller.current_pose().approx_eq(cfg.animate));
     }
@@ -712,6 +716,8 @@ mod tests {
         let t0 = iced::time::Instant::now();
         let mut state = DrakiMotionState::new(cfg, true);
         assert!(state.tick(cfg, t0).0);
+        assert!(state.tick(cfg, t0 + Duration::from_millis(1000)).0);
+        assert!(state.tick(cfg, t0 + Duration::from_millis(2000)).0);
         assert!(state.tick(cfg, t0 + Duration::from_millis(2500)).0);
         assert!(state
             .controller

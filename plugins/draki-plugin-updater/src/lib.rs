@@ -2271,10 +2271,11 @@ mod tests {
                 identifier: Some("dev.draki.sample".to_string()),
                 version: Some("2.0.0".to_string()),
                 updater: UpdaterBundleConfig {
-                    enabled: true,
+                    enabled: Some(true),
                     endpoints,
                     channel: Some("stable".to_string()),
                     pubkey: None,
+                    ..UpdaterBundleConfig::default()
                 },
                 ..BundleConfig::default()
             },

@@ -585,6 +585,7 @@ fn scales_reject_non_finite_and_extreme_domains() {
 
 #[test]
 fn chart_state_sanitizes_time_pointer_and_scroll() {
+    let _guard = DebugGuard::lock();
     let spec = sample_line_spec();
     let mut state = ChartState::default();
     assert!(!state.sync_spec(&spec));

@@ -259,7 +259,7 @@ export function emitQrCode(node: IrNode, ctx: EmitViewContext): string {
   if (cellSize !== undefined) qrExpr += `.cell_size(${formatFloat(cellSize)})`;
   const totalSize = readNumber(node.props, "total_size", "QrCode");
   if (totalSize !== undefined) qrExpr += `.total_size(${formatFloat(totalSize)})`;
-  return `match ${dataExpr}.as_ref() { Some(__qr) => ${qrExpr}.into(), None => iced::widget::text("QR payload is too large").into() }`;
+  return `match ${dataExpr}.as_ref() { Some(__qr) => iced::Element::from(${qrExpr}), None => iced::Element::from(iced::widget::text("QR payload is too large")) }`;
 }
 
 function emitHighlightThemeExpr(val: IrNode["props"][string] | undefined, ctx: EmitViewContext): string {

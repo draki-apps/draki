@@ -7,9 +7,9 @@ use std::time::Duration;
 
 pub use draki_chart::{
     AxisScale, AxisSide, AxisSpec, ChartClickEvent, ChartColor, ChartKind, ChartScene, ChartSeries,
-    ChartSpec, ChartState, CurveMode, DrawCommand, LegendPosition, NumericScale, PathCmd, Point,
-    Rect, RefAxis, ReferenceBand, ReferenceLine, SeriesKind, Size, StackingMode, StrokeStyle,
-    TextAlignH, TextAlignV, ValueFormat, ValueNotation, apply_chart_override,
+    ChartSpec, ChartState, CurveMode, DrawCommand, LegendHitItem, LegendPosition, NumericScale,
+    PathCmd, Point, Rect, RefAxis, ReferenceBand, ReferenceLine, SeriesKind, Size, StackingMode,
+    StrokeStyle, TextAlignH, TextAlignV, ValueFormat, ValueNotation, apply_chart_override,
     build_live_chart_snapshot, default_dark_palette, default_light_palette, effective_chart_spec,
     effective_chart_spec_cow, render_chart_scene, scene_to_svg,
 };
@@ -66,7 +66,7 @@ const THEME_LIGHT: u8 = 1;
 const THEME_DARK: u8 = 2;
 
 /// Persistent Iced canvas state wrapping the engine-agnostic [`ChartState`].
-#[derive(Debug, Debug, Clone)]
+#[derive(Debug, Clone)]
 struct ChartHitCache {
     region_key: u64,
     cursor: Option<(u32, u32)>,
@@ -508,9 +508,10 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
             let reusable = cache
                 .as_ref()
                 .is_some_and(|hit| hit.region_key == region_key);
-            if reusable && cache.as_ref().is_some_and(|hit| hit.cursor == cursor_bits) {
-                cache.clone()
-            } else if reusable && self.on_point_click.is_none() {
+            if reusable
+                && (self.on_point_click.is_none()
+                    || cache.as_ref().is_some_and(|hit| hit.cursor == cursor_bits))
+            {
                 cache.clone()
             } else {
                 let mut hover = state.inner.clone();
