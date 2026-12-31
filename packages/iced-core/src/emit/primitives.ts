@@ -143,7 +143,14 @@ export function assertIdent(name: string, label = "identifier"): string {
 }
 
 export function formatFloat(n: number): string {
-  return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
+  if (Number.isNaN(n)) return "f32::NAN";
+  if (n === Infinity) return "f32::INFINITY";
+  if (n === -Infinity) return "f32::NEG_INFINITY";
+  if (Object.is(n, -0)) return "0.0_f32";
+  if (!Number.isFinite(Math.fround(n))) return n > 0 ? "f32::INFINITY" : "f32::NEG_INFINITY";
+  const text = String(n);
+  if (text.includes(".") || text.includes("e") || text.includes("E")) return `${text}_f32`;
+  return `${text}.0_f32`;
 }
 
 export function formatIntOrFloat(n: number): string {

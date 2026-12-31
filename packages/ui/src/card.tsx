@@ -1,17 +1,25 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
-import { type DrakiChild } from "@draki/core";
+import {
+  type BoolInput,
+  type DrakiChild,
+  type NumInput,
+  type StrInput,
+} from "@draki/core";
 import { Column, Container, Row, Text } from "@draki/core";
 import { cn } from "./utils.ts";
 
 export interface CardProps {
   className?: string;
   children?: DrakiChild;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
-export function Card({ className, children }: CardProps) {
+export function Card({ className, children, ...rest }: CardProps) {
   return (
     <Container
+      {...rest}
       class={cn(
         "rounded-xl bg-white border border-zinc-200 shadow-sm dark:bg-zinc-900 dark:border-zinc-800 transition-colors duration-200",
         className,

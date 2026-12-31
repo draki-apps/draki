@@ -142,6 +142,9 @@ function formatRustFloat(n: number, suffix: "f32" | "f64"): string {
   if (n === Infinity) return `${suffix}::INFINITY`;
   if (n === -Infinity) return `${suffix}::NEG_INFINITY`;
   if (Object.is(n, -0)) return `0.0_${suffix}`;
+  if (suffix === "f32" && !Number.isFinite(Math.fround(n))) {
+    return n > 0 ? "f32::INFINITY" : "f32::NEG_INFINITY";
+  }
   const s = String(n);
   if (s.includes(".") || s.includes("e") || s.includes("E")) {
     return `${s}_${suffix}`;

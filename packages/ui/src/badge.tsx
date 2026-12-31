@@ -43,6 +43,7 @@ export interface BadgeProps extends VariantProps<typeof badgeBoxVariants> {
   textClassName?: string;
   children?: DrakiChild;
   [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 export function Badge({
@@ -54,16 +55,22 @@ export function Badge({
 }: BadgeProps) {
   const outerDataProps: Record<`data-${string}`, BoolInput | StrInput | NumInput | undefined> = {};
   const innerDataProps: Record<`data-${string}`, BoolInput | StrInput | NumInput | undefined> = {};
+  const ariaProps: Record<string, BoolInput | StrInput | NumInput | undefined> = {};
   for (const [k, v] of Object.entries(rest)) {
-    if (k.startsWith("data-") && v !== undefined) {
-      outerDataProps[k as `data-${string}`] = v;
+    if (v === undefined) continue;
+    if (k.startsWith("aria-")) {
+      ariaProps[k] = v as BoolInput | StrInput | NumInput;
+      continue;
+    }
+    if (k.startsWith("data-")) {
+      outerDataProps[k as `data-${string}`] = v as BoolInput | StrInput | NumInput;
       if (k !== "data-testid") {
-        innerDataProps[k as `data-${string}`] = v;
+        innerDataProps[k as `data-${string}`] = v as BoolInput | StrInput | NumInput;
       }
     }
   }
   return (
-    <Container {...outerDataProps} class={cn(badgeBoxVariants({ variant }), className)}>
+    <Container {...outerDataProps} {...ariaProps} class={cn(badgeBoxVariants({ variant }), className)}>
       <Text {...innerDataProps} class={cn("text-xs font-medium", textClassName)}>
         {children}
       </Text>

@@ -10,6 +10,7 @@ import {
   type PrimitiveLowerContext,
   type StrInput,
 } from "@draki/core";
+import { withDndBoxProps } from "./box_props.ts";
 import type {
   AutoScrollOptions,
   DndCollisionName,
@@ -328,7 +329,8 @@ export interface DndContextProps extends BaseStyleSugarProps {
 /** Headless drag-and-drop arena primitive coordinating sensors, collisions, modifiers, and lifecycle events. */
 export const DndContext = definePrimitive<DndContextProps>({
   tag: "DndContext",
-  allowedProps: new Set([
+  semanticProps: new Set(["bg", "padding", "radius"]),
+  allowedProps: withDndBoxProps([
     "id",
     "dnd_config",
     "on_drag_start",
@@ -436,7 +438,8 @@ export interface DraggableProps extends BaseStyleSugarProps {
 /** Headless draggable primitive turning any child subtree into a drag source. */
 export const Draggable = definePrimitive<DraggableProps>({
   tag: "Draggable",
-  allowedProps: new Set(["id", "disabled", "handle_only", "dragging_opacity", "dnd_data"]),
+  semanticProps: new Set(["bg", "padding", "radius"]),
+  allowedProps: withDndBoxProps(["id", "disabled", "handle_only", "dragging_opacity", "dnd_data"]),
   lowerProps: lowerDraggableSharedProps,
 });
 
@@ -448,7 +451,8 @@ export interface DragHandleProps extends BaseStyleSugarProps {
 /** Headless activator primitive designating a drag handle region inside `<Draggable>` or `<SortableItem>`. */
 export const DragHandle = definePrimitive<DragHandleProps>({
   tag: "DragHandle",
-  allowedProps: new Set(["disabled"]),
+  semanticProps: new Set(["bg", "padding", "radius"]),
+  allowedProps: withDndBoxProps(["disabled"]),
   lowerProps(rawProps, props, ctx) {
     const consumed = new Set<string>(["disabled"]);
     if (rawProps.disabled !== undefined) {
@@ -474,7 +478,8 @@ export interface DroppableProps extends BaseStyleSugarProps {
 /** Headless droppable primitive turning any child subtree into a collision & drop target. */
 export const Droppable = definePrimitive<DroppableProps>({
   tag: "Droppable",
-  allowedProps: new Set(["id", "disabled", "accepts", "dnd_data", "on_drop"]),
+  semanticProps: new Set(["bg", "padding", "radius"]),
+  allowedProps: withDndBoxProps(["id", "disabled", "accepts", "dnd_data", "on_drop"]),
   lowerProps(rawProps, props, ctx) {
     const consumed = new Set<string>(["id", "disabled", "accepts", "data", "onDrop"]);
     lowerRequiredId(rawProps, props, ctx);
@@ -519,7 +524,8 @@ export interface SortableContextProps extends BaseStyleSugarProps {
 /** Headless sortable coordinator registering item order & displacement strategy inside `<DndContext>`. */
 export const SortableContext = definePrimitive<SortableContextProps>({
   tag: "SortableContext",
-  allowedProps: new Set(["id", "items", "dnd_strategy"]),
+  semanticProps: new Set(["bg", "padding", "radius"]),
+  allowedProps: withDndBoxProps(["id", "items", "dnd_strategy"]),
   lowerProps(rawProps, props, ctx) {
     const consumed = new Set<string>(["id", "items", "strategy"]);
     if (rawProps.id !== undefined) {
@@ -589,16 +595,18 @@ export interface SortableItemProps extends DraggableProps {}
 /** Headless sortable item primitive combining `<Draggable>` + `<Droppable>` with live displacement. */
 export const SortableItem = definePrimitive<SortableItemProps>({
   tag: "SortableItem",
-  allowedProps: new Set(["id", "disabled", "handle_only", "dragging_opacity", "dnd_data"]),
+  semanticProps: new Set(["bg", "padding", "radius"]),
+  allowedProps: withDndBoxProps(["id", "disabled", "handle_only", "dragging_opacity", "dnd_data"]),
   lowerProps: lowerDraggableSharedProps,
 });
 
-export interface DragOverlayProps {
+export interface DragOverlayProps extends BaseStyleSugarProps {
   children?: DrakiChild;
 }
 
 /** Floating portal overlay rendering a dragged preview above sibling & scrollable containers. */
 export const DragOverlay = definePrimitive<DragOverlayProps>({
   tag: "DragOverlay",
-  allowedProps: new Set([]),
+  semanticProps: new Set(["bg", "padding", "radius"]),
+  allowedProps: withDndBoxProps([]),
 });

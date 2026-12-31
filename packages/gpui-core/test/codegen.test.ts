@@ -2033,7 +2033,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
     assert.match(
       code,
-      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"close",\s*self\.target_label\.clone\(\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"close",\s*format!\(\s*"\{\{\\"label\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),?\s*\),?\s*\),\s*on_result:\s*Some\(Box::new\(Message::PluginResultStatus\)\)/,
     );
     assert.match(
       code,
@@ -2041,7 +2041,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
     assert.match(
       code,
-      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"focus",\s*self\.target_label\.clone\(\),?\s*\),\s*on_result:\s*None/,
+      /event:\s*draki_gpui_core::PluginEvent::new\(\s*"multi-window",\s*"focus",\s*format!\(\s*"\{\{\\"label\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),?\s*\),?\s*\),\s*on_result:\s*None/,
     );
     assert.match(
       code,

@@ -130,6 +130,15 @@ function emitContractActionArg(
   if (arg.kind === "loop_item") {
     return `${loopItemExpr(arg.var_name, arg.path)}.clone()`;
   }
+  if (
+    arg.kind === "route_pathname" ||
+    arg.kind === "route_hash" ||
+    arg.kind === "route_query" ||
+    arg.kind === "route_error_message" ||
+    arg.kind === "theme_name"
+  ) {
+    return `${emitIrExpr(arg, ctx)}.to_string()`;
+  }
   const code = emitIrExpr(arg, ctx);
   if (
     ctx.hoistPool?.isHoistedIdent(code) &&
@@ -288,16 +297,17 @@ function emitRuntimeExprArg(
     if (expr.kind === "op_call" && USIZE_RETURN_OPS.has(expr.op)) {
       return emitIrExpr(expr, ctx);
     }
-    if (expr.kind === "loop_item") {
-      const code = loopItemExpr(expr.var_name, expr.path);
-      return !getLoopVarInfo(expr.var_name, ctx).owned && expr.path.length === 0
-        ? `(*${code}) as usize`
-        : `(${code}) as usize`;
+    if (expr.kind === "state" && lookupEffectiveLocalStateKind(expr.path, ctx, expr.source) === "int") {
+      return `usize::try_from(${emitIrExpr(expr, ctx)}).unwrap_or(usize::MAX)`;
     }
     const code = emitIrExpr(expr, ctx);
-    return expr.kind === "op_var" && (!expr.path || expr.path.length === 0)
-      ? `(*${code}) as usize`
-      : `(${code}) as usize`;
+    const isBorrowed =
+      (expr.kind === "loop_item" &&
+        !getLoopVarInfo(expr.var_name, ctx).owned &&
+        expr.path.length === 0) ||
+      (expr.kind === "op_var" && (!expr.path || expr.path.length === 0));
+    const numExpr = isBorrowed ? `*${code}` : code;
+    return `{ let __v = (${numExpr}) as f64; if __v.is_finite() && __v >= 0.0 { __v.round() as usize } else { usize::MAX } }`;
   }
   if (kind === "string") {
     if (expr.kind === "literal_string") return `${escapeRustString(expr.value)}.to_string()`;

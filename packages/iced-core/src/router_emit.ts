@@ -36,6 +36,25 @@ import {
 import { emitParallelSlotCode } from "./router/slots_emit.ts";
 import { emitAppTaskTrait } from "./state_emit.ts";
 
+function stringifyDevtoolsManifest(manifest: unknown): string {
+  const includeAbs = process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS === "1";
+  const payload = includeAbs ? manifest : stripDevtoolsAbsFile(manifest);
+  return JSON.stringify(payload);
+}
+
+function stripDevtoolsAbsFile(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripDevtoolsAbsFile);
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "absFile") continue;
+      out[key] = stripDevtoolsAbsFile(child);
+    }
+    return out;
+  }
+  return value;
+}
+
 export interface GenerateAppRouterOptions {
   defaultTheme?: "light" | "dark" | "system";
   devtools?: boolean;
@@ -74,7 +93,7 @@ export function generateAppRouterRs(
       engine: "iced",
       ...(projectDir ? { projectDir } : {}),
     });
-    devtoolsManifestJson = JSON.stringify(manifest);
+    devtoolsManifestJson = stringifyDevtoolsManifest(manifest);
     devtoolsRoutes = new Map(manifest.routes.map((route) => [route.variant, route]));
   }
 

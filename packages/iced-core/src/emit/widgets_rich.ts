@@ -66,7 +66,9 @@ export function emitTooltip(
   if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
   else if (padding) expr += `.padding(${formatFloat(padding.top)})`;
   const delay = readNumber(node.props, "delay", "Tooltip");
-  if (delay !== undefined) expr += `.delay(iced::time::Duration::from_millis(${Math.round(delay)}))`;
+  if (delay !== undefined) {
+    expr += `.delay(iced::time::Duration::from_millis(${Math.max(0, Math.round(delay))}))`;
+  }
   const snap = readBool(node.props, "snap", "Tooltip");
   if (snap !== undefined) expr += `.snap_within_viewport(${snap})`;
   return expr;
@@ -106,32 +108,23 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
       : `iced::widget::markdown::Settings::from(${themeExpr})`;
   return [
     "{",
-    "fn __draki_md_items<'a>(items: Vec<iced::widget::markdown::Item>, settings: iced::widget::markdown::Settings) -> iced::Element<'a, iced::widget::markdown::Uri> {",
-    "let blocks = items.into_iter().enumerate().map(|(i, item)| match item {",
-    "iced::widget::markdown::Item::Heading(level, text) => {",
-    "let sz = match level { iced::widget::markdown::HeadingLevel::H1 => settings.h1_size, iced::widget::markdown::HeadingLevel::H2 => settings.h2_size, iced::widget::markdown::HeadingLevel::H3 => settings.h3_size, iced::widget::markdown::HeadingLevel::H4 => settings.h4_size, iced::widget::markdown::HeadingLevel::H5 => settings.h5_size, iced::widget::markdown::HeadingLevel::H6 => settings.h6_size };",
-    "iced::widget::container(iced::widget::rich_text(text.spans(settings.style)).on_link_click(std::convert::identity).size(sz)).padding(iced::Padding { top: if i > 0 { settings.text_size.0 / 2.0 } else { 0.0 }, right: 0.0, bottom: 0.0, left: 0.0 }).into()",
+    "fn __draki_cached_md_items(source: &str) -> &'static [iced::widget::markdown::Item] {",
+    "    use std::sync::{Mutex, OnceLock};",
+    "    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, &'static [iced::widget::markdown::Item]>>> = OnceLock::new();",
+    "    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));",
+    "    let mut map = cache.lock().unwrap_or_else(|err| err.into_inner());",
+    "    if let Some(items) = map.get(source) {",
+    "        return *items;",
+    "    }",
+    "    let parsed: Vec<iced::widget::markdown::Item> = iced::widget::markdown::parse(source).collect();",
+    "    let leaked: &'static [iced::widget::markdown::Item] = Box::leak(parsed.into_boxed_slice());",
+    "    map.insert(source.to_string(), leaked);",
+    "    leaked",
     "}",
-    "iced::widget::markdown::Item::Paragraph(text) => iced::widget::rich_text(text.spans(settings.style)).size(settings.text_size).on_link_click(std::convert::identity).into(),",
-    "iced::widget::markdown::Item::CodeBlock { lines, .. } => {",
-    "let body = iced::widget::Column::with_children(lines.into_iter().map(|line| iced::widget::rich_text(line.spans(settings.style)).font(settings.style.code_block_font).size(settings.code_size).on_link_click(std::convert::identity).into()).collect::<Vec<iced::Element<'a, iced::widget::markdown::Uri>>>());",
-    "iced::widget::container(body).padding(settings.code_size.0 / 2.0).width(iced::Length::Fill).style(iced::widget::container::rounded_box).into()",
+    `let __draki_md_source: &str = ${srcExpr};`,
+    `iced::widget::markdown::view(__draki_cached_md_items(__draki_md_source), ${resolvedSettings}).map(${mapExpr})`,
     "}",
-    "iced::widget::markdown::Item::List { start, bullets } => iced::widget::Column::with_children(bullets.into_iter().enumerate().map(|(bi, bullet)| {",
-    "let (prefix, sub_items) = match bullet { iced::widget::markdown::Bullet::Point { items } => (match start { Some(n) => format!(\"{}.\", n + bi as u64), None => \"•\".to_string() }, items), iced::widget::markdown::Bullet::Task { items, done } => (if done { \"[x]\".to_string() } else { \"[ ]\".to_string() }, items) };",
-    "iced::widget::Row::new().spacing(settings.spacing.0).push(iced::widget::text(prefix).size(settings.text_size)).push(__draki_md_items(sub_items, settings)).into()",
-    "}).collect::<Vec<iced::Element<'a, iced::widget::markdown::Uri>>>()).spacing(settings.spacing.0).into(),",
-    "iced::widget::markdown::Item::Quote(sub_items) => iced::widget::container(__draki_md_items(sub_items, settings)).padding(iced::Padding { top: 0.0, right: 0.0, bottom: 0.0, left: settings.spacing.0 }).into(),",
-    "iced::widget::markdown::Item::Rule => iced::widget::rule::horizontal(1).into(),",
-    "iced::widget::markdown::Item::Image { title, alt, .. } => if !title.is_empty() { iced::widget::text(title).size(settings.text_size).into() } else { iced::widget::rich_text(alt.spans(settings.style)).size(settings.text_size).on_link_click(std::convert::identity).into() },",
-    "iced::widget::markdown::Item::Table { columns, rows } => { let _ = rows; iced::widget::Row::with_children(columns.into_iter().map(|c| __draki_md_items(c.header, settings)).collect::<Vec<_>>()).spacing(settings.spacing.0).into() }",
-    "});",
-    "iced::widget::Column::with_children(blocks.collect::<Vec<iced::Element<'a, iced::widget::markdown::Uri>>>()).spacing(settings.spacing.0).into()",
-    "}",
-    `let __draki_md_parsed: Vec<iced::widget::markdown::Item> = iced::widget::markdown::parse(${srcExpr}).collect();`,
-    `__draki_md_items(__draki_md_parsed, ${resolvedSettings}).map(${mapExpr})`,
-    "}",
-  ].join(" ");
+  ].join("\n");
 }
 
 export function emitStackOverlay(
@@ -160,7 +153,7 @@ export function emitGrid(
   let expr = `iced::widget::Grid::new()${appendCollectionChildren(node.children, "Grid", ctx, emitNode)}`;
   const dyn = node.dynamic_styles;
   const columns = readNumber(node.props, "columns", "Grid");
-  if (columns !== undefined) expr += `.columns(${columns})`;
+  if (columns !== undefined) expr += `.columns(${Math.max(1, Math.trunc(columns))})`;
   const fluid = readNumber(node.props, "fluid", "Grid");
   if (fluid !== undefined) expr += `.fluid(${formatFloat(fluid)})`;
   const spacing = readNumber(node.props, "spacing", "Grid");
@@ -257,15 +250,16 @@ export function emitQrCode(node: IrNode, ctx: EmitViewContext): string {
   const dataProp = node.props.data;
   if (!dataProp || dataProp.kind !== "state") {
     throw new StaticEvalError(
-      `<QrCode> requires a "data" prop bound to an iced::widget::qr_code::Data state field.`,
+      `<QrCode> requires a "data" prop bound to an Option<iced::widget::qr_code::Data> state field.`,
     );
   }
-  let expr = `iced::widget::qr_code(&${statePathExpr(dataProp.path, ctx, dataProp.source)})`;
+  const dataExpr = statePathExpr(dataProp.path, ctx, dataProp.source);
+  let qrExpr = "iced::widget::qr_code(__qr)";
   const cellSize = readNumber(node.props, "cell_size", "QrCode");
-  if (cellSize !== undefined) expr += `.cell_size(${formatFloat(cellSize)})`;
+  if (cellSize !== undefined) qrExpr += `.cell_size(${formatFloat(cellSize)})`;
   const totalSize = readNumber(node.props, "total_size", "QrCode");
-  if (totalSize !== undefined) expr += `.total_size(${formatFloat(totalSize)})`;
-  return expr;
+  if (totalSize !== undefined) qrExpr += `.total_size(${formatFloat(totalSize)})`;
+  return `match ${dataExpr}.as_ref() { Some(__qr) => ${qrExpr}.into(), None => iced::widget::text("QR payload is too large").into() }`;
 }
 
 function emitHighlightThemeExpr(val: IrNode["props"][string] | undefined, ctx: EmitViewContext): string {

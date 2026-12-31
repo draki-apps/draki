@@ -235,11 +235,14 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
       ? layout.fsSegments.length === 0
       : layout.segments.length === 0;
     if (isTrueRootLayout && layout.ir.window_title && layout.ir.window_title.length > 0) {
+      const layoutRecv = `layouts.${layout.fieldName}`;
       const titleRaw = emitTextChildren(layout.ir.window_title, "Text", {
-        ...(unit.isCombined ? { dataReceiver: "state.data", uiReceiver: "state.ui" } : {}),
+        ...(unit.isCombined
+          ? { dataReceiver: `${layoutRecv}.data`, uiReceiver: `${layoutRecv}.ui` }
+          : { dataReceiver: layoutRecv, uiReceiver: layoutRecv }),
         mode: { kind: "routed_layout", pages: tree.pages },
         autoMessages: unit.autoMessages,
-      }).replace(/\bstate\./g, `self.layouts.${layout.fieldName}.`);
+      });
       col.defaultTitleExpr = titleRaw.startsWith("format!(") ? titleRaw : `(${titleRaw}).to_string()`;
     }
 

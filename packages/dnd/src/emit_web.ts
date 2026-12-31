@@ -1,4 +1,6 @@
 import type { EngineEmitHelpers, IrNode } from "@draki/core";
+import { wrapDndStyle } from "./emit_style.ts";
+
 import type { DndSortingStrategyName, DragDataInput } from "./config.ts";
 import {
   dndEventRustType,
@@ -37,6 +39,11 @@ function emitWebCallback(
   });
 }
 
+
+function finishWebDnd(expr: string, node: IrNode, helpers: EngineEmitHelpers): string {
+  return wrapDndStyle(expr, node, "web", helpers);
+}
+
 export function emitWebDndNode(
   node: IrNode,
   helpers: EngineEmitHelpers,
@@ -70,7 +77,7 @@ export function emitWebDndNode(
         const cb = emitWebCallback(node, propKey, propName, kind, helpers);
         if (cb) expr += `.${method}(${cb})`;
       }
-      return `${expr}.into_web_node()`;
+      return finishWebDnd(`${expr}.into_web_node()`, node, helpers);
     }
 
     case "Draggable": {
@@ -88,7 +95,7 @@ export function emitWebDndNode(
       }
       const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
       if (data) expr += `.data(${emitDragDataRust(data)})`;
-      return `${expr}.into_web_node()`;
+      return finishWebDnd(`${expr}.into_web_node()`, node, helpers);
     }
 
     case "DragHandle": {
@@ -97,7 +104,7 @@ export function emitWebDndNode(
       if (node.props.disabled) {
         expr += `.disabled(${helpers.emitBoolExpr(node.props.disabled)})`;
       }
-      return `${expr}.into_web_node()`;
+      return finishWebDnd(`${expr}.into_web_node()`, node, helpers);
     }
 
     case "Droppable": {
@@ -114,7 +121,7 @@ export function emitWebDndNode(
       if (data) expr += `.data(${emitDragDataRust(data)})`;
       const onDrop = emitWebCallback(node, "on_drop", "onDrop", "drop", helpers);
       if (onDrop) expr += `.on_drop(${onDrop})`;
-      return `${expr}.into_web_node()`;
+      return finishWebDnd(`${expr}.into_web_node()`, node, helpers);
     }
 
     case "SortableContext": {
@@ -128,7 +135,7 @@ export function emitWebDndNode(
         "sorting_strategy",
       );
       if (strategy) expr += `.strategy(${emitSortingStrategyRust(strategy)})`;
-      return `${expr}.into_web_node()`;
+      return finishWebDnd(`${expr}.into_web_node()`, node, helpers);
     }
 
     case "SortableItem": {
@@ -145,12 +152,12 @@ export function emitWebDndNode(
           : "0.35_f32";
       const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
       const dataExpr = data ? emitDragDataRust(data) : "draki_plugin_dnd::DragData::default()";
-      return `${NS}::SortableItem::with_options(${idExpr}, ${disabledExpr}, ${handleOnly}, ${opacity}, ${dataExpr}, ${child}).into_web_node()`;
+      return finishWebDnd(`${NS}::SortableItem::with_options(${idExpr}, ${disabledExpr}, ${handleOnly}, ${opacity}, ${dataExpr}, ${child}).into_web_node()`, node, helpers);
     }
 
     case "DragOverlay": {
       const child = helpers.emitSingleChild(node.children, "DragOverlay");
-      return `${NS}::DragOverlay::new(${child}).into_web_node()`;
+      return finishWebDnd(`${NS}::DragOverlay::new(${child}).into_web_node()`, node, helpers);
     }
 
     default:

@@ -688,14 +688,17 @@ export function applyWebStyles(
     }
   }
 
-  const disabledLight = buildWebStyleExpr(
-    emitVisualStyleMethods(states?.disabled, node.tag, node.props),
-  );
+  const disabledLight = buildWebStyleExpr([
+    ...emitVisualStyleMethods(states?.disabled, node.tag, node.props),
+    ...emitDynamicStyleMethods(dynamicStates?.disabled, node.tag, ctx),
+  ]);
   const disabledDark = buildWebStyleExpr(
     emitVisualStyleMethods(darkStates?.disabled, node.tag, node.props),
   );
-  const hasDisabledStyles =
-    Boolean(opts.disabledExpr) && Boolean(disabledLight || disabledDark);
+  const disabledExpr =
+    opts.disabledExpr ??
+    (node.props.disabled ? emitBoolExpr(node.props.disabled, ctx, "disabled") : undefined);
+  const hasDisabledStyles = Boolean(disabledExpr) && Boolean(disabledLight || disabledDark);
 
   const mergedStyleExpr = buildWebStyleExpr([...baseMethods, ...dynamicMethods]);
   const darkSuffix = combinedDarkStyleExpr ? `.dark_style(${combinedDarkStyleExpr})` : "";
@@ -715,7 +718,7 @@ export function applyWebStyles(
   stmts.push(`let mut __el = ${baseExpr}${staticSuffix};`);
   stmts.push(...darkPseudoStmts);
   stmts.push(...dataStmts);
-  if (hasDisabledStyles && opts.disabledExpr) {
+  if (hasDisabledStyles && disabledExpr) {
     const dParts: string[] = [];
     if (disabledLight) {
       dParts.push(
@@ -725,7 +728,7 @@ export function applyWebStyles(
       );
     }
     if (disabledDark) dParts.push(`__el = __el.dark_style(${disabledDark});`);
-    stmts.push(`if ${opts.disabledExpr} { ${dParts.join(" ")} }`);
+    stmts.push(`if ${disabledExpr} { ${dParts.join(" ")} }`);
   }
   stmts.push("__el");
   return `{\n${stmts.join("\n")}\n}`;

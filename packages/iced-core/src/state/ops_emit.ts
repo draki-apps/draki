@@ -341,8 +341,14 @@ function emitI18nPayloadExpr(
       const valArg = op.args[i + 1]!;
       if (keyArg.kind === "string") {
         const parsedKey = parseI18nTypedKey(keyArg.value);
+        const hasAmbiguousStrippedSuffix =
+          parsedKey.hint !== undefined && parseI18nTypedKey(parsedKey.name).hint !== undefined;
         const val = emitI18nJsonValueExpr(valArg, parsedKey.hint, cb);
-        if (!val.nativeTypeMatchesHint || seenKeys.has(parsedKey.name)) {
+        if (
+          hasAmbiguousStrippedSuffix ||
+          !val.nativeTypeMatchesHint ||
+          seenKeys.has(parsedKey.name)
+        ) {
           useObject = false;
         }
         seenKeys.add(parsedKey.name);
@@ -399,6 +405,9 @@ function emitPluginPayloadExpr(
     if (op.command === "open" && op.args.length >= 9) {
       return `format!("{{\\"label\\":{},\\"route\\":{},\\"title\\":{},\\"width\\":{},\\"height\\":{},\\"decorations\\":{},\\"resizable\\":{},\\"alwaysOnTop\\":{},\\"focusIfExists\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[2]!, cb)}), ${cb.emitEffectArgExpr(op.args[3]!)}, ${cb.emitEffectArgExpr(op.args[4]!)}, ${cb.emitEffectArgExpr(op.args[5]!)}, ${cb.emitEffectArgExpr(op.args[6]!)}, ${cb.emitEffectArgExpr(op.args[7]!)}, ${cb.emitEffectArgExpr(op.args[8]!)})`;
     }
+    if ((op.command === "close" || op.command === "focus") && op.args.length >= 1) {
+      return `format!("{{\\"label\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}))`;
+    }
     if (op.command === "navigate" && op.args.length >= 2) {
       return `format!("{{\\"label\\":{},\\"route\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}))`;
     }
@@ -407,6 +416,15 @@ function emitPluginPayloadExpr(
     }
     if (op.command === "set_size" && op.args.length >= 3) {
       return `format!("{{\\"label\\":{},\\"width\\":{},\\"height\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), ${cb.emitEffectArgExpr(op.args[1]!)}, ${cb.emitEffectArgExpr(op.args[2]!)})`;
+    }
+    if (op.command === "set_position" && op.args.length >= 3) {
+      return `format!("{{\\"label\\":{},\\"x\\":{},\\"y\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), ${cb.emitEffectArgExpr(op.args[1]!)}, ${cb.emitEffectArgExpr(op.args[2]!)})`;
+    }
+    if (op.command === "set_visible" && op.args.length >= 2) {
+      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), ${cb.emitEffectArgExpr(op.args[1]!)})`;
+    }
+    if (op.command === "set_always_on_top" && op.args.length >= 2) {
+      return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), ${cb.emitEffectArgExpr(op.args[1]!)})`;
     }
     if (op.command === "broadcast" && op.args.length >= 3) {
       return `format!("{{\\"from\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${emitEffectArgAsStrRef(op.args[0]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[1]!, cb)}), super::__draki_json_string(${emitEffectArgAsStrRef(op.args[2]!, cb)}))`;
@@ -566,6 +584,9 @@ export function emitSingleLocalOp(
     case "cycle_string": {
       const field = assertIdent(op.field, "state field");
       const decl = cb.getDecl(field);
+      if (op.options.length === 0) {
+        throw new StaticEvalError(`cycle_string on "${field}" requires at least one option.`);
+      }
       const list = op.options.map(escapeRustString).join(", ");
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope && decl.kind === "string") {
@@ -984,7 +1005,7 @@ export function emitSingleLocalOp(
       cb.markAsync();
       return {
         bodyLines: [],
-        taskExpr: `iced::clipboard::write(${cb.emitEffectArgExpr(op.value)})`,
+        taskExpr: `iced::clipboard::write(${cb.emitEffectArgAsString(op.value)})`,
       };
     }
     case "clipboard_read": {

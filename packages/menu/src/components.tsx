@@ -8,6 +8,7 @@ import {
   StaticEvalError,
   Text,
   batch,
+  getActiveStylePlugin,
   pluginEffect,
   type BatchableAction,
   type DrakiChild,
@@ -99,9 +100,19 @@ const DEFAULT_BAR_STYLE: DrakiStyleObject = {
   width: "100%",
   padding: 4,
   backgroundColor: "#f4f4f5",
+  color: "#18181b",
   borderBottomWidth: 1,
   borderColor: "#e4e4e7",
 };
+
+const DEFAULT_BAR_DARK_STYLE: DrakiStyleObject = {
+  backgroundColor: "#18181b",
+  color: "#fafafa",
+  borderColor: "#27272a",
+};
+
+const DEFAULT_BAR_DARK_CLASS =
+  "dark:bg-zinc-900 dark:text-zinc-100 dark:border-zinc-800";
 
 const DEFAULT_ITEM_STYLE: DrakiStyleObject = {
   padding: "4px 8px",
@@ -221,12 +232,13 @@ export function MenuBar({
 }: MenuBarProps): DrakiElement {
   validateMenuBarConfig(config);
 
-  const mergedClasses = [classAttr, className]
+  const darkClass = getActiveStylePlugin() ? DEFAULT_BAR_DARK_CLASS : undefined;
+  const mergedClasses = [classAttr, className, darkClass]
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
     .join(" ");
   const resolvedBarClass = mergedClasses.length > 0 ? mergedClasses : undefined;
   const resolvedBarStyle =
-    style ?? (resolvedBarClass === undefined ? DEFAULT_BAR_STYLE : undefined);
+    style ?? (classAttr || className ? undefined : DEFAULT_BAR_STYLE);
   const itemCtx: ItemRenderContext = {
     onItemClick,
     itemClass,
@@ -237,6 +249,7 @@ export function MenuBar({
   return (
     <Container
       data-menu-bar="true"
+      darkStyle={DEFAULT_BAR_DARK_STYLE}
       {...(resolvedBarClass ? { class: resolvedBarClass } : {})}
       {...(resolvedBarStyle ? { style: resolvedBarStyle } : {})}
     >

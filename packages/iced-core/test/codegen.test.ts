@@ -3460,7 +3460,7 @@ describe("@draki/iced-core codegen", () => {
     );
     assert.match(
       code,
-      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"close",\s*self\.target_label\.clone\(\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"close",\s*format!\(\s*"\{\{\\"label\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),?\s*\),?\s*\),\s*Some\(Message::PluginResultStatus\)/,
     );
     assert.match(
       code,
@@ -3468,7 +3468,7 @@ describe("@draki/iced-core codegen", () => {
     );
     assert.match(
       code,
-      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"focus",\s*self\.target_label\.clone\(\),?\s*\),\s*None/,
+      /draki_runtime::PluginEvent::new\(\s*"multi-window",\s*"focus",\s*format!\(\s*"\{\{\\"label\\":\{\}\}\}",\s*super::__draki_json_string\(&self\.target_label\),?\s*\),?\s*\),\s*None/,
     );
     assert.match(
       code,
@@ -6774,12 +6774,13 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /\.on_scroll\(\{[\s\S]*?OnScrollPing[\s\S]*?move \|_\| __draki_msg\.clone\(\)/);
 
     // Markdown.source parity + onLinkClick wiring
-    assert.match(code, /iced::widget::markdown::parse\("# Static Heading\\n\\nBody text"\)/);
-    assert.match(code, /iced::widget::markdown::parse\(AsRef::<str>::as_ref\(&state\.ui\.md_src\)\)/);
+    assert.match(code, /let __draki_md_source: &str = "# Static Heading\\n\\nBody text";/);
+    assert.match(code, /let __draki_md_source: &str = AsRef::<str>::as_ref\(&state\.ui\.md_src\);/);
     assert.match(
       code,
-      /iced::widget::markdown::parse\(AsRef::<str>::as_ref\(&state\.ui\.md_src\)\)[\s\S]*?\.map\(\|v\|[\s\S]*?SetMdSrc\(v\)/,
+      /iced::widget::markdown::view\(\s*__draki_cached_md_items\(\s*__draki_md_source\s*\),[\s\S]*?\.map\(\s*(?:move\s+)?\|v\|[\s\S]*?SetMdSrc\(\s*v\s*\)/,
     );
+    assert.match(code, /iced::widget::markdown::parse\(source\)/);
     assert.match(
       code,
       /Settings::with_text_size\(\s*15\.0_f32,\s*to_iced_theme\(theme_mode\.mode\),?\s*\)/,

@@ -146,7 +146,8 @@ function executeStep(world: A11yBddWorld, step: BddStep): void {
     case "the semantic tree is converted via to_accesskit_update": {
       assert.ok(world.rawTree && world.nodeA11yAttrs, "annotated JSX tree must be prepared");
       world.loweredTree = validateAndLowerNode(world.rawTree);
-      // Verify the emitted data-a11y-* attributes that feed the Rust AccessKit bridge.
+      // TypeScript coverage stops at static data-a11y-* attributes on the lowered IR.
+      // It does not call the Rust `to_accesskit_update` bridge.
       assert.equal(world.nodeA11yAttrs.window["data-a11y-role"], "window");
       assert.equal(world.nodeA11yAttrs.window["data-a11y-label"], "Draki");
       assert.equal(world.nodeA11yAttrs.heading["data-a11y-role"], "heading");
@@ -162,6 +163,7 @@ function executeStep(world: A11yBddWorld, step: BddStep): void {
     }
 
     case "the resulting accesskit::TreeUpdate contains TreeInfo with root and toolkit metadata": {
+      // TS checks the lowered data-a11y-* markers only, not an accesskit::TreeUpdate value.
       const root = world.loweredTree!;
       const rootAttrs = new Set(root.debug?.dataAttrs ?? []);
       assert.ok(rootAttrs.has("a11y-role"), "root missing data-a11y-role");
@@ -178,6 +180,7 @@ function executeStep(world: A11yBddWorld, step: BddStep): void {
     }
 
     case "every reachable node maps to its corresponding accesskit::Role, Toggled, Live, Rect, and zero-based level": {
+      // TS asserts the static data-a11y-* role/state markers, not AccessKit Role/Toggled/Rect values.
       const landmarkChild = world.loweredTree!.children[0];
       assert.equal(landmarkChild?.kind, "node");
       const children = landmarkChild.node.children;
@@ -477,6 +480,7 @@ function executeStep(world: A11yBddWorld, step: BddStep): void {
     }
 
     case "a compliant accessible tree passes both Rust and TypeScript audits with zero findings": {
+      // This TypeScript step runs auditIrTree only. The Rust audit_tree path is covered separately.
       const cleanIr = validateAndLowerNode(
         <Container style={{ backgroundColor: "#ffffff" }}>
           <Column>

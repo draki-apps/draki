@@ -55,6 +55,7 @@ export type ButtonProps = Omit<CoreButtonProps, "class" | "className" | "size"> 
     class?: string;
     children?: DrakiChild;
     [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+    [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
   };
 
 /** Shadcn-style native Button primitive with CVA variants & dark/light support. */
@@ -82,6 +83,7 @@ export type NavButtonProps = Omit<LinkProps, "class" | "className" | "size"> &
     class?: string;
     children?: DrakiChild;
     [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+    [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
   };
 
 /** Shadcn-style navigation Link styled with buttonVariants. */

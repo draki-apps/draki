@@ -1,4 +1,6 @@
 import type { EngineEmitHelpers, IrNode } from "@draki/core";
+import { wrapDndStyle } from "./emit_style.ts";
+
 import type { DndSortingStrategyName, DragDataInput } from "./config.ts";
 import {
   dndEventRustType,
@@ -37,6 +39,11 @@ function emitGpuiCallback(
   });
 }
 
+
+function finishGpuiDnd(expr: string, node: IrNode, helpers: EngineEmitHelpers): string {
+  return wrapDndStyle(expr, node, "gpui", helpers);
+}
+
 export function emitGpuiDndNode(
   node: IrNode,
   helpers: EngineEmitHelpers,
@@ -72,7 +79,7 @@ export function emitGpuiDndNode(
         const cb = emitGpuiCallback(node, propKey, propName, kind, helpers);
         if (cb) expr += `.${method}(${cb})`;
       }
-      return `${expr}.into_any_element()`;
+      return finishGpuiDnd(`${expr}.into_any_element()`, node, helpers);
     }
 
     case "Draggable": {
@@ -90,7 +97,7 @@ export function emitGpuiDndNode(
       }
       const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
       if (data) expr += `.data(${emitDragDataRust(data)})`;
-      return `${expr}.into_any_element()`;
+      return finishGpuiDnd(`${expr}.into_any_element()`, node, helpers);
     }
 
     case "DragHandle": {
@@ -99,7 +106,7 @@ export function emitGpuiDndNode(
       if (node.props.disabled) {
         expr += `.disabled(${helpers.emitBoolExpr(node.props.disabled)})`;
       }
-      return `${expr}.into_any_element()`;
+      return finishGpuiDnd(`${expr}.into_any_element()`, node, helpers);
     }
 
     case "Droppable": {
@@ -116,7 +123,7 @@ export function emitGpuiDndNode(
       if (data) expr += `.data(${emitDragDataRust(data)})`;
       const onDrop = emitGpuiCallback(node, "on_drop", "onDrop", "drop", helpers);
       if (onDrop) expr += `.on_drop(${onDrop})`;
-      return `${expr}.into_any_element()`;
+      return finishGpuiDnd(`${expr}.into_any_element()`, node, helpers);
     }
 
     case "SortableContext": {
@@ -130,7 +137,7 @@ export function emitGpuiDndNode(
         "sorting_strategy",
       );
       if (strategy) expr += `.strategy(${emitSortingStrategyRust(strategy)})`;
-      return `${expr}.into_any_element()`;
+      return finishGpuiDnd(`${expr}.into_any_element()`, node, helpers);
     }
 
     case "SortableItem": {
@@ -147,12 +154,12 @@ export function emitGpuiDndNode(
           : "0.35_f32";
       const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
       const dataExpr = data ? emitDragDataRust(data) : "draki_plugin_dnd::DragData::default()";
-      return `${NS}::SortableItem::with_options(${idExpr}, ${disabledExpr}, ${handleOnly}, ${opacity}, ${dataExpr}, ${child}).into_any_element()`;
+      return finishGpuiDnd(`${NS}::SortableItem::with_options(${idExpr}, ${disabledExpr}, ${handleOnly}, ${opacity}, ${dataExpr}, ${child}).into_any_element()`, node, helpers);
     }
 
     case "DragOverlay": {
       const child = helpers.emitSingleChild(node.children, "DragOverlay");
-      return `${NS}::DragOverlay::new(${child}).into_any_element()`;
+      return finishGpuiDnd(`${NS}::DragOverlay::new(${child}).into_any_element()`, node, helpers);
     }
 
     default:

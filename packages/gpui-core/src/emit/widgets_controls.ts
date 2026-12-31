@@ -246,7 +246,7 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
   const checkedExpr = node.props.checked
     ? emitBoolExpr(node.props.checked, ctx, "checked")
     : node.props.selected
-      ? `AsRef::<str>::as_ref(&(${emitAsStrExpr(node.props.selected, ctx)})) == AsRef::<str>::as_ref(&(${emitAsStrExpr(node.props.value, ctx)}))`
+      ? `(${emitAsStrExpr(node.props.selected, ctx)}) == (${emitAsStrExpr(node.props.value, ctx)})`
       : "false";
 
   let expr = `gpui_component::radio::Radio::new(${idExpr}).checked(${checkedExpr})`;
@@ -270,7 +270,8 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
         ctx,
         "__val.clone()",
       );
-      expr += `.on_change({ let __draki_app = cx.entity(); let __val = (${valueExpr}).to_string(); ${preLet}move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
+      const ownedValue = valueExpr.endsWith(".to_string()") ? valueExpr : `(${valueExpr}).to_string()`;
+      expr += `.on_change({ let __draki_app = cx.entity(); let __val = ${ownedValue}; ${preLet}move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
     }
   }
   return `${applyGpuiStyles(expr, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;

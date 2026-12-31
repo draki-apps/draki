@@ -2,6 +2,7 @@
 /** @jsxImportSource @draki/core */
 import {
   type BoolInput,
+  type NumInput,
   type StrInput,
   type DrakiChild,
 } from "@draki/core";
@@ -27,6 +28,8 @@ export interface DialogProps {
   footer?: DrakiChild;
   className?: string;
   children?: DrakiChild;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Shadcn-style native Modal Dialog with smooth entrance Motion animation. */
@@ -38,6 +41,7 @@ export function Dialog({
   footer,
   className,
   children,
+  ...rest
 }: DialogProps) {
   return (
     <Modal
@@ -53,7 +57,7 @@ export function Dialog({
         animate={{ y: 0, scale: 1, opacity: 1 }}
         transition={springs.modal}
       >
-        <Column class="w-full gap-4">
+        <Column {...rest} class="w-full gap-4">
           <Column class="w-full gap-1">
             <Text class="text-base font-semibold text-zinc-950 dark:text-zinc-50">
               {title}

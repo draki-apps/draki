@@ -211,37 +211,47 @@ function emitPrefixMatchCondition(segments: RouteSegment[]): {
   return { cond: checks.join(" && "), paramBindings };
 }
 
+function escapeFormatLiteral(raw: string): string {
+  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
+}
+
 function emitRouteToPathnameArm(
   page: Pick<PageIrEntry, "segments" | "variantName" | "params">,
 ): string {
+  const variantIdent = assertIdent(page.variantName, "route variant");
+  const safeParams = page.params.map((param) => assertIdent(param, "route param"));
   if (page.segments.length === 0) {
-    return `            Route::${page.variantName} => "/".to_string(),`;
+    return `            Route::${variantIdent} => "/".to_string(),`;
   }
-  if (page.params.length === 0) {
+  if (safeParams.length === 0) {
     const literalPath = "/" + page.segments.map((s) => s.name).join("/");
-    return `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`;
+    return `            Route::${variantIdent} => ${JSON.stringify(literalPath)}.to_string(),`;
   }
 
   const last = page.segments[page.segments.length - 1]!;
-  const bindings = page.params.join(", ");
+  const bindings = safeParams.join(", ");
 
   if (isCatchAllSegment(last)) {
     const prefix = page.segments.slice(0, -1);
     const prefixParams = prefix.filter(isParamSegment).map((s) => s.name);
+    const lastIdent = assertIdent(last.name, "route param");
     if (prefix.length === 0) {
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
+      return `            Route::${variantIdent} { ${bindings} } => { let __draki_rest = ${lastIdent}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
     }
     if (prefixParams.length === 0) {
       const prefixLiteral = "/" + prefix.map((s) => s.name).join("/");
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixLiteral}/{}`)}, __draki_rest) } }`;
+      const prefixFmt = escapeFormatLiteral(prefixLiteral);
+      return `            Route::${variantIdent} { ${bindings} } => { let __draki_rest = ${lastIdent}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, __draki_rest) } }`;
     }
-    const prefixFmt = "/" + prefix.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
-    const prefixArgs = prefixParams.join(", ");
-    return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${last.name}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
+    const prefixFmt =
+      "/" + prefix.map((s) => (s.kind === "static" ? escapeFormatLiteral(s.name) : "{}")).join("/");
+    const prefixArgs = prefixParams.map((name) => assertIdent(name, "route param")).join(", ");
+    return `            Route::${variantIdent} { ${bindings} } => { let __draki_rest = ${lastIdent}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
   }
 
-  const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
-  return `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`;
+  const fmt =
+    "/" + page.segments.map((s) => (s.kind === "static" ? escapeFormatLiteral(s.name) : "{}")).join("/");
+  return `            Route::${variantIdent} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${bindings}),`;
 }
 
 function emitInitialUrl(segments: RouteSegment[]): string {
@@ -939,6 +949,8 @@ function emitParallelSlot(
 interface EmittedGpuiBoundaryMeta {
   entry: RouteBoundaryEntry;
   hasState: boolean;
+  isCombined: boolean;
+  autoMessages?: AutoMessageCollector;
   paramsType?: string;
   shortcutHelperFnName?: string;
 }
@@ -1061,7 +1073,14 @@ function emitGpuiBoundaryUnit(
     ].join("\n"),
   );
 
-  return { entry, hasState: unit.hasState, paramsType, shortcutHelperFnName };
+  return {
+    entry,
+    hasState: unit.hasState,
+    isCombined: unit.isCombined,
+    autoMessages: unit.autoMessages,
+    paramsType,
+    shortcutHelperFnName,
+  };
 }
 
 function emitGpuiBoundaryShortcutCallExpr(
@@ -1215,6 +1234,25 @@ function wrapGpuiInLayouts(
   return `{ ${stmts.join(" ")} }`;
 }
 
+function stringifyDevtoolsManifest(manifest: unknown): string {
+  const includeAbs = process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS === "1";
+  const payload = includeAbs ? manifest : stripDevtoolsAbsFile(manifest);
+  return JSON.stringify(payload);
+}
+
+function stripDevtoolsAbsFile(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripDevtoolsAbsFile);
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "absFile") continue;
+      out[key] = stripDevtoolsAbsFile(child);
+    }
+    return out;
+  }
+  return value;
+}
+
 export interface GpuiEmitConfig {
   defaultTheme?: "light" | "dark" | "system";
   /** Declarative initial window settings from `draki.json`. */
@@ -1230,7 +1268,14 @@ export interface GpuiEmitConfig {
 }
 
 function formatGpuiF32(n: number): string {
-  return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
+  if (Number.isNaN(n)) return "f32::NAN";
+  if (n === Infinity) return "f32::INFINITY";
+  if (n === -Infinity) return "f32::NEG_INFINITY";
+  if (Object.is(n, -0)) return "0.0_f32";
+  if (!Number.isFinite(Math.fround(n))) return n > 0 ? "f32::INFINITY" : "f32::NEG_INFINITY";
+  const text = String(n);
+  if (text.includes(".") || text.includes("e") || text.includes("E")) return `${text}_f32`;
+  return `${text}.0_f32`;
 }
 
 /** Generates a complete, compiling GPUI 0.3 + `gpui-component 1.1` Rust application module (`mod.rs`). */
@@ -1426,11 +1471,14 @@ export function generateGpuiAppRs(
       ? layout.fsSegments.length === 0
       : layout.segments.length === 0;
     if (isTrueRootLayout && layout.ir.window_title && layout.ir.window_title.length > 0) {
+      const layoutRecv = `self.layouts.${layout.fieldName}`;
       const titleRaw = emitOwnedTextChildren(layout.ir.window_title, "Text", {
-        ...(unit.isCombined ? { dataReceiver: "state.data", uiReceiver: "state.ui" } : {}),
+        ...(unit.isCombined
+          ? { dataReceiver: `${layoutRecv}.data`, uiReceiver: `${layoutRecv}.ui` }
+          : { dataReceiver: layoutRecv, uiReceiver: layoutRecv }),
         mode: { kind: "routed_layout", pages: tree.pages },
         autoMessages: unit.autoMessages,
-      }).replace(/\bstate\./g, `self.layouts.${layout.fieldName}.`);
+      });
       col.defaultTitleExpr = titleRaw.startsWith("format!(") ? titleRaw : `(${titleRaw}).to_string()`;
     }
 
@@ -2193,14 +2241,18 @@ export function generateGpuiAppRs(
       ? `${JSON.stringify(windowTitle)}.to_string()`
       : '"Draki App".to_string()';
   const defaultTitleExpr = col.defaultTitleExpr ?? fallbackTitleExpr;
-  const rootNotFoundEntry = notFoundEntries.find((b) =>
-    b.fsSegments ? b.fsSegments.length === 0 : b.segments.length === 0,
-  );
   const notFoundTitleExpr =
-    rootNotFoundEntry?.ir.window_title && rootNotFoundEntry.ir.window_title.length > 0
+    rootNotFound?.entry.ir.window_title && rootNotFound.entry.ir.window_title.length > 0
       ? (() => {
-          const raw = emitOwnedTextChildren(rootNotFoundEntry.ir.window_title, "Text", {
+          const boundaryRecv = `self.boundaries.${rootNotFound.entry.fieldName}`;
+          const raw = emitOwnedTextChildren(rootNotFound.entry.ir.window_title, "Text", {
+            ...(rootNotFound.hasState
+              ? rootNotFound.isCombined
+                ? { dataReceiver: `${boundaryRecv}.data`, uiReceiver: `${boundaryRecv}.ui` }
+                : { dataReceiver: boundaryRecv, uiReceiver: boundaryRecv }
+              : {}),
             mode: { kind: "routed_page", pages: tree.pages },
+            autoMessages: rootNotFound.autoMessages,
           });
           return raw.startsWith("format!(") ? raw : `(${raw}).to_string()`;
         })()
@@ -2224,7 +2276,7 @@ export function generateGpuiAppRs(
   const slotSyncExprs = slotMeta.map((s) => `self.${s.fieldName}.sync_for_pathname(pathname)`);
   const manifestConsts = devtoolsManifest
     ? [
-        `const DRAKI_DEVTOOLS_MANIFEST_JSON: &str = ${emitRustRawString(JSON.stringify(devtoolsManifest))};`,
+        `const DRAKI_DEVTOOLS_MANIFEST_JSON: &str = ${emitRustRawString(stringifyDevtoolsManifest(devtoolsManifest))};`,
         "",
       ]
     : [];
@@ -2478,11 +2530,16 @@ export function generateGpuiAppRs(
     "",
     "    fn mount(&mut self) -> GpuiEffect<AppMessage> {",
     "        let pathname = self.router.pathname().to_string();",
+    "        let page_fx = if self.router.current_route::<Route>().is_some() {",
+    "            self.page.on_mount(&pathname)",
+    "        } else {",
+    "            GpuiEffect::None",
+    "        };",
     "        GpuiEffect::Batch(vec![",
     "            self.layouts.on_mount(&pathname),",
     ...(hasBoundaryState ? ["            self.boundaries.on_mount(&pathname),"] : []),
     "            self.slots.on_mount(&pathname),",
-    "            self.page.on_mount(&pathname),",
+    "            page_fx,",
     "        ])",
     "    }",
     "",
@@ -2845,6 +2902,28 @@ export function generateGpuiAppRs(
     "                    Some('n') => out.push('\\n'),",
     "                    Some('r') => out.push('\\r'),",
     "                    Some('t') => out.push('\\t'),",
+    "                    Some('b') => out.push('\\u{0008}'),",
+    "                    Some('f') => out.push('\\u{000c}'),",
+    "                    Some('u') => {",
+    "                        let mut hex = String::new();",
+    "                        let mut ok = true;",
+    "                        for _ in 0..4 {",
+    "                            match chars.next() {",
+    "                                Some(h) if h.is_ascii_hexdigit() => hex.push(h),",
+    "                                _ => {",
+    "                                    ok = false;",
+    "                                    break;",
+    "                                }",
+    "                            }",
+    "                        }",
+    "                        if ok && let Ok(code) = u32::from_str_radix(&hex, 16) && let Some(decoded) = char::from_u32(code) {",
+    "                            out.push(decoded);",
+    "                        } else {",
+    "                            out.push('\\\\');",
+    "                            out.push('u');",
+    "                            out.push_str(&hex);",
+    "                        }",
+    "                    }",
     "                    Some(other) => {",
     "                        out.push('\\\\');",
     "                        out.push(other);",
@@ -2903,6 +2982,7 @@ export function generateGpuiAppRs(
     "pub struct AppBuilder {",
     "    lifecycle: std::sync::Mutex<__DrakiGpuiPendingLifecycle>,",
     "    window: HostWindowConfig,",
+    "    guards: Vec<std::sync::Arc<dyn RouteGuard>>,",
     "}",
     "",
     "#[allow(clippy::needless_update)]",
@@ -2910,6 +2990,7 @@ export function generateGpuiAppRs(
     "    fn default() -> Self {",
     "        Self {",
     "            lifecycle: std::sync::Mutex::new(__DrakiGpuiPendingLifecycle::new()),",
+    "            guards: Vec::new(),",
     "            window: HostWindowConfig {",
     ...(windowTitle !== undefined
       ? [`                title: Some(${JSON.stringify(windowTitle)}.to_string()),`]
@@ -3155,6 +3236,16 @@ export function generateGpuiAppRs(
     "        self",
     "    }",
     "",
+    "    pub fn guard<G: RouteGuard + 'static>(mut self, guard: G) -> Self {",
+    "        self.guards.push(std::sync::Arc::new(guard));",
+    "        self",
+    "    }",
+    "",
+    "    pub fn add_guard(mut self, guard: std::sync::Arc<dyn RouteGuard>) -> Self {",
+    "        self.guards.push(guard);",
+    "        self",
+    "    }",
+    "",
     "    pub fn handle(&self) -> AppHandle {",
     "        let shared = {",
     '            let mut pending = self.lifecycle.lock().expect("gpui app builder mutex poisoned");',
@@ -3221,7 +3312,7 @@ export function generateGpuiAppRs(
           "                } else {",
           "                    None",
           "                };",
-          "                App::new_for_window(",
+          "                let mut app = App::new_for_window(",
           "                    window,",
           "                    cx,",
           "                    std::sync::Arc::clone(&view_lifecycle),",
@@ -3229,7 +3320,11 @@ export function generateGpuiAppRs(
           "                    open_ctx.initial_route.as_deref(),",
           "                    title_override,",
           "                    prebuilt_state,",
-          "                )",
+          "                );",
+          "                for guard in route_guards.iter().cloned() {",
+          "                    app.state.router.add_guard(guard);",
+          "                }",
+          "                app",
           "            },",
           "            App::handle_host_command,",
           "        );",
@@ -3266,14 +3361,18 @@ export function generateGpuiAppRs(
           "                } else {",
           "                    open_ctx.title_override",
           "                };",
-          "                App::new_for_window(",
+          "                let mut app = App::new_for_window(",
           "                    window,",
           "                    cx,",
           "                    std::sync::Arc::clone(&view_lifecycle),",
           "                    open_ctx.label,",
           "                    open_ctx.initial_route.as_deref(),",
           "                    title_override,",
-          "                )",
+          "                );",
+          "                for guard in route_guards.iter().cloned() {",
+          "                    app.state.router.add_guard(guard);",
+          "                }",
+          "                app",
           "            },",
           "            App::handle_host_command,",
           "        );",

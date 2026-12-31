@@ -118,6 +118,15 @@ function emitContractActionArg(
   if (arg.kind === "loop_item") {
     return `${loopItemExpr(arg.var_name, arg.path)}.clone()`;
   }
+  if (
+    arg.kind === "route_pathname" ||
+    arg.kind === "route_hash" ||
+    arg.kind === "route_query" ||
+    arg.kind === "route_error_message" ||
+    arg.kind === "theme_name"
+  ) {
+    return `${emitIrExpr(arg, ctx)}.to_string()`;
+  }
   const code = emitIrExpr(arg, ctx);
   if (
     ctx.hoistPool?.isHoistedIdent(code) &&
@@ -230,9 +239,16 @@ function emitDynamicActionArg(arg: ActionPayloadArg, ctx: EmitViewContext): stri
       if (arg.expr.kind === "op_call" && USIZE_RETURN_OPS.has(arg.expr.op)) {
         return emitIrExpr(arg.expr, ctx);
       }
+      if (
+        arg.expr.kind === "state" &&
+        resolveUiStateField(arg.expr.path, ctx, arg.expr.source, arg.expr.index_var, arg.expr.key_expr)
+          ?.fieldKind === "int"
+      ) {
+        return `usize::try_from(${emitIrExpr(arg.expr, ctx)}).unwrap_or(usize::MAX)`;
+      }
       const code = emitIrExpr(arg.expr, ctx);
-      const deref = isBorrowedScalarExpr(arg.expr, ctx) ? `(*${code})` : `(${code})`;
-      return `${deref} as usize`;
+      const numExpr = isBorrowedScalarExpr(arg.expr, ctx) ? `*${code}` : code;
+      return `{ let __v = (${numExpr}) as f64; if __v.is_finite() && __v >= 0.0 { __v.round() as usize } else { usize::MAX } }`;
     }
     case "string": {
       const code = emitIrExpr(arg.expr, ctx);

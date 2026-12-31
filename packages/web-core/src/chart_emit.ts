@@ -16,7 +16,7 @@ import {
   type IrNode,
 } from "@draki/core";
 import { applyWebStyles } from "./style_emit.ts";
-import { emitAppMessageExpr, isUnitActionValue } from "./emit/actions.ts";
+import { emitAppMessageExpr, emitWebValueCallback, isUnitActionValue } from "./emit/actions.ts";
 import type { EmitViewContext } from "./emit/context.ts";
 import { emitIrExpr } from "./emit/expr.ts";
 import {
@@ -245,8 +245,14 @@ export function emitChart(node: IrNode, ctx: EmitViewContext): string {
 
   let base = `draki_web_core::chart(${chartSpecRust}, ${formatFloat(widthPx)}, ${formatFloat(heightPx)})`;
   const onPointClick = node.props.on_point_click;
-  if (onPointClick && isUnitActionValue(onPointClick)) {
-    base += `.on_click(${emitAppMessageExpr(onPointClick, "Chart", "onPointClick", ctx)})`;
+  if (onPointClick) {
+    if (isUnitActionValue(onPointClick)) {
+      base += `.on_click(${emitAppMessageExpr(onPointClick, "Chart", "onPointClick", ctx)})`;
+    } else if (onPointClick.kind === "local_setter" && onPointClick.valueKind === "number") {
+      base += `.on_slide(${emitWebValueCallback(onPointClick, "Chart", "onPointClick", ctx, "f32")})`;
+    } else {
+      base += `.on_select(${emitWebValueCallback(onPointClick, "Chart", "onPointClick", ctx, "String")})`;
+    }
   }
   return applyWebStyles(base, node, ctx);
 }

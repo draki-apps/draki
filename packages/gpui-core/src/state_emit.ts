@@ -743,8 +743,14 @@ export class AutoMessageCollector {
         const valArg = op.args[i + 1]!;
         if (keyArg.kind === "string") {
           const parsedKey = parseI18nTypedKey(keyArg.value);
+          const hasAmbiguousStrippedSuffix =
+            parsedKey.hint !== undefined && parseI18nTypedKey(parsedKey.name).hint !== undefined;
           const val = this.emitI18nJsonValueExpr(valArg, parsedKey.hint, scope);
-          if (!val.nativeTypeMatchesHint || seenKeys.has(parsedKey.name)) {
+          if (
+            hasAmbiguousStrippedSuffix ||
+            !val.nativeTypeMatchesHint ||
+            seenKeys.has(parsedKey.name)
+          ) {
             useObject = false;
           }
           seenKeys.add(parsedKey.name);
@@ -801,6 +807,9 @@ export class AutoMessageCollector {
       if (op.command === "open" && op.args.length >= 9) {
         return `format!("{{\\"label\\":{},\\"route\\":{},\\"title\\":{},\\"width\\":{},\\"height\\":{},\\"decorations\\":{},\\"resizable\\":{},\\"alwaysOnTop\\":{},\\"focusIfExists\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, scope)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, scope)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!, scope)}), ${this.emitEffectArgExpr(op.args[3]!, scope)}, ${this.emitEffectArgExpr(op.args[4]!, scope)}, ${this.emitEffectArgExpr(op.args[5]!, scope)}, ${this.emitEffectArgExpr(op.args[6]!, scope)}, ${this.emitEffectArgExpr(op.args[7]!, scope)}, ${this.emitEffectArgExpr(op.args[8]!, scope)})`;
       }
+      if ((op.command === "close" || op.command === "focus") && op.args.length >= 1) {
+        return `format!("{{\\"label\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, scope)}))`;
+      }
       if (op.command === "navigate" && op.args.length >= 2) {
         return `format!("{{\\"label\\":{},\\"route\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, scope)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, scope)}))`;
       }
@@ -809,6 +818,15 @@ export class AutoMessageCollector {
       }
       if (op.command === "set_size" && op.args.length >= 3) {
         return `format!("{{\\"label\\":{},\\"width\\":{},\\"height\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, scope)}), ${this.emitEffectArgExpr(op.args[1]!, scope)}, ${this.emitEffectArgExpr(op.args[2]!, scope)})`;
+      }
+      if (op.command === "set_position" && op.args.length >= 3) {
+        return `format!("{{\\"label\\":{},\\"x\\":{},\\"y\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, scope)}), ${this.emitEffectArgExpr(op.args[1]!, scope)}, ${this.emitEffectArgExpr(op.args[2]!, scope)})`;
+      }
+      if (op.command === "set_visible" && op.args.length >= 2) {
+        return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, scope)}), ${this.emitEffectArgExpr(op.args[1]!, scope)})`;
+      }
+      if (op.command === "set_always_on_top" && op.args.length >= 2) {
+        return `format!("{{\\"label\\":{},\\"value\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, scope)}), ${this.emitEffectArgExpr(op.args[1]!, scope)})`;
       }
       if (op.command === "broadcast" && op.args.length >= 3) {
         return `format!("{{\\"from\\":{},\\"topic\\":{},\\"payload\\":{}}}", super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[0]!, scope)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[1]!, scope)}), super::__draki_json_string(${this.emitEffectArgAsStrRef(op.args[2]!, scope)}))`;
@@ -999,6 +1017,9 @@ export class AutoMessageCollector {
       case "cycle_string": {
         const field = assertIdent(op.field, "state field");
         const decl = this.declMap.get(field);
+        if (op.options.length === 0) {
+          throw new StaticEvalError(`cycle_string on "${field}" requires at least one option.`);
+        }
         const list = op.options.map(escapeRustString).join(", ");
         if (decl?.kind === "string" && decl.scoped_by_key && op.key_expr) {
           const keyRef = scope.keyParamRef(op.key_expr);
@@ -1434,7 +1455,7 @@ export class AutoMessageCollector {
         this.hasAsyncOps = true;
         return {
           bodyLines: [],
-          effectExpr: `super::GpuiEffect::ClipboardWrite(${this.emitEffectArgExpr(op.value, scope)})`,
+          effectExpr: `super::GpuiEffect::ClipboardWrite(${this.emitEffectArgAsString(op.value, scope)})`,
         };
       }
       case "clipboard_read": {

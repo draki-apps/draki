@@ -183,9 +183,9 @@ export function emitAutoStateModule(
         );
         break;
       case "qr_data":
-        fields.push(`    pub ${field}: iced::widget::qr_code::Data,`);
+        fields.push(`    pub ${field}: Option<iced::widget::qr_code::Data>,`);
         defaults.push(
-          `            ${field}: iced::widget::qr_code::Data::new(${escapeRustString(decl.payload)}).expect("valid QR payload"),`,
+          `            ${field}: iced::widget::qr_code::Data::new(${escapeRustString(decl.payload)}).ok(),`,
         );
         break;
       case "text_editor":

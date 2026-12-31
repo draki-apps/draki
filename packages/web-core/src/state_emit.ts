@@ -1,6 +1,7 @@
 import {
   StaticEvalError,
   toPascalCase,
+  toSnakeCase,
   type EffectArgExpr,
   type IrExpr,
   type LocalStateDecl,
@@ -249,13 +250,42 @@ function emitStructDefsRecursive(
 function resolveStructAccessPath(
   structField: string,
   fieldPath?: readonly string[],
+  fields?: readonly LocalStructField[],
 ): string {
   const segments =
     fieldPath && fieldPath.length > 0 ? fieldPath : structField.split(".");
   if (segments.length === 0 || segments.some((s) => s.length === 0)) {
     throw new StaticEvalError(`Invalid struct field path "${structField}".`);
   }
-  return segments.map((seg) => assertIdent(seg, "struct field")).join(".");
+  if (!fields) {
+    return segments.map((seg) => assertIdent(toSnakeCase(seg), "struct field")).join(".");
+  }
+  const rustSegments: string[] = [];
+  let current: readonly LocalStructField[] = fields;
+  for (let i = 0; i < segments.length; i++) {
+    const raw = segments[i]!;
+    const snake = toSnakeCase(raw);
+    const field = current.find((candidate) => candidate.rust_name === snake || candidate.name === raw || candidate.rust_name === raw);
+    if (!field) {
+      throw new StaticEvalError(`Unknown struct field "${raw}" in path "${structField}".`);
+    }
+    rustSegments.push(assertIdent(field.rust_name, "struct field"));
+    if (i < segments.length - 1) {
+      if (field.kind !== "struct" || !field.struct_fields) {
+        throw new StaticEvalError(`Struct field "${raw}" in path "${structField}" is not a nested struct.`);
+      }
+      current = field.struct_fields;
+    }
+  }
+  return rustSegments.join(".");
+}
+
+function structFieldProvided(
+  fields: Record<string, unknown>,
+  field: Pick<LocalStructField, "name" | "rust_name">,
+): boolean {
+  return Object.prototype.hasOwnProperty.call(fields, field.rust_name)
+    || Object.prototype.hasOwnProperty.call(fields, field.name);
 }
 
 function keyExprCanonicalKey(expr: IrExpr): string {
@@ -418,7 +448,7 @@ function canonicalizeOpsForKey(
         const fieldTypes: string[] = [];
         if (decl && decl.kind === "struct_list") {
           for (const f of decl.fields) {
-            if (f.rust_name in op.fields) {
+            if (structFieldProvided(op.fields, f)) {
               patchedFields.push(f.rust_name);
               fieldTypes.push(valueTypes[valIdx++] ?? f.kind);
             }
@@ -1332,11 +1362,11 @@ export class AutoMessageCollector {
       }
       case "set_struct_field": {
         const field = assertIdent(op.field, "state field");
-        const accessPath = resolveStructAccessPath(op.struct_field, op.field_path);
         const decl = this.getDecl(field);
         if (decl.kind !== "struct") {
           throw new StaticEvalError(`set_struct_field requires struct state field "${field}".`);
         }
+        const accessPath = resolveStructAccessPath(op.struct_field, op.field_path, decl.fields);
         const valParam = takeValParam();
         const scope = this.resolveScopeAccess(
           field,
@@ -1377,11 +1407,11 @@ export class AutoMessageCollector {
       }
       case "toggle_struct_field": {
         const field = assertIdent(op.field, "state field");
-        const accessPath = resolveStructAccessPath(op.struct_field, op.field_path);
         const decl = this.getDecl(field);
         if (decl.kind !== "struct") {
           throw new StaticEvalError(`toggle_struct_field requires struct state field "${field}".`);
         }
+        const accessPath = resolveStructAccessPath(op.struct_field, op.field_path, decl.fields);
         const scope = this.resolveScopeAccess(
           field,
           decl,
@@ -1457,13 +1487,13 @@ export class AutoMessageCollector {
         const targetIdx = takeValParam();
         const assignLines: string[] = [];
         for (const f of decl.fields) {
-          if (!(f.rust_name in op.fields)) continue;
+          if (!structFieldProvided(op.fields, f)) continue;
           const fIdent = assertIdent(f.rust_name, "struct field");
           assignLines.push(`    __item.${fIdent} = ${takeValParam()};`);
         }
         if (op.nested_fields) {
           for (const nf of op.nested_fields) {
-            const accessPath = resolveStructAccessPath(nf.struct_field, nf.field_path);
+            const accessPath = resolveStructAccessPath(nf.struct_field, nf.field_path, decl.fields);
             assignLines.push(`    __item.${accessPath} = ${takeValParam()};`);
           }
         }
@@ -1495,11 +1525,11 @@ export class AutoMessageCollector {
       }
       case "toggle_struct_at": {
         const field = assertIdent(op.field, "state field");
-        const accessPath = resolveStructAccessPath(op.struct_field, op.field_path);
         const decl = this.getDecl(field);
         if (decl.kind !== "struct_list") {
           throw new StaticEvalError(`toggle_struct_at requires struct_list state field "${field}".`);
         }
+        const accessPath = resolveStructAccessPath(op.struct_field, op.field_path, decl.fields);
         const targetIdx = takeValParam();
         const scope = this.resolveScopeAccess(
           field,

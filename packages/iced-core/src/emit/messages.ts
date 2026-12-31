@@ -307,6 +307,7 @@ function emitIrExprAsStrExpr(
     case "route_pathname":
     case "route_hash":
     case "route_query":
+    case "route_error_message":
     case "theme_name":
       return emitRouteTextExpr(expr);
     default:
@@ -341,6 +342,7 @@ export function emitAsStrExpr(
     val.kind === "route_pathname" ||
     val.kind === "route_hash" ||
     val.kind === "route_query" ||
+    val.kind === "route_error_message" ||
     val.kind === "theme_name"
   ) {
     return emitRouteTextExpr(val);

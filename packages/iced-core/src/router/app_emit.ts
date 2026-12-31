@@ -28,7 +28,14 @@ export interface AppEmitParams {
 }
 
 function formatRustF32(n: number): string {
-  return Number.isInteger(n) ? `${n}.0_f32` : `${n}_f32`;
+  if (Number.isNaN(n)) return "f32::NAN";
+  if (n === Infinity) return "f32::INFINITY";
+  if (n === -Infinity) return "f32::NEG_INFINITY";
+  if (Object.is(n, -0)) return "0.0_f32";
+  if (!Number.isFinite(Math.fround(n))) return n > 0 ? "f32::INFINITY" : "f32::NEG_INFINITY";
+  const text = String(n);
+  if (text.includes(".") || text.includes("e") || text.includes("E")) return `${text}_f32`;
+  return `${text}.0_f32`;
 }
 
 function emitDefaultWindowConfigLines(cfg?: DrakiWindowConfig): string[] {
@@ -117,9 +124,21 @@ function emitLifecycleHelpers(windowConfig?: DrakiWindowConfig): string[] {
     "fn __draki_extract_plugin_correlation_id(payload: &str) -> Option<u64> {",
     "    let bytes = payload.as_bytes();",
     "    let mut i = 0;",
+    "    let mut depth = 0usize;",
     "    let mut request_id: Option<u64> = None;",
     "    while i < bytes.len() {",
-    '        if bytes[i] != b\'"\' {',
+    "        let b = bytes[i];",
+    "        if b == b'{' || b == b'[' {",
+    "            depth += 1;",
+    "            i += 1;",
+    "            continue;",
+    "        }",
+    "        if b == b'}' || b == b']' {",
+    "            depth = depth.saturating_sub(1);",
+    "            i += 1;",
+    "            continue;",
+    "        }",
+    "        if b != b'\"' {",
     "            i += 1;",
     "            continue;",
     "        }",
@@ -133,7 +152,7 @@ function emitLifecycleHelpers(windowConfig?: DrakiWindowConfig): string[] {
     "                escaped = false;",
     "            } else if b == b'\\\\' {",
     "                escaped = true;",
-    '            } else if b == b\'"\' {',
+    "            } else if b == b'\"' {",
     "                key_end = Some(i);",
     "                i += 1;",
     "                break;",
@@ -155,7 +174,12 @@ function emitLifecycleHelpers(windowConfig?: DrakiWindowConfig): string[] {
     "        while j < bytes.len() && bytes[j].is_ascii_whitespace() {",
     "            j += 1;",
     "        }",
-    '        if key == "correlationId" || key == "requestId" {',
+    "        if depth == 1",
+    "            && (key == \"correlationId\"",
+    "                || key == \"correlation_id\"",
+    "                || key == \"requestId\"",
+    "                || key == \"request_id\")",
+    "        {",
     "            let num_start = j;",
     "            while j < bytes.len() && bytes[j].is_ascii_digit() {",
     "                j += 1;",
@@ -167,7 +191,10 @@ function emitLifecycleHelpers(windowConfig?: DrakiWindowConfig): string[] {
     "                && valid_term",
     "                && let Ok(id) = payload[num_start..j].parse::<u64>()",
     "            {",
-    '                if key == "correlationId" {',
+    "                if key == \"correlationId\" {",
+    "                    return Some(id);",
+    "                }",
+    "                if key == \"correlation_id\" {",
     "                    return Some(id);",
     "                }",
     "                if request_id.is_none() {",
@@ -197,6 +224,28 @@ function emitLifecycleHelpers(windowConfig?: DrakiWindowConfig): string[] {
     "                    Some('n') => out.push('\\n'),",
     "                    Some('r') => out.push('\\r'),",
     "                    Some('t') => out.push('\\t'),",
+    "                    Some('b') => out.push('\\u{0008}'),",
+    "                    Some('f') => out.push('\\u{000c}'),",
+    "                    Some('u') => {",
+    "                        let mut hex = String::new();",
+    "                        let mut ok = true;",
+    "                        for _ in 0..4 {",
+    "                            match chars.next() {",
+    "                                Some(h) if h.is_ascii_hexdigit() => hex.push(h),",
+    "                                _ => {",
+    "                                    ok = false;",
+    "                                    break;",
+    "                                }",
+    "                            }",
+    "                        }",
+    "                        if ok && let Ok(code) = u32::from_str_radix(&hex, 16) && let Some(decoded) = char::from_u32(code) {",
+    "                            out.push(decoded);",
+    "                        } else {",
+    "                            out.push('\\\\');",
+    "                            out.push('u');",
+    "                            out.push_str(&hex);",
+    "                        }",
+    "                    }",
     "                    Some(other) => {",
     "                        out.push('\\\\');",
     "                        out.push(other);",
@@ -347,12 +396,14 @@ function emitLifecycleHelpers(windowConfig?: DrakiWindowConfig): string[] {
     "pub struct AppBuilder {",
     "    lifecycle: std::sync::Mutex<__DrakiPendingLifecycle>,",
     "    window: HostWindowConfig,",
+    "    guards: Vec<std::sync::Arc<dyn RouteGuard>>,",
     "}",
     "",
     "impl Default for AppBuilder {",
     "    fn default() -> Self {",
     "        Self {",
     "            lifecycle: std::sync::Mutex::new(__DrakiPendingLifecycle::new()),",
+    "            guards: Vec::new(),",
     ...emitDefaultWindowConfigLines(windowConfig),
     "        }",
     "    }",
@@ -586,6 +637,16 @@ function emitLifecycleHelpers(windowConfig?: DrakiWindowConfig): string[] {
     "        self",
     "    }",
     "",
+    "    pub fn guard<G: RouteGuard + 'static>(mut self, guard: G) -> Self {",
+    "        self.guards.push(std::sync::Arc::new(guard));",
+    "        self",
+    "    }",
+    "",
+    "    pub fn add_guard(mut self, guard: std::sync::Arc<dyn RouteGuard>) -> Self {",
+    "        self.guards.push(guard);",
+    "        self",
+    "    }",
+    "",
     "    pub fn handle(&self) -> AppHandle {",
     "        let shared = {",
     '            let mut pending = self.lifecycle.lock().expect("app builder mutex poisoned");',
@@ -603,6 +664,9 @@ function emitLifecycleHelpers(windowConfig?: DrakiWindowConfig): string[] {
     "        };",
     '        shared.lock().expect("app lifecycle mutex poisoned").boot()?;',
     "        let (mut app, boot_task) = App::boot();",
+    "        for guard in self.guards {",
+    "            app.router.add_guard(guard);",
+    "        }",
     "        app.lifecycle = Some(shared);",
     "        app.title_override = self.window.title;",
     "        app.decorations_enabled = self.window.decorations;",
@@ -656,7 +720,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
       : p.defaultTheme === "system"
         ? "ThemePreference::System"
         : "ThemePreference::Dark";
-  const computeTitleDefaultExpr = p.defaultTitleExpr.replace(/\bself\.layouts\./g, "layouts.");
+  const computeTitleDefaultExpr = p.defaultTitleExpr;
   const hostCommandDispatch = p.devtools ? "self.apply_message" : "self.update";
 
   const shortcutUpdateArms = p.hasAnyShortcuts
@@ -1263,7 +1327,8 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "        let settings = __draki_window_settings_from_open(&opts);",
     "        let (win_id, open_task) = iced::window::open(settings);",
     "        let initial_location = Location::parse(&opts.route);",
-    `        let initial_route = Route::match_pathname(initial_location.pathname()).unwrap_or(${p.initialFallbackState});`,
+    "        let matched_route = Route::match_pathname(initial_location.pathname());",
+    `        let initial_route = matched_route.clone().unwrap_or(${p.initialFallbackState});`,
     "        let initial_path = initial_location.pathname().to_string();",
     ...(p.hasDynamicStatefulLayout
       ? ["        let mut layouts = LayoutStates::from_pathname(&initial_path);"]
@@ -1273,10 +1338,15 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
       ? ["        let mut slots = ParallelSlotStates::from_pathname(&initial_path);"]
       : []),
     "        let mut page = PageState::from_route(&initial_route);",
+    "        let page_mount = if matched_route.is_some() {",
+    "            page.on_mount(&initial_path)",
+    "        } else {",
+    "            iced::Task::none()",
+    "        };",
     "        let mount_task = iced::Task::batch([",
     "            layouts.on_mount(&initial_path),",
     ...(p.hasBoundaryState ? ["            boundaries.on_mount(&initial_path),"] : []),
-    "            page.on_mount(&initial_path),",
+    "            page_mount,",
     ...(p.hasAnySlot ? ["            slots.on_mount(&initial_path),"] : []),
     "        ])",
     "        .map(move |m| AppMessage::WindowMessage(win_id, Box::new(m)));",
@@ -1435,11 +1505,16 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    pub fn boot() -> (Self, iced::Task<AppMessage>) {",
     "        let mut app = Self::default();",
     "        let initial_path = app.router.pathname().to_string();",
+    "        let page_mount = if app.router.current_route::<Route>().is_some() {",
+    "            app.page.on_mount(&initial_path)",
+    "        } else {",
+    "            iced::Task::none()",
+    "        };",
     "        let tasks = vec![",
     "            iced::system::theme().map(AppMessage::SystemThemeChanged),",
     "            app.layouts.on_mount(&initial_path),",
     ...(p.hasBoundaryState ? ["            app.boundaries.on_mount(&initial_path),"] : []),
-    "            app.page.on_mount(&initial_path),",
+    "            page_mount,",
     ...(p.hasAnySlot ? ["            app.slots.on_mount(&initial_path),"] : []),
     "        ];",
     ...(p.devtools ? ["        app.sync_devtools();"] : []),

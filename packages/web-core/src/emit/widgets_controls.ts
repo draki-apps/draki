@@ -186,10 +186,15 @@ export function emitStringVecExpr(val: IrValue | undefined, ctx: EmitViewContext
   throw new StaticEvalError(`Expected string list or state/expr binding, got "${val.kind}".`);
 }
 
+function emitOwnedStringValue(val: IrValue | undefined, ctx: EmitViewContext): string {
+  const expr = emitOwnedStringExpr(val, ctx);
+  return expr.endsWith(".to_string()") || expr.startsWith("format!") ? expr : `(${expr}).to_string()`;
+}
+
 export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
   const optionsExpr = emitStringVecExpr(node.props.options, ctx);
   const selectedExpr = node.props.value
-    ? `Some((${emitOwnedStringExpr(node.props.value, ctx)}).to_string())`
+    ? `Some(${emitOwnedStringValue(node.props.value, ctx)})`
     : "None";
   const placeholderExpr = emitOwnedStringExpr(node.props.placeholder, ctx);
 
@@ -212,7 +217,7 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
   const optionsVal = node.props.options ?? node.props.state;
   const optionsExpr = emitStringVecExpr(optionsVal, ctx);
   const selectedExpr = node.props.value
-    ? `Some((${emitOwnedStringExpr(node.props.value, ctx)}).to_string())`
+    ? `Some(${emitOwnedStringValue(node.props.value, ctx)})`
     : "None";
   const placeholderExpr = emitOwnedStringExpr(node.props.placeholder, ctx);
 
@@ -248,9 +253,11 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
       : "draki_radio";
   const valueExpr = emitOwnedStringExpr(node.props.value, ctx);
   const labelExpr = emitOwnedStringExpr(node.props.label, ctx);
-  const checkedCond = node.props.selected
-    ? `AsRef::<str>::as_ref(&(${emitAsStrExpr(node.props.selected, ctx)})) == AsRef::<str>::as_ref(&(${emitAsStrExpr(node.props.value, ctx)}))`
-    : "false";
+  const checkedCond = node.props.checked
+    ? emitBoolExpr(node.props.checked, ctx, "checked")
+    : node.props.selected
+      ? `(${emitAsStrExpr(node.props.selected, ctx)}) == (${emitAsStrExpr(node.props.value, ctx)})`
+      : "false";
 
   let base = `draki_web_core::radio(${escapeRustString(groupName)}, ${valueExpr}, ${checkedCond}, ${labelExpr})`;
   const handler = node.props.on_select ?? node.props.on_change;
@@ -269,7 +276,10 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
 
 function extractNodeHeaderTextExpr(headerNode: IrNode, ctx: EmitViewContext): string {
   if (headerNode.tag === "Text" || headerNode.tag === "Span") {
-    return `(${emitOwnedTextChildren(headerNode.children, headerNode.tag, ctx)}).to_string()`;
+    const owned = emitOwnedTextChildren(headerNode.children, headerNode.tag, ctx);
+    return owned.endsWith(".to_string()") || owned.startsWith("format!") || owned === "String::new()"
+      ? owned
+      : `(${owned}).to_string()`;
   }
   const textChild = headerNode.children.find((c) => c.kind === "text");
   if (textChild && textChild.kind === "text") {

@@ -276,7 +276,7 @@ function emitLocalUiAction(
           );
         }
         for (const f of decl.fields) {
-          const fExpr = op.fields[f.rust_name];
+          const fExpr = op.fields[f.rust_name] ?? op.fields[f.name];
           if (!fExpr) {
             throw new StaticEvalError(
               `<${tag} ${propName}> push_struct on "${op.field}" is missing field "${f.rust_name}".`,
@@ -298,7 +298,7 @@ function emitLocalUiAction(
           argExpr: emitUsizeArgExpr(op.index, ctx),
         });
         for (const f of decl.fields) {
-          const fExpr = op.fields[f.rust_name];
+          const fExpr = op.fields[f.rust_name] ?? op.fields[f.name];
           if (!fExpr) continue;
           valueSpecs.push(emitTypedFieldValue(fExpr, f, ctx));
         }

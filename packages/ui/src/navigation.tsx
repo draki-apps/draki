@@ -1,6 +1,7 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
 import {
+  FiChevronDown,
   FiChevronRight,
 } from "react-icons/fi";
 import {
@@ -23,6 +24,7 @@ import {
   type BoolInput,
   type DrakiChild,
   type EventHandler,
+  type NumInput,
   type RawComponentNode,
   type StrExpr,
   type StrInput,
@@ -208,14 +210,15 @@ export function TabTrigger({
   onClick,
   className,
   children,
-  "data-testid": testId,
+  ...rest
 }: {
   value?: string;
   active?: BoolInput;
   onClick?: EventHandler;
   className?: string;
   children?: DrakiChild;
-  "data-testid"?: string;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }) {
   const tabsCtx = useContext(TabsContext);
   const resolvedActive: BoolInput =
@@ -233,11 +236,11 @@ export function TabTrigger({
 
   return (
     <CoreButton
+      {...rest}
       role="tab"
       aria-selected={resolvedActive}
       onClick={resolvedOnClick}
       data-active={resolvedActive}
-      data-testid={testId}
       class={cn(
         "px-3 py-1 rounded-md text-xs font-medium transition-colors duration-200",
         "bg-transparent hover:bg-zinc-200/60 text-zinc-600 dark:hover:bg-zinc-800/60 dark:text-zinc-400",
@@ -341,7 +344,10 @@ export function AccordionItem({
 
   if (accCtx && value !== undefined) {
     isOpen = accCtx.active.eq(value);
-    onToggle = accCtx.setActive ? (accCtx.setActive(value) as EventHandler) : undefined;
+    if (accCtx.setActive) {
+      const nextValue = accCtx.active.eq(value).select("", value);
+      onToggle = (accCtx.setActive as (next: StrInput) => EventHandler)(nextValue);
+    }
   } else {
     const [open, setOpen] = useUiState(defaultOpen, "open");
     isOpen = open;
@@ -369,7 +375,14 @@ export function AccordionItem({
               {title}
             </Text>
             <Spacer />
-            <FiChevronRight className="size-3.5 text-zinc-500 dark:text-zinc-400" />
+            <Show
+              when={isOpen}
+              fallback={
+                <FiChevronRight className="size-3.5 text-zinc-500 dark:text-zinc-400" />
+              }
+            >
+              <FiChevronDown className="size-3.5 text-zinc-500 dark:text-zinc-400" />
+            </Show>
           </Row>
         </CoreButton>
         <Show when={isOpen}>

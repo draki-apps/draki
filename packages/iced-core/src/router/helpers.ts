@@ -19,6 +19,10 @@ export function paramLocalIdent(param: string): string {
   return `__draki_param_${assertIdent(param, "route param")}`;
 }
 
+function escapeFormatLiteral(raw: string): string {
+  return raw.replace(/\{/g, "{{").replace(/\}/g, "}}");
+}
+
 export function stateVariantParamField(param: string, hasState: boolean): string {
   const ident = assertIdent(param, "route param");
   return hasState && ident === "state" ? "__param_state" : ident;
@@ -276,12 +280,13 @@ export function emitPrefixMatchCondition(
 export function emitRouteToPathnameArm(
   page: Pick<PageIrEntry, "segments" | "variantName" | "params">,
 ): string {
+  const variantIdent = assertIdent(page.variantName, "route variant");
   if (page.segments.length === 0) {
-    return `            Route::${page.variantName} => "/".to_string(),`;
+    return `            Route::${variantIdent} => "/".to_string(),`;
   }
   if (page.params.length === 0) {
     const literalPath = "/" + page.segments.map((s) => s.name).join("/");
-    return `            Route::${page.variantName} => ${JSON.stringify(literalPath)}.to_string(),`;
+    return `            Route::${variantIdent} => ${JSON.stringify(literalPath)}.to_string(),`;
   }
 
   const last = page.segments[page.segments.length - 1]!;
@@ -294,20 +299,23 @@ export function emitRouteToPathnameArm(
     const prefix = page.segments.slice(0, -1);
     const prefixParams = prefix.filter(isParamSegment).map((s) => paramLocalIdent(s.name));
     if (prefix.length === 0) {
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
+      return `            Route::${variantIdent} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { "/".to_string() } else { format!("/{__draki_rest}") } }`;
     }
     if (prefixParams.length === 0) {
       const prefixLiteral = "/" + prefix.map((s) => s.name).join("/");
-      return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixLiteral}/{}`)}, __draki_rest) } }`;
+      const prefixFmt = escapeFormatLiteral(prefixLiteral);
+      return `            Route::${variantIdent} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { ${JSON.stringify(prefixLiteral)}.to_string() } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, __draki_rest) } }`;
     }
-    const prefixFmt = "/" + prefix.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
+    const prefixFmt =
+      "/" + prefix.map((s) => (s.kind === "static" ? escapeFormatLiteral(s.name) : "{}")).join("/");
     const prefixArgs = prefixParams.join(", ");
-    return `            Route::${page.variantName} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
+    return `            Route::${variantIdent} { ${bindings} } => { let __draki_rest = ${lastLocal}.trim_matches('/'); if __draki_rest.is_empty() { format!(${JSON.stringify(prefixFmt)}, ${prefixArgs}) } else { format!(${JSON.stringify(`${prefixFmt}/{}`)}, ${prefixArgs}, __draki_rest) } }`;
   }
 
-  const fmt = "/" + page.segments.map((s) => (s.kind === "static" ? s.name : "{}")).join("/");
+  const fmt =
+    "/" + page.segments.map((s) => (s.kind === "static" ? escapeFormatLiteral(s.name) : "{}")).join("/");
   const fmtArgs = page.params.map(paramLocalIdent).join(", ");
-  return `            Route::${page.variantName} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${fmtArgs}),`;
+  return `            Route::${variantIdent} { ${bindings} } => format!(${JSON.stringify(fmt)}, ${fmtArgs}),`;
 }
 
 export function emitInitialUrl(segments: RouteSegment[]): string {

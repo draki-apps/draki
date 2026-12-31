@@ -1,7 +1,10 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
 import {
-  type DrakiChild } from "@draki/core";
+  type BoolInput,
+  type DrakiChild,
+  type NumInput,
+  type StrInput } from "@draki/core";
 import {
   Checkbox,
   Input,
@@ -39,7 +42,12 @@ export function UiInput({
   className,
   class: klass,
   ...rest
-}: Omit<InputProps, "class" | "className"> & { className?: string; class?: string }) {
+}: Omit<InputProps, "class" | "className"> & {
+  className?: string;
+  class?: string;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
+}) {
   return (
     <Input
       class={cn(

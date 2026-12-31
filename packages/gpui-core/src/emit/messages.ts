@@ -316,6 +316,14 @@ export function emitFloatValueExpr(
   if (val.kind === "loop_index") {
     return `(${assertIdent(val.var_name, "loop index")}) as f32`;
   }
-  if (val.kind === "expr") return `(${emitIrExpr(val.expr, ctx)}) as f32`;
+  if (val.kind === "expr") {
+    const code = emitIrExpr(val.expr, ctx);
+    const borrowed =
+      (val.expr.kind === "op_var" && (!val.expr.path || val.expr.path.length === 0)) ||
+      (val.expr.kind === "loop_item" &&
+        !isLoopItemOwned(val.expr.var_name, ctx) &&
+        val.expr.path.length === 0);
+    return borrowed ? `(*${code}) as f32` : `(${code}) as f32`;
+  }
   throw new StaticEvalError(`Expected numeric value or state binding, got "${val.kind}".`);
 }

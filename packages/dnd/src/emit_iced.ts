@@ -1,4 +1,6 @@
 import type { EngineEmitHelpers, IrNode } from "@draki/core";
+import { wrapDndStyle } from "./emit_style.ts";
+
 import type { DndSortingStrategyName, DragDataInput } from "./config.ts";
 import {
   dndEventRustType,
@@ -37,6 +39,11 @@ function emitIcedCallback(
   });
 }
 
+
+function finishIcedDnd(expr: string, node: IrNode, helpers: EngineEmitHelpers): string {
+  return wrapDndStyle(expr, node, "iced", helpers);
+}
+
 export function emitIcedDndNode(
   node: IrNode,
   helpers: EngineEmitHelpers,
@@ -70,7 +77,7 @@ export function emitIcedDndNode(
         const cb = emitIcedCallback(node, propKey, propName, kind, helpers);
         if (cb) expr += `.${method}(${cb})`;
       }
-      return expr;
+      return finishIcedDnd(expr, node, helpers);
     }
 
     case "Draggable": {
@@ -88,7 +95,7 @@ export function emitIcedDndNode(
       }
       const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
       if (data) expr += `.data(${emitDragDataRust(data)})`;
-      return expr;
+      return finishIcedDnd(expr, node, helpers);
     }
 
     case "DragHandle": {
@@ -97,7 +104,7 @@ export function emitIcedDndNode(
       if (node.props.disabled) {
         expr += `.disabled(${helpers.emitBoolExpr(node.props.disabled)})`;
       }
-      return expr;
+      return finishIcedDnd(expr, node, helpers);
     }
 
     case "Droppable": {
@@ -114,7 +121,7 @@ export function emitIcedDndNode(
       if (data) expr += `.data(${emitDragDataRust(data)})`;
       const onDrop = emitIcedCallback(node, "on_drop", "onDrop", "drop", helpers);
       if (onDrop) expr += `.on_drop(${onDrop})`;
-      return expr;
+      return finishIcedDnd(expr, node, helpers);
     }
 
     case "SortableContext": {
@@ -128,7 +135,7 @@ export function emitIcedDndNode(
         "sorting_strategy",
       );
       if (strategy) expr += `.strategy(${emitSortingStrategyRust(strategy)})`;
-      return expr;
+      return finishIcedDnd(expr, node, helpers);
     }
 
     case "SortableItem": {
@@ -145,12 +152,12 @@ export function emitIcedDndNode(
           : "0.35_f32";
       const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
       const dataExpr = data ? emitDragDataRust(data) : "draki_plugin_dnd::DragData::default()";
-      return `${NS}::SortableItem::with_options(${idExpr}, ${disabledExpr}, ${handleOnly}, ${opacity}, ${dataExpr}, ${child})`;
+      return finishIcedDnd(`${NS}::SortableItem::with_options(${idExpr}, ${disabledExpr}, ${handleOnly}, ${opacity}, ${dataExpr}, ${child})`, node, helpers);
     }
 
     case "DragOverlay": {
       const child = helpers.emitSingleChild(node.children, "DragOverlay");
-      return `${NS}::DragOverlay::new(${child})`;
+      return finishIcedDnd(`${NS}::DragOverlay::new(${child})`, node, helpers);
     }
 
     default:

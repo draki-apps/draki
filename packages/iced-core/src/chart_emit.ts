@@ -156,7 +156,9 @@ function emitNumericVecExpr(
   }
   if (expr) {
     const e = emitIrExpr(expr, ctx);
-    return expr.kind === "state" || ctx.hoistPool?.isHoistedIdent(e) ? `${e}.clone()` : e;
+    return expr.kind === "state" || ctx.hoistPool?.isHoistedIdent(e)
+      ? `${e}.iter().map(|v| *v as f32).collect()`
+      : `(${e}).into_iter().map(|v| v as f32).collect()`;
   }
   if (dataRecv && dataKey) {
     const keyIdent = assertIdent(toSnakeCase(dataKey), fieldLabel);

@@ -2677,7 +2677,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     // Exactly 4 cache-backed widgets declare thread-local VirtualItemSizeCache
     assert.equal(
       webRust.match(
-        /std::thread_local! \{ static __DRAKI_VMEASURE_CACHE: std::rc::Rc<std::cell::RefCell<draki_plugin_virtual::VirtualItemSizeCache>>/g,
+        /std::thread_local! \{ static __DRAKI_VMEASURE_CACHE: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<draki_plugin_virtual::VirtualItemSizeCache>>>>/g,
       )?.length,
       4,
     );
