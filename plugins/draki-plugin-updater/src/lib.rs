@@ -2470,6 +2470,7 @@ mod tests {
                     channel: Some("stable".to_string()),
                     pubkey: None,
                     pub_date: Some(PUB_DATE.to_string()),
+                    flat_asset_urls: None,
                     signing: UpdaterSigningConfig {
                         private_key: Some(private_key),
                     },

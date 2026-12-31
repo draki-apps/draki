@@ -79,6 +79,7 @@ fn sample_bundle_config() -> BundleConfig {
             channel: Some("stable".to_string()),
             pubkey: None,
             pub_date: None,
+            flat_asset_urls: None,
             signing: Default::default(),
         },
     }

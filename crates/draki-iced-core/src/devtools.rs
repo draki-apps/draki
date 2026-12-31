@@ -73,7 +73,7 @@ impl IcedDevTools {
         &self.hub
     }
 
-    /// Returns a 60ms polling [`iced::Subscription`] that triggers `make()` while the embedded
+    /// Returns a 25ms polling [`iced::Subscription`] that triggers `make()` while the embedded
     /// DevTools server, test recorder, or live pointer overlay is active, or
     /// [`iced::Subscription::none()`] when all are inactive.
     ///
@@ -283,6 +283,9 @@ pub(crate) enum ResolvedWrapAction {
 }
 
 pub(crate) fn resolve_wrap_style(node_id: &str, hub: &DevToolsHub) -> ResolvedWrapAction {
+    if !hub.has_visual_state() {
+        return ResolvedWrapAction::Passthrough;
+    }
     let ov = hub.style_override(node_id);
     let highlighted = hub.is_highlighted(node_id);
 

@@ -176,6 +176,10 @@ pub struct UpdaterBundleConfig {
     /// Optional RFC 3339 timestamp. When omitted, manifest generation uses the current UTC time.
     #[serde(default)]
     pub pub_date: Option<String>,
+    /// Flatten packager subdirectory prefixes (`dmg/`, `deb/`, `nsis/`, etc.) in manifest URLs
+    /// and paths *before* computing Ed25519 `manifest_signature` (for flat GitHub Release assets).
+    #[serde(default)]
+    pub flat_asset_urls: Option<bool>,
     #[serde(default)]
     pub signing: UpdaterSigningConfig,
 }

@@ -1,6 +1,7 @@
 //! Shared lightweight chart debug registry decoupling UI chart renderers from DevTools.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -223,6 +224,8 @@ impl ChartOverrideRegistry {
     }
 }
 
+static HAS_CHART_OVERRIDES: AtomicBool = AtomicBool::new(false);
+
 fn overrides_store() -> &'static RwLock<ChartOverrideRegistry> {
     static STORE: OnceLock<RwLock<ChartOverrideRegistry>> = OnceLock::new();
     STORE.get_or_init(|| RwLock::new(ChartOverrideRegistry::default()))
@@ -238,6 +241,7 @@ pub fn set_chart_override(chart_id: String, patch: ChartOverride) {
         .write()
         .expect("chart overrides registry lock poisoned");
     reg.upsert(chart_id, patch, MAX_CHART_OVERRIDES);
+    HAS_CHART_OVERRIDES.store(!reg.entries.is_empty(), Ordering::Release);
 }
 
 pub fn clear_chart_override(chart_id: Option<&str>) {
@@ -253,9 +257,13 @@ pub fn clear_chart_override(chart_id: Option<&str>) {
             reg.next_seq = 0;
         }
     }
+    HAS_CHART_OVERRIDES.store(!reg.entries.is_empty(), Ordering::Release);
 }
 
 pub fn get_chart_override(chart_id: &str) -> Option<ChartOverride> {
+    if !HAS_CHART_OVERRIDES.load(Ordering::Acquire) {
+        return None;
+    }
     let reg = overrides_store()
         .read()
         .expect("chart overrides registry lock poisoned");

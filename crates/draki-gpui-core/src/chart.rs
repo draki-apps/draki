@@ -34,9 +34,9 @@ struct ChartSceneCacheKey {
     size_w: u32,
     size_h: u32,
     cursor: Option<(u32, u32)>,
-    spec_ptr: usize,
     is_dark: bool,
     elapsed: u32,
+    data_anim_elapsed: u32,
     zoom_start: u32,
     zoom_end: u32,
     hidden_series: Vec<bool>,
@@ -46,21 +46,26 @@ struct ChartSceneCacheKey {
 fn scene_cache_key(
     state: &ChartState,
     size: Size,
-    spec: &Arc<ChartSpec>,
     is_dark: bool,
 ) -> ChartSceneCacheKey {
     ChartSceneCacheKey {
         size_w: size.width.to_bits(),
         size_h: size.height.to_bits(),
         cursor: state.cursor.map(|p| (p.x.to_bits(), p.y.to_bits())),
-        spec_ptr: Arc::as_ptr(spec) as usize,
         is_dark,
         elapsed: state.elapsed.to_bits(),
+        data_anim_elapsed: state.data_anim_elapsed().to_bits(),
         zoom_start: state.zoom_start.to_bits(),
         zoom_end: state.zoom_end.to_bits(),
         hidden_series: state.hidden_series.clone(),
         replay_epoch: state.last_replay_epoch,
     }
+}
+
+struct CachedChartScene {
+    key: ChartSceneCacheKey,
+    spec: Arc<ChartSpec>,
+    scene: Rc<ChartScene>,
 }
 
 fn cached_or_render(
@@ -69,14 +74,19 @@ fn cached_or_render(
     size: Size,
     is_dark: bool,
 ) -> Rc<ChartScene> {
-    let key = scene_cache_key(&state.inner, size, spec, is_dark);
-    if let Some((cached_key, scene)) = &state.cached_scene
-        && cached_key == &key
+    let key = scene_cache_key(&state.inner, size, is_dark);
+    if let Some(cached) = &state.cached_scene
+        && cached.key == key
+        && (Arc::ptr_eq(&cached.spec, spec) || cached.spec.as_ref() == spec.as_ref())
     {
-        return Rc::clone(scene);
+        return Rc::clone(&cached.scene);
     }
     let scene = Rc::new(render_chart_scene(spec, &state.inner, size, is_dark));
-    state.cached_scene = Some((key, Rc::clone(&scene)));
+    state.cached_scene = Some(CachedChartScene {
+        key,
+        spec: Arc::clone(spec),
+        scene: Rc::clone(&scene),
+    });
     scene
 }
 
@@ -84,7 +94,7 @@ fn cached_or_render(
 struct GpuiChartState {
     inner: ChartState,
     last_tick: Option<Instant>,
-    cached_scene: Option<(ChartSceneCacheKey, Rc<ChartScene>)>,
+    cached_scene: Option<CachedChartScene>,
 }
 
 impl GpuiChartState {
@@ -673,5 +683,51 @@ mod tests {
             built.is_ok(),
             "dashed cubic bezier path should build cleanly"
         );
+    }
+
+    #[test]
+    fn chart_scene_cache_hits_on_equal_fresh_arc_and_invalidates_on_content_or_data_anim_change() {
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        let mut st = GpuiChartState::default();
+        let make_spec = |vals: Vec<f32>| {
+            Arc::new(ChartSpec {
+                kind: ChartKind::Line,
+                labels: vec!["A".into(), "B".into()],
+                series: vec![ChartSeries {
+                    label: "S".into(),
+                    values: vals,
+                    ..ChartSeries::default()
+                }],
+                animate: true,
+                ..ChartSpec::default()
+            })
+        };
+        let bounds = Size::new(320.0, 180.0);
+
+        let spec1 = make_spec(vec![10.0, 20.0]);
+        let t0 = Instant::now();
+        let _ = st.tick(&spec1, t0);
+        let _ = st.tick(&spec1, t0 + Duration::from_millis(900));
+        let scene1 = cached_or_render(&mut st, &spec1, bounds, false);
+
+        // Fresh Arc with identical ChartSpec content must hit the cache (no per-frame miss).
+        let spec1_dup = make_spec(vec![10.0, 20.0]);
+        assert!(!Arc::ptr_eq(&spec1, &spec1_dup));
+        let scene1_hit = cached_or_render(&mut st, &spec1_dup, bounds, false);
+        assert!(Rc::ptr_eq(&scene1, &scene1_hit));
+
+        // Different ChartSpec content must invalidate even if allocator reuses a freed Arc address.
+        drop(spec1);
+        drop(spec1_dup);
+        let spec2 = make_spec(vec![50.0, 90.0]);
+        let scene2 = cached_or_render(&mut st, &spec2, bounds, false);
+        assert!(!Rc::ptr_eq(&scene1, &scene2));
+
+        // Advancing `data_anim_elapsed` must also invalidate the cached scene.
+        let t1 = t0 + Duration::from_secs(2);
+        let _ = st.tick(&spec2, t1);
+        let _ = st.tick(&spec2, t1 + Duration::from_millis(100));
+        let scene3 = cached_or_render(&mut st, &spec2, bounds, false);
+        assert!(!Rc::ptr_eq(&scene2, &scene3));
     }
 }

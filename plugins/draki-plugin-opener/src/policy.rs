@@ -87,7 +87,25 @@ fn normalize_scheme(raw: &str) -> Option<String> {
 
 /// File extensions blocked by [`PathPolicy`] unless executable opens are explicitly enabled.
 pub const BLOCKED_EXECUTABLE_EXTENSIONS: &[&str] = &[
-    "exe", "bat", "cmd", "ps1", "sh", "command", "app", "msi", "vbs", "scr", "com", "pif",
+    "exe",
+    "bat",
+    "cmd",
+    "ps1",
+    "sh",
+    "command",
+    "app",
+    "msi",
+    "vbs",
+    "scr",
+    "com",
+    "pif",
+    "desktop",
+    "dmg",
+    "pkg",
+    "lnk",
+    "jar",
+    "applescript",
+    "workflow",
 ];
 
 /// Local-path policy for [`crate::OpenerPlugin::open_path`] and [`crate::OpenerPlugin::reveal_path`].
@@ -134,42 +152,74 @@ impl PathPolicy {
                 path: path.to_path_buf(),
             });
         }
-        if self.allowed_roots.is_empty() {
-            return Ok(());
-        }
 
-        let candidate = std::fs::canonicalize(path).map_err(|source| {
-            if source.kind() == std::io::ErrorKind::NotFound {
-                OpenerError::PathNotFound {
+        // Canonicalize whenever possible so symlinks (e.g. `safe.txt -> evil.sh`)
+        // cannot bypass the executable extension or Unix mode-bit checks.
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(resolved) => Some(resolved),
+            Err(source) => {
+                if !self.allowed_roots.is_empty() {
+                    return Err(if source.kind() == std::io::ErrorKind::NotFound {
+                        OpenerError::PathNotFound {
+                            path: path.to_path_buf(),
+                        }
+                    } else {
+                        OpenerError::ExecutionFailed {
+                            target: path.display().to_string(),
+                            message: source.to_string(),
+                        }
+                    });
+                }
+                None
+            }
+        };
+
+        if let Some(ref candidate) = canonical {
+            if !self.allow_executables
+                && (path_has_blocked_executable_extension(candidate)
+                    || is_unix_executable_file(candidate))
+            {
+                return Err(OpenerError::BlockedExecutable {
                     path: path.to_path_buf(),
-                }
-            } else {
-                OpenerError::ExecutionFailed {
-                    target: path.display().to_string(),
-                    message: source.to_string(),
-                }
+                });
             }
-        })?;
 
-        let inside = self.allowed_roots.iter().any(|root| {
-            let Ok(root_meta) = std::fs::symlink_metadata(root) else {
-                return false;
-            };
-            if root_meta.file_type().is_symlink() {
-                return false;
+            if !self.allowed_roots.is_empty() {
+                let inside = self.allowed_roots.iter().any(|root| {
+                    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+                        return false;
+                    };
+                    if root_meta.file_type().is_symlink() {
+                        return false;
+                    }
+                    let Ok(canonical_root) = std::fs::canonicalize(root) else {
+                        return false;
+                    };
+                    candidate.starts_with(&canonical_root)
+                });
+                if !inside {
+                    return Err(OpenerError::OutsideAllowedRoot {
+                        path: path.to_path_buf(),
+                    });
+                }
             }
-            let Ok(canonical_root) = std::fs::canonicalize(root) else {
-                return false;
-            };
-            candidate.starts_with(&canonical_root)
-        });
-        if !inside {
-            return Err(OpenerError::OutsideAllowedRoot {
-                path: path.to_path_buf(),
-            });
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn is_unix_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+}
+
+#[cfg(not(unix))]
+fn is_unix_executable_file(_path: &Path) -> bool {
+    false
 }
 
 fn path_has_blocked_executable_extension(path: &Path) -> bool {
@@ -185,4 +235,41 @@ fn path_has_blocked_executable_extension(path: &Path) -> bool {
                 .iter()
                 .any(|blocked| ext.eq_ignore_ascii_case(blocked))
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn symlink_to_executable_cannot_bypass_path_policy() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("evil.sh");
+        std::fs::write(&target, "#!/bin/sh\necho hi\n").unwrap();
+        let link = tmp.path().join("safe.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let policy = PathPolicy::new().with_allowed_roots([tmp.path()]);
+        assert!(matches!(
+            policy.validate(&link),
+            Err(OpenerError::BlockedExecutable { .. })
+        ));
+
+        // Even with empty allowed_roots, symlink target extension is still checked.
+        let open_policy = PathPolicy::new();
+        assert!(matches!(
+            open_policy.validate(&link),
+            Err(OpenerError::BlockedExecutable { .. })
+        ));
+
+        // Regular non-executable file with executable mode bits set is also blocked.
+        let chmod_txt = tmp.path().join("script.txt");
+        std::fs::write(&chmod_txt, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&chmod_txt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            policy.validate(&chmod_txt),
+            Err(OpenerError::BlockedExecutable { .. })
+        ));
+    }
 }

@@ -216,6 +216,8 @@ impl MenuPlugin {
                 .and_then(|(id, label)| self.set_label(&id, &label)),
             "trigger" => payload::parse_id_payload("trigger", &plugin_event.payload)
                 .and_then(|id| self.trigger_item(&id).map(|_| ())),
+            "predefined" => payload::parse_id_payload("predefined", &plugin_event.payload)
+                .and_then(|id| self.trigger_item(&id).map(|_| ())),
             _ => return,
         };
 

@@ -112,6 +112,7 @@ pub struct DevToolsHub {
     allowed_export_dir: Mutex<Option<PathBuf>>,
     recording_active: AtomicBool,
     overlay_active: AtomicBool,
+    has_visual_state: AtomicBool,
     recording_session_id: AtomicU64,
     cmd_tx: flume::Sender<DevToolsCommand>,
     cmd_rx: flume::Receiver<DevToolsCommand>,
@@ -126,7 +127,6 @@ impl DevToolsHub {
         app_title: impl Into<String>,
         manifest_json: &str,
     ) -> Arc<Self> {
-        crate::compositor::warm_ffmpeg_availability_async();
         let manifest =
             serde_json::from_str(manifest_json).unwrap_or_else(|_| serde_json::json!({}));
         let (cmd_tx, cmd_rx) = flume::bounded(COMMAND_CHANNEL_CAPACITY);
@@ -169,6 +169,7 @@ impl DevToolsHub {
             allowed_export_dir: Mutex::new(None),
             recording_active: AtomicBool::new(false),
             overlay_active: AtomicBool::new(false),
+            has_visual_state: AtomicBool::new(false),
             recording_session_id: AtomicU64::new(0),
             cmd_tx,
             cmd_rx,
@@ -487,6 +488,7 @@ impl DevToolsHub {
             DevToolsCommand::SetStyleOverride { node_id, patch } => {
                 let mut state = self.write_state();
                 upsert_style_override(&mut state, node_id.clone(), patch.clone());
+                self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::ClearStyleOverride { node_id } => {
                 let mut state = self.write_state();
@@ -500,15 +502,22 @@ impl DevToolsHub {
                         state.style_override_order.clear();
                     }
                 }
+                self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::SelectElement { node_id } => {
-                self.write_state().selected_node = node_id.clone();
+                let mut state = self.write_state();
+                state.selected_node = node_id.clone();
+                self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::HoverElement { node_id } => {
-                self.write_state().hovered_node = node_id.clone();
+                let mut state = self.write_state();
+                state.hovered_node = node_id.clone();
+                self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::ToggleLayoutExplain { enabled } => {
-                self.write_state().layout_explain = *enabled;
+                let mut state = self.write_state();
+                state.layout_explain = *enabled;
+                self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::ClearLogs => {
                 let mut state = self.write_state();
@@ -613,7 +622,24 @@ impl DevToolsHub {
         self.read_state().hovered_node.clone()
     }
 
+    fn sync_visual_state_flag(&self, state: &HubState) {
+        let active = !state.style_overrides.is_empty()
+            || state.selected_node.is_some()
+            || state.hovered_node.is_some()
+            || state.layout_explain;
+        self.has_visual_state.store(active, Ordering::Release);
+    }
+
+    /// Lock-free check indicating whether any style override, highlight, or layout-explain flag is active.
+    #[inline]
+    pub fn has_visual_state(&self) -> bool {
+        self.has_visual_state.load(Ordering::Acquire)
+    }
+
     pub fn layout_explain(&self) -> bool {
+        if !self.has_visual_state() {
+            return false;
+        }
         self.read_state().layout_explain
     }
 
@@ -623,6 +649,7 @@ impl DevToolsHub {
     }
 
     fn start_recording_inner(&self, config: RecorderConfig) {
+        crate::compositor::warm_ffmpeg_availability_async();
         let mut rec = self.lock_recorder();
         let show_overlay = config.show_overlay;
         rec.start(config);

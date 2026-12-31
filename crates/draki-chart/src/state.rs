@@ -405,6 +405,12 @@ impl ChartState {
         }
     }
 
+    /// Returns the elapsed time of the current smooth data transition animation.
+    #[inline]
+    pub fn data_anim_elapsed(&self) -> f32 {
+        self.data_anim_elapsed
+    }
+
     /// Reports live series snapshot to `draki_runtime::chart_debug` when changed.
     pub fn report_devtools_if_changed(&mut self, chart_id: &str, spec: &ChartSpec, is_dark: bool) {
         let snapshot = build_live_chart_snapshot(chart_id, spec, is_dark);

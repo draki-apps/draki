@@ -107,13 +107,15 @@ struct ActiveDevToolsSlot {
     node_index: Arc<HashMap<String, NodeDebugMeta>>,
 }
 
-static ACTIVE_DEVTOOLS: OnceLock<RwLock<Option<ActiveDevToolsSlot>>> = OnceLock::new();
+static ACTIVE_DEVTOOLS: OnceLock<RwLock<Vec<ActiveDevToolsSlot>>> = OnceLock::new();
 
-fn active_slot() -> &'static RwLock<Option<ActiveDevToolsSlot>> {
-    ACTIVE_DEVTOOLS.get_or_init(|| RwLock::new(None))
+fn active_slots() -> &'static RwLock<Vec<ActiveDevToolsSlot>> {
+    ACTIVE_DEVTOOLS.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-/// Registers an active [`DevToolsHub`] in the process-wide slot used by the native GPUI Inspector.
+/// Registers an active [`DevToolsHub`] in the process-wide stack used by the native GPUI Inspector.
+/// Multiple windows can coexist safely: dropping a secondary window's [`GpuiDevTools`] removes only
+/// its own entry and automatically exposes the remaining active hub.
 pub fn register_active_hub(hub: Arc<DevToolsHub>) {
     let node_index = Arc::new(parse_node_debug_index(&hub.manifest()));
     register_active_hub_with_index(hub, node_index);
@@ -123,32 +125,33 @@ fn register_active_hub_with_index(
     hub: Arc<DevToolsHub>,
     node_index: Arc<HashMap<String, NodeDebugMeta>>,
 ) {
-    let mut guard = active_slot()
+    let mut guard = active_slots()
         .write()
         .expect("ACTIVE_DEVTOOLS lock poisoned");
-    *guard = Some(ActiveDevToolsSlot { hub, node_index });
+    guard.retain(|entry| !Arc::ptr_eq(&entry.hub, &hub));
+    guard.push(ActiveDevToolsSlot { hub, node_index });
 }
 
-/// Clears the globally registered active [`DevToolsHub`].
+/// Clears all globally registered active [`DevToolsHub`] entries.
 pub fn clear_active_hub() {
-    if let Some(slot) = ACTIVE_DEVTOOLS.get() {
-        let mut guard = slot.write().expect("ACTIVE_DEVTOOLS lock poisoned");
-        *guard = None;
+    if let Some(slots) = ACTIVE_DEVTOOLS.get() {
+        let mut guard = slots.write().expect("ACTIVE_DEVTOOLS lock poisoned");
+        guard.clear();
     }
 }
 
-/// Returns the currently registered [`DevToolsHub`], if any GPUI DevTools instance is active.
+/// Returns the most recently registered active [`DevToolsHub`], if any GPUI DevTools instance is active.
 pub fn active_hub() -> Option<Arc<DevToolsHub>> {
-    let slot = ACTIVE_DEVTOOLS.get()?;
-    let guard = slot.read().expect("ACTIVE_DEVTOOLS lock poisoned");
-    guard.as_ref().map(|entry| Arc::clone(&entry.hub))
+    let slots = ACTIVE_DEVTOOLS.get()?;
+    let guard = slots.read().expect("ACTIVE_DEVTOOLS lock poisoned");
+    guard.last().map(|entry| Arc::clone(&entry.hub))
 }
 
 /// Returns the O(1) [`NodeDebugMeta`] lookup table for the active DevTools manifest.
 pub fn active_node_index() -> Option<Arc<HashMap<String, NodeDebugMeta>>> {
-    let slot = ACTIVE_DEVTOOLS.get()?;
-    let guard = slot.read().expect("ACTIVE_DEVTOOLS lock poisoned");
-    guard.as_ref().map(|entry| Arc::clone(&entry.node_index))
+    let slots = ACTIVE_DEVTOOLS.get()?;
+    let guard = slots.read().expect("ACTIVE_DEVTOOLS lock poisoned");
+    guard.last().map(|entry| Arc::clone(&entry.node_index))
 }
 
 /// Recursively parses the `elements` tree of a Draki DevTools manifest JSON into an O(1) map
@@ -439,14 +442,12 @@ impl GpuiDevTools {
 impl Drop for GpuiDevTools {
     fn drop(&mut self) {
         self.capturer.stop();
-        if let Some(slot) = ACTIVE_DEVTOOLS.get() {
-            let mut guard = slot.write().expect("ACTIVE_DEVTOOLS lock poisoned");
-            if guard
-                .as_ref()
-                .is_some_and(|entry| Arc::ptr_eq(&entry.hub, &self.active_hub))
-            {
-                *guard = None;
-            }
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(slots) = ACTIVE_DEVTOOLS.get() {
+            let mut guard = slots.write().expect("ACTIVE_DEVTOOLS lock poisoned");
+            guard.retain(|entry| !Arc::ptr_eq(&entry.hub, &self.active_hub));
         }
     }
 }
@@ -454,6 +455,9 @@ impl Drop for GpuiDevTools {
 /// Applies live DevTools style overrides, selection/hover highlight ring, and layout-explain
 /// outline to any GPUI [`Styled`] element (`Div`, `Stateful<Div>`, `Img`, `Svg`, `Button`, etc.).
 pub fn apply_devtools_style<E: Styled>(mut el: E, node_id: &str, hub: &DevToolsHub) -> E {
+    if !hub.has_visual_state() {
+        return el;
+    }
     if let Some(ov) = hub.style_override(node_id) {
         if let Some(hex) = ov.bg.as_deref()
             && let Some((r, g, b, a)) = parse_hex_rgba(hex)
@@ -1076,5 +1080,51 @@ mod tests {
         assert_eq!(est.border_widths.top, Some(AbsoluteLength::Pixels(px(1.0))));
         let ebc = Rgba::from(est.border_color.expect("layout explain border color"));
         assert!((ebc.a - LAYOUT_EXPLAIN_ALPHA).abs() < 0.01);
+    }
+
+    #[test]
+    fn multi_window_active_hub_stack_restores_primary_on_secondary_drop() {
+        let _guard = ActiveHubGuard::acquire();
+        let secondary_manifest = r#"{
+            "elements": [{
+                "id": "page:Secondary#0",
+                "tag": "Column",
+                "children": []
+            }]
+        }"#;
+        let primary = GpuiDevTools::new("Primary Window", SAMPLE_MANIFEST);
+        assert!(
+            active_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())),
+            "primary hub should be active"
+        );
+        assert!(
+            active_node_index()
+                .is_some_and(|idx| idx.contains_key("page:Home#0") && !idx.contains_key("page:Secondary#0")),
+            "primary manifest index should be active"
+        );
+        {
+            let secondary = GpuiDevTools::new("Secondary Window", secondary_manifest);
+            assert!(
+                active_hub().is_some_and(|h| Arc::ptr_eq(&h, secondary.hub())),
+                "secondary hub should become top of stack"
+            );
+            assert!(
+                active_node_index()
+                    .is_some_and(|idx| idx.contains_key("page:Secondary#0") && !idx.contains_key("page:Home#0")),
+                "secondary manifest index should shadow primary while open"
+            );
+        }
+        assert!(
+            active_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())),
+            "primary hub should remain active after secondary drops"
+        );
+        assert!(
+            active_node_index()
+                .is_some_and(|idx| idx.contains_key("page:Home#0") && !idx.contains_key("page:Secondary#0")),
+            "primary manifest index should be restored after secondary drops"
+        );
+        drop(primary);
+        assert!(active_hub().is_none());
+        assert!(active_node_index().is_none());
     }
 }

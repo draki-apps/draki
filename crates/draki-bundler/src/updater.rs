@@ -178,11 +178,27 @@ pub fn write_update_manifest(
     Ok(manifest_path)
 }
 
+fn format_manifest_rel_path(path: &Path, out_dir: &Path, flat_urls: bool) -> String {
+    if flat_urls
+        && let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned())
+    {
+        return name;
+    }
+    path.strip_prefix(out_dir)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 fn build_update_manifest(
     options: &BundleOptions,
     artifacts: &[BundleArtifact],
     write_blockmaps: bool,
 ) -> Result<UpdateManifest> {
+    let flat_urls = options.config.updater.flat_asset_urls.unwrap_or(false)
+        || std::env::var("DRAKI_UPDATER_FLAT_URLS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
     let mut entries = Vec::with_capacity(artifacts.len());
 
     for artifact in artifacts {
@@ -203,11 +219,7 @@ fn build_update_manifest(
                 fs::write(&bm_path, &bm_bytes).map_err(|err| BundlerError::io(&bm_path, err))?;
             }
             let bm_sha256 = sha256_bytes(&bm_bytes);
-            let bm_rel = bm_path
-                .strip_prefix(&options.out_dir)
-                .unwrap_or(&bm_path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let bm_rel = format_manifest_rel_path(&bm_path, &options.out_dir, flat_urls);
             ("file".to_string(), file_hash, Some(bm_rel), Some(bm_sha256))
         };
 
@@ -217,12 +229,7 @@ fn build_update_manifest(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let relative_path = artifact
-            .path
-            .strip_prefix(&options.out_dir)
-            .unwrap_or(&artifact.path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let relative_path = format_manifest_rel_path(&artifact.path, &options.out_dir, flat_urls);
 
         entries.push(UpdateArtifactEntry {
             format: artifact.format,
@@ -496,16 +503,15 @@ fn artifact_path_for(
     artifacts: &[BundleArtifact],
     entry: &UpdateArtifactEntry,
 ) -> Result<PathBuf> {
+    let flat_urls = options.config.updater.flat_asset_urls.unwrap_or(false)
+        || std::env::var("DRAKI_UPDATER_FLAT_URLS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
     artifacts
         .iter()
         .find(|artifact| {
-            let rel = artifact
-                .path
-                .strip_prefix(&options.out_dir)
-                .unwrap_or(&artifact.path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            rel == entry.relative_path
+            format_manifest_rel_path(&artifact.path, &options.out_dir, flat_urls)
+                == entry.relative_path
         })
         .map(|artifact| artifact.path.clone())
         .ok_or_else(|| BundlerError::InvalidConfig {
@@ -925,6 +931,7 @@ mod tests {
                     channel: Some("stable".to_string()),
                     pubkey: Some("ed25519:testkey".to_string()),
                     pub_date: Some("2026-12-26T00:00:00Z".to_string()),
+                    flat_asset_urls: None,
                     signing: Default::default(),
                 },
                 ..BundleConfig::default()
@@ -1069,6 +1076,7 @@ mod tests {
                     channel: None,
                     pubkey: None,
                     pub_date: Some("2026-12-31T00:00:00Z".to_string()),
+                    flat_asset_urls: None,
                     signing: UpdaterSigningConfig {
                         private_key: Some(encode_base64(&seed)),
                     },
@@ -1120,5 +1128,92 @@ mod tests {
         verifier
             .verify(payload.as_bytes(), &manifest_sig)
             .expect("manifest signature verifies");
+    }
+
+    #[test]
+    fn flat_asset_urls_signs_flattened_urls_directly() {
+        use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dmg_dir = tmp.path().join("dmg");
+        fs::create_dir_all(&dmg_dir).unwrap();
+        let dmg_path = dmg_dir.join("Demo-1.0.0.dmg");
+        fs::write(&dmg_path, b"flat-url-dmg-payload").unwrap();
+
+        let seed = [0x42u8; 32];
+        let config = BundleConfig {
+            version: Some("1.0.0".to_string()),
+            updater: UpdaterBundleConfig {
+                enabled: Some(true),
+                flat_asset_urls: Some(true),
+                pub_date: Some("2026-12-31T00:00:00Z".to_string()),
+                endpoints: vec![
+                    "https://github.com/acme/demo/releases/download/v{{version}}/update.json".into(),
+                ],
+                signing: UpdaterSigningConfig {
+                    private_key: Some(encode_base64(&seed)),
+                },
+                ..UpdaterBundleConfig::default()
+            },
+            ..BundleConfig::default()
+        };
+
+        let options = BundleOptions {
+            config,
+            binary_path: tmp.path().join("demo"),
+            binary_name: "demo".to_string(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::Dmg],
+            out_dir: tmp.path().to_path_buf(),
+            project_dir: tmp.path().to_path_buf(),
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: true,
+            tool_search_paths: Some(Vec::new()),
+        };
+
+        let manifest = generate_update_manifest(
+            &options,
+            &[BundleArtifact {
+                format: BundleFormat::Dmg,
+                path: dmg_path,
+                notes: Vec::new(),
+            }],
+        )
+        .expect("flat signed manifest");
+        let entry = &manifest.platforms["aarch64-apple-darwin"];
+        assert_eq!(
+            entry.url,
+            "https://github.com/acme/demo/releases/download/v1.0.0/Demo-1.0.0.dmg"
+        );
+        assert_eq!(
+            entry.blockmap_url.as_deref(),
+            Some("https://github.com/acme/demo/releases/download/v1.0.0/Demo-1.0.0.dmg.blockmap")
+        );
+        assert_eq!(manifest.artifacts[0].relative_path, "Demo-1.0.0.dmg");
+
+        let key = Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed");
+        let verifier = UnparsedPublicKey::new(&ED25519, key.public_key().as_ref());
+        let payload = canonical_manifest_payload(
+            "1.0.0",
+            "aarch64-apple-darwin",
+            &entry.url,
+            &entry.sha256,
+            entry.size,
+            entry.blockmap_url.as_deref().unwrap_or(""),
+            entry.blockmap_sha256.as_deref().unwrap_or(""),
+            "2026-12-31T00:00:00Z",
+        );
+        let manifest_sig = decode_base64(
+            entry
+                .manifest_signature
+                .as_deref()
+                .expect("manifest signature"),
+        )
+        .unwrap();
+        verifier
+            .verify(payload.as_bytes(), &manifest_sig)
+            .expect("flat-url manifest signature must verify cleanly");
     }
 }

@@ -234,7 +234,7 @@ const MAX_NATIVE_SPAWN_THREADS: usize = 64;
 
 struct PendingPluginResult<M> {
     plugin: String,
-    correlation_id: Option<u64>,
+    correlation_id: Option<String>,
     callback: PendingPluginCb<M>,
 }
 
@@ -1417,7 +1417,8 @@ impl<A: WebApplication> WebController<A> {
                     if self.pending_plugin_results.len() >= capacity {
                         self.pending_plugin_results.pop_front();
                     }
-                    let correlation_id = extract_plugin_correlation_id(&event.payload);
+                    let correlation_id =
+                        draki_runtime::plugin_util::extract_plugin_correlation_id(&event.payload);
                     self.pending_plugin_results.push_back(PendingPluginResult {
                         plugin: event.plugin.clone(),
                         correlation_id,
@@ -1481,10 +1482,10 @@ fn take_plugin_callback<M>(
     pending: &mut VecDeque<PendingPluginResult<M>>,
     event: &PluginEvent,
 ) -> Option<PendingPluginCb<M>> {
-    let correlation_id = extract_plugin_correlation_id(&event.payload);
-    let idx = if let Some(id) = correlation_id {
+    let correlation_id = draki_runtime::plugin_util::extract_plugin_correlation_id(&event.payload);
+    let idx = if let Some(ref id) = correlation_id {
         pending.iter().position(|entry| {
-            entry.plugin == event.plugin && entry.correlation_id == Some(id)
+            entry.plugin == event.plugin && entry.correlation_id.as_deref() == Some(id.as_str())
         })
     } else {
         pending
@@ -1498,89 +1499,6 @@ fn take_plugin_callback<M>(
     }
     if is_plugin_result_kind(&event.kind) {
         return pending.remove(idx).map(|entry| entry.callback);
-    }
-    None
-}
-
-/// Depth-1 JSON scan for `correlationId` / `correlation_id` / `requestId` / `request_id`.
-fn extract_plugin_correlation_id(payload: &str) -> Option<u64> {
-    let bytes = payload.trim().as_bytes();
-    if bytes.first() != Some(&b'{') {
-        return None;
-    }
-    let mut i = 1usize;
-    let mut depth = 1usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' | b',' => i += 1,
-            b'{' | b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            b'"' => {
-                let key_start = i + 1;
-                i += 1;
-                let mut escaped = false;
-                while i < bytes.len() {
-                    let byte = bytes[i];
-                    if escaped {
-                        escaped = false;
-                    } else if byte == b'\\' {
-                        escaped = true;
-                    } else if byte == b'"' {
-                        break;
-                    }
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    break;
-                }
-                let key_end = i;
-                i += 1;
-                let mut colon = i;
-                while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
-                    colon += 1;
-                }
-                if depth == 1 && bytes.get(colon) == Some(&b':') {
-                    let key = std::str::from_utf8(&bytes[key_start..key_end]).ok();
-                    let is_corr_key = matches!(
-                        key,
-                        Some("correlation_id" | "correlationId" | "request_id" | "requestId")
-                    );
-                    if is_corr_key {
-                        let mut val_idx = colon + 1;
-                        while val_idx < bytes.len() && bytes[val_idx].is_ascii_whitespace() {
-                            val_idx += 1;
-                        }
-                        let num_start = val_idx;
-                        while val_idx < bytes.len() && bytes[val_idx].is_ascii_digit() {
-                            val_idx += 1;
-                        }
-                        let valid_delim = bytes.get(val_idx).is_some_and(|byte| {
-                            matches!(byte, b',' | b'}' | b']') || byte.is_ascii_whitespace()
-                        });
-                        if val_idx > num_start
-                            && valid_delim
-                            && let Ok(num_str) = std::str::from_utf8(&bytes[num_start..val_idx])
-                            && let Ok(id) = num_str.parse::<u64>()
-                        {
-                            return Some(id);
-                        }
-                        i = val_idx;
-                    } else {
-                        i = colon + 1;
-                    }
-                }
-            }
-            _ => i += 1,
-        }
     }
     None
 }

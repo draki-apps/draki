@@ -209,8 +209,8 @@ fn os_keyring_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().expect("os keyring operation lock poisoned")
 }
 
-impl SecretBackend for OsKeyringBackend {
-    fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+impl OsKeyringBackend {
+    fn get_unlocked(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let entry = keyring::Entry::new(service, key)
@@ -230,7 +230,12 @@ impl SecretBackend for OsKeyringBackend {
         }
     }
 
-    fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+    fn set_unlocked(
+        &self,
+        service: &str,
+        key: &str,
+        value: &SecretValue,
+    ) -> Result<(), SecretStoreError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let entry = keyring::Entry::new(service, key)
@@ -249,7 +254,7 @@ impl SecretBackend for OsKeyringBackend {
         }
     }
 
-    fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+    fn delete_unlocked(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let entry = keyring::Entry::new(service, key)
@@ -267,6 +272,23 @@ impl SecretBackend for OsKeyringBackend {
             })
         }
     }
+}
+
+impl SecretBackend for OsKeyringBackend {
+    fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        let _guard = os_keyring_lock();
+        self.get_unlocked(service, key)
+    }
+
+    fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+        let _guard = os_keyring_lock();
+        self.set_unlocked(service, key, value)
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        let _guard = os_keyring_lock();
+        self.delete_unlocked(service, key)
+    }
 
     fn rotate(
         &self,
@@ -275,12 +297,12 @@ impl SecretBackend for OsKeyringBackend {
         value: &SecretValue,
     ) -> Result<Option<SecretValue>, SecretStoreError> {
         let _guard = os_keyring_lock();
-        let previous = match self.get(service, key) {
+        let previous = match self.get_unlocked(service, key) {
             Ok(existing) => Some(existing),
             Err(SecretStoreError::NotFound { .. }) => None,
             Err(err) => return Err(err),
         };
-        self.set(service, key, value)?;
+        self.set_unlocked(service, key, value)?;
         Ok(previous)
     }
 
