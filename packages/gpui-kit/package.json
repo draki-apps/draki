@@ -1,6 +1,6 @@
 {
   "name": "@draki/gpui-kit",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Liquid Glass and editorial TSX component kit built on @draki/gpui-core",
   "type": "module",
   "license": "MIT",
