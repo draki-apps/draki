@@ -718,9 +718,7 @@ struct ZeroizingString(String);
 impl Drop for ZeroizingString {
     fn drop(&mut self) {
         let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        for byte in &mut bytes {
-            *byte = 0;
-        }
+        bytes.fill(0);
         std::hint::black_box(bytes);
     }
 }
@@ -734,9 +732,7 @@ impl ZeroizingString {
 
 #[cfg(windows)]
 fn zeroize_bytes(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        *byte = 0;
-    }
+    bytes.fill(0);
     std::hint::black_box(&bytes);
 }
 
@@ -752,9 +748,7 @@ fn generate_auth_token() -> Result<ZeroizingString, SingleInstanceError> {
     for byte in bytes {
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    for byte in &mut bytes {
-        *byte = 0;
-    }
+    bytes.fill(0);
     std::hint::black_box(bytes);
     Ok(ZeroizingString(hex))
 }
