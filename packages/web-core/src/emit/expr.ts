@@ -5,11 +5,15 @@ import {
   toSnakeCase,
   type IrExpr,
   type LocalStateDecl,
+  type LocalStructField,
   type LocalStructFieldKind,
+  type LocalStructInitialRecord,
+  type LocalStructInitialValue,
 } from "@draki/core";
 import {
   COPY_RETURN_OPS,
   STRING_RETURN_OPS,
+  USIZE_RETURN_OPS,
   emitOpCall,
   emitOpVarExpr,
   exprUsesLoopIndex,
@@ -43,6 +47,89 @@ export function lookupStateDecl(
   return ctx.autoMessages.decls.find((d) => d.id === path[0]);
 }
 
+export function lookupStructFieldByPath(
+  fields: readonly LocalStructField[],
+  rawPath: readonly string[],
+): LocalStructField | undefined {
+  let curFields = fields;
+  let found: LocalStructField | undefined;
+  for (let i = 0; i < rawPath.length; i++) {
+    const seg = toSnakeCase(rawPath[i]!);
+    const match = curFields.find((f) => f.rust_name === seg);
+    if (!match) return undefined;
+    if (i < rawPath.length - 1) {
+      if (match.kind !== "struct" || !match.struct_fields) return undefined;
+      curFields = match.struct_fields;
+    } else {
+      found = match;
+    }
+  }
+  return found;
+}
+
+function searchStructFieldsByName(
+  structName: string,
+  fields: readonly LocalStructField[],
+): LocalStructField[] | undefined {
+  for (const f of fields) {
+    if ((f.kind === "struct" || f.kind === "struct_list") && f.struct_fields) {
+      if (f.struct_name === structName) return f.struct_fields;
+      const nested = searchStructFieldsByName(structName, f.struct_fields);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
+
+export function findStructFieldsByName(
+  structName: string,
+  decls: readonly LocalStateDecl[] | undefined,
+): LocalStructField[] | undefined {
+  if (!decls) return undefined;
+  for (const decl of decls) {
+    if (decl.kind === "struct" || decl.kind === "struct_list") {
+      if (decl.struct_name === structName) return decl.fields;
+      const nested = searchStructFieldsByName(structName, decl.fields);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
+
+export function getStructInitialAtPath(
+  initial: LocalStructInitialRecord,
+  rawPath: readonly string[],
+): LocalStructInitialValue | undefined {
+  let cur: LocalStructInitialValue | undefined = initial;
+  for (const rawSeg of rawPath) {
+    const seg = toSnakeCase(rawSeg);
+    if (cur && typeof cur === "object" && !Array.isArray(cur)) {
+      cur = (cur as LocalStructInitialRecord)[seg];
+    } else {
+      return undefined;
+    }
+  }
+  return cur;
+}
+
+export function isScopedEmptyListField(
+  scoped: Extract<LocalStateDecl, { kind: "struct" }>,
+  subPath: readonly string[],
+): boolean {
+  const fieldMeta = lookupStructFieldByPath(scoped.fields, subPath);
+  if (!fieldMeta || (fieldMeta.kind !== "string_list" && fieldMeta.kind !== "struct_list")) {
+    return false;
+  }
+  const initVal = getStructInitialAtPath(scoped.initial, subPath);
+  return Array.isArray(initVal) && initVal.length === 0;
+}
+
+export function qualifyUiStructName(structName: string, ctx: EmitViewContext): string {
+  const ident = assertIdent(structName, "struct");
+  const uiModPath = resolveUiModPath(ctx);
+  return uiModPath ? `${uiModPath}::${ident}` : ident;
+}
+
 export function lookupStateValueKind(
   path: string[],
   ctx: EmitViewContext,
@@ -51,9 +138,8 @@ export function lookupStateValueKind(
   const decl = lookupStateDecl(path, ctx, source);
   if (!decl) return undefined;
   if (path.length === 1) return decl.kind;
-  if (path.length === 2 && decl.kind === "struct") {
-    const fieldRustName = toSnakeCase(path[1]!);
-    return decl.fields.find((f) => f.rust_name === fieldRustName)?.kind;
+  if (path.length >= 2 && decl.kind === "struct") {
+    return lookupStructFieldByPath(decl.fields, path.slice(1))?.kind;
   }
   return undefined;
 }
@@ -151,38 +237,48 @@ export function statePathExpr(
         return `${mapLookup}.cloned().unwrap_or_else(|| vec![${items}])`;
       }
       case "struct": {
-        if (segments.length === 2) {
-          const fieldRustName = segments[1]!;
-          const fieldMeta = scopedDecl.fields.find((f) => f.rust_name === fieldRustName);
-          if (!fieldMeta) {
-            throw new StaticEvalError(
-              `Unknown struct field "${fieldRustName}" on useUiState("${scopedDecl.id}").`,
-            );
-          }
-          const initVal = scopedDecl.initial[fieldRustName];
-          switch (fieldMeta.kind) {
-            case "bool":
-              return `${mapLookup}.map(|__s| __s.${fieldRustName}).unwrap_or(${Boolean(initVal)})`;
-            case "int":
-              return `${mapLookup}.map(|__s| __s.${fieldRustName}).unwrap_or(${Math.round(Number(initVal))}i32)`;
-            case "float":
-              return `${mapLookup}.map(|__s| __s.${fieldRustName}).unwrap_or(${formatFloat(Number(initVal))})`;
-            case "string":
-              return `${mapLookup}.map(|__s| __s.${fieldRustName}.as_str()).unwrap_or(${escapeRustString(String(initVal))})`;
-            case "string_list": {
-              const initArr = Array.isArray(initVal) ? (initVal as string[]) : [];
-              if (initArr.length === 0) {
-                return `${mapLookup}.map(|__s| __s.${fieldRustName}.as_slice()).unwrap_or(&[])`;
-              }
-              const items = initArr.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
-              return `${mapLookup}.map(|__s| __s.${fieldRustName}.clone()).unwrap_or_else(|| vec![${items}])`;
-            }
-          }
-        }
         const uiModPath = resolveUiModPath(ctx);
         const defaultFn = uiModPath
           ? `${uiModPath}::__draki_default_${fieldIdent}`
           : `__draki_default_${fieldIdent}`;
+        if (segments.length >= 2) {
+          const subPath = segments.slice(1);
+          const fieldMeta = lookupStructFieldByPath(scopedDecl.fields, subPath);
+          if (!fieldMeta) {
+            throw new StaticEvalError(
+              `Unknown struct field "${subPath.join(".")}" on useUiState("${scopedDecl.id}").`,
+            );
+          }
+          const dotted = subPath.join(".");
+          const initVal = getStructInitialAtPath(scopedDecl.initial, subPath);
+          switch (fieldMeta.kind) {
+            case "bool":
+              return `${mapLookup}.map(|__s| __s.${dotted}).unwrap_or(${Boolean(initVal)})`;
+            case "int":
+              return `${mapLookup}.map(|__s| __s.${dotted}).unwrap_or(${Math.round(Number(initVal))}i32)`;
+            case "float":
+              return `${mapLookup}.map(|__s| __s.${dotted}).unwrap_or(${formatFloat(Number(initVal))})`;
+            case "string":
+              return `${mapLookup}.map(|__s| __s.${dotted}.as_str()).unwrap_or(${escapeRustString(String(initVal ?? ""))})`;
+            case "string_list": {
+              const initArr = Array.isArray(initVal) ? (initVal as string[]) : [];
+              if (initArr.length === 0) {
+                return `${mapLookup}.map(|__s| __s.${dotted}.as_slice()).unwrap_or(&[])`;
+              }
+              const items = initArr.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
+              return `${mapLookup}.map(|__s| __s.${dotted}.clone()).unwrap_or_else(|| vec![${items}])`;
+            }
+            case "struct":
+              return `${mapLookup}.map(|__s| __s.${dotted}.clone()).unwrap_or_else(|| ${defaultFn}().${dotted})`;
+            case "struct_list": {
+              const initArr = Array.isArray(initVal) ? initVal : [];
+              if (initArr.length === 0) {
+                return `${mapLookup}.map(|__s| __s.${dotted}.as_slice()).unwrap_or(&[])`;
+              }
+              return `${mapLookup}.map(|__s| __s.${dotted}.clone()).unwrap_or_else(|| ${defaultFn}().${dotted})`;
+            }
+          }
+        }
         return `${mapLookup}.cloned().unwrap_or_else(${defaultFn})`;
       }
       case "struct_list": {
@@ -296,7 +392,13 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
     case "literal_number":
       return Number.isInteger(expr.value) ? String(expr.value) : formatFloat(expr.value);
     case "literal_string_list":
-      return `vec![${expr.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`;
+      return expr.values.length === 0
+        ? "Vec::new()"
+        : `vec![${expr.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`;
+    case "literal_struct":
+      return emitLiteralStructExpr(expr, ctx);
+    case "literal_struct_list":
+      return emitLiteralStructListExpr(expr, ctx);
     case "method_call": {
       const method = assertIdent(expr.method, "contract getter");
       const recv = ctx.dataReceiver ?? "state";
@@ -320,6 +422,282 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
   }
 }
 
+function isBorrowedScalarIrExpr(expr: IrExpr, ctx: EmitViewContext): boolean {
+  return (
+    (expr.kind === "op_var" && (!expr.path || expr.path.length === 0)) ||
+    (expr.kind === "loop_item" && !isLoopItemOwned(expr.var_name, ctx) && expr.path.length === 0)
+  );
+}
+
+function emitUntypedFieldExpr(expr: IrExpr, ctx: EmitViewContext): string {
+  if (expr.kind === "literal_string") return `${escapeRustString(expr.value)}.to_string()`;
+  if (expr.kind === "literal_number") {
+    return Number.isInteger(expr.value) ? `${Math.round(expr.value)}i32` : formatFloat(expr.value);
+  }
+  return emitIrExpr(expr, ctx);
+}
+
+function emitLiteralStructExpr(
+  expr: Extract<IrExpr, { kind: "literal_struct" }>,
+  ctx: EmitViewContext,
+): string {
+  if (!expr.struct_name) {
+    throw new StaticEvalError(`literal_struct expression is missing struct_name.`);
+  }
+  const fields = findStructFieldsByName(expr.struct_name, ctx.autoMessages?.decls);
+  if (fields) {
+    return emitTypedFieldValue(
+      expr,
+      {
+        name: expr.struct_name,
+        rust_name: expr.struct_name,
+        kind: "struct",
+        struct_name: expr.struct_name,
+        struct_fields: fields,
+      },
+      ctx,
+    ).argExpr;
+  }
+  const qualified = qualifyUiStructName(expr.struct_name, ctx);
+  const inits = Object.entries(expr.fields).map(
+    ([k, v]) => `${assertIdent(k, "struct field")}: ${emitUntypedFieldExpr(v, ctx)}`,
+  );
+  return `${qualified} { ${inits.join(", ")} }`;
+}
+
+function emitLiteralStructListExpr(
+  expr: Extract<IrExpr, { kind: "literal_struct_list" }>,
+  ctx: EmitViewContext,
+): string {
+  if (expr.items.length === 0) {
+    return expr.struct_name
+      ? `Vec::<${qualifyUiStructName(expr.struct_name, ctx)}>::new()`
+      : "Vec::new()";
+  }
+  if (!expr.struct_name) {
+    throw new StaticEvalError(`literal_struct_list expression is missing struct_name.`);
+  }
+  const fields = findStructFieldsByName(expr.struct_name, ctx.autoMessages?.decls);
+  if (fields) {
+    return emitTypedFieldValue(
+      expr,
+      {
+        name: expr.struct_name,
+        rust_name: expr.struct_name,
+        kind: "struct_list",
+        struct_name: expr.struct_name,
+        struct_fields: fields,
+      },
+      ctx,
+    ).argExpr;
+  }
+  const items = expr.items.map((item) =>
+    emitLiteralStructExpr(
+      { kind: "literal_struct", struct_name: expr.struct_name, fields: item },
+      ctx,
+    ),
+  );
+  return `vec![${items.join(", ")}]`;
+}
+
+/** Emits a typed Rust payload value (`{ rustType, argExpr }`) for a struct field or local state op. */
+export function emitTypedFieldValue(
+  expr: IrExpr,
+  field: LocalStructField,
+  ctx: EmitViewContext,
+): { rustType: string; argExpr: string } {
+  switch (field.kind) {
+    case "bool":
+      return { rustType: "bool", argExpr: emitIrBoolExpr(expr, ctx) };
+    case "float": {
+      if (expr.kind === "literal_number") {
+        return { rustType: "f32", argExpr: formatFloat(expr.value) };
+      }
+      if (expr.kind === "loop_index") {
+        return {
+          rustType: "f32",
+          argExpr: `(${assertIdent(expr.var_name, "loop index")}) as f32`,
+        };
+      }
+      const code = emitIrExpr(expr, ctx);
+      return {
+        rustType: "f32",
+        argExpr: isBorrowedScalarIrExpr(expr, ctx) ? `(*${code}) as f32` : `(${code}) as f32`,
+      };
+    }
+    case "int": {
+      if (expr.kind === "literal_number") {
+        return { rustType: "i32", argExpr: `${Math.round(expr.value)}i32` };
+      }
+      if (expr.kind === "loop_index") {
+        return {
+          rustType: "i32",
+          argExpr: `(${assertIdent(expr.var_name, "loop index")}) as i32`,
+        };
+      }
+      const code = emitIrExpr(expr, ctx);
+      const deref = isBorrowedScalarIrExpr(expr, ctx) ? `(*${code})` : `(${code})`;
+      if (expr.kind === "op_call" && USIZE_RETURN_OPS.has(expr.op)) {
+        return { rustType: "i32", argExpr: `${deref} as i32` };
+      }
+      if (expr.kind === "state" && lookupStateValueKind(expr.path, ctx, expr.source) === "int") {
+        return { rustType: "i32", argExpr: code };
+      }
+      return { rustType: "i32", argExpr: `(${deref} as f64).round() as i32` };
+    }
+    case "string": {
+      if (expr.kind === "literal_string") {
+        return { rustType: "String", argExpr: `${escapeRustString(expr.value)}.to_string()` };
+      }
+      const code = emitIrExpr(expr, ctx);
+      if (
+        expr.kind === "op_call" &&
+        STRING_RETURN_OPS.has(expr.op) &&
+        !ctx.hoistPool?.isHoistedIdent(code)
+      ) {
+        return { rustType: "String", argExpr: code };
+      }
+      return { rustType: "String", argExpr: `${code}.to_string()` };
+    }
+    case "string_list": {
+      if (expr.kind === "literal_string_list") {
+        return {
+          rustType: "Vec<String>",
+          argExpr:
+            expr.values.length === 0
+              ? "Vec::new()"
+              : `vec![${expr.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`,
+        };
+      }
+      if (expr.kind === "state") {
+        return {
+          rustType: "Vec<String>",
+          argExpr: `${statePathExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)}.iter().map(ToString::to_string).collect::<Vec<String>>()`,
+        };
+      }
+      if (expr.kind === "loop_item") {
+        return {
+          rustType: "Vec<String>",
+          argExpr: `${loopItemExpr(expr.var_name, expr.path)}.iter().map(ToString::to_string).collect::<Vec<String>>()`,
+        };
+      }
+      const code = emitIrExpr(expr, ctx);
+      return {
+        rustType: "Vec<String>",
+        argExpr: ctx.hoistPool?.isHoistedIdent(code)
+          ? `${code}.iter().map(ToString::to_string).collect::<Vec<String>>()`
+          : `(${code}).into_iter().map(|v| v.to_string()).collect::<Vec<String>>()`,
+      };
+    }
+    case "struct": {
+      const structName =
+        field.struct_name ?? (expr.kind === "literal_struct" ? expr.struct_name : undefined);
+      if (!structName) {
+        throw new StaticEvalError(`Struct field "${field.name}" is missing struct_name.`);
+      }
+      const rustType = assertIdent(structName, "struct");
+      if (expr.kind === "literal_struct") {
+        const qualified = qualifyUiStructName(structName, ctx);
+        const subFields =
+          field.struct_fields ?? findStructFieldsByName(structName, ctx.autoMessages?.decls);
+        if (subFields) {
+          const inits = subFields.map((sf) => {
+            const subExpr = expr.fields[sf.rust_name];
+            if (!subExpr) {
+              throw new StaticEvalError(
+                `Struct literal for "${structName}" is missing field "${sf.rust_name}".`,
+              );
+            }
+            const fIdent = assertIdent(sf.rust_name, "struct field");
+            return `${fIdent}: ${emitTypedFieldValue(subExpr, sf, ctx).argExpr}`;
+          });
+          return { rustType, argExpr: `${qualified} { ${inits.join(", ")} }` };
+        }
+        const inits = Object.entries(expr.fields).map(
+          ([k, v]) => `${assertIdent(k, "struct field")}: ${emitUntypedFieldExpr(v, ctx)}`,
+        );
+        return { rustType, argExpr: `${qualified} { ${inits.join(", ")} }` };
+      }
+      if (expr.kind === "state") {
+        const code = statePathExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr);
+        const scoped = lookupScopedStateDecl(
+          expr.path,
+          ctx,
+          expr.source,
+          expr.index_var,
+          expr.key_expr,
+        );
+        return { rustType, argExpr: scoped ? code : `${code}.clone()` };
+      }
+      if (expr.kind === "loop_item") {
+        return { rustType, argExpr: `${loopItemExpr(expr.var_name, expr.path)}.clone()` };
+      }
+      const code = emitIrExpr(expr, ctx);
+      const needsClone = expr.kind === "op_var" || Boolean(ctx.hoistPool?.isHoistedIdent(code));
+      return { rustType, argExpr: needsClone ? `${code}.clone()` : code };
+    }
+    case "struct_list": {
+      const structName =
+        field.struct_name ?? (expr.kind === "literal_struct_list" ? expr.struct_name : undefined);
+      if (!structName) {
+        throw new StaticEvalError(`Struct list field "${field.name}" is missing struct_name.`);
+      }
+      const structIdent = assertIdent(structName, "struct");
+      const rustType = `Vec<${structIdent}>`;
+      if (expr.kind === "literal_struct_list") {
+        if (expr.items.length === 0) {
+          return { rustType, argExpr: "Vec::new()" };
+        }
+        const itemField: LocalStructField = {
+          name: field.name,
+          rust_name: field.rust_name,
+          kind: "struct",
+          struct_name: structName,
+          ...(field.struct_fields ? { struct_fields: field.struct_fields } : {}),
+        };
+        const items = expr.items.map(
+          (item) =>
+            emitTypedFieldValue(
+              { kind: "literal_struct", struct_name: structName, fields: item },
+              itemField,
+              ctx,
+            ).argExpr,
+        );
+        return { rustType, argExpr: `vec![${items.join(", ")}]` };
+      }
+      if (expr.kind === "state") {
+        const code = statePathExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr);
+        const scoped = lookupScopedStateDecl(
+          expr.path,
+          ctx,
+          expr.source,
+          expr.index_var,
+          expr.key_expr,
+        );
+        if (scoped?.kind === "struct_list" && expr.path.length === 1) {
+          return {
+            rustType,
+            argExpr: scoped.initial.length === 0 ? `${code}.to_vec()` : code,
+          };
+        }
+        if (scoped?.kind === "struct" && expr.path.length >= 2) {
+          return {
+            rustType,
+            argExpr: isScopedEmptyListField(scoped, expr.path.slice(1)) ? `${code}.to_vec()` : code,
+          };
+        }
+        return { rustType, argExpr: `${code}.clone()` };
+      }
+      if (expr.kind === "loop_item") {
+        return { rustType, argExpr: `${loopItemExpr(expr.var_name, expr.path)}.to_vec()` };
+      }
+      const code = emitIrExpr(expr, ctx);
+      const needsToVec = expr.kind === "op_var" || Boolean(ctx.hoistPool?.isHoistedIdent(code));
+      return { rustType, argExpr: needsToVec ? `${code}.to_vec()` : code };
+    }
+  }
+}
+
 function emitCallArg(arg: IrExpr, ctx: EmitViewContext): string {
   if (arg.kind === "state") {
     const code = statePathExpr(arg.path, ctx, arg.source, arg.index_var, arg.key_expr);
@@ -329,12 +707,9 @@ function emitCallArg(arg: IrExpr, ctx: EmitViewContext): string {
     if (scoped?.kind === "string") return code;
     if (scoped?.kind === "string_list" && scoped.initial.length === 0) return code;
     if (scoped?.kind === "struct_list" && scoped.initial.length === 0) return code;
-    if (scoped?.kind === "struct" && arg.path.length === 2) {
+    if (scoped?.kind === "struct" && arg.path.length >= 2) {
       if (valKind === "string") return code;
-      if (valKind === "string_list") {
-        const initVal = scoped.initial[toSnakeCase(arg.path[1]!)];
-        if (Array.isArray(initVal) && initVal.length === 0) return code;
-      }
+      if (isScopedEmptyListField(scoped, arg.path.slice(1))) return code;
     }
     return `&${code}`;
   }
@@ -363,6 +738,10 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return String(expr.value !== 0);
     case "literal_string_list":
       return String(expr.values.length > 0);
+    case "literal_struct":
+      return "true";
+    case "literal_struct_list":
+      return String(expr.items.length > 0);
     case "state": {
       const code = statePathExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr);
       const valKind = lookupStateValueKind(expr.path, ctx, expr.source);

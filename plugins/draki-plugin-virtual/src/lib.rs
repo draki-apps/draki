@@ -32,7 +32,8 @@ pub use plugin::{
 pub use range::{DefaultRangeExtractor, RangeExtractor, StickyRangeExtractor, VirtualRange};
 pub use virtualizer::Virtualizer;
 pub use window::{
-    DEFAULT_ESTIMATE_SIZE, DEFAULT_VIEWPORT_SIZE, VirtualLaneSlice, VirtualScrollMetrics,
-    VirtualWindowConfig, VirtualWindowSlice, compute_virtual_window, should_update_virtual_window,
-    visible_index_bounds,
+    DEFAULT_ESTIMATE_SIZE, DEFAULT_VIEWPORT_SIZE, ITEM_MEASURE_EPSILON, VirtualItemMeasurement,
+    VirtualItemSizeCache, VirtualLaneSlice, VirtualScrollMetrics, VirtualWindowConfig,
+    VirtualWindowSlice, apply_item_measurement, compute_virtual_window,
+    should_update_virtual_window, visible_index_bounds,
 };

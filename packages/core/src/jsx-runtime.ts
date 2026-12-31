@@ -12,6 +12,7 @@ import {
   DRAKI_FRAGMENT_SYMBOL,
   DRAKI_HNODE_SYMBOL,
   DRAKI_PRIMITIVE_SYMBOL,
+  type DrakiElement,
   type IrDebugMeta,
   type IrSourceLocation,
   type PrimitiveSpec,
@@ -368,7 +369,7 @@ export function jsxDEV(
 }
 
 export namespace JSX {
-  export type Element = RawHNode | RawFragment | RawComponentNode;
+  export type Element = DrakiElement;
   // Supports Draki primitives/components plus compile-time lowered SVG icon
   // libraries (e.g. react-icons returning ReactNode, lucide-react forwardRef).
   export type ElementType =
@@ -376,6 +377,9 @@ export namespace JSX {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     | ((props: any) => any)
     | { $$typeof: symbol };
+  export interface IntrinsicAttributes {
+    key?: unknown;
+  }
   export interface ElementChildrenAttribute {
     children: {};
   }

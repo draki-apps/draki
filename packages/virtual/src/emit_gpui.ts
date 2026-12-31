@@ -9,6 +9,7 @@ import {
   hasOuterBoxStyle,
   readVirtualSpec,
 } from "./emit_shared.ts";
+import type { VirtualSpecData } from "./primitives.ts";
 
 const NS = "draki_plugin_virtual::gpui";
 
@@ -77,6 +78,17 @@ function resolveScrollKeyExpr(specId: string, helpers: EngineEmitHelpers): strin
   return escapeRustString(specId);
 }
 
+function gpuiVirtualFn(
+  kind: "list" | "grid" | "table",
+  node: IrNode,
+  spec: VirtualSpecData,
+): string {
+  const autoMeasure =
+    spec.measureItems === true ||
+    (spec.measureItems !== false && node.props.on_measure_item !== undefined);
+  return `${NS}::virtual_${kind}${autoMeasure ? "_auto_measured" : ""}`;
+}
+
 export function emitGpuiVirtualNode(
   node: IrNode,
   helpers: EngineEmitHelpers,
@@ -97,7 +109,8 @@ export function emitGpuiVirtualNode(
       );
       const loopBody = extractVirtualLoopBody(node);
       const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
-      const innerExpr = `{ let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit})); ${NS}::virtual_list(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr}) }`;
+      const fnPath = gpuiVirtualFn("list", node, spec);
+      const innerExpr = `{ let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit})); ${fnPath}(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr}) }`;
       return wrapGpuiBoxStyle(innerExpr, node);
     }
 
@@ -116,7 +129,8 @@ export function emitGpuiVirtualNode(
       );
       const loopBody = extractVirtualLoopBody(node);
       const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
-      const innerExpr = `{ let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit})); ${NS}::virtual_grid(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr}) }`;
+      const fnPath = gpuiVirtualFn("grid", node, spec);
+      const innerExpr = `{ let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit})); ${fnPath}(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr}) }`;
       return wrapGpuiBoxStyle(innerExpr, node);
     }
 
@@ -136,15 +150,16 @@ export function emitGpuiVirtualNode(
       const loopBody = extractVirtualLoopBody(node);
       const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const headerNode = node.props.header?.kind === "node" ? node.props.header.node : undefined;
+      const fnPath = gpuiVirtualFn("table", node, spec);
 
       let innerExpr: string;
       if (headerNode && spec.stickyHeader === false) {
         const headerExpr = helpers.emitChild(headerNode);
-        const bodyCall = `${NS}::virtual_table(${elId}, &__draki_vscroll, None, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+        const bodyCall = `${fnPath}(${elId}, &__draki_vscroll, None, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
         innerExpr = `{ let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit})); gpui::div().size_full().flex().flex_col().child(gpui::div().w_full().flex_shrink_0().child(${headerExpr})).child(gpui::div().w_full().flex_1().min_h_0().child(${bodyCall})).into_any_element() }`;
       } else {
         const headerArg = headerNode ? `Some(${helpers.emitChild(headerNode)})` : "None";
-        innerExpr = `{ let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit})); ${NS}::virtual_table(${elId}, &__draki_vscroll, ${headerArg}, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr}) }`;
+        innerExpr = `{ let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit})); ${fnPath}(${elId}, &__draki_vscroll, ${headerArg}, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr}) }`;
       }
       return wrapGpuiBoxStyle(innerExpr, node);
     }

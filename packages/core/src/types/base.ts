@@ -275,10 +275,11 @@ export interface RawComponentNode {
   debug?: IrDebugMeta;
 }
 
+/** Any compile-time JSX element node produced by `@draki/core`'s automatic JSX runtime. */
+export type DrakiElement = RawHNode | RawFragment | RawComponentNode;
+
 export type DrakiChild =
-  | RawHNode
-  | RawFragment
-  | RawComponentNode
+  | DrakiElement
   | { $$typeof?: symbol }
   | BoolExpr
   | StrExpr<any>

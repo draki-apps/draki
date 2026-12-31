@@ -1,17 +1,16 @@
 import {
-  Show,
   StaticEvalError,
+  makeBoolExpr,
+  makeNumExpr,
+  makeStrExpr,
   type BoolExpr,
   type BoolInput,
-  type DrakiChild,
   type IrExpr,
   type NumExpr,
   type NumInput,
-  type RawHNode,
   type StrExpr,
   type StrInput,
 } from "@draki/core";
-import { jsx } from "@draki/core/jsx-runtime";
 
 const DRAKI_BINDING_SYMBOL = Symbol.for("draki.binding");
 const DRAKI_EXPR_KIND_SYMBOL = Symbol.for("draki.expr-kind");
@@ -130,83 +129,16 @@ export function litNum(value: number): IrExpr {
   return { kind: "literal_number", value };
 }
 
-function attachCoercionGuard<T extends object>(obj: T, label: string): T {
-  const fail = () => {
-    throw new StaticEvalError(
-      `Illegal compile-time JS coercion on symbolic ${label} expression. Pass directly to JSX or use fluent draki_ops methods.`,
-    );
-  };
-  Object.defineProperties(obj, {
-    [Symbol.toPrimitive]: { value: fail, enumerable: false },
-    valueOf: { value: fail, enumerable: false },
-    toString: { value: fail, enumerable: false },
-  });
-  return Object.freeze(obj);
-}
-
 export function makeNumExprFromIr(expr: IrExpr): NumExpr {
-  const self: NumExpr = {
-    [DRAKI_BINDING_SYMBOL]: { kind: "expr", expr },
-    [DRAKI_EXPR_KIND_SYMBOL]: "num",
-    eq: (other) => makeBoolExprFromIr(opCallExpr("num_eq", [expr, valueToIrExpr(other)])),
-    ne: (other) => makeBoolExprFromIr(opCallExpr("num_ne", [expr, valueToIrExpr(other)])),
-    gt: (other) => makeBoolExprFromIr(opCallExpr("num_gt", [expr, valueToIrExpr(other)])),
-    gte: (other) => makeBoolExprFromIr(opCallExpr("num_gte", [expr, valueToIrExpr(other)])),
-    lt: (other) => makeBoolExprFromIr(opCallExpr("num_lt", [expr, valueToIrExpr(other)])),
-    lte: (other) => makeBoolExprFromIr(opCallExpr("num_lte", [expr, valueToIrExpr(other)])),
-    format: (suffix = "") =>
-      makeStrExprFromIr(opCallExpr("num_fmt", [expr, valueToIrExpr(suffix)])),
-    wrapText: (prefix, suffix) =>
-      makeStrExprFromIr(opCallExpr("str_fmt", [valueToIrExpr(prefix), expr, valueToIrExpr(suffix)])),
-  } as unknown as NumExpr;
-  return attachCoercionGuard(self, "NumExpr");
+  return makeNumExpr(expr);
 }
 
 export function makeBoolExprFromIr(expr: IrExpr): BoolExpr {
-  const self: BoolExpr = {
-    [DRAKI_BINDING_SYMBOL]: { kind: "expr", expr },
-    [DRAKI_EXPR_KIND_SYMBOL]: "bool",
-    not: () => makeBoolExprFromIr(opCallExpr("not", [expr])),
-    and: (other) => makeBoolExprFromIr(opCallExpr("and", [expr, valueToIrExpr(other)])),
-    or: (other) => makeBoolExprFromIr(opCallExpr("or", [expr, valueToIrExpr(other)])),
-    select: (whenTrue, whenFalse) =>
-      makeStrExprFromIr(
-        opCallExpr("select_str", [expr, valueToIrExpr(whenTrue), valueToIrExpr(whenFalse)]),
-      ),
-    branch(whenTrue: DrakiChild, whenFalse?: DrakiChild): RawHNode | null {
-      const trueEmpty = whenTrue === null || whenTrue === undefined || whenTrue === false;
-      const falseEmpty = whenFalse === null || whenFalse === undefined || whenFalse === false;
-      if (trueEmpty && falseEmpty) return null;
-      if (falseEmpty) return jsx(Show, { when: self, children: whenTrue });
-      if (trueEmpty) return jsx(Show, { when: self.not(), children: whenFalse });
-      return jsx(Show, {
-        when: self,
-        fallback: whenFalse as RawHNode,
-        children: whenTrue,
-      });
-    },
-  } as unknown as BoolExpr;
-  return attachCoercionGuard(self, "BoolExpr");
+  return makeBoolExpr(expr);
 }
 
 export function makeStrExprFromIr<T extends string = string>(expr: IrExpr): StrExpr<T> {
-  const self: StrExpr<T> = {
-    [DRAKI_BINDING_SYMBOL]: { kind: "expr", expr },
-    [DRAKI_EXPR_KIND_SYMBOL]: "str",
-    eq: (other) => makeBoolExprFromIr(opCallExpr("str_eq", [expr, valueToIrExpr(other)])),
-    ne: (other) => makeBoolExprFromIr(opCallExpr("str_ne", [expr, valueToIrExpr(other)])),
-    contains: (needle) =>
-      makeBoolExprFromIr(opCallExpr("str_contains", [expr, valueToIrExpr(needle)])),
-    containsCi: (needle) =>
-      makeBoolExprFromIr(opCallExpr("str_contains_ci", [expr, valueToIrExpr(needle)])),
-    toLower: () => makeStrExprFromIr(opCallExpr("str_to_lower", [expr])),
-    toUpper: () => makeStrExprFromIr(opCallExpr("str_to_upper", [expr])),
-    trim: () => makeStrExprFromIr(opCallExpr("str_trim", [expr])),
-    isEmpty: () => makeBoolExprFromIr(opCallExpr("str_is_empty", [expr])),
-    len: () => makeNumExprFromIr(opCallExpr("str_len", [expr])),
-    concat: (other) => makeStrExprFromIr(opCallExpr("str_concat", [expr, valueToIrExpr(other)])),
-  } as unknown as StrExpr<T>;
-  return attachCoercionGuard(self, "StrExpr");
+  return makeStrExpr<T>(expr);
 }
 
 export interface DynSegment {

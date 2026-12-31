@@ -679,7 +679,7 @@ fn detach_platform_window(store: &mut NativeMenuStore, window_id: &str) {
 }
 
 #[cfg(target_os = "macos")]
-type PopupTarget = *const std::ffi::c_void;
+struct PopupTarget(*const std::ffi::c_void);
 
 #[cfg(target_os = "macos")]
 fn resolve_live_nsview(store: &NativeMenuStore) -> Result<*const std::ffi::c_void, MenuError> {
@@ -693,13 +693,13 @@ fn resolve_live_nsview(store: &NativeMenuStore) -> Result<*const std::ffi::c_voi
 
 #[cfg(target_os = "macos")]
 fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuError> {
-    resolve_live_nsview(store)
+    resolve_live_nsview(store).map(PopupTarget)
 }
 
 #[cfg(target_os = "macos")]
 fn show_platform_context_menu(
     menu: &muda::Menu,
-    nsview: PopupTarget,
+    PopupTarget(nsview): PopupTarget,
     position: Option<(f32, f32)>,
 ) -> Result<(), MenuError> {
     let pos =
@@ -712,7 +712,7 @@ fn show_platform_context_menu(
 }
 
 #[cfg(target_os = "windows")]
-type PopupTarget = isize;
+struct PopupTarget(isize);
 
 #[cfg(target_os = "windows")]
 fn resolve_live_hwnd(store: &NativeMenuStore) -> Result<isize, MenuError> {
@@ -726,13 +726,13 @@ fn resolve_live_hwnd(store: &NativeMenuStore) -> Result<isize, MenuError> {
 
 #[cfg(target_os = "windows")]
 fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuError> {
-    resolve_live_hwnd(store)
+    resolve_live_hwnd(store).map(PopupTarget)
 }
 
 #[cfg(target_os = "windows")]
 fn show_platform_context_menu(
     menu: &muda::Menu,
-    hwnd: PopupTarget,
+    PopupTarget(hwnd): PopupTarget,
     position: Option<(f32, f32)>,
 ) -> Result<(), MenuError> {
     let pos =
@@ -745,7 +745,7 @@ fn show_platform_context_menu(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-type PopupTarget = ();
+struct PopupTarget;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuError> {
@@ -755,7 +755,7 @@ fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuErro
                 .to_string(),
         ));
     }
-    Ok(())
+    Ok(PopupTarget)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

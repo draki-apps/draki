@@ -68,6 +68,14 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
       case "state":
         if (expr.key_expr) visitExpr(expr.key_expr);
         break;
+      case "literal_struct":
+        for (const v of Object.values(expr.fields)) visitExpr(v);
+        break;
+      case "literal_struct_list":
+        for (const row of expr.items) {
+          for (const v of Object.values(row)) visitExpr(v);
+        }
+        break;
       case "op_lambda":
         visitExpr(expr.body);
         break;
@@ -81,6 +89,7 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     if (op.op === "push_from" && op.source_key_expr) visitExpr(op.source_key_expr);
     if (op.op === "remove_at" && op.index_expr) visitExpr(op.index_expr);
     if (op.op === "set_expr") visitExpr(op.expr);
+    if (op.op === "set_struct") visitExpr(op.value);
     if (op.op === "set_struct_field") visitExpr(op.value);
     if (op.op === "push_struct") {
       for (const v of Object.values(op.fields)) visitExpr(v);
@@ -88,6 +97,9 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     if (op.op === "update_struct_at") {
       visitExpr(op.index);
       for (const v of Object.values(op.fields)) visitExpr(v);
+      if (op.nested_fields) {
+        for (const nf of op.nested_fields) visitExpr(nf.value);
+      }
     }
     if (op.op === "toggle_struct_at") visitExpr(op.index);
     if (op.op === "clipboard_write" && op.value.kind === "state" && op.value.key_expr) {
@@ -154,6 +166,21 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
       for (const val of Object.values(n.dynamic_styles)) {
         if (val.kind === "expr") visitExpr(val.expr);
         else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr);
+      }
+    }
+    if (n.dynamic_dark_styles) {
+      for (const val of Object.values(n.dynamic_dark_styles)) {
+        if (val.kind === "expr") visitExpr(val.expr);
+        else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr);
+      }
+    }
+    if (n.dynamic_states) {
+      for (const stateMap of Object.values(n.dynamic_states)) {
+        if (!stateMap) continue;
+        for (const val of Object.values(stateMap)) {
+          if (val.kind === "expr") visitExpr(val.expr);
+          else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr);
+        }
       }
     }
     for (const child of n.children) {

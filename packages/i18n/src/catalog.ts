@@ -148,6 +148,17 @@ function extractFlatCatalogs(
   return { locales, flatByLocale };
 }
 
+function isCatalogDefinition(
+  value: unknown,
+): value is CatalogDefinition<string, string> {
+  return (
+    isPlainObject(value) &&
+    Array.isArray(value.locales) &&
+    isPlainObject(value.messages) &&
+    typeof value.defaultLocale === "string"
+  );
+}
+
 /**
  * Validates raw or defined catalogs at compile time, throwing [`StaticEvalError`] on:
  * - invalid or duplicate BCP-47 locale tags
@@ -159,18 +170,14 @@ export function validateCatalogs<TCatalogs extends CatalogMapInput>(
   catalogs: TCatalogs | CatalogDefinition<string, string>,
   options: DefineCatalogOptions<string> = {},
 ): void {
-  const isDefinition =
-    isPlainObject(catalogs) &&
-    Array.isArray(catalogs.locales) &&
-    isPlainObject(catalogs.messages) &&
-    typeof catalogs.defaultLocale === "string";
+  const isDefinition = isCatalogDefinition(catalogs);
 
   const { locales, flatByLocale } = isDefinition
-    ? extractFlatCatalogs(catalogs.messages as CatalogMapInput)
-    : extractFlatCatalogs(catalogs as CatalogMapInput);
+    ? extractFlatCatalogs(catalogs.messages)
+    : extractFlatCatalogs(catalogs);
 
   const requestedDefault =
-    options.defaultLocale ?? (isDefinition ? (catalogs.defaultLocale as string) : locales[0]!);
+    options.defaultLocale ?? (isDefinition ? catalogs.defaultLocale : locales[0]!);
   const canonicalDefault = canonicalizeLocale(requestedDefault);
   if (!locales.includes(canonicalDefault)) {
     throw new StaticEvalError(

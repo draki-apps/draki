@@ -38,6 +38,7 @@ pub struct VHandlerFlags {
     pub pointer_up: bool,
     pub scroll: bool,
     pub resize: bool,
+    pub link_click: bool,
 }
 
 impl VHandlerFlags {
@@ -56,7 +57,8 @@ impl VHandlerFlags {
             pointer_move: h.on_pointer_move.is_some() || h.on_pointer_move_many.is_some(),
             pointer_up: h.on_pointer_up.is_some() || h.on_pointer_up_many.is_some(),
             scroll: h.on_scroll.is_some(),
-            resize: h.on_resize.is_some(),
+            resize: h.on_resize.is_some() || h.on_resize_many.is_some(),
+            link_click: h.on_link_click.is_some(),
         }
     }
 
@@ -75,6 +77,7 @@ impl VHandlerFlags {
             || self.pointer_up
             || self.scroll
             || self.resize
+            || self.link_click
     }
 }
 

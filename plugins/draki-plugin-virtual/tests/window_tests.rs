@@ -656,3 +656,89 @@ fn visible_index_bounds_and_should_update_virtual_window_throttling() {
     assert!(!should_update_virtual_window(&masonry_cfg, 150.0, 60.0, 155.0, 60.0));
     assert!(should_update_virtual_window(&masonry_cfg, 155.0, 60.0, 160.0, 60.0));
 }
+
+#[test]
+fn virtual_item_size_cache_deduplicates_half_pixel_deltas_and_applies_to_config() {
+    use std::collections::BTreeMap;
+
+    use draki_plugin_virtual::{
+        ITEM_MEASURE_EPSILON, VirtualItemMeasurement, VirtualItemSizeCache, apply_item_measurement,
+    };
+
+    assert_eq!(ITEM_MEASURE_EPSILON, 0.5);
+
+    let mut cache = VirtualItemSizeCache::new();
+    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.get(0), None);
+
+    // Reject invalid non-finite or non-positive sizes.
+    assert!(!cache.record(0, 0.0));
+    assert!(!cache.record(0, -10.0));
+    assert!(!cache.record(0, f32::NAN));
+    assert!(!cache.record(0, f32::INFINITY));
+    assert!(cache.is_empty());
+
+    // First valid measurement records and returns true.
+    assert!(cache.record(2, 84.0));
+    assert_eq!(cache.get(2), Some(84.0));
+    assert_eq!(cache.len(), 1);
+
+    // Sub-0.5px jitter does NOT trigger updates (prevents ResizeObserver / prepaint loops).
+    assert!(!cache.record(2, 84.0));
+    assert!(!cache.record(2, 84.49));
+    assert!(!cache.record(2, 83.51));
+    assert_eq!(cache.get(2), Some(84.0));
+
+    // Delta >= 0.5px records and returns true.
+    assert!(cache.record(2, 84.5));
+    assert_eq!(cache.get(2), Some(84.5));
+    assert!(cache.record(5, 120.0));
+    assert!(cache.record(9, 60.0));
+
+    let snap = cache.snapshot();
+    assert_eq!(snap.get(&2), Some(&84.5));
+    assert_eq!(snap.get(&5), Some(&120.0));
+    assert_eq!(snap.get(&9), Some(&60.0));
+    assert_eq!(cache.as_map(), &snap);
+
+    // `retain_in_bounds` drops stale entries when item count shrinks.
+    cache.retain_in_bounds(6);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.get(9), None);
+
+    // `apply_to_config` overlays cached measurements onto `VirtualWindowConfig`.
+    let cfg = cache.apply_to_config(
+        VirtualWindowConfig::new(10, 40.0)
+            .with_viewport_size(300.0)
+            .with_measured_size(0, 50.0)
+            .with_measured_size(2, 40.0),
+    );
+    assert_eq!(cfg.measured_sizes.get(&0), Some(&50.0));
+    assert_eq!(cfg.measured_sizes.get(&2), Some(&84.5));
+    assert_eq!(cfg.measured_sizes.get(&5), Some(&120.0));
+
+    // Standalone `apply_item_measurement` and `VirtualItemMeasurement`.
+    let mut map = BTreeMap::new();
+    let m = VirtualItemMeasurement {
+        index: 3,
+        size: 72.0,
+    };
+    assert!(apply_item_measurement(&mut map, m.index, m.size));
+    assert!(!apply_item_measurement(&mut map, m.index, 72.4));
+    assert!(apply_item_measurement(&mut map, m.index, 72.5));
+    assert_eq!(map.get(&3), Some(&72.5));
+
+    // `from_map` filters out non-positive/non-finite entries; `remove` and `clear` work.
+    let mut dirty = BTreeMap::new();
+    dirty.insert(0, 44.0);
+    dirty.insert(1, 0.0);
+    dirty.insert(2, f32::NAN);
+    let mut seeded = VirtualItemSizeCache::from_map(dirty);
+    assert_eq!(seeded.len(), 1);
+    assert_eq!(seeded.remove(0), Some(44.0));
+    assert!(seeded.is_empty());
+    seeded.record(1, 55.0);
+    seeded.clear();
+    assert!(seeded.is_empty());
+}

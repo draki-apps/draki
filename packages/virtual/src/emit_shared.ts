@@ -381,6 +381,30 @@ export function emitOnViewportResizeCallback(
   );
 }
 
+export function emitOnMeasureItemCallback(
+  node: IrNode,
+  helpers: EngineEmitHelpers,
+  options?: {
+    eventParam?: string;
+    eventType?: string;
+    payloadExpr?: string;
+  },
+): string | undefined {
+  const val = node.props.on_measure_item;
+  if (!val) return undefined;
+  const eventParam = options?.eventParam ?? "__measurement";
+  const eventType = options?.eventType ?? "(usize, f32)";
+  const payloadExpr = options?.payloadExpr ?? eventParam;
+  return helpers.emitEventCallback({
+    val,
+    tag: node.tag,
+    propName: "onMeasureItem",
+    eventParam,
+    eventType,
+    payloadExpr,
+  });
+}
+
 export function isNonFillLength(val: IrValue | undefined): boolean {
   return Boolean(val && val.kind === "length" && val.mode !== "fill");
 }

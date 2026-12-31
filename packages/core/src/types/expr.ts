@@ -30,6 +30,8 @@ export type IrExpr =
   | { kind: "literal_number"; value: number }
   | { kind: "literal_string"; value: string }
   | { kind: "literal_string_list"; values: string[] }
+  | { kind: "literal_struct"; struct_name?: string; fields: Record<string, IrExpr> }
+  | { kind: "literal_struct_list"; struct_name?: string; items: Array<Record<string, IrExpr>> }
   | { kind: "method_call"; method: string; args: IrExpr[]; is_list?: boolean }
   | { kind: "op_call"; op: string; args: IrExpr[]; is_list?: boolean }
   | { kind: "op_lambda"; params: string[]; body: IrExpr }

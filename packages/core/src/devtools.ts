@@ -469,6 +469,7 @@ function nodeHasDarkStyles(node: IrNode): boolean {
       if (hasNonEmptyRecord(bucket)) return true;
     }
   }
+  if (hasNonEmptyRecord(node.dynamic_dark_styles)) return true;
   if (node.data_styles) {
     for (const rule of node.data_styles) {
       if (hasNonEmptyRecord(rule.dark_props)) return true;
@@ -485,6 +486,7 @@ function nodeHasDarkStyles(node: IrNode): boolean {
 function nodeHasHoverStyles(node: IrNode): boolean {
   if (hasNonEmptyRecord(node.states?.hovered)) return true;
   if (hasNonEmptyRecord(node.dark?.states?.hovered)) return true;
+  if (hasNonEmptyRecord(node.dynamic_states?.hovered)) return true;
   if (node.data_styles) {
     for (const rule of node.data_styles) {
       if (hasNonEmptyRecord(rule.states?.hovered)) return true;

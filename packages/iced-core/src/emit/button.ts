@@ -19,8 +19,10 @@ import {
 } from "./data_style.ts";
 import {
   emitBoxDynamicStyleInfo,
+  emitBoxOpacityCascade,
   emitDynamicFixedLength,
   emitDynamicPixels,
+  emitGuardedStmts,
   wrapWithPreludeLets,
 } from "./dynamic_style.ts";
 import { emitNegatedBoolExpr, emitTextChildren, emitUnitMessageExpr } from "./messages.ts";
@@ -150,6 +152,16 @@ function emitButtonLike(
       for (const k of Object.keys(rule.dark_states) as InteractionState[]) stateKeySet.add(k);
     }
   }
+  const dynHoverBox = emitBoxDynamicStyleInfo(
+    node.dynamic_states?.hovered,
+    ctx,
+    "s",
+    false,
+    "dyn_hover",
+  );
+  if (dynHoverBox.baseStmts.length > 0) {
+    stateKeySet.add("hovered");
+  }
 
   const statusMap: Record<InteractionState, string> = {
     hovered: "iced::widget::button::Status::Hovered",
@@ -168,7 +180,9 @@ function emitButtonLike(
       ? emitButtonStateDataMutations(dataRules, dataConds.vars, node.tag, stateKey, "s")
       : null;
     const hasStateData = Boolean(stateData && stateData.stmts.length > 0);
-    if (!hasLight && !hasDark && !hasStateData) continue;
+    const dynStateStmts = stateKey === "hovered" ? dynHoverBox.baseStmts : [];
+    const hasDynState = dynStateStmts.length > 0;
+    if (!hasLight && !hasDark && !hasStateData && !hasDynState) continue;
 
     let staticArmBody: string;
     if (hasLight && hasDark) {
@@ -195,21 +209,38 @@ function emitButtonLike(
     }
 
     let armBody = staticArmBody;
-    if (hasStateData && stateData) {
-      for (const idx of stateData.usedIndices) usedDataIndices.add(idx);
-      if (stateData.needsIsDark) stateArmsNeedIsDark = true;
-      armBody = `{ let mut s = ${staticArmBody}; ${stateData.stmts.join(" ")} s }`;
+    if ((hasStateData && stateData) || hasDynState) {
+      if (stateData) {
+        for (const idx of stateData.usedIndices) usedDataIndices.add(idx);
+        if (stateData.needsIsDark) stateArmsNeedIsDark = true;
+      }
+      const armStmts = [...(stateData?.stmts ?? []), ...dynStateStmts];
+      armBody = `{ let mut s = ${staticArmBody}; ${armStmts.join(" ")} s }`;
     }
     compiledArms.push(`${statusMap[stateKey]} => ${armBody}`);
   }
 
   const hasBaseData = Boolean(baseData && baseData.stmts.length > 0);
   const hasDataStyles = usedDataIndices.size > 0;
-  const hasAnyDark = hasDarkBase || stateArmsNeedIsDark || Boolean(baseData?.needsIsDark);
   const pulse = isPulseAnimated(node);
   const colorTransition = hasColorTransition(node) && hasDarkBase;
-  const dynBox = emitBoxDynamicStyleInfo(dyn, ctx, "base", false);
-  const hasDynStyle = dynBox.hasAny;
+  const dynBox = emitBoxDynamicStyleInfo(dyn, ctx, "base", false, "dyn");
+  const dynDarkBox = emitBoxDynamicStyleInfo(
+    node.dynamic_dark_styles,
+    ctx,
+    "base",
+    false,
+    "dyn_dark",
+  );
+  const hasAnyDark =
+    hasDarkBase || stateArmsNeedIsDark || Boolean(baseData?.needsIsDark) || dynDarkBox.hasAny;
+  const hasDynStyle = dynBox.hasAny || dynDarkBox.hasAny || dynHoverBox.hasAny;
+  const opCascadeStmt = emitBoxOpacityCascade("style", false, {
+    base: dynBox,
+    dark: dynDarkBox,
+    hover: dynHoverBox,
+    hoverCond: "matches!(status, iced::widget::button::Status::Hovered)",
+  });
 
   if (
     hasBaseStyle ||
@@ -240,9 +271,10 @@ function emitButtonLike(
       const needsIsDark =
         (hasDarkBase && !colorTransition) ||
         stateArmsNeedIsDark ||
-        Boolean(baseData?.needsIsDark);
+        Boolean(baseData?.needsIsDark) ||
+        dynDarkBox.hasAny;
       const needsTheme = !hasBaseStyle || needsIsDark;
-      const needsStatus = !hasBaseStyle || compiledArms.length > 0;
+      const needsStatus = !hasBaseStyle || compiledArms.length > 0 || dynHoverBox.hasOpacity;
       const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme";
       const statusParam = needsStatus ? "status" : "_status";
       const closurePrefix =
@@ -313,8 +345,9 @@ function emitButtonLike(
         baseExprStmt = lightBaseExpr;
       }
 
-      const hasBaseMut = hasBaseData || dynBox.baseStmts.length > 0;
-      if (compiledArms.length === 0 && !pulse && !hasBaseMut && !dynBox.hasOpacity) {
+      const hasBaseMut =
+        hasBaseData || dynBox.baseStmts.length > 0 || dynDarkBox.baseStmts.length > 0;
+      if (compiledArms.length === 0 && !pulse && !hasBaseMut && !opCascadeStmt) {
         if (hasDarkBase && !colorTransition && darkBaseProps) {
           const darkBaseOverride = emitButtonStateOverride(node.tag, darkBaseProps);
           lines.push(`let base = ${lightBaseExpr};`);
@@ -324,7 +357,13 @@ function emitButtonLike(
         }
       } else {
         if (hasBaseMut) {
-          const mutStmts = [...(baseData?.stmts ?? []), ...dynBox.baseStmts];
+          const mutStmts = [
+            ...(baseData?.stmts ?? []),
+            ...dynBox.baseStmts,
+            ...(dynDarkBox.baseStmts.length > 0
+              ? [emitGuardedStmts("is_dark", dynDarkBox.baseStmts)]
+              : []),
+          ];
           lines.push(`let mut base = ${baseExprStmt}; ${mutStmts.join(" ")}`);
         } else {
           lines.push(`let base = ${baseExprStmt};`);
@@ -333,9 +372,9 @@ function emitButtonLike(
           compiledArms.length === 0
             ? "base"
             : `match status { ${compiledArms.join(", ")}, _ => base }`;
-        if (pulse || dynBox.hasOpacity) {
+        if (pulse || opCascadeStmt) {
           const postStmts: string[] = [`let mut style = ${finalExpr};`];
-          if (dynBox.hasOpacity) postStmts.push(dynBox.opacityApplyStmt("style"));
+          if (opCascadeStmt) postStmts.push(opCascadeStmt);
           if (pulse) {
             postStmts.push(
               "let alpha = anim.pulse(); style.background = style.background.map(|bg| bg.scale_alpha(alpha)); style.text_color = style.text_color.scale_alpha(alpha); style.border.color = style.border.color.scale_alpha(alpha);",
@@ -356,7 +395,7 @@ function emitButtonLike(
   if (dataConds && hasDataStyles) {
     preludeLets.push(...dataConds.lets.filter((_, idx) => usedDataIndices.has(idx)));
   }
-  preludeLets.push(...dynBox.lets);
+  preludeLets.push(...dynBox.lets, ...dynDarkBox.lets, ...dynHoverBox.lets);
   return wrapWithPreludeLets(expr, preludeLets);
 }
 

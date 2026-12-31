@@ -26,6 +26,7 @@ export {
   useVirtualizer,
   type UseVirtualizerHandle,
   type UseVirtualizerOptions,
+  type VirtualItemMeasurement,
   type VirtualizerConfig,
 } from "./hook.ts";
 

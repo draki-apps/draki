@@ -9,7 +9,9 @@ import type { EmitViewContext } from "./context.ts";
 import {
   emitDynamicFixedLength,
   emitDynamicPixels,
+  emitGuardedStmts,
   emitTextDynamicStyleInfo,
+  emitTextOpacityCascade,
   wrapWithPreludeLets,
 } from "./dynamic_style.ts";
 import {
@@ -216,30 +218,39 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     : undefined;
   const darkColor =
     rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
-  const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style");
+  const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style", "dyn");
+  const dynDarkText = emitTextDynamicStyleInfo(node.dynamic_dark_styles, ctx, "style", "dyn_dark");
+  const textOpCascade = emitTextOpacityCascade("style", dynText, dynDarkText);
   const preludeLets: string[] = [];
 
-  if (!darkColor && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
+  if (!darkColor && !dynDarkText.hasAny && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
     const colorOptExpr = color
       ? `${dynText.colorExpr}.or(Some(${emitColor(color)}))`
       : dynText.colorExpr;
     expr += `.color_maybe(${colorOptExpr})`;
-  } else if (dynText.hasAny) {
-    preludeLets.push(...dynText.lets);
-    const needsTheme = Boolean(darkColor) || dynText.hasOpacity;
+  } else if (dynText.hasAny || dynDarkText.hasAny) {
+    preludeLets.push(...dynText.lets, ...dynDarkText.lets);
+    const needsIsDark = Boolean(darkColor) || dynDarkText.hasAny;
+    const needsTheme = needsIsDark || dynText.hasOpacity || dynDarkText.hasOpacity;
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
     const lines: string[] = [];
+    if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
     if (darkColor) {
       const lightOpt = color ? `Some(${emitColor(color)})` : "None";
       lines.push(
-        `let mut style = iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } };`,
+        `let mut style = iced::widget::text::Style { color: if is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } };`,
       );
     } else if (color) {
       lines.push(`let mut style = iced::widget::text::Style { color: Some(${emitColor(color)}) };`);
     } else {
       lines.push("let mut style = iced::widget::text::Style::default();");
     }
-    lines.push(...dynText.stmts, "style");
+    lines.push(...dynText.colorStmts);
+    if (dynDarkText.colorStmts.length > 0) {
+      lines.push(emitGuardedStmts("is_dark", dynDarkText.colorStmts));
+    }
+    if (textOpCascade) lines.push(textOpCascade);
+    lines.push("style");
     expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
   } else if (darkColor) {
     const lightOpt = color ? `Some(${emitColor(color)})` : "None";
@@ -297,30 +308,39 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
   const rawDarkColor = node.dark?.props ? readColor(node.dark.props, "color", "Text") : undefined;
   const darkColor =
     rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
-  const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style");
+  const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style", "dyn");
+  const dynDarkText = emitTextDynamicStyleInfo(node.dynamic_dark_styles, ctx, "style", "dyn_dark");
+  const textOpCascade = emitTextOpacityCascade("style", dynText, dynDarkText);
   const preludeLets: string[] = [];
 
-  if (!darkColor && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
+  if (!darkColor && !dynDarkText.hasAny && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
     const colorOptExpr = color
       ? `${dynText.colorExpr}.or(Some(${emitColor(color)}))`
       : dynText.colorExpr;
     expr += `.color_maybe(${colorOptExpr})`;
-  } else if (dynText.hasAny) {
-    preludeLets.push(...dynText.lets);
-    const needsTheme = Boolean(darkColor) || dynText.hasOpacity;
+  } else if (dynText.hasAny || dynDarkText.hasAny) {
+    preludeLets.push(...dynText.lets, ...dynDarkText.lets);
+    const needsIsDark = Boolean(darkColor) || dynDarkText.hasAny;
+    const needsTheme = needsIsDark || dynText.hasOpacity || dynDarkText.hasOpacity;
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
     const lines: string[] = [];
+    if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
     if (darkColor) {
       const lightOpt = color ? `Some(${emitColor(color)})` : "None";
       lines.push(
-        `let mut style = iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } };`,
+        `let mut style = iced::widget::text::Style { color: if is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } };`,
       );
     } else if (color) {
       lines.push(`let mut style = iced::widget::text::Style { color: Some(${emitColor(color)}) };`);
     } else {
       lines.push("let mut style = iced::widget::text::Style::default();");
     }
-    lines.push(...dynText.stmts, "style");
+    lines.push(...dynText.colorStmts);
+    if (dynDarkText.colorStmts.length > 0) {
+      lines.push(emitGuardedStmts("is_dark", dynDarkText.colorStmts));
+    }
+    if (textOpCascade) lines.push(textOpCascade);
+    lines.push("style");
     expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
   } else if (darkColor) {
     const lightOpt = color ? `Some(${emitColor(color)})` : "None";

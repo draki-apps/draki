@@ -1,10 +1,11 @@
 import { readdir, readFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
-import { compile } from "@mdx-js/mdx";
+import { compile, type CompileOptions } from "@mdx-js/mdx";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import { parse as parseYaml } from "yaml";
-import type { PluggableList } from "unified";
+
+type MdxPluggableList = NonNullable<CompileOptions["remarkPlugins"]>;
 
 export interface CompileMdxOptions {
   /** Source file path for diagnostics. */
@@ -18,9 +19,9 @@ export interface CompileMdxOptions {
   /** Enable YAML / TOML frontmatter parsing via `remark-frontmatter` (default: `true`). */
   frontmatter?: boolean;
   /** Additional custom remark plugins. */
-  remarkPlugins?: PluggableList;
+  remarkPlugins?: MdxPluggableList;
   /** Additional custom rehype plugins. */
-  rehypePlugins?: PluggableList;
+  rehypePlugins?: MdxPluggableList;
   /** Emit JSX development metadata (default: `false`). */
   development?: boolean;
 }
@@ -129,7 +130,7 @@ export async function compileMdxSource(
     languages: new Set(),
   };
 
-  const remarkPlugins: PluggableList = [];
+  const remarkPlugins: MdxPluggableList = [];
   if (gfm) remarkPlugins.push(remarkGfm);
   if (frontmatterEnabled) remarkPlugins.push([remarkFrontmatter, ["yaml", "toml"]]);
   remarkPlugins.push(createRemarkDrakiCollector(collector));

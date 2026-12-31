@@ -21,6 +21,7 @@ import {
 import {
   emitIrExpr,
   emitKeyStringExpr,
+  isScopedEmptyListField,
   lookupScopedStateDecl,
   statePathExpr,
 } from "./expr.ts";
@@ -71,6 +72,9 @@ function emitWebItemsSlice(val: IrValue, ctx: EmitViewContext): string {
       (scoped?.kind === "string_list" || scoped?.kind === "struct_list") &&
       scoped.initial.length === 0
     ) {
+      return code;
+    }
+    if (scoped?.kind === "struct" && val.path.length >= 2 && isScopedEmptyListField(scoped, val.path.slice(1))) {
       return code;
     }
     return `&${code}`;

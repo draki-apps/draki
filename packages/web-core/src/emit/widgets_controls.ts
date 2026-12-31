@@ -76,6 +76,10 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
   const placeholderExpr = emitOwnedStringExpr(node.props.placeholder, ctx);
 
   let base = `draki_web_core::text_editor(${valueExpr}, ${placeholderExpr})`;
+  const langVal = node.props.highlight ?? node.props.language;
+  if (langVal) {
+    base += `.language(${emitOwnedStringExpr(langVal, ctx)})`;
+  }
   if (node.props.on_action) {
     const cb = emitWebValueCallback(node.props.on_action, "TextEditor", "onAction", ctx, "String");
     base += `.on_input(${cb})`;
@@ -380,7 +384,37 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
   } else {
     sourceExpr = `""`;
   }
-  return applyWebStyles(`draki_web_core::markdown(${sourceExpr})`, node, ctx);
+
+  let base = `draki_web_core::markdown(${sourceExpr})`;
+  let styleNode = node;
+  if (node.dynamic_styles?.size) {
+    const sizeExpr = emitFloatValueExpr(node.dynamic_styles.size, ctx);
+    const wrapped = /\bas\b/.test(sizeExpr) ? `(${sizeExpr})` : sizeExpr;
+    base += `.markdown_size(${wrapped}.max(1.0_f32))`;
+    const { size: _consumedDynSize, ...restDyn } = node.dynamic_styles;
+    const { size: _consumedPropSize, ...restProps } = node.props;
+    styleNode = {
+      ...node,
+      props: restProps,
+      ...(Object.keys(restDyn).length > 0 ? { dynamic_styles: restDyn } : { dynamic_styles: undefined }),
+    };
+  } else if (node.props.size) {
+    const sizeExpr = emitFloatValueExpr(node.props.size, ctx);
+    base += `.markdown_size(${sizeExpr})`;
+    const { size: _consumedPropSize, ...restProps } = node.props;
+    styleNode = { ...node, props: restProps };
+  }
+  if (node.props.on_link_click) {
+    const cb = emitWebValueCallback(
+      node.props.on_link_click,
+      "Markdown",
+      "onLinkClick",
+      ctx,
+      "String",
+    );
+    base += `.on_link_click(${cb})`;
+  }
+  return applyWebStyles(base, styleNode, ctx);
 }
 
 export function emitMouseArea(
@@ -417,10 +451,7 @@ export function emitPaneGrid(
     if (!pane.title) return body;
     return `draki_web_core::web_html("section", vec![draki_web_core::web_html("header", vec![draki_web_core::text(${escapeRustString(pane.title)})]).style(draki_web_core::WebStyle::new().font_weight(600u16)), ${body}]).style(draki_web_core::WebStyle::new().display("flex").flex_direction("column"))`;
   });
-  const base =
-    axis === "horizontal"
-      ? `draki_web_core::column(vec![${panes.join(", ")}]).data("widget", "pane-grid")`
-      : `draki_web_core::pane_grid(vec![${panes.join(", ")}])`;
+  const base = `draki_web_core::pane_grid_axis(vec![${panes.join(", ")}], ${axis === "horizontal" ? "true" : "false"})`;
   return applyWebStyles(base, node, ctx);
 }
 

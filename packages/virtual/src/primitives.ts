@@ -3,12 +3,12 @@ import {
   definePrimitive,
   type BaseStyleSugarProps,
   type DrakiChild,
+  type DrakiElement,
   type EventHandler,
   type IrValue,
   type ListInput,
   type NumInput,
   type PrimitiveLowerContext,
-  type RawHNode,
 } from "@draki/core";
 
 export const VIRTUAL_PLUGIN_NAME = "@draki/virtual";
@@ -31,6 +31,7 @@ export interface VirtualSpecData {
   readonly stickyHeader?: boolean;
   readonly measuredSizes?: Readonly<Record<string, number>>;
   readonly throttleScroll?: boolean;
+  readonly measureItems?: boolean;
 }
 
 const CANONICAL_NON_NEG_INT_KEY = /^(0|[1-9]\d*)$/;
@@ -123,6 +124,7 @@ const VIRTUAL_LIST_ALLOWED_PROPS = new Set<string>([
   "viewport_size",
   "on_viewport_resize",
   "measured_sizes",
+  "on_measure_item",
   ...VIRTUAL_BOX_STYLE_PROPS,
 ]);
 
@@ -135,6 +137,7 @@ const VIRTUAL_TABLE_ALLOWED_PROPS = new Set<string>([
   "viewport_size",
   "on_viewport_resize",
   "measured_sizes",
+  "on_measure_item",
   "header",
   ...VIRTUAL_BOX_STYLE_PROPS,
 ]);
@@ -205,6 +208,12 @@ function validateVirtualSpec(tag: string, raw: unknown): VirtualSpecData {
       prop: "virtualSpec",
     });
   }
+  if (obj.measureItems !== undefined && typeof obj.measureItems !== "boolean") {
+    throw new StaticEvalError(`<${tag}> virtualSpec.measureItems must be a boolean.`, {
+      tag,
+      prop: "virtualSpec",
+    });
+  }
   const measuredSizes =
     obj.measuredSizes !== undefined
       ? normalizeStaticMeasuredSizes(tag, obj.measuredSizes, "virtualSpec.measuredSizes")
@@ -223,6 +232,7 @@ function validateVirtualSpec(tag: string, raw: unknown): VirtualSpecData {
     ...(obj.stickyHeader !== undefined ? { stickyHeader: obj.stickyHeader as boolean } : {}),
     ...(measuredSizes !== undefined ? { measuredSizes } : {}),
     ...(obj.throttleScroll !== undefined ? { throttleScroll: obj.throttleScroll as boolean } : {}),
+    ...(obj.measureItems !== undefined ? { measureItems: obj.measureItems as boolean } : {}),
   };
 }
 
@@ -245,6 +255,8 @@ function lowerVirtualHostProps(
     "on_viewport_resize",
     "measuredSizes",
     "measured_sizes",
+    "onMeasureItem",
+    "on_measure_item",
   ]);
   if (allowHeader) {
     consumed.add("header");
@@ -330,6 +342,14 @@ function lowerVirtualHostProps(
     }
   }
 
+  const rawOnMeasureItem =
+    rawProps.on_measure_item !== undefined
+      ? rawProps.on_measure_item
+      : rawProps.onMeasureItem;
+  if (rawOnMeasureItem !== undefined) {
+    props.on_measure_item = ctx.lowerEventHandler("onMeasureItem", rawOnMeasureItem);
+  }
+
   props.virtual_spec = {
     kind: "plugin_data",
     plugin: VIRTUAL_SPEC_PLUGIN,
@@ -356,11 +376,13 @@ export interface VirtualHostPrimitiveProps<T = unknown> extends BaseStyleSugarPr
   on_viewport_resize?: EventHandler;
   measuredSizes?: Readonly<Record<number, number>> | unknown;
   measured_sizes?: Readonly<Record<number, number>> | unknown;
+  onMeasureItem?: EventHandler;
+  on_measure_item?: EventHandler;
   children?: DrakiChild;
 }
 
 export interface VirtualTableHostPrimitiveProps<T = unknown> extends VirtualHostPrimitiveProps<T> {
-  header?: RawHNode;
+  header?: DrakiElement;
 }
 
 /** Compiler-plugin primitive lowering dynamic `<VirtualList>` into windowed runtime codegen. */

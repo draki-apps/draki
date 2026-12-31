@@ -1,0 +1,22 @@
+[package]
+name = "showcase-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "ssr_snapshot"
+path = "src/bin/ssr_snapshot.rs"
+
+[dependencies]
+draki-ops.workspace = true
+draki-plugin-virtual = { path = "../../plugins/draki-plugin-virtual", default-features = false, features = ["web"] }
+draki-runtime.workspace = true
+draki-web-core.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"

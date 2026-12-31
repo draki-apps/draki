@@ -121,9 +121,28 @@ export const DYNAMIC_STYLE_PROP_MAP: Readonly<Record<string, DynamicStylePropSpe
     backgroundColor: { irKey: "bg", kind: "str" },
     color: { irKey: "color", kind: "str" },
     borderColor: { irKey: "border_color", kind: "str" },
+    scale: { irKey: "scale", kind: "num" },
+    scaleX: { irKey: "scale_x", kind: "num" },
+    scaleY: { irKey: "scale_y", kind: "num" },
+    rotate: { irKey: "rotate", kind: "num" },
+    translateX: { irKey: "translate_x", kind: "num" },
+    translateY: { irKey: "translate_y", kind: "num" },
+    transform: { irKey: "transform", kind: "str" },
   });
 
+const DYNAMIC_TRANSFORM_STYLE_KEYS: ReadonlySet<string> = new Set([
+  "scale",
+  "scaleX",
+  "scaleY",
+  "rotate",
+  "translateX",
+  "translateY",
+  "transform",
+]);
+
 const SUPPORTED_DYNAMIC_STYLE_NAMES = Object.keys(DYNAMIC_STYLE_PROP_MAP).join(", ");
+
+export type InlineStylePropName = "style" | "hoverStyle" | "darkStyle";
 
 export interface PartitionedInlineStyles {
   declarations: CssDeclaration[];
@@ -151,7 +170,7 @@ interface TrackedDecl {
   property: string;
   value: string;
   source: string;
-  propName: "class" | "style";
+  propName: "class" | InlineStylePropName;
   optional?: boolean;
 }
 
@@ -188,18 +207,19 @@ function camelToKebab(key: string): string {
 function assertPlainStyleObject(
   value: unknown,
   tag: PrimitiveTag,
+  propName: InlineStylePropName = "style",
 ): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new StaticEvalError(
-      `Expected plain CSS style object for <${tag} style={{ ... }}>, got ${describeInvalidValue(value)}.`,
-      { tag, prop: "style" },
+      `Expected plain CSS style object for <${tag} ${propName}={{ ... }}>, got ${describeInvalidValue(value)}.`,
+      { tag, prop: propName },
     );
   }
   const ctor = (value as { constructor?: { name?: string } }).constructor?.name;
   if (ctor && ctor !== "Object") {
     throw new StaticEvalError(
-      `Expected plain CSS style object for <${tag} style={{ ... }}>, got ${describeInvalidValue(value)}.`,
-      { tag, prop: "style" },
+      `Expected plain CSS style object for <${tag} ${propName}={{ ... }}>, got ${describeInvalidValue(value)}.`,
+      { tag, prop: propName },
     );
   }
   return value as Record<string, unknown>;
@@ -209,6 +229,7 @@ function lowerDynamicStyleValue(
   rawKey: string,
   rawVal: unknown,
   tag: PrimitiveTag,
+  propName: InlineStylePropName = "style",
 ): { irKey: string; value: IrValue } | null {
   const binding = extractBinding(rawVal);
   if (!binding) return null;
@@ -220,7 +241,7 @@ function lowerDynamicStyleValue(
     throw new StaticEvalError(
       `Dynamic inline style "${rawKey}" is not supported on <${tag}>. ` +
         `Supported dynamic inline style properties: ${SUPPORTED_DYNAMIC_STYLE_NAMES}.`,
-      { tag, prop: "style" },
+      { tag, prop: propName },
     );
   }
 
@@ -232,14 +253,14 @@ function lowerDynamicStyleValue(
   if (binding.kind === "state") {
     if (binding.path.length === 0) {
       throw new StaticEvalError(
-        `Cannot pass root "state" proxy directly to <${tag} style={{ ${rawKey}: ... }}>; access a concrete field.`,
-        { tag, prop: "style" },
+        `Cannot pass root "state" proxy directly to <${tag} ${propName}={{ ${rawKey}: ... }}>; access a concrete field.`,
+        { tag, prop: propName },
       );
     }
     if (exprKind !== undefined && exprKind !== spec.kind) {
       throw new StaticEvalError(
         `Dynamic style "${rawKey}" on <${tag}> expects a ${spec.kind === "num" ? "numeric" : "string/color"} expression, got "${String(exprKind)}" expression.`,
-        { tag, prop: "style" },
+        { tag, prop: propName },
       );
     }
     return { irKey: spec.irKey, value: stateBindingToIr(binding) };
@@ -249,7 +270,7 @@ function lowerDynamicStyleValue(
     if (exprKind !== undefined && exprKind !== spec.kind) {
       throw new StaticEvalError(
         `Dynamic style "${rawKey}" on <${tag}> expects a ${spec.kind === "num" ? "numeric" : "string/color"} expression, got "${String(exprKind)}" expression.`,
-        { tag, prop: "style" },
+        { tag, prop: propName },
       );
     }
     return { irKey: spec.irKey, value: { kind: "expr", expr: binding.expr } };
@@ -259,7 +280,7 @@ function lowerDynamicStyleValue(
     if (exprKind !== undefined && exprKind !== spec.kind) {
       throw new StaticEvalError(
         `Dynamic style "${rawKey}" on <${tag}> expects a ${spec.kind === "num" ? "numeric" : "string/color"} expression, got "${String(exprKind)}" expression.`,
-        { tag, prop: "style" },
+        { tag, prop: propName },
       );
     }
     return {
@@ -272,35 +293,64 @@ function lowerDynamicStyleValue(
     if (spec.kind !== "num") {
       throw new StaticEvalError(
         `Dynamic style "${rawKey}" on <${tag}> expects a string/color expression, got loop index "${binding.varName}".`,
-        { tag, prop: "style" },
+        { tag, prop: propName },
       );
     }
     return { irKey: spec.irKey, value: { kind: "loop_index", var_name: binding.varName } };
   }
 
   throw new StaticEvalError(
-    `Unsupported symbolic binding "${binding.kind}" for <${tag} style={{ ${rawKey}: ... }}>. ` +
+    `Unsupported symbolic binding "${binding.kind}" for <${tag} ${propName}={{ ${rawKey}: ... }}>. ` +
       `Expected a symbolic state, expression, loop item, or loop index binding.`,
-    { tag, prop: "style" },
+    { tag, prop: propName },
   );
 }
 
 /**
- * Splits a React-like inline `style={{ ... }}` object into static CSS declarations
- * (for the compile-time CSS Attribute Transform) and symbolic dynamic inline styles
- * (`IrNode.dynamic_styles`).
+ * Splits a React-like inline `style={{ ... }}` (or `hoverStyle` / `darkStyle`) object
+ * into static CSS declarations (for the compile-time CSS Attribute Transform) and
+ * symbolic/transform dynamic inline styles (`IrNode.dynamic_styles` / `dynamic_states` / `dynamic_dark_styles`).
  */
 export function partitionInlineStyles(
   value: unknown,
   tag: PrimitiveTag,
+  propName: InlineStylePropName = "style",
 ): PartitionedInlineStyles {
-  const styleObj = assertPlainStyleObject(value, tag);
+  const styleObj = assertPlainStyleObject(value, tag, propName);
   const declarations: CssDeclaration[] = [];
   const dynamicStyles: Record<string, IrValue> = {};
 
   for (const [rawKey, rawVal] of Object.entries(styleObj)) {
     if (rawVal === undefined) continue;
     const property = camelToKebab(rawKey);
+
+    if (DYNAMIC_TRANSFORM_STYLE_KEYS.has(rawKey)) {
+      const spec = DYNAMIC_STYLE_PROP_MAP[rawKey]!;
+      const dynamic = lowerDynamicStyleValue(rawKey, rawVal, tag, propName);
+      if (dynamic) {
+        dynamicStyles[dynamic.irKey] = dynamic.value;
+        continue;
+      }
+      if (spec.kind === "num") {
+        if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
+          dynamicStyles[spec.irKey] = { kind: "number", value: rawVal };
+          continue;
+        }
+        throw new StaticEvalError(
+          `Transform style "${rawKey}" on <${tag} ${propName}={{ ... }}> expects a finite number or symbolic numeric expression, got ${describeInvalidValue(rawVal)}.`,
+          { tag, prop: propName },
+        );
+      }
+      // spec.kind === "str" (transform)
+      if (typeof rawVal === "string" && rawVal.trim().length > 0) {
+        dynamicStyles[spec.irKey] = { kind: "string", value: rawVal.trim() };
+        continue;
+      }
+      throw new StaticEvalError(
+        `Transform style "${rawKey}" on <${tag} ${propName}={{ ... }}> expects a non-empty string or symbolic string expression, got ${describeInvalidValue(rawVal)}.`,
+        { tag, prop: propName },
+      );
+    }
 
     if (property === "font-family" && isFontRef(rawVal)) {
       declarations.push({ property, value: `"${rawVal.family}"` });
@@ -321,15 +371,15 @@ export function partitionInlineStyles(
       continue;
     }
 
-    const dynamic = lowerDynamicStyleValue(rawKey, rawVal, tag);
+    const dynamic = lowerDynamicStyleValue(rawKey, rawVal, tag, propName);
     if (dynamic) {
       dynamicStyles[dynamic.irKey] = dynamic.value;
       continue;
     }
 
     throw new StaticEvalError(
-      `Invalid value for <${tag} style={{ ${rawKey}: ... }}>: got ${describeInvalidValue(rawVal)}.`,
-      { tag, prop: "style" },
+      `Invalid value for <${tag} ${propName}={{ ${rawKey}: ... }}>: got ${describeInvalidValue(rawVal)}.`,
+      { tag, prop: propName },
     );
   }
 
@@ -425,7 +475,7 @@ function failStyle(decl: TrackedDecl, tag: PrimitiveTag, detail: string): never 
   const origin =
     decl.propName === "class"
       ? `class "${decl.source}" (${decl.property}: ${decl.value})`
-      : `style.${decl.source}`;
+      : `${decl.propName}.${decl.source}`;
   throw new StaticEvalError(`${detail} from ${origin} on <${tag}>.`, {
     tag,
     prop: decl.propName,
@@ -926,12 +976,13 @@ function validateVisualOnly(
   spec: PrimitiveSpec,
   propsObj: Record<string, IrValue>,
   variantLabel: string,
+  propName: "class" | InlineStylePropName = "class",
 ): void {
   for (const k of Object.keys(propsObj)) {
     if (!spec.allowedProps.has(k) || !DARK_VISUAL_PROPS.has(k)) {
       throw new StaticEvalError(
         `"${variantLabel}" variant on <${spec.tag}> cannot override prop "${k}". "${variantLabel}" supports visual style props only.`,
-        { tag: spec.tag, prop: "class" },
+        { tag: spec.tag, prop: propName },
       );
     }
   }
@@ -965,7 +1016,7 @@ function pushDeclsToBucket(
   bucket: BucketState,
   decls: readonly CssDeclaration[],
   source: string,
-  propName: "class" | "style",
+  propName: "class" | InlineStylePropName,
 ): void {
   for (const d of decls) {
     if (d.property.startsWith("--")) {
@@ -1053,8 +1104,17 @@ export function transformStylesToIr(options: {
   spec: PrimitiveSpec;
   classStyles?: ResolvedClassStyles;
   inlineDeclarations?: readonly CssDeclaration[];
+  inlineHoverDeclarations?: readonly CssDeclaration[];
+  inlineDarkDeclarations?: readonly CssDeclaration[];
 }): TransformedNodeStyles {
-  const { tag, spec, classStyles, inlineDeclarations } = options;
+  const {
+    tag,
+    spec,
+    classStyles,
+    inlineDeclarations,
+    inlineHoverDeclarations,
+    inlineDarkDeclarations,
+  } = options;
 
   if (classStyles && classStyles.unknownTokens.length > 0) {
     throw new StaticEvalError(
@@ -1097,7 +1157,34 @@ export function transformStylesToIr(options: {
     }
   }
 
+  // Inline `darkStyle={{ ... }}` cascades after `dark:*` class rules.
+  if (inlineDarkDeclarations && inlineDarkDeclarations.length > 0) {
+    for (const decl of inlineDarkDeclarations) {
+      pushDeclsToBucket(rootGroup.dark, [decl], decl.property, "darkStyle");
+    }
+  }
+
   const rootResolved = resolveGroupBuckets(rootGroup, null, themeVars, tag, spec, "");
+
+  // Inline `hoverStyle={{ ... }}` resolves static visual props and cascades after `hover:*` class rules.
+  if (inlineHoverDeclarations && inlineHoverDeclarations.length > 0) {
+    const hoverBucket = createBucketState();
+    for (const decl of inlineHoverDeclarations) {
+      pushDeclsToBucket(hoverBucket, [decl], decl.property, "hoverStyle");
+    }
+    const hoverParents = rootGroup.states.hovered
+      ? [rootGroup.base, rootGroup.states.hovered]
+      : [rootGroup.base];
+    const resolvedInlineHover = resolveBucket(hoverBucket, hoverParents, themeVars, tag, spec);
+    validateVisualOnly(spec, resolvedInlineHover, "hoverStyle", "hoverStyle");
+    if (Object.keys(resolvedInlineHover).length > 0) {
+      rootResolved.states.hovered = {
+        ...(rootResolved.states.hovered ?? {}),
+        ...resolvedInlineHover,
+      };
+    }
+  }
+
   const dataRules: LoweredDataRule[] = [];
 
   for (const entry of dataGroups.values()) {

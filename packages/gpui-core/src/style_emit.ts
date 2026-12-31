@@ -39,6 +39,8 @@ import {
 export interface StyleEmitOptions {
   /** Whether the element supports `StatefulInteractiveElement` `.active(...)` and `.hover(...)`. */
   interactive?: boolean;
+  /** Whether the element implements `InteractiveElement::hover(...)` (defaults to `Boolean(interactive)`). */
+  hoverable?: boolean;
   /** Whether layout axis alignment uses flex-col (`column`), flex-row (`row`), box (`container`), or `text`. */
   axisMode?: "column" | "row" | "container" | "text" | "none";
   /** Optional disabled bool expression for applying `disabled:` style overrides. */
@@ -297,6 +299,7 @@ function emitInteractiveStateClosure(
   stateKey: InteractionState,
   node: IrNode,
   dataVars: readonly string[],
+  dynamicBodyStmts: readonly string[] = [],
 ): string | null {
   const lightState = node.states?.[stateKey];
   const darkState = node.dark?.states?.[stateKey];
@@ -317,7 +320,12 @@ function emitInteractiveStateClosure(
     }
   }
 
-  if (lightMethods.length === 0 && darkMethods.length === 0 && dataRuleStmts.length === 0) {
+  if (
+    lightMethods.length === 0 &&
+    darkMethods.length === 0 &&
+    dataRuleStmts.length === 0 &&
+    dynamicBodyStmts.length === 0
+  ) {
     return null;
   }
 
@@ -325,6 +333,7 @@ function emitInteractiveStateClosure(
   if (lightMethods.length > 0) body.push(`s = s${lightMethods.join("")};`);
   if (darkMethods.length > 0) body.push(`if __draki_dark { s = s${darkMethods.join("")}; }`);
   body.push(...dataRuleStmts);
+  body.push(...dynamicBodyStmts);
 
   return `move |mut s| {\n${body.join("\n")}\ns\n}`;
 }
@@ -382,18 +391,85 @@ export function emitDynamicHexColorHelper(): string[] {
   ];
 }
 
+/** Emits a lightweight CSS `translateX` / `translateY` / `translate` parser for dynamic `transform` strings. */
+export function emitDynamicTransformHelper(): string[] {
+  return [
+    "#[allow(dead_code)]",
+    "fn __draki_parse_css_translate(raw: &str) -> (Option<f32>, Option<f32>) {",
+    "    let mut tx: Option<f32> = None;",
+    "    let mut ty: Option<f32> = None;",
+    "    let mut rest = raw;",
+    "    let parse_px = |s: &str| -> Option<f32> {",
+    "        let t = s.trim();",
+    '        let num = t.strip_suffix("px").unwrap_or(t).trim();',
+    "        num.parse::<f32>().ok().filter(|v| v.is_finite())",
+    "    };",
+    "    while let Some(open) = rest.find('(') {",
+    "        let fn_name = rest[..open]",
+    "            .trim_end()",
+    "            .rsplit(|c: char| c.is_ascii_whitespace() || c == ')')",
+    "            .next()",
+    '            .unwrap_or("");',
+    "        let after = &rest[open + 1..];",
+    "        let Some(close) = after.find(')') else {",
+    "            break;",
+    "        };",
+    "        let args = &after[..close];",
+    '        if fn_name.eq_ignore_ascii_case("translatex")',
+    "            && let Some(v) = parse_px(args)",
+    "        {",
+    "            tx = Some(v);",
+    '        } else if fn_name.eq_ignore_ascii_case("translatey")',
+    "            && let Some(v) = parse_px(args)",
+    "        {",
+    "            ty = Some(v);",
+    '        } else if fn_name.eq_ignore_ascii_case("translate") {',
+    "            let mut parts = args.split(',');",
+    "            if let Some(v) = parts.next().and_then(parse_px) {",
+    "                tx = Some(v);",
+    "            }",
+    "            if let Some(v) = parts.next().and_then(parse_px) {",
+    "                ty = Some(v);",
+    "            }",
+    "        }",
+    "        rest = &after[close + 1..];",
+    "    }",
+    "    (tx, ty)",
+    "}",
+  ];
+}
+
 function wrapFloatReceiver(expr: string): string {
   return expr.includes(" ") || expr.startsWith("-") ? `(${expr})` : expr;
 }
 
+function readStaticFixedSize(node: IrNode): { fixedW?: number; fixedH?: number } {
+  const w = readLength(node.props, "width", node.tag);
+  const h = readLength(node.props, "height", node.tag);
+  return {
+    ...(w?.mode === "fixed" ? { fixedW: w.value } : {}),
+    ...(h?.mode === "fixed" ? { fixedH: h.value } : {}),
+  };
+}
+
 function emitDynamicInlineStyles(
   dynamicStyles: Record<string, IrValue> | undefined,
-  tag: PrimitiveTag,
+  node: IrNode,
   ctx: EmitViewContext,
-): { numericChain: string; colorStmts: string[] } {
-  if (!dynamicStyles) return { numericChain: "", colorStmts: [] };
+): { numericChain: string; extraStmts: string[] } {
+  if (!dynamicStyles) return { numericChain: "", extraStmts: [] };
+  const tag = node.tag;
   const numericMethods: string[] = [];
-  const colorStmts: string[] = [];
+  const extraStmts: string[] = [];
+  const { fixedW, fixedH } = readStaticFixedSize(node);
+  const hasDynW = Object.prototype.hasOwnProperty.call(dynamicStyles, "width");
+  const hasDynH = Object.prototype.hasOwnProperty.call(dynamicStyles, "height");
+  let addedRelative = false;
+  const ensureRelative = (): string => {
+    if (addedRelative) return "";
+    addedRelative = true;
+    return ".relative()";
+  };
 
   for (const [key, val] of Object.entries(dynamicStyles)) {
     switch (key) {
@@ -433,22 +509,76 @@ function emitDynamicInlineStyles(
       case "size":
         numericMethods.push(`.text_size(gpui::px(${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(1.0_f32)))`);
         break;
+      case "translate_x":
+        numericMethods.push(`${ensureRelative()}.left(gpui::px(${emitFloatValueExpr(val, ctx)}))`);
+        break;
+      case "translate_y":
+        numericMethods.push(`${ensureRelative()}.top(gpui::px(${emitFloatValueExpr(val, ctx)}))`);
+        break;
+      case "scale": {
+        const canScaleW = fixedW !== undefined && !hasDynW;
+        const canScaleH = fixedH !== undefined && !hasDynH;
+        const rawExpr = emitFloatValueExpr(val, ctx);
+        if (canScaleW || canScaleH) {
+          extraStmts.push(`let __draki_sc: f32 = ${wrapFloatReceiver(rawExpr)}.max(0.0_f32);`);
+          if (canScaleW) extraStmts.push(`__el = __el.w(gpui::px(${formatFloat(fixedW)} * __draki_sc));`);
+          if (canScaleH) extraStmts.push(`__el = __el.h(gpui::px(${formatFloat(fixedH)} * __draki_sc));`);
+        } else {
+          extraStmts.push(`let _ = ${rawExpr};`);
+        }
+        break;
+      }
+      case "scale_x": {
+        const rawExpr = emitFloatValueExpr(val, ctx);
+        if (fixedW !== undefined && !hasDynW) {
+          extraStmts.push(
+            `__el = __el.w(gpui::px(${formatFloat(fixedW)} * ${wrapFloatReceiver(rawExpr)}.max(0.0_f32)));`,
+          );
+        } else {
+          extraStmts.push(`let _ = ${rawExpr};`);
+        }
+        break;
+      }
+      case "scale_y": {
+        const rawExpr = emitFloatValueExpr(val, ctx);
+        if (fixedH !== undefined && !hasDynH) {
+          extraStmts.push(
+            `__el = __el.h(gpui::px(${formatFloat(fixedH)} * ${wrapFloatReceiver(rawExpr)}.max(0.0_f32)));`,
+          );
+        } else {
+          extraStmts.push(`let _ = ${rawExpr};`);
+        }
+        break;
+      }
+      case "rotate":
+        extraStmts.push(`let _ = ${emitFloatValueExpr(val, ctx)};`);
+        break;
+      case "transform": {
+        if (ctx.dynamicTransformUsed) ctx.dynamicTransformUsed.value = true;
+        const strRef = emitAsStrExpr(val, ctx);
+        extraStmts.push(
+          `let (__draki_tx, __draki_ty) = __draki_parse_css_translate(${strRef});`,
+          "if let Some(__tx) = __draki_tx { __el = __el.relative().left(gpui::px(__tx)); }",
+          "if let Some(__ty) = __draki_ty { __el = __el.relative().top(gpui::px(__ty)); }",
+        );
+        break;
+      }
       case "bg": {
         if (ctx.dynamicColorUsed) ctx.dynamicColorUsed.value = true;
         const strRef = emitAsStrExpr(val, ctx);
-        colorStmts.push(`if let Some(__c) = __draki_parse_hex_color(${strRef}) { __el = __el.bg(__c); }`);
+        extraStmts.push(`if let Some(__c) = __draki_parse_hex_color(${strRef}) { __el = __el.bg(__c); }`);
         break;
       }
       case "color": {
         if (ctx.dynamicColorUsed) ctx.dynamicColorUsed.value = true;
         const strRef = emitAsStrExpr(val, ctx);
-        colorStmts.push(`if let Some(__c) = __draki_parse_hex_color(${strRef}) { __el = __el.text_color(__c); }`);
+        extraStmts.push(`if let Some(__c) = __draki_parse_hex_color(${strRef}) { __el = __el.text_color(__c); }`);
         break;
       }
       case "border_color": {
         if (ctx.dynamicColorUsed) ctx.dynamicColorUsed.value = true;
         const strRef = emitAsStrExpr(val, ctx);
-        colorStmts.push(`if let Some(__c) = __draki_parse_hex_color(${strRef}) { __el = __el.border_color(__c); }`);
+        extraStmts.push(`if let Some(__c) = __draki_parse_hex_color(${strRef}) { __el = __el.border_color(__c); }`);
         break;
       }
       default:
@@ -459,12 +589,188 @@ function emitDynamicInlineStyles(
     }
   }
 
-  return { numericChain: numericMethods.join(""), colorStmts };
+  return { numericChain: numericMethods.join(""), extraStmts };
+}
+
+/**
+ * Pre-evaluates dynamic interaction state (`hovered` / `pressed`) values into `Copy` local
+ * bindings (`f32`, `gpui::Pixels`, `Option<gpui::Hsla>`, `(Option<f32>, Option<f32>)`) so they
+ * can be captured into `move |mut s| { ... s }` closures without borrowing `state`.
+ */
+function emitDynamicStateParts(
+  dynamicState: Record<string, IrValue> | undefined,
+  node: IrNode,
+  ctx: EmitViewContext,
+  varPrefix: string,
+): { preLets: string[]; bodyStmts: string[] } {
+  if (!dynamicState) return { preLets: [], bodyStmts: [] };
+  const tag = node.tag;
+  const preLets: string[] = [];
+  const bodyStmts: string[] = [];
+  const { fixedW, fixedH } = readStaticFixedSize(node);
+  const hasDynW = Object.prototype.hasOwnProperty.call(dynamicState, "width");
+  const hasDynH = Object.prototype.hasOwnProperty.call(dynamicState, "height");
+  let idx = 0;
+
+  for (const [key, val] of Object.entries(dynamicState)) {
+    const v = `__draki_${varPrefix}_${idx}`;
+    switch (key) {
+      case "width":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.w(gpui::px(${v}));`);
+        break;
+      case "height":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.h(gpui::px(${v}));`);
+        break;
+      case "min_width":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.min_w(gpui::px(${v}));`);
+        break;
+      case "max_width":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.max_w(gpui::px(${v}));`);
+        break;
+      case "min_height":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.min_h(gpui::px(${v}));`);
+        break;
+      case "max_height":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.max_h(gpui::px(${v}));`);
+        break;
+      case "opacity":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.clamp(0.0_f32, 1.0_f32);`);
+        bodyStmts.push(`s = s.opacity(${v});`);
+        break;
+      case "radius":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.rounded(gpui::px(${v}));`);
+        break;
+      case "border_width":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.border(gpui::px(${v}));`);
+        break;
+      case "padding":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.p(gpui::px(${v}));`);
+        break;
+      case "spacing":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(0.0_f32);`);
+        bodyStmts.push(`s = s.gap(gpui::px(${v}));`);
+        break;
+      case "size":
+        idx++;
+        preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(emitFloatValueExpr(val, ctx))}.max(1.0_f32);`);
+        bodyStmts.push(`s = s.text_size(gpui::px(${v}));`);
+        break;
+      case "translate_x":
+        idx++;
+        preLets.push(`let ${v}: gpui::Pixels = gpui::px(${emitFloatValueExpr(val, ctx)});`);
+        bodyStmts.push(`s = s.relative().left(${v});`);
+        break;
+      case "translate_y":
+        idx++;
+        preLets.push(`let ${v}: gpui::Pixels = gpui::px(${emitFloatValueExpr(val, ctx)});`);
+        bodyStmts.push(`s = s.relative().top(${v});`);
+        break;
+      case "scale": {
+        const canScaleW = fixedW !== undefined && !hasDynW;
+        const canScaleH = fixedH !== undefined && !hasDynH;
+        const rawExpr = emitFloatValueExpr(val, ctx);
+        if (canScaleW || canScaleH) {
+          idx++;
+          preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(rawExpr)}.max(0.0_f32);`);
+          if (canScaleW) bodyStmts.push(`s = s.w(gpui::px(${formatFloat(fixedW)} * ${v}));`);
+          if (canScaleH) bodyStmts.push(`s = s.h(gpui::px(${formatFloat(fixedH)} * ${v}));`);
+        } else {
+          preLets.push(`let _ = ${rawExpr};`);
+        }
+        break;
+      }
+      case "scale_x": {
+        const rawExpr = emitFloatValueExpr(val, ctx);
+        if (fixedW !== undefined && !hasDynW) {
+          idx++;
+          preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(rawExpr)}.max(0.0_f32);`);
+          bodyStmts.push(`s = s.w(gpui::px(${formatFloat(fixedW)} * ${v}));`);
+        } else {
+          preLets.push(`let _ = ${rawExpr};`);
+        }
+        break;
+      }
+      case "scale_y": {
+        const rawExpr = emitFloatValueExpr(val, ctx);
+        if (fixedH !== undefined && !hasDynH) {
+          idx++;
+          preLets.push(`let ${v}: f32 = ${wrapFloatReceiver(rawExpr)}.max(0.0_f32);`);
+          bodyStmts.push(`s = s.h(gpui::px(${formatFloat(fixedH)} * ${v}));`);
+        } else {
+          preLets.push(`let _ = ${rawExpr};`);
+        }
+        break;
+      }
+      case "rotate":
+        preLets.push(`let _ = ${emitFloatValueExpr(val, ctx)};`);
+        break;
+      case "transform": {
+        if (ctx.dynamicTransformUsed) ctx.dynamicTransformUsed.value = true;
+        idx++;
+        const strRef = emitAsStrExpr(val, ctx);
+        preLets.push(`let ${v}: (Option<f32>, Option<f32>) = __draki_parse_css_translate(${strRef});`);
+        bodyStmts.push(
+          `if let Some(__tx) = ${v}.0 { s = s.relative().left(gpui::px(__tx)); }`,
+          `if let Some(__ty) = ${v}.1 { s = s.relative().top(gpui::px(__ty)); }`,
+        );
+        break;
+      }
+      case "bg": {
+        if (ctx.dynamicColorUsed) ctx.dynamicColorUsed.value = true;
+        idx++;
+        preLets.push(`let ${v}: Option<gpui::Hsla> = __draki_parse_hex_color(${emitAsStrExpr(val, ctx)});`);
+        bodyStmts.push(`if let Some(__c) = ${v} { s = s.bg(__c); }`);
+        break;
+      }
+      case "color": {
+        if (ctx.dynamicColorUsed) ctx.dynamicColorUsed.value = true;
+        idx++;
+        preLets.push(`let ${v}: Option<gpui::Hsla> = __draki_parse_hex_color(${emitAsStrExpr(val, ctx)});`);
+        bodyStmts.push(`if let Some(__c) = ${v} { s = s.text_color(__c); }`);
+        break;
+      }
+      case "border_color": {
+        if (ctx.dynamicColorUsed) ctx.dynamicColorUsed.value = true;
+        idx++;
+        preLets.push(`let ${v}: Option<gpui::Hsla> = __draki_parse_hex_color(${emitAsStrExpr(val, ctx)});`);
+        bodyStmts.push(`if let Some(__c) = ${v} { s = s.border_color(__c); }`);
+        break;
+      }
+      default:
+        throw new StaticEvalError(
+          `Unsupported dynamic inline style "${key}" on <${tag}>.`,
+          { tag, prop: "hoverStyle" },
+        );
+    }
+  }
+
+  return { preLets, bodyStmts };
 }
 
 /**
  * Applies all layout, typography, visual, `dark:`, `data-[...]:`, dynamic inline `style={{ ... }}`,
- * `hover:`, `active:`, and `disabled:` styles to a base GPUI `Styled` element expression.
+ * `darkStyle={{ ... }}`, `hoverStyle={{ ... }}`, `hover:`, `active:`, and `disabled:` styles
+ * to a base GPUI `Styled` element expression.
  */
 export function applyGpuiStyles(
   baseExpr: string,
@@ -506,38 +812,61 @@ export function applyGpuiStyles(
     }
   }
 
-  const { numericChain: dynamicNumericChain, colorStmts: dynamicColorStmts } =
-    emitDynamicInlineStyles(node.dynamic_styles, node.tag, ctx);
+  const { numericChain: dynamicNumericChain, extraStmts: dynamicExtraStmts } =
+    emitDynamicInlineStyles(node.dynamic_styles, node, ctx);
+  const { numericChain: darkDynNumericChain, extraStmts: darkDynExtraStmts } =
+    emitDynamicInlineStyles(node.dynamic_dark_styles, node, ctx);
+  if (darkDynNumericChain.length > 0 || darkDynExtraStmts.length > 0) {
+    needsDarkVar = true;
+  }
 
-  let hoverClosure: string | null = null;
-  let activeClosure: string | null = null;
-  if (opts.interactive) {
-    hoverClosure = emitInteractiveStateClosure("hovered", node, dataVars);
-    activeClosure = emitInteractiveStateClosure("pressed", node, dataVars);
-    if (
-      (hoverClosure && hoverClosure.includes("__draki_dark")) ||
-      (activeClosure && activeClosure.includes("__draki_dark"))
-    ) {
-      needsDarkVar = true;
-    }
+  const canHover = opts.hoverable ?? Boolean(opts.interactive);
+  const { preLets: hoverPreLets, bodyStmts: hoverDynStmts } = canHover
+    ? emitDynamicStateParts(node.dynamic_states?.hovered, node, ctx, "hov")
+    : { preLets: [], bodyStmts: [] };
+  const { preLets: activePreLets, bodyStmts: activeDynStmts } = opts.interactive
+    ? emitDynamicStateParts(node.dynamic_states?.pressed, node, ctx, "act")
+    : { preLets: [], bodyStmts: [] };
+
+  const hoverClosure = canHover
+    ? emitInteractiveStateClosure("hovered", node, dataVars, hoverDynStmts)
+    : null;
+  const activeClosure = opts.interactive
+    ? emitInteractiveStateClosure("pressed", node, dataVars, activeDynStmts)
+    : null;
+  if (
+    (hoverClosure && hoverClosure.includes("__draki_dark")) ||
+    (activeClosure && activeClosure.includes("__draki_dark"))
+  ) {
+    needsDarkVar = true;
   }
 
   const disabledLight = emitVisualMethods(node.states?.disabled, node.tag);
   const disabledDark = emitVisualMethods(node.dark?.states?.disabled, node.tag);
+  const { numericChain: disabledDynNumericChain, extraStmts: disabledDynExtraStmts } =
+    opts.disabledExpr
+      ? emitDynamicInlineStyles(node.dynamic_states?.disabled, node, ctx)
+      : { numericChain: "", extraStmts: [] };
   const hasDisabledStyles =
-    Boolean(opts.disabledExpr) && (disabledLight.length > 0 || disabledDark.length > 0);
+    Boolean(opts.disabledExpr) &&
+    (disabledLight.length > 0 ||
+      disabledDark.length > 0 ||
+      disabledDynNumericChain.length > 0 ||
+      disabledDynExtraStmts.length > 0);
   if (hasDisabledStyles && disabledDark.length > 0) {
     needsDarkVar = true;
   }
 
   const debugNodeId = ctx.devtools ? node.debug?.id : undefined;
 
-  // Fast path: no dynamic dark, data-styles, dynamic color, or disabled blocks needed.
+  // Fast path: no dark, data-styles, dynamic stmt blocks, pre-evaluated state lets, or disabled blocks needed.
   if (
     !needsDarkVar &&
     dataLets.length === 0 &&
     !hasDisabledStyles &&
-    dynamicColorStmts.length === 0
+    dynamicExtraStmts.length === 0 &&
+    hoverPreLets.length === 0 &&
+    activePreLets.length === 0
   ) {
     let out = `${baseExpr}${layoutChain}${lightVisual}${dynamicNumericChain}`;
     if (hoverClosure) out += `.hover(${hoverClosure})`;
@@ -551,6 +880,26 @@ export function applyGpuiStyles(
   const stmts: string[] = [];
   if (needsDarkVar) stmts.push("let __draki_dark = theme_mode.is_dark();");
   stmts.push(...dataLets);
+  stmts.push(...hoverPreLets);
+  stmts.push(...activePreLets);
+
+  const mutatesEl =
+    darkVisual.length > 0 ||
+    dataStmts.length > 0 ||
+    dynamicNumericChain.length > 0 ||
+    dynamicExtraStmts.length > 0 ||
+    darkDynNumericChain.length > 0 ||
+    darkDynExtraStmts.length > 0 ||
+    Boolean(hoverClosure) ||
+    Boolean(activeClosure) ||
+    hasDisabledStyles ||
+    Boolean(debugNodeId);
+
+  if (!mutatesEl) {
+    stmts.push(`${baseExpr}${layoutChain}${lightVisual}`);
+    return `{\n${stmts.join("\n")}\n}`;
+  }
+
   stmts.push(`let mut __el = ${baseExpr}${layoutChain}${lightVisual};`);
   if (darkVisual.length > 0) {
     stmts.push(`if __draki_dark { __el = __el${darkVisual}; }`);
@@ -559,7 +908,19 @@ export function applyGpuiStyles(
   if (dynamicNumericChain.length > 0) {
     stmts.push(`__el = __el${dynamicNumericChain};`);
   }
-  stmts.push(...dynamicColorStmts);
+  stmts.push(...dynamicExtraStmts);
+  if (darkDynNumericChain.length > 0 || darkDynExtraStmts.length > 0) {
+    const darkDynParts: string[] = [];
+    if (darkDynNumericChain.length > 0) {
+      darkDynParts.push(`__el = __el${darkDynNumericChain};`);
+    }
+    darkDynParts.push(...darkDynExtraStmts);
+    if (darkDynParts.length === 1 && darkDynParts[0]!.startsWith("if ")) {
+      stmts.push(`if __draki_dark && ${darkDynParts[0]!.slice(3)}`);
+    } else {
+      stmts.push(`if __draki_dark {\n${darkDynParts.join("\n")}\n}`);
+    }
+  }
   if (hoverClosure) {
     stmts.push(`__el = __el.hover(${hoverClosure});`);
   }
@@ -572,7 +933,15 @@ export function applyGpuiStyles(
     if (disabledDark.length > 0) {
       dParts.push(`if __draki_dark { __el = __el${disabledDark.join("")}; }`);
     }
-    stmts.push(`if ${opts.disabledExpr} { ${dParts.join(" ")} }`);
+    if (disabledDynNumericChain.length > 0) {
+      dParts.push(`__el = __el${disabledDynNumericChain};`);
+    }
+    dParts.push(...disabledDynExtraStmts);
+    if (dParts.length === 1 && dParts[0]!.startsWith("if ")) {
+      stmts.push(`if (${opts.disabledExpr}) && ${dParts[0]!.slice(3)}`);
+    } else {
+      stmts.push(`if ${opts.disabledExpr} {\n${dParts.join("\n")}\n}`);
+    }
   }
   if (debugNodeId) {
     stmts.push(

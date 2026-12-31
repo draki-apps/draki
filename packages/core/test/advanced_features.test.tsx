@@ -10,6 +10,7 @@ import {
   Column,
   Container,
   DEFAULT_ENGINE_CAPABILITIES,
+  DYNAMIC_STYLE_PROP_MAP,
   For,
   Input,
   Markdown,
@@ -19,10 +20,13 @@ import {
   Text,
   TextEditor,
   batch,
+  collectDevToolsManifest,
+  createContractAction,
   createStateProxy,
   evaluatePageFile,
   renderIrToXml,
   runWithEvalContext,
+  structSchema,
   useEngine,
   useMarkdown,
   useShortcut,
@@ -30,11 +34,26 @@ import {
   useUiState,
   useWindowTitle,
   validateAndLowerNode,
+  withStylePlugin,
+  type EngineEmitHelpers,
   type IrNode,
   type LocalStateDecl,
   type StrInput,
 } from "../src/index.ts";
 import { resetLambdaVarCounter, toIrExpr } from "../src/ops.ts";
+import { mockStylePlugin } from "./mock_style_plugin.ts";
+import {
+  VirtualGrid,
+  VirtualList,
+  VirtualTable,
+  useVirtualizer,
+} from "../../virtual/src/index.ts";
+import { emitOnMeasureItemCallback, readVirtualSpec } from "../../virtual/src/emit_shared.ts";
+
+const expectStaticEvalError =
+  (pattern: RegExp) =>
+  (err: unknown): boolean =>
+    err instanceof StaticEvalError && pattern.test(err.message);
 
 function findNodes(node: IrNode, predicate: (n: IrNode) => boolean, out: IrNode[] = []): IrNode[] {
   if (predicate(node)) out.push(node);
@@ -466,7 +485,9 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
             </For>,
           ),
         ),
-      StaticEvalError,
+      expectStaticEvalError(
+        /Auto-managed <TextEditor> cannot allocate internal widget state inside a <For> loop/,
+      ),
     );
     assert.throws(
       () =>
@@ -477,23 +498,25 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
             </For>,
           ),
         ),
-      StaticEvalError,
+      expectStaticEvalError(
+        /Auto-managed <Markdown> cannot allocate internal widget state inside a <For> loop/,
+      ),
     );
 
     // 5. Invalid key expressions rejected
-    const badKeys: unknown[] = [
-      "static-not-fn",
-      null,
-      123,
-      () => null,
-      () => undefined,
-      () => ({ plain: true }),
-      () => () => "fn",
-      () => "static-literal",
-      () => 42,
-      () => true,
+    const badKeys: Array<[unknown, RegExp]> = [
+      ["static-not-fn", /<For key=\{\.\.\.\}> expects a function/],
+      [null, /<For key=\{\.\.\.\}> expects a function/],
+      [123, /<For key=\{\.\.\.\}> expects a function/],
+      [() => null, /<For key=\{\.\.\.\}> must return a symbolic string\/number expression/],
+      [() => undefined, /<For key=\{\.\.\.\}> must return a symbolic string\/number expression/],
+      [() => ({ plain: true }), /<For key=\{\.\.\.\}> must return a symbolic string\/number expression/],
+      [() => () => "fn", /<For key=\{\.\.\.\}> must return a symbolic string\/number expression/],
+      [() => "static-literal", /<For key=\{\.\.\.\}> must return a symbolic string\/number expression/],
+      [() => 42, /<For key=\{\.\.\.\}> must return a symbolic string\/number expression/],
+      [() => true, /<For key=\{\.\.\.\}> must return a symbolic string\/number expression/],
     ];
-    for (const badKey of badKeys) {
+    for (const [badKey, expectedPattern] of badKeys) {
       assert.throws(
         () =>
           runWithEvalContext({}, () =>
@@ -503,8 +526,8 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
               </For>,
             ),
           ),
-        StaticEvalError,
-        `Expected bad key ${String(badKey)} to throw StaticEvalError`,
+        expectStaticEvalError(expectedPattern),
+        `Expected bad key ${String(badKey)} to throw StaticEvalError matching ${expectedPattern}`,
       );
     }
 
@@ -519,7 +542,9 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
             </For>,
           );
         }),
-      StaticEvalError,
+      expectStaticEvalError(
+        /<For key=\{\.\.\.\}> must return a symbolic string or numeric expression, got "struct" expression/,
+      ),
     );
     assert.throws(
       () =>
@@ -531,7 +556,9 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
             </For>,
           );
         }),
-      StaticEvalError,
+      expectStaticEvalError(
+        /<For key=\{\.\.\.\}> must return a symbolic string or numeric expression, got "bool" expression/,
+      ),
     );
     assert.throws(
       () =>
@@ -539,7 +566,7 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
           const [todos] = useUiState([{ id: 1, title: "A", done: false }], "todos");
           return todos.each((t) => <Text>{t.title}</Text>, { key: "bad" as any });
         }),
-      StaticEvalError,
+      expectStaticEvalError(/list\.each\(\.\.\., \{ key \}\) expects a function/),
     );
   });
 
@@ -581,17 +608,51 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
       );
 
       // Invalid setter calls throw StaticEvalError
-      assert.throws(() => (setProfile.setField as (f: string, v: unknown) => unknown)("missing", "x"), StaticEvalError);
-      assert.throws(() => setProfile.setField("age", "not-num" as any), StaticEvalError);
-      assert.throws(() => setProfile.setField("age", otherName as any), StaticEvalError);
-      assert.throws(() => setProfile.setField("age", Number.NaN), StaticEvalError);
-      assert.throws(() => setProfile.setField("isActive", 1 as any), StaticEvalError);
-      assert.throws(() => setProfile.setField("tags", [1, 2] as any), StaticEvalError);
-      assert.throws(() => setProfile.toggleField("fullName" as any), StaticEvalError);
-      assert.throws(() => setProfile.toggleField("missing" as any), StaticEvalError);
+      assert.throws(
+        () => (setProfile.setField as (f: string, v: unknown) => unknown)("missing", "x"),
+        expectStaticEvalError(/Unknown struct field "missing" on useUiState\("user_profile"\)/),
+      );
+      assert.throws(
+        () => setProfile.setField("age", "not-num" as any),
+        expectStaticEvalError(/expects a finite number or symbolic numeric expression for "age"/),
+      );
+      assert.throws(
+        () => setProfile.setField("age", otherName as any),
+        expectStaticEvalError(
+          /expects a finite number or symbolic numeric expression for "age", got "str" expression/,
+        ),
+      );
+      assert.throws(
+        () => setProfile.setField("age", Number.NaN),
+        expectStaticEvalError(/expects a finite number for "age"/),
+      );
+      assert.throws(
+        () => setProfile.setField("isActive", 1 as any),
+        expectStaticEvalError(
+          /expects a boolean literal or symbolic boolean expression for "isActive"/,
+        ),
+      );
+      assert.throws(
+        () => setProfile.setField("tags", [1, 2] as any),
+        expectStaticEvalError(
+          /expects a string\[\] literal or symbolic string list expression for "tags"/,
+        ),
+      );
+      assert.throws(
+        () => setProfile.toggleField("fullName" as any),
+        expectStaticEvalError(
+          /toggleField\("fullName"\) requires a boolean field, but "fullName" has kind "string"/,
+        ),
+      );
+      assert.throws(
+        () => setProfile.toggleField("missing" as any),
+        expectStaticEvalError(/Unknown struct field "missing" on useUiState\("user_profile"\)/),
+      );
       assert.throws(
         () => useShortcut("CmdOrCtrl+B", setProfile.reset, { when: profile.fullName as any }),
-        StaticEvalError,
+        expectStaticEvalError(
+          /useShortcut\("CmdOrCtrl\+B", \.\.\., \{ when \}\) requires a boolean expression, received "str" expression/,
+        ),
       );
 
       return { ir: root, decls: localStates.decls };
@@ -723,23 +784,36 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
     });
 
     // Validation errors for invalid struct initial values
-    const invalidStructs: unknown[] = [
-      {},
-      new Date(),
-      new Map(),
-      { fn: () => {} },
-      { nested: { a: 1 } },
-      { badNum: Number.NaN },
-      { badInf: Number.POSITIVE_INFINITY },
-      { nums: [1, 2] },
-      { nil: null },
-      { fooBar: 1, foo_bar: 2 },
+    const invalidStructs: Array<[unknown, RegExp]> = [
+      [{}, /cannot be an empty object; define at least one typed field/],
+      [new Date(), /Unsupported useUiState\(\) initial value/],
+      [new Map(), /Unsupported useUiState\(\) initial value/],
+      [{ fn: () => {} }, /Unsupported useUiState\(\) struct field "useUiState\("bad"\)\.fn"/],
+      [{ nested: {} }, /useUiState\("bad"\)\.nested cannot be an empty object/],
+      [
+        { nestedDate: new Date() },
+        /Unsupported useUiState\(\) struct field "useUiState\("bad"\)\.nestedDate"/,
+      ],
+      [
+        { badNum: Number.NaN },
+        /struct field "useUiState\("bad"\)\.badNum" numeric initial value must be finite/,
+      ],
+      [
+        { badInf: Number.POSITIVE_INFINITY },
+        /struct field "useUiState\("bad"\)\.badInf" numeric initial value must be finite/,
+      ],
+      [
+        { nums: [1, 2] },
+        /Unsupported useUiState\(\) struct array field "useUiState\("bad"\)\.nums"/,
+      ],
+      [{ nil: null }, /Unsupported useUiState\(\) struct field "useUiState\("bad"\)\.nil"/],
+      [{ fooBar: 1, foo_bar: 2 }, /Duplicate normalized struct field "foo_bar"/],
     ];
-    for (const bad of invalidStructs) {
+    for (const [bad, expectedPattern] of invalidStructs) {
       assert.throws(
         () => runWithEvalContext({}, () => useUiState(bad as any, "bad")),
-        StaticEvalError,
-        `Expected invalid struct ${String(bad)} to throw`,
+        expectStaticEvalError(expectedPattern),
+        `Expected invalid struct ${String(bad)} to throw matching ${expectedPattern}`,
       );
     }
   });
@@ -820,20 +894,62 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
         );
 
         // Validation errors on StructListSetter
-        assert.throws(() => setTodos.push({ id: 3, title: "Only2" } as any), StaticEvalError);
+        assert.throws(
+          () => setTodos.push({ id: 3, title: "Only2" } as any),
+          expectStaticEvalError(
+            /Missing required field "done" in push\(\) on useUiState\("todos"\)/,
+          ),
+        );
         assert.throws(
           () => setTodos.push({ id: 3, title: "X", done: false, weight: 1, extra: 1 } as any),
-          StaticEvalError,
+          expectStaticEvalError(
+            /Unknown struct field "extra" in push\(\) on useUiState\("todos"\)/,
+          ),
         );
-        assert.throws(() => setTodos.updateAt(0, {}), StaticEvalError);
-        assert.throws(() => setTodos.updateAt(0, { unknown: 1 } as any), StaticEvalError);
-        assert.throws(() => setTodos.updateAt(-1, { done: true }), StaticEvalError);
-        assert.throws(() => setTodos.updateAt(1.5, { done: true }), StaticEvalError);
-        assert.throws(() => setTodos.updateAt(draft as any, { done: true }), StaticEvalError);
-        assert.throws(() => setTodos.toggleAt(0, "title" as any), StaticEvalError);
-        assert.throws(() => setTodos.toggleAt(0, "missing" as any), StaticEvalError);
-        assert.throws(() => setTodos.removeAt(-1), StaticEvalError);
-        assert.throws(() => setTodos.removeAt(draft as any), StaticEvalError);
+        assert.throws(
+          () => setTodos.updateAt(0, {}),
+          expectStaticEvalError(
+            /updateAt\(index, patch\) on useUiState\("todos"\) requires at least one defined field in patch/,
+          ),
+        );
+        assert.throws(
+          () => setTodos.updateAt(0, { unknown: 1 } as any),
+          expectStaticEvalError(/Unknown struct field "unknown" in updateAt\(\) on useUiState\("todos"\)/),
+        );
+        assert.throws(
+          () => setTodos.updateAt(-1, { done: true }),
+          expectStaticEvalError(/expects a non-negative integer or symbolic numeric expression/),
+        );
+        assert.throws(
+          () => setTodos.updateAt(1.5, { done: true }),
+          expectStaticEvalError(/expects a non-negative integer or symbolic numeric expression/),
+        );
+        assert.throws(
+          () => setTodos.updateAt(draft as any, { done: true }),
+          expectStaticEvalError(
+            /expects a non-negative integer or symbolic numeric expression, got "str" expression/,
+          ),
+        );
+        assert.throws(
+          () => setTodos.toggleAt(0, "title" as any),
+          expectStaticEvalError(
+            /toggleAt\(\.\.\., "title"\) requires a boolean field, but "title" has kind "string"/,
+          ),
+        );
+        assert.throws(
+          () => setTodos.toggleAt(0, "missing" as any),
+          expectStaticEvalError(/Unknown struct field "missing" on toggleAt\(\) on useUiState\("todos"\)/),
+        );
+        assert.throws(
+          () => setTodos.removeAt(-1),
+          expectStaticEvalError(/setList\.removeAt\(index\) expects a non-negative integer/),
+        );
+        assert.throws(
+          () => setTodos.removeAt(draft as any),
+          expectStaticEvalError(
+            /removeAt\(index\) expects a non-negative integer or symbolic numeric expression, got "str" expression/,
+          ),
+        );
 
         return {
           ir: root,
@@ -1097,24 +1213,30 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
       const decl = localStates.decls.find((d) => d.id === "weights_float_first");
       assert.equal(decl?.kind, "struct_list");
       assert.equal(decl?.kind === "struct_list" && decl.fields[0]?.kind, "float");
-      assert.throws(() => useUiState([{ id: 1 }, { other: 2 }] as any), StaticEvalError);
+      assert.throws(
+        () => useUiState([{ id: 1 }, { other: 2 }] as any),
+        expectStaticEvalError(/is missing required field "id"/),
+      );
     });
 
     // Invalid struct list declarations throw StaticEvalError
-    const invalidLists: unknown[] = [
-      [{}],
-      [1, 2, 3],
-      [{ id: 1 }, "not-an-object"],
-      [{ id: 1 }, { id: 2, extra: true }],
-      [{ id: 1, title: "a" }, { id: 2 }],
-      [{ id: 1, title: "a" }, { id: "two", title: "b" }],
-      [{ id: 1, tags: ["a"] }, { id: 2, tags: "not-list" }],
+    const invalidLists: Array<[unknown, RegExp]> = [
+      [[{}], /cannot be an empty object; define at least one typed field/],
+      [[1, 2, 3], /expects a non-empty plain struct object/],
+      [[{ id: 1 }, "not-an-object"], /must be a plain struct object matching/],
+      [[{ id: 1 }, { id: 2, extra: true }], /has mismatched keys/],
+      [[{ id: 1, title: "a" }, { id: 2 }], /has mismatched keys/],
+      [[{ id: 1, title: "a" }, { id: "two", title: "b" }], /\.id has incompatible type "string"; expected "int"/],
+      [
+        [{ id: 1, tags: ["a"] }, { id: 2, tags: "not-list" }],
+        /\.tags has incompatible type "string"; expected "string_list"/,
+      ],
     ];
-    for (const bad of invalidLists) {
+    for (const [bad, expectedPattern] of invalidLists) {
       assert.throws(
         () => runWithEvalContext({}, () => useUiState(bad as any, "badList")),
-        StaticEvalError,
-        `Expected invalid struct list to throw`,
+        expectStaticEvalError(expectedPattern),
+        `Expected invalid struct list to throw matching ${expectedPattern}`,
       );
     }
   });
@@ -1198,31 +1320,41 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
       );
       assert.throws(
         () => validateAndLowerNode(<Container style={{ cursor: fg as any }} />),
-        StaticEvalError,
+        expectStaticEvalError(/Dynamic inline style "cursor" is not supported on <Container>/),
       );
       // Mismatched expression types throw StaticEvalError
       assert.throws(
         () => validateAndLowerNode(<Container style={{ width: fg as any }} />),
-        StaticEvalError,
+        expectStaticEvalError(
+          /Dynamic style "width" on <Container> expects a numeric expression, got "str" expression/,
+        ),
       );
       assert.throws(
         () => validateAndLowerNode(<Container style={{ backgroundColor: w as any }} />),
-        StaticEvalError,
+        expectStaticEvalError(
+          /Dynamic style "backgroundColor" on <Container> expects a string\/color expression, got "num" expression/,
+        ),
       );
       assert.throws(
         () => validateAndLowerNode(<Container style={{ opacity: active as any }} />),
-        StaticEvalError,
+        expectStaticEvalError(
+          /Dynamic style "opacity" on <Container> expects a numeric expression, got "bool" expression/,
+        ),
       );
       // Action binding rejected in style
       assert.throws(
         () => validateAndLowerNode(<Container style={{ width: setActive.toggle as any }} />),
-        StaticEvalError,
+        expectStaticEvalError(
+          /Unsupported symbolic binding "local_action" for <Container style=\{\{ width: \.\.\. \}\}>/,
+        ),
       );
       // Root state proxy rejected
       const rawState = createStateProxy<{ x: number }>();
       assert.throws(
         () => validateAndLowerNode(<Container style={{ width: rawState as any }} />),
-        StaticEvalError,
+        expectStaticEvalError(
+          /Cannot pass root "state" proxy directly to <Container style=\{\{ width: \.\.\. \}\}>/,
+        ),
       );
       // Loop index rejected on string/color style prop
       assert.throws(
@@ -1232,7 +1364,9 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
               {(_it, idx) => <Container style={{ color: idx as any }} />}
             </For>,
           ),
-        StaticEvalError,
+        expectStaticEvalError(
+          /Dynamic style "color" on <Container> expects a string\/color expression, got loop index "index"/,
+        ),
       );
 
       return { ir: root };
@@ -1476,6 +1610,1154 @@ export default function Page() {
     assert.deepEqual(buttons[6]?.props.on_press, {
       kind: "local_action",
       ops: [{ op: "reset_struct_list", field: "cards", key_expr: expectedKey }],
+    });
+  });
+
+  test("nested struct & nested struct_list useUiState support recursive dot-path access, nested setters, depth/cycle guards, and int->float promotion", () => {
+    resetLambdaVarCounter();
+    const { ir, decls, filteredExpr } = runWithEvalContext({}, ({ localStates }) => {
+      const [otherUser] = useUiState(
+        {
+          name: "Grace",
+          profile: {
+            fullBio: "Compiler pioneer",
+            level: 9,
+            verified: true,
+            address: { city: "NYC", zipCode: 10001 },
+          },
+          badges: [{ id: 1, title: "Legend" }],
+        },
+        "otherUser",
+      );
+
+      const [user, setUser] = useUiState(
+        {
+          name: "Ada",
+          profile: {
+            fullBio: "Rust dev",
+            level: 3,
+            verified: false,
+            address: { city: "London", zipCode: 20002 },
+          },
+          badges: [{ id: 1, title: "Core" }],
+        },
+        "user",
+      );
+
+      const [users, setUsers] = useUiState(
+        [
+          {
+            id: 1,
+            meta: { score: 1, isActive: false },
+            subtasks: [{ label: "Init", done: false }],
+          },
+          {
+            id: 2,
+            meta: { score: 2.5, isActive: true },
+            subtasks: [],
+          },
+        ],
+        "users",
+      );
+
+      // Empty array first, then non-empty nested struct_list unifies cleanly too
+      useUiState(
+        [
+          { id: 1, items: [] },
+          { id: 2, items: [{ label: "Later", weight: 1.5 }] },
+        ],
+        "emptyFirstList",
+      );
+
+      // Shared non-cyclic DAG object is allowed and cloned cleanly
+      const sharedMeta = { tag: "ok", count: 1 };
+      useUiState({ a: sharedMeta, b: sharedMeta }, "dagStruct");
+
+      // Max depth 6 succeeds (depth 0 root -> 6 nested levels)
+      useUiState(
+        { d1: { d2: { d3: { d4: { d5: { d6: { leaf: "deep" } } } } } } },
+        "depthSix",
+      );
+
+      // Nested boolean field works in useShortcut({ when })
+      useShortcut("CmdOrCtrl+Shift+V", setUser.toggleField("profile.verified"), {
+        when: user.profile.verified,
+      });
+
+      const highScoreUsers = users.filter((u) => u.meta.score.gt(1));
+
+      const root = validateAndLowerNode(
+        <Column>
+          <Text>{user.profile.fullBio}</Text>
+          <Text>{user.profile.address.city}</Text>
+          <Text>{user.profile.level.add(1)}</Text>
+          <Button onClick={setUser.setField("profile.fullBio", "Systems dev")}>SetBio</Button>
+          <Button onClick={setUser.setField("profile.address.zipCode", 30303)}>SetZip</Button>
+          <Button
+            onClick={setUser.setField("profile", {
+              fullBio: "Updated",
+              level: user.profile.level.add(1),
+              verified: true,
+              address: { city: "Paris", zipCode: 75001 },
+            })}
+          >
+            SetWholeProfile
+          </Button>
+          <Button onClick={setUser.setField("profile", otherUser.profile)}>CopyProfile</Button>
+          <Button onClick={setUser.toggleField("profile.verified")}>ToggleVerified</Button>
+          <Button onClick={setUser.setField("badges", [{ id: 2, title: "Lead" }])}>
+            SetBadges
+          </Button>
+          <Button onClick={setUser.set(otherUser)}>CopyUser</Button>
+          <Button
+            onClick={setUsers.push({
+              id: 3,
+              meta: { score: 4.5, isActive: true },
+              subtasks: [{ label: "Ship", done: false }],
+            })}
+          >
+            PushUser
+          </Button>
+          <Button onClick={setUsers.updateAt(0, { "meta.score": 9.5 })}>UpdateNestedDot</Button>
+          <Button onClick={setUsers.setFieldAt(0, "meta.score", 7.25)}>SetFieldAtNested</Button>
+          <Button onClick={setUsers.toggleAt(0, "meta.isActive")}>ToggleNestedAt</Button>
+          {user.badges.each((badge) => (
+            <Text>{badge.title}</Text>
+          ))}
+          {highScoreUsers.each((item, idx) => (
+            <Row>
+              <Text>{item.meta.score}</Text>
+              <Button onClick={setUsers.setFieldAt(idx, "meta.score", item.meta.score.add(1))}>
+                Bump
+              </Button>
+            </Row>
+          ))}
+        </Column>,
+      );
+
+      // Invalid nested paths, types, and shortcut guards
+      assert.throws(
+        () => (setUser.setField as any)("", "x"),
+        expectStaticEvalError(/Invalid struct field path "" on useUiState\("user"\)/),
+      );
+      assert.throws(
+        () => (setUser.setField as any)(".fullBio", "x"),
+        expectStaticEvalError(
+          /Invalid struct field path "\.fullBio" on useUiState\("user"\): path segments cannot be empty/,
+        ),
+      );
+      assert.throws(
+        () => (setUser.setField as any)("profile.", "x"),
+        expectStaticEvalError(
+          /Invalid struct field path "profile\." on useUiState\("user"\): path segments cannot be empty/,
+        ),
+      );
+      assert.throws(
+        () => (setUser.setField as any)("profile..fullBio", "x"),
+        expectStaticEvalError(
+          /Invalid struct field path "profile\.\.fullBio" on useUiState\("user"\): path segments cannot be empty/,
+        ),
+      );
+      assert.throws(
+        () => (setUser.setField as any)("name.sub", "x"),
+        expectStaticEvalError(
+          /Cannot access nested path "name\.sub" on useUiState\("user"\): field "name" has kind "string", not "struct"/,
+        ),
+      );
+      assert.throws(
+        () => (setUser.setField as any)("profile.missing", "x"),
+        expectStaticEvalError(/Unknown struct field "profile\.missing" on useUiState\("user"\)/),
+      );
+      assert.throws(
+        () => (setUser.setField as any)("profile", { fullBio: "incomplete" }),
+        expectStaticEvalError(/Missing required field "level" in setField\("profile", \.\.\.\)/),
+      );
+      assert.throws(
+        () => (setUser.setField as any)("profile", "not-struct"),
+        expectStaticEvalError(
+          /expects a plain struct object or symbolic struct expression for "profile"/,
+        ),
+      );
+      assert.throws(
+        () => (setUser.setField as any)("profile", user.name),
+        expectStaticEvalError(
+          /expects a plain struct object or symbolic struct expression for "profile", got "str" expression/,
+        ),
+      );
+      assert.throws(
+        () => (setUser.toggleField as any)("profile.fullBio"),
+        expectStaticEvalError(
+          /toggleField\("profile\.fullBio"\) requires a boolean field, but "profile\.fullBio" has kind "string"/,
+        ),
+      );
+      assert.throws(
+        () => (setUsers.toggleAt as any)(0, "meta.score"),
+        expectStaticEvalError(
+          /toggleAt\(\.\.\., "meta\.score"\) requires a boolean field, but "meta\.score" has kind "float"/,
+        ),
+      );
+      assert.throws(
+        () => useShortcut("CmdOrCtrl+E", setUser.reset, { when: user.profile.fullBio as any }),
+        expectStaticEvalError(
+          /useShortcut\("CmdOrCtrl\+E", \.\.\., \{ when \}\) requires a boolean expression, received "str" expression/,
+        ),
+      );
+      assert.throws(
+        () => useShortcut("CmdOrCtrl+F", setUser.reset, { when: user.profile as any }),
+        expectStaticEvalError(
+          /useShortcut\("CmdOrCtrl\+F", \.\.\., \{ when \}\) requires a boolean expression, received "struct" expression/,
+        ),
+      );
+
+      // Depth > 6 rejected
+      assert.throws(
+        () =>
+          useUiState(
+            { d1: { d2: { d3: { d4: { d5: { d6: { d7: { leaf: "too-deep" } } } } } } } } as any,
+            "depthSeven",
+          ),
+        (err: unknown) =>
+          err instanceof StaticEvalError && /Maximum struct nesting depth \(6\) exceeded/.test(err.message),
+      );
+
+      // Circular object reference rejected cleanly
+      const cyclic: Record<string, unknown> = { name: "Loop" };
+      cyclic.self = cyclic;
+      assert.throws(
+        () => useUiState(cyclic as any, "cyclicStruct"),
+        (err: unknown) =>
+          err instanceof StaticEvalError && /Circular reference detected/.test(err.message),
+      );
+
+      // Non-empty string[] vs struct_list mismatch in struct_list still rejected
+      assert.throws(
+        () =>
+          useUiState(
+            [
+              { id: 1, tags: ["a"] },
+              { id: 2, tags: [{ label: "b" }] },
+            ] as any,
+            "mismatchNested",
+          ),
+        expectStaticEvalError(/\.tags has incompatible type "struct_list"; expected "string_list"/),
+      );
+
+      return { ir: root, decls: localStates.decls, filteredExpr: toIrExpr(highScoreUsers) };
+    });
+
+    const userDecl = decls.find((d) => d.id === "user") as Extract<
+      LocalStateDecl,
+      { kind: "struct" }
+    >;
+    assert.equal(userDecl.struct_name, "UiUser");
+    assert.deepEqual(userDecl.fields, [
+      { name: "name", rust_name: "name", kind: "string" },
+      {
+        name: "profile",
+        rust_name: "profile",
+        kind: "struct",
+        struct_name: "UiUserProfile",
+        struct_fields: [
+          { name: "fullBio", rust_name: "full_bio", kind: "string" },
+          { name: "level", rust_name: "level", kind: "int" },
+          { name: "verified", rust_name: "verified", kind: "bool" },
+          {
+            name: "address",
+            rust_name: "address",
+            kind: "struct",
+            struct_name: "UiUserProfileAddress",
+            struct_fields: [
+              { name: "city", rust_name: "city", kind: "string" },
+              { name: "zipCode", rust_name: "zip_code", kind: "int" },
+            ],
+          },
+        ],
+      },
+      {
+        name: "badges",
+        rust_name: "badges",
+        kind: "struct_list",
+        struct_name: "UiUserBadgesItem",
+        struct_fields: [
+          { name: "id", rust_name: "id", kind: "int" },
+          { name: "title", rust_name: "title", kind: "string" },
+        ],
+      },
+    ]);
+    assert.deepEqual(userDecl.initial, {
+      name: "Ada",
+      profile: {
+        full_bio: "Rust dev",
+        level: 3,
+        verified: false,
+        address: { city: "London", zip_code: 20002 },
+      },
+      badges: [{ id: 1, title: "Core" }],
+    });
+
+    // Struct list nested int -> float promotion and empty-array unification
+    const usersDecl = decls.find((d) => d.id === "users") as Extract<
+      LocalStateDecl,
+      { kind: "struct_list" }
+    >;
+    assert.equal(usersDecl.struct_name, "UiUsersItem");
+    const metaField = usersDecl.fields.find((f) => f.name === "meta")!;
+    assert.equal(metaField.kind, "struct");
+    assert.equal(metaField.struct_name, "UiUsersItemMeta");
+    assert.equal(metaField.struct_fields?.find((f) => f.name === "score")?.kind, "float");
+    const subtasksField = usersDecl.fields.find((f) => f.name === "subtasks")!;
+    assert.equal(subtasksField.kind, "struct_list");
+    assert.equal(subtasksField.struct_name, "UiUsersItemSubtasksItem");
+
+    const emptyFirstDecl = decls.find((d) => d.id === "empty_first_list") as Extract<
+      LocalStateDecl,
+      { kind: "struct_list" }
+    >;
+    assert.equal(emptyFirstDecl.fields.find((f) => f.name === "items")?.kind, "struct_list");
+
+    // Symbolic nested path reads
+    const texts = findNodes(ir, (n) => n.tag === "Text");
+    assert.deepEqual(texts[0]?.children, [
+      { kind: "state", path: ["user", "profile", "full_bio"], source: "ui" },
+    ]);
+    assert.deepEqual(texts[1]?.children, [
+      { kind: "state", path: ["user", "profile", "address", "city"], source: "ui" },
+    ]);
+    // Inside users.filter(...).each(...)
+    assert.deepEqual(texts[4]?.children, [
+      { kind: "loop_item", var_name: "item", path: ["meta", "score"] },
+    ]);
+
+    // Filter lambda accesses nested op_var path ["meta", "score"]
+    assert.deepEqual(filteredExpr, {
+      kind: "op_call",
+      op: "filter",
+      is_list: true,
+      args: [
+        { kind: "state", path: ["users"], source: "ui" },
+        {
+          kind: "op_lambda",
+          params: ["__u0"],
+          body: {
+            kind: "op_call",
+            op: "num_gt",
+            args: [
+              { kind: "op_var", name: "__u0", path: ["meta", "score"] },
+              { kind: "literal_number", value: 1 },
+            ],
+          },
+        },
+      ],
+    });
+
+    // Nested setter ops
+    const buttons = findNodes(ir, (n) => n.tag === "Button");
+    assert.deepEqual(buttons[0]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_struct_field",
+          field: "user",
+          struct_field: "profile.full_bio",
+          field_path: ["profile", "full_bio"],
+          value_kind: "string",
+          value: { kind: "literal_string", value: "Systems dev" },
+        },
+      ],
+    });
+    assert.deepEqual(buttons[1]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_struct_field",
+          field: "user",
+          struct_field: "profile.address.zip_code",
+          field_path: ["profile", "address", "zip_code"],
+          value_kind: "int",
+          value: { kind: "literal_number", value: 30303 },
+        },
+      ],
+    });
+    assert.deepEqual(buttons[2]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_struct_field",
+          field: "user",
+          struct_field: "profile",
+          value_kind: "struct",
+          value: {
+            kind: "literal_struct",
+            struct_name: "UiUserProfile",
+            fields: {
+              full_bio: { kind: "literal_string", value: "Updated" },
+              level: {
+                kind: "op_call",
+                op: "num_add",
+                args: [
+                  { kind: "state", path: ["user", "profile", "level"], source: "ui" },
+                  { kind: "literal_number", value: 1 },
+                ],
+              },
+              verified: { kind: "literal_bool", value: true },
+              address: {
+                kind: "literal_struct",
+                struct_name: "UiUserProfileAddress",
+                fields: {
+                  city: { kind: "literal_string", value: "Paris" },
+                  zip_code: { kind: "literal_number", value: 75001 },
+                },
+              },
+            },
+          },
+        },
+      ],
+    });
+    assert.deepEqual(buttons[3]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_struct_field",
+          field: "user",
+          struct_field: "profile",
+          value_kind: "struct",
+          value: { kind: "state", path: ["other_user", "profile"], source: "ui" },
+        },
+      ],
+    });
+    assert.deepEqual(buttons[4]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "toggle_struct_field",
+          field: "user",
+          struct_field: "profile.verified",
+          field_path: ["profile", "verified"],
+        },
+      ],
+    });
+    assert.deepEqual(buttons[5]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_struct_field",
+          field: "user",
+          struct_field: "badges",
+          value_kind: "struct_list",
+          value: {
+            kind: "literal_struct_list",
+            struct_name: "UiUserBadgesItem",
+            items: [
+              {
+                id: { kind: "literal_number", value: 2 },
+                title: { kind: "literal_string", value: "Lead" },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    assert.deepEqual(buttons[6]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "set_struct",
+          field: "user",
+          value: { kind: "state", path: ["other_user"], source: "ui" },
+        },
+      ],
+    });
+    assert.deepEqual(buttons[7]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "push_struct",
+          field: "users",
+          fields: {
+            id: { kind: "literal_number", value: 3 },
+            meta: {
+              kind: "literal_struct",
+              struct_name: "UiUsersItemMeta",
+              fields: {
+                score: { kind: "literal_number", value: 4.5 },
+                is_active: { kind: "literal_bool", value: true },
+              },
+            },
+            subtasks: {
+              kind: "literal_struct_list",
+              struct_name: "UiUsersItemSubtasksItem",
+              items: [
+                {
+                  label: { kind: "literal_string", value: "Ship" },
+                  done: { kind: "literal_bool", value: false },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    assert.deepEqual(buttons[8]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "update_struct_at",
+          field: "users",
+          index: { kind: "literal_number", value: 0 },
+          fields: {},
+          nested_fields: [
+            {
+              field_path: ["meta", "score"],
+              struct_field: "meta.score",
+              value_kind: "float",
+              value: { kind: "literal_number", value: 9.5 },
+            },
+          ],
+        },
+      ],
+    });
+    assert.deepEqual(buttons[9]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "update_struct_at",
+          field: "users",
+          index: { kind: "literal_number", value: 0 },
+          fields: {},
+          nested_fields: [
+            {
+              field_path: ["meta", "score"],
+              struct_field: "meta.score",
+              value_kind: "float",
+              value: { kind: "literal_number", value: 7.25 },
+            },
+          ],
+        },
+      ],
+    });
+    assert.deepEqual(buttons[10]?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "toggle_struct_at",
+          field: "users",
+          index: { kind: "literal_number", value: 0 },
+          struct_field: "meta.is_active",
+          field_path: ["meta", "is_active"],
+        },
+      ],
+    });
+  });
+
+  test("empty typed struct arrays and pinned int/float schemas via useUiState(initial, { schema }) and structSchema()", () => {
+    const taskSchema = structSchema({
+      id: "string",
+      title: "string",
+      done: "bool",
+      priority: "int",
+      score: "float",
+      tags: "string[]",
+      meta: {
+        author: "string",
+        views: "int",
+      },
+      subtasks: [{ label: "string", done: "bool" }],
+    });
+
+    const { ir, decls } = runWithEvalContext({}, ({ localStates }) => {
+      // 1. Empty struct array with explicit schema (both via structSchema() and inline `as const`)
+      const [tasks, setTasks] = useUiState([], { name: "tasks", schema: taskSchema });
+      const [inlineTyped, setInlineTyped] = useUiState([], {
+        name: "inlineTyped",
+        schema: {
+          id: "string",
+          done: "bool",
+          score: "float",
+          meta: { author: "string", views: "int" },
+        } as const,
+      });
+      // Compile-time type checks (verified by tsc without `any`):
+      const _checkInlineId: StrInput = inlineTyped.map((it) => it.id).get(0).unwrapOr("");
+      const _checkInlinePush = setInlineTyped.push({
+        id: "x",
+        done: false,
+        score: 1.5,
+        meta: { author: "Ada", views: 3 },
+      });
+      const _checkInlineNested = setInlineTyped.setFieldAt(0, "meta.views", 5);
+      void _checkInlineId;
+      void _checkInlinePush;
+      void _checkInlineNested;
+
+      // 2. Empty array WITHOUT schema remains string_list for backwards compatibility
+      useUiState([], "legacyEmptyStrings");
+
+      // 3. Non-empty struct array pinning integer literal `1` as `float` via schema
+      useUiState([{ id: "a", score: 1 }], {
+        name: "pinnedList",
+        schema: { id: "string", score: "float" },
+      });
+
+      // 4. Single struct pinning integer literal `0` as `float` via schema + empty nested struct_list
+      const [metrics, setMetrics] = useUiState(
+        { label: "CPU", usage: 0, samples: [] },
+        {
+          name: "metrics",
+          schema: { label: "string", usage: "float", samples: [{ ts: "int", val: "float" }] },
+        },
+      );
+
+      const root = validateAndLowerNode(
+        <Column>
+          <Text>{metrics.usage.format("%")}</Text>
+          <Button onClick={setMetrics.setField("usage", 42.5)}>SetUsage</Button>
+          <Button
+            onClick={setTasks.push({
+              id: "t1",
+              title: "Write tests",
+              done: false,
+              priority: 1,
+              score: 9.5,
+              tags: ["core"],
+              meta: { author: "Ada", views: 0 },
+              subtasks: [{ label: "Unit", done: true }],
+            })}
+          >
+            AddTask
+          </Button>
+          <Button onClick={setTasks.setFieldAt(0, "meta.views", 10)}>IncViews</Button>
+          {tasks.each((t) => (
+            <Row>
+              <Text>{t.title}</Text>
+              <Text>{t.meta.author}</Text>
+            </Row>
+          ))}
+        </Column>,
+      );
+
+      // Invalid schema / option / initial value errors
+      assert.throws(
+        () => useUiState([], { schema: {} as any }),
+        expectStaticEvalError(/schema cannot be an empty object; define at least one typed field/),
+      );
+      assert.throws(
+        () => useUiState([], { schema: { bad: "number" } as any }),
+        expectStaticEvalError(/Invalid schema field kind "number" for ".*\.bad"/),
+      );
+      assert.throws(
+        () => useUiState([], { schema: { badList: [] } as any }),
+        expectStaticEvalError(/Invalid struct-list schema for ".*\.badList"/),
+      );
+      assert.throws(
+        () => useUiState([], { schema: { badList: [{ a: "int" }, { b: "int" }] } as any }),
+        expectStaticEvalError(/Invalid struct-list schema for ".*\.badList"/),
+      );
+      assert.throws(
+        () => useUiState([], { schema: { fooBar: "int", foo_bar: "int" } as any }),
+        expectStaticEvalError(/Duplicate normalized struct field "foo_bar" in .* schema/),
+      );
+      assert.throws(
+        () => useUiState(42 as any, { schema: { a: "int" } }),
+        expectStaticEvalError(
+          /useUiState\(\.\.\., \{ schema \}\) can only be used with a plain struct object or an array of struct objects/,
+        ),
+      );
+      assert.throws(
+        () => useUiState([{ count: 1.5 }], { schema: { count: "int" } }),
+        expectStaticEvalError(/\.count expects a finite integer initial value per "int" schema/),
+      );
+      assert.throws(
+        () => useUiState([{ id: "1" }] as any, { schema: { id: "string", title: "string" } }),
+        expectStaticEvalError(/is missing required schema field "title"/),
+      );
+      assert.throws(
+        () => useUiState([{ id: "1", extra: true }] as any, { schema: { id: "string" } }),
+        expectStaticEvalError(/Unknown struct field "extra" in .*Expected schema fields: id/),
+      );
+      assert.throws(
+        () => useUiState(["not-an-object"] as any, { schema: { id: "string" } }),
+        expectStaticEvalError(/must be a plain struct object matching the declared schema/),
+      );
+      assert.throws(
+        () => useUiState([], { shema: { id: "string" } } as any),
+        expectStaticEvalError(/Unknown useUiState\(\) option "shema"\. Supported options: name, schema/),
+      );
+      assert.throws(
+        () => useUiState([], { name: 123 as any }),
+        expectStaticEvalError(/useUiState\(\) option "name" must be a string/),
+      );
+      assert.throws(
+        () => useUiState([], 123 as any),
+        expectStaticEvalError(/useUiState\(\) 2nd argument must be a string field name or an options object/),
+      );
+
+      // Circular schema rejected
+      const cycSchema: Record<string, unknown> = { id: "string" };
+      cycSchema.next = cycSchema;
+      assert.throws(
+        () => useUiState([], { schema: cycSchema as any }),
+        (err: unknown) =>
+          err instanceof StaticEvalError && /Circular reference detected/.test(err.message),
+      );
+
+      // Schema depth > 6 rejected
+      assert.throws(
+        () =>
+          useUiState([], {
+            schema: {
+              d1: { d2: { d3: { d4: { d5: { d6: { d7: { leaf: "string" } } } } } } },
+            } as any,
+          }),
+        (err: unknown) =>
+          err instanceof StaticEvalError && /Maximum struct schema nesting depth \(6\)/.test(err.message),
+      );
+
+      return { ir: root, decls: localStates.decls };
+    });
+
+    const tasksDecl = decls.find((d) => d.id === "tasks") as Extract<
+      LocalStateDecl,
+      { kind: "struct_list" }
+    >;
+    assert.deepEqual(tasksDecl, {
+      id: "tasks",
+      kind: "struct_list",
+      struct_name: "UiTasksItem",
+      fields: [
+        { name: "id", rust_name: "id", kind: "string" },
+        { name: "title", rust_name: "title", kind: "string" },
+        { name: "done", rust_name: "done", kind: "bool" },
+        { name: "priority", rust_name: "priority", kind: "int" },
+        { name: "score", rust_name: "score", kind: "float" },
+        { name: "tags", rust_name: "tags", kind: "string_list" },
+        {
+          name: "meta",
+          rust_name: "meta",
+          kind: "struct",
+          struct_name: "UiTasksItemMeta",
+          struct_fields: [
+            { name: "author", rust_name: "author", kind: "string" },
+            { name: "views", rust_name: "views", kind: "int" },
+          ],
+        },
+        {
+          name: "subtasks",
+          rust_name: "subtasks",
+          kind: "struct_list",
+          struct_name: "UiTasksItemSubtasksItem",
+          struct_fields: [
+            { name: "label", rust_name: "label", kind: "string" },
+            { name: "done", rust_name: "done", kind: "bool" },
+          ],
+        },
+      ],
+      initial: [],
+    });
+
+    const legacyDecl = decls.find((d) => d.id === "legacy_empty_strings");
+    assert.deepEqual(legacyDecl, {
+      id: "legacy_empty_strings",
+      kind: "string_list",
+      initial: [],
+    });
+
+    const pinnedListDecl = decls.find((d) => d.id === "pinned_list") as Extract<
+      LocalStateDecl,
+      { kind: "struct_list" }
+    >;
+    assert.equal(pinnedListDecl.fields.find((f) => f.name === "score")?.kind, "float");
+
+    const metricsDecl = decls.find((d) => d.id === "metrics") as Extract<
+      LocalStateDecl,
+      { kind: "struct" }
+    >;
+    assert.equal(metricsDecl.fields.find((f) => f.name === "usage")?.kind, "float");
+    assert.equal(metricsDecl.fields.find((f) => f.name === "samples")?.kind, "struct_list");
+
+    const texts = findNodes(ir, (n) => n.tag === "Text");
+    assert.deepEqual(texts[2]?.children, [
+      { kind: "loop_item", var_name: "item", path: ["meta", "author"] },
+    ]);
+  });
+
+  test("dynamic transform style props, hoverStyle, and darkStyle lower cleanly into dynamic_styles, dynamic_states, dynamic_dark_styles, states, and dark.props", () => {
+    // Verify all 7 transform keys in DYNAMIC_STYLE_PROP_MAP
+    assert.deepEqual(DYNAMIC_STYLE_PROP_MAP.scale, { irKey: "scale", kind: "num" });
+    assert.deepEqual(DYNAMIC_STYLE_PROP_MAP.scaleX, { irKey: "scale_x", kind: "num" });
+    assert.deepEqual(DYNAMIC_STYLE_PROP_MAP.scaleY, { irKey: "scale_y", kind: "num" });
+    assert.deepEqual(DYNAMIC_STYLE_PROP_MAP.rotate, { irKey: "rotate", kind: "num" });
+    assert.deepEqual(DYNAMIC_STYLE_PROP_MAP.translateX, { irKey: "translate_x", kind: "num" });
+    assert.deepEqual(DYNAMIC_STYLE_PROP_MAP.translateY, { irKey: "translate_y", kind: "num" });
+    assert.deepEqual(DYNAMIC_STYLE_PROP_MAP.transform, { irKey: "transform", kind: "str" });
+
+    const { ir } = withStylePlugin(mockStylePlugin, () =>
+      runWithEvalContext({}, () => {
+        const [s] = useUiState(1.0, "s");
+        const [sx] = useUiState(1.0, "sx");
+        const [sy] = useUiState(1.0, "sy");
+        const [deg] = useUiState(0, "deg");
+        const [tx] = useUiState(0, "tx");
+        const [ty] = useUiState(0, "ty");
+        const [tf] = useUiState("translateX(0px)", "tf");
+        const [hoverBg] = useUiState("#2563eb", "hoverBg");
+        const [darkBg] = useUiState("#0f172a", "darkBg");
+        const [darkFg] = useUiState("#f8fafc", "darkFg");
+        const [active] = useUiState(false, "active");
+
+        const root = validateAndLowerNode(
+          <Column>
+            <Container
+              style={{
+                scale: s,
+                scaleX: sx,
+                scaleY: sy,
+                rotate: deg,
+                translateX: tx,
+                translateY: ty,
+                transform: tf,
+              }}
+            >
+              <Text>Transforms</Text>
+            </Container>
+            <Container
+              class="bg-blue-600 dark:bg-neutral-800"
+              style={{ scale: 1.0, rotate: 15 }}
+              hoverStyle={{
+                backgroundColor: "#1d4ed8",
+                borderColor: hoverBg,
+                scale: 1.05,
+              }}
+              darkStyle={{
+                backgroundColor: "#000000",
+                color: darkFg,
+                opacity: s,
+              }}
+            >
+              <Text darkStyle={{ color: darkBg }}>Card</Text>
+            </Container>
+            <Button
+              class="bg-blue-600 hover:bg-blue-500"
+              hoverStyle={{ backgroundColor: hoverBg, translateY: ty }}
+              darkStyle={{ backgroundColor: darkBg }}
+            >
+              Action
+            </Button>
+          </Column>,
+        );
+
+        // Error cases for transforms, hoverStyle, and darkStyle
+        assert.throws(
+          () => validateAndLowerNode(<Container style={{ scale: hoverBg as any }} />),
+          expectStaticEvalError(
+            /Dynamic style "scale" on <Container> expects a numeric expression, got "str" expression/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container style={{ rotate: active as any }} />),
+          expectStaticEvalError(
+            /Dynamic style "rotate" on <Container> expects a numeric expression, got "bool" expression/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container style={{ transform: s as any }} />),
+          expectStaticEvalError(
+            /Dynamic style "transform" on <Container> expects a string\/color expression, got "num" expression/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container style={{ scale: "big" as any }} />),
+          expectStaticEvalError(
+            /Transform style "scale" on <Container style=\{\{ \.\.\. \}\}> expects a finite number or symbolic numeric expression/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container style={{ rotate: Number.NaN }} />),
+          expectStaticEvalError(
+            /Transform style "rotate" on <Container style=\{\{ \.\.\. \}\}> expects a finite number or symbolic numeric expression/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container style={{ transform: 42 as any }} />),
+          expectStaticEvalError(
+            /Transform style "transform" on <Container style=\{\{ \.\.\. \}\}> expects a non-empty string or symbolic string expression/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container style={{ transform: "" }} />),
+          expectStaticEvalError(
+            /Transform style "transform" on <Container style=\{\{ \.\.\. \}\}> expects a non-empty string or symbolic string expression/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container hoverStyle={"bad" as any} />),
+          expectStaticEvalError(/Expected plain CSS style object for <Container hoverStyle=\{\{ \.\.\. \}\}>/),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container darkStyle={123 as any} />),
+          expectStaticEvalError(/Expected plain CSS style object for <Container darkStyle=\{\{ \.\.\. \}\}>/),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container hoverStyle={{ backgroundColor: s as any }} />),
+          expectStaticEvalError(
+            /Dynamic style "backgroundColor" on <Container> expects a string\/color expression, got "num" expression/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container darkStyle={{ opacity: hoverBg as any }} />),
+          expectStaticEvalError(
+            /Dynamic style "opacity" on <Container> expects a numeric expression, got "str" expression/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container hoverStyle={{ boxShadow: hoverBg as any }} />),
+          expectStaticEvalError(/Dynamic inline style "boxShadow" is not supported on <Container>/),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Button hoverStyle={{ padding: 20 }}>No</Button>),
+          expectStaticEvalError(
+            /"hoverStyle" variant on <Button> cannot override prop "padding"\. "hoverStyle" supports visual style props only/,
+          ),
+        );
+        assert.throws(
+          () => validateAndLowerNode(<Container darkStyle={{ padding: 20 }} />),
+          expectStaticEvalError(
+            /"dark:" variant on <Container> cannot override prop "padding"\. "dark:" supports visual style props only/,
+          ),
+        );
+
+        return { ir: root };
+      }),
+    );
+
+    const containers = findNodes(ir, (n) => n.tag === "Container");
+    assert.deepEqual(containers[0]?.dynamic_styles, {
+      scale: { kind: "state", path: ["s"], source: "ui" },
+      scale_x: { kind: "state", path: ["sx"], source: "ui" },
+      scale_y: { kind: "state", path: ["sy"], source: "ui" },
+      rotate: { kind: "state", path: ["deg"], source: "ui" },
+      translate_x: { kind: "state", path: ["tx"], source: "ui" },
+      translate_y: { kind: "state", path: ["ty"], source: "ui" },
+      transform: { kind: "state", path: ["tf"], source: "ui" },
+    });
+
+    // Container 1: static transforms in dynamic_styles, mixed static+dynamic hoverStyle & darkStyle
+    assert.deepEqual(containers[1]?.dynamic_styles, {
+      scale: { kind: "number", value: 1 },
+      rotate: { kind: "number", value: 15 },
+    });
+    assert.deepEqual(containers[1]?.states?.hovered, {
+      bg: { kind: "color", r: 0x1d, g: 0x4e, b: 0xd8 },
+    });
+    assert.deepEqual(containers[1]?.dynamic_states, {
+      hovered: {
+        border_color: { kind: "state", path: ["hover_bg"], source: "ui" },
+        scale: { kind: "number", value: 1.05 },
+      },
+    });
+    // darkStyle static bg overrides class dark:bg-neutral-800
+    assert.deepEqual(containers[1]?.dark?.props, {
+      bg: { kind: "color", r: 0, g: 0, b: 0 },
+    });
+    assert.deepEqual(containers[1]?.dynamic_dark_styles, {
+      color: { kind: "state", path: ["dark_fg"], source: "ui" },
+      opacity: { kind: "state", path: ["s"], source: "ui" },
+    });
+
+    // Button: class hover:bg-blue-500 preserved in states.hovered, dynamic hoverStyle & darkStyle lowered cleanly
+    const btn = findNodes(ir, (n) => n.tag === "Button")[0]!;
+    assert.deepEqual(btn.states?.hovered?.bg, { kind: "color", r: 0x3b, g: 0x82, b: 0xf6 });
+    assert.deepEqual(btn.dynamic_states, {
+      hovered: {
+        bg: { kind: "state", path: ["hover_bg"], source: "ui" },
+        translate_y: { kind: "state", path: ["ty"], source: "ui" },
+      },
+    });
+    assert.deepEqual(btn.dynamic_dark_styles, {
+      bg: { kind: "state", path: ["dark_bg"], source: "ui" },
+    });
+
+    // XML serializer includes dynamic transforms, dynamic hover, and dynamic dark attributes
+    const xml = renderIrToXml(ir);
+    assert.match(xml, /dyn:scale="self\.s"/);
+    assert.match(xml, /dyn:rotate="self\.deg"/);
+    assert.match(xml, /dyn:transform="self\.tf"/);
+    assert.match(xml, /dyn:hover:bg="self\.hover_bg"/);
+    assert.match(xml, /dyn:hover:translate_y="self\.ty"/);
+    assert.match(xml, /dyn:dark:bg="self\.dark_bg"/);
+
+    // DevTools manifest detects dynamic hover & dark styles
+    const manifest = collectDevToolsManifest(
+      {
+        appDir: "app",
+        layouts: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: { version: 1, kind: "page", source: "app/page.tsx", root: ir },
+          },
+        ],
+        parallelSlots: [],
+      },
+      { engine: "web" },
+    );
+    const rootElem = manifest.elements[0]!;
+    const cardTextElem = rootElem.children[1]!.children[0]!;
+    assert.equal(cardTextElem.tag, "Text");
+    assert.equal(cardTextElem.hasDark, true);
+    const btnElem = rootElem.children[2]!;
+    assert.equal(btnElem.tag, "Button");
+    assert.equal(btnElem.hasHover, true);
+    assert.equal(btnElem.hasDark, true);
+  });
+
+  test("@draki/virtual auto-measurement hook & IR contract lowers measureItems and onMeasureItem across List, Grid, and Table", () => {
+    const onMeasureContract = createContractAction<[index: number, size: number]>("ItemMeasured", {
+      payload: true,
+    });
+
+    const { listNode, gridNode, tableNode, hookConfig } = runWithEvalContext({}, () => {
+      const [items] = useUiState([{ id: 1, title: "Row 1" }], "items");
+      const v = useVirtualizer({
+        id: "feed",
+        count: items.len(),
+        estimateSize: 56,
+        measureItems: true,
+        onMeasureItem: onMeasureContract,
+      });
+
+      const listNode = validateAndLowerNode(
+        <VirtualList
+          virtualizer={v}
+          items={items}
+          renderItem={(item) => <Text>{item.title}</Text>}
+        />,
+      );
+
+      const gridNode = validateAndLowerNode(
+        <VirtualGrid
+          id="cards"
+          items={items}
+          estimateSize={120}
+          measureItems={true}
+          onMeasureItem={onMeasureContract}
+          renderItem={(item) => <Text>{item.title}</Text>}
+        />,
+      );
+
+      const tableNode = validateAndLowerNode(
+        <VirtualTable
+          id="tbl"
+          items={items}
+          estimateRowHeight={44}
+          measureItems={true}
+          onMeasureItem={onMeasureContract}
+          columns={[{ id: "title", header: "Title", cell: (item) => item.title }]}
+        />,
+      );
+
+      // Validation errors
+      assert.throws(
+        () =>
+          useVirtualizer({
+            count: 10,
+            estimateSize: 40,
+            measureItems: "yes" as any,
+          }),
+        expectStaticEvalError(/useVirtualizer\(\) option "measureItems" must be a boolean/),
+      );
+      assert.throws(
+        () =>
+          useVirtualizer({
+            count: 10,
+            estimateSize: 40,
+            onMeasureItem: (() => {}) as any,
+          }),
+        expectStaticEvalError(
+          /useVirtualizer\(\) option "onMeasureItem" must be a declarative Draki action or event handler/,
+        ),
+      );
+      assert.throws(
+        () =>
+          validateAndLowerNode(
+            <VirtualList
+              items={items}
+              measureItems={"bad" as any}
+              renderItem={(it) => <Text>{it.title}</Text>}
+            />,
+          ),
+        expectStaticEvalError(/<VirtualList measureItems=\{\.\.\.\}> requires a boolean/),
+      );
+      assert.throws(
+        () =>
+          validateAndLowerNode(
+            <VirtualList
+              items={items}
+              onMeasureItem={(() => {}) as any}
+              renderItem={(it) => <Text>{it.title}</Text>}
+            />,
+          ),
+        expectStaticEvalError(
+          /<VirtualList onMeasureItem=\{\.\.\.\}> must be a declarative Draki action or event handler/,
+        ),
+      );
+
+      return { listNode, gridNode, tableNode, hookConfig: v.config };
+    });
+
+    assert.equal(hookConfig.measureItems, true);
+    assert.equal(hookConfig.onMeasureItem, onMeasureContract);
+
+    const listSpec = readVirtualSpec(listNode, "virtual_list");
+    assert.equal(listSpec.measureItems, true);
+    assert.deepEqual(listNode.props.on_measure_item, {
+      kind: "contract_action",
+      variant: "ItemMeasured",
+      acceptsPayload: true,
+    });
+
+    const gridSpec = readVirtualSpec(gridNode, "virtual_grid");
+    assert.equal(gridSpec.measureItems, true);
+    assert.deepEqual(gridNode.props.on_measure_item, {
+      kind: "contract_action",
+      variant: "ItemMeasured",
+      acceptsPayload: true,
+    });
+
+    const tableSpec = readVirtualSpec(tableNode, "virtual_table");
+    assert.equal(tableSpec.measureItems, true);
+    assert.deepEqual(tableNode.props.on_measure_item, {
+      kind: "contract_action",
+      variant: "ItemMeasured",
+      acceptsPayload: true,
+    });
+
+    // Shared helper emits on_measure_item callback for Wave 2 engine emitters
+    let receivedEventOpts: unknown;
+    const mockHelpers = {
+      emitEventCallback(opts: Parameters<EngineEmitHelpers["emitEventCallback"]>[0]) {
+        receivedEventOpts = opts;
+        return `|${opts.eventParam}: ${opts.eventType}| Msg::ItemMeasured(${opts.payloadExpr})`;
+      },
+    } as EngineEmitHelpers;
+    const emitted = emitOnMeasureItemCallback(listNode, mockHelpers);
+    assert.equal(
+      emitted,
+      "|__measurement: (usize, f32)| Msg::ItemMeasured(__measurement)",
+    );
+    assert.deepEqual(receivedEventOpts, {
+      val: listNode.props.on_measure_item,
+      tag: "VirtualList",
+      propName: "onMeasureItem",
+      eventParam: "__measurement",
+      eventType: "(usize, f32)",
+      payloadExpr: "__measurement",
     });
   });
 });

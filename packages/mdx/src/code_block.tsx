@@ -10,7 +10,7 @@ import {
   Span,
   Text,
   clipboard,
-  type RawHNode,
+  type DrakiElement,
 } from "@draki/core";
 import {
   highlightCodeSync,
@@ -44,7 +44,7 @@ function normalizeHexForClass(hex?: string): string | undefined {
   return undefined;
 }
 
-function buildTokenSpan(tok: HighlightedToken, key: number): RawHNode {
+function buildTokenSpan(tok: HighlightedToken, key: number): DrakiElement {
   const light = normalizeHexForClass(tok.lightColor);
   const dark = normalizeHexForClass(tok.darkColor);
   const classes: string[] = [];
@@ -70,7 +70,7 @@ function buildHighlightedLineSpans(
   textSizeClass: string,
   showLineNumbers: boolean,
   fgClass: string,
-): RawHNode {
+): DrakiElement {
   if (showLineNumbers) {
     const gutterWidth = Math.max(24, String(lines.length).length * 10 + 8);
     return (
@@ -96,7 +96,7 @@ function buildHighlightedLineSpans(
     );
   }
 
-  const allChildren: Array<RawHNode | string> = [];
+  const allChildren: Array<DrakiElement | string> = [];
   let spanKey = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -128,7 +128,7 @@ export function CodeBlock({
   copyable = true,
   showLineNumbers = false,
   textSizeClass = "text-sm",
-}: CodeBlockProps): RawHNode {
+}: CodeBlockProps): DrakiElement {
   const trimmedCode = code.replace(/\n$/, "");
   const highlighted = highlightCodeSync(trimmedCode, lang, themes);
 

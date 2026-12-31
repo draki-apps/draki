@@ -5,6 +5,7 @@ import {
   type IrExpr,
   type LocalStateDecl,
   type LocalStateOp,
+  type LocalStructField,
   type LocalStructFieldKind,
   type LocalWidgetActionBinding,
 } from "@draki/core";
@@ -15,6 +16,7 @@ import {
   emitStructLiteralExpr,
   escapeRustString,
   formatFloat,
+  resolveNestedStructField,
 } from "./emit/primitives.ts";
 
 type I18nArgHint = "str" | "int" | "num" | "float" | "bool";
@@ -75,7 +77,19 @@ export type ActionPayloadArg =
   | { kind: "float"; expr: IrExpr }
   | { kind: "usize"; expr: IrExpr }
   | { kind: "string"; expr: IrExpr }
-  | { kind: "string_list"; expr: IrExpr };
+  | { kind: "string_list"; expr: IrExpr }
+  | {
+      kind: "struct";
+      structName: string;
+      structFields: readonly LocalStructField[];
+      expr: IrExpr;
+    }
+  | {
+      kind: "struct_list";
+      structName: string;
+      structFields: readonly LocalStructField[];
+      expr: IrExpr;
+    };
 
 export interface RegisteredActionInfo {
   variantName: string;
@@ -90,7 +104,10 @@ interface ScopeAccess {
   keyParamOwned: (keyExpr: IrExpr) => string;
 }
 
-function isStaticStructFieldLiteral(expr: IrExpr, kind: LocalStructFieldKind): boolean {
+function isStaticPrimitiveStructFieldLiteral(
+  expr: IrExpr,
+  kind: Exclude<LocalStructFieldKind, "struct" | "struct_list">,
+): boolean {
   switch (kind) {
     case "bool":
       return expr.kind === "literal_bool";
@@ -104,7 +121,10 @@ function isStaticStructFieldLiteral(expr: IrExpr, kind: LocalStructFieldKind): b
   }
 }
 
-function emitStaticStructFieldLiteral(expr: IrExpr, kind: LocalStructFieldKind): string {
+function emitStaticPrimitiveStructFieldLiteral(
+  expr: IrExpr,
+  kind: Exclude<LocalStructFieldKind, "struct" | "struct_list">,
+): string {
   switch (kind) {
     case "bool":
       return String((expr as Extract<IrExpr, { kind: "literal_bool" }>).value);
@@ -123,8 +143,190 @@ function emitStaticStructFieldLiteral(expr: IrExpr, kind: LocalStructFieldKind):
   }
 }
 
-function rustTypeForActionPayloadArg(kind: ActionPayloadArg["kind"]): string {
-  switch (kind) {
+function resolveStructPathInFields(
+  fields: readonly LocalStructField[],
+  opField: string,
+  structField: string,
+  fieldPath?: readonly string[],
+): { fieldMeta: LocalStructField; targetPath: string } {
+  const rawSegments =
+    fieldPath && fieldPath.length > 0 ? fieldPath : structField.split(".");
+  if (rawSegments.length === 0 || rawSegments.some((s) => s.length === 0)) {
+    throw new StaticEvalError(
+      `Invalid struct field path "${structField}" on useUiState("${opField}").`,
+    );
+  }
+  const validated = rawSegments.map((seg) => assertIdent(seg, "struct field"));
+  const fieldMeta = resolveNestedStructField(fields, validated);
+  if (!fieldMeta) {
+    throw new StaticEvalError(
+      `Unknown struct field "${validated.join(".")}" on useUiState("${opField}").`,
+    );
+  }
+  return { fieldMeta, targetPath: validated.join(".") };
+}
+
+function lookupFieldExprInRecord(
+  record: Record<string, IrExpr>,
+  field: LocalStructField,
+  label: string,
+): IrExpr {
+  const raw = Object.prototype.hasOwnProperty.call(record, field.rust_name)
+    ? record[field.rust_name]
+    : record[field.name];
+  if (!raw) {
+    throw new StaticEvalError(`${label} is missing required field "${field.rust_name}".`);
+  }
+  return raw;
+}
+
+function collectStructFieldDynamicArgs(
+  expr: IrExpr,
+  field: LocalStructField,
+  dynamicArgs: ActionPayloadArg[],
+  label: string,
+): void {
+  if (field.kind === "struct") {
+    if (!field.struct_name || !field.struct_fields) {
+      throw new StaticEvalError(
+        `${label} struct field "${field.rust_name}" is missing struct metadata.`,
+      );
+    }
+    if (expr.kind === "literal_struct") {
+      for (const child of field.struct_fields) {
+        const childExpr = lookupFieldExprInRecord(expr.fields, child, label);
+        collectStructFieldDynamicArgs(childExpr, child, dynamicArgs, label);
+      }
+      return;
+    }
+    dynamicArgs.push({
+      kind: "struct",
+      structName: field.struct_name,
+      structFields: field.struct_fields,
+      expr,
+    });
+    return;
+  }
+  if (field.kind === "struct_list") {
+    if (!field.struct_name || !field.struct_fields) {
+      throw new StaticEvalError(
+        `${label} struct_list field "${field.rust_name}" is missing struct metadata.`,
+      );
+    }
+    if (expr.kind === "literal_struct_list") {
+      for (const row of expr.items) {
+        for (const child of field.struct_fields) {
+          const childExpr = lookupFieldExprInRecord(row, child, label);
+          collectStructFieldDynamicArgs(childExpr, child, dynamicArgs, label);
+        }
+      }
+      return;
+    }
+    dynamicArgs.push({
+      kind: "struct_list",
+      structName: field.struct_name,
+      structFields: field.struct_fields,
+      expr,
+    });
+    return;
+  }
+  if (!isStaticPrimitiveStructFieldLiteral(expr, field.kind)) {
+    dynamicArgs.push({ kind: field.kind, expr });
+  }
+}
+
+function normalizeStructFieldExpr(
+  expr: IrExpr,
+  field: LocalStructField,
+  label: string,
+): unknown {
+  if (field.kind === "struct") {
+    if (expr.kind === "literal_struct" && field.struct_fields) {
+      const normFields: Record<string, unknown> = {};
+      for (const child of field.struct_fields) {
+        const childExpr = lookupFieldExprInRecord(expr.fields, child, label);
+        normFields[child.rust_name] = normalizeStructFieldExpr(childExpr, child, label);
+      }
+      return {
+        kind: "literal_struct",
+        struct_name: field.struct_name,
+        fields: normFields,
+      };
+    }
+    return { dyn: "struct", struct_name: field.struct_name };
+  }
+  if (field.kind === "struct_list") {
+    if (expr.kind === "literal_struct_list" && field.struct_fields) {
+      const normItems = expr.items.map((row) => {
+        const normRow: Record<string, unknown> = {};
+        for (const child of field.struct_fields!) {
+          const childExpr = lookupFieldExprInRecord(row, child, label);
+          normRow[child.rust_name] = normalizeStructFieldExpr(childExpr, child, label);
+        }
+        return normRow;
+      });
+      return {
+        kind: "literal_struct_list",
+        struct_name: field.struct_name,
+        items: normItems,
+      };
+    }
+    return { dyn: "struct_list", struct_name: field.struct_name };
+  }
+  return isStaticPrimitiveStructFieldLiteral(expr, field.kind) ? expr : { dyn: field.kind };
+}
+
+function emitStructFieldValueExpr(
+  expr: IrExpr,
+  field: LocalStructField,
+  nextDynamicParam: () => string,
+  label: string,
+): string {
+  if (field.kind === "struct") {
+    if (!field.struct_name || !field.struct_fields) {
+      throw new StaticEvalError(
+        `${label} struct field "${field.rust_name}" is missing struct metadata.`,
+      );
+    }
+    if (expr.kind === "literal_struct") {
+      const structIdent = assertIdent(field.struct_name, "struct name");
+      const assigns = field.struct_fields.map((child) => {
+        const childIdent = assertIdent(child.rust_name, "struct field");
+        const childExpr = lookupFieldExprInRecord(expr.fields, child, label);
+        return `${childIdent}: ${emitStructFieldValueExpr(childExpr, child, nextDynamicParam, label)}`;
+      });
+      return `${structIdent} { ${assigns.join(", ")} }`;
+    }
+    return nextDynamicParam();
+  }
+  if (field.kind === "struct_list") {
+    if (!field.struct_name || !field.struct_fields) {
+      throw new StaticEvalError(
+        `${label} struct_list field "${field.rust_name}" is missing struct metadata.`,
+      );
+    }
+    if (expr.kind === "literal_struct_list") {
+      if (expr.items.length === 0) return "Vec::new()";
+      const structIdent = assertIdent(field.struct_name, "struct name");
+      const emittedItems = expr.items.map((row) => {
+        const assigns = field.struct_fields!.map((child) => {
+          const childIdent = assertIdent(child.rust_name, "struct field");
+          const childExpr = lookupFieldExprInRecord(row, child, label);
+          return `${childIdent}: ${emitStructFieldValueExpr(childExpr, child, nextDynamicParam, label)}`;
+        });
+        return `${structIdent} { ${assigns.join(", ")} }`;
+      });
+      return `vec![${emittedItems.join(", ")}]`;
+    }
+    return nextDynamicParam();
+  }
+  return isStaticPrimitiveStructFieldLiteral(expr, field.kind)
+    ? emitStaticPrimitiveStructFieldLiteral(expr, field.kind)
+    : nextDynamicParam();
+}
+
+function rustTypeForActionPayloadArg(arg: ActionPayloadArg): string {
+  switch (arg.kind) {
     case "bool":
       return "bool";
     case "int":
@@ -137,6 +339,10 @@ function rustTypeForActionPayloadArg(kind: ActionPayloadArg["kind"]): string {
       return "String";
     case "string_list":
       return "Vec<String>";
+    case "struct":
+      return assertIdent(arg.structName, "struct name");
+    case "struct_list":
+      return `Vec<${assertIdent(arg.structName, "struct name")}>`;
   }
 }
 
@@ -157,7 +363,8 @@ function preferredActionVariantName(ops: readonly LocalStateOp[], fallbackIdx: n
       case "set_bool":
       case "set_number":
       case "set_string":
-      case "set_expr": return sanitizeVariantSeed(`Set_${only.field}`);
+      case "set_expr":
+      case "set_struct": return sanitizeVariantSeed(`Set_${only.field}`);
       case "push_literal":
       case "push_from":
       case "push_struct": return sanitizeVariantSeed(`Push_${only.field}`);
@@ -966,48 +1173,81 @@ export class AutoMessageCollector {
         }
         return { bodyLines: [`self.${field} = ${valParam};`] };
       }
+      case "set_struct": {
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
+        if (decl.kind !== "struct") {
+          throw new StaticEvalError(
+            `set_struct on "${field}" requires a struct useUiState decl, got "${decl.kind}".`,
+          );
+        }
+        const rootField: LocalStructField = {
+          name: decl.id,
+          rust_name: decl.id,
+          kind: "struct",
+          struct_name: decl.struct_name,
+          struct_fields: decl.fields,
+        };
+        const valExpr = emitStructFieldValueExpr(
+          op.value,
+          rootField,
+          nextDynamicParam,
+          `set_struct on "${field}"`,
+        );
+        const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
+        if (scopeKey !== undefined) {
+          return { bodyLines: [`self.${field}.insert(${scopeKey}, ${valExpr});`] };
+        }
+        return { bodyLines: [`self.${field} = ${valExpr};`] };
+      }
       case "set_struct_field": {
         const field = assertIdent(op.field, "state field");
-        const structField = assertIdent(op.struct_field, "struct field");
         const decl = this.getDecl(field);
         if (decl.kind !== "struct") {
           throw new StaticEvalError(
             `set_struct_field on "${field}" requires a struct useUiState decl, got "${decl.kind}".`,
           );
         }
-        const fMeta = decl.fields.find((f) => f.rust_name === structField);
-        if (!fMeta) {
-          throw new StaticEvalError(
-            `Unknown struct field "${structField}" on useUiState("${field}").`,
-          );
-        }
-        const valExpr = isStaticStructFieldLiteral(op.value, op.value_kind)
-          ? emitStaticStructFieldLiteral(op.value, op.value_kind)
-          : nextDynamicParam();
+        const { fieldMeta, targetPath } = resolveStructPathInFields(
+          decl.fields,
+          field,
+          op.struct_field,
+          op.field_path,
+        );
+        const valExpr = emitStructFieldValueExpr(
+          op.value,
+          fieldMeta,
+          nextDynamicParam,
+          `set_struct_field("${targetPath}") on "${field}"`,
+        );
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
           const initExpr = this.initialStructExpr(decl);
           return {
             bodyLines: [
-              `self.${field}.entry(${scopeKey}).or_insert_with(|| ${initExpr}).${structField} = ${valExpr};`,
+              `self.${field}.entry(${scopeKey}).or_insert_with(|| ${initExpr}).${targetPath} = ${valExpr};`,
             ],
           };
         }
-        return { bodyLines: [`self.${field}.${structField} = ${valExpr};`] };
+        return { bodyLines: [`self.${field}.${targetPath} = ${valExpr};`] };
       }
       case "toggle_struct_field": {
         const field = assertIdent(op.field, "state field");
-        const structField = assertIdent(op.struct_field, "struct field");
         const decl = this.getDecl(field);
         if (decl.kind !== "struct") {
           throw new StaticEvalError(
             `toggle_struct_field on "${field}" requires a struct useUiState decl, got "${decl.kind}".`,
           );
         }
-        const fMeta = decl.fields.find((f) => f.rust_name === structField);
-        if (!fMeta || fMeta.kind !== "bool") {
+        const { fieldMeta, targetPath } = resolveStructPathInFields(
+          decl.fields,
+          field,
+          op.struct_field,
+          op.field_path,
+        );
+        if (fieldMeta.kind !== "bool") {
           throw new StaticEvalError(
-            `toggle_struct_field("${structField}") on "${field}" requires a bool struct field.`,
+            `toggle_struct_field("${targetPath}") on "${field}" requires a bool struct field.`,
           );
         }
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
@@ -1016,12 +1256,12 @@ export class AutoMessageCollector {
           return {
             bodyLines: [
               `let __entry = self.${field}.entry(${scopeKey}).or_insert_with(|| ${initExpr});`,
-              `__entry.${structField} = !__entry.${structField};`,
+              `__entry.${targetPath} = !__entry.${targetPath};`,
             ],
           };
         }
         return {
-          bodyLines: [`self.${field}.${structField} = !self.${field}.${structField};`],
+          bodyLines: [`self.${field}.${targetPath} = !self.${field}.${targetPath};`],
         };
       }
       case "reset_struct": {
@@ -1051,17 +1291,17 @@ export class AutoMessageCollector {
         const fieldAssigns: string[] = [];
         for (const f of decl.fields) {
           const fIdent = assertIdent(f.rust_name, "struct field");
-          const rawExpr = Object.prototype.hasOwnProperty.call(op.fields, f.rust_name)
-            ? op.fields[f.rust_name]!
-            : op.fields[f.name];
-          if (!rawExpr) {
-            throw new StaticEvalError(
-              `push_struct on "${field}" is missing required field "${f.rust_name}".`,
-            );
-          }
-          const valExpr = isStaticStructFieldLiteral(rawExpr, f.kind)
-            ? emitStaticStructFieldLiteral(rawExpr, f.kind)
-            : nextDynamicParam();
+          const rawExpr = lookupFieldExprInRecord(
+            op.fields,
+            f,
+            `push_struct on "${field}"`,
+          );
+          const valExpr = emitStructFieldValueExpr(
+            rawExpr,
+            f,
+            nextDynamicParam,
+            `push_struct on "${field}"`,
+          );
           fieldAssigns.push(`${fIdent}: ${valExpr}`);
         }
         const structExpr = `${structIdent} { ${fieldAssigns.join(", ")} }`;
@@ -1092,10 +1332,28 @@ export class AutoMessageCollector {
             : op.fields[f.name];
           if (!rawExpr) continue;
           const fIdent = assertIdent(f.rust_name, "struct field");
-          const valExpr = isStaticStructFieldLiteral(rawExpr, f.kind)
-            ? emitStaticStructFieldLiteral(rawExpr, f.kind)
-            : nextDynamicParam();
+          const valExpr = emitStructFieldValueExpr(
+            rawExpr,
+            f,
+            nextDynamicParam,
+            `update_struct_at on "${field}"`,
+          );
           assignLines.push(`    __item.${fIdent} = ${valExpr};`);
+        }
+        for (const nf of op.nested_fields ?? []) {
+          const { fieldMeta, targetPath } = resolveStructPathInFields(
+            decl.fields,
+            field,
+            nf.struct_field,
+            nf.field_path,
+          );
+          const valExpr = emitStructFieldValueExpr(
+            nf.value,
+            fieldMeta,
+            nextDynamicParam,
+            `update_struct_at("${targetPath}") on "${field}"`,
+          );
+          assignLines.push(`    __item.${targetPath} = ${valExpr};`);
         }
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
@@ -1119,17 +1377,21 @@ export class AutoMessageCollector {
       }
       case "toggle_struct_at": {
         const field = assertIdent(op.field, "state field");
-        const structField = assertIdent(op.struct_field, "struct field");
         const decl = this.getDecl(field);
         if (decl.kind !== "struct_list") {
           throw new StaticEvalError(
             `toggle_struct_at on "${field}" requires a struct_list useUiState decl, got "${decl.kind}".`,
           );
         }
-        const fMeta = decl.fields.find((f) => f.rust_name === structField);
-        if (!fMeta || fMeta.kind !== "bool") {
+        const { fieldMeta, targetPath } = resolveStructPathInFields(
+          decl.fields,
+          field,
+          op.struct_field,
+          op.field_path,
+        );
+        if (fieldMeta.kind !== "bool") {
           throw new StaticEvalError(
-            `toggle_struct_at("${structField}") on "${field}" requires a bool struct field.`,
+            `toggle_struct_at("${targetPath}") on "${field}" requires a bool struct field.`,
           );
         }
         const idxExpr = this.resolveIndexExpr(op.index, scope, nextDynamicParam);
@@ -1140,7 +1402,7 @@ export class AutoMessageCollector {
             bodyLines: [
               `let __list = self.${field}.entry(${scopeKey}).or_insert_with(|| ${initVec});`,
               `if let Some(__item) = __list.get_mut(${idxExpr}) {`,
-              `    __item.${structField} = !__item.${structField};`,
+              `    __item.${targetPath} = !__item.${targetPath};`,
               "}",
             ],
           };
@@ -1148,7 +1410,7 @@ export class AutoMessageCollector {
         return {
           bodyLines: [
             `if let Some(__item) = self.${field}.get_mut(${idxExpr}) {`,
-            `    __item.${structField} = !__item.${structField};`,
+            `    __item.${targetPath} = !__item.${targetPath};`,
             "}",
           ],
         };
@@ -1309,10 +1571,46 @@ export class AutoMessageCollector {
           );
         }
       }
-      if (op.op === "set_struct_field") {
-        if (!isStaticStructFieldLiteral(op.value, op.value_kind)) {
-          dynamicArgs.push({ kind: op.value_kind, expr: op.value });
+      if (op.op === "set_struct") {
+        const decl = this.getDecl(assertIdent(op.field, "state field"));
+        if (decl.kind !== "struct") {
+          throw new StaticEvalError(
+            `set_struct on "${op.field}" requires a struct useUiState decl, got "${decl.kind}".`,
+          );
         }
+        const rootField: LocalStructField = {
+          name: decl.id,
+          rust_name: decl.id,
+          kind: "struct",
+          struct_name: decl.struct_name,
+          struct_fields: decl.fields,
+        };
+        collectStructFieldDynamicArgs(
+          op.value,
+          rootField,
+          dynamicArgs,
+          `set_struct on "${op.field}"`,
+        );
+      }
+      if (op.op === "set_struct_field") {
+        const decl = this.getDecl(assertIdent(op.field, "state field"));
+        if (decl.kind !== "struct") {
+          throw new StaticEvalError(
+            `set_struct_field on "${op.field}" requires a struct useUiState decl, got "${decl.kind}".`,
+          );
+        }
+        const { fieldMeta, targetPath } = resolveStructPathInFields(
+          decl.fields,
+          op.field,
+          op.struct_field,
+          op.field_path,
+        );
+        collectStructFieldDynamicArgs(
+          op.value,
+          fieldMeta,
+          dynamicArgs,
+          `set_struct_field("${targetPath}") on "${op.field}"`,
+        );
       }
       if (op.op === "push_struct") {
         const decl = this.getDecl(assertIdent(op.field, "state field"));
@@ -1322,17 +1620,17 @@ export class AutoMessageCollector {
           );
         }
         for (const f of decl.fields) {
-          const rawExpr = Object.prototype.hasOwnProperty.call(op.fields, f.rust_name)
-            ? op.fields[f.rust_name]
-            : op.fields[f.name];
-          if (!rawExpr) {
-            throw new StaticEvalError(
-              `push_struct on "${op.field}" is missing required field "${f.rust_name}".`,
-            );
-          }
-          if (!isStaticStructFieldLiteral(rawExpr, f.kind)) {
-            dynamicArgs.push({ kind: f.kind, expr: rawExpr });
-          }
+          const rawExpr = lookupFieldExprInRecord(
+            op.fields,
+            f,
+            `push_struct on "${op.field}"`,
+          );
+          collectStructFieldDynamicArgs(
+            rawExpr,
+            f,
+            dynamicArgs,
+            `push_struct on "${op.field}"`,
+          );
         }
       }
       if (op.op === "update_struct_at") {
@@ -1352,9 +1650,26 @@ export class AutoMessageCollector {
             ? op.fields[f.rust_name]
             : op.fields[f.name];
           if (!rawExpr) continue;
-          if (!isStaticStructFieldLiteral(rawExpr, f.kind)) {
-            dynamicArgs.push({ kind: f.kind, expr: rawExpr });
-          }
+          collectStructFieldDynamicArgs(
+            rawExpr,
+            f,
+            dynamicArgs,
+            `update_struct_at on "${op.field}"`,
+          );
+        }
+        for (const nf of op.nested_fields ?? []) {
+          const { fieldMeta, targetPath } = resolveStructPathInFields(
+            decl.fields,
+            op.field,
+            nf.struct_field,
+            nf.field_path,
+          );
+          collectStructFieldDynamicArgs(
+            nf.value,
+            fieldMeta,
+            dynamicArgs,
+            `update_struct_at("${targetPath}") on "${op.field}"`,
+          );
         }
       }
       if (op.op === "toggle_struct_at") {
@@ -1375,8 +1690,6 @@ export class AutoMessageCollector {
       if (e.kind === "loop_index") return { idx: normIdx(e.var_name) };
       return { dyn: "usize" };
     };
-    const normFieldExpr = (e: IrExpr, kind: LocalStructFieldKind) =>
-      isStaticStructFieldLiteral(e, kind) ? e : { dyn: kind };
     const normEffectArg = (a: EffectArgExpr) =>
       a.kind === "state"
         ? {
@@ -1410,13 +1723,47 @@ export class AutoMessageCollector {
           ...(op.index_expr ? { index_expr: normIndexExpr(op.index_expr) } : {}),
         };
       }
+      if (op.op === "set_struct") {
+        const decl = this.getDecl(assertIdent(op.field, "state field"));
+        const normVal =
+          decl.kind === "struct"
+            ? normalizeStructFieldExpr(
+                op.value,
+                {
+                  name: decl.id,
+                  rust_name: decl.id,
+                  kind: "struct",
+                  struct_name: decl.struct_name,
+                  struct_fields: decl.fields,
+                },
+                `set_struct on "${op.field}"`,
+              )
+            : { dyn: "struct" };
+        return { op: op.op, field: op.field, value: normVal, ...commonScope };
+      }
       if (op.op === "set_struct_field") {
+        const decl = this.getDecl(assertIdent(op.field, "state field"));
+        let normVal: unknown = { dyn: op.value_kind };
+        if (decl.kind === "struct") {
+          const { fieldMeta, targetPath } = resolveStructPathInFields(
+            decl.fields,
+            op.field,
+            op.struct_field,
+            op.field_path,
+          );
+          normVal = normalizeStructFieldExpr(
+            op.value,
+            fieldMeta,
+            `set_struct_field("${targetPath}") on "${op.field}"`,
+          );
+        }
         return {
           op: op.op,
           field: op.field,
           struct_field: op.struct_field,
+          ...(op.field_path ? { field_path: op.field_path } : {}),
           value_kind: op.value_kind,
-          value: normFieldExpr(op.value, op.value_kind),
+          value: normVal,
           ...commonScope,
         };
       }
@@ -1425,10 +1772,16 @@ export class AutoMessageCollector {
         const normFields: Record<string, unknown> = {};
         if (decl.kind === "struct_list") {
           for (const f of decl.fields) {
-            const rawExpr = Object.prototype.hasOwnProperty.call(op.fields, f.rust_name)
-              ? op.fields[f.rust_name]!
-              : op.fields[f.name]!;
-            normFields[f.rust_name] = normFieldExpr(rawExpr, f.kind);
+            const rawExpr = lookupFieldExprInRecord(
+              op.fields,
+              f,
+              `push_struct on "${op.field}"`,
+            );
+            normFields[f.rust_name] = normalizeStructFieldExpr(
+              rawExpr,
+              f,
+              `push_struct on "${op.field}"`,
+            );
           }
         }
         return { op: op.op, field: op.field, fields: normFields, ...commonScope };
@@ -1436,13 +1789,36 @@ export class AutoMessageCollector {
       if (op.op === "update_struct_at") {
         const decl = this.getDecl(assertIdent(op.field, "state field"));
         const normFields: Record<string, unknown> = {};
+        const normNested: Array<Record<string, unknown>> = [];
         if (decl.kind === "struct_list") {
           for (const f of decl.fields) {
             const rawExpr = Object.prototype.hasOwnProperty.call(op.fields, f.rust_name)
               ? op.fields[f.rust_name]
               : op.fields[f.name];
             if (!rawExpr) continue;
-            normFields[f.rust_name] = normFieldExpr(rawExpr, f.kind);
+            normFields[f.rust_name] = normalizeStructFieldExpr(
+              rawExpr,
+              f,
+              `update_struct_at on "${op.field}"`,
+            );
+          }
+          for (const nf of op.nested_fields ?? []) {
+            const { fieldMeta, targetPath } = resolveStructPathInFields(
+              decl.fields,
+              op.field,
+              nf.struct_field,
+              nf.field_path,
+            );
+            normNested.push({
+              field_path: nf.field_path,
+              struct_field: nf.struct_field,
+              value_kind: nf.value_kind,
+              value: normalizeStructFieldExpr(
+                nf.value,
+                fieldMeta,
+                `update_struct_at("${targetPath}") on "${op.field}"`,
+              ),
+            });
           }
         }
         return {
@@ -1450,6 +1826,7 @@ export class AutoMessageCollector {
           field: op.field,
           index: normIndexExpr(op.index),
           fields: normFields,
+          ...(normNested.length > 0 ? { nested_fields: normNested } : {}),
           ...commonScope,
         };
       }
@@ -1459,6 +1836,7 @@ export class AutoMessageCollector {
           field: op.field,
           index: normIndexExpr(op.index),
           struct_field: op.struct_field,
+          ...(op.field_path ? { field_path: op.field_path } : {}),
           ...commonScope,
         };
       }
@@ -1480,7 +1858,7 @@ export class AutoMessageCollector {
     const payloadTypes: string[] = [
       ...indexVars.map(() => "usize"),
       ...keyExprs.map(() => "String"),
-      ...dynamicArgs.map((da) => rustTypeForActionPayloadArg(da.kind)),
+      ...dynamicArgs.map((da) => rustTypeForActionPayloadArg(da)),
     ];
 
     const totalParams = payloadTypes.length;
@@ -1792,22 +2170,34 @@ export function emitAutoStateModule(
   const fields: string[] = [];
   const defaults: string[] = [];
 
+  const emitStructDefRecursive = (
+    structName: string,
+    structFields: readonly LocalStructField[],
+  ): void => {
+    const structIdent = assertIdent(structName, "struct name");
+    if (emittedStructNames.has(structIdent)) return;
+    // Depth-first: emit nested child structs before their enclosing parent struct.
+    for (const f of structFields) {
+      if ((f.kind === "struct" || f.kind === "struct_list") && f.struct_name && f.struct_fields) {
+        emitStructDefRecursive(f.struct_name, f.struct_fields);
+      }
+    }
+    emittedStructNames.add(structIdent);
+    structDefs.push(
+      "    #[derive(Debug, Clone, PartialEq)]",
+      `    pub struct ${structIdent} {`,
+      ...structFields.map((f) => {
+        const fIdent = assertIdent(f.rust_name, "struct field");
+        return `        pub ${fIdent}: ${emitStructFieldRustType(f)},`;
+      }),
+      "    }",
+      "",
+    );
+  };
+
   for (const decl of collector.decls) {
     if (decl.kind === "struct" || decl.kind === "struct_list") {
-      const structIdent = assertIdent(decl.struct_name, "struct name");
-      if (!emittedStructNames.has(structIdent)) {
-        emittedStructNames.add(structIdent);
-        structDefs.push(
-          "    #[derive(Debug, Clone, PartialEq)]",
-          `    pub struct ${structIdent} {`,
-          ...decl.fields.map((f) => {
-            const fIdent = assertIdent(f.rust_name, "struct field");
-            return `        pub ${fIdent}: ${emitStructFieldRustType(f.kind)},`;
-          }),
-          "    }",
-          "",
-        );
-      }
+      emitStructDefRecursive(decl.struct_name, decl.fields);
     }
 
     const field = assertIdent(decl.id, "state field");

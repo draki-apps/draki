@@ -128,6 +128,57 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
     And watched source filtering accepts "app/page.tsx" and rejects "src/generated/mod.rs" and "node_modules/pkg/index.ts"
     And the formatted debug banner includes the active recording output path and pointer overlay status
 
+  @cli
+  Scenario: Parse multi-engine draki.json targets and resolve isolated per-engine configs
+    Given a draki.json configuration document:
+      """json
+      {
+        "engine": "iced",
+        "devtools": true,
+        "plugins": ["mdx", "screenshot"],
+        "bundle": {
+          "identifier": "dev.draki.multi",
+          "productName": "Draki Multi",
+          "version": "2.0.0"
+        },
+        "targets": {
+          "iced": {
+            "outDir": "./src/generated/iced",
+            "fileName": "iced_mod.rs"
+          },
+          "gpui": {
+            "outDir": "./src/generated/gpui",
+            "defaultTheme": "light",
+            "plugins": ["mdx", "global-hotkey"]
+          },
+          "web": {
+            "outDir": "./src/generated/web",
+            "devtools": false,
+            "plugins": [],
+            "web": {
+              "mountId": "multi-root",
+              "useHashRouting": true
+            },
+            "bundle": {
+              "targets": ["wasm"]
+            }
+          }
+        }
+      }
+      """
+    When DrakiConfig parses the multi-engine document and resolves all configured engines
+    Then configured_engines lists "iced", "gpui", and "web"
+    And each resolved target isolates its outDir, plugins, devtools, and bundle settings
+    And a targets-only draki.json defaults to its first canonical engine and rejects unconfigured engines
+    And resolve_all_engines rejects colliding output paths across configured engines
+
+  @cli
+  Scenario: Parse multi-engine CLI flags and materialize isolated codegen configs
+    Given an empty temporary project directory
+    When clap parses "--engine" and "--all-engines" flags across build, run, dev, bundle, and eval
+    Then every subcommand captures its engine override and rejects conflicting "--engine" with "--all-engines"
+    And prepare_resolved_codegen_config materializes an isolated single-engine JSON config and removes it on drop
+
   @bundler
   Scenario: Plan desktop and web bundles and reject unsupported targets or formats
     When plan_bundle runs for Web engine without an explicit target

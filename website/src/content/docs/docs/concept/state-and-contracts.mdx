@@ -63,7 +63,7 @@ impl State {
 
 ## Transient View State (`useUiState`)
 
-Inside `app/page.tsx`, declare transient UI state with `useUiState`:
+Inside `app/page.tsx` or any reusable child component, declare transient UI state with `useUiState`:
 
 ```tsx
 const [draft, setDraft] = useUiState("", "draft");
@@ -73,10 +73,88 @@ const [tab, setTab] = useUiState<"write" | "preview">("write", "tab");
 
 Setters expose typed, compile-time action helpers—no runtime closures needed:
 
-- `BoolSetter`: `setOpen(true)`, `setOpen(false)`, `setOpen.toggle`
-- `StringSetter`: `setDraft` (for `onChange`), `setDraft("preset")`, `setDraft.clear`
-- `NumberSetter`: `setVal(42)`, `setVal.inc()`, `setVal.dec()`
-- `ListSetter`: `setItems.push(draft)`, `setItems.removeAt(idx)`, `setItems.clear`
+- `BoolSetter`: `setOpen(true)`, `setOpen(false)`, `setOpen.toggle`, `setOpen.reset`
+- `StringSetter`: `setDraft` (for `onChange`), `setDraft("preset")`, `setDraft.clear`, `setDraft.cycle([...])`
+- `NumberSetter`: `setVal(42)`, `setVal.inc()`, `setVal.dec()`, `setVal.reset`
+- `StringListSetter`: `setItems.push(draft)`, `setItems.removeAt(idx)`, `setItems.clear`, `setItems.reset`
+
+### Pure-TSX Structs & Schema-Backed Struct Lists (`structSchema`)
+
+For self-contained interactive UI state that does not need a hand-written `page.rs`, `useUiState` supports **nested structs** and **struct lists** directly in TSX. Draki synthesizes typed Rust structs automatically in the generated module:
+
+```tsx
+import { For, structSchema, useUiState } from "@draki/core";
+
+const taskSchema = structSchema({
+  id: "string",
+  title: "string",
+  done: "bool",
+  priority: "int",
+  score: "float",
+  tags: "string[]",
+  meta: {
+    author: "string",
+    views: "int",
+  },
+  subtasks: [{ label: "string", done: "bool" }],
+});
+
+// Nested struct state
+const [filter, setFilter] = useUiState(
+  { query: "", meta: { onlyActive: false, minPriority: 1 } },
+  "filter",
+);
+
+// Empty struct list with explicit schema (pins int vs float & nested types)
+const [tasks, setTasks] = useUiState([], { name: "tasks", schema: taskSchema });
+```
+
+Struct and struct-list setters expose type-checked dot-path mutations:
+
+- `StructSetter<T>`: `setFilter.setField("meta.minPriority", 2)`, `setFilter.toggleField("meta.onlyActive")`, `setFilter.set(nextObj)`, `setFilter.reset`
+- `StructListSetter<Item>`: `setTasks.push({ ... })`, `setTasks.updateAt(idx, { title: draft, "meta.views": 1 })`, `setTasks.setFieldAt(idx, "done", true)`, `setTasks.toggleAt(idx, "done")`, `setTasks.removeAt(idx)`, `setTasks.clear`, `setTasks.reset`
+
+## Reusable Components, Context, and Keyed `<For>`
+
+Because Draki expands JSX **lazily top-down**, reusable components share context cleanly and isolate their own `useUiState` instances automatically:
+
+### `createContext` & `useContext`
+
+```tsx
+import { createContext, useContext, Button, Text, type StrInput } from "@draki/core";
+
+const DensityContext = createContext<"compact" | "comfortable">("comfortable");
+
+function ActionRow({ label }: { label: StrInput }) {
+  const density = useContext(DensityContext);
+  const [expanded, setExpanded] = useUiState(false, "expanded");
+
+  return (
+    <Button
+      class={density === "compact" ? "px-2 py-1" : "px-4 py-2"}
+      onClick={setExpanded.toggle}
+    >
+      <Text>{label} ({expanded.select("Open", "Closed")})</Text>
+    </Button>
+  );
+}
+
+// Each <ActionRow /> instance gets its own isolated generated UI state field
+<DensityContext.Provider value="compact">
+  <ActionRow label="General" />
+  <ActionRow label="Security" />
+</DensityContext.Provider>
+```
+
+### Keyed `<For key={...}>` & Per-Item Scoped State
+
+When a component inside a dynamic list declares `useUiState`, provide a stable `key` extractor on `<For>` (or `list.each(render, { key })`). Draki lowers per-item UI state into a Rust `HashMap<String, T>` keyed by each item's key expression so expanded/draft state follows items across insertions, deletions, and reorders:
+
+```tsx
+<For each={tasks} key={(item) => item.id}>
+  {(item) => <ActionRow label={item.title} />}
+</For>
+```
 
 ## Atomic Cross-Layer Commits with `batch()`
 

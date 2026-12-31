@@ -12,6 +12,7 @@ import {
   For,
   StaticEvalError,
   Text,
+  createContractAction,
   createContractModelProxy,
   createStateProxy,
   getCompilerPlugins,
@@ -2299,5 +2300,786 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
         (err: unknown) => err instanceof StaticEvalError && err.prop === "throttleScroll",
       );
     });
+  });
+
+  test("emits auto-measured virtual_list/grid/table Rust across GPUI, Web, and Iced for measureItems and onMeasureItem", async (t: TestContext) => {
+    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+      import("../../iced-core/src/index.ts"),
+      import("../../gpui-core/src/index.ts"),
+      import("../../web-core/src/index.ts"),
+    ]);
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [
+        { name: "rows", rustType: "Vec<RowItem>", tsType: "readonly { name: string }[]" },
+        { name: "cards", rustType: "Vec<String>", tsType: "readonly string[]" },
+        {
+          name: "row_heights",
+          rustType: "std::collections::BTreeMap<usize, f32>",
+          tsType: "Readonly<Record<number, number>>",
+        },
+      ],
+      methods: [
+        {
+          name: "item_measured",
+          kind: "action",
+          params: [{ name: "measurement", rustType: "(usize, f32)", tsType: "unknown" }],
+        },
+        {
+          name: "ping_measured",
+          kind: "action",
+          params: [],
+        },
+      ],
+    };
+
+    interface RowItem {
+      name: string;
+    }
+
+    const onItemMeasured = createContractAction<[measurement: unknown]>("ItemMeasured", {
+      payload: true,
+    });
+    const onPingMeasured = createContractAction<[]>("PingMeasured");
+
+    const doc: IrDocument = runWithEvalContext({}, (ctx) => {
+      const model = createContractModelProxy<{
+        rows: readonly RowItem[];
+        cards: readonly string[];
+        rowHeights: Readonly<Record<number, number>>;
+      }>(contract);
+      const [, setLastSizeFloat] = useUiState(0.5, "lastSizeFloat");
+      const [, setLastSizeInt] = useUiState(0, "lastSizeInt");
+      const [, setLastSizeStr] = useUiState("", "lastSizeStr");
+      const [, setHasMeasured] = useUiState(false, "hasMeasured");
+
+      const hookCacheVirt = useVirtualizer({
+        id: "hook-auto-list",
+        count: 500,
+        estimateSize: 48,
+        measureItems: true,
+      });
+      const hookCbVirt = useVirtualizer({
+        id: "hook-cb-list",
+        count: 500,
+        estimateSize: 44,
+        measureItems: true,
+        onMeasureItem: onItemMeasured,
+        measuredSizes: model.rowHeights,
+      });
+
+      const root = validateAndLowerNode(
+        <Column style={{ width: "100%", height: "100%" }}>
+          {/* 0: measureItems without onMeasureItem (fixed height, via hook) */}
+          <VirtualList
+            virtualizer={hookCacheVirt}
+            items={model.rows}
+            height={400}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          {/* 1: measureItems without onMeasureItem (responsive + throttled) */}
+          <VirtualList
+            id="cache-resp-list"
+            items={model.rows}
+            estimateSize={52}
+            height="100%"
+            measureItems={true}
+            throttleScroll={true}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          {/* 2: measureItems + onMeasureItem contract action (responsive, via hook) */}
+          <VirtualList
+            virtualizer={hookCbVirt}
+            items={model.rows}
+            height="100%"
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          {/* 3: onMeasureItem without explicit measureItems (fixed height, local float setter) */}
+          <VirtualList
+            id="setter-float-list"
+            items={model.rows}
+            estimateSize={40}
+            height={320}
+            onMeasureItem={setLastSizeFloat}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          {/* 4: onMeasureItem local int setter + throttleScroll */}
+          <VirtualList
+            id="setter-int-list"
+            items={model.rows}
+            estimateSize={40}
+            height={320}
+            throttleScroll={true}
+            onMeasureItem={setLastSizeInt}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          {/* 5: onMeasureItem local string setter projection */}
+          <VirtualList
+            id="setter-str-list"
+            items={model.rows}
+            estimateSize={40}
+            height={320}
+            onMeasureItem={setLastSizeStr}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          {/* 6: onMeasureItem local bool setter projection */}
+          <VirtualList
+            id="setter-bool-list"
+            items={model.rows}
+            estimateSize={40}
+            height={320}
+            onMeasureItem={setHasMeasured}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          {/* 7: VirtualGrid cache-backed (measureItems only) */}
+          <VirtualGrid
+            id="auto-cache-grid"
+            items={model.cards}
+            lanes={3}
+            estimateSize={110}
+            height={360}
+            measureItems={true}
+          >
+            {(card) => <Text>{card}</Text>}
+          </VirtualGrid>
+          {/* 8: VirtualGrid callback-backed (measureItems + onMeasureItem) */}
+          <VirtualGrid
+            id="auto-cb-grid"
+            items={model.cards}
+            lanes={2}
+            estimateSize={90}
+            height="100%"
+            measureItems={true}
+            onMeasureItem={onItemMeasured}
+          >
+            {(card) => <Text>{card}</Text>}
+          </VirtualGrid>
+          {/* 9: VirtualTable sticky header cache-backed */}
+          <VirtualTable
+            id="auto-cache-table"
+            items={model.rows}
+            estimateRowHeight={42}
+            headerHeight={40}
+            height={420}
+            measureItems={true}
+            columns={[{ id: "name", header: "Name", cell: (r) => r.name }]}
+          />
+          {/* 10: VirtualTable non-sticky header callback-backed + unit action */}
+          <VirtualTable
+            id="auto-cb-table"
+            items={model.rows}
+            estimateRowHeight={38}
+            headerHeight={36}
+            stickyHeader={false}
+            height="100%"
+            measureItems={true}
+            onMeasureItem={onPingMeasured}
+            columns={[{ id: "name", header: "Name", cell: (r) => r.name }]}
+          />
+          {/* 11: Explicit measureItems={false} without onMeasureItem stays non-auto */}
+          <VirtualList
+            id="opt-out-list"
+            items={model.rows}
+            estimateSize={40}
+            height={300}
+            measureItems={false}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          {/* 12: Explicit measureItems={false} overrides hook-inherited onMeasureItem */}
+          <VirtualList
+            virtualizer={hookCbVirt}
+            id="opt-out-hook-list"
+            items={model.rows}
+            height={300}
+            measureItems={false}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          {/* 13: Explicit measureItems={false} overrides direct onMeasureItem on responsive list */}
+          <VirtualList
+            id="opt-out-direct-resp"
+            items={model.rows}
+            estimateSize={40}
+            height="100%"
+            measureItems={false}
+            onMeasureItem={onItemMeasured}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+        </Column>,
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/virtual-auto-measure/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/virtual-auto-measure/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_home",
+          params: [],
+          layoutIndices: [],
+          contract,
+          ir: doc,
+        },
+      ],
+    };
+
+    const assertRustfmtValid = (code: string, label: string) => {
+      const res = spawnSync("rustfmt", ["--edition", "2024", "--emit", "stdout"], {
+        input: code,
+        encoding: "utf8",
+      });
+      if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(`rustfmt not installed; skipped syntax validation for ${label}`);
+        return;
+      }
+      assert.equal(res.status, 0, `${label} failed rustfmt:\n${res.stderr ?? ""}\n--- CODE ---\n${code}`);
+    };
+
+    const sliceVirtualCall = (rust: string, id: string): string => {
+      const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const callRe = new RegExp(
+        `draki_plugin_virtual::(?:gpui|web|iced)::virtual_[a-z_]+\\((?:Some\\()?"${escapedId}"`,
+      );
+      const match = callRe.exec(rust);
+      assert.ok(match, `Missing virtual_* call for widget id "${id}"`);
+      const openParenIdx = rust.indexOf("(", match.index);
+      let depth = 0;
+      let inStr = false;
+      let escape = false;
+      for (let i = openParenIdx; i < rust.length; i++) {
+        const ch = rust[i]!;
+        if (inStr) {
+          if (escape) {
+            escape = false;
+          } else if (ch === "\\") {
+            escape = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === "(") {
+          depth++;
+        } else if (ch === ")") {
+          depth--;
+          if (depth === 0) {
+            return rust.slice(match.index, i + 1);
+          }
+        }
+      }
+      assert.fail(`Unbalanced parentheses in virtual_* call for widget id "${id}"`);
+    };
+
+    // --- GPUI ---
+    const gpuiFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      gpui({ outDir: "out", format: false }).emitAppRouter(tree, {
+        projectDir: "/virtual-auto-measure",
+      }),
+    );
+    const gpuiRust = String(gpuiFiles[0]!.content);
+    assertRustfmtValid(gpuiRust, "GPUI auto-measured virtual page");
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "hook-auto-list").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list_auto_measured("hook-auto-list", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "cache-resp-list").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list_auto_measured("cache-resp-list", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "hook-cb-list").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list_auto_measured("hook-cb-list", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "setter-float-list").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list_auto_measured("setter-float-list", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "setter-int-list").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list_auto_measured("setter-int-list", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "setter-str-list").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list_auto_measured("setter-str-list", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "setter-bool-list").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list_auto_measured("setter-bool-list", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "auto-cache-grid").startsWith(
+        'draki_plugin_virtual::gpui::virtual_grid_auto_measured("auto-cache-grid", &__draki_vscroll, &(state.data.cards)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "auto-cb-grid").startsWith(
+        'draki_plugin_virtual::gpui::virtual_grid_auto_measured("auto-cb-grid", &__draki_vscroll, &(state.data.cards)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "auto-cache-table").startsWith(
+        'draki_plugin_virtual::gpui::virtual_table_auto_measured("auto-cache-table", &__draki_vscroll, Some(',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "auto-cb-table").startsWith(
+        'draki_plugin_virtual::gpui::virtual_table_auto_measured("auto-cb-table", &__draki_vscroll, None,',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "opt-out-list").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list("opt-out-list", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "opt-out-hook-list").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list("opt-out-hook-list", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+    assert.ok(
+      sliceVirtualCall(gpuiRust, "opt-out-direct-resp").startsWith(
+        'draki_plugin_virtual::gpui::virtual_list("opt-out-direct-resp", &__draki_vscroll, &(state.data.rows)[..],',
+      ),
+    );
+
+    // --- WEB ---
+    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
+      generateWebAppRs(tree, "/virtual-auto-measure/out"),
+    );
+    assertRustfmtValid(webRust, "Web auto-measured virtual page");
+    // Exactly 4 cache-backed widgets declare thread-local VirtualItemSizeCache
+    assert.equal(
+      webRust.match(
+        /std::thread_local! \{ static __DRAKI_VMEASURE_CACHE: std::rc::Rc<std::cell::RefCell<draki_plugin_virtual::VirtualItemSizeCache>>/g,
+      )?.length,
+      4,
+    );
+
+    const webHookAuto = sliceVirtualCall(webRust, "hook-auto-list");
+    assert.ok(
+      webHookAuto.startsWith(
+        'draki_plugin_virtual::web::virtual_list_with_cache("hook-auto-list", &state.data.rows,',
+      ),
+      webHookAuto,
+    );
+    assert.ok(webHookAuto.includes("__draki_vcache,"), webHookAuto);
+    assert.ok(webHookAuto.includes("|_: f32| AppMessage::Noop"), webHookAuto);
+    assert.ok(webHookAuto.includes("|| AppMessage::Noop,"), webHookAuto);
+    assert.ok(!webHookAuto.includes("should_update_virtual_window"), webHookAuto);
+
+    const webCacheResp = sliceVirtualCall(webRust, "cache-resp-list");
+    assert.ok(
+      webCacheResp.startsWith(
+        'draki_plugin_virtual::web::virtual_list_with_cache("cache-resp-list", __draki_vitems, __draki_vcfg, __draki_vcache,',
+      ),
+      webCacheResp,
+    );
+    assert.ok(
+      webCacheResp.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"),
+      webCacheResp,
+    );
+    assert.ok(webCacheResp.includes("SetVirtualCacheHRespHListViewportSize"), webCacheResp);
+    assert.ok(webCacheResp.includes("|| AppMessage::Noop,"), webCacheResp);
+
+    const webHookCb = sliceVirtualCall(webRust, "hook-cb-list");
+    assert.ok(
+      webHookCb.startsWith(
+        'draki_plugin_virtual::web::virtual_list_auto_measured("hook-cb-list", &state.data.rows,',
+      ),
+      webHookCb,
+    );
+    assert.ok(
+      webHookCb.includes("move |__idx: usize, __size: f32| __draki_on_measure((__idx, __size))"),
+      webHookCb,
+    );
+    assert.ok(webHookCb.includes("ItemMeasured(__measurement)"), webHookCb);
+    assert.ok(webHookCb.includes("SetVirtualHookHCbHListViewportSize"), webHookCb);
+    assert.ok(!webHookCb.includes("__draki_vcache"), webHookCb);
+
+    const webSetterFloat = sliceVirtualCall(webRust, "setter-float-list");
+    assert.ok(
+      webSetterFloat.startsWith(
+        'draki_plugin_virtual::web::virtual_list_auto_measured("setter-float-list", &state.data.rows,',
+      ),
+      webSetterFloat,
+    );
+    assert.ok(webSetterFloat.includes("SetLastSizeFloat(__measurement.1)"), webSetterFloat);
+    assert.ok(webSetterFloat.includes("|_: f32| AppMessage::Noop"), webSetterFloat);
+    assert.ok(!webSetterFloat.includes("should_update_virtual_window"), webSetterFloat);
+
+    const webSetterInt = sliceVirtualCall(webRust, "setter-int-list");
+    assert.ok(
+      webSetterInt.startsWith(
+        'draki_plugin_virtual::web::virtual_list_auto_measured("setter-int-list", __draki_vitems, __draki_vcfg,',
+      ),
+      webSetterInt,
+    );
+    assert.ok(
+      webSetterInt.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"),
+      webSetterInt,
+    );
+    assert.ok(webSetterInt.includes("SetLastSizeInt(f32::round(__measurement.1) as i32)"), webSetterInt);
+    assert.ok(webSetterInt.includes("|_: f32| AppMessage::Noop"), webSetterInt);
+
+    const webSetterStr = sliceVirtualCall(webRust, "setter-str-list");
+    assert.ok(
+      webSetterStr.startsWith(
+        'draki_plugin_virtual::web::virtual_list_auto_measured("setter-str-list", &state.data.rows,',
+      ),
+      webSetterStr,
+    );
+    assert.ok(
+      webSetterStr.includes('SetLastSizeStr(format!("{}:{}", __measurement.0, __measurement.1))'),
+      webSetterStr,
+    );
+
+    const webSetterBool = sliceVirtualCall(webRust, "setter-bool-list");
+    assert.ok(
+      webSetterBool.startsWith(
+        'draki_plugin_virtual::web::virtual_list_auto_measured("setter-bool-list", &state.data.rows,',
+      ),
+      webSetterBool,
+    );
+    assert.ok(webSetterBool.includes("SetHasMeasured(true)"), webSetterBool);
+
+    const webAutoCacheGrid = sliceVirtualCall(webRust, "auto-cache-grid");
+    assert.ok(
+      webAutoCacheGrid.startsWith(
+        'draki_plugin_virtual::web::virtual_grid_with_cache("auto-cache-grid", &state.data.cards,',
+      ),
+      webAutoCacheGrid,
+    );
+    assert.ok(webAutoCacheGrid.includes("__draki_vcache,"), webAutoCacheGrid);
+    assert.ok(webAutoCacheGrid.includes("|| AppMessage::Noop,"), webAutoCacheGrid);
+
+    const webAutoCbGrid = sliceVirtualCall(webRust, "auto-cb-grid");
+    assert.ok(
+      webAutoCbGrid.startsWith(
+        'draki_plugin_virtual::web::virtual_grid_auto_measured("auto-cb-grid", &state.data.cards,',
+      ),
+      webAutoCbGrid,
+    );
+    assert.ok(webAutoCbGrid.includes("ItemMeasured(__measurement)"), webAutoCbGrid);
+    assert.ok(webAutoCbGrid.includes("SetVirtualAutoHCbHGridViewportSize"), webAutoCbGrid);
+
+    const webAutoCacheTable = sliceVirtualCall(webRust, "auto-cache-table");
+    assert.ok(
+      webAutoCacheTable.startsWith(
+        'draki_plugin_virtual::web::virtual_table_with_cache("auto-cache-table", Some(',
+      ),
+      webAutoCacheTable,
+    );
+    assert.ok(webAutoCacheTable.includes("__draki_vcache,"), webAutoCacheTable);
+    assert.ok(webAutoCacheTable.includes("|| AppMessage::Noop,"), webAutoCacheTable);
+
+    const webAutoCbTable = sliceVirtualCall(webRust, "auto-cb-table");
+    assert.ok(
+      webAutoCbTable.startsWith(
+        'draki_plugin_virtual::web::virtual_table_auto_measured("auto-cb-table", None,',
+      ),
+      webAutoCbTable,
+    );
+    assert.ok(webAutoCbTable.includes("PingMeasured"), webAutoCbTable);
+    assert.ok(!webAutoCbTable.includes("ItemMeasured"), webAutoCbTable);
+
+    const webOptOut = sliceVirtualCall(webRust, "opt-out-list");
+    assert.ok(
+      webOptOut.startsWith('draki_plugin_virtual::web::virtual_list("opt-out-list", &state.data.rows,'),
+      webOptOut,
+    );
+    assert.ok(!webOptOut.includes("__draki_vcache"), webOptOut);
+
+    const webOptOutHook = sliceVirtualCall(webRust, "opt-out-hook-list");
+    assert.ok(
+      webOptOutHook.startsWith(
+        'draki_plugin_virtual::web::virtual_list("opt-out-hook-list", &state.data.rows,',
+      ),
+      webOptOutHook,
+    );
+    assert.ok(!webOptOutHook.includes("ItemMeasured"), webOptOutHook);
+    assert.ok(!webOptOutHook.includes("__draki_vcache"), webOptOutHook);
+
+    const webOptOutDirectResp = sliceVirtualCall(webRust, "opt-out-direct-resp");
+    assert.ok(
+      webOptOutDirectResp.startsWith(
+        'draki_plugin_virtual::web::virtual_list_measured("opt-out-direct-resp", &state.data.rows,',
+      ),
+      webOptOutDirectResp,
+    );
+    assert.ok(!webOptOutDirectResp.includes("ItemMeasured"), webOptOutDirectResp);
+    assert.ok(!webOptOutDirectResp.includes("__draki_vcache"), webOptOutDirectResp);
+
+    // --- ICED ---
+    const icedFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      iced({ outDir: "out", format: false }).emitAppRouter(tree, {
+        projectDir: "/virtual-auto-measure",
+      }),
+    );
+    const icedRust = String(icedFiles[0]!.content);
+    assertRustfmtValid(icedRust, "Iced auto-measured virtual page");
+    // Exactly 4 cache-backed widgets declare thread-local VirtualItemSizeCache
+    assert.equal(
+      icedRust.match(
+        /std::thread_local! \{ static __DRAKI_VMEASURE_CACHE: std::rc::Rc<std::cell::RefCell<draki_plugin_virtual::VirtualItemSizeCache>>/g,
+      )?.length,
+      4,
+    );
+
+    const icedHookAuto = sliceVirtualCall(icedRust, "hook-auto-list");
+    assert.ok(
+      icedHookAuto.startsWith(
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("hook-auto-list"), __draki_vitems, __draki_vcfg,',
+      ),
+      icedHookAuto,
+    );
+    assert.ok(
+      icedHookAuto.includes(
+        "move |__m: draki_plugin_virtual::VirtualItemMeasurement| { if let Ok(mut __draki_c) = __draki_vcache.try_borrow_mut() { __draki_c.record(__m.index, __m.size); } RouteEvent::Noop }",
+      ),
+      icedHookAuto,
+    );
+    assert.ok(!icedHookAuto.includes("should_update_virtual_window"), icedHookAuto);
+
+    const icedCacheResp = sliceVirtualCall(icedRust, "cache-resp-list");
+    assert.ok(
+      icedCacheResp.startsWith(
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("cache-resp-list"), __draki_vitems, __draki_vcfg,',
+      ),
+      icedCacheResp,
+    );
+    assert.ok(
+      icedCacheResp.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"),
+      icedCacheResp,
+    );
+    assert.ok(
+      icedCacheResp.includes("RouteEvent::Batch(vec![__draki_on_scroll(__m.offset), __draki_on_vp(__m.viewport)])"),
+      icedCacheResp,
+    );
+    assert.ok(icedCacheResp.includes("__draki_c.record(__m.index, __m.size); } RouteEvent::Noop"), icedCacheResp);
+
+    const icedHookCb = sliceVirtualCall(icedRust, "hook-cb-list");
+    assert.ok(
+      icedHookCb.startsWith(
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("hook-cb-list"), __draki_vitems, __draki_vcfg,',
+      ),
+      icedHookCb,
+    );
+    assert.ok(
+      icedHookCb.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"),
+      icedHookCb,
+    );
+    assert.ok(icedHookCb.includes("ItemMeasured(__measurement)"), icedHookCb);
+    assert.ok(!icedHookCb.includes("__draki_vcache"), icedHookCb);
+
+    const icedSetterFloat = sliceVirtualCall(icedRust, "setter-float-list");
+    assert.ok(
+      icedSetterFloat.startsWith(
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-float-list"), &state.data.rows,',
+      ),
+      icedSetterFloat,
+    );
+    assert.ok(icedSetterFloat.includes("SetLastSizeFloat(__measurement.size)"), icedSetterFloat);
+    assert.ok(!icedSetterFloat.includes("should_update_virtual_window"), icedSetterFloat);
+
+    const icedSetterInt = sliceVirtualCall(icedRust, "setter-int-list");
+    assert.ok(
+      icedSetterInt.startsWith(
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-int-list"), __draki_vitems, __draki_vcfg,',
+      ),
+      icedSetterInt,
+    );
+    assert.ok(
+      icedSetterInt.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"),
+      icedSetterInt,
+    );
+    assert.ok(
+      icedSetterInt.includes("SetLastSizeInt(f32::round(__measurement.size) as i32)"),
+      icedSetterInt,
+    );
+
+    const icedSetterStr = sliceVirtualCall(icedRust, "setter-str-list");
+    assert.ok(
+      icedSetterStr.startsWith(
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-str-list"), &state.data.rows,',
+      ),
+      icedSetterStr,
+    );
+    assert.ok(
+      icedSetterStr.includes('SetLastSizeStr(format!("{}:{}", __measurement.index, __measurement.size))'),
+      icedSetterStr,
+    );
+
+    const icedSetterBool = sliceVirtualCall(icedRust, "setter-bool-list");
+    assert.ok(
+      icedSetterBool.startsWith(
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-bool-list"), &state.data.rows,',
+      ),
+      icedSetterBool,
+    );
+    assert.ok(icedSetterBool.includes("SetHasMeasured(true)"), icedSetterBool);
+
+    const icedAutoCacheGrid = sliceVirtualCall(icedRust, "auto-cache-grid");
+    assert.ok(
+      icedAutoCacheGrid.startsWith(
+        'draki_plugin_virtual::iced::virtual_grid_auto_measured(Some("auto-cache-grid"), __draki_vitems, __draki_vcfg,',
+      ),
+      icedAutoCacheGrid,
+    );
+    assert.ok(icedAutoCacheGrid.includes("__draki_c.record(__m.index, __m.size); } RouteEvent::Noop"), icedAutoCacheGrid);
+
+    const icedAutoCbGrid = sliceVirtualCall(icedRust, "auto-cb-grid");
+    assert.ok(
+      icedAutoCbGrid.startsWith(
+        'draki_plugin_virtual::iced::virtual_grid_auto_measured(Some("auto-cb-grid"), __draki_vitems, __draki_vcfg,',
+      ),
+      icedAutoCbGrid,
+    );
+    assert.ok(icedAutoCbGrid.includes("ItemMeasured(__measurement)"), icedAutoCbGrid);
+
+    const icedAutoCacheTable = sliceVirtualCall(icedRust, "auto-cache-table");
+    assert.ok(
+      icedAutoCacheTable.startsWith(
+        'draki_plugin_virtual::iced::virtual_table_auto_measured(Some("auto-cache-table"), Some(iced::Element::from(',
+      ),
+      icedAutoCacheTable,
+    );
+    assert.ok(icedAutoCacheTable.includes("__draki_c.record(__m.index, __m.size); } RouteEvent::Noop"), icedAutoCacheTable);
+
+    const icedAutoCbTable = sliceVirtualCall(icedRust, "auto-cb-table");
+    assert.ok(
+      icedAutoCbTable.startsWith(
+        'draki_plugin_virtual::iced::virtual_table_auto_measured(Some("auto-cb-table"), None,',
+      ),
+      icedAutoCbTable,
+    );
+    assert.ok(icedAutoCbTable.includes("PingMeasured"), icedAutoCbTable);
+    assert.ok(!icedAutoCbTable.includes("ItemMeasured"), icedAutoCbTable);
+
+    const icedOptOut = sliceVirtualCall(icedRust, "opt-out-list");
+    assert.ok(
+      icedOptOut.startsWith(
+        'draki_plugin_virtual::iced::virtual_list(Some("opt-out-list"), &state.data.rows,',
+      ),
+      icedOptOut,
+    );
+
+    const icedOptOutHook = sliceVirtualCall(icedRust, "opt-out-hook-list");
+    assert.ok(
+      icedOptOutHook.startsWith(
+        'draki_plugin_virtual::iced::virtual_list(Some("opt-out-hook-list"), &state.data.rows,',
+      ),
+      icedOptOutHook,
+    );
+    assert.ok(!icedOptOutHook.includes("ItemMeasured"), icedOptOutHook);
+    assert.ok(!icedOptOutHook.includes("__draki_vcache"), icedOptOutHook);
+
+    const icedOptOutDirectResp = sliceVirtualCall(icedRust, "opt-out-direct-resp");
+    assert.ok(
+      icedOptOutDirectResp.startsWith(
+        'draki_plugin_virtual::iced::virtual_list_measured(Some("opt-out-direct-resp"), __draki_vitems, __draki_vcfg,',
+      ),
+      icedOptOutDirectResp,
+    );
+    assert.ok(!icedOptOutDirectResp.includes("ItemMeasured"), icedOptOutDirectResp);
+    assert.ok(!icedOptOutDirectResp.includes("__draki_vcache"), icedOptOutDirectResp);
+
+    // Non-routed Iced layout with measureItems: true uses AppMessage::Noop / AppMessage::Batch
+    const layoutDoc: IrDocument = runWithEvalContext({}, (ctx) => {
+      const [navItems] = useUiState(["Home", "Docs"], "navItems");
+      const root = validateAndLowerNode(
+        <Column style={{ width: "100%", height: "100%" }}>
+          <VirtualList id="layout-auto" items={navItems} estimateSize={36} height="100%" measureItems={true}>
+            {(label) => <Text>{label}</Text>}
+          </VirtualList>
+          {
+            {
+              [Symbol.for("draki.hnode")]: true,
+              tag: "Slot",
+              spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+              rawProps: { name: "children" },
+              rawChildren: [],
+            } as unknown as JSX.Element
+          }
+        </Column>,
+        { allowSlot: true },
+      );
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/layout.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+    const layoutTree: AppIrTree = {
+      ...tree,
+      layouts: [
+        {
+          segments: [],
+          tsxPath: "/virtual-auto-measure/app/layout.tsx",
+          moduleName: "layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          viewFnName: "view_layout_root",
+          params: [],
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: layoutDoc,
+        },
+      ],
+      pages: [{ ...tree.pages[0]!, layoutIndices: [0] }],
+    };
+    const icedLayoutRust = String(
+      (
+        await withCompilerPlugins([virtualCompilerPlugin], () =>
+          iced({ outDir: "out", format: false }).emitAppRouter(layoutTree, {
+            projectDir: "/virtual-auto-measure",
+          }),
+        )
+      )[0]!.content,
+    );
+    assertRustfmtValid(icedLayoutRust, "Iced auto-measured virtual layout");
+    const layoutViewSection = icedLayoutRust.slice(icedLayoutRust.indexOf("fn view_layout_root"));
+    assert.ok(
+      layoutViewSection.includes('virtual_list_auto_measured(Some("layout-auto"),'),
+      layoutViewSection,
+    );
+    assert.ok(
+      layoutViewSection.includes("__draki_c.record(__m.index, __m.size); } AppMessage::Noop"),
+      layoutViewSection,
+    );
+    assert.ok(
+      layoutViewSection.includes(
+        "AppMessage::Batch(vec![__draki_on_scroll(__m.offset), __draki_on_vp(__m.viewport)])",
+      ),
+      layoutViewSection,
+    );
   });
 });

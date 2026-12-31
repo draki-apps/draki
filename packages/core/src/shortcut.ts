@@ -307,6 +307,18 @@ function assertNoLoopScopedIrExpr(
       assertNoLoopScopedIrExpr(expr.body, keysLabel, contextLabel, nextBound);
       return;
     }
+    case "literal_struct":
+      for (const fieldExpr of Object.values(expr.fields)) {
+        assertNoLoopScopedIrExpr(fieldExpr, keysLabel, contextLabel, boundVars);
+      }
+      return;
+    case "literal_struct_list":
+      for (const itemFields of expr.items) {
+        for (const fieldExpr of Object.values(itemFields)) {
+          assertNoLoopScopedIrExpr(fieldExpr, keysLabel, contextLabel, boundVars);
+        }
+      }
+      return;
     default:
       return;
   }
@@ -369,6 +381,9 @@ function validateShortcutAction(action: ShortcutActionIrValue, keysLabel: string
       if (op.op === "set_struct_field") {
         assertNoLoopScopedIrExpr(op.value, keysLabel, "action", EMPTY_BOUND_VARS);
       }
+      if (op.op === "set_struct") {
+        assertNoLoopScopedIrExpr(op.value, keysLabel, "action", EMPTY_BOUND_VARS);
+      }
       if (op.op === "push_struct") {
         for (const valExpr of Object.values(op.fields)) {
           assertNoLoopScopedIrExpr(valExpr, keysLabel, "action", EMPTY_BOUND_VARS);
@@ -378,6 +393,11 @@ function validateShortcutAction(action: ShortcutActionIrValue, keysLabel: string
         assertNoLoopScopedIrExpr(op.index, keysLabel, "action", EMPTY_BOUND_VARS);
         for (const valExpr of Object.values(op.fields)) {
           assertNoLoopScopedIrExpr(valExpr, keysLabel, "action", EMPTY_BOUND_VARS);
+        }
+        if (op.nested_fields) {
+          for (const nested of op.nested_fields) {
+            assertNoLoopScopedIrExpr(nested.value, keysLabel, "action", EMPTY_BOUND_VARS);
+          }
         }
       }
       if (op.op === "toggle_struct_at") {
@@ -466,15 +486,34 @@ export function lowerShortcutWhen(
       const decl = collector.decls.find((d) => d.id === binding.path[0]);
       if (decl) {
         if (decl.kind === "struct") {
-          if (binding.path.length !== 2) {
+          if (binding.path.length < 2) {
             throw new StaticEvalError(
               `useShortcut("${keysLabel}", ..., { when }) requires a boolean field on struct state "${decl.id}".`,
             );
           }
-          const fieldDecl = decl.fields.find((f) => f.rust_name === binding.path[1]);
-          if (fieldDecl && fieldDecl.kind !== "bool") {
+          let curFields = decl.fields;
+          let resolvedField = undefined;
+          for (let i = 1; i < binding.path.length; i++) {
+            const seg = binding.path[i]!;
+            const found = curFields.find((f) => f.rust_name === seg);
+            if (!found) {
+              resolvedField = undefined;
+              break;
+            }
+            if (i < binding.path.length - 1) {
+              if (found.kind !== "struct" || !found.struct_fields) {
+                throw new StaticEvalError(
+                  `useShortcut("${keysLabel}", ..., { when }) cannot access nested path "${binding.path.join(".")}" through non-struct field "${found.name}".`,
+                );
+              }
+              curFields = found.struct_fields;
+            } else {
+              resolvedField = found;
+            }
+          }
+          if (resolvedField && resolvedField.kind !== "bool") {
             throw new StaticEvalError(
-              `useShortcut("${keysLabel}", ..., { when }) requires a boolean field, but "${decl.id}.${fieldDecl.name}" has non-boolean kind "${fieldDecl.kind}".`,
+              `useShortcut("${keysLabel}", ..., { when }) requires a boolean field, but "${binding.path.join(".")}" has non-boolean kind "${resolvedField.kind}".`,
             );
           }
         } else {

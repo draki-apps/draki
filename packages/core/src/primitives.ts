@@ -20,6 +20,10 @@ export interface BaseStyleSugarProps {
   className?: string;
   /** Standard React-like inline CSS properties lowered by `@draki/core`'s built-in Attribute Transform. */
   style?: DrakiStyleObject;
+  /** Hover-state inline styles; static entries lower to `states.hovered`, symbolic entries to `dynamic_states.hovered`. */
+  hoverStyle?: DrakiStyleObject;
+  /** Dark-mode inline styles; static entries lower to `dark.props`, symbolic entries to `dynamic_dark_styles`. */
+  darkStyle?: DrakiStyleObject;
   role?: StrInput;
   children?: DrakiChild;
   [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;

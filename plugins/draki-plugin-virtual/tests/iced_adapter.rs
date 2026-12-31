@@ -555,3 +555,263 @@ fn iced_measured_adapters_dispatch_viewport_bounds_and_support_variable_heights(
     assert_eq!(track.children()[1].bounds().height, 320.0);
     assert_eq!(track.children()[2].bounds().height, 3_760.0);
 }
+
+#[test]
+fn iced_auto_measured_adapters_measure_variable_items_and_suppress_duplicate_redraws() {
+    use std::collections::BTreeMap;
+
+    use draki_plugin_virtual::iced::{
+        VirtualItemMeasurement, apply_item_measurement, virtual_grid_auto_measured,
+        virtual_list_auto_measured, virtual_table_auto_measured,
+    };
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum AutoMsg {
+        Scroll(VirtualScrollMetrics),
+        ItemMeasured(VirtualItemMeasurement),
+    }
+
+    let renderer = headless_renderer();
+    let heights = [45.0_f32, 95.0, 120.0, 60.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0];
+    let viewport = Rectangle::with_size(Size::new(300.0, 240.0));
+    let limits = Limits::new(Size::ZERO, viewport.size());
+    let mut cb = clipboard::Null;
+
+    // 1. Initial render with uniform estimate 40px -> items 0..=5 rendered.
+    let mut measured_map: BTreeMap<usize, f32> = BTreeMap::new();
+    let mut el: Element<'_, AutoMsg> = virtual_list_auto_measured(
+        Some("auto-iced-list"),
+        &heights,
+        VirtualWindowConfig::new(heights.len(), 40.0)
+            .with_viewport_size(240.0)
+            .with_overscan(0)
+            .with_measured_sizes(measured_map.clone()),
+        AutoMsg::Scroll,
+        AutoMsg::ItemMeasured,
+        |&h, _idx| {
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(h))
+                .into()
+        },
+    );
+
+    let mut tree = Tree::new(&el);
+    let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+    let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ));
+    let mut msgs = Vec::new();
+    let mut shell = Shell::new(&mut msgs);
+    el.as_widget_mut().update(
+        &mut tree,
+        &redraw,
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut cb,
+        &mut shell,
+        &viewport,
+    );
+
+    let extract_measured = |events: &[AutoMsg]| -> Vec<VirtualItemMeasurement> {
+        events
+            .iter()
+            .filter_map(|m| match m {
+                AutoMsg::ItemMeasured(v) => Some(*v),
+                AutoMsg::Scroll(_) => None,
+            })
+            .collect()
+    };
+
+    // Every visible item reported its true laid-out height!
+    let initial_measured = extract_measured(&msgs);
+    assert_eq!(
+        initial_measured,
+        vec![
+            VirtualItemMeasurement { index: 0, size: 45.0 },
+            VirtualItemMeasurement { index: 1, size: 95.0 },
+            VirtualItemMeasurement { index: 2, size: 120.0 },
+            VirtualItemMeasurement { index: 3, size: 60.0 },
+            VirtualItemMeasurement { index: 4, size: 40.0 },
+            VirtualItemMeasurement { index: 5, size: 40.0 },
+        ]
+    );
+
+    // Second RedrawRequested without size change publishes ZERO duplicate item measurements!
+    let mut second_msgs = Vec::new();
+    let mut shell2 = Shell::new(&mut second_msgs);
+    el.as_widget_mut().update(
+        &mut tree,
+        &redraw,
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut cb,
+        &mut shell2,
+        &viewport,
+    );
+    assert!(extract_measured(&second_msgs).is_empty());
+
+    // Apply measurements to map and re-render -> track height matches exact sum (560px) and
+    // redrawing with known sizes emits ZERO redundant item measurements!
+    for m in initial_measured {
+        assert!(apply_item_measurement(&mut measured_map, m.index, m.size));
+    }
+    let mut el2: Element<'_, AutoMsg> = virtual_list_auto_measured(
+        Some("auto-iced-list"),
+        &heights,
+        VirtualWindowConfig::new(heights.len(), 40.0)
+            .with_viewport_size(240.0)
+            .with_overscan(0)
+            .with_measured_sizes(measured_map.clone()),
+        AutoMsg::Scroll,
+        AutoMsg::ItemMeasured,
+        |&h, _idx| {
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(h))
+                .into()
+        },
+    );
+    let mut tree2 = Tree::new(&el2);
+    let node2 = el2.as_widget_mut().layout(&mut tree2, &renderer, &limits);
+    // Exact total height = 45 + 95 + 120 + 60 + 6*40 = 560px!
+    assert_eq!(node2.children()[0].bounds().height, 560.0);
+
+    let mut settled_msgs = Vec::new();
+    let mut shell3 = Shell::new(&mut settled_msgs);
+    el2.as_widget_mut().update(
+        &mut tree2,
+        &redraw,
+        Layout::new(&node2),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut cb,
+        &mut shell3,
+        &viewport,
+    );
+    assert!(extract_measured(&settled_msgs).is_empty());
+
+    // 2. Horizontal auto-measured list measures item widths.
+    let widths = [80.0_f32, 130.0, 90.0];
+    let mut h_el: Element<'_, AutoMsg> = virtual_list_auto_measured(
+        Some("auto-h-list"),
+        &widths,
+        VirtualWindowConfig::new(widths.len(), 100.0)
+            .with_viewport_size(300.0)
+            .with_horizontal(true),
+        AutoMsg::Scroll,
+        AutoMsg::ItemMeasured,
+        |&w, _idx| {
+            Space::new()
+                .width(Length::Fixed(w))
+                .height(Length::Fixed(40.0))
+                .into()
+        },
+    );
+    let mut h_tree = Tree::new(&h_el);
+    let h_node = h_el.as_widget_mut().layout(&mut h_tree, &renderer, &limits);
+    let mut h_msgs = Vec::new();
+    let mut h_shell = Shell::new(&mut h_msgs);
+    h_el.as_widget_mut().update(
+        &mut h_tree,
+        &redraw,
+        Layout::new(&h_node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut cb,
+        &mut h_shell,
+        &viewport,
+    );
+    assert_eq!(
+        extract_measured(&h_msgs),
+        vec![
+            VirtualItemMeasurement { index: 0, size: 80.0 },
+            VirtualItemMeasurement { index: 1, size: 130.0 },
+            VirtualItemMeasurement { index: 2, size: 90.0 },
+        ]
+    );
+
+    // 3. `virtual_grid_auto_measured` and `virtual_table_auto_measured` measure laid-out items cleanly.
+    let grid_heights = [55.0_f32, 75.0, 65.0, 85.0];
+    let mut g_el: Element<'_, AutoMsg> = virtual_grid_auto_measured(
+        Some("auto-iced-grid"),
+        &grid_heights,
+        VirtualWindowConfig::new(grid_heights.len(), 50.0)
+            .with_lanes(2)
+            .with_viewport_size(240.0),
+        AutoMsg::Scroll,
+        AutoMsg::ItemMeasured,
+        |&h, _idx| {
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(h))
+                .into()
+        },
+    );
+    let mut g_tree = Tree::new(&g_el);
+    let g_node = g_el.as_widget_mut().layout(&mut g_tree, &renderer, &limits);
+    let mut g_msgs = Vec::new();
+    let mut g_shell = Shell::new(&mut g_msgs);
+    g_el.as_widget_mut().update(
+        &mut g_tree,
+        &redraw,
+        Layout::new(&g_node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut cb,
+        &mut g_shell,
+        &viewport,
+    );
+    let mut g_measured = extract_measured(&g_msgs);
+    g_measured.sort_by_key(|m| m.index);
+    assert_eq!(
+        g_measured,
+        vec![
+            VirtualItemMeasurement { index: 0, size: 55.0 },
+            VirtualItemMeasurement { index: 1, size: 75.0 },
+            VirtualItemMeasurement { index: 2, size: 65.0 },
+            VirtualItemMeasurement { index: 3, size: 85.0 },
+        ]
+    );
+
+    let mut tbl_el: Element<'_, AutoMsg> = virtual_table_auto_measured(
+        Some("auto-iced-table"),
+        Some(text("Header").into()),
+        &[62.0_f32, 88.0],
+        VirtualWindowConfig::new(2, 40.0).with_viewport_size(200.0),
+        AutoMsg::Scroll,
+        AutoMsg::ItemMeasured,
+        |&h, _idx| {
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(h))
+                .into()
+        },
+    );
+    let mut tbl_tree = Tree::new(&tbl_el);
+    let tbl_node = tbl_el
+        .as_widget_mut()
+        .layout(&mut tbl_tree, &renderer, &limits);
+    let mut tbl_msgs = Vec::new();
+    let mut tbl_shell = Shell::new(&mut tbl_msgs);
+    tbl_el.as_widget_mut().update(
+        &mut tbl_tree,
+        &redraw,
+        Layout::new(&tbl_node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut cb,
+        &mut tbl_shell,
+        &viewport,
+    );
+    assert_eq!(
+        extract_measured(&tbl_msgs),
+        vec![
+            VirtualItemMeasurement { index: 0, size: 62.0 },
+            VirtualItemMeasurement { index: 1, size: 88.0 },
+        ]
+    );
+}

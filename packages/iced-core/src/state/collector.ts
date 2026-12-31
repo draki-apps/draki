@@ -5,12 +5,14 @@ import {
   type IrExpr,
   type LocalStateDecl,
   type LocalStateOp,
+  type LocalStructField,
   type LocalWidgetActionBinding,
 } from "@draki/core";
 import {
   assertIdent,
   isDeclScopedByIndex,
   isDeclScopedByKey,
+  resolveStructFieldPath,
   structFieldRustType,
 } from "../emit/primitives.ts";
 import {
@@ -31,11 +33,21 @@ function formatSetterTemplate(template: string, varName = "v"): string {
     .join(`{${varName}}`);
 }
 
-export type RuntimePayloadKind = "bool" | "int" | "float" | "string" | "string_list" | "usize";
+export type RuntimePayloadKind =
+  | "bool"
+  | "int"
+  | "float"
+  | "string"
+  | "string_list"
+  | "struct"
+  | "struct_list"
+  | "usize";
 
 export interface RuntimeExprPayload {
   kind: RuntimePayloadKind;
   expr: IrExpr;
+  structName?: string;
+  structFields?: readonly LocalStructField[];
 }
 
 export interface LocalActionRuntimeSpec {
@@ -44,9 +56,9 @@ export interface LocalActionRuntimeSpec {
   exprPayloads: RuntimeExprPayload[];
 }
 
-function runtimePayloadRustType(kind: RuntimePayloadKind): string {
-  if (kind === "usize") return "usize";
-  return structFieldRustType(kind);
+function runtimePayloadRustType(payload: RuntimeExprPayload): string {
+  if (payload.kind === "usize") return "usize";
+  return structFieldRustType(payload.kind, payload.structName);
 }
 
 export function collectLocalActionRuntimeSpec(
@@ -108,12 +120,44 @@ export function collectLocalActionRuntimeSpec(
           `Dynamic setter on state field "${decl.id}" (${decl.kind}) is not supported.`,
         );
       }
+    } else if (op.op === "set_struct") {
+      const decl = getDecl(op.field);
+      addIdx(op.index_var);
+      addKey(op.key_expr, decl);
+      if (decl.kind !== "struct") {
+        throw new StaticEvalError(`set_struct requires a struct state field, got "${decl.kind}".`);
+      }
+      if (!isStaticStructFieldExpr(op.value, "struct", decl.fields)) {
+        exprPayloads.push({
+          kind: "struct",
+          expr: op.value,
+          structName: decl.struct_name,
+          structFields: decl.fields,
+        });
+      }
     } else if (op.op === "set_struct_field") {
       const decl = getDecl(op.field);
       addIdx(op.index_var);
       addKey(op.key_expr, decl);
-      if (!isStaticStructFieldExpr(op.value, op.value_kind)) {
-        exprPayloads.push({ kind: op.value_kind, expr: op.value });
+      if (decl.kind !== "struct") {
+        throw new StaticEvalError(
+          `set_struct_field requires a struct state field, got "${decl.kind}".`,
+        );
+      }
+      const resolved = resolveStructFieldPath(
+        decl.fields,
+        op.field_path ?? op.struct_field,
+        `set_struct_field on "${decl.id}"`,
+      );
+      if (
+        !isStaticStructFieldExpr(op.value, resolved.field.kind, resolved.field.struct_fields)
+      ) {
+        exprPayloads.push({
+          kind: resolved.field.kind,
+          expr: op.value,
+          ...(resolved.field.struct_name ? { structName: resolved.field.struct_name } : {}),
+          ...(resolved.field.struct_fields ? { structFields: resolved.field.struct_fields } : {}),
+        });
       }
     } else if (op.op === "push_struct") {
       const decl = getDecl(op.field);
@@ -134,8 +178,13 @@ export function collectLocalActionRuntimeSpec(
             `push_struct on "${decl.id}" is missing field "${f.rust_name}".`,
           );
         }
-        if (!isStaticStructFieldExpr(valExpr, f.kind)) {
-          exprPayloads.push({ kind: f.kind, expr: valExpr });
+        if (!isStaticStructFieldExpr(valExpr, f.kind, f.struct_fields)) {
+          exprPayloads.push({
+            kind: f.kind,
+            expr: valExpr,
+            ...(f.struct_name ? { structName: f.struct_name } : {}),
+            ...(f.struct_fields ? { structFields: f.struct_fields } : {}),
+          });
         }
       }
     } else if (op.op === "update_struct_at") {
@@ -156,8 +205,30 @@ export function collectLocalActionRuntimeSpec(
             ? op.fields[f.rust_name]
             : op.fields[f.name];
         if (!valExpr) continue;
-        if (!isStaticStructFieldExpr(valExpr, f.kind)) {
-          exprPayloads.push({ kind: f.kind, expr: valExpr });
+        if (!isStaticStructFieldExpr(valExpr, f.kind, f.struct_fields)) {
+          exprPayloads.push({
+            kind: f.kind,
+            expr: valExpr,
+            ...(f.struct_name ? { structName: f.struct_name } : {}),
+            ...(f.struct_fields ? { structFields: f.struct_fields } : {}),
+          });
+        }
+      }
+      for (const nf of op.nested_fields ?? []) {
+        const resolved = resolveStructFieldPath(
+          decl.fields,
+          nf.field_path ?? nf.struct_field,
+          `update_struct_at on "${decl.id}"`,
+        );
+        if (
+          !isStaticStructFieldExpr(nf.value, resolved.field.kind, resolved.field.struct_fields)
+        ) {
+          exprPayloads.push({
+            kind: resolved.field.kind,
+            expr: nf.value,
+            ...(resolved.field.struct_name ? { structName: resolved.field.struct_name } : {}),
+            ...(resolved.field.struct_fields ? { structFields: resolved.field.struct_fields } : {}),
+          });
         }
       }
     } else if (op.op === "toggle_struct_at") {
@@ -245,16 +316,42 @@ function normalizeOpForDedup(
           ? { source_key_expr: normKey(op.source_key_expr) }
           : {}),
       };
-    case "set_struct_field":
+    case "set_struct": {
+      const decl = getDecl(op.field);
+      const isStatic =
+        decl.kind === "struct" && isStaticStructFieldExpr(op.value, "struct", decl.fields);
+      return {
+        op: "set_struct",
+        field: op.field,
+        value: isStatic ? op.value : nextExprSlot(),
+        ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
+        ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
+      };
+    }
+    case "set_struct_field": {
+      const decl = getDecl(op.field);
+      const resolved =
+        decl.kind === "struct"
+          ? resolveStructFieldPath(
+              decl.fields,
+              op.field_path ?? op.struct_field,
+              `set_struct_field on "${op.field}"`,
+            )
+          : undefined;
+      const isStatic = resolved
+        ? isStaticStructFieldExpr(op.value, resolved.field.kind, resolved.field.struct_fields)
+        : isStaticStructFieldExpr(op.value, op.value_kind);
       return {
         op: "set_struct_field",
         field: op.field,
         struct_field: op.struct_field,
+        ...(op.field_path !== undefined ? { field_path: op.field_path } : {}),
         value_kind: op.value_kind,
-        value: isStaticStructFieldExpr(op.value, op.value_kind) ? op.value : nextExprSlot(),
+        value: isStatic ? op.value : nextExprSlot(),
         ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
         ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
       };
+    }
     case "push_struct": {
       const decl = getDecl(op.field);
       const normFields: Record<string, unknown> = {};
@@ -264,7 +361,7 @@ function normalizeOpForDedup(
             Object.prototype.hasOwnProperty.call(op.fields, f.rust_name)
               ? op.fields[f.rust_name]!
               : op.fields[f.name]!;
-          normFields[f.rust_name] = isStaticStructFieldExpr(valExpr, f.kind)
+          normFields[f.rust_name] = isStaticStructFieldExpr(valExpr, f.kind, f.struct_fields)
             ? valExpr
             : nextExprSlot();
         }
@@ -281,6 +378,7 @@ function normalizeOpForDedup(
       const decl = getDecl(op.field);
       const normIndex = op.index.kind === "literal_number" ? op.index : nextExprSlot();
       const normFields: Record<string, unknown> = {};
+      const normNested: Array<Record<string, unknown>> = [];
       if (decl.kind === "struct_list") {
         for (const f of decl.fields) {
           const valExpr =
@@ -288,9 +386,28 @@ function normalizeOpForDedup(
               ? op.fields[f.rust_name]
               : op.fields[f.name];
           if (!valExpr) continue;
-          normFields[f.rust_name] = isStaticStructFieldExpr(valExpr, f.kind)
+          normFields[f.rust_name] = isStaticStructFieldExpr(valExpr, f.kind, f.struct_fields)
             ? valExpr
             : nextExprSlot();
+        }
+        for (const nf of op.nested_fields ?? []) {
+          const resolved = resolveStructFieldPath(
+            decl.fields,
+            nf.field_path ?? nf.struct_field,
+            `update_struct_at on "${op.field}"`,
+          );
+          normNested.push({
+            field_path: nf.field_path,
+            struct_field: nf.struct_field,
+            value_kind: nf.value_kind,
+            value: isStaticStructFieldExpr(
+              nf.value,
+              resolved.field.kind,
+              resolved.field.struct_fields,
+            )
+              ? nf.value
+              : nextExprSlot(),
+          });
         }
       }
       return {
@@ -298,6 +415,7 @@ function normalizeOpForDedup(
         field: op.field,
         index: normIndex,
         fields: normFields,
+        ...(normNested.length > 0 ? { nested_fields: normNested } : {}),
         ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
         ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
       };
@@ -308,6 +426,7 @@ function normalizeOpForDedup(
         field: op.field,
         index: op.index.kind === "literal_number" ? op.index : nextExprSlot(),
         struct_field: op.struct_field,
+        ...(op.field_path !== undefined ? { field_path: op.field_path } : {}),
         ...(op.index_var !== undefined ? { index_var: normIdx(op.index_var) } : {}),
         ...(op.key_expr !== undefined ? { key_expr: normKey(op.key_expr) } : {}),
       };
@@ -638,7 +757,7 @@ export class AutoMessageCollector {
       payloadTypes.push("String");
     }
     for (const ep of spec.exprPayloads) {
-      payloadTypes.push(runtimePayloadRustType(ep.kind));
+      payloadTypes.push(runtimePayloadRustType(ep));
     }
 
     // Count how many ops reference each serialized key_expr so single-op uses can move

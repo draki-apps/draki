@@ -1,13 +1,60 @@
 ---
 title: GPUI & WebAssembly Deployment
-description: Compile Draki GPUI 0.3 applications to wasm32-unknown-unknown via gpui_platform_web and deploy them statically on GitHub Pages without COOP/COEP headers.
+description: Deploy Draki apps to the browser via GPUI 0.3 WebGPU/WebGL2 WASM or the draki-web-core keyed VDOM engine with SSR Hydration and ResizeObserver.
 ---
 
 import { Aside, Steps } from '@astrojs/starlight/components';
 
+Draki offers **two** pure-Rust browser WebAssembly engines—choose GPU-rendered canvas parity with **`gpui`** or semantic browser DOM & SSR hydration with **`web` (`draki-web-core`)**.
+
+## 1. Web Engine (`draki-web-core`): Keyed VDOM, SSR Hydration & Interactive Primitives
+
+Targeting `"engine": "web"` compiles your TSX views into `draki-web-core` (`WebNode` / `VNode`), which runs both natively for Server-Side Rendering (SSR) and on `wasm32-unknown-unknown` via `web-sys`.
+
+### Incremental Keyed VDOM Reconciliation
+
+Every state update diffs the previous and next pure-Rust `VNode` trees (`diff_vdom`) and emits minimal `DomPatch` mutations instead of rebuilding the DOM:
+
+- Sibling lists reconcile by explicit key (`id` > `data-testid` > `data-key`) when present, moving existing DOM nodes in place and preserving input focus and scroll positions.
+- Live form properties (`.value`, `.checked`) and event handler categories (`VHandlerFlags`) are synchronized in place without detaching or reallocating JS closures when handlers are unchanged.
+
+### SSR Rendering & In-Place Hydration (`WebAppConfig::hydrate`)
+
+Render full HTML documents on the server with `render_document_html` / `render_tree`, then hydrate the existing server-rendered DOM in place on `wasm32`:
+
+```rust
+use draki_web_core::{WebApp, WebAppConfig};
+
+// `hydrate` defaults to `true` on WebAppConfig; configure explicitly via the builder:
+WebApp::builder(MyWebApp::default())
+    .mount_selector("#draki-app")
+    .hydrate(true)
+    .sync_browser_history(true)
+    .run();
+```
+
+When `WebAppConfig::hydrate` is enabled and the mount container already holds SSR child nodes, `draki-web-core` classifies each DOM node with `classify_ssr_node_match`:
+
+- Matching elements and text nodes are **reused in place**, synchronizing attributes and attaching live WASM event listeners without visual flicker.
+- Mismatched nodes are cleanly replaced and trailing stale SSR nodes are pruned automatically.
+
+### Browser `ResizeObserver` & Rich Web Primitives
+
+On `wasm32-unknown-unknown`, `draki-web-core` attaches RAII `ResizeObserverGuard` observers for nodes with `on_resize` callbacks (automatically disconnecting on unmount and deduplicating sub-pixel jitter). This powers responsive layouts, `@draki/virtual` auto-measurement, and interactive controls:
+
+- **Searchable `<ComboBox>`**: live text filter input with keyboard/click option selection (`onSelect`, `onQueryChange`, `disabled`).
+- **Rich `<Tooltip>`**: string or arbitrary `WebNode` popover content with `position` (`top`, `bottom`, `left`, `right`, `follow`) and hover `delay` (ms).
+- **`<Markdown onLinkClick size>`**: pure-Rust Markdown-to-DOM rendering with configurable base font `size` and intercepted `onLinkClick` link callbacks.
+- **Interactive `<PaneGrid>`**: pointer-draggable split gutters that compute and emit updated pane ratios (`onResize`, `onDrag`, `axis="horizontal" | "vertical"`).
+- **Syntax-highlighted `<TextEditor highlight="rust">`**: lossless built-in syntax highlighter supporting `rust`, `typescript`, `javascript`, `markdown`, `json`, `css`, and `html`.
+
+---
+
+## 2. GPUI 0.3 WebAssembly (`gpui_platform_web`)
+
 Draki's `gpui` engine compiles directly to **`wasm32-unknown-unknown`** using GPUI 0.3's browser backend (`gpui_platform_web`), rendering via **WebGPU** with an automatic **WebGL2** fallback.
 
-## Why It Works on GitHub Pages (No COOP/COEP Needed)
+### Why It Works on GitHub Pages (No COOP/COEP Needed)
 
 By default, multi-threaded WASM requires `SharedArrayBuffer`, which forces strict `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` HTTP headers that static hosts like GitHub Pages do not allow configuring natively.
 
@@ -22,7 +69,7 @@ By default, multi-threaded WASM requires `SharedArrayBuffer`, which forces stric
   `gpui_platform_web` starts with an empty font database. Import fonts in `app/fonts.ts` with `fontsource("@fontsource/geist", ...)` so Draki bundles the TTF assets directly into `embedded_fonts`.
 </Aside>
 
-## Step-by-Step GPUI WASM Build
+### Step-by-Step GPUI WASM Build
 
 <Steps>
 
@@ -76,7 +123,7 @@ By default, multi-threaded WASM requires `SharedArrayBuffer`, which forces stric
 
 </Steps>
 
-## Monorepo Script
+### Monorepo Script
 
 In the Draki monorepo, rebuild all three live GPUI WASM demos in one command:
 

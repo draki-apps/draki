@@ -947,3 +947,745 @@ fn web_measured_adapters_dispatch_axis_resize_events_and_dynamically_resize_wind
     .expect("mount unmeasured list");
     assert!(!unmeasured_driver.resize("orders-list", 800.0, 200.0));
 }
+
+#[test]
+fn web_auto_measured_adapters_track_item_sizes_and_deduplicate_sub_half_pixel_jitter() {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use draki_plugin_virtual::{VirtualItemSizeCache, apply_item_measurement};
+    use draki_plugin_virtual::web::{
+        virtual_grid_auto_measured, virtual_list_auto_measured, virtual_list_with_cache,
+        virtual_table_auto_measured,
+    };
+
+    #[derive(Debug, Clone)]
+    enum AutoMsg {
+        Scroll(f32),
+        ViewportResize(f32),
+        ItemMeasure(usize, f32),
+        CacheUpdated,
+    }
+
+    // 1. Callback-driven `virtual_list_auto_measured`: measures items and deduplicates `< 0.5px`.
+    struct AutoListApp {
+        items: Vec<usize>,
+        offset: f32,
+        viewport: f32,
+        measured: BTreeMap<usize, f32>,
+        measure_events: usize,
+    }
+
+    impl WebApplication for AutoListApp {
+        type Message = AutoMsg;
+        fn title(&self) -> String {
+            "Auto List".to_string()
+        }
+        fn update(&mut self, msg: AutoMsg) -> WebEffect<AutoMsg> {
+            match msg {
+                AutoMsg::Scroll(off) => self.offset = off,
+                AutoMsg::ViewportResize(vp) => self.viewport = vp,
+                AutoMsg::ItemMeasure(idx, size) => {
+                    self.measure_events += 1;
+                    apply_item_measurement(&mut self.measured, idx, size);
+                }
+                AutoMsg::CacheUpdated => {}
+            }
+            WebEffect::None
+        }
+        fn view(&self) -> WebNode<AutoMsg> {
+            virtual_list_auto_measured(
+                "auto-list",
+                &self.items,
+                VirtualWindowConfig::new(self.items.len(), 40.0)
+                    .with_viewport_size(self.viewport)
+                    .with_overscan(0)
+                    .with_scroll_offset(self.offset)
+                    .with_measured_sizes(self.measured.clone()),
+                AutoMsg::Scroll,
+                AutoMsg::ViewportResize,
+                AutoMsg::ItemMeasure,
+                |_item, idx| text(format!("Item {idx}")),
+            )
+        }
+    }
+
+    let mut driver = WebTestDriver::mount(AutoListApp {
+        items: (0..20).collect(),
+        offset: 0.0,
+        viewport: 200.0,
+        measured: BTreeMap::new(),
+        measure_events: 0,
+    })
+    .expect("mount auto list");
+
+    let root = driver.find_by_id("auto-list").expect("auto-list root");
+    assert_eq!(
+        root.attrs.get("data-virtual-auto-measure").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        root.attrs.get("data-virtual-total-size").map(String::as_str),
+        Some("800")
+    );
+
+    // Find item 2 by `data-virtual-item-index="2"`, verify border-box resize attr, and report 100px height.
+    let item2_id = driver
+        .find_by_attr("data-virtual-item-index", "2")
+        .first()
+        .expect("item 2 wrapper")
+        .draki_id
+        .clone();
+    assert_eq!(
+        driver.find_by_attr("data-virtual-item-index", "2")[0]
+            .attrs
+            .get("data-resize-box")
+            .map(String::as_str),
+        Some("border-box")
+    );
+
+    assert!(driver.resize(&item2_id, 300.0, 100.0));
+    assert_eq!(driver.app().measure_events, 1);
+    assert_eq!(driver.app().measured.get(&2), Some(&100.0));
+    // Total size increased by +60px (40 -> 100): 800 + 60 = 860.
+    assert_eq!(
+        driver
+            .find_by_id("auto-list")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("860")
+    );
+
+    // Sub-0.5px jitter does NOT fire `AutoMsg::ItemMeasure` (prevents infinite ResizeObserver loops).
+    let item2_id_after = driver
+        .find_by_attr("data-virtual-item-index", "2")[0]
+        .draki_id
+        .clone();
+    assert!(!driver.resize(&item2_id_after, 300.0, 100.3));
+    assert!(!driver.resize(&item2_id_after, 300.0, 99.6));
+    assert_eq!(driver.app().measure_events, 1);
+
+    // Genuine >= 0.5px change dispatches and updates total size.
+    assert!(driver.resize(&item2_id_after, 300.0, 140.0));
+    assert_eq!(driver.app().measure_events, 2);
+    assert_eq!(
+        driver
+            .find_by_id("auto-list")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("900")
+    );
+
+    // 2. Cache-backed `virtual_list_with_cache`: runtime tracks sizes directly in `Rc<RefCell<VirtualItemSizeCache>>`.
+    struct CachedListApp {
+        items: Vec<usize>,
+        cache: Rc<RefCell<VirtualItemSizeCache>>,
+        cache_updates: usize,
+    }
+    impl WebApplication for CachedListApp {
+        type Message = AutoMsg;
+        fn title(&self) -> String {
+            "Cached List".to_string()
+        }
+        fn update(&mut self, msg: AutoMsg) -> WebEffect<AutoMsg> {
+            if matches!(msg, AutoMsg::CacheUpdated) {
+                self.cache_updates += 1;
+            }
+            WebEffect::None
+        }
+        fn view(&self) -> WebNode<AutoMsg> {
+            virtual_list_with_cache(
+                "cached-list",
+                &self.items,
+                VirtualWindowConfig::new(self.items.len(), 50.0)
+                    .with_viewport_size(200.0)
+                    .with_overscan(0),
+                Rc::clone(&self.cache),
+                AutoMsg::Scroll,
+                AutoMsg::ViewportResize,
+                || AutoMsg::CacheUpdated,
+                |_item, idx| text(format!("Cached {idx}")),
+            )
+        }
+    }
+
+    let cache = Rc::new(RefCell::new(VirtualItemSizeCache::new()));
+    let mut cached_driver = WebTestDriver::mount(CachedListApp {
+        items: (0..10).collect(),
+        cache: Rc::clone(&cache),
+        cache_updates: 0,
+    })
+    .expect("mount cached list");
+
+    let item0_id = cached_driver.find_by_attr("data-virtual-item-index", "0")[0]
+        .draki_id
+        .clone();
+    assert!(cached_driver.resize(&item0_id, 300.0, 110.0));
+    assert_eq!(cached_driver.app().cache_updates, 1);
+    assert_eq!(cache.borrow().get(0), Some(110.0));
+    // 10 * 50 + (110 - 50) = 560.
+    assert_eq!(
+        cached_driver
+            .find_by_id("cached-list")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("560")
+    );
+    let item0_id_2 = cached_driver.find_by_attr("data-virtual-item-index", "0")[0]
+        .draki_id
+        .clone();
+    assert!(!cached_driver.resize(&item0_id_2, 300.0, 110.2));
+    assert_eq!(cached_driver.app().cache_updates, 1);
+
+    // 3. Mounted `virtual_grid_auto_measured` dispatches item measurements, rejects invalid inputs,
+    // and updates `data-virtual-total-size`.
+    struct AutoGridApp {
+        items: Vec<usize>,
+        offset: f32,
+        viewport: f32,
+        measured: BTreeMap<usize, f32>,
+        measure_log: Vec<(usize, f32)>,
+    }
+
+    impl WebApplication for AutoGridApp {
+        type Message = AutoMsg;
+        fn title(&self) -> String {
+            "Auto Grid".to_string()
+        }
+        fn update(&mut self, msg: AutoMsg) -> WebEffect<AutoMsg> {
+            match msg {
+                AutoMsg::Scroll(off) => self.offset = off,
+                AutoMsg::ViewportResize(vp) => self.viewport = vp,
+                AutoMsg::ItemMeasure(idx, size) => {
+                    self.measure_log.push((idx, size));
+                    apply_item_measurement(&mut self.measured, idx, size);
+                }
+                AutoMsg::CacheUpdated => {}
+            }
+            WebEffect::None
+        }
+        fn view(&self) -> WebNode<AutoMsg> {
+            virtual_grid_auto_measured(
+                "auto-grid",
+                &self.items,
+                VirtualWindowConfig::new(self.items.len(), 60.0)
+                    .with_lanes(2)
+                    .with_viewport_size(self.viewport)
+                    .with_overscan(0)
+                    .with_scroll_offset(self.offset)
+                    .with_measured_sizes(self.measured.clone()),
+                AutoMsg::Scroll,
+                AutoMsg::ViewportResize,
+                AutoMsg::ItemMeasure,
+                |_item, idx| text(format!("Tile {idx}")),
+            )
+        }
+    }
+
+    let mut grid_driver = WebTestDriver::mount(AutoGridApp {
+        items: (0..12).collect(),
+        offset: 0.0,
+        viewport: 180.0,
+        measured: BTreeMap::new(),
+        measure_log: Vec::new(),
+    })
+    .expect("mount auto grid");
+
+    let grid_root = grid_driver.find_by_id("auto-grid").expect("auto-grid root");
+    assert_eq!(
+        grid_root
+            .attrs
+            .get("data-virtual-auto-measure")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        grid_root
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("360")
+    );
+
+    let grid_item0 = grid_driver
+        .find_by_attr("data-virtual-item-index", "0")
+        .first()
+        .expect("grid item 0")
+        .draki_id
+        .clone();
+    assert_eq!(
+        grid_driver.find_by_attr("data-virtual-item-index", "0")[0]
+            .attrs
+            .get("data-resize-box")
+            .map(String::as_str),
+        Some("border-box")
+    );
+
+    for invalid in [0.0_f32, -5.0, f32::NAN] {
+        assert!(!grid_driver.resize(&grid_item0, 200.0, invalid));
+    }
+    assert!(grid_driver.app().measure_log.is_empty());
+    assert_eq!(
+        grid_driver
+            .find_by_id("auto-grid")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("360")
+    );
+
+    // 12 items, 2 lanes, estimate 60 -> item 0 at 120px makes lane 0 reach 420px.
+    assert!(grid_driver.resize(&grid_item0, 200.0, 120.0));
+    assert_eq!(grid_driver.app().measure_log, vec![(0, 120.0)]);
+    assert_eq!(
+        grid_driver
+            .find_by_id("auto-grid")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("420")
+    );
+
+    let grid_item0_after = grid_driver.find_by_attr("data-virtual-item-index", "0")[0]
+        .draki_id
+        .clone();
+    assert!(!grid_driver.resize(&grid_item0_after, 200.0, 120.3));
+    assert_eq!(grid_driver.app().measure_log, vec![(0, 120.0)]);
+
+    let grid_item1 = grid_driver.find_by_attr("data-virtual-item-index", "1")[0]
+        .draki_id
+        .clone();
+    assert!(grid_driver.resize(&grid_item1, 200.0, 150.0));
+    assert_eq!(grid_driver.app().measure_log, vec![(0, 120.0), (1, 150.0)]);
+    assert_eq!(
+        grid_driver
+            .find_by_id("auto-grid")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("450")
+    );
+
+    // 4. Mounted `virtual_table_auto_measured` dispatches row measurements, rejects invalid inputs,
+    // and updates `data-virtual-total-size`.
+    struct AutoTableApp {
+        items: Vec<usize>,
+        offset: f32,
+        viewport: f32,
+        measured: BTreeMap<usize, f32>,
+        measure_log: Vec<(usize, f32)>,
+    }
+
+    impl WebApplication for AutoTableApp {
+        type Message = AutoMsg;
+        fn title(&self) -> String {
+            "Auto Table".to_string()
+        }
+        fn update(&mut self, msg: AutoMsg) -> WebEffect<AutoMsg> {
+            match msg {
+                AutoMsg::Scroll(off) => self.offset = off,
+                AutoMsg::ViewportResize(vp) => self.viewport = vp,
+                AutoMsg::ItemMeasure(idx, size) => {
+                    self.measure_log.push((idx, size));
+                    apply_item_measurement(&mut self.measured, idx, size);
+                }
+                AutoMsg::CacheUpdated => {}
+            }
+            WebEffect::None
+        }
+        fn view(&self) -> WebNode<AutoMsg> {
+            virtual_table_auto_measured(
+                "auto-table",
+                Some(text("Header")),
+                &self.items,
+                VirtualWindowConfig::new(self.items.len(), 40.0)
+                    .with_viewport_size(self.viewport)
+                    .with_overscan(0)
+                    .with_scroll_offset(self.offset)
+                    .with_measured_sizes(self.measured.clone()),
+                AutoMsg::Scroll,
+                AutoMsg::ViewportResize,
+                AutoMsg::ItemMeasure,
+                |_item, idx| text(format!("Row {idx}")),
+            )
+        }
+    }
+
+    let mut tbl_driver = WebTestDriver::mount(AutoTableApp {
+        items: (0..10).collect(),
+        offset: 0.0,
+        viewport: 160.0,
+        measured: BTreeMap::new(),
+        measure_log: Vec::new(),
+    })
+    .expect("mount auto table");
+
+    assert!(tbl_driver.html().contains("Header"));
+    let tbl_root = tbl_driver.find_by_id("auto-table").expect("auto-table body");
+    assert_eq!(
+        tbl_root
+            .attrs
+            .get("data-virtual-auto-measure")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        tbl_root
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("400")
+    );
+
+    let tbl_row1 = tbl_driver
+        .find_by_attr("data-virtual-item-index", "1")
+        .first()
+        .expect("table row 1")
+        .draki_id
+        .clone();
+    assert_eq!(
+        tbl_driver.find_by_attr("data-virtual-item-index", "1")[0]
+            .attrs
+            .get("data-resize-box")
+            .map(String::as_str),
+        Some("border-box")
+    );
+
+    for invalid in [0.0_f32, -5.0, f32::NAN] {
+        assert!(!tbl_driver.resize(&tbl_row1, 500.0, invalid));
+    }
+    assert!(tbl_driver.app().measure_log.is_empty());
+    assert_eq!(
+        tbl_driver
+            .find_by_id("auto-table")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("400")
+    );
+
+    assert!(tbl_driver.resize(&tbl_row1, 500.0, 95.0));
+    assert_eq!(tbl_driver.app().measure_log, vec![(1, 95.0)]);
+    // 10 * 40 + (95 - 40) = 455.
+    assert_eq!(
+        tbl_driver
+            .find_by_id("auto-table")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("455")
+    );
+
+    let tbl_row1_after = tbl_driver.find_by_attr("data-virtual-item-index", "1")[0]
+        .draki_id
+        .clone();
+    assert!(!tbl_driver.resize(&tbl_row1_after, 500.0, 95.4));
+    assert_eq!(tbl_driver.app().measure_log, vec![(1, 95.0)]);
+}
+
+#[test]
+fn web_cache_grid_table_and_horizontal_auto_measured_adapters() {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use draki_plugin_virtual::{VirtualItemSizeCache, apply_item_measurement};
+    use draki_plugin_virtual::web::{
+        virtual_grid_with_cache, virtual_list_auto_measured, virtual_table_with_cache,
+    };
+
+    #[derive(Debug, Clone)]
+    enum Msg {
+        Scroll(f32),
+        ViewportResize(f32),
+        ItemMeasure(usize, f32),
+        CacheUpdated,
+    }
+
+    // 1. `virtual_grid_with_cache`: records tile heights into shared cache and updates total size.
+    struct CachedGridApp {
+        items: Vec<usize>,
+        cache: Rc<RefCell<VirtualItemSizeCache>>,
+        cache_updates: usize,
+    }
+    impl WebApplication for CachedGridApp {
+        type Message = Msg;
+        fn title(&self) -> String {
+            "Cached Grid".to_string()
+        }
+        fn update(&mut self, msg: Msg) -> WebEffect<Msg> {
+            if matches!(msg, Msg::CacheUpdated) {
+                self.cache_updates += 1;
+            }
+            WebEffect::None
+        }
+        fn view(&self) -> WebNode<Msg> {
+            virtual_grid_with_cache(
+                "cached-grid",
+                &self.items,
+                VirtualWindowConfig::new(self.items.len(), 60.0)
+                    .with_lanes(2)
+                    .with_viewport_size(180.0)
+                    .with_overscan(0),
+                Rc::clone(&self.cache),
+                Msg::Scroll,
+                Msg::ViewportResize,
+                || Msg::CacheUpdated,
+                |_item, idx| text(format!("Cached Tile {idx}")),
+            )
+        }
+    }
+
+    let grid_cache = Rc::new(RefCell::new(VirtualItemSizeCache::new()));
+    let mut grid_driver = WebTestDriver::mount(CachedGridApp {
+        items: (0..12).collect(),
+        cache: Rc::clone(&grid_cache),
+        cache_updates: 0,
+    })
+    .expect("mount cached grid");
+
+    assert_eq!(
+        grid_driver
+            .find_by_id("cached-grid")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("360")
+    );
+    let tile0_id = grid_driver.find_by_attr("data-virtual-item-index", "0")[0]
+        .draki_id
+        .clone();
+    for invalid in [0.0_f32, -5.0, f32::NAN] {
+        assert!(!grid_driver.resize(&tile0_id, 200.0, invalid));
+    }
+    assert_eq!(grid_driver.app().cache_updates, 0);
+    assert!(grid_cache.borrow().is_empty());
+
+    assert!(grid_driver.resize(&tile0_id, 200.0, 120.0));
+    assert_eq!(grid_driver.app().cache_updates, 1);
+    assert_eq!(grid_cache.borrow().get(0), Some(120.0));
+    assert_eq!(
+        grid_driver
+            .find_by_id("cached-grid")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("420")
+    );
+    let tile0_id_after = grid_driver.find_by_attr("data-virtual-item-index", "0")[0]
+        .draki_id
+        .clone();
+    assert!(!grid_driver.resize(&tile0_id_after, 200.0, 120.2));
+    assert_eq!(grid_driver.app().cache_updates, 1);
+
+    // 2. `virtual_table_with_cache`: renders sticky header + tracks row heights in shared cache.
+    struct CachedTableApp {
+        items: Vec<usize>,
+        cache: Rc<RefCell<VirtualItemSizeCache>>,
+        cache_updates: usize,
+    }
+    impl WebApplication for CachedTableApp {
+        type Message = Msg;
+        fn title(&self) -> String {
+            "Cached Table".to_string()
+        }
+        fn update(&mut self, msg: Msg) -> WebEffect<Msg> {
+            if matches!(msg, Msg::CacheUpdated) {
+                self.cache_updates += 1;
+            }
+            WebEffect::None
+        }
+        fn view(&self) -> WebNode<Msg> {
+            virtual_table_with_cache(
+                "cached-table",
+                Some(text("Cached Header")),
+                &self.items,
+                VirtualWindowConfig::new(self.items.len(), 40.0)
+                    .with_viewport_size(160.0)
+                    .with_overscan(0),
+                Rc::clone(&self.cache),
+                Msg::Scroll,
+                Msg::ViewportResize,
+                || Msg::CacheUpdated,
+                |_item, idx| text(format!("Cached Row {idx}")),
+            )
+        }
+    }
+
+    let tbl_cache = Rc::new(RefCell::new(VirtualItemSizeCache::new()));
+    let mut tbl_driver = WebTestDriver::mount(CachedTableApp {
+        items: (0..10).collect(),
+        cache: Rc::clone(&tbl_cache),
+        cache_updates: 0,
+    })
+    .expect("mount cached table");
+
+    assert!(tbl_driver.html().contains("Cached Header"));
+    assert_eq!(
+        tbl_driver
+            .find_by_id("cached-table")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("400")
+    );
+    let row0_id = tbl_driver.find_by_attr("data-virtual-item-index", "0")[0]
+        .draki_id
+        .clone();
+    for invalid in [0.0_f32, -5.0, f32::NAN] {
+        assert!(!tbl_driver.resize(&row0_id, 600.0, invalid));
+    }
+    assert_eq!(tbl_driver.app().cache_updates, 0);
+    assert!(tbl_cache.borrow().is_empty());
+
+    assert!(tbl_driver.resize(&row0_id, 600.0, 90.0));
+    assert_eq!(tbl_driver.app().cache_updates, 1);
+    assert_eq!(tbl_cache.borrow().get(0), Some(90.0));
+    // 10 * 40 + (90 - 40) = 450.
+    assert_eq!(
+        tbl_driver
+            .find_by_id("cached-table")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("450")
+    );
+    let row0_id_after = tbl_driver.find_by_attr("data-virtual-item-index", "0")[0]
+        .draki_id
+        .clone();
+    assert!(!tbl_driver.resize(&row0_id_after, 600.0, 89.7));
+    assert_eq!(tbl_driver.app().cache_updates, 1);
+
+    // 3. Horizontal `virtual_list_auto_measured`: measures item widths (not heights) and updates total width.
+    struct AutoHorizontalListApp {
+        items: Vec<usize>,
+        offset: f32,
+        viewport: f32,
+        measured: BTreeMap<usize, f32>,
+        measure_log: Vec<(usize, f32)>,
+    }
+    impl WebApplication for AutoHorizontalListApp {
+        type Message = Msg;
+        fn title(&self) -> String {
+            "Auto Horizontal List".to_string()
+        }
+        fn update(&mut self, msg: Msg) -> WebEffect<Msg> {
+            match msg {
+                Msg::Scroll(off) => self.offset = off,
+                Msg::ViewportResize(vp) => self.viewport = vp,
+                Msg::ItemMeasure(idx, width) => {
+                    self.measure_log.push((idx, width));
+                    apply_item_measurement(&mut self.measured, idx, width);
+                }
+                Msg::CacheUpdated => {}
+            }
+            WebEffect::None
+        }
+        fn view(&self) -> WebNode<Msg> {
+            virtual_list_auto_measured(
+                "auto-h-list",
+                &self.items,
+                VirtualWindowConfig::new(self.items.len(), 100.0)
+                    .with_viewport_size(self.viewport)
+                    .with_overscan(0)
+                    .with_scroll_offset(self.offset)
+                    .with_horizontal(true)
+                    .with_measured_sizes(self.measured.clone()),
+                Msg::Scroll,
+                Msg::ViewportResize,
+                Msg::ItemMeasure,
+                |_item, idx| text(format!("Col {idx}")),
+            )
+        }
+    }
+
+    let mut h_driver = WebTestDriver::mount(AutoHorizontalListApp {
+        items: (0..10).collect(),
+        offset: 0.0,
+        viewport: 300.0,
+        measured: BTreeMap::new(),
+        measure_log: Vec::new(),
+    })
+    .expect("mount horizontal auto list");
+
+    let h_root = h_driver.find_by_id("auto-h-list").expect("auto-h-list root");
+    assert_eq!(
+        h_root
+            .attrs
+            .get("data-virtual-orientation")
+            .map(String::as_str),
+        Some("horizontal")
+    );
+    assert_eq!(
+        h_root
+            .attrs
+            .get("data-virtual-auto-measure")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        h_root
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("1000")
+    );
+
+    let col1_id = h_driver.find_by_attr("data-virtual-item-index", "1")[0]
+        .draki_id
+        .clone();
+    for invalid_width in [0.0_f32, -5.0, f32::NAN] {
+        assert!(!h_driver.resize(&col1_id, invalid_width, 40.0));
+    }
+    assert!(h_driver.app().measure_log.is_empty());
+    assert_eq!(
+        h_driver
+            .find_by_id("auto-h-list")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("1000")
+    );
+
+    // Must measure width (160.0), not height (40.0).
+    assert!(h_driver.resize(&col1_id, 160.0, 40.0));
+    assert_eq!(h_driver.app().measure_log, vec![(1, 160.0)]);
+    // 10 * 100 + (160 - 100) = 1060.
+    assert_eq!(
+        h_driver
+            .find_by_id("auto-h-list")
+            .unwrap()
+            .attrs
+            .get("data-virtual-total-size")
+            .map(String::as_str),
+        Some("1060")
+    );
+
+    // Changing only height with sub-0.5px width jitter must not fire.
+    let col1_id_after = h_driver.find_by_attr("data-virtual-item-index", "1")[0]
+        .draki_id
+        .clone();
+    assert!(!h_driver.resize(&col1_id_after, 160.3, 999.0));
+    assert_eq!(h_driver.app().measure_log, vec![(1, 160.0)]);
+
+    // Container resize along horizontal axis reports width (500.0), not height (80.0).
+    assert!(h_driver.resize("auto-h-list", 500.0, 80.0));
+    assert_eq!(h_driver.app().viewport, 500.0);
+}

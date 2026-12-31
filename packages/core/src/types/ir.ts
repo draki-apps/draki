@@ -124,15 +124,41 @@ export type ThemeExprBinding =
   | ThemeNameBinding
   | ThemeActionBinding;
 
-export type LocalStructFieldKind = "bool" | "int" | "float" | "string" | "string_list";
+export type LocalStructFieldKind =
+  | "bool"
+  | "int"
+  | "float"
+  | "string"
+  | "string_list"
+  | "struct"
+  | "struct_list";
 
 export interface LocalStructField {
   name: string;
   rust_name: string;
   kind: LocalStructFieldKind;
+  /** Generated Rust struct type name when `kind === "struct"` or `kind === "struct_list"`. */
+  struct_name?: string;
+  /** Recursive child fields when `kind === "struct"` or `kind === "struct_list"`. */
+  struct_fields?: LocalStructField[];
 }
 
-export type LocalStructInitialValue = boolean | number | string | string[];
+export type LocalStructInitialRecord = { [key: string]: LocalStructInitialValue };
+
+export type LocalStructInitialValue =
+  | boolean
+  | number
+  | string
+  | string[]
+  | LocalStructInitialRecord
+  | LocalStructInitialRecord[];
+
+export interface NestedStructFieldUpdate {
+  field_path: string[];
+  struct_field: string;
+  value_kind: LocalStructFieldKind;
+  value: IrExpr;
+}
 
 export type LocalStateDecl =
   | { id: string; kind: "bool"; initial: boolean; scoped_by_index?: true; scoped_by_key?: true }
@@ -233,7 +259,16 @@ export type LocalStateOp =
       op: "set_struct_field";
       field: string;
       struct_field: string;
+      /** Present when targeting a nested struct field (e.g. `["profile", "bio"]`). */
+      field_path?: string[];
       value_kind: LocalStructFieldKind;
+      value: IrExpr;
+      index_var?: string;
+      key_expr?: IrExpr;
+    }
+  | {
+      op: "set_struct";
+      field: string;
       value: IrExpr;
       index_var?: string;
       key_expr?: IrExpr;
@@ -242,6 +277,8 @@ export type LocalStateOp =
       op: "toggle_struct_field";
       field: string;
       struct_field: string;
+      /** Present when targeting a nested boolean struct field (e.g. `["profile", "verified"]`). */
+      field_path?: string[];
       index_var?: string;
       key_expr?: IrExpr;
     }
@@ -263,6 +300,8 @@ export type LocalStateOp =
       field: string;
       index: IrExpr;
       fields: Record<string, IrExpr>;
+      /** Optional nested dot-path field updates inside the target struct element. */
+      nested_fields?: NestedStructFieldUpdate[];
       index_var?: string;
       key_expr?: IrExpr;
     }
@@ -271,6 +310,8 @@ export type LocalStateOp =
       field: string;
       index: IrExpr;
       struct_field: string;
+      /** Present when targeting a nested boolean struct field (e.g. `["profile", "verified"]`). */
+      field_path?: string[];
       index_var?: string;
       key_expr?: IrExpr;
     }
@@ -503,6 +544,8 @@ export interface IrNode {
   dark?: DarkStyleOverrides;
   data_styles?: IrDataStyleRule[];
   dynamic_styles?: Record<string, IrValue>;
+  dynamic_states?: Partial<Record<InteractionState, Record<string, IrValue>>>;
+  dynamic_dark_styles?: Record<string, IrValue>;
   children: IrChild[];
   debug?: IrDebugMeta;
 }

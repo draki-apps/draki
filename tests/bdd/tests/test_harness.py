@@ -25,6 +25,13 @@ from draki_bdd.platform_backend import (
     resolve_win32_vk,
 )
 from draki_bdd.status_tracker import discover_scenarios, parse_existing_statuses, update_status_file
+from draki_bdd.web_driver import (
+    WebShowcaseDriver,
+    WebStaticServer,
+    cleanup_registered_web_drivers,
+    is_non_identity_css_transform,
+    normalize_css_color,
+)
 
 
 class HarnessUnitTests(unittest.TestCase):
@@ -152,15 +159,15 @@ class HarnessUnitTests(unittest.TestCase):
             parsed = parse_existing_statuses(status_file)
             self.assertEqual(
                 parsed[("features/sample.feature", "Both engines")],
-                {"iced": "[x]", "gpui": "[?]"},
+                {"iced": "[x]", "gpui": "[?]", "web": "-"},
             )
             self.assertEqual(
                 parsed[("features/sample.feature", "Iced only")],
-                {"iced": "[?]", "gpui": "-"},
+                {"iced": "[?]", "gpui": "-", "web": "-"},
             )
             self.assertEqual(
                 parsed[("features/sample.feature", "Templated flow")],
-                {"iced": "[?]", "gpui": "[?]"},
+                {"iced": "[?]", "gpui": "[?]", "web": "-"},
             )
 
             # Updating gpui preserves iced [x], and reactivating @gpui flips '-' -> '[?]'.
@@ -183,7 +190,7 @@ class HarnessUnitTests(unittest.TestCase):
             parsed2 = parse_existing_statuses(status_file)
             self.assertEqual(
                 parsed2[("features/sample.feature", "Both engines")],
-                {"iced": "[x]", "gpui": "[ ]"},
+                {"iced": "[x]", "gpui": "[ ]", "web": "-"},
             )
             self.assertEqual(
                 set(parsed2.keys()),
@@ -194,8 +201,197 @@ class HarnessUnitTests(unittest.TestCase):
             )
             self.assertEqual(
                 parsed2[("features/sample.feature", "Iced only")],
-                {"iced": "[?]", "gpui": "[?]"},
+                {"iced": "[?]", "gpui": "[?]", "web": "-"},
             )
+
+    def test_status_tracker_parses_legacy_two_column_and_tracks_web_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            features = root / "features"
+            features.mkdir()
+            (features / "01_native.feature").write_text(
+                "@showcase @iced @gpui\n"
+                "Feature: Native\n"
+                "  Scenario: Desktop scenario\n"
+                "    Given the showcase application is running\n",
+                encoding="utf-8",
+            )
+            (features / "16_web.feature").write_text(
+                "@showcase @web\n"
+                "Feature: Web\n"
+                "  Scenario: Browser scenario\n"
+                "    Given the Web WASM showcase is open in \"fresh\" mode\n",
+                encoding="utf-8",
+            )
+            status_file = root / "BDD_STATUS.md"
+            status_file.write_text(
+                "| #   | Feature | Scenario | iced | gpui |\n"
+                "| --- | ------- | -------- | ---- | ---- |\n"
+                "| 1   | `features/01_native.feature` | Desktop scenario | [x] | [x] |\n",
+                encoding="utf-8",
+            )
+
+            legacy = parse_existing_statuses(status_file)
+            self.assertEqual(
+                legacy[("features/01_native.feature", "Desktop scenario")],
+                {"iced": "[x]", "gpui": "[x]"},
+            )
+
+            update_status_file(
+                engine="web",
+                executed={("features/16_web.feature", "Browser scenario"): True},
+                summary_note="web run (1/1 passed)",
+                status_path=status_file,
+                features_dir=features,
+            )
+            upgraded = parse_existing_statuses(status_file)
+            self.assertEqual(
+                upgraded[("features/01_native.feature", "Desktop scenario")],
+                {"iced": "[x]", "gpui": "[x]", "web": "-"},
+            )
+            self.assertEqual(
+                upgraded[("features/16_web.feature", "Browser scenario")],
+                {"iced": "-", "gpui": "-", "web": "[x]"},
+            )
+            content = status_file.read_text(encoding="utf-8")
+            self.assertIn("| #   | Feature | Scenario | iced | gpui | web |", content)
+            self.assertIn("web 1 active", content)
+
+    def test_web_static_server_mimes_readiness_and_cleanup(self) -> None:
+        import requests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            (dist / "index.html").write_text("<!doctype html><h1>ok</h1>", encoding="utf-8")
+            (dist / "ssr.html").write_text("<!doctype html><h1>ssr</h1>", encoding="utf-8")
+            (dist / "app.js").write_text("export default 1;", encoding="utf-8")
+            (dist / "app_bg.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+
+            server = WebStaticServer(dist)
+            base_url = server.start()
+            try:
+                self.assertGreater(server.port, 0)
+                self.assertTrue(base_url.startswith("http://127.0.0.1:"))
+
+                r_html = requests.get(server.url_for("/index.html"), timeout=2.0)
+                self.assertEqual(r_html.status_code, 200)
+                self.assertIn("text/html", r_html.headers["Content-Type"])
+
+                r_wasm = requests.get(server.url_for("/app_bg.wasm"), timeout=2.0)
+                self.assertEqual(r_wasm.status_code, 200)
+                self.assertEqual(r_wasm.headers["Content-Type"], "application/wasm")
+
+                r_js = requests.get(server.url_for("/app.js"), timeout=2.0)
+                self.assertEqual(r_js.status_code, 200)
+                self.assertEqual(r_js.headers["Content-Type"], "application/javascript")
+
+                r_ico = requests.get(server.url_for("/favicon.ico"), timeout=2.0)
+                self.assertEqual(r_ico.status_code, 204)
+            finally:
+                cleanup_registered_web_drivers()
+            self.assertEqual(server.port, 0)
+
+    def test_web_driver_helpers_review_html_and_utf8_runner_env(self) -> None:
+        import importlib.util
+
+        self.assertEqual(normalize_css_color("#0ea5e9"), "rgb(14, 165, 233)")
+        self.assertEqual(normalize_css_color("#0f8"), "rgb(0, 255, 136)")
+        self.assertEqual(normalize_css_color("RGB(14,  165,  233)"), "rgb(14, 165, 233)")
+
+        # H1: CSS transform matrix helper rejects none, identity 2D/3D, and malformed values.
+        for inactive in (
+            "",
+            "none",
+            "matrix(1, 0, 0, 1, 0, 0)",
+            "matrix(1.0001, 0, 0, 0.9999, 0.1, -0.1)",
+            "matrix(1, 1.22465e-16, -1.22465e-16, 1, 0, 0)",
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)",
+            "matrix(1, 2, 3)",
+            "matrix(NaN, 0, 0, 1, 0, 0)",
+            "rotate(12deg)",
+        ):
+            self.assertFalse(is_non_identity_css_transform(inactive), f"should reject {inactive!r}")
+
+        for active in (
+            "matrix(1.12, 0.24, -0.24, 1.12, 18, 0)",
+            "matrix(1, 0, 0, 1, 18, 0)",
+            "matrix(1.15, 0, 0, 1.15, 0, 0)",
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 18, 0, 0, 1)",
+        ):
+            self.assertTrue(is_non_identity_css_transform(active), f"should accept {active!r}")
+
+        # M9: WebStaticServer & WebShowcaseDriver error-path validation.
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_dir = Path(tmp) / "does-not-exist"
+            unstarted = WebStaticServer(missing_dir)
+            with self.assertRaisesRegex(RuntimeError, "has not been started"):
+                _ = unstarted.base_url
+            with self.assertRaisesRegex(FileNotFoundError, "dist directory not found"):
+                unstarted.start()
+
+            empty_dir = Path(tmp) / "empty-dist"
+            empty_dir.mkdir()
+            missing_entry = WebStaticServer(empty_dir)
+            with self.assertRaisesRegex(FileNotFoundError, "entrypoint missing"):
+                missing_entry.start()
+
+            bad_driver = WebShowcaseDriver(dist_dir=empty_dir)
+            with self.assertRaisesRegex(ValueError, "Unsupported Web showcase launch mode"):
+                bad_driver.launch(mode="invalid")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "web.log"
+            driver = WebShowcaseDriver(dist_dir=root, log_path=log_path)
+            driver._append_log("[console.log] boot ok", is_error=False)
+            driver.assert_no_browser_errors()
+            driver._append_log("[pageerror] TypeError: boom", is_error=True)
+            with self.assertRaisesRegex(AssertionError, "TypeError: boom"):
+                driver.assert_no_browser_errors()
+            self.assertIn("TypeError: boom", driver.read_logs())
+
+            # Verify fallback .webm video handling and 3-column review.html rendering.
+            art = ScenarioArtifacts(
+                root,
+                feature="features/16_web_showcase_e2e.feature",
+                scenario="SSR Hydration",
+                engine="web",
+            )
+            webm = art.video_path(passed=True, ext=".webm")
+            webm.write_bytes(b"fake-webm")
+            art.record_result(
+                ScenarioRecord(
+                    feature="features/16_web_showcase_e2e.feature",
+                    scenario="SSR Hydration",
+                    engine="web",
+                    passed=True,
+                    duration_s=1.2,
+                    frame_count=18,
+                    click_count=1,
+                    event_count=2,
+                    video_rel=webm.relative_to(root).as_posix(),
+                    trace_rel=None,
+                    screenshot_rel=None,
+                    log_rel=None,
+                )
+            )
+            review_html = generate_review_html(root).read_text(encoding="utf-8")
+            self.assertIn("<strong>WEB</strong>", review_html)
+            self.assertIn('src="videos/success/SSR_Hydration__web.webm"', review_html)
+            art.drop_previous()
+            self.assertFalse(webm.exists())
+
+        # Verify run_bdd.py sets UTF-8 environment variables for Windows safety.
+        spec = importlib.util.spec_from_file_location(
+            "run_bdd_mod", config.BDD_ROOT / "scripts" / "run_bdd.py"
+        )
+        assert spec is not None and spec.loader is not None
+        run_bdd_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run_bdd_mod)
+        behave_env = run_bdd_mod._build_behave_env("web")
+        self.assertEqual(behave_env["PYTHONUTF8"], "1")
+        self.assertEqual(behave_env["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(behave_env["DRAKI_BDD_ENGINE"], "web")
 
     def test_cross_platform_binary_path_and_key_helpers(self) -> None:
         with mock.patch.dict(

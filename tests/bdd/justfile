@@ -9,13 +9,19 @@ test-iced *args:
 test-gpui *args:
     python3 scripts/run_bdd.py --engine gpui {{ args }}
 
-test: test-iced test-gpui
+test-web *args:
+    python3 scripts/run_bdd.py --engine web {{ args }}
+
+test: test-iced test-gpui test-web
 
 test-one-iced scenario:
     python3 scripts/run_bdd.py --engine iced "{{ scenario }}"
 
 test-one-gpui scenario:
     python3 scripts/run_bdd.py --engine gpui "{{ scenario }}"
+
+test-one-web scenario:
+    python3 scripts/run_bdd.py --engine web "{{ scenario }}"
 
 review:
     PYTHONPATH=src python3 -c "from pathlib import Path; from draki_bdd.artifacts import generate_review_html; print(generate_review_html(Path('.tmp')))"

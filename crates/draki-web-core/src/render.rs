@@ -12,7 +12,8 @@ use crate::sanitize::{
     sanitize_svg_markup, sanitize_url_list,
 };
 pub(crate) use crate::sanitize::sanitize_url;
-use crate::style::{WebStyle, trim_float};
+use crate::style::{WebLength, WebSpacing, WebStyle, trim_float};
+use crate::syntax::{SYNTAX_HIGHLIGHT_CSS, tokenize_to_vnodes};
 use crate::vdom::{VElement, VHandlerFlags, VNamespace, VNode, serialize_vnodes_to_html};
 
 /// Flattened metadata snapshot of a rendered element used by tests and DOM reconciliation.
@@ -105,8 +106,8 @@ pub(crate) enum ComboboxElementRole {
 
 struct RenderCtx<'a, M> {
     next_id: usize,
-    #[cfg(feature = "chart")]
     theme: ThemeMode,
+    has_syntax_editor: bool,
     css_rules: Vec<String>,
     elements: Vec<RenderedElement>,
     handlers: BTreeMap<String, WebHandlers<M>>,
@@ -116,17 +117,22 @@ struct RenderCtx<'a, M> {
 
 impl<'a, M> RenderCtx<'a, M> {
     fn new(theme: ThemeMode, combobox_queries: Option<&'a BTreeMap<String, String>>) -> Self {
-        #[cfg(not(feature = "chart"))]
-        let _ = theme;
         Self {
             next_id: 0,
-            #[cfg(feature = "chart")]
             theme,
+            has_syntax_editor: false,
             css_rules: Vec::new(),
             elements: Vec::new(),
             handlers: BTreeMap::new(),
             combobox_queries,
             combobox_bindings: BTreeMap::new(),
+        }
+    }
+
+    fn ensure_syntax_css(&mut self) {
+        if !self.has_syntax_editor {
+            self.has_syntax_editor = true;
+            self.css_rules.push(SYNTAX_HIGHLIGHT_CSS.to_string());
         }
     }
 
@@ -144,20 +150,37 @@ impl<'a, M> RenderCtx<'a, M> {
         format!("dk-{}", self.next_id)
     }
 
-    fn push_pseudo_rules(
+    fn push_dark_and_pseudo_rules(
         &mut self,
         draki_id: &str,
+        dark: Option<&WebStyle>,
         hover: Option<&WebStyle>,
         active: Option<&WebStyle>,
         focus: Option<&WebStyle>,
     ) {
+        if let Some(dark_style) = dark {
+            let css = dark_style.to_important_inline_css();
+            if !css.is_empty() {
+                self.css_rules.push(format!(
+                    "[data-theme=\"dark\"] [data-draki-id=\"{draki_id}\"] {{ {css}; }}"
+                ));
+            }
+        }
         for (pseudo, style_opt) in [(":hover", hover), (":active", active), (":focus", focus)] {
             if let Some(style) = style_opt {
-                let css = style.to_inline_css();
+                let css = style.to_important_inline_css();
                 if !css.is_empty() {
                     self.css_rules
                         .push(format!("[data-draki-id=\"{draki_id}\"]{pseudo} {{ {css}; }}"));
                 }
+            }
+        }
+        if let Some(dark_hover) = dark.and_then(|d| d.hover.as_deref()) {
+            let css = dark_hover.to_important_inline_css();
+            if !css.is_empty() {
+                self.css_rules.push(format!(
+                    "[data-theme=\"dark\"] [data-draki-id=\"{draki_id}\"]:hover {{ {css}; }}"
+                ));
             }
         }
     }
@@ -301,7 +324,7 @@ pub fn render_document_html<M>(
            <title>{escaped_title}</title>\n\
            <style data-draki-styles>\n\
              *, *::before, *::after {{ box-sizing: border-box; }}\n\
-             html, body {{ margin: 0; padding: 0; min-height: 100%; background: {bg}; color: {fg}; font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }}\n\
+             html, body {{ margin: 0; padding: 0; min-height: 100%; background: {bg}; color: {fg}; --draki-editor-caret: {fg}; font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }}\n\
              {scoped}\n\
            </style>\n\
          </head>\n\
@@ -327,6 +350,27 @@ fn build_vnode<M: Clone>(
     if let Some(extra) = extra_style {
         merged_style.merge_from(extra);
     }
+
+    let mut merged_dark = merged_style.dark.as_deref().cloned();
+    if let Some(node_dark) = &node.dark_style {
+        match &mut merged_dark {
+            Some(existing) => existing.merge_from(node_dark),
+            None => merged_dark = Some(node_dark.clone()),
+        }
+    }
+    let mut merged_hover = merged_style.hover.as_deref().cloned();
+    if let Some(node_hover) = &node.hover_style {
+        match &mut merged_hover {
+            Some(existing) => existing.merge_from(node_hover),
+            None => merged_hover = Some(node_hover.clone()),
+        }
+    }
+    if ctx.theme.is_dark()
+        && let Some(ref dark) = merged_dark
+    {
+        merged_style.merge_from(dark);
+    }
+
     let key = resolve_reconcile_key(node, fallback_key);
     let handlers = VHandlerFlags::from_handlers(&node.handlers);
     let meta = NodeBuildMeta {
@@ -337,9 +381,10 @@ fn build_vnode<M: Clone>(
         handlers,
     };
 
-    ctx.push_pseudo_rules(
+    ctx.push_dark_and_pseudo_rules(
         &draki_id,
-        node.hover_style.as_ref(),
+        merged_dark.as_ref(),
+        merged_hover.as_ref(),
         node.active_style.as_ref(),
         node.focus_style.as_ref(),
     );
@@ -456,19 +501,37 @@ fn build_vnode<M: Clone>(
             placeholder,
             rows,
             disabled,
+            language,
         } => {
-            let rows_str = rows.map(|r| r.to_string());
-            let mut extra: Vec<(&str, &str)> = vec![("placeholder", placeholder.as_str())];
-            if let Some(r) = rows_str.as_deref() {
-                extra.push(("rows", r));
+            let trimmed_lang = language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(lang) = trimmed_lang {
+                ctx.ensure_syntax_css();
+                Some(build_syntax_text_editor_vnode(
+                    &meta,
+                    value,
+                    placeholder,
+                    *rows,
+                    *disabled,
+                    lang,
+                    ctx,
+                ))
+            } else {
+                let rows_str = rows.map(|r| r.to_string());
+                let mut extra: Vec<(&str, &str)> = vec![("placeholder", placeholder.as_str())];
+                if let Some(r) = rows_str.as_deref() {
+                    extra.push(("rows", r));
+                }
+                if *disabled {
+                    extra.push(("disabled", "true"));
+                }
+                ctx.push_element(&draki_id, "textarea", node, &extra, value.clone());
+                let mut el = build_html_element("textarea", &meta, &extra, Vec::new());
+                el.input_value = Some(value.clone());
+                Some(VNode::Element(el))
             }
-            if *disabled {
-                extra.push(("disabled", "true"));
-            }
-            ctx.push_element(&draki_id, "textarea", node, &extra, value.clone());
-            let mut el = build_html_element("textarea", &meta, &extra, Vec::new());
-            el.input_value = Some(value.clone());
-            Some(VNode::Element(el))
         }
         WebNodeKind::Checkbox {
             checked,
@@ -710,7 +773,7 @@ fn build_vnode<M: Clone>(
             }));
 
             ctx.css_rules.push(format!(
-                "[data-draki-id=\"{draki_id}\"]:hover > [data-draki-tooltip-content=\"true\"], [data-draki-id=\"{draki_id}\"]:focus-within > [data-draki-tooltip-content=\"true\"] {{ opacity: 1; visibility: visible; }}"
+                "[data-draki-id=\"{draki_id}\"]:hover > [data-draki-tooltip-content=\"true\"], [data-draki-id=\"{draki_id}\"]:focus-within > [data-draki-tooltip-content=\"true\"] {{ opacity: 1 !important; visibility: visible !important; }}"
             ));
 
             Some(VNode::Element(build_html_element(
@@ -918,6 +981,200 @@ struct NodeBuildMeta<'a, M> {
     node: &'a WebNode<M>,
     style: &'a WebStyle,
     handlers: VHandlerFlags,
+}
+
+fn build_syntax_text_editor_vnode<M>(
+    meta: &NodeBuildMeta<'_, M>,
+    value: &str,
+    placeholder: &str,
+    rows: Option<u32>,
+    disabled: bool,
+    language: &str,
+    ctx: &mut RenderCtx<'_, M>,
+) -> VNode {
+    let font_family = meta
+        .style
+        .font_family
+        .as_deref()
+        .unwrap_or("ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace");
+    let font_size = meta.style.font_size.unwrap_or(14.0);
+    let line_height = meta.style.line_height.unwrap_or(1.5);
+    let padding = meta
+        .style
+        .padding
+        .unwrap_or_else(|| WebSpacing::xy(12.0, 10.0));
+
+    // Container holds outer box/layout styling; `<pre>` and `<textarea>` share exact typography.
+    let mut wrap_style = WebStyle::new()
+        .position("relative")
+        .overflow(crate::style::WebOverflow::Hidden)
+        .width(meta.style.width.clone().unwrap_or(WebLength::Fill));
+    wrap_style.height = meta.style.height.clone();
+    wrap_style.min_width = meta.style.min_width.clone();
+    wrap_style.min_height = meta.style.min_height.clone();
+    wrap_style.max_width = meta.style.max_width.clone();
+    wrap_style.max_height = meta.style.max_height.clone();
+    wrap_style.margin = meta.style.margin;
+    wrap_style.background = meta.style.background;
+    wrap_style.background_css = meta.style.background_css.clone();
+    wrap_style.color = meta.style.color;
+    wrap_style.border = meta.style.border.clone();
+    wrap_style.border_radius = meta.style.border_radius;
+    wrap_style.shadow = meta.style.shadow.clone();
+    wrap_style.opacity = meta.style.opacity;
+    wrap_style.flex_grow = meta.style.flex_grow;
+    wrap_style.flex_shrink = meta.style.flex_shrink;
+    wrap_style.align_self = meta.style.align_self;
+
+    let wrap_draki_id = format!("{}__editor_wrap", meta.draki_id);
+    let mut wrap_meta_attrs = BTreeMap::new();
+    wrap_meta_attrs.insert("data-widget".to_string(), "text-editor".to_string());
+    wrap_meta_attrs.insert("data-language".to_string(), language.to_string());
+    wrap_meta_attrs.insert(
+        "data-draki-text-editor-wrapper".to_string(),
+        "true".to_string(),
+    );
+    ctx.elements.push(RenderedElement {
+        draki_id: wrap_draki_id.clone(),
+        tag: "div".to_string(),
+        id: None,
+        test_id: None,
+        classes: vec!["draki-text-editor".to_string()],
+        attrs: wrap_meta_attrs.clone(),
+        text_content: String::new(),
+    });
+
+    let mut shared_text_style = WebStyle::new()
+        .font_family(font_family)
+        .font_size(font_size)
+        .line_height(line_height)
+        .padding(padding)
+        .custom_prop("tab-size", "4")
+        .custom_prop("white-space", "pre-wrap")
+        .custom_prop("word-wrap", "break-word")
+        .custom_prop("overflow-wrap", "break-word");
+    if let Some(ls) = meta.style.letter_spacing {
+        shared_text_style = shared_text_style.letter_spacing(ls);
+    }
+
+    let mut pre_style = shared_text_style
+        .clone()
+        .position("absolute")
+        .z_index(0)
+        .margin(WebSpacing::all(0.0))
+        .overflow(crate::style::WebOverflow::Hidden)
+        .custom_prop("inset", "0")
+        .custom_prop("border", "0")
+        .custom_prop("pointer-events", "none");
+    if let Some(color) = meta.style.color {
+        pre_style = pre_style.text_color(color);
+    }
+
+    let pre_draki_id = format!("{}__syntax_layer", meta.draki_id);
+    let mut pre_meta_attrs = BTreeMap::new();
+    pre_meta_attrs.insert("aria-hidden".to_string(), "true".to_string());
+    pre_meta_attrs.insert("data-draki-syntax-layer".to_string(), "true".to_string());
+    pre_meta_attrs.insert("data-language".to_string(), language.to_string());
+    ctx.elements.push(RenderedElement {
+        draki_id: pre_draki_id.clone(),
+        tag: "pre".to_string(),
+        id: None,
+        test_id: None,
+        classes: vec!["draki-syntax-layer".to_string()],
+        attrs: pre_meta_attrs.clone(),
+        text_content: value.to_string(),
+    });
+
+    let mut pre_attrs = pre_meta_attrs;
+    pre_attrs.insert("data-draki-id".to_string(), pre_draki_id.clone());
+    pre_attrs.insert("class".to_string(), "draki-syntax-layer".to_string());
+    pre_attrs.insert("style".to_string(), pre_style.to_inline_css());
+
+    let mut token_vnodes = tokenize_to_vnodes(value, language);
+    if value.ends_with('\n') {
+        token_vnodes.push(VNode::Text(" ".to_string()));
+    }
+
+    let pre_vnode = VNode::Element(VElement {
+        tag: "pre".to_string(),
+        ns: VNamespace::Html,
+        draki_id: Some(pre_draki_id),
+        key: Some("syntax-layer".to_string()),
+        attrs: pre_attrs,
+        input_value: None,
+        input_checked: None,
+        is_void: false,
+        raw_html: None,
+        handlers: VHandlerFlags::default(),
+        children: token_vnodes,
+    });
+
+    let textarea_style = shared_text_style
+        .position("relative")
+        .z_index(1)
+        .display("block")
+        .width(WebLength::Fill)
+        .height(WebLength::Fill)
+        .margin(WebSpacing::all(0.0))
+        .bg_css("transparent")
+        .custom_prop("color", "transparent")
+        .custom_prop("caret-color", "var(--draki-editor-caret, #f4f4f5)")
+        .custom_prop("border", "0")
+        .custom_prop("outline", "none")
+        .custom_prop("resize", "vertical");
+
+    let rows_str = rows.map(|r| r.to_string());
+    let mut textarea_extra: Vec<(&str, &str)> = vec![
+        ("placeholder", placeholder),
+        ("data-draki-editor-input", "true"),
+        ("data-language", language),
+        ("spellcheck", "false"),
+        ("autocomplete", "off"),
+        ("autocorrect", "off"),
+        ("autocapitalize", "off"),
+    ];
+    if let Some(r) = rows_str.as_deref() {
+        textarea_extra.push(("rows", r));
+    }
+    if disabled {
+        textarea_extra.push(("disabled", "true"));
+    }
+
+    ctx.push_element(
+        meta.draki_id,
+        "textarea",
+        meta.node,
+        &textarea_extra,
+        value.to_string(),
+    );
+    let textarea_meta = NodeBuildMeta {
+        draki_id: meta.draki_id,
+        key: Some("editor-input".to_string()),
+        node: meta.node,
+        style: &textarea_style,
+        handlers: meta.handlers,
+    };
+    let mut textarea_el = build_html_element("textarea", &textarea_meta, &textarea_extra, Vec::new());
+    textarea_el.input_value = Some(value.to_string());
+
+    let mut wrap_attrs = wrap_meta_attrs;
+    wrap_attrs.insert("data-draki-id".to_string(), wrap_draki_id.clone());
+    wrap_attrs.insert("class".to_string(), "draki-text-editor".to_string());
+    wrap_attrs.insert("style".to_string(), wrap_style.to_inline_css());
+
+    VNode::Element(VElement {
+        tag: "div".to_string(),
+        ns: VNamespace::Html,
+        draki_id: Some(wrap_draki_id),
+        key: meta.key.as_ref().map(|k| format!("editor:{k}")),
+        attrs: wrap_attrs,
+        input_value: None,
+        input_checked: None,
+        is_void: false,
+        raw_html: None,
+        handlers: VHandlerFlags::default(),
+        children: vec![pre_vnode, VNode::Element(textarea_el)],
+    })
 }
 
 fn build_combobox_vnode<M>(
@@ -1395,12 +1652,20 @@ fn build_text_span_vnode(span: &WebTextSpan) -> VNode {
     } else if span.strikethrough {
         style = style.text_decoration("line-through");
     }
-    let tag = if span.code { "code" } else { "span" };
     let css = style.to_inline_css();
     let mut attrs = BTreeMap::new();
     if !css.is_empty() {
         attrs.insert("style".to_string(), css);
     }
+    let tag = if let Some(raw_href) = &span.href {
+        let safe_href = sanitize_url(raw_href, false).unwrap_or_else(|| "#".to_string());
+        attrs.insert("href".to_string(), safe_href);
+        "a"
+    } else if span.code {
+        "code"
+    } else {
+        "span"
+    };
     VNode::Element(VElement {
         tag: tag.to_string(),
         ns: VNamespace::Html,

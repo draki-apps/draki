@@ -10,10 +10,10 @@ import {
   Text,
   useUiState,
   type DrakiChild,
+  type DrakiElement,
   type DrakiStyleObject,
+  type EventHandler,
   type ListInput,
-  type RawFragment,
-  type RawHNode,
 } from "@draki/core";
 import type { UseVirtualizerHandle } from "./hook.ts";
 import {
@@ -48,6 +48,15 @@ function assertOptionalBool(tag: string, prop: string, value: unknown): void {
   }
 }
 
+function assertOptionalEventHandler(tag: string, prop: string, value: unknown): void {
+  if (value !== undefined && !isDrakiBinding(value)) {
+    throw new StaticEvalError(
+      `<${tag} ${prop}={...}> must be a declarative Draki action or event handler.`,
+      { tag, prop },
+    );
+  }
+}
+
 function resolveStaticMeasuredSizesForArray(
   tag: string,
   raw: unknown,
@@ -73,7 +82,11 @@ function assertValidVirtualId(tag: string, rawId: string): string {
   return trimmed;
 }
 
-type RenderItemFn<T> = (item: T, index: number, meta?: VirtualItem) => RawHNode | RawFragment;
+type RenderItemFn<T> = (
+  item: T,
+  index: number,
+  meta?: VirtualItem,
+) => DrakiElement;
 
 function isRenderableNode(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
@@ -161,6 +174,10 @@ export interface VirtualListProps<T> {
   stickyIndices?: readonly number[];
   measuredSizes?: Readonly<Record<number, number>> | unknown;
   throttleScroll?: boolean;
+  /** Auto-measure rendered variable-height items at runtime. */
+  measureItems?: boolean;
+  /** Optional callback receiving `(index, size)` or `VirtualItemMeasurement` when an item's measured size changes. */
+  onMeasureItem?: EventHandler;
   width?: number | string;
   height?: number | string;
   class?: string;
@@ -170,7 +187,7 @@ export interface VirtualListProps<T> {
   children?: RenderItemFn<T>;
 }
 
-export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
+export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
   const cfg = props.virtualizer?.config;
   const id = assertValidVirtualId("VirtualList", props.id ?? cfg?.id ?? "virtual-list");
 
@@ -194,14 +211,15 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
     props.measuredSizes !== undefined ? props.measuredSizes : cfg?.measuredSizes;
   const throttleScroll =
     props.throttleScroll !== undefined ? props.throttleScroll : cfg?.throttleScroll;
+  const measureItems =
+    props.measureItems !== undefined ? props.measureItems : cfg?.measureItems;
+  const onMeasureItem =
+    props.onMeasureItem !== undefined ? props.onMeasureItem : cfg?.onMeasureItem;
 
-  const estimateFn =
-    typeof props.estimateSize === "function"
-      ? props.estimateSize
-      : () => props.estimateSize ?? cfg?.estimateSize ?? 40;
-  const nominalSize = typeof props.estimateSize === "number"
-    ? props.estimateSize
-    : (cfg?.estimateSize ?? 40);
+  const nominalSize =
+    typeof props.estimateSize === "number" ? props.estimateSize : (cfg?.estimateSize ?? 40);
+  const estimateFn: (index: number) => number =
+    typeof props.estimateSize === "function" ? props.estimateSize : () => nominalSize;
 
   assertNonNegativeFinite("VirtualList", "estimateSize", nominalSize);
   assertNonNegativeInt("VirtualList", "overscan", overscan);
@@ -211,6 +229,8 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
   assertNonNegativeFinite("VirtualList", "scrollMargin", scrollMargin);
   assertNonNegativeFinite("VirtualList", "initialOffset", initialOffset);
   assertOptionalBool("VirtualList", "throttleScroll", throttleScroll);
+  assertOptionalBool("VirtualList", "measureItems", measureItems);
+  assertOptionalEventHandler("VirtualList", "onMeasureItem", onMeasureItem);
   if (props.viewportSize !== undefined) {
     assertNonNegativeFinite("VirtualList", "viewportSize", props.viewportSize);
   }
@@ -253,6 +273,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
           viewportSize: effectiveViewport,
           stickyIndices: [...stickyIndices],
           ...(throttleScroll !== undefined ? { throttleScroll } : {}),
+          ...(measureItems !== undefined ? { measureItems } : {}),
         }}
         items={props.items as ListInput<T>}
         scrollOffset={scrollOffset}
@@ -264,6 +285,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): RawHNode {
             }
           : {})}
         {...(measuredSizes !== undefined ? { measuredSizes } : {})}
+        {...(onMeasureItem !== undefined ? { onMeasureItem } : {})}
         class={props.class}
         className={props.className}
         style={scrollStyle}
@@ -388,6 +410,10 @@ export interface VirtualGridProps<T> {
   initialOffset?: number;
   measuredSizes?: Readonly<Record<number, number>> | unknown;
   throttleScroll?: boolean;
+  /** Auto-measure rendered variable-height items at runtime. */
+  measureItems?: boolean;
+  /** Optional callback receiving `(index, size)` or `VirtualItemMeasurement` when an item's measured size changes. */
+  onMeasureItem?: EventHandler;
   width?: number | string;
   height?: number | string;
   class?: string;
@@ -397,7 +423,7 @@ export interface VirtualGridProps<T> {
   children?: RenderItemFn<T>;
 }
 
-export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
+export function VirtualGrid<T>(props: VirtualGridProps<T>): DrakiElement {
   const cfg = props.virtualizer?.config;
   const id = assertValidVirtualId("VirtualGrid", props.id ?? cfg?.id ?? "virtual-grid");
 
@@ -428,12 +454,14 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
     props.measuredSizes !== undefined ? props.measuredSizes : cfg?.measuredSizes;
   const throttleScroll =
     props.throttleScroll !== undefined ? props.throttleScroll : cfg?.throttleScroll;
-  const estimateFn =
-    typeof props.estimateSize === "function"
-      ? props.estimateSize
-      : () => props.estimateSize ?? cfg?.estimateSize ?? 120;
+  const measureItems =
+    props.measureItems !== undefined ? props.measureItems : cfg?.measureItems;
+  const onMeasureItem =
+    props.onMeasureItem !== undefined ? props.onMeasureItem : cfg?.onMeasureItem;
   const nominalSize =
     typeof props.estimateSize === "number" ? props.estimateSize : (cfg?.estimateSize ?? 120);
+  const estimateFn: (index: number) => number =
+    typeof props.estimateSize === "function" ? props.estimateSize : () => nominalSize;
 
   assertNonNegativeFinite("VirtualGrid", "estimateSize", nominalSize);
   assertNonNegativeInt("VirtualGrid", "overscan", overscan);
@@ -444,6 +472,8 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
   assertNonNegativeFinite("VirtualGrid", "scrollMargin", scrollMargin);
   assertNonNegativeFinite("VirtualGrid", "initialOffset", initialOffset);
   assertOptionalBool("VirtualGrid", "throttleScroll", throttleScroll);
+  assertOptionalBool("VirtualGrid", "measureItems", measureItems);
+  assertOptionalEventHandler("VirtualGrid", "onMeasureItem", onMeasureItem);
   if (props.viewportSize !== undefined) {
     assertNonNegativeFinite("VirtualGrid", "viewportSize", props.viewportSize);
   }
@@ -483,6 +513,7 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
           viewportSize: effectiveViewport,
           stickyIndices: cfg?.stickyIndices ? [...cfg.stickyIndices] : [],
           ...(throttleScroll !== undefined ? { throttleScroll } : {}),
+          ...(measureItems !== undefined ? { measureItems } : {}),
         }}
         items={props.items as ListInput<T>}
         scrollOffset={scrollOffset}
@@ -494,6 +525,7 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
             }
           : {})}
         {...(measuredSizes !== undefined ? { measuredSizes } : {})}
+        {...(onMeasureItem !== undefined ? { onMeasureItem } : {})}
         class={props.class}
         className={props.className}
         style={scrollStyle}
@@ -549,7 +581,7 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
     byLane[vi.lane]!.push(vi);
   }
 
-  const track: RawHNode = (
+  const track: DrakiElement = (
     <Row
       style={{ width: "100%", ...(columnGap > 0 ? { gap: columnGap } : {}) }}
       data-virtual-track={id}
@@ -602,7 +634,7 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): RawHNode {
 
 export interface VirtualTableColumn<T> {
   id: string;
-  header: string | RawHNode;
+  header: string | DrakiElement;
   width?: number | string;
   cell: (item: T, index: number, meta?: VirtualItem) => DrakiChild;
 }
@@ -623,6 +655,10 @@ export interface VirtualTableProps<T> {
   initialOffset?: number;
   measuredSizes?: Readonly<Record<number, number>> | unknown;
   throttleScroll?: boolean;
+  /** Auto-measure rendered variable-height items at runtime. */
+  measureItems?: boolean;
+  /** Optional callback receiving `(index, size)` or `VirtualItemMeasurement` when an item's measured size changes. */
+  onMeasureItem?: EventHandler;
   width?: number | string;
   height?: number | string;
   class?: string;
@@ -630,7 +666,7 @@ export interface VirtualTableProps<T> {
   style?: DrakiStyleObject;
 }
 
-export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
+export function VirtualTable<T>(props: VirtualTableProps<T>): DrakiElement {
   const cfg = props.virtualizer?.config;
   const id = assertValidVirtualId("VirtualTable", props.id ?? cfg?.id ?? "virtual-table");
 
@@ -671,6 +707,10 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
     props.measuredSizes !== undefined ? props.measuredSizes : cfg?.measuredSizes;
   const throttleScroll =
     props.throttleScroll !== undefined ? props.throttleScroll : cfg?.throttleScroll;
+  const measureItems =
+    props.measureItems !== undefined ? props.measureItems : cfg?.measureItems;
+  const onMeasureItem =
+    props.onMeasureItem !== undefined ? props.onMeasureItem : cfg?.onMeasureItem;
 
   assertNonNegativeFinite("VirtualTable", "estimateRowHeight", rowHeight);
   assertNonNegativeFinite("VirtualTable", "headerHeight", headerHeight);
@@ -680,6 +720,8 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
   assertNonNegativeFinite("VirtualTable", "paddingEnd", paddingEnd);
   assertNonNegativeFinite("VirtualTable", "initialOffset", initialOffset);
   assertOptionalBool("VirtualTable", "throttleScroll", throttleScroll);
+  assertOptionalBool("VirtualTable", "measureItems", measureItems);
+  assertOptionalEventHandler("VirtualTable", "onMeasureItem", onMeasureItem);
   if (props.viewportSize !== undefined) {
     assertNonNegativeFinite("VirtualTable", "viewportSize", props.viewportSize);
   }
@@ -691,7 +733,7 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
   const columnStyle = (col: VirtualTableColumn<T>): DrakiStyleObject =>
     col.width !== undefined ? { width: col.width } : { flex: 1 };
 
-  const renderCells = (item: T, index: number, meta?: VirtualItem): RawHNode[] =>
+  const renderCells = (item: T, index: number, meta?: VirtualItem): DrakiElement[] =>
     props.columns.map((col) => (
       <Container style={columnStyle(col)} data-virtual-cell={col.id}>
         {normalizeCellChild(col.cell(item, index, meta))}
@@ -754,6 +796,7 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
           stickyIndices: cfg?.stickyIndices ? [...cfg.stickyIndices] : [],
           stickyHeader,
           ...(throttleScroll !== undefined ? { throttleScroll } : {}),
+          ...(measureItems !== undefined ? { measureItems } : {}),
         }}
         items={props.items as ListInput<T>}
         scrollOffset={scrollOffset}
@@ -765,6 +808,7 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): RawHNode {
             }
           : {})}
         {...(measuredSizes !== undefined ? { measuredSizes } : {})}
+        {...(onMeasureItem !== undefined ? { onMeasureItem } : {})}
         header={headerRow}
         class={props.class}
         className={props.className}

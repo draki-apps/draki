@@ -1029,6 +1029,27 @@ impl<A: WebApplication> WebController<A> {
         false
     }
 
+    /// Dispatches a link click event (`on_link_click`) on a markdown or container element.
+    pub fn click_markdown_link(&mut self, target: &str, href: impl Into<String>) -> bool {
+        let Some(draki_id) = self
+            .resolve_draki_id(target)
+            .or_else(|| target.strip_prefix('#').and_then(|s| self.resolve_draki_id(s)))
+        else {
+            return false;
+        };
+        let cb = self
+            .rendered
+            .handlers
+            .get(&draki_id)
+            .and_then(|h| h.on_link_click.clone());
+        if let Some(cb) = cb {
+            let msg = cb(href.into());
+            self.dispatch(msg);
+            return true;
+        }
+        false
+    }
+
     /// Dispatches an element resize observation `(width, height)` to the matching element.
     pub fn resize(&mut self, target: &str, width: f32, height: f32) -> bool {
         if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
@@ -1037,17 +1058,20 @@ impl<A: WebApplication> WebController<A> {
         let Some(draki_id) = self.resolve_draki_id(target) else {
             return false;
         };
-        let cb = self
+        let (single, many) = self
             .rendered
             .handlers
             .get(&draki_id)
-            .and_then(|h| h.on_resize.clone());
-        if let Some(cb) = cb {
-            let msg = cb((width, height));
-            self.dispatch(msg);
-            return true;
+            .map(|h| (h.on_resize.clone(), h.on_resize_many.clone()))
+            .unwrap_or((None, None));
+        let mut messages = Vec::new();
+        if let Some(cb) = single {
+            messages.push(cb((width, height)));
         }
-        false
+        if let Some(cb) = many {
+            messages.extend(cb((width, height)));
+        }
+        self.dispatch_batch(messages)
     }
 
     /// Dispatches a route navigation command into the application.
@@ -1766,6 +1790,10 @@ impl<A: WebApplication> WebTestDriver<A> {
 
     pub fn scroll(&mut self, target: &str, offset: f32) -> bool {
         self.controller.scroll(target, offset)
+    }
+
+    pub fn click_markdown_link(&mut self, target: &str, href: impl Into<String>) -> bool {
+        self.controller.click_markdown_link(target, href)
     }
 
     pub fn resize(&mut self, target: &str, width: f32, height: f32) -> bool {

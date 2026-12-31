@@ -22,10 +22,12 @@ from draki_bdd.artifacts import (  # noqa: E402
 )
 from draki_bdd.driver import DrakiAppDriver, cleanup_registered_drivers  # noqa: E402
 from draki_bdd.status_tracker import update_status_file  # noqa: E402
+from draki_bdd.web_driver import WebShowcaseDriver, cleanup_registered_web_drivers  # noqa: E402
 
 
 def _force_cleanup(*_args) -> None:
     cleanup_registered_drivers()
+    cleanup_registered_web_drivers()
 
 
 def before_all(context) -> None:
@@ -35,7 +37,7 @@ def before_all(context) -> None:
             previous = signal.getsignal(sig)
 
             def _handler(signum, frame, _prev=previous):
-                cleanup_registered_drivers()
+                _force_cleanup()
                 if callable(_prev):
                     _prev(signum, frame)
                 raise SystemExit(128 + signum)
@@ -60,10 +62,16 @@ def before_scenario(context, scenario) -> None:
         scenario=scenario.name,
         engine=context.engine,
     )
-    context.app = DrakiAppDriver(
-        engine=context.engine,
-        log_path=context.scenario_artifacts.log_path(),
-    )
+    if context.engine == "web":
+        context.app = WebShowcaseDriver(
+            dist_dir=config.default_web_dist_dir(),
+            log_path=context.scenario_artifacts.log_path(),
+        )
+    else:
+        context.app = DrakiAppDriver(
+            engine=context.engine,
+            log_path=context.scenario_artifacts.log_path(),
+        )
     context.last_snapshot = None
     context.measured_width = None
     context.measured_y = None
@@ -73,7 +81,7 @@ def after_scenario(context, scenario) -> None:
     passed = scenario.status == "passed"
     duration_s = time.monotonic() - getattr(context, "scenario_started_at", time.monotonic())
     artifacts: ScenarioArtifacts = context.scenario_artifacts
-    app: DrakiAppDriver | None = getattr(context, "app", None)
+    app: DrakiAppDriver | WebShowcaseDriver | None = getattr(context, "app", None)
 
     artifacts.drop_previous()
     video_path = artifacts.video_path(passed=passed)
@@ -146,7 +154,7 @@ def after_scenario(context, scenario) -> None:
 
 
 def after_all(context) -> None:
-    cleanup_registered_drivers()
+    _force_cleanup()
     review = generate_review_html(context.artifacts_root)
     print(f"[draki-bdd] Video review dashboard written to {review}")
     executed: dict[tuple[str, str], bool] = getattr(context, "executed", {})

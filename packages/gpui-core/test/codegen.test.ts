@@ -50,6 +50,7 @@ import {
   screenshot,
   setActiveStylePlugin,
   snapToEnd,
+  structSchema,
   useMarkdown,
   useParams,
   useRoute,
@@ -72,6 +73,8 @@ import { jsx, jsxs } from "@draki/core/jsx-runtime";
 import { clearRegisteredLotties } from "../../core/src/lottie/bake.ts";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { GpuiMarkdown, generateGpuiAppRs, gpui, gpuiTarget } from "../src/index.ts";
+import { emitIrExpr } from "../src/emit/expr.ts";
+import { AutoMessageCollector } from "../src/state_emit.ts";
 
 function assertValidRustSyntax(code: string): void {
   const res = spawnSync("rustfmt", ["--edition", "2024"], {
@@ -5989,5 +5992,631 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
         'if let Some(__c) = __draki_parse_hex_color(AsRef::<str>::as_ref(&draki_ops::select_str(state.active, "#ffffff", "#cbd5e1"))) { __el = __el.text_color(__c); }',
       ),
     );
+  });
+
+  test("emits GPUI <ScrollArea onScroll> with non-deprecated .on_scroll, window.defer, threshold guard, payload setters, unit actions, and keyed setters", () => {
+    const onContractScroll = createContractAction<[number]>("OnScroll", { payload: true });
+    const onContractScrolledUnit = createContractAction("ScrolledUnit");
+
+    const contract: RustContractSpec = {
+      rsPath: "/tmp/draki-gpui-scroll/app/page.rs",
+      structName: "ScrollContract",
+      messageName: "Message",
+      hasNewConstructor: false,
+      fields: [],
+      enums: [],
+      methods: [
+        {
+          kind: "action",
+          name: "on_scroll",
+          params: [{ name: "y", rustType: "f32" }],
+          onMount: false,
+        },
+        {
+          kind: "action",
+          name: "scrolled_unit",
+          params: [],
+          onMount: false,
+        },
+      ],
+    };
+
+    const pageEval = runWithEvalContext({}, (ctx) => {
+      const [scrollY, setScrollY] = useUiState(0.5, "scrollY");
+      const [scrollPx, setScrollPx] = useUiState(0, "scrollPx");
+      const [scrollText, setScrollText] = useUiState("", "scrollText");
+      const [didScroll, setDidScroll] = useUiState(false, "didScroll");
+      const [panes] = useUiState([{ id: "left" }, { id: "right" }], "panes");
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          class: "w-full h-full gap-2",
+          children: [
+            jsx(Text, { children: [scrollY, " / ", scrollPx, " / ", scrollText, " / ", didScroll] }),
+            jsx(ScrollArea, {
+              id: "float-feed",
+              onScroll: setScrollY,
+              children: jsx(Text, { children: "Float feed" }),
+            }),
+            jsx(ScrollArea, {
+              id: "int-feed",
+              onScroll: setScrollPx,
+              children: jsx(Text, { children: "Int feed" }),
+            }),
+            jsx(ScrollArea, {
+              id: "str-feed",
+              onScroll: setScrollText.format("Y={}"),
+              children: jsx(Text, { children: "String feed" }),
+            }),
+            jsx(ScrollArea, {
+              id: "unit-local-feed",
+              onScroll: setDidScroll(true),
+              children: jsx(Text, { children: "Unit local" }),
+            }),
+            jsx(ScrollArea, {
+              id: "contract-payload-feed",
+              onScroll: onContractScroll,
+              children: jsx(Text, { children: "Contract payload" }),
+            }),
+            jsx(ScrollArea, {
+              id: "contract-unit-feed",
+              onScroll: onContractScrolledUnit,
+              children: jsx(Text, { children: "Contract unit" }),
+            }),
+            jsx(For, {
+              each: panes,
+              key: (p) => p.id,
+              children: (p) => {
+                const [paneY, setPaneY] = useUiState(0.5, "paneY");
+                return jsx(ScrollArea, {
+                  onScroll: setPaneY,
+                  children: jsx(Text, { children: [p.id, ":", paneY] }),
+                });
+              },
+            }),
+          ],
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-scroll/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-scroll/app/page.tsx",
+            rsPath: contract.rsPath,
+            contract,
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-scroll/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    // Must use GPUI 0.3's non-deprecated `.on_scroll`, never deprecated `.on_scroll_wheel`.
+    assert.ok(code.includes(".on_scroll({"));
+    assert.ok(!code.includes(".on_scroll_wheel("));
+    assert.ok(code.includes("window.defer(cx, move |window, cx|"));
+    assert.ok(code.includes("(-f32::from(__draki_scroll_h_d.offset().y)).max(0.0_f32)"));
+    assert.ok(code.includes("(__draki_scroll_y - __draki_scroll_last_d.get()).abs() >= 0.5_f32"));
+    assert.ok(code.includes("__draki_scroll_last_d.set(__draki_scroll_y);"));
+
+    // Payload setter variants (float f32, int i32, formatted String, contract f32)
+    assert.ok(code.includes("UiMessage::SetScrollY(__draki_scroll_y)"));
+    assert.ok(code.includes("UiMessage::SetScrollPx(__draki_scroll_y.round() as i32)"));
+    assert.ok(code.includes("UiMessage::FormatScrollText(__draki_scroll_y.to_string())"));
+    assert.ok(code.includes("page_home_msg::Message::OnScroll(__draki_scroll_y)"));
+
+    // Unit actions (both local and contract)
+    assert.ok(code.includes("UiMessage::SetDidScroll"));
+    assert.ok(code.includes("page_home_msg::Message::ScrolledUnit"));
+
+    // Keyed <For> scoped ScrollArea setter pre-binds and clones __draki_scope_key for defer
+    assert.ok(code.includes("SetPaneY(String, f32)"));
+    assert.ok(code.includes("let __draki_scope_key = item.id.to_string();"));
+    assert.ok(code.includes("let __draki_scope_key = __draki_scope_key.clone();"));
+    assert.ok(code.includes("UiMessage::SetPaneY(__draki_scope_key.clone(), __draki_scroll_y)"));
+  });
+
+  test("emits GPUI nested structs (depth-first deduplicated), empty schema-backed struct lists, set_struct, literal_struct, literal_struct_list, and nested field paths", () => {
+    const taskSchema = structSchema({
+      id: "string",
+      title: "string",
+      done: "bool",
+      score: "float",
+      meta: {
+        author: "string",
+        views: "int",
+        verified: "bool",
+      },
+      subtasks: [{ label: "string", done: "bool" }],
+    });
+
+    const pageEval = runWithEvalContext({}, (ctx) => {
+      const [otherUser] = useUiState(
+        {
+          name: "Grace",
+          profile: {
+            fullBio: "Compiler pioneer",
+            level: 9,
+            verified: true,
+            address: { city: "NYC", zipCode: 10001 },
+          },
+          badges: [{ id: 1, title: "Legend" }],
+        },
+        "otherUser",
+      );
+
+      const [user, setUser] = useUiState(
+        {
+          name: "Ada",
+          profile: {
+            fullBio: "Rust dev",
+            level: 3,
+            verified: false,
+            address: { city: "London", zipCode: 20002 },
+          },
+          badges: [{ id: 1, title: "Core" }],
+        },
+        "user",
+      );
+
+      const [tasks, setTasks] = useUiState([], { name: "tasks", schema: taskSchema });
+
+      const [metrics, setMetrics] = useUiState(
+        { label: "CPU", usage: 0, samples: [] },
+        {
+          name: "metrics",
+          schema: { label: "string", usage: "float", samples: [{ ts: "int", val: "float" }] },
+        },
+      );
+
+      const [boards] = useUiState([{ id: "b1", title: "Board 1" }], "boards");
+      const topAuthors = tasks.map((t) => t.meta.author);
+      const topViews = tasks.map((t) => t.meta.views);
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          class: "gap-2 p-4",
+          children: [
+            jsx(Text, {
+              children: [
+                user.profile.fullBio,
+                " @ ",
+                user.profile.address.city,
+                " cpu=",
+                metrics.usage,
+                " authors=",
+                topAuthors.len(),
+                " views=",
+                topViews.len(),
+              ],
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("profile.fullBio", "Systems dev"),
+              children: "SetBio",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("profile.address.zipCode", 30303),
+              children: "SetZip",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("profile", {
+                fullBio: "Updated",
+                level: user.profile.level.add(1),
+                verified: true,
+                address: { city: "Paris", zipCode: 75001 },
+              }),
+              children: "SetWholeProfile",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("profile", otherUser.profile),
+              children: "CopyProfile",
+            }),
+            jsx(Button, {
+              onClick: setUser.toggleField("profile.verified"),
+              children: "ToggleVerified",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("badges", [{ id: 2, title: "Lead" }]),
+              children: "SetBadges",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("badges", otherUser.badges),
+              children: "CopyBadges",
+            }),
+            jsx(Button, {
+              onClick: setUser.set(otherUser),
+              children: "CopyUser",
+            }),
+            jsx(Button, {
+              onClick: setUser.set({
+                name: "Linus",
+                profile: {
+                  fullBio: "Kernel",
+                  level: 10,
+                  verified: true,
+                  address: { city: "Helsinki", zipCode: 100 },
+                },
+                badges: [],
+              }),
+              children: "SetLiteralUser",
+            }),
+            jsx(Button, {
+              onClick: setMetrics.setField("samples", [{ ts: 1, val: 0.75 }]),
+              children: "AddSample",
+            }),
+            jsx(Button, {
+              onClick: setTasks.push({
+                id: "t1",
+                title: "Ship Wave 2",
+                done: false,
+                score: 9.5,
+                meta: { author: user.name, views: 1, verified: false },
+                subtasks: [{ label: "GPUI", done: true }],
+              }),
+              children: "PushTask",
+            }),
+            jsx(Button, {
+              onClick: setTasks.updateAt(0, { title: "Done", "meta.views": 42 }),
+              children: "UpdateTaskNested",
+            }),
+            jsx(Button, {
+              onClick: setTasks.setFieldAt(0, "meta.author", user.profile.fullBio),
+              children: "SetTaskAuthor",
+            }),
+            jsx(Button, {
+              onClick: setTasks.toggleAt(0, "meta.verified"),
+              children: "ToggleTaskVerified",
+            }),
+            jsx(For, {
+              each: boards,
+              key: (b) => b.id,
+              children: (b) => {
+                const [cfg, setCfg] = useUiState(
+                  { info: { label: "Init", pinned: false } },
+                  "cfg",
+                );
+                return jsxs(Row, {
+                  children: [
+                    jsx(Text, { children: [b.title, ":", cfg.info.label] }),
+                    jsx(Button, {
+                      onClick: setCfg.toggleField("info.pinned"),
+                      children: "PinBoard",
+                    }),
+                    jsx(Button, {
+                      onClick: setCfg.setField("info.label", "Updated"),
+                      children: "RenameBoard",
+                    }),
+                  ],
+                });
+              },
+            }),
+          ],
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-nested/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-nested/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-nested/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+
+    // Depth-first struct emission: Address before Profile before User; Meta & SubtasksItem before TasksItem
+    const addrIdx = code.indexOf("pub struct UiUserProfileAddress {");
+    const profIdx = code.indexOf("pub struct UiUserProfile {");
+    const userIdx = code.indexOf("pub struct UiUser {");
+    assert.ok(addrIdx > 0 && profIdx > addrIdx && userIdx > profIdx);
+
+    const metaIdx = code.indexOf("pub struct UiTasksItemMeta {");
+    const subIdx = code.indexOf("pub struct UiTasksItemSubtasksItem {");
+    const taskIdx = code.indexOf("pub struct UiTasksItem {");
+    assert.ok(metaIdx > 0 && subIdx > 0 && taskIdx > metaIdx && taskIdx > subIdx);
+
+    // Empty schema-backed struct_list & empty nested struct_list use Vec::new()
+    assert.ok(code.includes("pub tasks: Vec<UiTasksItem>,"));
+    assert.ok(code.includes("tasks: Vec::new(),"));
+    assert.ok(code.includes("samples: Vec::new()"));
+
+    // Nested field paths in set_struct_field, toggle_struct_field, update_struct_at, toggle_struct_at
+    assert.ok(code.includes('self.user.profile.full_bio = "Systems dev".to_string();'));
+    assert.ok(code.includes("self.user.profile.address.zip_code = 30303;"));
+    assert.ok(code.includes("self.user.profile.verified = !self.user.profile.verified;"));
+    assert.ok(code.includes("self.user.profile = UiUserProfile {"));
+    assert.ok(code.includes("self.user.badges = vec![UiUserBadgesItem {"));
+    assert.ok(code.includes("self.user = UiUser {"));
+    assert.ok(code.includes("self.user = v;"));
+    assert.ok(code.includes("self.tasks.push(UiTasksItem {"));
+    assert.ok(code.includes("__item.meta.views = 42;"));
+    assert.ok(code.includes("__item.meta.author = v;"));
+    assert.ok(code.includes("__item.meta.verified = !__item.meta.verified;"));
+
+    // Cross-struct nominal conversion for CopyUser / CopyProfile / CopyBadges
+    assert.ok(code.includes("let __draki_src = &state.other_user;"));
+    assert.ok(code.includes("page_home::UiUser {"));
+    assert.ok(code.includes("page_home::UiUserProfile {"));
+    assert.ok(code.includes("page_home::UiUserBadgesItem {"));
+
+    // Copy nested field in .map does not emit .clone(), while String nested field does
+    assert.match(code, /draki_ops::map\(&state\.tasks, \|(__u\d+)\| \1\.meta\.author\.clone\(\)\)/);
+    assert.match(code, /draki_ops::map\(&state\.tasks, \|(__u\d+)\| \1\.meta\.views\)/);
+
+    // Scoped nested struct read and mutation
+    assert.ok(code.includes('state.cfg.get(&item.id.to_string()).map(|s| s.info.label.as_str()).unwrap_or("Init")'));
+    assert.ok(code.includes("__entry.info.pinned = !__entry.info.pinned;"));
+    assert.ok(code.includes('.info.label = "Updated".to_string();'));
+
+    // Direct emitIrExpr coverage for literal_struct and literal_struct_list (including empty)
+    const collector = new AutoMessageCollector(pageEval.local_states ?? []);
+    const exprCtx = {
+      mode: { kind: "routed_page" as const, pages: [] },
+      uiStateModPath: "page_home",
+      autoMessages: collector,
+    };
+    const litStructRust = emitIrExpr(
+      {
+        kind: "literal_struct",
+        struct_name: "UiUserProfileAddress",
+        fields: {
+          city: { kind: "literal_string", value: "Tokyo" },
+          zip_code: { kind: "literal_number", value: 1000001 },
+        },
+      },
+      exprCtx,
+    );
+    assert.equal(
+      litStructRust,
+      'page_home::UiUserProfileAddress { city: "Tokyo".to_string(), zip_code: 1000001 }',
+    );
+    const emptyListRust = emitIrExpr(
+      { kind: "literal_struct_list", struct_name: "UiTasksItem", items: [] },
+      exprCtx,
+    );
+    assert.equal(emptyListRust, "Vec::<page_home::UiTasksItem>::new()");
+    const nonEmptyListRust = emitIrExpr(
+      {
+        kind: "literal_struct_list",
+        struct_name: "UiUserBadgesItem",
+        items: [
+          { id: { kind: "literal_number", value: 7 }, title: { kind: "literal_string", value: "Star" } },
+        ],
+      },
+      exprCtx,
+    );
+    assert.equal(
+      nonEmptyListRust,
+      'vec![page_home::UiUserBadgesItem { id: 7, title: "Star".to_string() }]',
+    );
+  });
+
+  test("emits GPUI dynamic_dark_styles, dynamic_states.hovered (pre-evaluated Copy bindings), and all 7 dynamic transform keys", () => {
+    // 1. Without `transform` string -> must NOT emit __draki_parse_css_translate
+    const noTransformStrEval = runWithEvalContext({}, (ctx) => {
+      const [tx] = useUiState(12, "tx");
+      const [ty] = useUiState(-4, "ty");
+      const [s] = useUiState(1.1, "s");
+      const [sx] = useUiState(1.2, "sx");
+      const [sy] = useUiState(0.9, "sy");
+      const [deg] = useUiState(15, "deg");
+      const [hoverBg] = useUiState("#2563eb", "hoverBg");
+      const [darkBg] = useUiState("#0f172a", "darkBg");
+      const [darkFg] = useUiState("#f8fafc", "darkFg");
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          class: "gap-3 p-4",
+          children: [
+            jsx(Container, {
+              class: "w-40 h-20 bg-blue-600 dark:bg-neutral-800",
+              style: {
+                translateX: tx,
+                translateY: ty,
+                scale: s,
+                scaleX: sx,
+                scaleY: sy,
+                rotate: deg,
+              },
+              hoverStyle: {
+                backgroundColor: "#1d4ed8",
+                borderColor: hoverBg,
+                translateY: ty,
+                scale: 1.05,
+              },
+              darkStyle: {
+                backgroundColor: darkBg,
+                color: darkFg,
+                opacity: sy,
+              },
+              children: jsx(Text, {
+                darkStyle: { color: darkFg },
+                children: "Card",
+              }),
+            }),
+            jsx(Button, {
+              class: "bg-blue-600 hover:bg-blue-500",
+              hoverStyle: { backgroundColor: hoverBg, translateX: tx, translateY: ty },
+              darkStyle: { backgroundColor: darkBg },
+              children: "Action",
+            }),
+          ],
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code1 = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-dyn-states/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-dyn-states/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: noTransformStrEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-dyn-states/src/generated",
+    );
+
+    assertValidRustSyntax(code1);
+    assert.ok(!code1.includes("fn __draki_parse_css_translate("));
+    assert.ok(code1.includes("fn __draki_parse_hex_color("));
+    // translateX & translateY -> .relative().left(gpui::px(...)).top(gpui::px(...))
+    assert.ok(code1.includes(".relative().left(gpui::px((state.tx) as f32)).top(gpui::px((state.ty) as f32))"));
+    // Fixed-size container scales width & height cleanly with GPUI Styled methods
+    assert.ok(code1.includes("let __draki_sc: f32 = ((state.s) as f32).max(0.0_f32);"));
+    assert.ok(code1.includes("__el = __el.w(gpui::px(160.0_f32 * __draki_sc));"));
+    assert.ok(code1.includes("__el = __el.h(gpui::px(80.0_f32 * __draki_sc));"));
+    assert.ok(code1.includes("__el = __el.w(gpui::px(160.0_f32 * ((state.sx) as f32).max(0.0_f32)));"));
+    assert.ok(code1.includes("__el = __el.h(gpui::px(80.0_f32 * ((state.sy) as f32).max(0.0_f32)));"));
+    assert.ok(code1.includes("let _ = (state.deg) as f32;"));
+    // Text darkStyle conditioned on __draki_dark
+    assert.match(
+      code1,
+      /let mut __el = gpui::div\(\)\.child\("Card"\);\s*if __draki_dark && let Some\(__c\) = __draki_parse_hex_color\(AsRef::<str>::as_ref\(&state\.dark_fg\)\) \{ __el = __el\.text_color\(__c\); \}/,
+    );
+    // Container dynamic_dark_styles conditioned on __draki_dark
+    assert.match(
+      code1,
+      /if __draki_dark \{[\s\S]*?__el = __el\.opacity\(\(\(state\.sy\) as f32\)\.clamp\(0\.0_f32, 1\.0_f32\)\);[\s\S]*?__draki_parse_hex_color\(AsRef::<str>::as_ref\(&state\.dark_bg\)\)/,
+    );
+    // Container dynamic_states.hovered pre-evaluates Copy local bindings and merges into single .hover(move |mut s| ...)
+    assert.ok(
+      code1.includes("let __draki_hov_0: Option<gpui::Hsla> = __draki_parse_hex_color(AsRef::<str>::as_ref(&state.hover_bg));"),
+    );
+    assert.ok(code1.includes("let __draki_hov_1: gpui::Pixels = gpui::px((state.ty) as f32);"));
+    assert.ok(code1.includes("let __draki_hov_2: f32 = 1.05_f32.max(0.0_f32);"));
+    assert.ok(code1.includes("if let Some(__c) = __draki_hov_0 { s = s.border_color(__c); }"));
+    assert.ok(code1.includes("s = s.relative().top(__draki_hov_1);"));
+    assert.ok(code1.includes("s = s.w(gpui::px(160.0_f32 * __draki_hov_2));"));
+    // Button merges static `hover:bg-blue-500` + dynamic hoverStyle (bg, translateX, translateY) in one .hover(...) plus darkStyle
+    assert.match(
+      code1,
+      /let __draki_hov_0: Option<gpui::Hsla> = __draki_parse_hex_color\(AsRef::<str>::as_ref\(&state\.hover_bg\)\);\s*let __draki_hov_1: gpui::Pixels = gpui::px\(\(state\.tx\) as f32\);\s*let __draki_hov_2: gpui::Pixels = gpui::px\(\(state\.ty\) as f32\);[\s\S]*?\.child\("Action"\)\.bg\(draki_gpui_core::rgb_u8\(21, 93, 252\)\);\s*if __draki_dark && let Some\(__c\) = __draki_parse_hex_color\(AsRef::<str>::as_ref\(&state\.dark_bg\)\) \{ __el = __el\.bg\(__c\); \}\s*__el = __el\.hover\(move \|mut s\| \{\s*s = s\.bg\(draki_gpui_core::rgb_u8\(43, 127, 255\)\);\s*if let Some\(__c\) = __draki_hov_0 \{ s = s\.bg\(__c\); \}\s*s = s\.relative\(\)\.left\(__draki_hov_1\);\s*s = s\.relative\(\)\.top\(__draki_hov_2\);\s*s\s*\}\);/,
+    );
+    assert.equal(code1.match(/\.hover\(/g)?.length, 2, "expected exactly 2 .hover( calls (Container + Button)");
+    assert.ok(!/\}\s*\)\s*\.hover\(/.test(code1), "must never emit chained .hover().hover()");
+
+    // 2. With dynamic `transform` string (both base and hoverStyle) -> emits __draki_parse_css_translate
+    const transformStrEval = runWithEvalContext({}, (ctx) => {
+      const [tf] = useUiState("translateX(12px) translateY(-6px)", "tf");
+      const [hoverTf] = useUiState("translate(4px, -2px)", "hoverTf");
+      const [darkTf] = useUiState("translateX(0px)", "darkTf");
+
+      const root = validateAndLowerNode(
+        jsx(Container, {
+          style: { transform: tf },
+          hoverStyle: { transform: hoverTf },
+          darkStyle: { transform: darkTf },
+          children: jsx(Text, { children: "Transformed" }),
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code2 = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-dyn-tf/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-dyn-tf/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: transformStrEval,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-dyn-tf/src/generated",
+    );
+
+    assertValidRustSyntax(code2);
+    assert.ok(code2.includes("fn __draki_parse_css_translate(raw: &str) -> (Option<f32>, Option<f32>)"));
+    assert.ok(
+      code2.includes(
+        "let (__draki_tx, __draki_ty) = __draki_parse_css_translate(AsRef::<str>::as_ref(&state.tf));",
+      ),
+    );
+    assert.ok(
+      code2.includes(
+        "let __draki_hov_0: (Option<f32>, Option<f32>) = __draki_parse_css_translate(AsRef::<str>::as_ref(&state.hover_tf));",
+      ),
+    );
+    assert.ok(code2.includes("if let Some(__tx) = __draki_hov_0.0 { s = s.relative().left(gpui::px(__tx)); }"));
+    assert.ok(code2.includes("if let Some(__ty) = __draki_hov_0.1 { s = s.relative().top(gpui::px(__ty)); }"));
   });
 });

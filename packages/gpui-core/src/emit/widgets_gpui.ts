@@ -45,7 +45,7 @@ export function emitGpuiGlass(
   }
 
   base += appendGpuiChildren(node.children, "GpuiGlass", ctx, emitNode);
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "container" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "container", hoverable: true })}.into_any_element()`;
 }
 
 /** Emits `<GpuiSurface>`: semantic content-layer canvas or card surface. */
@@ -66,7 +66,7 @@ export function emitGpuiSurface(
     base += `.bg(${bgExpr})`;
   }
   base += appendGpuiChildren(node.children, "GpuiSurface", ctx, emitNode);
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "container" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "container", hoverable: true })}.into_any_element()`;
 }
 
 /** Emits `<GpuiSidebar>`: translucent navigation sidebar with collapsible support. */
@@ -86,7 +86,7 @@ export function emitGpuiSidebar(
     base += `${borderMethod}.border_color(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.08_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.08_f32) })`;
   }
   base += appendGpuiChildren(node.children, "GpuiSidebar", ctx, emitNode);
-  const el = `${applyGpuiStyles(base, node, ctx, { axisMode: "column" })}.into_any_element()`;
+  const el = `${applyGpuiStyles(base, node, ctx, { axisMode: "column", hoverable: true })}.into_any_element()`;
 
   if (node.props.collapsed) {
     const collapsedCond = emitBoolExpr(node.props.collapsed, ctx, "collapsed");
@@ -103,7 +103,7 @@ export function emitGpuiTabBar(
 ): string {
   let base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_row().items_center()`;
   base += appendGpuiChildren(node.children, "GpuiTabBar", ctx, emitNode);
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "row" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "row", hoverable: true })}.into_any_element()`;
 }
 
 /** Emits `<GpuiTab>`: interactive tab button with active/hover styling. */
@@ -160,7 +160,7 @@ export function emitGpuiResizable(
   });
 
   const base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().size_full().child(${groupFn}${panels.join("")})`;
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
 /** Emits `<GpuiButton>`: native `gpui_component::button::Button` when using built-in variants without custom overrides, or rich styled interactive div. */
@@ -181,8 +181,11 @@ export function emitGpuiButton(
       node.props.gradient ||
       node.props.border_color ||
       node.dark?.props ||
+      node.states?.hovered ||
       (node.data_styles && node.data_styles.length > 0) ||
       (node.dynamic_styles && Object.keys(node.dynamic_styles).length > 0) ||
+      (node.dynamic_dark_styles && Object.keys(node.dynamic_dark_styles).length > 0) ||
+      (node.dynamic_states?.hovered && Object.keys(node.dynamic_states.hovered).length > 0) ||
       variant === "glass" ||
       variant === "subtle",
   );
@@ -249,7 +252,7 @@ export function emitGpuiBadge(
   } else {
     base += `.child(${emitOwnedTextChildren(node.children, "GpuiBadge", ctx)})`;
   }
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "row" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "row", hoverable: true })}.into_any_element()`;
 }
 
 export function emitGpuiInput(node: IrNode, ctx: EmitViewContext): string {

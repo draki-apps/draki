@@ -23,6 +23,7 @@ pub mod render;
 pub mod runtime;
 mod sanitize;
 pub mod style;
+pub mod syntax;
 pub mod vdom;
 
 #[cfg(feature = "chart")]
@@ -42,11 +43,12 @@ pub use markdown::parse_markdown;
 pub use motion::{WebMotionManager, WebMotionSpec, pose_to_web_style};
 pub use node::{
     WebHandlers, WebKeyEvent, WebNode, WebNodeKind, WebPointerEvent, WebResizeHandler,
-    WebTextSpan, button, checkbox, column, combo_box, container, divider, empty, fragment, grid,
-    image, input, link, lottie, markdown, mouse_area, opaque, pane_grid, password_input, progress,
-    qr_code, qr_code_with_size, radio, rich_text, row, scroll_area, select, slider, spacer, stack,
-    svg, switch, table, text, text_editor, tooltip, tooltip_node, web_anchor, web_canvas,
-    web_html, web_portal,
+    WebTextSpan, button, checkbox, column, combo_box, compute_pane_resize_ratios, container,
+    divider, empty, fragment, grid, image, input, link, lottie, markdown, markdown_with_size,
+    mouse_area, opaque, pane_grid, pane_grid_axis, password_input, progress, qr_code,
+    qr_code_with_size, radio, resize_dims_changed, rich_text, row, scroll_area, select, slider,
+    spacer, stack, svg, switch, table, text, text_editor, text_editor_with_language, tooltip,
+    tooltip_node, web_anchor, web_canvas, web_html, web_portal,
 };
 #[cfg(feature = "chart")]
 pub use node::chart;
@@ -64,6 +66,10 @@ pub use runtime::{
 pub use style::{
     WebAlign, WebBorder, WebColor, WebJustify, WebLength, WebOverflow, WebShadow, WebSpacing,
     WebStyle, WebTextAlign,
+};
+pub use syntax::{
+    SYNTAX_HIGHLIGHT_CSS, SyntaxToken, SyntaxTokenKind, normalize_language, tokenize_code,
+    tokenize_to_vnodes,
 };
 pub use vdom::{
     DomPatch, HydrateMatch, SsrDomSummary, VElement, VHandlerFlags, VNamespace, VNode,

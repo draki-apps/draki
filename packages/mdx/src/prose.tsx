@@ -11,6 +11,7 @@ import {
   Text,
   opener,
   type DrakiChild,
+  type DrakiElement,
   type RawFragment,
   type RawHNode,
 } from "@draki/core";
@@ -162,7 +163,7 @@ function renderMixedInlineOrBlock(
   rawChildren: unknown,
   textClass: string,
   extraRichProps?: { alignX?: "start" | "center" | "end" },
-): RawHNode {
+): DrakiElement {
   const alignStyle = extraRichProps?.alignX ? { textAlign: extraRichProps.alignX } : undefined;
   const flat = flattenRawChildren(rawChildren);
   if (flat.length === 0) {
@@ -182,7 +183,7 @@ function renderMixedInlineOrBlock(
     );
   }
 
-  const blocks: RawHNode[] = [];
+  const blocks: DrakiElement[] = [];
   let inlineBuf: unknown[] = [];
 
   const flushInline = () => {
@@ -236,11 +237,11 @@ function parseCellAlign(props: Record<string, unknown>): "start" | "center" | "e
 }
 
 function renderListItemRow(
-  marker: RawHNode,
+  marker: DrakiElement,
   contentChildren: unknown[],
   t: ResolvedProseTokens,
   key?: number,
-): RawHNode {
+): DrakiElement {
   const nonEmpty = contentChildren.filter((c) => !isWhitespaceOnly(c));
   const body = renderMixedInlineOrBlock(nonEmpty, t.bodyText);
   return (
@@ -251,7 +252,7 @@ function renderListItemRow(
   );
 }
 
-function buildTaskMarker(checked: boolean): RawHNode {
+function buildTaskMarker(checked: boolean): DrakiElement {
   return (
     <Container class="pt-1">
       {checked ? (
@@ -373,11 +374,11 @@ export function createProseComponents(
           {props.children}
         </Span>
       );
-      return tagObject<RawHNode, MdxCodePayload>(inlineSpan, DRAKI_MDX_CODE_SYMBOL, {
+      return tagObject(inlineSpan, DRAKI_MDX_CODE_SYMBOL, {
         rawCode,
         lang,
         ...(meta ? { meta } : {}),
-      });
+      } satisfies MdxCodePayload);
     },
 
     pre: ({ children }: { children?: DrakiChild }) => {
@@ -419,9 +420,9 @@ export function createProseComponents(
     input: ({ type, checked }: { type?: string; checked?: boolean }) => {
       if (type === "checkbox") {
         const node = buildTaskMarker(Boolean(checked));
-        return tagObject<RawHNode, MdxCheckboxPayload>(node, DRAKI_MDX_CHECKBOX_SYMBOL, {
+        return tagObject(node, DRAKI_MDX_CHECKBOX_SYMBOL, {
           checked: Boolean(checked),
-        });
+        } satisfies MdxCheckboxPayload);
       }
       return <Container />;
     },
@@ -452,10 +453,10 @@ export function createProseComponents(
           <Text class={`${t.bodyText} ${t.bulletColor} font-bold`}>•</Text>
         );
       const row = renderListItemRow(defaultMarker, rest, t);
-      return tagObject<RawHNode, MdxListItemPayload>(row, DRAKI_MDX_LI_SYMBOL, {
+      return tagObject(row, DRAKI_MDX_LI_SYMBOL, {
         children: rest,
         checked,
-      });
+      } satisfies MdxListItemPayload);
     },
 
     ul: ({ children }: { children?: DrakiChild }) => {
@@ -510,11 +511,11 @@ export function createProseComponents(
           })}
         </Container>
       );
-      return tagObject<RawHNode, TableCellMeta>(cell, DRAKI_MDX_TABLE_CELL_SYMBOL, {
+      return tagObject(cell, DRAKI_MDX_TABLE_CELL_SYMBOL, {
         isHeader: true,
         align,
         children: props.children,
-      });
+      } satisfies TableCellMeta);
     },
 
     td: (props: { children?: DrakiChild; style?: { textAlign?: string }; align?: string }) => {
@@ -524,11 +525,11 @@ export function createProseComponents(
           {renderMixedInlineOrBlock(props.children, t.bodyText, { alignX: align })}
         </Container>
       );
-      return tagObject<RawHNode, TableCellMeta>(cell, DRAKI_MDX_TABLE_CELL_SYMBOL, {
+      return tagObject(cell, DRAKI_MDX_TABLE_CELL_SYMBOL, {
         isHeader: false,
         align,
         children: props.children,
-      });
+      } satisfies TableCellMeta);
     },
 
     tr: ({ children }: { children?: DrakiChild }) => {
@@ -537,7 +538,7 @@ export function createProseComponents(
         .map((c) => readTag<TableCellMeta>(c, DRAKI_MDX_TABLE_CELL_SYMBOL))
         .filter((m): m is TableCellMeta => m !== undefined);
       const rowNode = <Row class="w-full items-center">{flat as DrakiChild}</Row>;
-      return tagObject<RawHNode, TableRowMeta>(rowNode, DRAKI_MDX_TABLE_ROW_SYMBOL, { cells });
+      return tagObject(rowNode, DRAKI_MDX_TABLE_ROW_SYMBOL, { cells } satisfies TableRowMeta);
     },
 
     thead: ({ children }: { children?: DrakiChild }) => {
@@ -550,10 +551,10 @@ export function createProseComponents(
           <Column class="w-full">{flat as DrakiChild}</Column>
         </Container>
       );
-      return tagObject<RawHNode, TableSectionMeta>(sec, DRAKI_MDX_TABLE_SECTION_SYMBOL, {
+      return tagObject(sec, DRAKI_MDX_TABLE_SECTION_SYMBOL, {
         kind: "head",
         rows,
-      });
+      } satisfies TableSectionMeta);
     },
 
     tbody: ({ children }: { children?: DrakiChild }) => {
@@ -573,10 +574,10 @@ export function createProseComponents(
         ),
       );
       const sec = <Column class="w-full">{wrappedRows}</Column>;
-      return tagObject<RawHNode, TableSectionMeta>(sec, DRAKI_MDX_TABLE_SECTION_SYMBOL, {
+      return tagObject(sec, DRAKI_MDX_TABLE_SECTION_SYMBOL, {
         kind: "body",
         rows,
-      });
+      } satisfies TableSectionMeta);
     },
 
     table: ({ children }: { children?: DrakiChild }) => {
@@ -608,13 +609,13 @@ export interface ProseProps extends ProseOptions {
    * Imported MDX component function (`import Guide from "./guide.mdx"; <Prose content={Guide} size="lg" />`).
    * Passes scoped Tailwind Typography components directly into the MDX document before eager JSX evaluation.
    */
-  content?: (props: { components?: MdxComponents }) => RawHNode | RawFragment;
+  content?: (props: { components?: MdxComponents }) => DrakiElement;
   /** Optional custom MDX component overrides (e.g. `{ Callout, h1: CustomH1 }`). */
   components?: MdxComponents;
   /** Additional container classes (e.g. `"p-6"`). */
   class?: string;
   className?: string;
-  children?: DrakiChild | ((components: MdxComponents) => RawHNode | RawFragment);
+  children?: DrakiChild | ((components: MdxComponents) => DrakiElement);
 }
 
 /**
@@ -636,7 +637,7 @@ export function Prose({
   class: cls,
   className,
   children,
-}: ProseProps): RawHNode {
+}: ProseProps): DrakiElement {
   const globalCfg = getMdxConfig();
   const opts: ProseOptions = {
     ...globalCfg.prose,

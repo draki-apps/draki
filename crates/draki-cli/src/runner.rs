@@ -1,12 +1,17 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 
-use crate::config::Engine;
+use crate::config::{DrakiConfig, Engine, MdxConfig, ThemeMode, WebJsonConfig, WindowConfig};
 use crate::manifest::CargoAddAction;
 use crate::pm::{PackageManager, detect_package_manager};
+
+static RESOLVED_CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Environment variable read by Cargo with highest precedence for `rustc` flags.
 pub const CARGO_ENCODED_RUSTFLAGS_ENV: &str = "CARGO_ENCODED_RUSTFLAGS";
@@ -147,10 +152,194 @@ pub fn build_codegen_runner_args(abs_config: &Path, devtools: bool) -> Vec<Strin
     args
 }
 
+/// RAII guard for the config file path passed to `@draki/core`'s `runner.ts`.
+///
+/// When multi-engine `targets` or a CLI `--engine` override require a resolved single-engine
+/// JSON config, this guard materializes a unique `.draki.resolved.<engine>.<pid>.<seq>.json`
+/// inside `project_dir` (so `dirname(absConfig)` remains `project_dir`) and removes it on drop.
+#[derive(Debug)]
+pub struct ResolvedCodegenConfig {
+    path: PathBuf,
+    cleanup_on_drop: bool,
+}
+
+impl ResolvedCodegenConfig {
+    /// Returns the filesystem path to pass to `runner.ts --config`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns `true` when this guard materialized a temporary resolved config file.
+    pub fn is_materialized(&self) -> bool {
+        self.cleanup_on_drop
+    }
+}
+
+impl Drop for ResolvedCodegenConfig {
+    fn drop(&mut self) {
+        if self.cleanup_on_drop {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodegenWasmBundleJson<'a> {
+    mount_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodegenBundleJson<'a> {
+    wasm: CodegenWasmBundleJson<'a>,
+}
+
+/// Minimal single-engine JSON payload matching `@draki/core/src/runner.ts`'s `parseDrakiJson`.
+/// Omits `targets` and avoids serializing `bundle.wasm.mountId: null`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodegenRunnerJson<'a> {
+    engine: Engine,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine_package: Option<&'a str>,
+    app_dir: &'a str,
+    out_dir: &'a str,
+    default_theme: ThemeMode,
+    file_name: &'a str,
+    format: bool,
+    devtools: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<&'a WindowConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web: Option<&'a WebJsonConfig>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    plugins: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mdx: Option<&'a MdxConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    css: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style_plugin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle: Option<CodegenBundleJson<'a>>,
+}
+
+/// Prepares the config path to pass to `@draki/core`'s `runner.ts`, reusing `abs_config` directly
+/// when it is already an unmodified single-engine config or materializing a temporary resolved
+/// single-engine JSON config inside `project_dir` when multi-engine `targets` or `--engine` apply.
+pub fn prepare_resolved_codegen_config(
+    project_dir: &Path,
+    abs_config: &Path,
+    raw_config: Option<&DrakiConfig>,
+    resolved_config: Option<&DrakiConfig>,
+) -> Result<ResolvedCodegenConfig> {
+    let Some(resolved) = resolved_config else {
+        return Ok(ResolvedCodegenConfig {
+            path: abs_config.to_path_buf(),
+            cleanup_on_drop: false,
+        });
+    };
+
+    let reuse_original = raw_config.is_some_and(|raw| raw.targets.is_empty() && raw == resolved);
+    if reuse_original {
+        return Ok(ResolvedCodegenConfig {
+            path: abs_config.to_path_buf(),
+            cleanup_on_drop: false,
+        });
+    }
+
+    let bundle = resolved
+        .bundle
+        .as_ref()
+        .and_then(|b| b.wasm.mount_id.as_deref())
+        .map(|mount_id| CodegenBundleJson {
+            wasm: CodegenWasmBundleJson { mount_id },
+        });
+    let payload = CodegenRunnerJson {
+        engine: resolved.engine,
+        engine_package: resolved.engine_package.as_deref(),
+        app_dir: &resolved.app_dir,
+        out_dir: &resolved.out_dir,
+        default_theme: resolved.default_theme,
+        file_name: &resolved.file_name,
+        format: resolved.format,
+        devtools: resolved.devtools,
+        window: resolved.window.as_ref(),
+        web: resolved.web.as_ref(),
+        plugins: &resolved.plugins,
+        mdx: resolved.mdx.as_ref(),
+        css: resolved.css.as_deref(),
+        style_plugin: resolved.style_plugin.as_deref(),
+        bundle,
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .context("failed to serialize resolved codegen draki.json")?;
+
+    let abs_project = resolve_abs_dir(project_dir);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = RESOLVED_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = abs_project.join(format!(
+            ".draki.resolved.{}.{pid}.{seq}.json",
+            resolved.engine.as_str()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(&bytes).and_then(|()| file.flush()) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to write resolved codegen config {}",
+                            candidate.display()
+                        )
+                    });
+                }
+                return Ok(ResolvedCodegenConfig {
+                    path: candidate,
+                    cleanup_on_drop: true,
+                });
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create resolved codegen config {}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+
+    bail!(
+        "failed to allocate unique resolved codegen config file in {}",
+        abs_project.display()
+    )
+}
+
 /// Runs TSX-to-Rust codegen via `@draki/core`'s `runner.ts`, forwarding `--devtools` when enabled.
 pub fn run_codegen(project_dir: &Path, abs_config: &Path, devtools: bool) -> Result<()> {
     let runner_args = build_codegen_runner_args(abs_config, devtools);
     invoke_ts_runner(project_dir, &runner_args)
+}
+
+/// Runs TSX-to-Rust codegen for a resolved engine configuration, materializing a temporary
+/// single-engine JSON config when multi-engine `targets` or a CLI `--engine` override apply.
+pub fn run_codegen_for_config(
+    project_dir: &Path,
+    abs_config: &Path,
+    raw_config: Option<&DrakiConfig>,
+    resolved_config: Option<&DrakiConfig>,
+    devtools: bool,
+) -> Result<()> {
+    let prepared =
+        prepare_resolved_codegen_config(project_dir, abs_config, raw_config, resolved_config)?;
+    run_codegen(project_dir, prepared.path(), devtools)
 }
 
 /// Executes a `cargo` subcommand (`build`, `run`, `add`, etc.) inside `project_dir`.
@@ -585,6 +774,165 @@ fn main() {
         assert_eq!(
             strip_windows_verbatim_prefix(PathBuf::from("/workspace/draki/draki.json")),
             PathBuf::from("/workspace/draki/draki.json")
+        );
+    }
+
+    #[test]
+    fn prepare_resolved_codegen_config_reuses_single_engine_and_materializes_multi_engine_with_raii_cleanup()
+    {
+        let tmp = tempfile::tempdir().expect("create temp project dir");
+        let config_path = tmp.path().join("draki.json");
+        fs::write(&config_path, r#"{"engine": "iced"}"#).unwrap();
+
+        let single_raw = DrakiConfig::load(&config_path).unwrap();
+        let single_resolved = single_raw.resolve_for_engine(None).unwrap();
+        {
+            let reused = prepare_resolved_codegen_config(
+                tmp.path(),
+                &config_path,
+                Some(&single_raw),
+                Some(&single_resolved),
+            )
+            .expect("single-engine config without override reuses original file");
+            assert!(!reused.is_materialized());
+            assert_eq!(reused.path(), config_path.as_path());
+        }
+        assert!(
+            config_path.is_file(),
+            "Drop of non-materialized guard must never delete user draki.json"
+        );
+
+        let ts_path = tmp.path().join("draki.config.ts");
+        fs::write(&ts_path, "export default {};").unwrap();
+        {
+            let ts_reused = prepare_resolved_codegen_config(tmp.path(), &ts_path, None, None)
+                .expect("legacy config path reuses original file");
+            assert!(!ts_reused.is_materialized());
+            assert_eq!(ts_reused.path(), ts_path.as_path());
+        }
+        assert!(ts_path.is_file(), "Drop must preserve legacy draki.config.ts");
+
+        // CLI `--engine web` override on single-engine config materializes a watcher-ignored JSON config.
+        let cli_overridden = single_raw.resolve_for_engine(Some(Engine::Web)).unwrap();
+        let materialized_path = {
+            let guard = prepare_resolved_codegen_config(
+                tmp.path(),
+                &config_path,
+                Some(&single_raw),
+                Some(&cli_overridden),
+            )
+            .expect("CLI engine override materializes resolved config");
+            assert!(guard.is_materialized());
+            assert_eq!(
+                guard.path().parent(),
+                Some(resolve_abs_dir(tmp.path()).as_path())
+            );
+            let file_name = guard
+                .path()
+                .file_name()
+                .and_then(|s| s.to_str())
+                .expect("UTF-8 materialized filename");
+            assert!(
+                file_name.starts_with(".draki.resolved.web.") && file_name.ends_with(".json"),
+                "unexpected materialized filename: {file_name}"
+            );
+            assert!(
+                !crate::dev::is_watched_source_path(guard.path()),
+                "materialized config must be ignored by `draki dev` watcher to prevent rebuild loops"
+            );
+            let parsed_json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(guard.path()).unwrap()).unwrap();
+            assert_eq!(parsed_json["engine"], "web");
+            assert!(parsed_json.get("targets").is_none());
+            assert!(parsed_json.get("bundle").is_none());
+            guard.path().to_path_buf()
+        };
+        assert!(
+            !materialized_path.exists(),
+            "Drop must clean up materialized config {}",
+            materialized_path.display()
+        );
+
+        // Multi-engine config with bundle (without wasm.mountId) never emits `bundle.wasm.mountId: null`.
+        let multi_raw = DrakiConfig::parse_str(
+            r#"{
+                "engine": "iced",
+                "plugins": ["screenshot", "mdx"],
+                "bundle": {
+                    "identifier": "dev.acme.multi",
+                    "productName": "Multi"
+                },
+                "targets": {
+                    "iced": { "outDir": "./src/gen/iced" },
+                    "web": {
+                        "outDir": "./src/gen/web",
+                        "plugins": ["mdx"],
+                        "web": { "mountId": "web-root" },
+                        "bundle": { "wasm": { "mountId": "bundle-root" } }
+                    }
+                }
+            }"#,
+            &config_path,
+        )
+        .unwrap();
+
+        let iced_resolved = multi_raw.resolve_for_engine(Some(Engine::Iced)).unwrap();
+        let iced_path = {
+            let iced_guard = prepare_resolved_codegen_config(
+                tmp.path(),
+                &config_path,
+                Some(&multi_raw),
+                Some(&iced_resolved),
+            )
+            .unwrap();
+            assert!(iced_guard.is_materialized());
+            let iced_json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(iced_guard.path()).unwrap()).unwrap();
+            assert_eq!(iced_json["engine"], "iced");
+            assert_eq!(iced_json["outDir"], "./src/gen/iced");
+            assert!(iced_json.get("targets").is_none());
+            assert!(
+                iced_json.get("bundle").is_none(),
+                "bundle without wasm.mountId must be omitted so runner.ts never sees mountId: null"
+            );
+            iced_guard.path().to_path_buf()
+        };
+        assert!(!iced_path.exists(), "Drop must clean up iced materialized config");
+
+        let web_resolved = multi_raw.resolve_for_engine(Some(Engine::Web)).unwrap();
+        let web_path = {
+            let web_guard = prepare_resolved_codegen_config(
+                tmp.path(),
+                &config_path,
+                Some(&multi_raw),
+                Some(&web_resolved),
+            )
+            .unwrap();
+            assert!(web_guard.is_materialized());
+            let web_json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(web_guard.path()).unwrap()).unwrap();
+            assert_eq!(web_json["engine"], "web");
+            assert_eq!(web_json["outDir"], "./src/gen/web");
+            assert_eq!(web_json["plugins"], serde_json::json!(["mdx"]));
+            assert_eq!(web_json["web"]["mountId"], "web-root");
+            assert_eq!(web_json["bundle"]["wasm"]["mountId"], "bundle-root");
+            web_guard.path().to_path_buf()
+        };
+        assert!(!web_path.exists());
+
+        // Missing project_dir fails cleanly instead of panicking.
+        let missing_dir = tmp.path().join("does-not-exist");
+        let err = prepare_resolved_codegen_config(
+            &missing_dir,
+            &missing_dir.join("draki.json"),
+            Some(&multi_raw),
+            Some(&web_resolved),
+        )
+        .expect_err("materializing into non-existent project_dir must fail");
+        assert!(
+            err.to_string()
+                .contains("failed to create resolved codegen config"),
+            "unexpected error: {err}"
         );
     }
 }

@@ -1,0 +1,15 @@
+{
+  "engine": "web",
+  "appDir": "./app",
+  "outDir": "./src/generated",
+  "defaultTheme": "dark",
+  "plugins": ["@draki/tailwind", "@draki/virtual"],
+  "window": {
+    "title": "Draki Web/WASM Showcase"
+  },
+  "web": {
+    "mountId": "app",
+    "syncBrowserHistory": false,
+    "syncSystemTheme": false
+  }
+}

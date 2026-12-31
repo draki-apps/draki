@@ -18,12 +18,75 @@ import {
   type LocalStateOp,
 } from "../types.ts";
 
-export type LocalStructFieldValue = boolean | number | string | readonly string[];
+export type LocalStructPrimitiveSchema =
+  | "bool"
+  | "int"
+  | "float"
+  | "string"
+  | "string[]"
+  | "string_list";
 
-export type LocalStructRecord = Readonly<Record<string, LocalStructFieldValue>>;
+export type LocalStructFieldSchema =
+  | LocalStructPrimitiveSchema
+  | LocalStructSchemaDef
+  | readonly [LocalStructSchemaDef];
 
-export type LocalStructConstraint<T> = {
-  readonly [K in keyof T]: LocalStructFieldValue;
+export interface LocalStructSchemaDef {
+  readonly [field: string]: LocalStructFieldSchema;
+}
+
+export type InferFieldFromSchema<F> =
+  F extends "bool"
+    ? boolean
+    : F extends "int" | "float"
+      ? number
+      : F extends "string"
+        ? string
+        : F extends "string[]" | "string_list"
+          ? string[]
+          : F extends readonly [infer Item extends LocalStructSchemaDef]
+            ? Array<InferStructFromSchema<Item>>
+            : F extends LocalStructSchemaDef
+              ? InferStructFromSchema<F>
+              : never;
+
+export type InferStructFromSchema<S extends LocalStructSchemaDef> = {
+  -readonly [K in keyof S]: InferFieldFromSchema<S[K]>;
+};
+
+export interface UiStateOptions<S extends LocalStructSchemaDef = LocalStructSchemaDef> {
+  readonly name?: string;
+  readonly schema?: S;
+}
+
+export interface LocalStructRecord {
+  readonly [key: string]: LocalStructFieldValue;
+}
+
+export type LocalStructFieldValue =
+  | boolean
+  | number
+  | string
+  | readonly string[]
+  | LocalStructRecord
+  | readonly LocalStructRecord[];
+
+type PrevStructDepth = [never, 0, 1, 2, 3, 4, 5, 6];
+
+export type LocalStructFieldConstraint<V, Depth extends number = 6> = [Depth] extends [never]
+  ? never
+  : [V] extends [boolean | number | string | readonly string[]]
+    ? V
+    : [V] extends [(...args: never[]) => unknown]
+      ? never
+      : [V] extends [readonly (infer Item extends object)[]]
+        ? readonly LocalStructConstraint<Item, PrevStructDepth[Depth]>[]
+        : [V] extends [object]
+          ? LocalStructConstraint<V, PrevStructDepth[Depth]>
+          : never;
+
+export type LocalStructConstraint<T, Depth extends number = 6> = {
+  readonly [K in keyof T]: LocalStructFieldConstraint<T[K], Depth>;
 };
 
 export type StructFieldExpr<V> = [V] extends [boolean]
@@ -34,7 +97,17 @@ export type StructFieldExpr<V> = [V] extends [boolean]
       ? StrExpr
       : [V] extends [readonly string[]]
         ? ListExpr<string>
-        : never;
+        : [V] extends [(...args: never[]) => unknown]
+          ? never
+          : [V] extends [readonly (infer Item extends object)[]]
+            ? ListExpr<StructStateProxy<Item>>
+            : [V] extends [object]
+              ? StructStateProxy<V>
+              : never;
+
+export type StructInputObject<T extends object> = {
+  [K in keyof T]: StructFieldInput<T[K]>;
+};
 
 export type StructFieldInput<V> = [V] extends [boolean]
   ? BoolInput
@@ -44,30 +117,74 @@ export type StructFieldInput<V> = [V] extends [boolean]
       ? StrInput
       : [V] extends [readonly string[]]
         ? ListInput<string>
-        : never;
+        : [V] extends [(...args: never[]) => unknown]
+          ? never
+          : [V] extends [readonly (infer Item extends object)[]]
+            ? readonly StructInputObject<Item>[] | ListExpr<StructStateProxy<Item>>
+            : [V] extends [object]
+              ? StructInputObject<V> | StructStateProxy<V>
+              : never;
 
-export type BoolFieldKeys<T extends object> = {
-  [K in keyof T & string]: [T[K]] extends [boolean] ? K : never;
-}[keyof T & string];
+export type StructFieldPath<T extends object, Depth extends number = 6> = [Depth] extends [never]
+  ? never
+  : {
+      [K in keyof T & string]: [T[K]] extends [boolean | number | string | readonly unknown[]]
+        ? K
+        : [T[K]] extends [(...args: never[]) => unknown]
+          ? never
+          : [T[K]] extends [object]
+            ? K | `${K}.${StructFieldPath<T[K], PrevStructDepth[Depth]>}`
+            : K;
+    }[keyof T & string];
+
+export type StructFieldAtPath<T extends object, P extends string> =
+  P extends `${infer Head}.${infer Rest}`
+    ? Head extends keyof T
+      ? T[Head] extends object
+        ? StructFieldAtPath<T[Head], Rest>
+        : never
+      : never
+    : P extends keyof T
+      ? T[P]
+      : never;
+
+export type BoolFieldKeys<T extends object, Depth extends number = 6> = [Depth] extends [never]
+  ? never
+  : {
+      [K in keyof T & string]: [T[K]] extends [boolean]
+        ? K
+        : [T[K]] extends [number | string | readonly unknown[] | ((...args: never[]) => unknown)]
+          ? never
+          : [T[K]] extends [object]
+            ? `${K}.${BoolFieldKeys<T[K], PrevStructDepth[Depth]>}`
+            : never;
+    }[keyof T & string];
+
+export type StructPatchInput<Item extends object> = {
+  [P in StructFieldPath<Item>]?: StructFieldInput<StructFieldAtPath<Item, P>>;
+};
 
 export type StructStateProxy<T extends object> = {
   readonly [K in keyof T]: StructFieldExpr<T[K]>;
 };
 
 export interface StructSetter<T extends object> {
-  setField<K extends keyof T & string>(
-    field: K,
-    value: StructFieldInput<T[K]>,
+  setField<P extends StructFieldPath<T>>(
+    field: P,
+    value: StructFieldInput<StructFieldAtPath<T, P>>,
   ): LocalActionBinding;
   toggleField(field: BoolFieldKeys<T>): LocalActionBinding;
+  set(value: StructInputObject<T> | StructStateProxy<T>): LocalActionBinding;
   readonly reset: LocalActionBinding;
 }
 
 export interface StructListSetter<Item extends object> {
-  push(item: { [K in keyof Item]: StructFieldInput<Item[K]> }): LocalActionBinding;
-  updateAt(
+  push(item: StructInputObject<Item>): LocalActionBinding;
+  updateAt(index: NumInput, patch: StructPatchInput<Item>): LocalActionBinding;
+  setFieldAt<P extends StructFieldPath<Item>>(
     index: NumInput,
-    patch: Partial<{ [K in keyof Item]: StructFieldInput<Item[K]> }>,
+    field: P,
+    value: StructFieldInput<StructFieldAtPath<Item, P>>,
   ): LocalActionBinding;
   toggleAt(index: NumInput, fieldName: BoolFieldKeys<Item>): LocalActionBinding;
   removeAt(index: NumInput): LocalActionBinding;

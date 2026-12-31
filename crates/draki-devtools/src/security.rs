@@ -396,10 +396,16 @@ pub fn ensure_secure_export_dir(dir: &Path) -> Result<PathBuf, String> {
         return Err("allowed export directory must not be empty".to_string());
     }
 
-    std::fs::create_dir_all(&normalized_dir)
-        .map_err(|err| format!("failed to create allowed export directory: {err}"))?;
-    let meta = std::fs::symlink_metadata(&normalized_dir)
-        .map_err(|err| format!("failed to stat allowed export directory: {err}"))?;
+    // Defer creation errors until `symlink_metadata` inspects the target so existing regular
+    // files or symlinks are classified deterministically instead of surfacing OS AlreadyExists.
+    let create_err = std::fs::create_dir_all(&normalized_dir).err();
+    let meta = match std::fs::symlink_metadata(&normalized_dir) {
+        Ok(meta) => meta,
+        Err(err) => {
+            let source = create_err.unwrap_or(err);
+            return Err(format!("failed to prepare allowed export directory: {source}"));
+        }
+    };
     if meta.file_type().is_symlink() {
         return Err("allowed export directory must not be a symlink".to_string());
     }
@@ -1165,6 +1171,7 @@ mod tests {
         // Auto-creates missing directory with owner-only 0o700 permissions.
         let fresh = base.path().join("auto_created").join("nested");
         let canonical = ensure_secure_export_dir(&fresh).expect("auto-create dir");
+        assert_eq!(canonical, fresh);
         assert!(canonical.is_dir());
         #[cfg(unix)]
         {
@@ -1177,11 +1184,25 @@ mod tests {
             assert_eq!(mode, 0o700);
         }
 
-        // Regular file rejected as allowed_dir.
+        // Regular file (bare or with trailing separator) rejected as allowed_dir, and nested path
+        // under a regular file fails cleanly.
         let reg_file = base.path().join("regular_file");
         std::fs::write(&reg_file, b"hello").expect("write regular file");
-        let err = ensure_secure_export_dir(&reg_file).expect_err("regular file rejected");
-        assert!(err.contains("must be a directory"), "unexpected: {err}");
+        for variant in [
+            reg_file.clone(),
+            PathBuf::from(format!("{}/", reg_file.display())),
+        ] {
+            let err = ensure_secure_export_dir(&variant)
+                .expect_err(&format!("regular file variant {variant:?} rejected"));
+            assert!(err.contains("must be a directory"), "unexpected: {err}");
+        }
+        let under_file = reg_file.join("nested");
+        let err = ensure_secure_export_dir(&under_file)
+            .expect_err("directory nested under regular file rejected");
+        assert!(
+            err.contains("failed to prepare allowed export directory"),
+            "unexpected: {err}"
+        );
 
         #[cfg(unix)]
         {
@@ -1203,6 +1224,14 @@ mod tests {
                 assert!(err.contains("must not be a symlink"), "unexpected: {err}");
             }
 
+            // Dangling symlink is also classified as a symlink rather than a creation error.
+            let dangling_link = base.path().join("dangling_symlink");
+            symlink(base.path().join("nonexistent_target"), &dangling_link)
+                .expect("create dangling symlink");
+            let err = ensure_secure_export_dir(&dangling_link)
+                .expect_err("dangling symlink rejected");
+            assert!(err.contains("must not be a symlink"), "unexpected: {err}");
+
             // Group-writable (0o720), world-writable (0o702), and 0o777 dirs are rejected.
             for bad_mode in [0o720u32, 0o702u32, 0o777u32] {
                 let bad_dir = TempDirGuard::new("security-bad-mode");
@@ -1220,8 +1249,9 @@ mod tests {
             let tighten_dir = TempDirGuard::new("security-tighten");
             std::fs::set_permissions(tighten_dir.path(), std::fs::Permissions::from_mode(0o755))
                 .expect("chmod 755");
-            let _ = ensure_secure_export_dir(tighten_dir.path())
+            let tightened = ensure_secure_export_dir(tighten_dir.path())
                 .expect("0o755 dir tightened to 0o700");
+            assert_eq!(tightened, tighten_dir.path());
             let mode = std::fs::symlink_metadata(tighten_dir.path())
                 .expect("stat tightened")
                 .permissions()

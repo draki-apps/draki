@@ -22,7 +22,9 @@ import {
 import {
   LocalStateCollector,
   type BoolSetter,
+  type InferStructFromSchema,
   type LocalStructConstraint,
+  type LocalStructSchemaDef,
   type NumberSetter,
   type StateSetter,
   type StringListSetter,
@@ -32,6 +34,7 @@ import {
   type StructStateProxy,
   type UiStateExpr,
   type UiStateInitial,
+  type UiStateOptions,
 } from "./state.ts";
 import {
   createTargetInfo,
@@ -260,35 +263,58 @@ function currentEvalContext(hookName: string): EvalAmbientContext {
  * Compile-time reactive UI state hook returning a Fluent `BoolExpr`/`StrExpr`/`NumExpr`/`ListExpr`
  * handle tagged with `source: "ui"` alongside its typed declarative setter.
  */
-export function useUiState(initial: boolean, name?: string): [BoolExpr, BoolSetter];
-export function useUiState(initial: number, name?: string): [NumExpr, NumberSetter];
-export function useUiState(initial: string, name?: string): [StrExpr, StringSetter];
+export function useUiState<const S extends LocalStructSchemaDef>(
+  initial: readonly InferStructFromSchema<S>[],
+  options: { readonly name?: string; readonly schema: S },
+): [
+  ListExpr<StructStateProxy<InferStructFromSchema<S>>>,
+  StructListSetter<InferStructFromSchema<S>>,
+];
+export function useUiState<const S extends LocalStructSchemaDef>(
+  initial: InferStructFromSchema<S>,
+  options: { readonly name?: string; readonly schema: S },
+): [
+  StructStateProxy<InferStructFromSchema<S>>,
+  StructSetter<InferStructFromSchema<S>>,
+];
+export function useUiState(
+  initial: boolean,
+  nameOrOptions?: string | { readonly name?: string },
+): [BoolExpr, BoolSetter];
+export function useUiState(
+  initial: number,
+  nameOrOptions?: string | { readonly name?: string },
+): [NumExpr, NumberSetter];
+export function useUiState(
+  initial: string,
+  nameOrOptions?: string | { readonly name?: string },
+): [StrExpr, StringSetter];
 export function useUiState(
   initial: readonly string[],
-  name?: string,
+  nameOrOptions?: string | { readonly name?: string },
 ): [ListExpr<string>, StringListSetter];
 export function useUiState<Item extends LocalStructConstraint<Item>>(
   initial: readonly Item[],
-  name?: string,
+  nameOrOptions?: string | { readonly name?: string },
 ): [ListExpr<StructStateProxy<Item>>, StructListSetter<Item>];
 export function useUiState<T extends LocalStructConstraint<T>>(
   initial: T,
-  name?: string,
+  nameOrOptions?: string | { readonly name?: string },
 ): [StructStateProxy<T>, StructSetter<T>];
 export function useUiState<T extends UiStateInitial>(
   initial: T,
-  name?: string,
+  nameOrOptions?: string | UiStateOptions,
 ): [UiStateExpr<T>, StateSetter<T>];
 export function useUiState(
   initial: UiStateInitial,
-  name?: string,
+  nameOrOptions?: string | UiStateOptions,
 ): [unknown, unknown] {
   const ctx = currentEvalContext("useUiState");
   const scope =
     ctx.componentScopeStack.length > 0
       ? ctx.componentScopeStack[ctx.componentScopeStack.length - 1]
       : undefined;
-  return ctx.localStates.addUiState(initial, name, {
+  return ctx.localStates.addUiState(initial, nameOrOptions, {
     ...(scope ? { scope } : {}),
     ...(ctx.activeLoopKeyExpr
       ? { loopKeyExpr: ctx.activeLoopKeyExpr }

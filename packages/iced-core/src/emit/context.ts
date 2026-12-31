@@ -36,6 +36,8 @@ export interface EmitViewContext {
   uiMsgWrap?: (inner: string) => string;
   dataMsgPath?: string;
   uiMsgPath?: string;
+  /** Module path owning generated pure-TSX UI state & struct types (e.g. `page_home` or `page_home_ui`). */
+  uiModPath?: string;
   batchMsgCtor?: string;
   mode: ViewMode;
   svgPool?: Map<string, string>;
@@ -102,12 +104,42 @@ export function irNodeHasTag(root: IrNode, tag: string): boolean {
   return found;
 }
 
+function recordHasDynamicColor(
+  rec: Record<string, import("@draki/core").IrValue> | undefined,
+): boolean {
+  return Boolean(
+    rec && (rec.bg !== undefined || rec.color !== undefined || rec.border_color !== undefined),
+  );
+}
+
 export function irNodeHasDynamicColor(root: IrNode): boolean {
   let found = false;
   function visit(n: IrNode): void {
     if (found) return;
-    const dyn = n.dynamic_styles;
-    if (dyn && (dyn.bg !== undefined || dyn.color !== undefined || dyn.border_color !== undefined)) {
+    if (
+      recordHasDynamicColor(n.dynamic_styles) ||
+      recordHasDynamicColor(n.dynamic_dark_styles) ||
+      (n.dynamic_states && Object.values(n.dynamic_states).some(recordHasDynamicColor))
+    ) {
+      found = true;
+      return;
+    }
+    visitChildNodes(n, visit);
+  }
+  visit(root);
+  return found;
+}
+
+export function irNodeHasDynamicTransformString(root: IrNode): boolean {
+  let found = false;
+  function visit(n: IrNode): void {
+    if (found) return;
+    if (
+      n.dynamic_styles?.transform !== undefined ||
+      n.dynamic_dark_styles?.transform !== undefined ||
+      (n.dynamic_states &&
+        Object.values(n.dynamic_states).some((s) => s?.transform !== undefined))
+    ) {
       found = true;
       return;
     }
@@ -205,6 +237,89 @@ export function emitHexColorParserHelper(): string[] {
     "        }",
     "        _ => None,",
     "    }",
+    "}",
+  ];
+}
+
+export function emitCssTransformParserHelper(): string[] {
+  return [
+    "#[allow(dead_code)]",
+    "fn __draki_parse_css_transform(raw: &str) -> (f32, f32, f32, f32) {",
+    "    let mut tx: f32 = 0.0_f32;",
+    "    let mut ty: f32 = 0.0_f32;",
+    "    let mut scale: f32 = 1.0_f32;",
+    "    let mut rot_deg: f32 = 0.0_f32;",
+    "    let parse_px = |s: &str| -> Option<f32> {",
+    "        let t = s.trim();",
+    '        let num = t.strip_suffix("px").unwrap_or(t);',
+    "        num.trim().parse::<f32>().ok().filter(|v| v.is_finite())",
+    "    };",
+    "    let parse_angle_deg = |s: &str| -> Option<f32> {",
+    "        let t = s.trim();",
+    '        if let Some(n) = t.strip_suffix("deg") {',
+    "            n.trim().parse::<f32>().ok().filter(|v| v.is_finite())",
+    '        } else if let Some(n) = t.strip_suffix("rad") {',
+    "            n.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(f32::to_degrees)",
+    '        } else if let Some(n) = t.strip_suffix("turn") {',
+    "            n.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v * 360.0_f32)",
+    "        } else {",
+    "            t.parse::<f32>().ok().filter(|v| v.is_finite())",
+    "        }",
+    "    };",
+    "    let mut rest = raw;",
+    "    while let Some(open) = rest.find('(') {",
+    "        let fn_name = rest[..open]",
+    "            .trim()",
+    "            .rsplit(|c: char| c.is_whitespace() || c == ';')",
+    "            .next()",
+    '            .unwrap_or("");',
+    "        let after_open = &rest[open + 1..];",
+    "        let Some(close) = after_open.find(')') else {",
+    "            break;",
+    "        };",
+    "        let args_str = &after_open[..close];",
+    "        rest = &after_open[close + 1..];",
+    "        match fn_name {",
+    '            "translateX" | "translatex" => {',
+    "                if let Some(v) = parse_px(args_str) {",
+    "                    tx += v;",
+    "                }",
+    "            }",
+    '            "translateY" | "translatey" => {',
+    "                if let Some(v) = parse_px(args_str) {",
+    "                    ty += v;",
+    "                }",
+    "            }",
+    '            "translate" => {',
+    "                let mut parts = args_str.split(',');",
+    "                if let Some(x) = parts.next().and_then(parse_px) {",
+    "                    tx += x;",
+    "                }",
+    "                if let Some(y) = parts.next().and_then(parse_px) {",
+    "                    ty += y;",
+    "                }",
+    "            }",
+    '            "scale" => {',
+    "                let mut parts = args_str.split(',');",
+    "                if let Some(sx) = parts.next().and_then(parse_px) {",
+    "                    let sy = parts.next().and_then(parse_px).unwrap_or(sx);",
+    "                    scale *= (sx.max(0.001_f32) * sy.max(0.001_f32)).sqrt();",
+    "                }",
+    "            }",
+    '            "scaleX" | "scalex" | "scaleY" | "scaley" => {',
+    "                if let Some(s) = parse_px(args_str) {",
+    "                    scale *= s.max(0.001_f32).sqrt();",
+    "                }",
+    "            }",
+    '            "rotate" => {',
+    "                if let Some(d) = parse_angle_deg(args_str) {",
+    "                    rot_deg += d;",
+    "                }",
+    "            }",
+    "            _ => {}",
+    "        }",
+    "    }",
+    "    (tx, ty, scale, rot_deg)",
     "}",
   ];
 }

@@ -1,16 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "draki-bdd"
 version = "0.1.0"
+description = "Draki BDD tests driven by DevTools and Playwright object-oriented drivers"
 requires-python = ">=3.11"
 dependencies = [
     "behave>=1.2.6",
+    "playwright>=1.40",
     "requests>=2.32",
     "Pillow>=10.0",
 ]
 
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+[project.optional-dependencies]
+dev = ["ruff>=0.9"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -18,9 +23,16 @@ where = ["src"]
 [tool.ruff]
 line-length = 115
 target-version = "py311"
+src = ["src", "features", "scripts", "tests"]
+extend-exclude = [".venv", ".tmp", "ci-artifacts", "**/__pycache__"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "F", "I", "B", "UP", "W"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/draki_bdd/artifacts.py" = ["E501"]
+"features/**" = ["E402"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

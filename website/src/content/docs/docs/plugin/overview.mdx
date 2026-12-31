@@ -66,3 +66,61 @@ impl DrakiPlugin for MyPlugin {
 ```
 
 Register plugins with `.plugin(MyPlugin)` (fails on unsupported target/engine) or `.plugin_if_supported(MyPlugin)` (gracefully skips on unsupported platforms).
+
+## Capability-Specialized Compiler Plugins
+
+Compile-time UI packages (such as `@draki/virtual`, `@draki/dnd`, `@draki/chart`, or third-party extensions) can adapt cleanly across engines using `useEngine()` / `useTarget()`, `EngineCapabilities`, `PrimitiveLowerContext`, and `fallbackEmitter`.
+
+### 1. Branching on `EngineCapabilities` in TSX & `lowerProps`
+
+Every primitive's `lowerProps` hook receives a `PrimitiveLowerContext` containing the active `engine` string and resolved `EngineCapabilities` flags (`nativeLottie`, `nativeComboBox`, `nativeTooltipNode`, `nativeBlur`, `nativeVirtualScroll`, plus extensible custom flags):
+
+```ts
+import { definePrimitive, useEngine, type PrimitiveLowerContext } from "@draki/core";
+
+export const FrostedCard = definePrimitive({
+  tag: "FrostedCard",
+  allowedProps: new Set(["blur_radius"]),
+  lowerProps(rawProps, props, ctx: PrimitiveLowerContext) {
+    if (ctx.capabilities.nativeBlur) {
+      props.blur_radius = ctx.lowerValue("blurRadius", rawProps.blurRadius ?? 16);
+    }
+    return new Set(["blurRadius"]);
+  },
+});
+
+export function AdaptiveBanner() {
+  const { engine, capabilities } = useEngine(); // alias: useTarget()
+  // Choose native widgets when available, or compose portable @draki/core primitives
+  return capabilities.nativeTooltipNode ? <NativeBanner /> : <FallbackBanner engine={engine} />;
+}
+```
+
+### 2. Per-Engine `emitters` with `fallbackEmitter`
+
+A `CompilerPlugin` can specialize Rust codegen for engines that provide native runtime widgets while supplying a `fallbackEmitter` for any other engine:
+
+```ts
+import type { CompilerPlugin, EngineEmitHelpers, IrNode } from "@draki/core";
+
+export function createCompilerPlugin(): CompilerPlugin {
+  return {
+    name: "draki-plugin-example",
+    emitters: {
+      gpui(node: IrNode, helpers: EngineEmitHelpers) {
+        if (!helpers.capabilities?.nativeVirtualScroll) return undefined;
+        return emitGpuiNativeWidget(node, helpers);
+      },
+      iced(node: IrNode, helpers: EngineEmitHelpers) {
+        return emitIcedNativeWidget(node, helpers);
+      },
+    },
+    fallbackEmitter(node: IrNode, helpers: EngineEmitHelpers) {
+      // Used whenever an engine has no dedicated emitter or declines emission
+      return helpers.emitSingleChild(node.children, node.tag);
+    },
+  };
+}
+```
+
+When `fallbackEmitter` is defined (and `supportedEngines` is not restricted), `pluginSupportsEngine()` marks the plugin compatible with every engine—even custom third-party targets—falling back cleanly instead of throwing an unsupported-node error.

@@ -71,6 +71,14 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
       case "op_lambda":
         visitExpr(expr.body);
         break;
+      case "literal_struct":
+        for (const v of Object.values(expr.fields)) visitExpr(v);
+        break;
+      case "literal_struct_list":
+        for (const item of expr.items) {
+          for (const v of Object.values(item)) visitExpr(v);
+        }
+        break;
       default:
         break;
     }
@@ -96,6 +104,7 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
           if (op.index_expr) visitExpr(op.index_expr);
           break;
         case "set_struct_field":
+        case "set_struct":
           visitExpr(op.value);
           break;
         case "push_struct":
@@ -104,6 +113,9 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
         case "update_struct_at":
           visitExpr(op.index);
           for (const v of Object.values(op.fields)) visitExpr(v);
+          if (op.nested_fields) {
+            for (const nf of op.nested_fields) visitExpr(nf.value);
+          }
           break;
         case "toggle_struct_at":
           visitExpr(op.index);
@@ -177,6 +189,21 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     }
     if (n.dynamic_styles) {
       for (const val of Object.values(n.dynamic_styles)) {
+        if (val.kind === "expr") visitExpr(val.expr);
+        else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr);
+      }
+    }
+    if (n.dynamic_states) {
+      for (const stateMap of Object.values(n.dynamic_states)) {
+        if (!stateMap) continue;
+        for (const val of Object.values(stateMap)) {
+          if (val.kind === "expr") visitExpr(val.expr);
+          else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr);
+        }
+      }
+    }
+    if (n.dynamic_dark_styles) {
+      for (const val of Object.values(n.dynamic_dark_styles)) {
         if (val.kind === "expr") visitExpr(val.expr);
         else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr);
       }

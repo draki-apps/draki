@@ -52,3 +52,12 @@ def default_binary_path(engine: str, *, platform_name: str | None = None) -> Pat
     if plat.startswith("win"):
         bin_name = f"{bin_name}.exe"
     return target_dir / "debug" / bin_name
+
+
+def default_web_dist_dir() -> Path:
+    """Resolve the compiled Web WASM showcase dist directory."""
+    env_override = os.environ.get("DRAKI_BDD_WEB_DIST_DIR", "").strip()
+    if env_override:
+        p = Path(env_override)
+        return p if p.is_absolute() else (REPO_ROOT / p).resolve()
+    return REPO_ROOT / "examples" / "showcase-web" / "dist"

@@ -349,6 +349,12 @@ export function exprUsesLoopIndex(expr: IrExpr, targetVar?: string): boolean {
       return expr.args.some((a) => exprUsesLoopIndex(a, targetVar));
     case "op_lambda":
       return exprUsesLoopIndex(expr.body, targetVar);
+    case "literal_struct":
+      return Object.values(expr.fields).some((v) => exprUsesLoopIndex(v, targetVar));
+    case "literal_struct_list":
+      return expr.items.some((row) =>
+        Object.values(row).some((v) => exprUsesLoopIndex(v, targetVar)),
+      );
     default:
       return false;
   }
@@ -365,6 +371,12 @@ export function exprUsesLoopItem(expr: IrExpr, targetVar?: string): boolean {
       return expr.args.some((a) => exprUsesLoopItem(a, targetVar));
     case "op_lambda":
       return exprUsesLoopItem(expr.body, targetVar);
+    case "literal_struct":
+      return Object.values(expr.fields).some((v) => exprUsesLoopItem(v, targetVar));
+    case "literal_struct_list":
+      return expr.items.some((row) =>
+        Object.values(row).some((v) => exprUsesLoopItem(v, targetVar)),
+      );
     default:
       return false;
   }
@@ -387,6 +399,12 @@ export function exprUsesOpVar(
       for (const p of expr.params) next.add(p);
       return exprUsesOpVar(expr.body, next);
     }
+    case "literal_struct":
+      return Object.values(expr.fields).some((v) => exprUsesOpVar(v, bound));
+    case "literal_struct_list":
+      return expr.items.some((row) =>
+        Object.values(row).some((v) => exprUsesOpVar(v, bound)),
+      );
     default:
       return false;
   }

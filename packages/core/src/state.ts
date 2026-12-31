@@ -42,19 +42,30 @@ import {
   toSnakeFieldName,
   type BoolFieldKeys,
   type BoolSetter,
+  type InferFieldFromSchema,
+  type InferStructFromSchema,
   type LocalStructConstraint,
+  type LocalStructFieldConstraint,
+  type LocalStructFieldSchema,
   type LocalStructFieldValue,
+  type LocalStructPrimitiveSchema,
   type LocalStructRecord,
+  type LocalStructSchemaDef,
   type NumberSetter,
   type StateSetter,
   type StringListSetter,
   type StringSetter,
+  type StructFieldAtPath,
   type StructFieldExpr,
   type StructFieldInput,
+  type StructFieldPath,
+  type StructInputObject,
   type StructListSetter,
+  type StructPatchInput,
   type StructSetter,
   type StructStateProxy,
   type UiStateInitial,
+  type UiStateOptions,
 } from "./state/types.ts";
 import {
   StaticEvalError,
@@ -68,7 +79,9 @@ import {
   type LocalStateOp,
   type LocalStructField,
   type LocalStructFieldKind,
+  type LocalStructInitialRecord,
   type LocalStructInitialValue,
+  type NestedStructFieldUpdate,
   type StateBinding,
 } from "./types.ts";
 
@@ -85,6 +98,14 @@ export type UiStateExpr<T> = [T] extends [boolean]
           : [T] extends [object]
             ? StructStateProxy<T>
             : never;
+
+/**
+ * Identity helper preserving exact literal field kinds for `useUiState(..., { schema })`
+ * without requiring manual `as const` assertions.
+ */
+export function structSchema<const S extends LocalStructSchemaDef>(schema: S): S {
+  return schema;
+}
 
 export {
   batch,
@@ -103,27 +124,50 @@ export {
   type BoolFieldKeys,
   type BoolSetter,
   type EffectArgInput,
+  type InferFieldFromSchema,
+  type InferStructFromSchema,
   type LocalStructConstraint,
+  type LocalStructFieldConstraint,
+  type LocalStructFieldSchema,
   type LocalStructFieldValue,
+  type LocalStructPrimitiveSchema,
   type LocalStructRecord,
+  type LocalStructSchemaDef,
   type NumberSetter,
   type OpenWindowOptions,
   type StateSetter,
   type StringListSetter,
   type StringSetter,
+  type StructFieldAtPath,
   type StructFieldExpr,
   type StructFieldInput,
+  type StructFieldPath,
+  type StructInputObject,
   type StructListSetter,
+  type StructPatchInput,
   type StructSetter,
   type StructStateProxy,
   type UiStateInitial,
+  type UiStateOptions,
 };
 
 export interface AllocUiStateOptions {
   scope?: ComponentScopeFrame;
   loopIndexVar?: string;
   loopKeyExpr?: IrExpr;
+  schema?: LocalStructSchemaDef;
 }
+
+const MAX_STRUCT_NESTING_DEPTH = 6;
+
+const VALID_PRIMITIVE_SCHEMAS: Readonly<Record<string, LocalStructFieldKind>> = {
+  bool: "bool",
+  int: "int",
+  float: "float",
+  string: "string",
+  "string[]": "string_list",
+  string_list: "string_list",
+};
 
 function getSymbolicExprKind(val: unknown): unknown {
   return typeof val === "object" && val !== null
@@ -138,10 +182,107 @@ function isPlainStructObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+function cloneStructFields(fields: readonly LocalStructField[]): LocalStructField[] {
+  return fields.map((f) => ({
+    name: f.name,
+    rust_name: f.rust_name,
+    kind: f.kind,
+    ...(f.struct_name ? { struct_name: f.struct_name } : {}),
+    ...(f.struct_fields ? { struct_fields: cloneStructFields(f.struct_fields) } : {}),
+  }));
+}
+
+function mergeStructFieldDefs(
+  targetFields: LocalStructField[],
+  elemFields: readonly LocalStructField[],
+  label: string,
+  prevRows?: readonly LocalStructInitialRecord[],
+  elemRow?: LocalStructInitialRecord,
+): void {
+  if (elemFields.length !== targetFields.length) {
+    throw new StaticEvalError(
+      `${label} has mismatched keys (${elemFields.map((f) => f.name).join(", ")}); expected keys matching (${targetFields.map((f) => f.name).join(", ")}).`,
+    );
+  }
+  const elemByName = new Map(elemFields.map((f) => [f.name, f]));
+  for (const targetField of targetFields) {
+    const elemField = elemByName.get(targetField.name);
+    if (!elemField) {
+      throw new StaticEvalError(
+        `${label} is missing required field "${targetField.name}".`,
+      );
+    }
+    if (elemField.kind === targetField.kind) {
+      if (targetField.kind === "struct") {
+        mergeStructFieldDefs(
+          targetField.struct_fields!,
+          elemField.struct_fields!,
+          `${label}.${targetField.name}`,
+          prevRows
+            ?.map((r) => r[targetField.rust_name])
+            .filter((v): v is LocalStructInitialRecord => isPlainStructObject(v)),
+          elemRow && isPlainStructObject(elemRow[targetField.rust_name])
+            ? (elemRow[targetField.rust_name] as LocalStructInitialRecord)
+            : undefined,
+        );
+      } else if (targetField.kind === "struct_list") {
+        mergeStructFieldDefs(
+          targetField.struct_fields!,
+          elemField.struct_fields!,
+          `${label}.${targetField.name}[]`,
+        );
+      }
+      continue;
+    }
+
+    if (
+      (targetField.kind === "int" && elemField.kind === "float") ||
+      (targetField.kind === "float" && elemField.kind === "int")
+    ) {
+      targetField.kind = "float";
+      continue;
+    }
+
+    // Allow an empty array `[]` in one element to unify with a non-empty `struct_list` in another.
+    if (
+      targetField.kind === "struct_list" &&
+      elemField.kind === "string_list" &&
+      elemRow &&
+      Array.isArray(elemRow[targetField.rust_name]) &&
+      (elemRow[targetField.rust_name] as unknown[]).length === 0
+    ) {
+      continue;
+    }
+    if (
+      targetField.kind === "string_list" &&
+      elemField.kind === "struct_list" &&
+      elemField.struct_fields &&
+      prevRows !== undefined &&
+      prevRows.every(
+        (r) => Array.isArray(r[targetField.rust_name]) && (r[targetField.rust_name] as unknown[]).length === 0,
+      )
+    ) {
+      targetField.kind = "struct_list";
+      targetField.struct_fields = cloneStructFields(elemField.struct_fields);
+      continue;
+    }
+
+    throw new StaticEvalError(
+      `${label}.${targetField.name} has incompatible type "${elemField.kind}"; expected "${targetField.kind}".`,
+    );
+  }
+}
+
 function classifyStructFieldValue(
   value: unknown,
   fieldPath: string,
-): { kind: LocalStructFieldKind; cloned: LocalStructInitialValue } {
+  depth: number,
+  ancestors: Set<object>,
+): {
+  kind: LocalStructFieldKind;
+  cloned: LocalStructInitialValue;
+  struct_fields?: LocalStructField[];
+} {
   if (typeof value === "boolean") {
     return { kind: "bool", cloned: value };
   }
@@ -156,21 +297,64 @@ function classifyStructFieldValue(
   if (typeof value === "string") {
     return { kind: "string", cloned: value };
   }
-  if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
-    return { kind: "string_list", cloned: [...value] };
+  if (Array.isArray(value)) {
+    if (value.every((item) => typeof item === "string")) {
+      return { kind: "string_list", cloned: [...value] };
+    }
+    if (value.length > 0 && isPlainStructObject(value[0])) {
+      if (ancestors.has(value)) {
+        throw new StaticEvalError(
+          `Circular reference detected in useUiState() struct list field "${fieldPath}".`,
+        );
+      }
+      ancestors.add(value);
+      try {
+        const nestedList = parseStructListInitial(value, fieldPath, depth + 1, ancestors);
+        return {
+          kind: "struct_list",
+          cloned: nestedList.initial,
+          struct_fields: nestedList.fields,
+        };
+      } finally {
+        ancestors.delete(value);
+      }
+    }
+    throw new StaticEvalError(
+      `Unsupported useUiState() struct array field "${fieldPath}". Supported array field types: string[] or plain struct[].`,
+    );
+  }
+  if (isPlainStructObject(value)) {
+    const nested = parseStructInitial(value, fieldPath, depth + 1, ancestors);
+    return {
+      kind: "struct",
+      cloned: nested.initial,
+      struct_fields: nested.fields,
+    };
   }
   throw new StaticEvalError(
-    `Unsupported useUiState() struct field "${fieldPath}". Supported field types: boolean, finite number, string, string[].`,
+    `Unsupported useUiState() struct field "${fieldPath}". Supported field types: boolean, finite number, string, string[], plain struct object, or plain struct[].`,
   );
 }
 
 function parseStructInitial(
   obj: unknown,
   label: string,
-): { fields: LocalStructField[]; initial: Record<string, LocalStructInitialValue> } {
+  depth = 0,
+  ancestors: Set<object> = new Set(),
+): { fields: LocalStructField[]; initial: LocalStructInitialRecord } {
   if (!isPlainStructObject(obj)) {
     throw new StaticEvalError(
-      `${label} expects a non-empty plain struct object with boolean, number, string, or string[] fields.`,
+      `${label} expects a non-empty plain struct object with boolean, number, string, string[], or nested struct fields.`,
+    );
+  }
+  if (ancestors.has(obj)) {
+    throw new StaticEvalError(
+      `Circular reference detected in useUiState() struct "${label}".`,
+    );
+  }
+  if (depth > MAX_STRUCT_NESTING_DEPTH) {
+    throw new StaticEvalError(
+      `Maximum struct nesting depth (${MAX_STRUCT_NESTING_DEPTH}) exceeded in useUiState() field "${label}".`,
     );
   }
   const entries = Object.entries(obj);
@@ -179,36 +363,54 @@ function parseStructInitial(
       `${label} cannot be an empty object; define at least one typed field.`,
     );
   }
-  const fields: LocalStructField[] = [];
-  const initial: Record<string, LocalStructInitialValue> = {};
-  const seenRustNames = new Set<string>();
-  for (const [rawName, rawVal] of entries) {
-    const rustName = toSnakeFieldName(rawName);
-    if (seenRustNames.has(rustName)) {
-      throw new StaticEvalError(
-        `Duplicate normalized struct field "${rustName}" in ${label} (from "${rawName}").`,
+
+  ancestors.add(obj);
+  try {
+    const fields: LocalStructField[] = [];
+    const initial: LocalStructInitialRecord = {};
+    const seenRustNames = new Set<string>();
+    for (const [rawName, rawVal] of entries) {
+      const rustName = toSnakeFieldName(rawName);
+      if (seenRustNames.has(rustName)) {
+        throw new StaticEvalError(
+          `Duplicate normalized struct field "${rustName}" in ${label} (from "${rawName}").`,
+        );
+      }
+      seenRustNames.add(rustName);
+      const { kind, cloned, struct_fields } = classifyStructFieldValue(
+        rawVal,
+        `${label}.${rawName}`,
+        depth,
+        ancestors,
       );
+      fields.push({
+        name: rawName,
+        rust_name: rustName,
+        kind,
+        ...(struct_fields ? { struct_fields } : {}),
+      });
+      initial[rustName] = cloned;
     }
-    seenRustNames.add(rustName);
-    const { kind, cloned } = classifyStructFieldValue(rawVal, rawName);
-    fields.push({ name: rawName, rust_name: rustName, kind });
-    initial[rustName] = cloned;
+    return { fields, initial };
+  } finally {
+    ancestors.delete(obj);
   }
-  return { fields, initial };
 }
 
 function parseStructListInitial(
   items: readonly unknown[],
   label: string,
-): { fields: LocalStructField[]; initial: Array<Record<string, LocalStructInitialValue>> } {
+  depth = 0,
+  ancestors: Set<object> = new Set(),
+): { fields: LocalStructField[]; initial: LocalStructInitialRecord[] } {
   if (items.length === 0) {
     throw new StaticEvalError(
-      `${label} struct list initial value must be a non-empty array of plain struct objects.`,
+      `${label} struct list initial value must be a non-empty array of plain struct objects (or pass { schema: { ... } }).`,
     );
   }
-  const first = parseStructInitial(items[0], `${label}[0]`);
-  const fields = first.fields.map((f) => ({ ...f }));
-  const initial: Array<Record<string, LocalStructInitialValue>> = [first.initial];
+  const first = parseStructInitial(items[0], `${label}[0]`, depth, ancestors);
+  const fields = cloneStructFields(first.fields);
+  const initial: LocalStructInitialRecord[] = [first.initial];
 
   for (let i = 1; i < items.length; i++) {
     const elem = items[i];
@@ -217,41 +419,282 @@ function parseStructListInitial(
         `${label}[${i}] must be a plain struct object matching ${label}[0].`,
       );
     }
-    const elemKeys = Object.keys(elem);
-    if (elemKeys.length !== fields.length) {
-      throw new StaticEvalError(
-        `${label}[${i}] has mismatched keys (${elemKeys.join(", ")}); expected keys matching ${label}[0] (${fields.map((f) => f.name).join(", ")}).`,
-      );
-    }
-    const row: Record<string, LocalStructInitialValue> = {};
-    for (const field of fields) {
-      if (!Object.prototype.hasOwnProperty.call(elem, field.name)) {
-        throw new StaticEvalError(
-          `${label}[${i}] is missing required field "${field.name}" declared in ${label}[0].`,
-        );
-      }
-      const { kind, cloned } = classifyStructFieldValue(
-        elem[field.name],
-        `${label}[${i}].${field.name}`,
-      );
-      if (kind !== field.kind) {
-        if (
-          (field.kind === "int" && kind === "float") ||
-          (field.kind === "float" && kind === "int")
-        ) {
-          field.kind = "float";
-        } else {
-          throw new StaticEvalError(
-            `${label}[${i}].${field.name} has incompatible type "${kind}"; expected "${field.kind}".`,
-          );
-        }
-      }
-      row[field.rust_name] = cloned;
-    }
-    initial.push(row);
+    const parsedElem = parseStructInitial(elem, `${label}[${i}]`, depth, ancestors);
+    mergeStructFieldDefs(fields, parsedElem.fields, `${label}[${i}]`, initial, parsedElem.initial);
+    initial.push(parsedElem.initial);
   }
 
   return { fields, initial };
+}
+
+function parseStructSchema(
+  schemaDef: unknown,
+  label: string,
+  depth = 0,
+  ancestors: Set<object> = new Set(),
+): LocalStructField[] {
+  if (!isPlainStructObject(schemaDef)) {
+    throw new StaticEvalError(
+      `${label} schema must be a non-empty plain object mapping field names to types ("bool" | "int" | "float" | "string" | "string[]" | nested schema object | [nested schema]).`,
+    );
+  }
+  if (ancestors.has(schemaDef)) {
+    throw new StaticEvalError(
+      `Circular reference detected in useUiState() schema "${label}".`,
+    );
+  }
+  if (depth > MAX_STRUCT_NESTING_DEPTH) {
+    throw new StaticEvalError(
+      `Maximum struct schema nesting depth (${MAX_STRUCT_NESTING_DEPTH}) exceeded in "${label}".`,
+    );
+  }
+  const entries = Object.entries(schemaDef);
+  if (entries.length === 0) {
+    throw new StaticEvalError(
+      `${label} schema cannot be an empty object; define at least one typed field.`,
+    );
+  }
+
+  ancestors.add(schemaDef);
+  try {
+    const fields: LocalStructField[] = [];
+    const seenRustNames = new Set<string>();
+    for (const [rawName, rawSpec] of entries) {
+      const rustName = toSnakeFieldName(rawName);
+      if (seenRustNames.has(rustName)) {
+        throw new StaticEvalError(
+          `Duplicate normalized struct field "${rustName}" in ${label} schema (from "${rawName}").`,
+        );
+      }
+      seenRustNames.add(rustName);
+
+      if (typeof rawSpec === "string") {
+        const mapped = VALID_PRIMITIVE_SCHEMAS[rawSpec];
+        if (!mapped) {
+          throw new StaticEvalError(
+            `Invalid schema field kind "${rawSpec}" for "${label}.${rawName}". Expected "bool", "int", "float", "string", "string[]", nested schema object, or [nested schema].`,
+          );
+        }
+        fields.push({ name: rawName, rust_name: rustName, kind: mapped });
+        continue;
+      }
+
+      if (Array.isArray(rawSpec)) {
+        if (rawSpec.length !== 1 || !isPlainStructObject(rawSpec[0])) {
+          throw new StaticEvalError(
+            `Invalid struct-list schema for "${label}.${rawName}". Expected a single-element array containing a plain schema object, e.g. [{ id: "int", title: "string" }].`,
+          );
+        }
+        if (ancestors.has(rawSpec)) {
+          throw new StaticEvalError(
+            `Circular reference detected in useUiState() schema "${label}.${rawName}".`,
+          );
+        }
+        ancestors.add(rawSpec);
+        try {
+          const nestedFields = parseStructSchema(
+            rawSpec[0],
+            `${label}.${rawName}[]`,
+            depth + 1,
+            ancestors,
+          );
+          fields.push({
+            name: rawName,
+            rust_name: rustName,
+            kind: "struct_list",
+            struct_fields: nestedFields,
+          });
+        } finally {
+          ancestors.delete(rawSpec);
+        }
+        continue;
+      }
+
+      if (isPlainStructObject(rawSpec)) {
+        const nestedFields = parseStructSchema(
+          rawSpec,
+          `${label}.${rawName}`,
+          depth + 1,
+          ancestors,
+        );
+        fields.push({
+          name: rawName,
+          rust_name: rustName,
+          kind: "struct",
+          struct_fields: nestedFields,
+        });
+        continue;
+      }
+
+      throw new StaticEvalError(
+        `Invalid schema definition for "${label}.${rawName}". Expected "bool", "int", "float", "string", "string[]", nested schema object, or [nested schema].`,
+      );
+    }
+    return fields;
+  } finally {
+    ancestors.delete(schemaDef);
+  }
+}
+
+function validateStructInitialAgainstFields(
+  obj: unknown,
+  fields: readonly LocalStructField[],
+  label: string,
+  ancestors: Set<object> = new Set(),
+): LocalStructInitialRecord {
+  if (!isPlainStructObject(obj)) {
+    throw new StaticEvalError(
+      `${label} must be a plain struct object matching the declared schema.`,
+    );
+  }
+  if (ancestors.has(obj)) {
+    throw new StaticEvalError(
+      `Circular reference detected in useUiState() initial value "${label}".`,
+    );
+  }
+  const fieldByName = new Map(fields.map((f) => [f.name, f]));
+  for (const key of Object.keys(obj)) {
+    if (!fieldByName.has(key)) {
+      throw new StaticEvalError(
+        `Unknown struct field "${key}" in ${label}. Expected schema fields: ${fields.map((f) => f.name).join(", ")}.`,
+      );
+    }
+  }
+
+  ancestors.add(obj);
+  try {
+    const row: LocalStructInitialRecord = {};
+    for (const field of fields) {
+      if (!Object.prototype.hasOwnProperty.call(obj, field.name)) {
+        throw new StaticEvalError(
+          `${label} is missing required schema field "${field.name}".`,
+        );
+      }
+      const val = obj[field.name];
+      const fieldLabel = `${label}.${field.name}`;
+      if (field.kind === "bool") {
+        if (typeof val !== "boolean") {
+          throw new StaticEvalError(
+            `${fieldLabel} expects a boolean initial value per schema.`,
+          );
+        }
+        row[field.rust_name] = val;
+      } else if (field.kind === "int") {
+        if (typeof val !== "number" || !Number.isFinite(val) || !Number.isInteger(val)) {
+          throw new StaticEvalError(
+            `${fieldLabel} expects a finite integer initial value per "int" schema.`,
+          );
+        }
+        row[field.rust_name] = val;
+      } else if (field.kind === "float") {
+        if (typeof val !== "number" || !Number.isFinite(val)) {
+          throw new StaticEvalError(
+            `${fieldLabel} expects a finite numeric initial value per "float" schema.`,
+          );
+        }
+        row[field.rust_name] = val;
+      } else if (field.kind === "string") {
+        if (typeof val !== "string") {
+          throw new StaticEvalError(
+            `${fieldLabel} expects a string initial value per schema.`,
+          );
+        }
+        row[field.rust_name] = val;
+      } else if (field.kind === "string_list") {
+        if (!Array.isArray(val) || !val.every((item) => typeof item === "string")) {
+          throw new StaticEvalError(
+            `${fieldLabel} expects a string[] initial value per schema.`,
+          );
+        }
+        row[field.rust_name] = [...val];
+      } else if (field.kind === "struct") {
+        row[field.rust_name] = validateStructInitialAgainstFields(
+          val,
+          field.struct_fields ?? [],
+          fieldLabel,
+          ancestors,
+        );
+      } else {
+        // struct_list
+        if (!Array.isArray(val)) {
+          throw new StaticEvalError(
+            `${fieldLabel} expects an array of plain struct objects per schema.`,
+          );
+        }
+        if (ancestors.has(val)) {
+          throw new StaticEvalError(
+            `Circular reference detected in useUiState() initial value "${fieldLabel}".`,
+          );
+        }
+        ancestors.add(val);
+        try {
+          row[field.rust_name] = val.map((item, idx) =>
+            validateStructInitialAgainstFields(
+              item,
+              field.struct_fields ?? [],
+              `${fieldLabel}[${idx}]`,
+              ancestors,
+            ),
+          );
+        } finally {
+          ancestors.delete(val);
+        }
+      }
+    }
+    return row;
+  } finally {
+    ancestors.delete(obj);
+  }
+}
+
+function resolveStructFieldPath(
+  fields: readonly LocalStructField[],
+  rawPath: unknown,
+  label: string,
+): { field: LocalStructField; rustPath: string[]; dottedRustPath: string } {
+  if (typeof rawPath !== "string" || rawPath.length === 0) {
+    throw new StaticEvalError(
+      `Invalid struct field path ${JSON.stringify(rawPath)} on ${label}.`,
+    );
+  }
+  const segments = rawPath.split(".");
+  if (segments.some((s) => s.length === 0)) {
+    throw new StaticEvalError(
+      `Invalid struct field path "${rawPath}" on ${label}: path segments cannot be empty.`,
+    );
+  }
+
+  let currentFields: readonly LocalStructField[] = fields;
+  const rustPath: string[] = [];
+  let matched: LocalStructField | undefined;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const field = currentFields.find((f) => f.name === seg);
+    if (!field) {
+      const prefix = i > 0 ? `${segments.slice(0, i).join(".")}.` : "";
+      throw new StaticEvalError(
+        `Unknown struct field "${prefix}${seg}" on ${label}. Available fields: ${currentFields.map((f) => f.name).join(", ")}.`,
+      );
+    }
+    rustPath.push(field.rust_name);
+    if (i < segments.length - 1) {
+      if (field.kind !== "struct" || !field.struct_fields) {
+        throw new StaticEvalError(
+          `Cannot access nested path "${rawPath}" on ${label}: field "${segments.slice(0, i + 1).join(".")}" has kind "${field.kind}", not "struct".`,
+        );
+      }
+      currentFields = field.struct_fields;
+    } else {
+      matched = field;
+    }
+  }
+
+  return {
+    field: matched!,
+    rustPath,
+    dottedRustPath: rustPath.join("."),
+  };
 }
 
 function buildStructSchemaAndNames(fields: readonly LocalStructField[]): {
@@ -261,23 +704,71 @@ function buildStructSchemaAndNames(fields: readonly LocalStructField[]): {
   const schema: Record<string, StructFieldKind> = {};
   const fieldNames: Record<string, string> = {};
   for (const f of fields) {
-    schema[f.name] =
-      f.kind === "bool"
-        ? "bool"
-        : f.kind === "int" || f.kind === "float"
-          ? "num"
-          : f.kind === "string"
-            ? "str"
-            : "list_str";
+    if (f.kind === "struct" && f.struct_fields) {
+      const nested = buildStructSchemaAndNames(f.struct_fields);
+      schema[f.name] = { struct: nested.schema, fieldNames: nested.fieldNames };
+    } else if (f.kind === "struct_list" && f.struct_fields) {
+      const nested = buildStructSchemaAndNames(f.struct_fields);
+      schema[f.name] = { listStruct: nested.schema, fieldNames: nested.fieldNames };
+    } else {
+      schema[f.name] =
+        f.kind === "bool"
+          ? "bool"
+          : f.kind === "int" || f.kind === "float"
+            ? "num"
+            : f.kind === "string"
+              ? "str"
+              : "list_str";
+    }
     fieldNames[f.name] = f.rust_name;
   }
   return { schema, fieldNames };
+}
+
+function lowerStructObjectLiteral(
+  structFields: readonly LocalStructField[],
+  value: Record<string, unknown>,
+  label: string,
+  ancestors: Set<object>,
+): Record<string, IrExpr> {
+  if (ancestors.has(value)) {
+    throw new StaticEvalError(`Circular reference detected in ${label}.`);
+  }
+  const fieldByName = new Map(structFields.map((f) => [f.name, f]));
+  for (const k of Object.keys(value)) {
+    if (!fieldByName.has(k)) {
+      throw new StaticEvalError(
+        `Unknown struct field "${k}" in ${label}. Expected fields: ${structFields.map((f) => f.name).join(", ")}.`,
+      );
+    }
+  }
+  ancestors.add(value);
+  try {
+    const loweredFields: Record<string, IrExpr> = {};
+    for (const field of structFields) {
+      if (!Object.prototype.hasOwnProperty.call(value, field.name)) {
+        throw new StaticEvalError(
+          `Missing required field "${field.name}" in ${label}.`,
+        );
+      }
+      loweredFields[field.rust_name] = lowerStructFieldValue(
+        field,
+        value[field.name],
+        label,
+        ancestors,
+      );
+    }
+    return loweredFields;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 function lowerStructFieldValue(
   field: LocalStructField,
   value: unknown,
   label: string,
+  ancestors: Set<object> = new Set(),
 ): IrExpr {
   if (field.kind === "bool") {
     if (typeof value === "boolean") return { kind: "literal_bool", value };
@@ -334,23 +825,121 @@ function lowerStructFieldValue(
       `${label} expects a string literal or symbolic string expression for "${field.name}".`,
     );
   }
-  // string_list
-  if (Array.isArray(value) && value.every((v) => typeof v === "string")) {
-    return { kind: "literal_string_list", values: [...value] };
+  if (field.kind === "string_list") {
+    if (Array.isArray(value) && value.every((v) => typeof v === "string")) {
+      return { kind: "literal_string_list", values: [...value] };
+    }
+    const binding = extractBinding(value);
+    if (binding) {
+      const kind = getSymbolicExprKind(value);
+      if (kind !== undefined && kind !== "list") {
+        throw new StaticEvalError(
+          `${label} expects a string[] literal or symbolic list expression for "${field.name}", got "${String(kind)}" expression.`,
+        );
+      }
+      return toIrExpr(value);
+    }
+    throw new StaticEvalError(
+      `${label} expects a string[] literal or symbolic string list expression for "${field.name}".`,
+    );
   }
+  if (field.kind === "struct") {
+    const binding = extractBinding(value);
+    if (binding) {
+      const kind = getSymbolicExprKind(value);
+      if (kind !== undefined && kind !== "struct") {
+        throw new StaticEvalError(
+          `${label} expects a plain struct object or symbolic struct expression for "${field.name}", got "${String(kind)}" expression.`,
+        );
+      }
+      return toIrExpr(value);
+    }
+    if (isPlainStructObject(value)) {
+      const lowered = lowerStructObjectLiteral(
+        field.struct_fields ?? [],
+        value,
+        `${label} (field "${field.name}")`,
+        ancestors,
+      );
+      return {
+        kind: "literal_struct",
+        ...(field.struct_name ? { struct_name: field.struct_name } : {}),
+        fields: lowered,
+      };
+    }
+    throw new StaticEvalError(
+      `${label} expects a plain struct object or symbolic struct expression for "${field.name}".`,
+    );
+  }
+  // struct_list
   const binding = extractBinding(value);
   if (binding) {
     const kind = getSymbolicExprKind(value);
     if (kind !== undefined && kind !== "list") {
       throw new StaticEvalError(
-        `${label} expects a string[] literal or symbolic list expression for "${field.name}", got "${String(kind)}" expression.`,
+        `${label} expects a struct[] literal or symbolic list expression for "${field.name}", got "${String(kind)}" expression.`,
       );
     }
     return toIrExpr(value);
   }
+  if (Array.isArray(value)) {
+    if (ancestors.has(value)) {
+      throw new StaticEvalError(`Circular reference detected in ${label} (field "${field.name}").`);
+    }
+    ancestors.add(value);
+    try {
+      const items = value.map((elem, idx) => {
+        if (!isPlainStructObject(elem)) {
+          throw new StaticEvalError(
+            `${label} expects plain struct objects inside "${field.name}[${idx}]".`,
+          );
+        }
+        return lowerStructObjectLiteral(
+          field.struct_fields ?? [],
+          elem,
+          `${label} (field "${field.name}[${idx}]")`,
+          ancestors,
+        );
+      });
+      return {
+        kind: "literal_struct_list",
+        ...(field.struct_name ? { struct_name: field.struct_name } : {}),
+        items,
+      };
+    } finally {
+      ancestors.delete(value);
+    }
+  }
   throw new StaticEvalError(
-    `${label} expects a string[] literal or symbolic string list expression for "${field.name}".`,
+    `${label} expects a struct[] literal or symbolic struct list expression for "${field.name}".`,
   );
+}
+
+export function normalizeUiStateArgs(
+  nameOrOptions?: string | UiStateOptions,
+): { name?: string; schema?: LocalStructSchemaDef } {
+  if (nameOrOptions === undefined) return {};
+  if (typeof nameOrOptions === "string") return { name: nameOrOptions };
+  if (!isPlainStructObject(nameOrOptions)) {
+    throw new StaticEvalError(
+      `useUiState() 2nd argument must be a string field name or an options object { name?, schema? }.`,
+    );
+  }
+  for (const key of Object.keys(nameOrOptions)) {
+    if (key !== "name" && key !== "schema") {
+      throw new StaticEvalError(
+        `Unknown useUiState() option "${key}". Supported options: name, schema.`,
+      );
+    }
+  }
+  const { name, schema } = nameOrOptions as { name?: unknown; schema?: unknown };
+  if (name !== undefined && typeof name !== "string") {
+    throw new StaticEvalError(`useUiState() option "name" must be a string.`);
+  }
+  return {
+    ...(name !== undefined ? { name } : {}),
+    ...(schema !== undefined ? { schema: schema as LocalStructSchemaDef } : {}),
+  };
 }
 
 function lowerStructListIndex(index: unknown, label: string): IrExpr {
@@ -419,8 +1008,7 @@ export class LocalStateCollector {
   private widgetCounter = 0;
   private componentScopeCounter = 0;
 
-  private allocateStructName(id: string, suffix: "" | "Item"): string {
-    const base = `Ui${toPascalCase(id)}${suffix}`;
+  private allocateUniqueStructName(base: string): string {
     if (!this.usedStructNames.has(base)) {
       this.usedStructNames.add(base);
       return base;
@@ -432,6 +1020,26 @@ export class LocalStateCollector {
     const candidate = `${base}${n}`;
     this.usedStructNames.add(candidate);
     return candidate;
+  }
+
+  private allocateStructName(id: string, suffix: "" | "Item"): string {
+    return this.allocateUniqueStructName(`Ui${toPascalCase(id)}${suffix}`);
+  }
+
+  private assignNestedStructNames(parentStructName: string, fields: LocalStructField[]): void {
+    for (const f of fields) {
+      if (f.kind === "struct" && f.struct_fields) {
+        f.struct_name = this.allocateUniqueStructName(
+          `${parentStructName}${toPascalCase(f.rust_name)}`,
+        );
+        this.assignNestedStructNames(f.struct_name, f.struct_fields);
+      } else if (f.kind === "struct_list" && f.struct_fields) {
+        f.struct_name = this.allocateUniqueStructName(
+          `${parentStructName}${toPascalCase(f.rust_name)}Item`,
+        );
+        this.assignNestedStructNames(f.struct_name, f.struct_fields);
+      }
+    }
   }
 
   public allocateComponentScopePrefix(componentName: string): string {
@@ -746,9 +1354,20 @@ export class LocalStateCollector {
     name?: string,
     options?: AllocUiStateOptions,
   ): [StructStateProxy<T>, StructSetter<T>] {
-    const parsed = parseStructInitial(initialObj, `useUiState(${name ? JSON.stringify(name) : "struct"})`);
+    const label = `useUiState(${name ? JSON.stringify(name) : "struct"})`;
+    let fields: LocalStructField[];
+    let initial: LocalStructInitialRecord;
+    if (options?.schema !== undefined) {
+      fields = parseStructSchema(options.schema, label);
+      initial = validateStructInitialAgainstFields(initialObj, fields, label);
+    } else {
+      const parsed = parseStructInitial(initialObj, label);
+      fields = parsed.fields;
+      initial = parsed.initial;
+    }
     const id = this.allocateFieldName(name, options?.scope);
     const structName = this.allocateStructName(id, "");
+    this.assignNestedStructNames(structName, fields);
     const indexVar = options?.loopIndexVar;
     const keyExpr = options?.loopKeyExpr;
     const scopeTag = keyExpr
@@ -766,13 +1385,12 @@ export class LocalStateCollector {
       id,
       kind: "struct",
       struct_name: structName,
-      fields: parsed.fields,
-      initial: parsed.initial,
+      fields,
+      initial,
       ...scopedDeclTag,
     });
 
-    const { schema, fieldNames } = buildStructSchemaAndNames(parsed.fields);
-    const fieldByName = new Map(parsed.fields.map((f) => [f.name, f]));
+    const { schema, fieldNames } = buildStructSchemaAndNames(fields);
     const baseBinding: StateBinding = {
       kind: "state",
       path: [id],
@@ -780,20 +1398,22 @@ export class LocalStateCollector {
       ...scopeTag,
     };
     const proxy = makeStructExpr<StructStateProxy<T>>(baseBinding, schema, fieldNames);
+    const rootStructField: LocalStructField = {
+      name: id,
+      rust_name: id,
+      kind: "struct",
+      struct_name: structName,
+      struct_fields: fields,
+    };
 
     const setter: StructSetter<T> = {
-      setField<K extends keyof T & string>(
-        fieldName: K,
-        value: StructFieldInput<T[K]>,
+      setField<P extends StructFieldPath<T>>(
+        fieldName: P,
+        value: StructFieldInput<StructFieldAtPath<T, P>>,
       ): LocalActionBinding {
-        const field = typeof fieldName === "string" ? fieldByName.get(fieldName) : undefined;
-        if (!field) {
-          throw new StaticEvalError(
-            `Unknown struct field "${String(fieldName)}" on useUiState("${id}"). Available fields: ${parsed.fields.map((f) => f.name).join(", ")}.`,
-          );
-        }
+        const resolved = resolveStructFieldPath(fields, fieldName, `useUiState("${id}")`);
         const loweredVal = lowerStructFieldValue(
-          field,
+          resolved.field,
           value,
           `setField(${JSON.stringify(fieldName)}, ...)`,
         );
@@ -801,30 +1421,42 @@ export class LocalStateCollector {
           {
             op: "set_struct_field",
             field: id,
-            struct_field: field.rust_name,
-            value_kind: field.kind,
+            struct_field: resolved.dottedRustPath,
+            ...(resolved.rustPath.length > 1 ? { field_path: resolved.rustPath } : {}),
+            value_kind: resolved.field.kind,
             value: loweredVal,
             ...scopeTag,
           },
         ]);
       },
       toggleField(fieldName: BoolFieldKeys<T>): LocalActionBinding {
-        const field = typeof fieldName === "string" ? fieldByName.get(fieldName) : undefined;
-        if (!field) {
+        const resolved = resolveStructFieldPath(fields, fieldName, `useUiState("${id}")`);
+        if (resolved.field.kind !== "bool") {
           throw new StaticEvalError(
-            `Unknown struct field "${String(fieldName)}" on useUiState("${id}"). Available fields: ${parsed.fields.map((f) => f.name).join(", ")}.`,
-          );
-        }
-        if (field.kind !== "bool") {
-          throw new StaticEvalError(
-            `toggleField("${fieldName}") requires a boolean field, but "${fieldName}" has kind "${field.kind}".`,
+            `toggleField("${String(fieldName)}") requires a boolean field, but "${String(fieldName)}" has kind "${resolved.field.kind}".`,
           );
         }
         return makeAction([
           {
             op: "toggle_struct_field",
             field: id,
-            struct_field: field.rust_name,
+            struct_field: resolved.dottedRustPath,
+            ...(resolved.rustPath.length > 1 ? { field_path: resolved.rustPath } : {}),
+            ...scopeTag,
+          },
+        ]);
+      },
+      set(value: StructInputObject<T> | StructStateProxy<T>): LocalActionBinding {
+        const loweredVal = lowerStructFieldValue(
+          rootStructField,
+          value,
+          `set() on useUiState("${id}")`,
+        );
+        return makeAction([
+          {
+            op: "set_struct",
+            field: id,
+            value: loweredVal,
             ...scopeTag,
           },
         ]);
@@ -842,12 +1474,22 @@ export class LocalStateCollector {
     name?: string,
     options?: AllocUiStateOptions,
   ): [ListExpr<StructStateProxy<Item>>, StructListSetter<Item>] {
-    const parsed = parseStructListInitial(
-      initialItems,
-      `useUiState(${name ? JSON.stringify(name) : "struct_list"})`,
-    );
+    const label = `useUiState(${name ? JSON.stringify(name) : "struct_list"})`;
+    let fields: LocalStructField[];
+    let initial: LocalStructInitialRecord[];
+    if (options?.schema !== undefined) {
+      fields = parseStructSchema(options.schema, label);
+      initial = initialItems.map((item, i) =>
+        validateStructInitialAgainstFields(item, fields, `${label}[${i}]`),
+      );
+    } else {
+      const parsed = parseStructListInitial(initialItems, label);
+      fields = parsed.fields;
+      initial = parsed.initial;
+    }
     const id = this.allocateFieldName(name, options?.scope);
     const structName = this.allocateStructName(id, "Item");
+    this.assignNestedStructNames(structName, fields);
     const indexVar = options?.loopIndexVar;
     const keyExpr = options?.loopKeyExpr;
     const scopeTag = keyExpr
@@ -870,13 +1512,13 @@ export class LocalStateCollector {
       id,
       kind: "struct_list",
       struct_name: structName,
-      fields: parsed.fields,
-      initial: parsed.initial,
+      fields,
+      initial,
       ...scopedDeclTag,
     });
 
-    const { schema, fieldNames } = buildStructSchemaAndNames(parsed.fields);
-    const fieldByName = new Map(parsed.fields.map((f) => [f.name, f]));
+    const { schema, fieldNames } = buildStructSchemaAndNames(fields);
+    const fieldByName = new Map(fields.map((f) => [f.name, f]));
     const baseBinding: StateBinding = {
       kind: "state",
       path: [id],
@@ -889,33 +1531,18 @@ export class LocalStateCollector {
     });
 
     const setter: StructListSetter<Item> = {
-      push(item: { [K in keyof Item]: StructFieldInput<Item[K]> }): LocalActionBinding {
+      push(item: StructInputObject<Item>): LocalActionBinding {
         if (!isPlainStructObject(item)) {
           throw new StaticEvalError(
             `setList.push(item) on useUiState("${id}") expects a plain object providing all struct fields.`,
           );
         }
-        const providedKeys = Object.keys(item);
-        for (const k of providedKeys) {
-          if (!fieldByName.has(k)) {
-            throw new StaticEvalError(
-              `Unknown struct field "${k}" in push() on useUiState("${id}"). Expected fields: ${parsed.fields.map((f) => f.name).join(", ")}.`,
-            );
-          }
-        }
-        const loweredFields: Record<string, IrExpr> = {};
-        for (const field of parsed.fields) {
-          if (!Object.prototype.hasOwnProperty.call(item, field.name)) {
-            throw new StaticEvalError(
-              `Missing required field "${field.name}" in push() on useUiState("${id}").`,
-            );
-          }
-          loweredFields[field.rust_name] = lowerStructFieldValue(
-            field,
-            (item as Record<string, unknown>)[field.name],
-            `push() on useUiState("${id}")`,
-          );
-        }
+        const loweredFields = lowerStructObjectLiteral(
+          fields,
+          item as Record<string, unknown>,
+          `push() on useUiState("${id}")`,
+          new Set(),
+        );
         return makeAction([
           {
             op: "push_struct",
@@ -925,10 +1552,7 @@ export class LocalStateCollector {
           },
         ]);
       },
-      updateAt(
-        index: NumInput,
-        patch: Partial<{ [K in keyof Item]: StructFieldInput<Item[K]> }>,
-      ): LocalActionBinding {
+      updateAt(index: NumInput, patch: StructPatchInput<Item>): LocalActionBinding {
         const loweredIndex = lowerStructListIndex(
           index,
           `updateAt(index, patch) on useUiState("${id}")`,
@@ -939,21 +1563,41 @@ export class LocalStateCollector {
           );
         }
         const loweredFields: Record<string, IrExpr> = {};
+        const nestedFields: NestedStructFieldUpdate[] = [];
         for (const [k, rawVal] of Object.entries(patch)) {
           if (rawVal === undefined) continue;
-          const field = fieldByName.get(k);
-          if (!field) {
-            throw new StaticEvalError(
-              `Unknown struct field "${k}" in updateAt() on useUiState("${id}"). Expected fields: ${parsed.fields.map((f) => f.name).join(", ")}.`,
+          if (k.includes(".")) {
+            const resolved = resolveStructFieldPath(
+              fields,
+              k,
+              `updateAt() on useUiState("${id}")`,
+            );
+            const loweredVal = lowerStructFieldValue(
+              resolved.field,
+              rawVal,
+              `updateAt() on useUiState("${id}")`,
+            );
+            nestedFields.push({
+              field_path: resolved.rustPath,
+              struct_field: resolved.dottedRustPath,
+              value_kind: resolved.field.kind,
+              value: loweredVal,
+            });
+          } else {
+            const field = fieldByName.get(k);
+            if (!field) {
+              throw new StaticEvalError(
+                `Unknown struct field "${k}" in updateAt() on useUiState("${id}"). Expected fields: ${fields.map((f) => f.name).join(", ")}.`,
+              );
+            }
+            loweredFields[field.rust_name] = lowerStructFieldValue(
+              field,
+              rawVal,
+              `updateAt() on useUiState("${id}")`,
             );
           }
-          loweredFields[field.rust_name] = lowerStructFieldValue(
-            field,
-            rawVal,
-            `updateAt() on useUiState("${id}")`,
-          );
         }
-        if (Object.keys(loweredFields).length === 0) {
+        if (Object.keys(loweredFields).length === 0 && nestedFields.length === 0) {
           throw new StaticEvalError(
             `updateAt(index, patch) on useUiState("${id}") requires at least one defined field in patch.`,
           );
@@ -964,6 +1608,55 @@ export class LocalStateCollector {
             field: id,
             index: loweredIndex,
             fields: loweredFields,
+            ...(nestedFields.length > 0 ? { nested_fields: nestedFields } : {}),
+            ...scopeTag,
+          },
+        ]);
+      },
+      setFieldAt<P extends StructFieldPath<Item>>(
+        index: NumInput,
+        fieldName: P,
+        value: StructFieldInput<StructFieldAtPath<Item, P>>,
+      ): LocalActionBinding {
+        const loweredIndex = lowerStructListIndex(
+          index,
+          `setFieldAt(index, ${JSON.stringify(fieldName)}, ...) on useUiState("${id}")`,
+        );
+        const resolved = resolveStructFieldPath(
+          fields,
+          fieldName,
+          `setFieldAt() on useUiState("${id}")`,
+        );
+        const loweredVal = lowerStructFieldValue(
+          resolved.field,
+          value,
+          `setFieldAt(..., ${JSON.stringify(fieldName)}, ...) on useUiState("${id}")`,
+        );
+        if (resolved.rustPath.length === 1) {
+          return makeAction([
+            {
+              op: "update_struct_at",
+              field: id,
+              index: loweredIndex,
+              fields: { [resolved.field.rust_name]: loweredVal },
+              ...scopeTag,
+            },
+          ]);
+        }
+        return makeAction([
+          {
+            op: "update_struct_at",
+            field: id,
+            index: loweredIndex,
+            fields: {},
+            nested_fields: [
+              {
+                field_path: resolved.rustPath,
+                struct_field: resolved.dottedRustPath,
+                value_kind: resolved.field.kind,
+                value: loweredVal,
+              },
+            ],
             ...scopeTag,
           },
         ]);
@@ -973,15 +1666,14 @@ export class LocalStateCollector {
           index,
           `toggleAt(index, ${JSON.stringify(fieldName)}) on useUiState("${id}")`,
         );
-        const field = typeof fieldName === "string" ? fieldByName.get(fieldName) : undefined;
-        if (!field) {
+        const resolved = resolveStructFieldPath(
+          fields,
+          fieldName,
+          `toggleAt() on useUiState("${id}")`,
+        );
+        if (resolved.field.kind !== "bool") {
           throw new StaticEvalError(
-            `Unknown struct field "${String(fieldName)}" in toggleAt() on useUiState("${id}"). Available fields: ${parsed.fields.map((f) => f.name).join(", ")}.`,
-          );
-        }
-        if (field.kind !== "bool") {
-          throw new StaticEvalError(
-            `toggleAt(..., "${fieldName}") requires a boolean field, but "${fieldName}" has kind "${field.kind}".`,
+            `toggleAt(..., "${String(fieldName)}") requires a boolean field, but "${String(fieldName)}" has kind "${resolved.field.kind}".`,
           );
         }
         return makeAction([
@@ -989,7 +1681,8 @@ export class LocalStateCollector {
             op: "toggle_struct_at",
             field: id,
             index: loweredIndex,
-            struct_field: field.rust_name,
+            struct_field: resolved.dottedRustPath,
+            ...(resolved.rustPath.length > 1 ? { field_path: resolved.rustPath } : {}),
             ...scopeTag,
           },
         ]);
@@ -1008,52 +1701,90 @@ export class LocalStateCollector {
     return [listExpr, setter];
   }
 
+  public addUiState<const S extends LocalStructSchemaDef>(
+    initial: readonly InferStructFromSchema<S>[],
+    nameOrOptions: { readonly name?: string; readonly schema: S },
+    options?: AllocUiStateOptions,
+  ): [
+    ListExpr<StructStateProxy<InferStructFromSchema<S>>>,
+    StructListSetter<InferStructFromSchema<S>>,
+  ];
+  public addUiState<const S extends LocalStructSchemaDef>(
+    initial: InferStructFromSchema<S>,
+    nameOrOptions: { readonly name?: string; readonly schema: S },
+    options?: AllocUiStateOptions,
+  ): [
+    StructStateProxy<InferStructFromSchema<S>>,
+    StructSetter<InferStructFromSchema<S>>,
+  ];
   public addUiState(
     initial: boolean,
-    name?: string,
+    nameOrOptions?: string | { readonly name?: string },
     options?: AllocUiStateOptions,
   ): [BoolExpr, BoolSetter];
   public addUiState(
     initial: number,
-    name?: string,
+    nameOrOptions?: string | { readonly name?: string },
     options?: AllocUiStateOptions,
   ): [NumExpr, NumberSetter];
   public addUiState(
     initial: string,
-    name?: string,
+    nameOrOptions?: string | { readonly name?: string },
     options?: AllocUiStateOptions,
   ): [StrExpr, StringSetter];
   public addUiState(
     initial: readonly string[],
-    name?: string,
+    nameOrOptions?: string | { readonly name?: string },
     options?: AllocUiStateOptions,
   ): [ListExpr<string>, StringListSetter];
   public addUiState<Item extends LocalStructConstraint<Item>>(
     initial: readonly Item[],
-    name?: string,
+    nameOrOptions?: string | { readonly name?: string },
     options?: AllocUiStateOptions,
   ): [ListExpr<StructStateProxy<Item>>, StructListSetter<Item>];
   public addUiState<T extends LocalStructConstraint<T>>(
     initial: T,
-    name?: string,
+    nameOrOptions?: string | { readonly name?: string },
     options?: AllocUiStateOptions,
   ): [StructStateProxy<T>, StructSetter<T>];
   public addUiState<T extends UiStateInitial>(
     initial: T,
-    name?: string,
+    nameOrOptions?: string | UiStateOptions,
     options?: AllocUiStateOptions,
   ): [UiStateExpr<T>, StateSetter<T>];
   public addUiState(
     initial: UiStateInitial,
-    name?: string,
+    nameOrOptions?: string | UiStateOptions,
     options?: AllocUiStateOptions,
   ): [unknown, unknown] {
+    const parsedArgs = normalizeUiStateArgs(nameOrOptions);
+    const name = parsedArgs.name;
+    const schema = parsedArgs.schema ?? options?.schema;
+    const mergedOptions: AllocUiStateOptions | undefined =
+      schema !== undefined ? { ...options, schema } : options;
+
+    if (schema !== undefined) {
+      if (Array.isArray(initial)) {
+        return this.addStructListUiState(
+          initial as readonly LocalStructRecord[],
+          name,
+          mergedOptions,
+        );
+      }
+      if (isPlainStructObject(initial)) {
+        return this.addStructUiState(initial as LocalStructRecord, name, mergedOptions);
+      }
+      throw new StaticEvalError(
+        `useUiState(..., { schema }) can only be used with a plain struct object or an array of struct objects.`,
+      );
+    }
+
     if (
       typeof initial === "boolean" ||
       typeof initial === "number" ||
       typeof initial === "string"
     ) {
-      const [rawState, setter] = this.allocState(initial, name, options);
+      const [rawState, setter] = this.allocState(initial, name, mergedOptions);
       const binding = extractBinding(rawState)!;
       if (typeof initial === "boolean") return [makeBoolExpr(binding), setter];
       if (typeof initial === "number") return [makeNumExpr(binding), setter];
@@ -1061,17 +1792,25 @@ export class LocalStateCollector {
     }
     if (Array.isArray(initial)) {
       if (initial.every((x) => typeof x === "string")) {
-        const [rawState, setter] = this.allocState(initial as readonly string[], name, options);
+        const [rawState, setter] = this.allocState(
+          initial as readonly string[],
+          name,
+          mergedOptions,
+        );
         const binding = extractBinding(rawState)!;
         return [makeListExpr<string>(binding, "str"), setter];
       }
-      return this.addStructListUiState(initial as readonly LocalStructRecord[], name, options);
+      return this.addStructListUiState(
+        initial as readonly LocalStructRecord[],
+        name,
+        mergedOptions,
+      );
     }
     if (isPlainStructObject(initial)) {
-      return this.addStructUiState(initial as LocalStructRecord, name, options);
+      return this.addStructUiState(initial as LocalStructRecord, name, mergedOptions);
     }
     throw new StaticEvalError(
-      `Unsupported useUiState() initial value. Supported types: boolean, number, string, string[], plain struct object, or non-empty struct array.`,
+      `Unsupported useUiState() initial value. Supported types: boolean, number, string, string[], plain struct object, or struct array (pass { schema } for empty typed arrays).`,
     );
   }
 

@@ -16,8 +16,19 @@ REPO_ROOT = BDD_ROOT.parents[1]
 DOCKER_IMAGE = os.environ.get("DRAKI_BDD_IMAGE", "draki-bdd:latest")
 
 
+def _build_behave_env(engine: str) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["DRAKI_BDD_ENGINE"] = engine
+    src_path = str(BDD_ROOT / "src")
+    prev_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{prev_py}" if prev_py else src_path
+    return env
+
+
 def run_host_codegen(engine: str) -> None:
-    """Compile TSX -> Rust with --devtools enabled for the target showcase example."""
+    """Compile TSX -> Rust with --devtools enabled for the target native showcase example."""
     example_dir = "showcase-iced" if engine == "iced" else "showcase-gpui"
     cfg = REPO_ROOT / "examples" / example_dir / "draki.json"
     if not cfg.is_file():
@@ -40,6 +51,34 @@ def run_host_codegen(engine: str) -> None:
     subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
 
+def run_web(
+    *,
+    build: bool,
+    behave_args: list[str],
+) -> int:
+    """Build (optional) and run headless Playwright Web WASM Behave scenarios natively."""
+    if build:
+        build_script = REPO_ROOT / "scripts" / "build-web-showcase.sh"
+        if not build_script.is_file():
+            raise FileNotFoundError(f"Web showcase build script not found: {build_script}")
+        print(f"[draki-bdd] Building web showcase via {build_script}...", flush=True)
+        subprocess.run(["bash", str(build_script)], cwd=REPO_ROOT, check=True)
+
+    env = _build_behave_env("web")
+    behave_cmd = [
+        sys.executable,
+        "-m",
+        "behave",
+        "--tags=showcase",
+        "--tags=web",
+        "--tags=-skip-web",
+        "--tags=-skip",
+        *behave_args,
+    ]
+    print(f"[draki-bdd] Running web suite ({platform.system()}): {' '.join(behave_cmd)}", flush=True)
+    return subprocess.run(behave_cmd, cwd=BDD_ROOT, env=env).returncode
+
+
 def run_native(
     *,
     engine: str,
@@ -47,6 +86,9 @@ def run_native(
     behave_args: list[str],
 ) -> int:
     """Build (optional) and run Behave natively on Linux, macOS, or Windows."""
+    if engine == "web":
+        return run_web(build=build, behave_args=behave_args)
+
     pkg = "showcase-iced" if engine == "iced" else "showcase-gpui"
     if build:
         cmd = ["cargo", "build", "-p", pkg]
@@ -55,11 +97,7 @@ def run_native(
         print(f"[draki-bdd] Building {pkg} natively ({platform.system()})...", flush=True)
         subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
-    env = dict(os.environ)
-    env["DRAKI_BDD_ENGINE"] = engine
-    src_path = str(BDD_ROOT / "src")
-    prev_py = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{prev_py}" if prev_py else src_path
+    env = _build_behave_env(engine)
 
     behave_cmd = [
         sys.executable,
@@ -125,6 +163,10 @@ def run_in_docker(
         "-e",
         "CARGO_TARGET_DIR=/workspace/target-linux",
         "-e",
+        "PYTHONUTF8=1",
+        "-e",
+        "PYTHONIOENCODING=utf-8",
+        "-e",
         f"DRAKI_BDD_ENGINE={engine}",
         "-e",
         "PYTHONPATH=/workspace/tests/bdd/src",
@@ -142,8 +184,8 @@ def run_in_docker(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run Draki BDD suite for Iced or GPUI.")
-    parser.add_argument("--engine", choices=["iced", "gpui"], required=True)
+    parser = argparse.ArgumentParser(description="Run Draki BDD suite for Iced, GPUI, or Web.")
+    parser.add_argument("--engine", choices=["iced", "gpui", "web"], required=True)
     parser.add_argument("--skip-codegen", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument(
@@ -157,6 +199,9 @@ def main() -> int:
         help="Force execution inside the Linux Docker container",
     )
     args, behave_args = parser.parse_known_args()
+
+    if args.engine == "web":
+        return run_web(build=not args.skip_build, behave_args=behave_args)
 
     if not args.skip_codegen:
         run_host_codegen(args.engine)

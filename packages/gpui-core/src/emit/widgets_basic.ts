@@ -8,7 +8,12 @@ import {
   type ResolvedMotionPose,
 } from "@draki/core";
 import { applyGpuiStyles } from "../style_emit.ts";
-import { emitAppMessageExpr, emitGpuiClickClosure } from "./actions.ts";
+import {
+  emitAppMessageExpr,
+  emitGpuiClickClosure,
+  emitPayloadAppMessageBinding,
+  isUnitActionValue,
+} from "./actions.ts";
 import {
   allocElementIdExpr,
   allocInputKeyExpr,
@@ -194,7 +199,7 @@ export function emitContainer(
 ): string {
   let base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col()`;
   base += appendGpuiChildren(node.children, "Container", ctx, emitNode);
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "container" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "container", hoverable: true })}.into_any_element()`;
 }
 
 export function emitFlexStack(
@@ -208,6 +213,7 @@ export function emitFlexStack(
   base += appendGpuiChildren(node.children, direction, ctx, emitNode);
   return `${applyGpuiStyles(base, node, ctx, {
     axisMode: direction === "Column" ? "column" : "row",
+    hoverable: true,
   })}.into_any_element()`;
 }
 
@@ -230,7 +236,7 @@ export function emitStackOverlay(
       base += `.child(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}))`;
     }
   }
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
 export function emitGrid(
@@ -241,7 +247,7 @@ export function emitGrid(
   const cols = Math.max(1, Math.trunc(readNumber(node.props, "columns", "Grid") ?? 3));
   let base = `${emitDevToolsDivExpr(node, ctx)}.grid().grid_cols(${cols}u16)`;
   base += appendGpuiChildren(node.children, "Grid", ctx, emitNode);
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
 export function emitScrollArea(
@@ -255,7 +261,45 @@ export function emitScrollArea(
   const rawIdExpr = explicitId ? `Some(${escapeRustString(explicitId)})` : "None";
   let base = `gpui::div().id(${idExpr}).track_scroll(&__draki_scroll_handle).overflow_y_scroll().flex().flex_col()`;
   base += appendGpuiChildren(node.children, "ScrollArea", ctx, emitNode);
-  const styled = applyGpuiStyles(base, node, ctx, { axisMode: "column" });
+  let styled = applyGpuiStyles(base, node, ctx, { axisMode: "column", hoverable: true });
+
+  const onScroll = node.props.on_scroll;
+  if (onScroll) {
+    let preLet = "";
+    let cloneForDefer = "";
+    let dispatchStmt: string;
+    if (isUnitActionValue(onScroll)) {
+      const msgExpr = emitAppMessageExpr(onScroll, "ScrollArea", "onScroll", ctx);
+      preLet = `let __draki_msg = ${msgExpr}; `;
+      cloneForDefer = "let __draki_msg_d = __draki_msg.clone(); ";
+      dispatchStmt =
+        "__draki_app_d.update(cx, |this, cx| this.dispatch(__draki_msg_d, window, cx));";
+    } else {
+      let payloadExpr = "__draki_scroll_y";
+      if (onScroll.kind === "local_setter") {
+        const decl = ctx.autoMessages?.decls.find((d) => d.id === onScroll.field);
+        if (decl?.kind === "int") {
+          payloadExpr = "__draki_scroll_y.round() as i32";
+        } else if (decl?.kind === "string") {
+          payloadExpr = "__draki_scroll_y.to_string()";
+        }
+      }
+      const bound = emitPayloadAppMessageBinding(
+        onScroll,
+        "ScrollArea",
+        "onScroll",
+        ctx,
+        payloadExpr,
+      );
+      preLet = bound.preLet;
+      if (preLet) {
+        cloneForDefer = "let __draki_scope_key = __draki_scope_key.clone(); ";
+      }
+      dispatchStmt = `let __draki_msg = ${bound.msgExpr}; __draki_app_d.update(cx, |this, cx| this.dispatch(__draki_msg, window, cx));`;
+    }
+    styled += `.on_scroll({ let __draki_app = cx.entity(); let __draki_scroll_h = __draki_scroll_handle.clone(); let __draki_scroll_last = std::rc::Rc::new(std::cell::Cell::new((-f32::from(__draki_scroll_h.offset().y)).max(0.0_f32))); ${preLet}move |_ev, window, cx| { let __draki_app_d = __draki_app.clone(); let __draki_scroll_h_d = __draki_scroll_h.clone(); let __draki_scroll_last_d = std::rc::Rc::clone(&__draki_scroll_last); ${cloneForDefer}window.defer(cx, move |window, cx| { let __draki_raw_y = (-f32::from(__draki_scroll_h_d.offset().y)).max(0.0_f32); let __draki_max_y = f32::from(__draki_scroll_h_d.max_offset().y); let __draki_scroll_y = if __draki_max_y > 0.0_f32 { __draki_raw_y.min(__draki_max_y) } else if f32::from(__draki_scroll_h_d.bounds().size.height) > 0.0_f32 { 0.0_f32 } else { __draki_raw_y }; if (__draki_scroll_y - __draki_scroll_last_d.get()).abs() >= 0.5_f32 { __draki_scroll_last_d.set(__draki_scroll_y); ${dispatchStmt} } }); } })`;
+  }
+
   return `{ let __draki_scroll_handle = inputs.ensure_scroll_handle(${keyExpr}, ${rawIdExpr}); ${styled}.into_any_element() }`;
 }
 
@@ -305,7 +349,7 @@ export function emitDivider(node: IrNode): string {
 export function emitText(node: IrNode, ctx: EmitViewContext): string {
   const textExpr = emitOwnedTextChildren(node.children, "Text", ctx);
   const base = `${emitDevToolsDivExpr(node, ctx)}.child(${textExpr})`;
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "text" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "text", hoverable: true })}.into_any_element()`;
 }
 
 function emitButtonContent(

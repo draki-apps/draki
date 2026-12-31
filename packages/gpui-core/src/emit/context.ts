@@ -60,6 +60,8 @@ export interface EmitViewContext {
   motionTracks?: Map<string, string>;
   /** Shared mutable flag set to `true` when any emitted node uses a dynamic color style. */
   dynamicColorUsed?: { value: boolean };
+  /** Shared mutable flag set to `true` when any emitted node uses a dynamic CSS `transform` string. */
+  dynamicTransformUsed?: { value: boolean };
   hoistPool?: ViewHoistPool;
   autoMessages?: AutoMessageCollector;
   idCounter?: ViewIdCounter;

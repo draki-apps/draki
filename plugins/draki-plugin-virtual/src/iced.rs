@@ -1,14 +1,237 @@
 //! Thin Iced 0.14 windowed virtual list, grid, and table adapters backed by [`crate::Virtualizer`].
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::tree::{self, Tree};
+use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{Column, Id, Row, Space, scrollable};
-use iced::{Element, Length};
+use iced::{Element, Event, Length, Rectangle, Size, Theme, Vector, window};
 
 use crate::options::VirtualItem;
+pub use crate::window::{
+    ITEM_MEASURE_EPSILON, VirtualItemMeasurement, VirtualItemSizeCache, apply_item_measurement,
+};
 use crate::window::{
     VirtualLaneSlice, VirtualScrollMetrics, VirtualWindowConfig, compute_virtual_window,
     sanitize_non_negative,
 };
+
+type ItemMeasureCallback<'a, M> = Rc<dyn Fn(VirtualItemMeasurement) -> M + 'a>;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct MeasureItemState {
+    last_index: Option<usize>,
+    last_size: Option<f32>,
+}
+
+/// Zero-overhead Iced 0.14 widget wrapper that observes a rendered virtual item's laid-out
+/// main-axis dimension on `RedrawRequested` and publishes [`VirtualItemMeasurement`] only when
+/// the measured extent differs from the last known size by at least [`ITEM_MEASURE_EPSILON`] (`0.5px`).
+struct MeasureItem<'a, M> {
+    index: usize,
+    horizontal: bool,
+    known_size: Option<f32>,
+    content: Element<'a, M>,
+    on_measure: ItemMeasureCallback<'a, M>,
+}
+
+impl<'a, M: 'a> MeasureItem<'a, M> {
+    fn wrap(
+        index: usize,
+        horizontal: bool,
+        known_size: Option<f32>,
+        content: Element<'a, M>,
+        on_measure: ItemMeasureCallback<'a, M>,
+    ) -> Element<'a, M> {
+        Element::new(Self {
+            index,
+            horizontal,
+            known_size,
+            content,
+            on_measure,
+        })
+    }
+}
+
+impl<M> Widget<M, Theme, iced::Renderer> for MeasureItem<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<MeasureItemState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(MeasureItemState {
+            last_index: Some(self.index),
+            last_size: self.known_size,
+        })
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[&self.content]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if let Event::Window(window::Event::RedrawRequested(_)) = event {
+            let state = tree.state.downcast_mut::<MeasureItemState>();
+            if state.last_index != Some(self.index) {
+                state.last_index = Some(self.index);
+                state.last_size = self.known_size;
+            }
+            let bounds = layout.bounds();
+            let measured = if self.horizontal {
+                bounds.width
+            } else {
+                bounds.height
+            };
+            if measured.is_finite() && measured > 0.0 {
+                let baseline = state.last_size.or(self.known_size);
+                let changed = match baseline {
+                    None => true,
+                    Some(prev) => (prev - measured).abs() >= ITEM_MEASURE_EPSILON,
+                };
+                if changed {
+                    state.last_size = Some(measured);
+                    shell.publish((self.on_measure)(VirtualItemMeasurement {
+                        index: self.index,
+                        size: measured,
+                    }));
+                }
+            }
+        }
+
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+fn wrap_maybe_measured<'a, M: 'a>(
+    index: usize,
+    horizontal: bool,
+    measured_sizes: &BTreeMap<usize, f32>,
+    on_measure: Option<&ItemMeasureCallback<'a, M>>,
+    element: Element<'a, M>,
+) -> Element<'a, M> {
+    match on_measure {
+        Some(cb) => MeasureItem::wrap(
+            index,
+            horizontal,
+            measured_sizes.get(&index).copied(),
+            element,
+            Rc::clone(cb),
+        ),
+        None => element,
+    }
+}
 
 fn build_vertical_spacer<'a, M: 'a>(height: f32) -> Element<'a, M> {
     Space::new()
@@ -59,11 +282,14 @@ fn wrap_scrollable<'a, M: 'a>(
     scroll.into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_lane_column<'a, T, M: 'a, F>(
     lane_slice: &VirtualLaneSlice,
     items: &'a [T],
     gap: f32,
     width: Length,
+    measured_sizes: &BTreeMap<usize, f32>,
+    on_measure: Option<&ItemMeasureCallback<'a, M>>,
     render_item: &mut F,
 ) -> Element<'a, M>
 where
@@ -77,7 +303,13 @@ where
         let mut rendered = Vec::with_capacity(lane_slice.items.len());
         for vi in &lane_slice.items {
             if let Some(item) = items.get(vi.index) {
-                rendered.push(render_item(item, vi.index));
+                rendered.push(wrap_maybe_measured(
+                    vi.index,
+                    false,
+                    measured_sizes,
+                    on_measure,
+                    render_item(item, vi.index),
+                ));
             }
         }
         track = track.push(
@@ -92,11 +324,14 @@ where
     track.into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_with_sticky<'a, T, M: 'a, F>(
     sticky_items: &[VirtualItem],
     items: &'a [T],
     horizontal: bool,
     gap: f32,
+    measured_sizes: &BTreeMap<usize, f32>,
+    on_measure: Option<&ItemMeasureCallback<'a, M>>,
     scroll: Element<'a, M>,
     render_item: &mut F,
 ) -> Element<'a, M>
@@ -110,7 +345,13 @@ where
     let mut sticky_elements = Vec::with_capacity(sticky_items.len());
     for vi in sticky_items {
         if let Some(item) = items.get(vi.index) {
-            sticky_elements.push(render_item(item, vi.index));
+            sticky_elements.push(wrap_maybe_measured(
+                vi.index,
+                horizontal,
+                measured_sizes,
+                on_measure,
+                render_item(item, vi.index),
+            ));
         }
     }
 
@@ -133,6 +374,73 @@ where
             .push(scroll)
             .into()
     }
+}
+
+fn virtual_list_inner<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    mut cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    on_measure: Option<ItemMeasureCallback<'a, M>>,
+    mut render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    cfg.count = items.len();
+    cfg.lanes = 1;
+    let horizontal = cfg.horizontal;
+    let gap = sanitize_non_negative(cfg.gap);
+    let slice = compute_virtual_window(&cfg);
+
+    let flow_lane = &slice.lanes[0];
+    let content: Element<'a, M> = if horizontal {
+        let mut track = Row::new().height(Length::Fill);
+        if slice.leading_spacer > 0.0 {
+            track = track.push(build_horizontal_spacer(slice.leading_spacer));
+        }
+        if !flow_lane.items.is_empty() {
+            let mut rendered = Vec::with_capacity(flow_lane.items.len());
+            for vi in &flow_lane.items {
+                if let Some(item) = items.get(vi.index) {
+                    rendered.push(wrap_maybe_measured(
+                        vi.index,
+                        true,
+                        &cfg.measured_sizes,
+                        on_measure.as_ref(),
+                        render_item(item, vi.index),
+                    ));
+                }
+            }
+            track = track.push(Row::with_children(rendered).spacing(gap));
+        }
+        if slice.trailing_spacer > 0.0 {
+            track = track.push(build_horizontal_spacer(slice.trailing_spacer));
+        }
+        track.into()
+    } else {
+        build_lane_column(
+            flow_lane,
+            items,
+            gap,
+            Length::Fill,
+            &cfg.measured_sizes,
+            on_measure.as_ref(),
+            &mut render_item,
+        )
+    };
+
+    let scroll = wrap_scrollable(id, horizontal, content, on_scroll);
+    wrap_with_sticky(
+        &slice.sticky_items,
+        items,
+        horizontal,
+        gap,
+        &cfg.measured_sizes,
+        on_measure.as_ref(),
+        scroll,
+        &mut render_item,
+    )
 }
 
 /// Renders a windowed virtual list in Iced 0.14.
@@ -164,48 +472,82 @@ where
 pub fn virtual_list_measured<'a, T, M: 'a, F>(
     id: Option<&str>,
     items: &'a [T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_list_inner(id, items, cfg, on_scroll, None, render_item)
+}
+
+/// Renders a windowed virtual list in Iced 0.14 with live viewport/scroll metrics AND automatic
+/// per-item layout size reporting via [`VirtualItemMeasurement`].
+pub fn virtual_list_auto_measured<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    on_item_measure: impl Fn(VirtualItemMeasurement) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_list_inner(
+        id,
+        items,
+        cfg,
+        on_scroll,
+        Some(Rc::new(on_item_measure)),
+        render_item,
+    )
+}
+
+fn virtual_grid_inner<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
     mut cfg: VirtualWindowConfig,
     on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    on_measure: Option<ItemMeasureCallback<'a, M>>,
     mut render_item: F,
 ) -> Element<'a, M>
 where
     F: FnMut(&'a T, usize) -> Element<'a, M>,
 {
     cfg.count = items.len();
-    cfg.lanes = 1;
-    let horizontal = cfg.horizontal;
+    cfg.lanes = cfg.lanes.max(1);
+    cfg.horizontal = false;
     let gap = sanitize_non_negative(cfg.gap);
     let slice = compute_virtual_window(&cfg);
 
-    let flow_lane = &slice.lanes[0];
-    let content: Element<'a, M> = if horizontal {
-        let mut track = Row::new().height(Length::Fill);
-        if slice.leading_spacer > 0.0 {
-            track = track.push(build_horizontal_spacer(slice.leading_spacer));
-        }
-        if !flow_lane.items.is_empty() {
-            let mut rendered = Vec::with_capacity(flow_lane.items.len());
-            for vi in &flow_lane.items {
-                if let Some(item) = items.get(vi.index) {
-                    rendered.push(render_item(item, vi.index));
-                }
-            }
-            track = track.push(Row::with_children(rendered).spacing(gap));
-        }
-        if slice.trailing_spacer > 0.0 {
-            track = track.push(build_horizontal_spacer(slice.trailing_spacer));
-        }
-        track.into()
-    } else {
-        build_lane_column(flow_lane, items, gap, Length::Fill, &mut render_item)
-    };
+    let mut lane_columns = Vec::with_capacity(slice.lanes.len());
+    for lane_slice in &slice.lanes {
+        lane_columns.push(build_lane_column(
+            lane_slice,
+            items,
+            gap,
+            Length::FillPortion(1),
+            &cfg.measured_sizes,
+            on_measure.as_ref(),
+            &mut render_item,
+        ));
+    }
 
-    let scroll = wrap_scrollable(id, horizontal, content, on_scroll);
+    let content: Element<'a, M> = Row::with_children(lane_columns)
+        .spacing(gap)
+        .width(Length::Fill)
+        .into();
+
+    let scroll = wrap_scrollable(id, false, content, on_scroll);
     wrap_with_sticky(
         &slice.sticky_items,
         items,
-        horizontal,
+        false,
         gap,
+        &cfg.measured_sizes,
+        on_measure.as_ref(),
         scroll,
         &mut render_item,
     )
@@ -239,44 +581,52 @@ where
 pub fn virtual_grid_measured<'a, T, M: 'a, F>(
     id: Option<&str>,
     items: &'a [T],
-    mut cfg: VirtualWindowConfig,
+    cfg: VirtualWindowConfig,
     on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
-    mut render_item: F,
+    render_item: F,
 ) -> Element<'a, M>
 where
     F: FnMut(&'a T, usize) -> Element<'a, M>,
 {
-    cfg.count = items.len();
-    cfg.lanes = cfg.lanes.max(1);
-    cfg.horizontal = false;
-    let gap = sanitize_non_negative(cfg.gap);
-    let slice = compute_virtual_window(&cfg);
+    virtual_grid_inner(id, items, cfg, on_scroll, None, render_item)
+}
 
-    let mut lane_columns = Vec::with_capacity(slice.lanes.len());
-    for lane_slice in &slice.lanes {
-        lane_columns.push(build_lane_column(
-            lane_slice,
-            items,
-            gap,
-            Length::FillPortion(1),
-            &mut render_item,
-        ));
-    }
-
-    let content: Element<'a, M> = Row::with_children(lane_columns)
-        .spacing(gap)
-        .width(Length::Fill)
-        .into();
-
-    let scroll = wrap_scrollable(id, false, content, on_scroll);
-    wrap_with_sticky(
-        &slice.sticky_items,
+/// Renders a windowed multi-lane virtual grid in Iced 0.14 with automatic per-item layout size
+/// reporting via [`VirtualItemMeasurement`].
+pub fn virtual_grid_auto_measured<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    on_item_measure: impl Fn(VirtualItemMeasurement) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_grid_inner(
+        id,
         items,
-        false,
-        gap,
-        scroll,
-        &mut render_item,
+        cfg,
+        on_scroll,
+        Some(Rc::new(on_item_measure)),
+        render_item,
     )
+}
+
+fn wrap_table_header<'a, M: 'a>(
+    header: Option<Element<'a, M>>,
+    body: Element<'a, M>,
+) -> Element<'a, M> {
+    match header {
+        Some(hdr) => Column::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(hdr)
+            .push(body)
+            .into(),
+        None => body,
+    }
 }
 
 /// Renders a virtualized table in Iced 0.14 with an optional sticky header above scrollable rows.
@@ -317,13 +667,25 @@ where
     cfg.horizontal = false;
     cfg.lanes = 1;
     let body = virtual_list_measured(id, items, cfg, on_scroll, render_row);
-    match header {
-        Some(hdr) => Column::new()
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .push(hdr)
-            .push(body)
-            .into(),
-        None => body,
-    }
+    wrap_table_header(header, body)
+}
+
+/// Renders a virtualized table in Iced 0.14 with an optional sticky header, live scroll/viewport
+/// metrics, AND automatic per-row layout height measurement via [`VirtualItemMeasurement`].
+pub fn virtual_table_auto_measured<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    header: Option<Element<'a, M>>,
+    items: &'a [T],
+    mut cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    on_item_measure: impl Fn(VirtualItemMeasurement) -> M + 'a,
+    render_row: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    cfg.horizontal = false;
+    cfg.lanes = 1;
+    let body = virtual_list_auto_measured(id, items, cfg, on_scroll, on_item_measure, render_row);
+    wrap_table_header(header, body)
 }

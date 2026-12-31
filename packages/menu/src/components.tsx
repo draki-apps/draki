@@ -11,11 +11,10 @@ import {
   pluginEffect,
   type BatchableAction,
   type DrakiChild,
+  type DrakiElement,
   type DrakiStyleObject,
   type EventHandler,
   type MouseAreaProps,
-  type RawFragment,
-  type RawHNode,
 } from "@draki/core";
 import {
   validateMenuBarConfig,
@@ -42,7 +41,7 @@ export function ContextMenu({
   onOpen,
   children,
   ...rest
-}: ContextMenuProps): RawHNode | RawFragment {
+}: ContextMenuProps): DrakiElement {
   if (typeof menuId !== "string" || menuId.trim().length === 0) {
     throw new StaticEvalError("<ContextMenu menuId={...}> requires a non-empty menuId string.");
   }
@@ -133,7 +132,7 @@ function defaultActionForItem(
 function renderTopLevelItem(
   item: MenuItemSpec,
   ctx: ItemRenderContext,
-): RawHNode | RawFragment {
+): DrakiElement {
   if (item.kind === "separator") {
     return (
       <Container
@@ -219,7 +218,7 @@ export function MenuBar({
   style,
   itemClass,
   itemStyle,
-}: MenuBarProps): RawHNode | RawFragment {
+}: MenuBarProps): DrakiElement {
   validateMenuBarConfig(config);
 
   const mergedClasses = [classAttr, className]

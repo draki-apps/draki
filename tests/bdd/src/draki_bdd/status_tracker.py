@@ -9,22 +9,32 @@ from pathlib import Path
 from . import config
 
 STATUS_PATH = config.BDD_ROOT / "BDD_STATUS.md"
+ENGINES = ("iced", "gpui", "web")
 
 
 def parse_existing_statuses(path: Path) -> dict[tuple[str, str], dict[str, str]]:
-    """Read previously recorded statuses keyed by (feature, scenario)."""
+    """Read previously recorded statuses keyed by (feature, scenario).
+
+    Supports both legacy 2-engine rows (`iced | gpui`) and 3-engine rows (`iced | gpui | web`).
+    """
     if not path.exists():
         return {}
     out: dict[tuple[str, str], dict[str, str]] = {}
     row_re = re.compile(
-        r"^\|\s*\d+\s*\|\s*`([^`]+)`\s*\|\s*(.+?)\s*\|\s*(\[.\]|-)\s*\|\s*(\[.\]|-)\s*\|$"
+        r"^\|\s*\d+\s*\|\s*`([^`]+)`\s*\|\s*(.+?)\s*\|\s*(\[.\]|-)\s*\|\s*(\[.\]|-)\s*(?:\|\s*(\[.\]|-)\s*)?\|$"
     )
     for line in path.read_text(encoding="utf-8").splitlines():
         m = row_re.match(line.strip())
         if not m:
             continue
-        feat, scen, iced_val, gpui_val = m.groups()
-        out[(feat.strip(), scen.strip())] = {"iced": iced_val.strip(), "gpui": gpui_val.strip()}
+        feat, scen, iced_val, gpui_val, web_val = m.groups()
+        row: dict[str, str] = {
+            "iced": iced_val.strip(),
+            "gpui": gpui_val.strip(),
+        }
+        if web_val is not None:
+            row["web"] = web_val.strip()
+        out[(feat.strip(), scen.strip())] = row
     return out
 
 
@@ -79,29 +89,27 @@ def update_status_file(
     discovered = showcase_only if showcase_only else all_discovered
 
     today = datetime.date.today().isoformat()
-    iced_active = 0
-    gpui_active = 0
+    active_counts: dict[str, int] = {eng: 0 for eng in ENGINES}
     rows: list[str] = []
 
     for idx, (feat, scen, tags) in enumerate(discovered, start=1):
         prev = existing.get((feat, scen), {})
         cells: dict[str, str] = {}
-        for eng in ("iced", "gpui"):
+        for eng in ENGINES:
             tagged = eng in tags and f"skip-{eng}" not in tags
             if not tagged:
                 cells[eng] = "-"
                 continue
-            if eng == "iced":
-                iced_active += 1
-            else:
-                gpui_active += 1
+            active_counts[eng] += 1
             if eng == engine and (feat, scen) in executed:
                 cells[eng] = "[x]" if executed[(feat, scen)] else "[ ]"
             else:
                 cells[eng] = prev.get(eng, "[?]")
                 if cells[eng] == "-":
                     cells[eng] = "[?]"
-        rows.append(f"| {idx:<3} | `{feat}` | {scen} | {cells['iced']} | {cells['gpui']} |")
+        rows.append(
+            f"| {idx:<3} | `{feat}` | {scen} | {cells['iced']} | {cells['gpui']} | {cells['web']} |"
+        )
 
     lines = [
         "# Draki BDD Tracker",
@@ -114,10 +122,15 @@ def update_status_file(
         "",
         "Legend: `[x]` passed · `[ ]` failing · `[?]` tagged, not run yet · `-` not tagged for engine",
         "",
-        f"Scenarios: {len(discovered)} total · iced {iced_active} active · gpui {gpui_active} active",
+        (
+            f"Scenarios: {len(discovered)} total · "
+            f"iced {active_counts['iced']} active · "
+            f"gpui {active_counts['gpui']} active · "
+            f"web {active_counts['web']} active"
+        ),
         "",
-        "| #   | Feature | Scenario | iced | gpui |",
-        "| --- | ------- | -------- | ---- | ---- |",
+        "| #   | Feature | Scenario | iced | gpui | web |",
+        "| --- | ------- | -------- | ---- | ---- | --- |",
         *rows,
         "",
     ]

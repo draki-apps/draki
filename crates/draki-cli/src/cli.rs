@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use draki_runtime::BundleFormat;
 
@@ -16,7 +16,7 @@ use crate::manifest::{
 use crate::pm::detect_package_manager;
 use crate::runner::{
     AmbientRustflags, apply_cargo_actions, build_engine_cfg_env, invoke_ts_runner,
-    resolve_abs_path, run_cargo_with_env, run_codegen,
+    resolve_abs_path, run_cargo_with_env, run_codegen_for_config,
 };
 use crate::scaffold::init_project;
 
@@ -62,6 +62,9 @@ pub enum Commands {
         /// Project directory containing `draki.json`, `package.json`, and `Cargo.toml`.
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
+        /// Target engine override from `draki.json` (useful in multi-engine projects).
+        #[arg(short, long, value_enum)]
+        engine: Option<Engine>,
     },
 
     /// Sync Cargo.toml dependencies from installed Draki-prefixed npm packages.
@@ -73,6 +76,9 @@ pub enum Commands {
         /// Project directory containing `draki.json`, `package.json`, and `Cargo.toml`.
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
+        /// Target engine override from `draki.json` (useful in multi-engine projects).
+        #[arg(short, long, value_enum)]
+        engine: Option<Engine>,
     },
 
     /// Compile TSX views to Rust and run `cargo build`.
@@ -80,6 +86,12 @@ pub enum Commands {
         /// Path to `draki.json` (or legacy `draki.config.ts`).
         #[arg(short, long, default_value = "draki.json")]
         config: PathBuf,
+        /// Override or select the target engine configured in `draki.json`.
+        #[arg(short, long, value_enum, conflicts_with = "all_engines")]
+        engine: Option<Engine>,
+        /// Build or generate code for every engine configured in `draki.json`.
+        #[arg(long, conflicts_with = "engine")]
+        all_engines: bool,
         /// Only generate Rust UI code without invoking `cargo build`.
         #[arg(long)]
         codegen_only: bool,
@@ -96,6 +108,9 @@ pub enum Commands {
         /// Path to `draki.json` (or legacy `draki.config.ts`).
         #[arg(short, long, default_value = "draki.json")]
         config: PathBuf,
+        /// Override or select the target engine configured in `draki.json`.
+        #[arg(short, long, value_enum)]
+        engine: Option<Engine>,
         /// Run Cargo binary in release mode.
         #[arg(long)]
         release: bool,
@@ -133,6 +148,9 @@ pub enum Commands {
         /// Path to `draki.json` (or legacy `draki.config.ts`).
         #[arg(short, long, default_value = "draki.json")]
         config: PathBuf,
+        /// Override or select the target engine configured in `draki.json`.
+        #[arg(short, long, value_enum)]
+        engine: Option<Engine>,
         /// Port for the Chrome-like Draki DevTools server.
         #[arg(long, default_value_t = 9229)]
         devtools_port: u16,
@@ -174,6 +192,9 @@ pub enum Commands {
         /// Path to `draki.json`.
         #[arg(short, long, default_value = "draki.json")]
         config: PathBuf,
+        /// Override or select the target engine configured in `draki.json`.
+        #[arg(short, long, value_enum)]
+        engine: Option<Engine>,
         /// Target Rust triple or short platform name (e.g. `wasm`, `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`).
         #[arg(short, long)]
         target: Option<String>,
@@ -214,6 +235,9 @@ pub enum Commands {
         /// Component kind to evaluate.
         #[arg(long, value_enum, default_value_t = EvalKind::Page)]
         kind: EvalKind,
+        /// Target engine for `useEngine()` / `useTarget()` and engine-scoped compiler plugins.
+        #[arg(short, long, value_enum)]
+        engine: Option<Engine>,
         /// Render the evaluated IR tree as XML instead of JSON.
         #[arg(long)]
         xml: bool,
@@ -283,9 +307,11 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             dry_run,
             no_cargo,
             project_dir,
+            engine,
         } => cmd_add(&AddOptions {
             project_dir: &project_dir,
             packages: &packages,
+            engine,
             dev,
             dry_run,
             no_cargo,
@@ -293,15 +319,26 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::Sync {
             dry_run,
             project_dir,
-        } => cmd_sync(&project_dir, dry_run),
+            engine,
+        } => cmd_sync(&project_dir, engine, dry_run),
         Commands::Build {
             config,
+            engine,
+            all_engines,
             codegen_only,
             release,
             devtools,
-        } => cmd_build(&config, codegen_only, release, devtools),
+        } => cmd_build(&BuildOptions {
+            config: &config,
+            engine,
+            all_engines,
+            codegen_only,
+            release,
+            devtools,
+        }),
         Commands::Run {
             config,
+            engine,
             release,
             debug,
             devtools,
@@ -314,6 +351,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             pointer_overlay,
         } => cmd_run(&RunOptions {
             config,
+            engine,
             release,
             debug,
             devtools,
@@ -329,6 +367,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         }),
         Commands::Dev {
             config,
+            engine,
             devtools_port,
             iced_debug,
             time_travel,
@@ -339,6 +378,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             pointer_overlay,
         } => run_dev_loop(&DevOptions {
             config,
+            engine,
             devtools_port,
             iced_debug,
             time_travel,
@@ -353,6 +393,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::Targets { engine, json } => cmd_targets(engine, json),
         Commands::Bundle {
             config,
+            engine,
             target,
             bundles,
             runner,
@@ -365,6 +406,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             dry_run,
         } => cmd_bundle(&BundleCliArgs {
             config,
+            engine,
             target,
             bundles: bundles.map(|items| items.into_iter().map(BundleFormat::from).collect()),
             runner,
@@ -376,7 +418,12 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             updater,
             dry_run,
         }),
-        Commands::Eval { entry, kind, xml } => cmd_eval(&entry, kind, xml),
+        Commands::Eval {
+            entry,
+            kind,
+            engine,
+            xml,
+        } => cmd_eval(&entry, kind, engine, xml),
     }
 }
 
@@ -392,6 +439,7 @@ fn cmd_init(dir: &Path, engine: Engine, name: Option<&str>) -> Result<()> {
 struct AddOptions<'a> {
     project_dir: &'a Path,
     packages: &'a [String],
+    engine: Option<Engine>,
     dev: bool,
     dry_run: bool,
     no_cargo: bool,
@@ -404,7 +452,7 @@ fn cmd_add(opts: &AddOptions<'_>) -> Result<()> {
     if opts.dry_run {
         println!("[dry-run] {} {}", pm.program(), pm_args.join(" "));
         if !opts.no_cargo {
-            preview_add_cargo_sync(opts.project_dir, opts.packages)?;
+            preview_add_cargo_sync(opts.project_dir, opts.packages, opts.engine)?;
         }
         return Ok(());
     }
@@ -424,7 +472,8 @@ fn cmd_add(opts: &AddOptions<'_>) -> Result<()> {
         return Ok(());
     }
 
-    let config = DrakiConfig::load(&opts.project_dir.join("draki.json"))?;
+    let config =
+        DrakiConfig::load(&opts.project_dir.join("draki.json"))?.resolve_for_engine(opts.engine)?;
     let plan = plan_packages_sync(opts.project_dir, config.engine, &draki_pkgs)?;
     for missing in &plan.missing_packages {
         eprintln!(
@@ -434,7 +483,11 @@ fn cmd_add(opts: &AddOptions<'_>) -> Result<()> {
     apply_cargo_actions(opts.project_dir, &plan.actions, false)
 }
 
-fn preview_add_cargo_sync(project_dir: &Path, packages: &[String]) -> Result<()> {
+fn preview_add_cargo_sync(
+    project_dir: &Path,
+    packages: &[String],
+    engine: Option<Engine>,
+) -> Result<()> {
     let draki_pkgs: Vec<String> = packages
         .iter()
         .map(|spec| extract_package_name(spec).to_string())
@@ -453,7 +506,7 @@ fn preview_add_cargo_sync(project_dir: &Path, packages: &[String]) -> Result<()>
         return Ok(());
     }
 
-    let config = DrakiConfig::load(&config_path)?;
+    let config = DrakiConfig::load(&config_path)?.resolve_for_engine(engine)?;
     let plan = plan_packages_sync(project_dir, config.engine, &draki_pkgs)?;
     apply_cargo_actions(project_dir, &plan.actions, true)?;
     for missing in &plan.missing_packages {
@@ -464,8 +517,8 @@ fn preview_add_cargo_sync(project_dir: &Path, packages: &[String]) -> Result<()>
     Ok(())
 }
 
-fn cmd_sync(project_dir: &Path, dry_run: bool) -> Result<()> {
-    let config = DrakiConfig::load(&project_dir.join("draki.json"))?;
+fn cmd_sync(project_dir: &Path, engine: Option<Engine>, dry_run: bool) -> Result<()> {
+    let config = DrakiConfig::load(&project_dir.join("draki.json"))?.resolve_for_engine(engine)?;
     let plan = plan_project_sync(project_dir, config.engine)?;
 
     for missing in &plan.missing_packages {
@@ -482,8 +535,18 @@ fn cmd_sync(project_dir: &Path, dry_run: bool) -> Result<()> {
     apply_cargo_actions(project_dir, &plan.actions, dry_run)
 }
 
+struct BuildOptions<'a> {
+    config: &'a Path,
+    engine: Option<Engine>,
+    all_engines: bool,
+    codegen_only: bool,
+    release: bool,
+    devtools: bool,
+}
+
 struct RunOptions {
     config: PathBuf,
+    engine: Option<Engine>,
     release: bool,
     debug: bool,
     devtools: bool,
@@ -527,13 +590,68 @@ fn plan_build_launch(
     }
 }
 
-fn cmd_build(config_path: &Path, codegen_only: bool, release: bool, devtools: bool) -> Result<()> {
-    let (project_dir, abs_config, cfg) = prepare_codegen_config(config_path)?;
-    let ambient = AmbientRustflags::from_env();
-    let plan = plan_build_launch(cfg.as_ref(), release, devtools, &ambient);
-    run_codegen(&project_dir, &abs_config, plan.effective_devtools)?;
+fn plan_multi_engine_build_launches(
+    raw_cfg: &DrakiConfig,
+    release: bool,
+    devtools: bool,
+    ambient: &AmbientRustflags,
+) -> Result<Vec<(DrakiConfig, BuildLaunchPlan)>> {
+    raw_cfg
+        .resolve_all_engines()?
+        .into_iter()
+        .map(|resolved| {
+            let plan = plan_build_launch(Some(&resolved), release, devtools, ambient);
+            Ok((resolved, plan))
+        })
+        .collect()
+}
 
-    if !codegen_only {
+fn cmd_build(opts: &BuildOptions<'_>) -> Result<()> {
+    let (project_dir, abs_config, raw_cfg) = prepare_codegen_config(opts.config)?;
+    let ambient = AmbientRustflags::from_env();
+
+    if opts.all_engines {
+        let Some(raw) = raw_cfg.as_ref() else {
+            bail!("--all-engines requires a JSON draki.json configuration");
+        };
+        let launches = plan_multi_engine_build_launches(raw, opts.release, opts.devtools, &ambient)?;
+        for (resolved, plan) in launches {
+            run_codegen_for_config(
+                &project_dir,
+                &abs_config,
+                Some(raw),
+                Some(&resolved),
+                plan.effective_devtools,
+            )?;
+            if !opts.codegen_only {
+                run_cargo_with_env(&project_dir, &plan.cargo_args, &plan.env_vars)?;
+            }
+        }
+        return Ok(());
+    }
+
+    if raw_cfg.is_none() && opts.engine.is_some() {
+        bail!("--engine is only supported with JSON draki.json configurations");
+    }
+    let resolved_cfg = raw_cfg
+        .as_ref()
+        .map(|raw| raw.resolve_for_engine(opts.engine))
+        .transpose()?;
+    let plan = plan_build_launch(
+        resolved_cfg.as_ref(),
+        opts.release,
+        opts.devtools,
+        &ambient,
+    );
+    run_codegen_for_config(
+        &project_dir,
+        &abs_config,
+        raw_cfg.as_ref(),
+        resolved_cfg.as_ref(),
+        plan.effective_devtools,
+    )?;
+
+    if !opts.codegen_only {
         run_cargo_with_env(&project_dir, &plan.cargo_args, &plan.env_vars)?;
     }
     Ok(())
@@ -585,11 +703,24 @@ fn plan_run_launch(
 }
 
 fn cmd_run(opts: &RunOptions) -> Result<()> {
-    let (project_dir, abs_config, cfg) = prepare_codegen_config(&opts.config)?;
+    let (project_dir, abs_config, raw_cfg) = prepare_codegen_config(&opts.config)?;
+    if raw_cfg.is_none() && opts.engine.is_some() {
+        bail!("--engine is only supported with JSON draki.json configurations");
+    }
+    let resolved_cfg = raw_cfg
+        .as_ref()
+        .map(|raw| raw.resolve_for_engine(opts.engine))
+        .transpose()?;
     let ambient = AmbientRustflags::from_env();
-    let plan = plan_run_launch(opts, cfg.as_ref(), &ambient);
+    let plan = plan_run_launch(opts, resolved_cfg.as_ref(), &ambient);
 
-    run_codegen(&project_dir, &abs_config, plan.effective_devtools)?;
+    run_codegen_for_config(
+        &project_dir,
+        &abs_config,
+        raw_cfg.as_ref(),
+        resolved_cfg.as_ref(),
+        plan.effective_devtools,
+    )?;
     if plan.show_banner {
         print_debug_banner_with_recording(
             plan.engine,
@@ -603,10 +734,12 @@ fn cmd_run(opts: &RunOptions) -> Result<()> {
     run_cargo_with_env(&project_dir, &plan.cargo_args, &plan.env_vars)
 }
 
-fn cmd_eval(entry: &Path, kind: EvalKind, xml: bool) -> Result<()> {
-    let abs_entry = resolve_abs_path(entry)?;
-    let project_dir = find_eval_project_dir(&abs_entry);
-
+fn build_eval_runner_args(
+    abs_entry: &Path,
+    kind: EvalKind,
+    engine: Option<Engine>,
+    xml: bool,
+) -> Vec<String> {
     let mut args = vec![
         "eval".to_string(),
         "--entry".to_string(),
@@ -614,9 +747,20 @@ fn cmd_eval(entry: &Path, kind: EvalKind, xml: bool) -> Result<()> {
         "--kind".to_string(),
         kind.as_str().to_string(),
     ];
+    if let Some(engine) = engine {
+        args.push("--engine".to_string());
+        args.push(engine.as_str().to_string());
+    }
     if xml {
         args.push("--xml".to_string());
     }
+    args
+}
+
+fn cmd_eval(entry: &Path, kind: EvalKind, engine: Option<Engine>, xml: bool) -> Result<()> {
+    let abs_entry = resolve_abs_path(entry)?;
+    let project_dir = find_eval_project_dir(&abs_entry);
+    let args = build_eval_runner_args(&abs_entry, kind, engine, xml);
     invoke_ts_runner(&project_dir, &args)
 }
 
@@ -660,11 +804,15 @@ mod tests {
         match cli.command {
             Commands::Build {
                 config,
+                engine,
+                all_engines,
                 codegen_only,
                 release,
                 devtools,
             } => {
                 assert_eq!(config, PathBuf::from("draki.json"));
+                assert_eq!(engine, None);
+                assert!(!all_engines);
                 assert!(!codegen_only);
                 assert!(!release);
                 assert!(devtools);
@@ -681,6 +829,7 @@ mod tests {
         match cli.command {
             Commands::Run {
                 config,
+                engine,
                 release,
                 debug,
                 devtools,
@@ -693,6 +842,7 @@ mod tests {
                 pointer_overlay,
             } => {
                 assert_eq!(config, PathBuf::from("draki.json"));
+                assert_eq!(engine, None);
                 assert!(!release);
                 assert!(debug);
                 assert!(!devtools);
@@ -748,6 +898,7 @@ mod tests {
         match cli.command {
             Commands::Dev {
                 config,
+                engine,
                 devtools_port,
                 iced_debug,
                 time_travel,
@@ -758,6 +909,7 @@ mod tests {
                 pointer_overlay,
             } => {
                 assert_eq!(config, PathBuf::from("examples/demo/draki.json"));
+                assert_eq!(engine, None);
                 assert_eq!(devtools_port, 9444);
                 assert!(!iced_debug);
                 assert!(!time_travel);
@@ -779,6 +931,7 @@ mod tests {
         match cli.command {
             Commands::Dev {
                 config,
+                engine,
                 devtools_port,
                 iced_debug,
                 time_travel,
@@ -789,6 +942,7 @@ mod tests {
                 pointer_overlay,
             } => {
                 assert_eq!(config, PathBuf::from("draki.json"));
+                assert_eq!(engine, None);
                 assert_eq!(devtools_port, 9229);
                 assert!(iced_debug);
                 assert!(time_travel);
@@ -937,6 +1091,7 @@ mod tests {
     fn base_run_options() -> RunOptions {
         RunOptions {
             config: PathBuf::from("draki.json"),
+            engine: None,
             release: false,
             debug: false,
             devtools: false,
@@ -1627,6 +1782,271 @@ mod tests {
                 banner_port: Some(DEFAULT_DEVTOOLS_PORT),
                 show_banner: true,
             }
+        );
+    }
+
+    #[test]
+    fn parses_engine_override_and_all_engines_flags_across_subcommands() {
+        let build_engine =
+            Cli::try_parse_from(["draki", "build", "--engine", "web", "--codegen-only"])
+                .expect("`draki build --engine web --codegen-only` should parse");
+        assert!(matches!(
+            build_engine.command,
+            Commands::Build {
+                engine: Some(Engine::Web),
+                all_engines: false,
+                codegen_only: true,
+                ..
+            }
+        ));
+
+        let build_all =
+            Cli::try_parse_from(["draki", "build", "--all-engines", "--codegen-only"])
+                .expect("`draki build --all-engines --codegen-only` should parse");
+        assert!(matches!(
+            build_all.command,
+            Commands::Build {
+                engine: None,
+                all_engines: true,
+                codegen_only: true,
+                ..
+            }
+        ));
+
+        let conflict = Cli::try_parse_from(["draki", "build", "--engine", "iced", "--all-engines"])
+            .expect_err("`--engine` and `--all-engines` must conflict");
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        let run_engine = Cli::try_parse_from(["draki", "run", "-e", "gpui"])
+            .expect("`draki run -e gpui` should parse");
+        assert!(matches!(
+            run_engine.command,
+            Commands::Run {
+                engine: Some(Engine::Gpui),
+                ..
+            }
+        ));
+
+        let dev_engine = Cli::try_parse_from(["draki", "dev", "--engine", "web", "--codegen-only"])
+            .expect("`draki dev --engine web` should parse");
+        assert!(matches!(
+            dev_engine.command,
+            Commands::Dev {
+                engine: Some(Engine::Web),
+                codegen_only: true,
+                ..
+            }
+        ));
+
+        let bundle_engine =
+            Cli::try_parse_from(["draki", "bundle", "--engine", "web", "--dry-run"])
+                .expect("`draki bundle --engine web` should parse");
+        assert!(matches!(
+            bundle_engine.command,
+            Commands::Bundle {
+                engine: Some(Engine::Web),
+                dry_run: true,
+                ..
+            }
+        ));
+
+        let eval_engine = Cli::try_parse_from([
+            "draki",
+            "eval",
+            "--entry",
+            "app/page.tsx",
+            "--engine",
+            "web",
+            "--xml",
+        ])
+        .expect("`draki eval --engine web` should parse");
+        assert!(matches!(
+            eval_engine.command,
+            Commands::Eval {
+                engine: Some(Engine::Web),
+                xml: true,
+                ..
+            }
+        ));
+
+        let add_engine =
+            Cli::try_parse_from(["draki", "add", "@draki/ui", "--engine", "gpui", "--dry-run"])
+                .expect("`draki add --engine gpui` should parse");
+        assert!(matches!(
+            add_engine.command,
+            Commands::Add {
+                engine: Some(Engine::Gpui),
+                dry_run: true,
+                ..
+            }
+        ));
+
+        let sync_engine = Cli::try_parse_from(["draki", "update", "-e", "web", "--dry-run"])
+            .expect("`draki update -e web` should parse");
+        assert!(matches!(
+            sync_engine.command,
+            Commands::Sync {
+                engine: Some(Engine::Web),
+                dry_run: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn build_eval_runner_args_and_multi_engine_build_launches_preserve_per_engine_isolation() {
+        let eval_without_engine =
+            build_eval_runner_args(Path::new("/proj/app/page.tsx"), EvalKind::Page, None, false);
+        assert_eq!(
+            eval_without_engine,
+            vec!["eval", "--entry", "/proj/app/page.tsx", "--kind", "page"]
+        );
+
+        let eval_with_engine = build_eval_runner_args(
+            Path::new("/proj/app/layout.tsx"),
+            EvalKind::Layout,
+            Some(Engine::Web),
+            true,
+        );
+        assert_eq!(
+            eval_with_engine,
+            vec![
+                "eval",
+                "--entry",
+                "/proj/app/layout.tsx",
+                "--kind",
+                "layout",
+                "--engine",
+                "web",
+                "--xml",
+            ]
+        );
+
+        let multi = DrakiConfig::parse_str(
+            r#"{
+                "engine": "iced",
+                "devtools": true,
+                "targets": {
+                    "iced": { "outDir": "./src/generated/iced", "plugins": ["screenshot"] },
+                    "gpui": { "outDir": "./src/generated/gpui", "plugins": ["global-hotkey"] },
+                    "web": { "outDir": "./src/generated/web", "devtools": false, "plugins": [] }
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .unwrap();
+
+        let empty = AmbientRustflags::default();
+        let launches = plan_multi_engine_build_launches(&multi, false, false, &empty)
+            .expect("multi-engine build plan should succeed");
+        assert_eq!(launches.len(), 3);
+
+        assert_eq!(launches[0].0.engine, Engine::Iced);
+        assert_eq!(launches[0].0.out_dir, "./src/generated/iced");
+        assert_eq!(launches[0].0.plugins, vec!["screenshot"]);
+        assert_eq!(
+            launches[0].1,
+            BuildLaunchPlan {
+                engine: Engine::Iced,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "build".to_string(),
+                    "--features".to_string(),
+                    "draki-iced-core/devtools".to_string(),
+                ],
+                env_vars: vec![build_engine_cfg_env(Engine::Iced, &empty)],
+            }
+        );
+
+        assert_eq!(launches[1].0.engine, Engine::Gpui);
+        assert_eq!(launches[1].0.out_dir, "./src/generated/gpui");
+        assert_eq!(launches[1].0.plugins, vec!["global-hotkey"]);
+        assert_eq!(
+            launches[1].1,
+            BuildLaunchPlan {
+                engine: Engine::Gpui,
+                effective_devtools: true,
+                cargo_args: vec![
+                    "build".to_string(),
+                    "--features".to_string(),
+                    "draki-gpui-core/devtools".to_string(),
+                ],
+                env_vars: vec![build_engine_cfg_env(Engine::Gpui, &empty)],
+            }
+        );
+
+        assert_eq!(launches[2].0.engine, Engine::Web);
+        assert_eq!(launches[2].0.out_dir, "./src/generated/web");
+        assert!(launches[2].0.plugins.is_empty());
+        assert_eq!(
+            launches[2].1,
+            BuildLaunchPlan {
+                engine: Engine::Web,
+                effective_devtools: false,
+                cargo_args: vec!["build".to_string()],
+                env_vars: vec![build_engine_cfg_env(Engine::Web, &empty)],
+            }
+        );
+
+        let release_launches = plan_multi_engine_build_launches(&multi, true, false, &empty)
+            .expect("multi-engine release build plan should succeed");
+        assert_eq!(
+            release_launches[1].1.cargo_args,
+            vec![
+                "build",
+                "--release",
+                "--features",
+                "draki-gpui-core/inspector"
+            ]
+        );
+        assert_eq!(release_launches[2].1.cargo_args, vec!["build", "--release"]);
+
+        let colliding = DrakiConfig::parse_str(
+            r#"{
+                "engine": "iced",
+                "targets": {
+                    "iced": { "outDir": "./src/generated" },
+                    "web": { "outDir": "src/generated/" }
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .unwrap();
+        let err = plan_multi_engine_build_launches(&colliding, false, false, &empty)
+            .expect_err("colliding targets must fail build planning");
+        assert!(matches!(
+            err.downcast_ref::<crate::config::ConfigError>(),
+            Some(crate::config::ConfigError::ConflictingOutputPath {
+                first: Engine::Iced,
+                second: Engine::Web,
+                ..
+            })
+        ));
+
+        let ts_err = cmd_build(&BuildOptions {
+            config: Path::new("draki.config.ts"),
+            engine: None,
+            all_engines: true,
+            codegen_only: true,
+            release: false,
+            devtools: false,
+        })
+        .expect_err("--all-engines with legacy .ts config must fail");
+        assert!(ts_err.to_string().contains("--all-engines requires a JSON"));
+
+        let ts_engine_err = cmd_build(&BuildOptions {
+            config: Path::new("draki.config.ts"),
+            engine: Some(Engine::Web),
+            all_engines: false,
+            codegen_only: true,
+            release: false,
+            devtools: false,
+        })
+        .expect_err("--engine with legacy .ts config must fail");
+        assert!(
+            ts_engine_err
+                .to_string()
+                .contains("--engine is only supported")
         );
     }
 }

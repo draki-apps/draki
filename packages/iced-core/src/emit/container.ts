@@ -6,13 +6,18 @@ import {
   type NodeEmitter,
 } from "./context.ts";
 import {
+  emitButtonDataStyleMutations,
+  emitButtonStateDataMutations,
   emitContainerDataStyleMutations,
   emitDataStyleConds,
 } from "./data_style.ts";
 import {
   emitBoxDynamicStyleInfo,
+  emitBoxOpacityCascade,
   emitDynamicFixedLength,
   emitDynamicPixels,
+  emitGuardedStmts,
+  hasBoxVisualDynamicProps,
   wrapWithPreludeLets,
 } from "./dynamic_style.ts";
 import {
@@ -69,14 +74,241 @@ function emitContainerStyleStruct(
   return `iced::widget::container::Style { ${fields.join(", ")}, ..${fallback} }`;
 }
 
+function emitButtonStyleOverrideFromProps(
+  props: Record<string, IrValue>,
+  fallback: string,
+  borderFallback: string,
+  perSideOnly = false,
+): string {
+  const bg = readColor(props, "bg", "Container");
+  const gradient = readGradient(props, "gradient", "Container");
+  const textColor = readColor(props, "color", "Container");
+  const borderColor = readColor(props, "border_color", "Container");
+  const borderWidth = readNumber(props, "border_width", "Container");
+  const radius = readRadius(props, "radius", "Container");
+  const shadow = readShadow(props, "shadow", "Container");
+
+  const fields: string[] = [];
+  const bgExpr = emitBackgroundExpr(bg, gradient);
+  if (bgExpr) fields.push(`background: Some(${bgExpr})`);
+  if (textColor) fields.push(`text_color: ${emitColor(textColor)}`);
+  if (perSideOnly) {
+    if (radius !== undefined) {
+      fields.push(`border: ${emitBorder(undefined, undefined, radius, borderFallback)}`);
+    }
+  } else if (borderColor || borderWidth !== undefined || radius !== undefined) {
+    fields.push(`border: ${emitBorder(borderColor, borderWidth, radius, borderFallback)}`);
+  }
+  if (shadow) fields.push(`shadow: ${emitShadow(shadow)}`);
+  if (fields.length === 0) return fallback;
+  return `iced::widget::button::Style { ${fields.join(", ")}, ..${fallback} }`;
+}
+
+function emitHoverInteractiveContainer(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const dyn = node.dynamic_styles;
+  const dynDark = node.dynamic_dark_styles;
+  const dynHover = node.dynamic_states?.hovered;
+  let innerContent = emitSingleOrColumnChildren(node.children, "Container", ctx, emitNode);
+
+  const alignX = readString(node.props, "align_x", "Container");
+  const alignY = readString(node.props, "align_y", "Container");
+  if (alignX || alignY) {
+    innerContent = `iced::widget::container(${innerContent})`;
+    if (alignX) {
+      innerContent += `.width(iced::Length::Fill).align_x(${emitHorizontalAlign(alignX, "Container")})`;
+    }
+    if (alignY) {
+      innerContent += `.height(iced::Length::Fill).align_y(${emitVerticalAlign(alignY, "Container")})`;
+    }
+  }
+
+  const noop = ctx.mode.kind === "routed_page" ? "RouteEvent::Noop" : "AppMessage::Noop";
+  let expr = `iced::widget::button(${innerContent}).on_press(${noop})`;
+
+  const padding = readPadding(node.props, "padding", "Container");
+  if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  else if (padding) expr += `.padding(${emitPadding(padding)})`;
+  else expr += ".padding(0)";
+
+  const width = readLength(node.props, "width", "Container");
+  if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
+  else if (width) expr += `.width(${emitLength(width)})`;
+
+  const height = readLength(node.props, "height", "Container");
+  if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
+  else if (height) expr += `.height(${emitLength(height)})`;
+
+  const clip = readBool(node.props, "clip", "Container");
+  if (clip !== undefined) expr += `.clip(${clip})`;
+
+  const perSideOnly =
+    dyn?.border_width === undefined &&
+    readNumber(node.props, "border_width", "Container") === undefined &&
+    (readNumber(node.props, "border_left", "Container") !== undefined ||
+      readNumber(node.props, "border_right", "Container") !== undefined ||
+      readNumber(node.props, "border_top", "Container") !== undefined ||
+      readNumber(node.props, "border_bottom", "Container") !== undefined);
+
+  const textColor = readColor(node.props, "color", "Container");
+  const bg = readColor(node.props, "bg", "Container");
+  const gradient = readGradient(node.props, "gradient", "Container");
+  const borderColor = readColor(node.props, "border_color", "Container");
+  const borderWidth = readNumber(node.props, "border_width", "Container");
+  const radius = readRadius(node.props, "radius", "Container");
+  const shadow = readShadow(node.props, "shadow", "Container");
+
+  const baseFields: string[] = [
+    `text_color: ${textColor ? emitColor(textColor) : "theme.palette().text"}`,
+  ];
+  const bgExpr = emitBackgroundExpr(bg, gradient);
+  if (bgExpr) baseFields.push(`background: Some(${bgExpr})`);
+  if (perSideOnly) {
+    if (radius !== undefined) {
+      baseFields.push(`border: ${emitBorder(undefined, undefined, radius)}`);
+    }
+  } else if (borderColor || borderWidth !== undefined || radius !== undefined) {
+    baseFields.push(`border: ${emitBorder(borderColor, borderWidth, radius)}`);
+  }
+  if (shadow) baseFields.push(`shadow: ${emitShadow(shadow)}`);
+  const lightBaseExpr = `iced::widget::button::Style { ${baseFields.join(", ")}, ..Default::default() }`;
+
+  const effectiveDarkProps = diffDarkProps(node.props, node.dark?.props);
+  const darkBaseOverride = effectiveDarkProps
+    ? emitButtonStyleOverrideFromProps(effectiveDarkProps, "base", "base.border", perSideOnly)
+    : null;
+  const lightHoverProps = node.states?.hovered;
+  const darkHoverProps = node.dark?.states?.hovered;
+  const hasLightHover = Boolean(lightHoverProps && Object.keys(lightHoverProps).length > 0);
+  const hasDarkHover = Boolean(darkHoverProps && Object.keys(darkHoverProps).length > 0);
+
+  const dataRules = node.data_styles ?? [];
+  const dataConds = dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
+  const baseData = dataConds
+    ? emitButtonDataStyleMutations(dataRules, dataConds.vars, "Container", "base")
+    : null;
+  const hoverData = dataConds
+    ? emitButtonStateDataMutations(dataRules, dataConds.vars, "Container", "hovered", "s")
+    : null;
+  const usedDataIndices = new Set<number>([
+    ...(baseData?.usedIndices ?? []),
+    ...(hoverData?.usedIndices ?? []),
+  ]);
+
+  const dynBox = emitBoxDynamicStyleInfo(dyn, ctx, "base", false, "dyn");
+  const dynDarkBox = emitBoxDynamicStyleInfo(dynDark, ctx, "base", false, "dyn_dark");
+  const dynHoverBox = emitBoxDynamicStyleInfo(dynHover, ctx, "s", false, "dyn_hover");
+  const pulse = isPulseAnimated(node);
+
+  let hoverArmNeedsIsDark = false;
+  let staticHoverExpr = "base";
+  if (hasLightHover && hasDarkHover) {
+    const lExpr = emitButtonStyleOverrideFromProps(lightHoverProps!, "base", "base.border", perSideOnly);
+    const dExpr = emitButtonStyleOverrideFromProps(darkHoverProps!, "base", "base.border", perSideOnly);
+    if (lExpr === dExpr) {
+      staticHoverExpr = lExpr;
+    } else {
+      hoverArmNeedsIsDark = true;
+      staticHoverExpr = `if is_dark { ${dExpr} } else { ${lExpr} }`;
+    }
+  } else if (hasDarkHover) {
+    const dExpr = emitButtonStyleOverrideFromProps(darkHoverProps!, "base", "base.border", perSideOnly);
+    if (dExpr !== "base") {
+      hoverArmNeedsIsDark = true;
+      staticHoverExpr = `if is_dark { ${dExpr} } else { base }`;
+    }
+  } else if (hasLightHover) {
+    staticHoverExpr = emitButtonStyleOverrideFromProps(lightHoverProps!, "base", "base.border", perSideOnly);
+  }
+
+  const hoverStmts = [...(hoverData?.stmts ?? []), ...dynHoverBox.baseStmts];
+  const hoveredArmBody =
+    hoverStmts.length > 0
+      ? `{ let mut s = ${staticHoverExpr}; ${hoverStmts.join(" ")} s }`
+      : staticHoverExpr;
+
+  const needsIsDark =
+    Boolean(darkBaseOverride && darkBaseOverride !== "base") ||
+    hoverArmNeedsIsDark ||
+    Boolean(baseData?.needsIsDark) ||
+    Boolean(hoverData?.needsIsDark) ||
+    dynDarkBox.hasAny;
+
+  const lines: string[] = [];
+  if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
+
+  const baseInit =
+    darkBaseOverride && darkBaseOverride !== "base"
+      ? `{ let base = ${lightBaseExpr}; if is_dark { ${darkBaseOverride} } else { base } }`
+      : lightBaseExpr;
+  const baseMutStmts = [
+    ...(baseData?.stmts ?? []),
+    ...dynBox.baseStmts,
+    ...(dynDarkBox.baseStmts.length > 0 ? [emitGuardedStmts("is_dark", dynDarkBox.baseStmts)] : []),
+  ];
+  if (baseMutStmts.length > 0) {
+    lines.push(`let mut base = ${baseInit}; ${baseMutStmts.join(" ")}`);
+  } else {
+    lines.push(`let base = ${baseInit};`);
+  }
+
+  const matchExpr = `match status { iced::widget::button::Status::Hovered => ${hoveredArmBody}, _ => base }`;
+  const opStmt = emitBoxOpacityCascade("style", false, {
+    base: dynBox,
+    dark: dynDarkBox,
+    hover: dynHoverBox,
+    hoverCond: "matches!(status, iced::widget::button::Status::Hovered)",
+  });
+  if (opStmt || pulse) {
+    lines.push(`let mut style = ${matchExpr};`);
+    if (opStmt) lines.push(opStmt);
+    if (pulse) {
+      lines.push(
+        "let alpha = anim.pulse(); style.background = style.background.map(|bg| bg.scale_alpha(alpha)); style.text_color = style.text_color.scale_alpha(alpha); style.border.color = style.border.color.scale_alpha(alpha);",
+      );
+    }
+    lines.push("style");
+  } else {
+    lines.push(matchExpr);
+  }
+
+  const themeParam = !textColor || needsIsDark ? "theme: &iced::Theme" : "_theme";
+  expr += `.style(move |${themeParam}, status| { ${lines.join(" ")} })`;
+
+  const maxWidth = readNumber(node.props, "max_width", "Container");
+  const maxHeight = readNumber(node.props, "max_height", "Container");
+  if (dyn?.max_width || maxWidth !== undefined || dyn?.max_height || maxHeight !== undefined) {
+    expr = `iced::widget::container(${expr})`;
+    if (dyn?.max_width) expr += `.max_width(${emitDynamicPixels(dyn.max_width, ctx)})`;
+    else if (maxWidth !== undefined) expr += `.max_width(${formatFloat(maxWidth)})`;
+    if (dyn?.max_height) expr += `.max_height(${emitDynamicPixels(dyn.max_height, ctx)})`;
+    else if (maxHeight !== undefined) expr += `.max_height(${formatFloat(maxHeight)})`;
+  }
+
+  const preludeLets: string[] = [];
+  if (dataConds && usedDataIndices.size > 0) {
+    preludeLets.push(...dataConds.lets.filter((_, idx) => usedDataIndices.has(idx)));
+  }
+  preludeLets.push(...dynBox.lets, ...dynDarkBox.lets, ...dynHoverBox.lets);
+  const finalExpr = wrapWithPreludeLets(expr, preludeLets);
+  return wrapPerSideBorders(finalExpr, node);
+}
+
 export function emitContainer(
   node: IrNode,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
+  if (hasBoxVisualDynamicProps(node.dynamic_states?.hovered)) {
+    return emitHoverInteractiveContainer(node, ctx, emitNode);
+  }
   const content = emitSingleOrColumnChildren(node.children, "Container", ctx, emitNode);
   let expr = `iced::widget::container(${content})`;
   const dyn = node.dynamic_styles;
+  const dynDark = node.dynamic_dark_styles;
 
   const padding = readPadding(node.props, "padding", "Container");
   if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
@@ -133,8 +365,13 @@ export function emitContainer(
     ? emitContainerDataStyleMutations(dataRules, dataConds.vars, "style")
     : null;
   const hasDataStyles = Boolean(dataMut && dataMut.stmts.length > 0);
-  const dynBox = emitBoxDynamicStyleInfo(dyn, ctx, "style", true);
-  const hasDynStyle = dynBox.hasAny;
+  const dynBox = emitBoxDynamicStyleInfo(dyn, ctx, "style", true, "dyn");
+  const dynDarkBox = emitBoxDynamicStyleInfo(dynDark, ctx, "style", true, "dyn_dark");
+  const hasDynStyle = dynBox.hasAny || dynDarkBox.hasAny;
+  const opCascadeStmt = emitBoxOpacityCascade("style", true, {
+    base: dynBox,
+    dark: dynDarkBox,
+  });
   const pulseApply =
     "let alpha = anim.pulse(); style.background = style.background.map(|bg| bg.scale_alpha(alpha)); style.text_color = style.text_color.map(|tc| tc.scale_alpha(alpha)); style.border.color = style.border.color.scale_alpha(alpha);";
 
@@ -252,15 +489,19 @@ export function emitContainer(
       fields.push(`shadow: ${emitShadow(lightShadow)}`);
     }
 
-    const themeParam = needsTheme || Boolean(dataMut?.needsIsDark) ? "theme: &iced::Theme" : "_theme";
+    const needsIsDark = Boolean(dataMut?.needsIsDark) || dynDarkBox.hasAny;
+    const themeParam = needsTheme || needsIsDark ? "theme: &iced::Theme" : "_theme";
     const styleStruct = `iced::widget::container::Style { ${fields.join(", ")}, ..Default::default() }`;
     if (hasDataStyles || hasDynStyle) {
       const lines: string[] = [];
-      if (dataMut?.needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
+      if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
       lines.push(`let mut style = ${styleStruct};`);
       if (dataMut) lines.push(...dataMut.stmts);
       lines.push(...dynBox.baseStmts);
-      if (dynBox.hasOpacity) lines.push(dynBox.opacityApplyStmt("style"));
+      if (dynDarkBox.baseStmts.length > 0) {
+        lines.push(emitGuardedStmts("is_dark", dynDarkBox.baseStmts));
+      }
+      if (opCascadeStmt) lines.push(opCascadeStmt);
       if (pulse) lines.push(pulseApply);
       lines.push("style");
       expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
@@ -270,7 +511,7 @@ export function emitContainer(
       expr += `.style(move |${themeParam}| ${styleStruct})`;
     }
   } else if (hasDataStyles || hasDynStyle) {
-    const needsIsDark = Boolean(dataMut?.needsIsDark) || Boolean(darkStyle);
+    const needsIsDark = Boolean(dataMut?.needsIsDark) || Boolean(darkStyle) || dynDarkBox.hasAny;
     const themeParam = needsIsDark ? "theme: &iced::Theme" : "_theme";
     const baseInit = baseStyle ?? "iced::widget::container::Style::default()";
     const styleInit = darkStyle
@@ -281,7 +522,10 @@ export function emitContainer(
     lines.push(`let mut style = ${styleInit};`);
     if (dataMut) lines.push(...dataMut.stmts);
     lines.push(...dynBox.baseStmts);
-    if (dynBox.hasOpacity) lines.push(dynBox.opacityApplyStmt("style"));
+    if (dynDarkBox.baseStmts.length > 0) {
+      lines.push(emitGuardedStmts("is_dark", dynDarkBox.baseStmts));
+    }
+    if (opCascadeStmt) lines.push(opCascadeStmt);
     if (pulse) lines.push(pulseApply);
     lines.push("style");
     expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
@@ -302,7 +546,7 @@ export function emitContainer(
   if (dataConds && hasDataStyles && dataMut) {
     preludeLets.push(...dataConds.lets.filter((_, idx) => dataMut.usedIndices.has(idx)));
   }
-  preludeLets.push(...dynBox.lets);
+  preludeLets.push(...dynBox.lets, ...dynDarkBox.lets);
   const finalExpr = wrapWithPreludeLets(expr, preludeLets);
   return wrapPerSideBorders(finalExpr, node);
 }

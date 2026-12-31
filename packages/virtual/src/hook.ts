@@ -3,6 +3,7 @@ import {
   batch,
   pluginEffect,
   useUiState,
+  type EventHandler,
   type LocalActionBinding,
   type NumExpr,
   type NumInput,
@@ -14,6 +15,11 @@ import type { ScrollAlignment, ScrollBehavior, ScrollToOptions } from "./virtual
 const VALID_ID = /^[a-zA-Z0-9_-]+$/;
 const VALID_ALIGNMENTS = new Set<ScrollAlignment>(["auto", "start", "center", "end"]);
 const VALID_BEHAVIORS = new Set<ScrollBehavior>(["auto", "smooth"]);
+
+export interface VirtualItemMeasurement {
+  readonly index: number;
+  readonly size: number;
+}
 
 export interface UseVirtualizerOptions {
   id?: string;
@@ -32,6 +38,10 @@ export interface UseVirtualizerOptions {
   stickyIndices?: readonly number[];
   measuredSizes?: Readonly<Record<number, number>> | unknown;
   throttleScroll?: boolean;
+  /** Auto-measure rendered variable-height items at runtime. */
+  measureItems?: boolean;
+  /** Optional callback receiving `(index, size)` or `VirtualItemMeasurement` when a rendered item's measured size changes. */
+  onMeasureItem?: EventHandler;
 }
 
 export interface VirtualizerConfig {
@@ -51,6 +61,8 @@ export interface VirtualizerConfig {
   readonly stickyIndices: readonly number[];
   readonly measuredSizes?: Readonly<Record<number, number>> | unknown;
   readonly throttleScroll?: boolean;
+  readonly measureItems?: boolean;
+  readonly onMeasureItem?: EventHandler;
 }
 
 export interface UseVirtualizerHandle {
@@ -145,6 +157,14 @@ export function useVirtualizer(options: UseVirtualizerOptions): UseVirtualizerHa
   if (options.throttleScroll !== undefined && typeof options.throttleScroll !== "boolean") {
     throw new StaticEvalError(`useVirtualizer() option "throttleScroll" must be a boolean.`);
   }
+  if (options.measureItems !== undefined && typeof options.measureItems !== "boolean") {
+    throw new StaticEvalError(`useVirtualizer() option "measureItems" must be a boolean.`);
+  }
+  if (options.onMeasureItem !== undefined && !isDrakiBinding(options.onMeasureItem)) {
+    throw new StaticEvalError(
+      `useVirtualizer() option "onMeasureItem" must be a declarative Draki action or event handler.`,
+    );
+  }
   let resolvedMeasuredSizes: Readonly<Record<number, number>> | unknown;
   if (options.measuredSizes !== undefined) {
     if (isDrakiBinding(options.measuredSizes)) {
@@ -185,6 +205,8 @@ export function useVirtualizer(options: UseVirtualizerOptions): UseVirtualizerHa
     stickyIndices: Object.freeze(stickyIndices),
     ...(resolvedMeasuredSizes !== undefined ? { measuredSizes: resolvedMeasuredSizes } : {}),
     ...(options.throttleScroll !== undefined ? { throttleScroll: options.throttleScroll } : {}),
+    ...(options.measureItems !== undefined ? { measureItems: options.measureItems } : {}),
+    ...(options.onMeasureItem !== undefined ? { onMeasureItem: options.onMeasureItem } : {}),
   });
 
   return {

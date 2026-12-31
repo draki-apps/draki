@@ -23,12 +23,13 @@ app/** + components/**   ──▶  [@draki/core Partial Eval]     ──▶  Ca
 
 ### Stage 2: Compile-Time Partial Evaluation (`*.tsx` → `IrDocument`)
 
-Each route component executes **once at compile time** inside a lightweight eval context:
+Each route component executes **once at compile time** inside a lightweight eval context using **lazy top-down JSX evaluation**:
 
-- Regular React/TypeScript helper components, `cva()` variants, `twMerge()`, static loops, and constant branches collapse completely away.
+- User components and `<Context.Provider>` nodes expand lazily from parent to child during lowering (`guard.ts`), ensuring `createContext()` / `useContext()`, component-scoped `useUiState()`, and keyed `<For>` loop-scoped `useUiState()` resolve in true parent-before-child order.
+- Helper components, `cva()` variants, `twMerge()`, static loops, and `useEngine()` / `useTarget()` branches collapse completely away.
 - Dynamic references (`model.count`, `useUiState`, `useRoute()`, `useTheme()`) return symbolic `Expr<T>` proxies that record operations into IR nodes instead of computing concrete values.
-- Tailwind utility strings are lowered by `@draki/tailwind` into typed IR style props and `IrDataStyleRule` overrides.
-- Icon components (`react-icons`, `lucide-react`) and Fontsource imports (`fontsource(...)`) are lowered into embedded SVG paths and binary TTF assets.
+- Tailwind utility strings and inline `style` / `hoverStyle` / `darkStyle` props are lowered into typed static IR props, `IrDataStyleRule` overrides, and reactive `dynamic_styles` expressions.
+- Icon components (`react-icons`, `lucide-react`), Fontsource imports (`fontsource(...)`), and vector Lottie assets (`localLottie(...)`) are lowered into embedded assets and native vector commands.
 
 ### Stage 3: Backend Code Generation (`IrDocument` → `src/generated/mod.rs`)
 

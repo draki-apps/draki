@@ -1,6 +1,7 @@
 import { StaticEvalError, type IrNode } from "@draki/core";
 import type { EmitViewContext, NodeEmitter } from "./context.ts";
-import { emitPayloadMessageClosure } from "./messages.ts";
+import { emitDynamicScaleFactorExpr, wrapWithPreludeLets } from "./dynamic_style.ts";
+import { emitFloatValueExpr, emitPayloadMessageClosure } from "./messages.ts";
 import {
   emitHorizontalAlign,
   emitLength,
@@ -31,17 +32,31 @@ export function emitFloat(
 ): string {
   const child = emitSingleOrColumnChildren(node.children, "Float", ctx, emitNode);
   let expr = `iced::widget::float(${child})`;
+  const dyn = node.dynamic_styles;
+  const lets: string[] = [];
 
+  const dynScale = emitDynamicScaleFactorExpr(dyn, node.dynamic_dark_styles, ctx);
   const scale = readNumber(node.props, "scale", "Float");
-  if (scale !== undefined) expr += `.scale(${formatFloat(scale)})`;
+  if (dynScale) expr += `.scale(${dynScale})`;
+  else if (scale !== undefined) expr += `.scale(${formatFloat(scale)})`;
 
   const tx = readNumber(node.props, "translate_x", "Float");
   const ty = readNumber(node.props, "translate_y", "Float");
-  if (tx !== undefined || ty !== undefined) {
+  if (dyn?.translate_x || dyn?.translate_y) {
+    const txExpr = dyn?.translate_x
+      ? emitFloatValueExpr(dyn.translate_x, ctx)
+      : formatFloat(tx ?? 0);
+    const tyExpr = dyn?.translate_y
+      ? emitFloatValueExpr(dyn.translate_y, ctx)
+      : formatFloat(ty ?? 0);
+    lets.push(`let __draki_dyn_tx: f32 = ${txExpr};`);
+    lets.push(`let __draki_dyn_ty: f32 = ${tyExpr};`);
+    expr += ".translate(move |_, _| iced::Vector::new(__draki_dyn_tx, __draki_dyn_ty))";
+  } else if (tx !== undefined || ty !== undefined) {
     expr += `.translate(|_, _| iced::Vector::new(${formatFloat(tx ?? 0)}, ${formatFloat(ty ?? 0)}))`;
   }
 
-  return expr;
+  return wrapWithPreludeLets(expr, lets);
 }
 
 export function emitTable(

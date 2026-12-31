@@ -14,7 +14,9 @@ use serde::Serialize;
 
 use crate::config::{DrakiConfig, Engine};
 use crate::manifest::discover_project_draki_packages;
-use crate::runner::{AmbientRustflags, build_engine_cfg_env, resolve_abs_path, run_codegen};
+use crate::runner::{
+    AmbientRustflags, build_engine_cfg_env, resolve_abs_path, run_codegen_for_config,
+};
 
 /// CLI-facing wrapper around [`draki_bundler::BuildRunner`] implementing [`clap::ValueEnum`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -42,6 +44,7 @@ impl From<CliBuildRunner> for BuildRunner {
 #[derive(Debug, Clone)]
 pub struct BundleCliArgs {
     pub config: PathBuf,
+    pub engine: Option<Engine>,
     pub target: Option<String>,
     pub bundles: Option<Vec<BundleFormat>>,
     pub runner: CliBuildRunner,
@@ -59,6 +62,7 @@ pub struct BundleCliArgs {
 pub struct ResolvedBundleExecution {
     pub project_dir: PathBuf,
     pub abs_config: PathBuf,
+    pub raw_config: DrakiConfig,
     pub config: DrakiConfig,
     pub binary_name: String,
     pub bundle_config: BundleConfig,
@@ -178,7 +182,8 @@ fn resolve_bundle_execution_with_target_dir(
     target_dir_override: Option<PathBuf>,
 ) -> Result<ResolvedBundleExecution> {
     let abs_config = resolve_abs_path(&args.config)?;
-    let config = DrakiConfig::load(&abs_config)?;
+    let raw_config = DrakiConfig::load(&abs_config)?;
+    let config = raw_config.resolve_for_engine(args.engine)?;
     if !args.debug && config.devtools {
         bail!(
             "cannot build a release bundle with `\"devtools\": true` in {}; \
@@ -289,11 +294,18 @@ fn resolve_bundle_execution_with_target_dir(
     }
 
     let mut plugin_metadata = config.resolve_plugin_bundle_metadata(&binary_name);
-    merge_installed_package_metadata(&project_dir, plan.target_platform, &mut plugin_metadata)?;
+    merge_installed_package_metadata(
+        &project_dir,
+        config.engine,
+        raw_config.is_multi_engine(),
+        plan.target_platform,
+        &mut plugin_metadata,
+    )?;
 
     Ok(ResolvedBundleExecution {
         project_dir,
         abs_config,
+        raw_config,
         config,
         binary_name,
         bundle_config,
@@ -361,9 +373,11 @@ fn cmd_bundle_with_tool_paths(
     let mut binary_path = resolved.plan.binary_path.clone();
     if let Some(build_spec) = &resolved.plan.build_command {
         if !args.skip_codegen {
-            run_codegen(
+            run_codegen_for_config(
                 &resolved.project_dir,
                 &resolved.abs_config,
+                Some(&resolved.raw_config),
+                Some(&resolved.config),
                 resolved.config.devtools,
             )?;
         }
@@ -464,8 +478,18 @@ fn print_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) 
             } else {
                 ""
             };
+            let engine_note = if resolved.raw_config.targets.is_empty()
+                && resolved.raw_config == resolved.config
+            {
+                String::new()
+            } else {
+                format!(
+                    " --engine {} (outDir={})",
+                    resolved.config.engine, resolved.config.out_dir
+                )
+            };
             println!(
-                "[dry-run] codegen: draki-core build --config {}{devtools_flag}",
+                "[dry-run] codegen: draki-core build --config {}{engine_note}{devtools_flag}",
                 resolved.abs_config.display()
             );
         }
@@ -612,6 +636,8 @@ fn resolve_cargo_target_dir(project_dir: &Path) -> PathBuf {
 
 fn merge_installed_package_metadata(
     project_dir: &Path,
+    active_engine: Engine,
+    is_multi_engine: bool,
     target_platform: TargetPlatform,
     out_meta: &mut PluginBundleMetadata,
 ) -> Result<()> {
@@ -620,6 +646,14 @@ fn merge_installed_package_metadata(
     }
     let discovered = discover_project_draki_packages(project_dir)?;
     for entry in discovered.entries {
+        if is_multi_engine
+            && entry
+                .manifest
+                .check_engine_compatibility(&entry.package_name, active_engine)
+                .is_err()
+        {
+            continue;
+        }
         entry
             .manifest
             .check_target_compatibility(&entry.package_name, target_platform)?;
@@ -739,6 +773,7 @@ mod tests {
 
         let plan = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: None,
             bundles: None,
             runner: CliBuildRunner::Auto,
@@ -779,6 +814,7 @@ mod tests {
         .unwrap();
         let web_id_plan = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: None,
             bundles: None,
             runner: CliBuildRunner::Auto,
@@ -803,6 +839,7 @@ mod tests {
         .unwrap();
         let selector_plan = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: None,
             bundles: None,
             runner: CliBuildRunner::Auto,
@@ -829,6 +866,7 @@ mod tests {
         .unwrap();
         let fallback_plan = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: None,
             bundles: None,
             runner: CliBuildRunner::Auto,
@@ -853,6 +891,7 @@ mod tests {
         .unwrap();
         let default_fallback_plan = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: None,
             bundles: None,
             runner: CliBuildRunner::Auto,
@@ -875,6 +914,7 @@ mod tests {
 
         let bad_target = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: Some("macos".to_string()),
             bundles: None,
             runner: CliBuildRunner::Auto,
@@ -901,6 +941,7 @@ mod tests {
         cmd_bundle_with_tool_paths(
             &BundleCliArgs {
                 config: project.join("draki.json"),
+                engine: None,
                 target: None,
                 bundles: None,
                 runner: CliBuildRunner::Auto,
@@ -1038,6 +1079,7 @@ description = "Cross-platform notes"
         // Dry-run / plan check for WASM target.
         let wasm_plan = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: Some("wasm".to_string()),
             bundles: None,
             runner: CliBuildRunner::Auto,
@@ -1059,6 +1101,7 @@ description = "Cross-platform notes"
         // Incompatible bundle format fails BEFORE compile.
         let bad_err = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: Some("x86_64-unknown-linux-gnu".to_string()),
             bundles: Some(vec![BundleFormat::Dmg]),
             runner: CliBuildRunner::Auto,
@@ -1082,6 +1125,7 @@ description = "Cross-platform notes"
         // End-to-end execution with `--binary` for macOS `.app` verifies merged plugin Info.plist.
         cmd_bundle(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: Some("aarch64-apple-darwin".to_string()),
             bundles: Some(vec![BundleFormat::App]),
             runner: CliBuildRunner::Auto,
@@ -1160,6 +1204,7 @@ description = "Cross-platform notes"
         let zip_out = tmp.path().join("dist-zip");
         cmd_bundle(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: Some("x86_64-pc-windows-msvc".to_string()),
             bundles: Some(vec![BundleFormat::PortableZip]),
             runner: CliBuildRunner::Auto,
@@ -1255,6 +1300,7 @@ edition = "2024"
 
         let resolved = resolve_bundle_execution(&BundleCliArgs {
             config: app_dir.join("draki.json"),
+            engine: None,
             target: Some("wasm".to_string()),
             bundles: None,
             runner: CliBuildRunner::Auto,
@@ -1307,6 +1353,7 @@ edition = "2024"
 
         let err = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: Some("wasm".to_string()),
             bundles: Some(vec![BundleFormat::Wasm]),
             runner: CliBuildRunner::Auto,
@@ -1369,6 +1416,7 @@ fn main() {
         let resolved = resolve_bundle_execution_with_target_dir(
             &BundleCliArgs {
                 config: project.join("draki.json"),
+                engine: None,
                 target: None,
                 bundles: None,
                 runner: CliBuildRunner::Cargo,
@@ -1441,6 +1489,7 @@ fn main() {
 
             let err = resolve_bundle_execution(&BundleCliArgs {
                 config: project.join("draki.json"),
+                engine: None,
                 target: Some("aarch64-apple-darwin".to_string()),
                 bundles: Some(vec![BundleFormat::App]),
                 runner: CliBuildRunner::Auto,
@@ -1522,6 +1571,7 @@ fn main() {
         // Desktop bundle merges and deduplicates metadata across draki.json plugins, direct, and transitive Draki packages.
         let macos_resolved = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: Some("aarch64-apple-darwin".to_string()),
             bundles: Some(vec![BundleFormat::App]),
             runner: CliBuildRunner::Auto,
@@ -1573,6 +1623,7 @@ fn main() {
         // WASM bundle rejects the transitive desktop-only Draki package upfront.
         let wasm_err = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
+            engine: None,
             target: Some("wasm".to_string()),
             bundles: Some(vec![BundleFormat::Wasm]),
             runner: CliBuildRunner::Auto,
@@ -1616,6 +1667,7 @@ fn main() {
 
         let iced_resolved = resolve_bundle_execution(&BundleCliArgs {
             config: iced_dev.join("draki.json"),
+            engine: None,
             target: Some("aarch64-apple-darwin".to_string()),
             bundles: Some(vec![BundleFormat::App]),
             runner: CliBuildRunner::Auto,
@@ -1654,6 +1706,7 @@ fn main() {
 
         let gpui_resolved = resolve_bundle_execution(&BundleCliArgs {
             config: gpui_dev.join("draki.json"),
+            engine: None,
             target: Some("aarch64-apple-darwin".to_string()),
             bundles: Some(vec![BundleFormat::App]),
             runner: CliBuildRunner::Auto,
@@ -1694,6 +1747,7 @@ fn main() {
             for debug in [true, false] {
                 let plain_resolved = resolve_bundle_execution(&BundleCliArgs {
                     config: plain_dir.join("draki.json"),
+                    engine: None,
                     target: Some("aarch64-apple-darwin".to_string()),
                     bundles: Some(vec![BundleFormat::App]),
                     runner: CliBuildRunner::Auto,
@@ -1730,6 +1784,7 @@ fn main() {
         fs::write(&explicit_bin, b"#!/bin/sh\n").unwrap();
         let prebuilt_resolved = resolve_bundle_execution(&BundleCliArgs {
             config: gpui_dev.join("draki.json"),
+            engine: None,
             target: Some("aarch64-apple-darwin".to_string()),
             bundles: Some(vec![BundleFormat::App]),
             runner: CliBuildRunner::Auto,
@@ -1760,6 +1815,7 @@ fn main() {
 
         let iced_err = resolve_bundle_execution(&BundleCliArgs {
             config: iced_project.join("draki.json"),
+            engine: None,
             target: Some("wasm".to_string()),
             bundles: Some(vec![BundleFormat::Wasm]),
             runner: CliBuildRunner::Auto,
@@ -1790,6 +1846,7 @@ fn main() {
 
         let gpui_err = resolve_bundle_execution(&BundleCliArgs {
             config: gpui_project.join("draki.json"),
+            engine: None,
             target: Some("wasm".to_string()),
             bundles: Some(vec![BundleFormat::Wasm]),
             runner: CliBuildRunner::Auto,
@@ -1820,6 +1877,7 @@ fn main() {
 
         let web_wasm_err = resolve_bundle_execution(&BundleCliArgs {
             config: web_project.join("draki.json"),
+            engine: None,
             target: None,
             bundles: None,
             runner: CliBuildRunner::Auto,
@@ -1842,6 +1900,7 @@ fn main() {
         // Web is WASM-only, so desktop targets fail upfront with `EngineUnsupportedTarget`.
         let web_desktop_err = resolve_bundle_execution(&BundleCliArgs {
             config: web_project.join("draki.json"),
+            engine: None,
             target: Some("linux".to_string()),
             bundles: Some(vec![BundleFormat::Deb]),
             runner: CliBuildRunner::Auto,
@@ -1966,5 +2025,272 @@ fn main() {
                 "passthrough",
             ]
         );
+    }
+
+    #[test]
+    fn resolves_multi_engine_bundle_targets_with_isolated_plugins_devtools_and_packages() {
+        let tmp = TempDir::new().expect("temp dir");
+        let project = tmp.path().join("multi-app");
+        let web_core_dir = project.join("node_modules/@draki/web-core");
+        let iced_tray_dir = project.join("node_modules/@draki/plugin-iced-tray");
+        fs::create_dir_all(&web_core_dir).unwrap();
+        fs::create_dir_all(&iced_tray_dir).unwrap();
+
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"multi-app\"\nversion = \"1.5.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join("package.json"),
+            r#"{
+                "name": "multi-app",
+                "dependencies": {
+                    "@draki/plugin-iced-tray": "0.1.0",
+                    "@draki/web-core": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        // Desktop-only iced package with bundleMetadata: must be skipped when bundling `web`,
+        // and merged when bundling `iced`.
+        fs::write(
+            iced_tray_dir.join("package.json"),
+            r#"{
+                "name": "@draki/plugin-iced-tray",
+                "draki": {
+                    "engine": "iced",
+                    "targets": ["macos", "linux", "windows"],
+                    "bundleMetadata": {
+                        "macosInfoPlist": [["NSIcedTrayMarker", "iced-only"]]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        // WASM-only web package with bundleMetadata: must be skipped when bundling `iced`.
+        fs::write(
+            web_core_dir.join("package.json"),
+            r#"{
+                "name": "@draki/web-core",
+                "draki": {
+                    "engine": "web",
+                    "targets": ["wasm"],
+                    "bundleMetadata": {
+                        "macosInfoPlist": [["NSWebOnlyMarker", "web-only"]]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            project.join("draki.json"),
+            r#"{
+                "engine": "iced",
+                "devtools": true,
+                "plugins": ["screenshot", "deep-link:multiapp"],
+                "bundle": {
+                    "identifier": "dev.acme.multi",
+                    "productName": "Acme Multi"
+                },
+                "targets": {
+                    "iced": {
+                        "outDir": "./src/generated/iced"
+                    },
+                    "web": {
+                        "outDir": "./src/generated/web",
+                        "devtools": false,
+                        "plugins": [],
+                        "web": { "mountId": "multi-web-root" },
+                        "bundle": { "targets": ["wasm"] }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // 1. `--engine web` overrides `devtools: false` so release WASM succeeds, skips iced-only
+        //    desktop package (target check + metadata), and drops desktop plugins completely.
+        let web_resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            engine: Some(Engine::Web),
+            target: None,
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("multi-engine web release bundle should resolve cleanly");
+        assert_eq!(web_resolved.config.engine, Engine::Web);
+        assert_eq!(web_resolved.config.out_dir, "./src/generated/web");
+        assert!(!web_resolved.config.devtools);
+        assert_eq!(web_resolved.plan.target_platform, TargetPlatform::Wasm);
+        assert_eq!(web_resolved.plan.formats, vec![BundleFormat::Wasm]);
+        assert_eq!(
+            web_resolved.bundle_config.wasm.mount_id.as_deref(),
+            Some("multi-web-root")
+        );
+        assert_eq!(
+            web_resolved.bundle_config.identifier.as_deref(),
+            Some("dev.acme.multi")
+        );
+        assert_eq!(
+            web_resolved.plugin_metadata.macos_info_plist,
+            vec![("NSWebOnlyMarker".to_string(), "web-only".to_string())]
+        );
+        assert!(web_resolved.plugin_metadata.macos_url_schemes.is_empty());
+        assert!(web_resolved.plugin_metadata.windows_url_schemes.is_empty());
+        assert!(web_resolved.plugin_metadata.linux_mime_types.is_empty());
+
+        // 2. `--engine iced` inherits `devtools: true`, so release fails fast while `--debug`
+        //    succeeds, forwards `draki-iced-core/devtools`, keeps iced metadata, and excludes `@draki/web-core`.
+        let iced_release_err = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            engine: Some(Engine::Iced),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect_err("iced target inheriting devtools: true must reject release bundle");
+        assert!(iced_release_err.to_string().contains("\"devtools\": true"));
+
+        let iced_resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            engine: Some(Engine::Iced),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: true,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect("multi-engine iced debug bundle should ignore web-only engine package");
+        assert_eq!(iced_resolved.config.engine, Engine::Iced);
+        assert_eq!(iced_resolved.config.out_dir, "./src/generated/iced");
+        assert!(iced_resolved.config.devtools);
+        let iced_cmd = iced_resolved
+            .plan
+            .build_command
+            .as_ref()
+            .expect("build command planned");
+        assert!(
+            iced_cmd
+                .args
+                .windows(2)
+                .any(|w| w == ["--features", "draki-iced-core/devtools"])
+        );
+        assert!(
+            iced_resolved
+                .plugin_metadata
+                .macos_info_plist
+                .iter()
+                .any(|(k, _)| k == "NSScreenCaptureUsageDescription")
+        );
+        assert!(
+            iced_resolved
+                .plugin_metadata
+                .macos_info_plist
+                .iter()
+                .any(|(k, v)| k == "NSIcedTrayMarker" && v == "iced-only")
+        );
+        assert!(
+            !iced_resolved
+                .plugin_metadata
+                .macos_info_plist
+                .iter()
+                .any(|(k, _)| k == "NSWebOnlyMarker"),
+            "web-only package metadata must not leak into iced target"
+        );
+        assert_eq!(
+            iced_resolved.plugin_metadata.macos_url_schemes,
+            vec!["multiapp"]
+        );
+
+        // 3. Unconfigured `--engine gpui` is rejected upfront with configured engine list.
+        let gpui_err = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            engine: Some(Engine::Gpui),
+            target: None,
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect_err("unconfigured engine must be rejected in multi-engine bundle");
+        assert!(matches!(
+            gpui_err.downcast_ref::<crate::config::ConfigError>(),
+            Some(crate::config::ConfigError::UnconfiguredEngine {
+                requested: Engine::Gpui,
+                configured,
+            }) if configured == &[Engine::Iced, Engine::Web]
+        ));
+
+        // 4. Negative control: an engine-agnostic desktop-only package still blocks `--engine web`.
+        let shared_desktop_dir = project.join("node_modules/@draki/plugin-shared-fs");
+        fs::create_dir_all(&shared_desktop_dir).unwrap();
+        fs::write(
+            shared_desktop_dir.join("package.json"),
+            r#"{
+                "name": "@draki/plugin-shared-fs",
+                "draki": { "targets": ["macos", "linux", "windows"] }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            project.join("package.json"),
+            r#"{
+                "name": "multi-app",
+                "dependencies": {
+                    "@draki/plugin-iced-tray": "0.1.0",
+                    "@draki/web-core": "0.1.0",
+                    "@draki/plugin-shared-fs": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        let shared_err = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            engine: Some(Engine::Web),
+            target: None,
+            bundles: None,
+            runner: CliBuildRunner::Auto,
+            out_dir: None,
+            binary: None,
+            skip_codegen: false,
+            debug: false,
+            no_sign: true,
+            updater: false,
+            dry_run: true,
+        })
+        .expect_err("engine-agnostic desktop-only package must still block web bundle");
+        assert!(matches!(
+            shared_err.downcast_ref::<crate::manifest::ManifestError>(),
+            Some(crate::manifest::ManifestError::IncompatibleTarget {
+                package,
+                target: TargetPlatform::Wasm,
+                ..
+            }) if package == "@draki/plugin-shared-fs"
+        ));
     }
 }

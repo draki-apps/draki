@@ -28,7 +28,7 @@ import {
 import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { Float, Pin, VerticalSlider, emitNode, formatRustCode } from "../src/index.ts";
 import { emitUnitMessageExpr } from "../src/emit/actions.ts";
-import { emitIrBoolExpr } from "../src/emit/expr.ts";
+import { emitIrBoolExpr, emitIrExpr } from "../src/emit/expr.ts";
 import { createViewHoistPool } from "../src/emit/hoist.ts";
 import { emitAsStrExpr, emitBoolExpr, emitFloatValueExpr } from "../src/emit/messages.ts";
 import { createIcedEmitHelpers } from "../src/emit/plugin_helpers.ts";
@@ -1189,6 +1189,108 @@ describe("@draki/iced-core Iced-specific primitives", () => {
         payloadExpr: "ev",
       }),
       "move |ev| RouteEvent::Local(page_home::Message::SetRowNote(index, ev))",
+    );
+  });
+
+  test("emitIrExpr and emitIrBoolExpr handle literal_struct and literal_struct_list with schema qualification", () => {
+    const collector = new AutoMessageCollector([
+      {
+        id: "user",
+        kind: "struct",
+        struct_name: "UiUser",
+        fields: [
+          { name: "name", rust_name: "name", kind: "string" },
+          {
+            name: "meta",
+            rust_name: "meta",
+            kind: "struct",
+            struct_name: "UiUserMeta",
+            struct_fields: [
+              { name: "score", rust_name: "score", kind: "float" },
+              { name: "active", rust_name: "active", kind: "bool" },
+            ],
+          },
+          {
+            name: "badges",
+            rust_name: "badges",
+            kind: "struct_list",
+            struct_name: "UiUserBadgesItem",
+            struct_fields: [{ name: "title", rust_name: "title", kind: "string" }],
+          },
+        ],
+        initial: {
+          name: "Ada",
+          meta: { score: 1.5, active: true },
+          badges: [],
+        },
+      },
+    ]);
+    const ctx = {
+      uiModPath: "page_home_ui",
+      autoMessages: collector,
+      mode: { kind: "routed_page" as const, pages: [], msgPath: "page_home_ui::UiMessage" },
+    };
+
+    assert.equal(
+      emitIrExpr(
+        {
+          kind: "literal_struct",
+          struct_name: "UiUserMeta",
+          fields: {
+            score: { kind: "literal_number", value: 2 },
+            active: { kind: "literal_bool", value: true },
+          },
+        },
+        ctx,
+      ),
+      "page_home_ui::UiUserMeta { score: 2.0_f32, active: true }",
+    );
+    assert.equal(
+      emitIrExpr(
+        {
+          kind: "literal_struct_list",
+          struct_name: "UiUserBadgesItem",
+          items: [{ title: { kind: "literal_string", value: "Core" } }],
+        },
+        ctx,
+      ),
+      'vec![page_home_ui::UiUserBadgesItem { title: "Core".to_string() }]',
+    );
+    assert.equal(
+      emitIrExpr(
+        {
+          kind: "literal_struct_list",
+          struct_name: "UiUserBadgesItem",
+          items: [],
+        },
+        ctx,
+      ),
+      "Vec::<page_home_ui::UiUserBadgesItem>::new()",
+    );
+    assert.equal(
+      emitIrBoolExpr(
+        { kind: "literal_struct", struct_name: "UiUserMeta", fields: {} },
+        ctx,
+      ),
+      "true",
+    );
+    assert.equal(
+      emitIrBoolExpr(
+        { kind: "literal_struct_list", struct_name: "UiUserBadgesItem", items: [] },
+        ctx,
+      ),
+      "false",
+    );
+    assert.equal(
+      emitIrBoolExpr(
+        {
+          kind: "literal_struct_list",
+          struct_name: "UiUserBadgesItem",
+          items: [{ title: { kind: "literal_string", value: "Core" } }],
+        },
+        ctx,
+      ),
+      "true",
     );
   });
 });

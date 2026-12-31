@@ -10,8 +10,8 @@ import {
   focus,
   type BoolInput,
   type DrakiChild,
+  type DrakiElement,
   type DrakiStyleObject,
-  type RawHNode,
   type StrInput,
 } from "@draki/core";
 import { a11y, type AnnouncementPoliteness } from "./effects.ts";
@@ -52,7 +52,7 @@ export function Landmark({
   className,
   style,
   children,
-}: LandmarkProps): RawHNode {
+}: LandmarkProps): DrakiElement {
   if (!VALID_LANDMARK_ROLES.has(as)) {
     throw new StaticEvalError(
       `<Landmark as="${String(as)}"> must be one of: main, navigation, banner, complementary, contentinfo, region.`,
@@ -92,7 +92,7 @@ export function FocusTrap({
   className,
   style,
   children,
-}: FocusTrapProps): RawHNode {
+}: FocusTrapProps): DrakiElement {
   if (typeof id !== "string" || id.trim().length === 0) {
     throw new StaticEvalError(`<FocusTrap id="..."> requires a non-empty static id string.`, {
       tag: "FocusTrap",
@@ -144,7 +144,7 @@ export function LiveRegion({
   className,
   style,
   children,
-}: LiveRegionProps): RawHNode {
+}: LiveRegionProps): DrakiElement {
   if (politeness !== "polite" && politeness !== "assertive") {
     throw new StaticEvalError(
       `<LiveRegion politeness="${String(politeness)}"> must be "polite" or "assertive".`,
@@ -181,7 +181,7 @@ export function VisuallyHidden({
   className,
   style,
   children,
-}: VisuallyHiddenProps): RawHNode {
+}: VisuallyHiddenProps): DrakiElement {
   const mergedStyle: DrakiStyleObject = {
     width: 1,
     height: 1,
@@ -214,7 +214,7 @@ export function SkipLink({
   class: classAttr,
   className,
   style,
-}: SkipLinkProps): RawHNode {
+}: SkipLinkProps): DrakiElement {
   if (typeof targetId !== "string" || targetId.trim().length === 0) {
     throw new StaticEvalError(`<SkipLink targetId="..."> requires a non-empty static targetId.`, {
       tag: "SkipLink",

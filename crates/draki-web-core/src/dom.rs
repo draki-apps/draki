@@ -15,7 +15,7 @@ use web_sys::{
 };
 
 use crate::error::WebError;
-use crate::node::{WebKeyEvent, WebPointerEvent};
+use crate::node::{WebKeyEvent, WebPointerEvent, compute_pane_resize_ratios, resize_dims_changed};
 use crate::runtime::{PendingDomEffect, WebApplication, WebController};
 use crate::vdom::{
     DomPatch, HydrateMatch, SsrDomSummary, VElement, VHandlerFlags, VNamespace, VNode,
@@ -93,6 +93,7 @@ struct LiveDomNode {
     ns: VNamespace,
     handler_flags: VHandlerFlags,
     guards: Vec<EventListenerGuard>,
+    widget_guards: Vec<EventListenerGuard>,
     resize_observer: Option<ResizeObserverGuard>,
     children: Vec<LiveDomNode>,
 }
@@ -104,6 +105,7 @@ impl LiveDomNode {
             ns: VNamespace::Html,
             handler_flags: VHandlerFlags::default(),
             guards: Vec::new(),
+            widget_guards: Vec::new(),
             resize_observer: None,
             children: Vec::new(),
         }
@@ -460,6 +462,7 @@ fn hydrate_existing_node<A: WebApplication + 'static>(
                 ns: VNamespace::Html,
                 handler_flags: VHandlerFlags::default(),
                 guards: Vec::new(),
+                widget_guards: Vec::new(),
                 resize_observer: None,
                 children: Vec::new(),
             })
@@ -489,6 +492,7 @@ fn hydrate_existing_node<A: WebApplication + 'static>(
                 ns: VNamespace::Html,
                 handler_flags: *handlers,
                 guards,
+                widget_guards: Vec::new(),
                 resize_observer,
                 children: Vec::new(),
             })
@@ -504,6 +508,7 @@ fn hydrate_existing_node<A: WebApplication + 'static>(
                 ns: vel.ns,
                 handler_flags: vel.handlers,
                 guards: Vec::new(),
+                widget_guards: Vec::new(),
                 resize_observer: None,
                 children: Vec::new(),
             };
@@ -524,6 +529,7 @@ fn hydrate_existing_node<A: WebApplication + 'static>(
             }
 
             live.guards = attach_element_guards(&el, vel.handlers, weak_mount);
+            live.widget_guards = attach_builtin_widget_guards(&el);
             live.resize_observer = if vel.handlers.resize {
                 attach_resize_observer(&el, weak_mount)
             } else {
@@ -579,6 +585,7 @@ fn create_dom_node<A: WebApplication + 'static>(
                 ns: VNamespace::Html,
                 handler_flags: VHandlerFlags::default(),
                 guards: Vec::new(),
+                widget_guards: Vec::new(),
                 resize_observer: None,
                 children: Vec::new(),
             })
@@ -608,6 +615,7 @@ fn create_dom_node<A: WebApplication + 'static>(
                 ns: VNamespace::Html,
                 handler_flags: *handlers,
                 guards,
+                widget_guards: Vec::new(),
                 resize_observer,
                 children: Vec::new(),
             })
@@ -664,6 +672,7 @@ fn create_dom_element<A: WebApplication + 'static>(
     }
 
     let guards = attach_element_guards(&el, vel.handlers, weak_mount);
+    let widget_guards = attach_builtin_widget_guards(&el);
     let resize_observer = if vel.handlers.resize {
         attach_resize_observer(&el, weak_mount)
     } else {
@@ -674,6 +683,7 @@ fn create_dom_element<A: WebApplication + 'static>(
         ns: vel.ns,
         handler_flags: vel.handlers,
         guards,
+        widget_guards,
         resize_observer,
         children,
     })
@@ -755,17 +765,25 @@ fn apply_dom_patches<A: WebApplication + 'static>(
                 parent.children.insert(target_idx, moved);
             }
             DomPatch::SetAttr { path, name, value } => {
-                if let Some(target) = live_root.get(path)
+                if let Some(target) = live_root.get_mut(path)
                     && let Ok(el) = target.node.clone().dyn_into::<Element>()
                 {
                     set_dom_attr(&el, target.ns, name, value);
+                    if matches!(name.as_str(), "data-draki-splitter" | "data-draki-editor-input") {
+                        target.widget_guards.clear();
+                        target.widget_guards = attach_builtin_widget_guards(&el);
+                    }
                 }
             }
             DomPatch::RemoveAttr { path, name } => {
-                if let Some(target) = live_root.get(path)
+                if let Some(target) = live_root.get_mut(path)
                     && let Ok(el) = target.node.clone().dyn_into::<Element>()
                 {
                     let _ = el.remove_attribute(name);
+                    if matches!(name.as_str(), "data-draki-splitter" | "data-draki-editor-input") {
+                        target.widget_guards.clear();
+                        target.widget_guards = attach_builtin_widget_guards(&el);
+                    }
                 }
             }
             DomPatch::SetInputValue { path, value } => {
@@ -773,6 +791,9 @@ fn apply_dom_patches<A: WebApplication + 'static>(
                     && let Ok(el) = target.node.clone().dyn_into::<Element>()
                 {
                     sync_input_value(&el, value);
+                    if el.get_attribute("data-draki-editor-input").as_deref() == Some("true") {
+                        sync_text_editor_syntax_scroll(&el);
+                    }
                 }
             }
             DomPatch::SetInputChecked { path, checked } => {
@@ -971,10 +992,22 @@ fn attach_element_guards<A: WebApplication + 'static>(
         weak_mount,
     };
 
-    if flags.click {
-        binder.on("click", |ev, ctrl, id| {
-            ev.prevent_default();
-            ctrl.click(id)
+    if flags.click || flags.link_click {
+        let has_click = flags.click;
+        let has_link_click = flags.link_click;
+        binder.on("click", move |ev, ctrl, id| {
+            let mut dispatched = false;
+            if has_link_click
+                && let Some(href) = find_clicked_anchor_href(ev)
+            {
+                ev.prevent_default();
+                dispatched |= ctrl.click_markdown_link(id, href);
+            }
+            if has_click {
+                ev.prevent_default();
+                dispatched |= ctrl.click(id);
+            }
+            dispatched
         });
     }
     if flags.input || flags.slide {
@@ -1081,6 +1114,187 @@ fn attach_element_guards<A: WebApplication + 'static>(
     guards
 }
 
+fn find_clicked_anchor_href(ev: &Event) -> Option<String> {
+    let container: Option<Node> = ev.current_target().and_then(|t| t.dyn_into::<Node>().ok());
+    let mut current: Option<Node> = ev.target().and_then(|t| t.dyn_into::<Node>().ok());
+    while let Some(node) = current {
+        if let Ok(el) = node.clone().dyn_into::<Element>()
+            && el.tag_name().eq_ignore_ascii_case("a")
+            && let Some(href) = el.get_attribute("href")
+        {
+            return Some(href);
+        }
+        if let Some(ref root) = container
+            && node.is_same_node(Some(root))
+        {
+            break;
+        }
+        current = node.parent_node();
+    }
+    None
+}
+
+struct ActiveSplitterDrag {
+    _move_guard: EventListenerGuard,
+    _up_guard: EventListenerGuard,
+    _cancel_guard: EventListenerGuard,
+}
+
+fn attach_builtin_widget_guards(el: &Element) -> Vec<EventListenerGuard> {
+    let mut guards = Vec::new();
+    if el.get_attribute("data-draki-splitter").as_deref() == Some("true")
+        && let Some(guard) = attach_pane_splitter_guard(el)
+    {
+        guards.push(guard);
+    }
+    if el.get_attribute("data-draki-editor-input").as_deref() == Some("true")
+        && let Some(guard) = attach_text_editor_scroll_guard(el)
+    {
+        guards.push(guard);
+    }
+    guards
+}
+
+fn attach_pane_splitter_guard(splitter: &Element) -> Option<EventListenerGuard> {
+    let active_drag: Rc<RefCell<Option<ActiveSplitterDrag>>> = Rc::new(RefCell::new(None));
+    let splitter_el = splitter.clone();
+    let target: EventTarget = splitter.clone().into();
+    let drag_slot = Rc::clone(&active_drag);
+
+    EventListenerGuard::attach(target, "pointerdown", move |ev| {
+        let Ok(pev) = ev.clone().dyn_into::<PointerEvent>() else {
+            return;
+        };
+        if pev.button() > 0 {
+            return;
+        }
+        let Some(prev_pane) = splitter_el.previous_element_sibling() else {
+            return;
+        };
+        let Some(next_pane) = splitter_el.next_element_sibling() else {
+            return;
+        };
+        if prev_pane.get_attribute("data-draki-pane").as_deref() != Some("true")
+            || next_pane.get_attribute("data-draki-pane").as_deref() != Some("true")
+        {
+            return;
+        }
+        let Some(parent) = splitter_el.parent_element() else {
+            return;
+        };
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+
+        ev.prevent_default();
+        let pointer_id = pev.pointer_id();
+        let _ = splitter_el.set_pointer_capture(pointer_id);
+
+        let horizontal = parent.get_attribute("data-axis").as_deref() == Some("horizontal")
+            || splitter_el.get_attribute("aria-orientation").as_deref() == Some("horizontal");
+        let parent_rect = parent.get_bounding_client_rect();
+        let prev_rect = prev_pane.get_bounding_client_rect();
+        let next_rect = next_pane.get_bounding_client_rect();
+
+        let (parent_px, prev_px, next_px, start_pos) = if horizontal {
+            (
+                parent_rect.height(),
+                prev_rect.height(),
+                next_rect.height(),
+                pev.client_y() as f64,
+            )
+        } else {
+            (
+                parent_rect.width(),
+                prev_rect.width(),
+                next_rect.width(),
+                pev.client_x() as f64,
+            )
+        };
+        if parent_px <= 0.0 || prev_px + next_px <= 0.0 {
+            return;
+        }
+
+        let win_target: EventTarget = window.into();
+        let move_prev = prev_pane.clone();
+        let move_next = next_pane.clone();
+        let Ok(move_guard) = EventListenerGuard::attach(win_target.clone(), "pointermove", move |mev| {
+            let Ok(mpev) = mev.dyn_into::<PointerEvent>() else {
+                return;
+            };
+            let cur_pos = if horizontal {
+                mpev.client_y() as f64
+            } else {
+                mpev.client_x() as f64
+            };
+            let delta = cur_pos - start_pos;
+            if let Some((prev_ratio, next_ratio, prev_pct, next_pct)) =
+                compute_pane_resize_ratios(prev_px, next_px, delta, parent_px)
+            {
+                if let Ok(prev_html) = move_prev.clone().dyn_into::<HtmlElement>() {
+                    let _ = prev_html
+                        .style()
+                        .set_property("flex", &format!("0 0 {prev_pct:.4}%"));
+                }
+                if let Ok(next_html) = move_next.clone().dyn_into::<HtmlElement>() {
+                    let _ = next_html
+                        .style()
+                        .set_property("flex", &format!("0 0 {next_pct:.4}%"));
+                }
+                let _ = move_prev.set_attribute("data-pane-ratio", &format!("{prev_ratio:.4}"));
+                let _ = move_next.set_attribute("data-pane-ratio", &format!("{next_ratio:.4}"));
+            }
+        }) else {
+            return;
+        };
+
+        let end_slot_up = Rc::clone(&drag_slot);
+        let end_splitter_up = splitter_el.clone();
+        let Ok(up_guard) = EventListenerGuard::attach(win_target.clone(), "pointerup", move |_| {
+            let _ = end_splitter_up.release_pointer_capture(pointer_id);
+            let _ = end_slot_up.borrow_mut().take();
+        }) else {
+            return;
+        };
+
+        let end_slot_cancel = Rc::clone(&drag_slot);
+        let end_splitter_cancel = splitter_el.clone();
+        let Ok(cancel_guard) = EventListenerGuard::attach(win_target, "pointercancel", move |_| {
+            let _ = end_splitter_cancel.release_pointer_capture(pointer_id);
+            let _ = end_slot_cancel.borrow_mut().take();
+        }) else {
+            return;
+        };
+
+        *drag_slot.borrow_mut() = Some(ActiveSplitterDrag {
+            _move_guard: move_guard,
+            _up_guard: up_guard,
+            _cancel_guard: cancel_guard,
+        });
+    })
+    .ok()
+}
+
+fn attach_text_editor_scroll_guard(textarea: &Element) -> Option<EventListenerGuard> {
+    let textarea_el = textarea.clone();
+    let target: EventTarget = textarea.clone().into();
+    EventListenerGuard::attach(target, "scroll", move |_| {
+        sync_text_editor_syntax_scroll(&textarea_el);
+    })
+    .ok()
+}
+
+fn sync_text_editor_syntax_scroll(textarea: &Element) {
+    let Some(parent) = textarea.parent_element() else {
+        return;
+    };
+    let Ok(Some(syntax_layer)) = parent.query_selector("[data-draki-syntax-layer=\"true\"]") else {
+        return;
+    };
+    syntax_layer.set_scroll_top(textarea.scroll_top());
+    syntax_layer.set_scroll_left(textarea.scroll_left());
+}
+
 fn attach_resize_observer<A: WebApplication + 'static>(
     el: &Element,
     weak_mount: &Weak<RefCell<BrowserMount<A>>>,
@@ -1092,7 +1306,7 @@ fn attach_resize_observer<A: WebApplication + 'static>(
         .ok()?;
 
     let alive = Rc::new(Cell::new(true));
-    let last_dims: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
+    let last_dims: Rc<Cell<Option<(f32, f32)>>> = Rc::new(Cell::new(None));
 
     let cb_alive = Rc::clone(&alive);
     let cb_dims = Rc::clone(&last_dims);
@@ -1125,10 +1339,16 @@ fn attach_resize_observer<A: WebApplication + 'static>(
         if !init_alive.get() {
             return;
         }
-        let cw = init_el.client_width();
-        let ch = init_el.client_height();
-        if cw > 0 && ch > 0 {
-            dispatch_resize_if_changed(&init_el, &init_dims, &init_weak, cw as f32, ch as f32);
+        let use_border_box =
+            init_el.get_attribute("data-resize-box").as_deref() == Some("border-box");
+        let (w, h) = if use_border_box {
+            let rect = init_el.get_bounding_client_rect();
+            (rect.width() as f32, rect.height() as f32)
+        } else {
+            (init_el.client_width() as f32, init_el.client_height() as f32)
+        };
+        if w > 0.0 || h > 0.0 {
+            dispatch_resize_if_changed(&init_el, &init_dims, &init_weak, w, h);
         }
     });
 
@@ -1140,6 +1360,13 @@ fn attach_resize_observer<A: WebApplication + 'static>(
 }
 
 fn extract_resize_dimensions(entries: &js_sys::Array, el: &Element) -> Option<(f32, f32)> {
+    if el.get_attribute("data-resize-box").as_deref() == Some("border-box") {
+        let rect = el.get_bounding_client_rect();
+        let (wf, hf) = (rect.width() as f32, rect.height() as f32);
+        if wf.is_finite() && hf.is_finite() && (wf > 0.0 || hf > 0.0) {
+            return Some((wf, hf));
+        }
+    }
     let len = entries.length();
     if len > 0 {
         let last = entries.get(len - 1);
@@ -1167,16 +1394,12 @@ fn extract_resize_dimensions(entries: &js_sys::Array, el: &Element) -> Option<(f
 
 fn dispatch_resize_if_changed<A: WebApplication + 'static>(
     el: &Element,
-    last_dims: &Cell<Option<(i32, i32)>>,
+    last_dims: &Cell<Option<(f32, f32)>>,
     weak_mount: &Weak<RefCell<BrowserMount<A>>>,
     width: f32,
     height: f32,
 ) {
-    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
-        return;
-    }
-    let key = (width.round() as i32, height.round() as i32);
-    if last_dims.get() == Some(key) {
+    if !resize_dims_changed(last_dims.get(), width, height) {
         return;
     }
     let Some(id) = el.get_attribute("data-draki-id") else {
@@ -1189,7 +1412,7 @@ fn dispatch_resize_if_changed<A: WebApplication + 'static>(
         let Ok(mut inner) = m.try_borrow_mut() else {
             return;
         };
-        last_dims.set(Some(key));
+        last_dims.set(Some((width, height)));
         inner.controller.resize(&id, width, height)
     };
     if dispatched {

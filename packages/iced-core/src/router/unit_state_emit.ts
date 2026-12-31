@@ -98,6 +98,11 @@ export function emitRoutedUnitViewAndState(
   const hoistPool = createViewHoistPool(ir.root);
   const viewCtx = {
     ...(combinedFields ? combinedFields.ctxFields : {}),
+    ...(combinedFields
+      ? { uiModPath: combinedFields.uiModName }
+      : isAutoState
+        ? { uiModPath: moduleName }
+        : {}),
     mode:
       modeKind === "routed_layout"
         ? {

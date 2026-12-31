@@ -1,7 +1,7 @@
 import type { IrNode } from "@draki/core";
 import { StaticEvalError } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
-import { emitDynamicFixedLength, emitDynamicPixels } from "./dynamic_style.ts";
+import { emitDynamicFixedLength, emitDynamicPixels, wrapWithPreludeLets } from "./dynamic_style.ts";
 import { emitStateReadExpr } from "./expr.ts";
 import {
   emitAsStrExpr,
@@ -80,8 +80,9 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
   const fontExpr = emitFontStruct(node.props, "Input");
   if (fontExpr) expr += `.font(${fontExpr})`;
 
-  expr += emitInputStyle(node);
-  return expr;
+  const inputStyle = emitInputStyle(node, ctx);
+  expr += inputStyle.suffix;
+  return wrapWithPreludeLets(expr, inputStyle.lets);
 }
 
 export function emitToggleControl(
@@ -119,8 +120,10 @@ export function emitToggleControl(
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
-  expr += kind === "Checkbox" ? emitCheckboxStyle(node) : emitSwitchStyle(node);
-  return expr;
+  const toggleStyle =
+    kind === "Checkbox" ? emitCheckboxStyle(node, ctx) : emitSwitchStyle(node, ctx);
+  expr += toggleStyle.suffix;
+  return wrapWithPreludeLets(expr, toggleStyle.lets);
 }
 
 export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
@@ -154,11 +157,13 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
   if (dyn?.height) expr += `.height(${emitDynamicPixels(dyn.height, ctx)})`;
   else if (height && height.mode === "fixed") expr += `.height(${formatFloat(height.value)})`;
 
-  expr += emitSliderStyle(node);
+  const sliderStyle = emitSliderStyle(node, ctx);
+  expr += sliderStyle.suffix;
+  const lets = [...sliderStyle.lets];
   if (isDynamicDisabled && disabled) {
-    return `{ let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")}; ${expr} }`;
+    lets.unshift(`let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")};`);
   }
-  return expr;
+  return wrapWithPreludeLets(expr, lets);
 }
 
 export function emitProgress(node: IrNode, ctx: EmitViewContext): string {
@@ -176,8 +181,9 @@ export function emitProgress(node: IrNode, ctx: EmitViewContext): string {
   if (dyn?.height) expr += `.girth(${emitDynamicPixels(dyn.height, ctx)})`;
   else if (girth !== undefined) expr += `.girth(${formatFloat(girth)})`;
 
-  expr += emitProgressStyle(node);
-  return expr;
+  const progressStyle = emitProgressStyle(node, ctx);
+  expr += progressStyle.suffix;
+  return wrapWithPreludeLets(expr, progressStyle.lets);
 }
 
 export function emitSelect(node: IrNode, ctx: EmitViewContext): string {

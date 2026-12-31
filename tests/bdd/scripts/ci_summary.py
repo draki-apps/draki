@@ -31,7 +31,11 @@ def build_summary(results_path: Path, platform_label: str) -> str:
         "| Engine | Passed | Failed | Videos | Total Frames | Total Duration |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for eng in sorted(by_engine):
+    preferred_order = ("iced", "gpui", "web")
+    ordered_engines = [eng for eng in preferred_order if eng in by_engine] + sorted(
+        eng for eng in by_engine if eng not in preferred_order
+    )
+    for eng in ordered_engines:
         rows = by_engine[eng]
         passed = sum(1 for r in rows if r.get("passed"))
         failed = len(rows) - passed

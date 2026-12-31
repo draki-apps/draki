@@ -116,6 +116,13 @@ export interface DrakiStyleObject {
   transitionProperty?: string;
   transitionDuration?: number | string;
   transitionTimingFunction?: string;
+  scale?: NumInput;
+  scaleX?: NumInput;
+  scaleY?: NumInput;
+  rotate?: NumInput;
+  translateX?: NumInput;
+  translateY?: NumInput;
+  transform?: StrInput;
   [customProp: `--${string}`]: string | number | undefined;
 }
 

@@ -1,5 +1,6 @@
 import type { EngineEmitHelpers, IrNode, IrValue } from "@draki/core";
 import {
+  emitOnMeasureItemCallback,
   emitOnScrollCallback,
   emitOnViewportResizeCallback,
   emitVirtualItemsSlice,
@@ -81,6 +82,32 @@ function wrapIcedBoxStyle(
   return expr;
 }
 
+function emitIcedOnMeasureItemCallback(
+  node: IrNode,
+  helpers: EngineEmitHelpers,
+): string | undefined {
+  const val = node.props.on_measure_item;
+  if (!val) return undefined;
+  let payloadExpr = "__measurement";
+  if (val.kind === "local_setter") {
+    const decl = helpers.getLocalSetterDecl(val.field);
+    if (decl?.kind === "int") {
+      payloadExpr = "f32::round(__measurement.size) as i32";
+    } else if (decl?.kind === "float") {
+      payloadExpr = "__measurement.size";
+    } else if (decl?.kind === "string") {
+      payloadExpr = 'format!("{}:{}", __measurement.index, __measurement.size)';
+    } else if (decl?.kind === "bool") {
+      payloadExpr = "true";
+    }
+  }
+  return emitOnMeasureItemCallback(node, helpers, {
+    eventParam: "__measurement",
+    eventType: "draki_plugin_virtual::VirtualItemMeasurement",
+    payloadExpr,
+  });
+}
+
 function emitIcedVirtualCall(
   kind: "list" | "grid" | "table",
   idArg: string,
@@ -106,6 +133,65 @@ function emitIcedVirtualCall(
   const batchCtor = helpers.isRoutedPage ? "RouteEvent::Batch" : "AppMessage::Batch";
   const noopExpr = helpers.isRoutedPage ? "RouteEvent::Noop" : "AppMessage::Noop";
   const hasViewportResize = node.props.on_viewport_resize !== undefined;
+  const autoMeasureDisabled = spec.measureItems === false;
+  const hasOnMeasureItem = !autoMeasureDisabled && node.props.on_measure_item !== undefined;
+  const useAutoMeasureCache = !hasOnMeasureItem && spec.measureItems === true;
+
+  if (hasOnMeasureItem || useAutoMeasureCache) {
+    const shouldThrottle = hasViewportResize
+      ? spec.throttleScroll !== false
+      : spec.throttleScroll === true;
+    const stmts: string[] = [];
+    if (useAutoMeasureCache) {
+      stmts.push(
+        "std::thread_local! { static __DRAKI_VMEASURE_CACHE: std::rc::Rc<std::cell::RefCell<draki_plugin_virtual::VirtualItemSizeCache>> = std::rc::Rc::new(std::cell::RefCell::new(draki_plugin_virtual::VirtualItemSizeCache::new())); }",
+        "let __draki_vcache = __DRAKI_VMEASURE_CACHE.with(std::rc::Rc::clone);",
+      );
+    }
+
+    let itemsArg = itemsSlice;
+    let cfgArg = cfgExpr;
+    if (useAutoMeasureCache || shouldThrottle) {
+      stmts.push(`let __draki_vitems = ${itemsSlice};`, `let mut __draki_vcfg = ${cfgExpr};`);
+      if (useAutoMeasureCache) {
+        stmts.push(
+          "if let Ok(mut __draki_c) = __draki_vcache.try_borrow_mut() { __draki_c.retain_in_bounds(__draki_vitems.len()); __draki_vcfg = __draki_c.apply_to_config(__draki_vcfg); }",
+        );
+      }
+      if (shouldThrottle) {
+        stmts.push(
+          "__draki_vcfg.count = __draki_vitems.len();",
+          "let __draki_vcfg_check = __draki_vcfg.clone();",
+          "let __draki_prev_off = __draki_vcfg.scroll_offset;",
+          "let __draki_prev_vp = __draki_vcfg.viewport_size;",
+        );
+      }
+      itemsArg = "__draki_vitems";
+      cfgArg = "__draki_vcfg";
+    }
+
+    stmts.push(`let __draki_on_scroll = ${onScroll};`);
+    let onScrollArg: string;
+    if (hasViewportResize) {
+      const onViewportResize = emitOnViewportResizeCallback(node, helpers);
+      stmts.push(`let __draki_on_vp = ${onViewportResize};`);
+      if (shouldThrottle) {
+        onScrollArg = `move |__m: draki_plugin_virtual::VirtualScrollMetrics| { if draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check, __draki_prev_off, __draki_prev_vp, __m.offset, __m.viewport) { ${batchCtor}(vec![__draki_on_scroll(__m.offset), __draki_on_vp(__m.viewport)]) } else { ${noopExpr} } }`;
+      } else {
+        onScrollArg = `move |__m: draki_plugin_virtual::VirtualScrollMetrics| ${batchCtor}(vec![__draki_on_scroll(__m.offset), __draki_on_vp(__m.viewport)])`;
+      }
+    } else if (shouldThrottle) {
+      onScrollArg = `move |__m: draki_plugin_virtual::VirtualScrollMetrics| { if draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check, __draki_prev_off, __draki_prev_vp, __m.offset, __draki_prev_vp) { __draki_on_scroll(__m.offset) } else { ${noopExpr} } }`;
+    } else {
+      onScrollArg = "move |__m: draki_plugin_virtual::VirtualScrollMetrics| __draki_on_scroll(__m.offset)";
+    }
+
+    const onMeasureArg = hasOnMeasureItem
+      ? emitIcedOnMeasureItemCallback(node, helpers)!
+      : `move |__m: draki_plugin_virtual::VirtualItemMeasurement| { if let Ok(mut __draki_c) = __draki_vcache.try_borrow_mut() { __draki_c.record(__m.index, __m.size); } ${noopExpr} }`;
+
+    return `{ ${stmts.join(" ")} ${NS}::virtual_${kind}_auto_measured(${idArg}, ${headerPrefix}${itemsArg}, ${cfgArg}, ${onScrollArg}, ${onMeasureArg}, ${renderClosure}) }`;
+  }
 
   if (hasViewportResize) {
     const onViewportResize = emitOnViewportResizeCallback(node, helpers);

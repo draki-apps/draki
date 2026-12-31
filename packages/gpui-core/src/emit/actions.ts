@@ -3,6 +3,7 @@ import {
   toPascalCase,
   type IrExpr,
   type IrValue,
+  type LocalStructField,
   type PrimitiveTag,
 } from "@draki/core";
 import {
@@ -16,6 +17,8 @@ import {
   emitIrBoolExpr,
   emitIrExpr,
   emitKeyStringExpr,
+  emitLiteralStructIrExpr,
+  emitLiteralStructListIrExpr,
   emitStatePathExpr,
   resolveUiStateField,
 } from "./expr.ts";
@@ -24,6 +27,7 @@ import {
   escapeRustString,
   formatFloat,
   loopItemExpr,
+  resolveUiStructModPrefix,
 } from "./primitives.ts";
 
 /** Returns `true` when `val` is a unit action (does not expect an event payload argument). */
@@ -133,6 +137,73 @@ function isBorrowedScalarExpr(expr: IrExpr, ctx: EmitViewContext): boolean {
   );
 }
 
+function emitStructConvertExpr(
+  srcVar: string,
+  targetStructName: string,
+  targetFields: readonly LocalStructField[],
+  modPrefix: string | undefined,
+  srcFields?: readonly LocalStructField[],
+  depth = 0,
+): string {
+  const structIdent = assertIdent(targetStructName, "struct name");
+  const typePath = modPrefix
+    ? `${assertIdent(modPrefix, "state module")}::${structIdent}`
+    : structIdent;
+  const assigns = targetFields.map((f) => {
+    const fIdent = assertIdent(f.rust_name, "struct field");
+    const srcField = srcFields?.find((sf) => sf.rust_name === f.rust_name || sf.name === f.name);
+    const access = `${srcVar}.${fIdent}`;
+    let valExpr: string;
+    switch (f.kind) {
+      case "bool":
+        valExpr = access;
+        break;
+      case "int":
+        valExpr = srcField?.kind === "int" ? access : `(${access}) as i32`;
+        break;
+      case "float":
+        valExpr = srcField?.kind === "float" ? access : `(${access}) as f32`;
+        break;
+      case "string":
+      case "string_list":
+        valExpr = `${access}.clone()`;
+        break;
+      case "struct":
+        if (!f.struct_name || !f.struct_fields || srcField?.struct_name === f.struct_name) {
+          valExpr = `${access}.clone()`;
+        } else {
+          valExpr = emitStructConvertExpr(
+            access,
+            f.struct_name,
+            f.struct_fields,
+            modPrefix,
+            srcField?.struct_fields,
+            depth + 1,
+          );
+        }
+        break;
+      case "struct_list":
+        if (!f.struct_name || !f.struct_fields || srcField?.struct_name === f.struct_name) {
+          valExpr = `${access}.clone()`;
+        } else {
+          const itemVar = depth === 0 ? "__draki_it" : `__draki_it_${depth}`;
+          const itemConv = emitStructConvertExpr(
+            itemVar,
+            f.struct_name,
+            f.struct_fields,
+            modPrefix,
+            srcField?.struct_fields,
+            depth + 1,
+          );
+          valExpr = `${access}.iter().map(|${itemVar}| ${itemConv}).collect::<Vec<_>>()`;
+        }
+        break;
+    }
+    return `${fIdent}: ${valExpr}`;
+  });
+  return `${typePath} { ${assigns.join(", ")} }`;
+}
+
 function emitDynamicActionArg(arg: ActionPayloadArg, ctx: EmitViewContext): string {
   switch (arg.kind) {
     case "bool":
@@ -210,6 +281,122 @@ function emitDynamicActionArg(arg: ActionPayloadArg, ctx: EmitViewContext): stri
         return code;
       }
       return `(${code}).iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
+    }
+    case "struct": {
+      if (arg.expr.kind === "literal_struct") {
+        return emitLiteralStructIrExpr(
+          arg.structName,
+          arg.expr.fields,
+          ctx,
+          arg.structFields,
+        );
+      }
+      const modPrefix = resolveUiStructModPrefix(ctx);
+      if (arg.expr.kind === "state") {
+        const code = emitStatePathExpr(
+          arg.expr.path,
+          ctx,
+          arg.expr.source,
+          arg.expr.index_var,
+          arg.expr.key_expr,
+        );
+        const info = resolveUiStateField(
+          arg.expr.path,
+          ctx,
+          arg.expr.source,
+          arg.expr.index_var,
+          arg.expr.key_expr,
+        );
+        if (info?.structName === arg.structName) {
+          return info.isScoped ? code : `${code}.clone()`;
+        }
+        const bindExpr = info?.isScoped ? code : `&${code}`;
+        const conv = emitStructConvertExpr(
+          "__draki_src",
+          arg.structName,
+          arg.structFields,
+          modPrefix,
+          info?.structFields,
+        );
+        return `{ let __draki_src = ${bindExpr}; ${conv} }`;
+      }
+      if (arg.expr.kind === "loop_item") {
+        const code = loopItemExpr(arg.expr.var_name, arg.expr.path);
+        const conv = emitStructConvertExpr(
+          "__draki_src",
+          arg.structName,
+          arg.structFields,
+          modPrefix,
+        );
+        return `{ let __draki_src = &${code}; ${conv} }`;
+      }
+      const code = emitIrExpr(arg.expr, ctx);
+      const conv = emitStructConvertExpr(
+        "__draki_src",
+        arg.structName,
+        arg.structFields,
+        modPrefix,
+      );
+      return `{ let __draki_src = ${code}; ${conv} }`;
+    }
+    case "struct_list": {
+      if (arg.expr.kind === "literal_struct_list") {
+        return emitLiteralStructListIrExpr(
+          arg.structName,
+          arg.expr.items,
+          ctx,
+          arg.structFields,
+        );
+      }
+      const modPrefix = resolveUiStructModPrefix(ctx);
+      if (arg.expr.kind === "state") {
+        const code = emitStatePathExpr(
+          arg.expr.path,
+          ctx,
+          arg.expr.source,
+          arg.expr.index_var,
+          arg.expr.key_expr,
+        );
+        const info = resolveUiStateField(
+          arg.expr.path,
+          ctx,
+          arg.expr.source,
+          arg.expr.index_var,
+          arg.expr.key_expr,
+        );
+        if (info?.structName === arg.structName) {
+          if (info.isScoped) {
+            return info.isEmptyListInitial ? `${code}.to_vec()` : code;
+          }
+          return `${code}.clone()`;
+        }
+        const itemConv = emitStructConvertExpr(
+          "__draki_it",
+          arg.structName,
+          arg.structFields,
+          modPrefix,
+          info?.structFields,
+        );
+        return `(${code}).iter().map(|__draki_it| ${itemConv}).collect::<Vec<_>>()`;
+      }
+      if (arg.expr.kind === "loop_item") {
+        const code = loopItemExpr(arg.expr.var_name, arg.expr.path);
+        const itemConv = emitStructConvertExpr(
+          "__draki_it",
+          arg.structName,
+          arg.structFields,
+          modPrefix,
+        );
+        return `(${code}).iter().map(|__draki_it| ${itemConv}).collect::<Vec<_>>()`;
+      }
+      const code = emitIrExpr(arg.expr, ctx);
+      const itemConv = emitStructConvertExpr(
+        "__draki_it",
+        arg.structName,
+        arg.structFields,
+        modPrefix,
+      );
+      return `(${code}).iter().map(|__draki_it| ${itemConv}).collect::<Vec<_>>()`;
     }
   }
 }

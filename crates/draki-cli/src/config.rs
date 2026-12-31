@@ -1,10 +1,14 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use clap::ValueEnum;
 use derive_more::Display;
-use draki_bundler::BundleConfig;
+use draki_bundler::{
+    BundleConfig, LinuxBundleConfig, MacosBundleConfig, UpdaterBundleConfig, WasmBundleConfig,
+    WindowsBundleConfig,
+};
 use draki_runtime::{
     BundleFormat, EngineCapabilities, EngineKind, PluginBundleMetadata, TargetPlatform,
 };
@@ -208,9 +212,43 @@ pub struct WebJsonConfig {
     pub sync_system_theme: Option<bool>,
 }
 
+/// Per-engine configuration overrides nested under `targets.<engine>` in `draki.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetEngineOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_theme: Option<ThemeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devtools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebJsonConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdx: Option<MdxConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_plugin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<BundleConfig>,
+}
+
 /// Declarative `draki.json` project configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", try_from = "RawDrakiConfig")]
 pub struct DrakiConfig {
     pub engine: Engine,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +279,77 @@ pub struct DrakiConfig {
     pub style_plugin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<BundleConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub targets: BTreeMap<Engine, TargetEngineOverride>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDrakiConfig {
+    #[serde(default)]
+    engine: Option<Engine>,
+    #[serde(default)]
+    engine_package: Option<String>,
+    #[serde(default = "default_app_dir")]
+    app_dir: String,
+    #[serde(default = "default_out_dir")]
+    out_dir: String,
+    #[serde(default)]
+    default_theme: ThemeMode,
+    #[serde(default = "default_file_name")]
+    file_name: String,
+    #[serde(default = "default_format")]
+    format: bool,
+    #[serde(default)]
+    devtools: bool,
+    #[serde(default)]
+    window: Option<WindowConfig>,
+    #[serde(default)]
+    web: Option<WebJsonConfig>,
+    #[serde(default)]
+    plugins: Vec<String>,
+    #[serde(default)]
+    mdx: Option<MdxConfig>,
+    #[serde(default)]
+    css: Option<String>,
+    #[serde(default)]
+    style_plugin: Option<String>,
+    #[serde(default)]
+    bundle: Option<BundleConfig>,
+    #[serde(default)]
+    targets: BTreeMap<Engine, TargetEngineOverride>,
+}
+
+impl TryFrom<RawDrakiConfig> for DrakiConfig {
+    type Error = &'static str;
+
+    fn try_from(raw: RawDrakiConfig) -> Result<Self, Self::Error> {
+        let engine = match raw.engine {
+            Some(engine) => engine,
+            None => raw.targets.keys().next().copied().ok_or(
+                "missing field `engine` (specify top-level `engine` or a non-empty `targets` map)",
+            )?,
+        };
+
+        Ok(Self {
+            engine,
+            engine_package: raw.engine_package,
+            app_dir: raw.app_dir,
+            out_dir: raw.out_dir,
+            default_theme: raw.default_theme,
+            file_name: raw.file_name,
+            format: raw.format,
+            devtools: raw.devtools,
+            window: raw.window,
+            web: raw.web,
+            plugins: raw.plugins,
+            mdx: raw.mdx,
+            css: raw.css,
+            style_plugin: raw.style_plugin,
+            bundle: raw.bundle,
+            targets: raw.targets,
+        })
+    }
 }
 
 fn default_app_dir() -> String {
@@ -278,7 +387,109 @@ impl DrakiConfig {
             css: None,
             style_plugin: None,
             bundle: None,
+            targets: BTreeMap::new(),
         }
+    }
+
+    /// Returns all engines configured in this `draki.json`, starting with the default `engine`
+    /// followed by any additional engines declared under `targets` in canonical order.
+    pub fn configured_engines(&self) -> Vec<Engine> {
+        let mut engines = vec![self.engine];
+        for &target_engine in self.targets.keys() {
+            if !engines.contains(&target_engine) {
+                engines.push(target_engine);
+            }
+        }
+        engines
+    }
+
+    /// Returns `true` when this configuration declares more than one target engine.
+    pub fn is_multi_engine(&self) -> bool {
+        self.configured_engines().len() > 1
+    }
+
+    /// Resolves a concrete single-engine [`DrakiConfig`] for `engine` (or the default `self.engine`
+    /// when `None`), merging any per-engine overrides from `targets.<engine>`.
+    ///
+    /// - When `targets` is non-empty, passing an explicit `Some(requested)` engine that is neither
+    ///   `self.engine` nor present in `targets` returns [`ConfigError::UnconfiguredEngine`].
+    /// - When `targets` is empty (standard single-engine config), passing `Some(requested)` acts as
+    ///   a CLI override for `engine`.
+    pub fn resolve_for_engine(&self, engine: Option<Engine>) -> Result<Self, ConfigError> {
+        let target_engine = engine.unwrap_or(self.engine);
+        if !self.targets.is_empty()
+            && let Some(requested) = engine
+            && requested != self.engine
+            && !self.targets.contains_key(&requested)
+        {
+            return Err(ConfigError::UnconfiguredEngine {
+                requested,
+                configured: self.configured_engines(),
+            });
+        }
+
+        let inherited_engine_package = (target_engine == self.engine)
+            .then(|| self.engine_package.clone())
+            .flatten();
+
+        let resolved = match self.targets.get(&target_engine) {
+            Some(ov) => Self {
+                engine: target_engine,
+                engine_package: ov.engine_package.clone().or(inherited_engine_package),
+                app_dir: ov.app_dir.clone().unwrap_or_else(|| self.app_dir.clone()),
+                out_dir: ov.out_dir.clone().unwrap_or_else(|| self.out_dir.clone()),
+                default_theme: ov.default_theme.unwrap_or(self.default_theme),
+                file_name: ov
+                    .file_name
+                    .clone()
+                    .unwrap_or_else(|| self.file_name.clone()),
+                format: ov.format.unwrap_or(self.format),
+                devtools: ov.devtools.unwrap_or(self.devtools),
+                window: merge_window_config(self.window.clone(), ov.window.clone()),
+                web: merge_web_config(self.web.clone(), ov.web.clone()),
+                plugins: ov.plugins.clone().unwrap_or_else(|| self.plugins.clone()),
+                mdx: merge_mdx_config(self.mdx.clone(), ov.mdx.clone()),
+                css: ov.css.clone().or_else(|| self.css.clone()),
+                style_plugin: ov
+                    .style_plugin
+                    .clone()
+                    .or_else(|| self.style_plugin.clone()),
+                bundle: merge_bundle_config(self.bundle.clone(), ov.bundle.clone()),
+                targets: BTreeMap::new(),
+            },
+            None => Self {
+                engine: target_engine,
+                engine_package: inherited_engine_package,
+                targets: BTreeMap::new(),
+                ..self.clone()
+            },
+        };
+
+        validate_resolved_config(&resolved)?;
+        Ok(resolved)
+    }
+
+    /// Resolves every engine listed by [`Self::configured_engines`] and verifies that no two
+    /// targets write to the same generated output file.
+    pub fn resolve_all_engines(&self) -> Result<Vec<Self>, ConfigError> {
+        let mut resolved = Vec::new();
+        let mut seen_outputs: BTreeMap<PathBuf, Engine> = BTreeMap::new();
+
+        for engine in self.configured_engines() {
+            let cfg = self.resolve_for_engine(Some(engine))?;
+            let output_path = normalize_output_path(&cfg.out_dir, &cfg.file_name);
+            if let Some(&first) = seen_outputs.get(&output_path) {
+                return Err(ConfigError::ConflictingOutputPath {
+                    first,
+                    second: engine,
+                    path: output_path,
+                });
+            }
+            seen_outputs.insert(output_path, engine);
+            resolved.push(cfg);
+        }
+
+        Ok(resolved)
     }
 
     /// Loads and validates a `draki.json` file from disk.
@@ -415,6 +626,221 @@ fn register_url_scheme(meta: &mut PluginBundleMetadata, raw_scheme: &str) {
     });
 }
 
+fn validate_resolved_config(cfg: &DrakiConfig) -> Result<(), ConfigError> {
+    if cfg.app_dir.trim().is_empty() {
+        return Err(ConfigError::InvalidField {
+            engine: cfg.engine,
+            field: "appDir",
+            reason: "must not be empty".to_string(),
+        });
+    }
+    if cfg.out_dir.trim().is_empty() {
+        return Err(ConfigError::InvalidField {
+            engine: cfg.engine,
+            field: "outDir",
+            reason: "must not be empty".to_string(),
+        });
+    }
+    if cfg.file_name.trim().is_empty() {
+        return Err(ConfigError::InvalidField {
+            engine: cfg.engine,
+            field: "fileName",
+            reason: "must not be empty".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn normalize_output_path(out_dir: &str, file_name: &str) -> PathBuf {
+    let joined = Path::new(out_dir.trim()).join(file_name.trim());
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+fn merge_window_config(
+    base: Option<WindowConfig>,
+    override_cfg: Option<WindowConfig>,
+) -> Option<WindowConfig> {
+    match (base, override_cfg) {
+        (None, None) => None,
+        (Some(b), None) => Some(b),
+        (None, Some(o)) => Some(o),
+        (Some(b), Some(o)) => Some(WindowConfig {
+            title: o.title.or(b.title),
+            width: o.width.or(b.width),
+            height: o.height.or(b.height),
+            min_width: o.min_width.or(b.min_width),
+            min_height: o.min_height.or(b.min_height),
+            decorations: o.decorations.or(b.decorations),
+            resizable: o.resizable.or(b.resizable),
+            always_on_top: o.always_on_top.or(b.always_on_top),
+            transparent_titlebar: o.transparent_titlebar.or(b.transparent_titlebar),
+            blurred_background: o.blurred_background.or(b.blurred_background),
+        }),
+    }
+}
+
+fn merge_web_config(
+    base: Option<WebJsonConfig>,
+    override_cfg: Option<WebJsonConfig>,
+) -> Option<WebJsonConfig> {
+    match (base, override_cfg) {
+        (None, None) => None,
+        (Some(b), None) => Some(b),
+        (None, Some(o)) => Some(o),
+        (Some(b), Some(o)) => Some(WebJsonConfig {
+            mount_selector: o.mount_selector.or(b.mount_selector),
+            mount_id: o.mount_id.or(b.mount_id),
+            use_hash_routing: o.use_hash_routing.or(b.use_hash_routing),
+            sync_browser_history: o.sync_browser_history.or(b.sync_browser_history),
+            sync_system_theme: o.sync_system_theme.or(b.sync_system_theme),
+        }),
+    }
+}
+
+fn merge_mdx_config(
+    base: Option<MdxConfig>,
+    override_cfg: Option<MdxConfig>,
+) -> Option<MdxConfig> {
+    match (base, override_cfg) {
+        (None, None) => None,
+        (Some(b), None) => Some(b),
+        (None, Some(o)) => Some(o),
+        (Some(b), Some(o)) => Some(MdxConfig {
+            prose: match (b.prose, o.prose) {
+                (None, None) => None,
+                (Some(bp), None) => Some(bp),
+                (None, Some(op)) => Some(op),
+                (Some(bp), Some(op)) => Some(MdxProseConfig {
+                    size: op.size.or(bp.size),
+                    color: op.color.or(bp.color),
+                    max_width: op.max_width.or(bp.max_width),
+                    copyable_code: op.copyable_code.or(bp.copyable_code),
+                    show_line_numbers: op.show_line_numbers.or(bp.show_line_numbers),
+                }),
+            },
+            shiki: match (b.shiki, o.shiki) {
+                (None, None) => None,
+                (Some(bs), None) => Some(bs),
+                (None, Some(os)) => Some(os),
+                (Some(bs), Some(os)) => Some(MdxShikiConfig {
+                    light: os.light.or(bs.light),
+                    dark: os.dark.or(bs.dark),
+                }),
+            },
+        }),
+    }
+}
+
+fn merge_non_empty_vec<T>(base: Vec<T>, ov: Vec<T>) -> Vec<T> {
+    if ov.is_empty() { base } else { ov }
+}
+
+fn merge_bundle_config(
+    base: Option<BundleConfig>,
+    override_cfg: Option<BundleConfig>,
+) -> Option<BundleConfig> {
+    match (base, override_cfg) {
+        (None, None) => None,
+        (Some(b), None) => Some(b),
+        (None, Some(o)) => Some(o),
+        (Some(b), Some(o)) => {
+            let mut info_plist = b.macos.info_plist;
+            info_plist.extend(o.macos.info_plist);
+            Some(BundleConfig {
+                identifier: o.identifier.or(b.identifier),
+                product_name: o.product_name.or(b.product_name),
+                version: o.version.or(b.version),
+                description: o.description.or(b.description),
+                publisher: o.publisher.or(b.publisher),
+                homepage: o.homepage.or(b.homepage),
+                copyright: o.copyright.or(b.copyright),
+                icon: o.icon.or(b.icon),
+                resources: merge_non_empty_vec(b.resources, o.resources),
+                url_schemes: merge_non_empty_vec(b.url_schemes, o.url_schemes),
+                file_associations: merge_non_empty_vec(b.file_associations, o.file_associations),
+                targets: merge_non_empty_vec(b.targets, o.targets),
+                macos: MacosBundleConfig {
+                    minimum_system_version: o
+                        .macos
+                        .minimum_system_version
+                        .or(b.macos.minimum_system_version),
+                    category: o.macos.category.or(b.macos.category),
+                    signing_identity: o.macos.signing_identity.or(b.macos.signing_identity),
+                    entitlements: o.macos.entitlements.or(b.macos.entitlements),
+                    frameworks: merge_non_empty_vec(b.macos.frameworks, o.macos.frameworks),
+                    info_plist,
+                    dmg_window_width: o.macos.dmg_window_width.or(b.macos.dmg_window_width),
+                    dmg_window_height: o.macos.dmg_window_height.or(b.macos.dmg_window_height),
+                    dmg_icon_size: o.macos.dmg_icon_size.or(b.macos.dmg_icon_size),
+                    dmg_background: o.macos.dmg_background.or(b.macos.dmg_background),
+                    volume_name: o.macos.volume_name.or(b.macos.volume_name),
+                },
+                linux: LinuxBundleConfig {
+                    section: o.linux.section.or(b.linux.section),
+                    priority: o.linux.priority.or(b.linux.priority),
+                    depends: merge_non_empty_vec(b.linux.depends, o.linux.depends),
+                    desktop_categories: merge_non_empty_vec(
+                        b.linux.desktop_categories,
+                        o.linux.desktop_categories,
+                    ),
+                    maintainer: o.linux.maintainer.or(b.linux.maintainer),
+                    license: o.linux.license.or(b.linux.license),
+                },
+                windows: WindowsBundleConfig {
+                    publisher: o.windows.publisher.or(b.windows.publisher),
+                    install_mode: o.windows.install_mode.or(b.windows.install_mode),
+                    upgrade_code: o.windows.upgrade_code.or(b.windows.upgrade_code),
+                    webview_install: o.windows.webview_install.or(b.windows.webview_install),
+                },
+                wasm: WasmBundleConfig {
+                    title: o.wasm.title.or(b.wasm.title),
+                    theme_color: o.wasm.theme_color.or(b.wasm.theme_color),
+                    background_color: o.wasm.background_color.or(b.wasm.background_color),
+                    canvas_id: o.wasm.canvas_id.or(b.wasm.canvas_id),
+                    mount_id: o.wasm.mount_id.or(b.wasm.mount_id),
+                    public_dir: o.wasm.public_dir.or(b.wasm.public_dir),
+                    optimize: b.wasm.optimize && o.wasm.optimize,
+                },
+                updater: UpdaterBundleConfig {
+                    enabled: b.updater.enabled || o.updater.enabled,
+                    endpoints: merge_non_empty_vec(b.updater.endpoints, o.updater.endpoints),
+                    channel: o.updater.channel.or(b.updater.channel),
+                    pubkey: o.updater.pubkey.or(b.updater.pubkey),
+                },
+            })
+        }
+    }
+}
+
+fn format_engine_list(engines: &[Engine]) -> String {
+    engines
+        .iter()
+        .map(|e| e.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("draki config file not found at {path}")]
@@ -432,6 +858,32 @@ pub enum ConfigError {
         path: PathBuf,
         #[source]
         source: serde_json::Error,
+    },
+
+    #[error(
+        "engine `{requested}` is not configured in draki.json targets (configured: {})",
+        format_engine_list(configured)
+    )]
+    UnconfiguredEngine {
+        requested: Engine,
+        configured: Vec<Engine>,
+    },
+
+    #[error("invalid `{field}` for engine `{engine}`: {reason}")]
+    InvalidField {
+        engine: Engine,
+        field: &'static str,
+        reason: String,
+    },
+
+    #[error(
+        "engines `{first}` and `{second}` resolve to the same output path `{}` — set distinct `outDir` or `fileName` per target in draki.json",
+        path.display()
+    )]
+    ConflictingOutputPath {
+        first: Engine,
+        second: Engine,
+        path: PathBuf,
     },
 }
 
@@ -859,18 +1311,334 @@ mod tests {
 
     #[test]
     fn rejects_missing_engine() {
-        let err = DrakiConfig::parse_str(r#"{"appDir": "./app"}"#, Path::new("draki.json"))
-            .expect_err("missing engine must be rejected");
-        match err {
-            ConfigError::ParseFailed { path, source } => {
-                assert_eq!(path, Path::new("draki.json"));
-                let msg = source.to_string();
-                assert!(
-                    msg.contains("missing field"),
-                    "expected `missing field` error, got: {msg}"
-                );
+        for raw in [r#"{"appDir": "./app"}"#, r#"{"targets": {}}"#] {
+            let err = DrakiConfig::parse_str(raw, Path::new("draki.json"))
+                .expect_err("missing engine and empty targets must be rejected");
+            match err {
+                ConfigError::ParseFailed { path, source } => {
+                    assert_eq!(path, Path::new("draki.json"));
+                    let msg = source.to_string();
+                    assert!(
+                        msg.contains("missing field"),
+                        "expected `missing field` error for `{raw}`, got: {msg}"
+                    );
+                }
+                other => panic!("expected ParseFailed for `{raw}`, got {other:?}"),
             }
-            other => panic!("expected ParseFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_multi_engine_targets_and_resolves_per_engine_overrides() {
+        let raw = r#"{
+            "engine": "iced",
+            "appDir": "./app",
+            "outDir": "./src/generated",
+            "defaultTheme": "dark",
+            "devtools": true,
+            "css": "./styles/base.css",
+            "stylePlugin": "tailwind",
+            "plugins": ["mdx", "screenshot"],
+            "window": {
+                "title": "Draki Suite",
+                "width": 1280,
+                "height": 720
+            },
+            "bundle": {
+                "identifier": "dev.acme.suite",
+                "productName": "Acme Suite",
+                "version": "1.0.0",
+                "urlSchemes": ["acmesuite"]
+            },
+            "targets": {
+                "iced": {
+                    "outDir": "./src/generated/iced",
+                    "fileName": "iced_app.rs",
+                    "window": { "title": "Draki Suite (Iced)" }
+                },
+                "gpui": {
+                    "outDir": "./src/generated/gpui",
+                    "enginePackage": "@acme/gpui-custom",
+                    "defaultTheme": "light",
+                    "css": "./styles/gpui.css",
+                    "stylePlugin": "uno",
+                    "plugins": ["mdx", "global-hotkey"]
+                },
+                "web": {
+                    "appDir": "./app-web",
+                    "outDir": "./src/generated/web",
+                    "devtools": false,
+                    "plugins": [],
+                    "web": {
+                        "mountId": "suite-root",
+                        "useHashRouting": true
+                    },
+                    "bundle": {
+                        "targets": ["wasm"],
+                        "wasm": { "title": "Acme Web" }
+                    }
+                }
+            }
+        }"#;
+
+        let cfg = DrakiConfig::parse_str(raw, Path::new("draki.json"))
+            .expect("multi-engine draki.json should parse");
+        assert_eq!(cfg.engine, Engine::Iced);
+        assert!(cfg.is_multi_engine());
+        assert_eq!(
+            cfg.configured_engines(),
+            vec![Engine::Iced, Engine::Gpui, Engine::Web]
+        );
+
+        // Default resolution (`None`) picks top-level `engine` (`iced`) and merges `targets.iced`.
+        let iced = cfg.resolve_for_engine(None).expect("resolve default iced");
+        assert_eq!(iced.engine, Engine::Iced);
+        assert_eq!(iced.app_dir, "./app");
+        assert_eq!(iced.out_dir, "./src/generated/iced");
+        assert_eq!(iced.file_name, "iced_app.rs");
+        assert_eq!(iced.default_theme, ThemeMode::Dark);
+        assert!(iced.devtools);
+        assert_eq!(iced.plugins, vec!["mdx", "screenshot"]);
+        assert!(iced.targets.is_empty());
+        let iced_win = iced.window.as_ref().expect("merged iced window");
+        assert_eq!(iced_win.title.as_deref(), Some("Draki Suite (Iced)"));
+        assert_eq!(iced_win.width, Some(1280.0));
+        assert_eq!(iced_win.height, Some(720.0));
+
+        // GPUI resolution merges its overrides cleanly.
+        let gpui = cfg
+            .resolve_for_engine(Some(Engine::Gpui))
+            .expect("resolve gpui");
+        assert_eq!(gpui.engine, Engine::Gpui);
+        assert_eq!(gpui.out_dir, "./src/generated/gpui");
+        assert_eq!(gpui.file_name, "mod.rs");
+        assert_eq!(gpui.engine_package.as_deref(), Some("@acme/gpui-custom"));
+        assert_eq!(gpui.default_theme, ThemeMode::Light);
+        assert_eq!(gpui.css.as_deref(), Some("./styles/gpui.css"));
+        assert_eq!(gpui.style_plugin.as_deref(), Some("uno"));
+        assert_eq!(gpui.plugins, vec!["mdx", "global-hotkey"]);
+
+        // Web resolution clears desktop plugins, disables devtools, and merges bundle metadata.
+        let web = cfg
+            .resolve_for_engine(Some(Engine::Web))
+            .expect("resolve web");
+        assert_eq!(web.engine, Engine::Web);
+        assert_eq!(web.app_dir, "./app-web");
+        assert_eq!(web.out_dir, "./src/generated/web");
+        assert!(!web.devtools);
+        assert!(web.plugins.is_empty());
+        let web_cfg = web.web.as_ref().expect("web target config");
+        assert_eq!(web_cfg.mount_id.as_deref(), Some("suite-root"));
+        assert_eq!(web_cfg.use_hash_routing, Some(true));
+        let web_bundle = web.bundle.as_ref().expect("merged web bundle");
+        assert_eq!(web_bundle.identifier.as_deref(), Some("dev.acme.suite"));
+        assert_eq!(web_bundle.product_name.as_deref(), Some("Acme Suite"));
+        assert_eq!(web_bundle.version.as_deref(), Some("1.0.0"));
+        assert_eq!(web_bundle.targets, vec![BundleFormat::Wasm]);
+        assert_eq!(web_bundle.wasm.title.as_deref(), Some("Acme Web"));
+
+        // All engines resolve without output collision.
+        let all = cfg
+            .resolve_all_engines()
+            .expect("all engines resolve cleanly");
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all.iter().map(|c| c.engine).collect::<Vec<_>>(),
+            vec![Engine::Iced, Engine::Gpui, Engine::Web]
+        );
+    }
+
+    #[test]
+    fn targets_without_top_level_engine_defaults_to_first_target_and_rejects_unconfigured() {
+        let raw = r#"{
+            "appDir": "./app",
+            "targets": {
+                "web": { "outDir": "./src/generated/web" },
+                "gpui": { "outDir": "./src/generated/gpui" }
+            }
+        }"#;
+        let cfg = DrakiConfig::parse_str(raw, Path::new("draki.json"))
+            .expect("targets-only config should parse");
+        // Canonical enum order: Iced < Gpui < Web, so Gpui is the default engine.
+        assert_eq!(cfg.engine, Engine::Gpui);
+        assert_eq!(cfg.configured_engines(), vec![Engine::Gpui, Engine::Web]);
+
+        let default_resolved = cfg
+            .resolve_for_engine(None)
+            .expect("default resolution should select gpui");
+        assert_eq!(default_resolved.engine, Engine::Gpui);
+        assert_eq!(default_resolved.out_dir, "./src/generated/gpui");
+
+        let err = cfg
+            .resolve_for_engine(Some(Engine::Iced))
+            .expect_err("unconfigured engine must be rejected when targets is non-empty");
+        assert!(matches!(
+            err,
+            ConfigError::UnconfiguredEngine {
+                requested: Engine::Iced,
+                ref configured,
+            } if configured == &[Engine::Gpui, Engine::Web]
+        ));
+    }
+
+    #[test]
+    fn single_engine_config_allows_cli_engine_override_and_omits_targets_in_json() {
+        let cfg = DrakiConfig::parse_str(
+            r#"{"engine": "iced", "enginePackage": "@acme/custom-iced"}"#,
+            Path::new("draki.json"),
+        )
+        .expect("single-engine config parses");
+        assert!(!cfg.is_multi_engine());
+        assert_eq!(cfg.configured_engines(), vec![Engine::Iced]);
+
+        let same_engine = cfg.resolve_for_engine(None).unwrap();
+        assert_eq!(
+            same_engine.engine_package.as_deref(),
+            Some("@acme/custom-iced")
+        );
+
+        let overridden = cfg
+            .resolve_for_engine(Some(Engine::Web))
+            .expect("single-engine config should permit --engine CLI override");
+        assert_eq!(overridden.engine, Engine::Web);
+        assert_eq!(overridden.out_dir, "./src/generated");
+        assert_eq!(
+            overridden.engine_package, None,
+            "switching engines must not leak another engine's custom enginePackage"
+        );
+        assert!(overridden.targets.is_empty());
+
+        let serialized = serde_json::to_value(&cfg).expect("serialize single-engine config");
+        assert!(serialized.get("targets").is_none());
+    }
+
+    #[test]
+    fn resolve_for_engine_and_resolve_all_engines_validate_paths_and_collisions() {
+        let colliding = DrakiConfig::parse_str(
+            r#"{
+                "engine": "iced",
+                "targets": {
+                    "iced": { "outDir": "./src/generated" },
+                    "web": { "outDir": "src/generated/" }
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .expect("colliding config parses before multi-engine resolution");
+        let err = colliding
+            .resolve_all_engines()
+            .expect_err("colliding normalized output paths must fail");
+        assert!(matches!(
+            err,
+            ConfigError::ConflictingOutputPath {
+                first: Engine::Iced,
+                second: Engine::Web,
+                ref path,
+            } if path == Path::new("src/generated/mod.rs")
+        ));
+
+        let parent_dir_collision = DrakiConfig::parse_str(
+            r#"{
+                "engine": "iced",
+                "targets": {
+                    "iced": { "outDir": "./src/generated" },
+                    "web": { "outDir": "src/tmp/../generated" }
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .unwrap();
+        assert!(matches!(
+            parent_dir_collision.resolve_all_engines().unwrap_err(),
+            ConfigError::ConflictingOutputPath {
+                first: Engine::Iced,
+                second: Engine::Web,
+                ref path,
+            } if path == Path::new("src/generated/mod.rs")
+        ));
+
+        let shared_dir_distinct_files = DrakiConfig::parse_str(
+            r#"{
+                "engine": "iced",
+                "targets": {
+                    "web": { "fileName": "web_app.rs" }
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .unwrap();
+        let non_colliding = shared_dir_distinct_files
+            .resolve_all_engines()
+            .expect("distinct fileNames in shared outDir must not collide");
+        assert_eq!(non_colliding.len(), 2);
+        assert_eq!(non_colliding[0].engine, Engine::Iced);
+        assert_eq!(non_colliding[0].file_name, "mod.rs");
+        assert_eq!(non_colliding[1].engine, Engine::Web);
+        assert_eq!(non_colliding[1].file_name, "web_app.rs");
+
+        // Deep merge for `mdx` and `web` when both base and target specify partial fields.
+        let deep_merged = DrakiConfig::parse_str(
+            r#"{
+                "engine": "web",
+                "web": { "mountId": "base-root", "syncSystemTheme": true },
+                "mdx": {
+                    "prose": { "size": "base", "copyableCode": true },
+                    "shiki": { "light": "github-light", "dark": "github-dark" }
+                },
+                "targets": {
+                    "web": {
+                        "web": { "useHashRouting": true },
+                        "mdx": {
+                            "prose": { "size": "lg" },
+                            "shiki": { "dark": "nord" }
+                        }
+                    }
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .unwrap()
+        .resolve_for_engine(None)
+        .unwrap();
+        let web = deep_merged.web.as_ref().expect("merged web");
+        assert_eq!(web.mount_id.as_deref(), Some("base-root"));
+        assert_eq!(web.sync_system_theme, Some(true));
+        assert_eq!(web.use_hash_routing, Some(true));
+        let mdx = deep_merged.mdx.as_ref().expect("merged mdx");
+        assert_eq!(mdx.prose.as_ref().unwrap().size.as_deref(), Some("lg"));
+        assert_eq!(mdx.prose.as_ref().unwrap().copyable_code, Some(true));
+        assert_eq!(
+            mdx.shiki.as_ref().unwrap().light.as_deref(),
+            Some("github-light")
+        );
+        assert_eq!(mdx.shiki.as_ref().unwrap().dark.as_deref(), Some("nord"));
+
+        for (field, raw) in [
+            (
+                "outDir",
+                r#"{"engine": "iced", "targets": {"iced": {"outDir": "   "}}}"#,
+            ),
+            (
+                "appDir",
+                r#"{"engine": "iced", "targets": {"iced": {"appDir": ""}}}"#,
+            ),
+            (
+                "fileName",
+                r#"{"engine": "iced", "targets": {"iced": {"fileName": "  "}}}"#,
+            ),
+        ] {
+            let cfg = DrakiConfig::parse_str(raw, Path::new("draki.json")).unwrap();
+            let err = cfg
+                .resolve_for_engine(None)
+                .expect_err("empty resolved path field must be rejected");
+            assert!(matches!(
+                err,
+                ConfigError::InvalidField {
+                    engine: Engine::Iced,
+                    field: actual,
+                    ..
+                } if actual == field
+            ));
         }
     }
 }

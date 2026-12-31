@@ -411,3 +411,436 @@ fn gpui_adapters_honor_variable_height_measured_sizes_for_lists_grids_and_tables
     );
     assert_eq!(table_rendered, vec![2, 3, 4, 5]);
 }
+
+struct CacheCleanup(&'static str);
+
+impl Drop for CacheCleanup {
+    fn drop(&mut self) {
+        draki_plugin_virtual::gpui::clear_gpui_item_size_cache(self.0);
+    }
+}
+
+#[test]
+fn gpui_live_viewport_overrides_configured_estimate_and_auto_measure_cache_works() {
+    use std::sync::{Arc, Mutex};
+
+    use draki_plugin_virtual::VirtualItemSizeCache;
+    use draki_plugin_virtual::gpui::{
+        clear_gpui_item_size_cache, gpui_cached_item_sizes, gpui_record_item_measurements,
+        resolve_gpui_viewport, virtual_grid_auto_measured, virtual_list_auto_measured,
+        virtual_list_with_cache, virtual_table_auto_measured,
+    };
+
+    // 1. Live measured viewport ALWAYS overrides initial configured estimate (e.g. 600.0).
+    assert_eq!(resolve_gpui_viewport(600.0, 320.0), 320.0);
+    assert_eq!(resolve_gpui_viewport(600.0, 960.0), 960.0);
+    assert_eq!(resolve_gpui_viewport(600.0, 425.5), 425.5);
+    assert_eq!(resolve_gpui_viewport(0.0, 480.0), 480.0);
+    // Before first layout pass (`0.0` or non-finite), configured fallback is preserved.
+    assert_eq!(resolve_gpui_viewport(600.0, 0.0), 600.0);
+    assert_eq!(resolve_gpui_viewport(600.0, -50.0), 600.0);
+    assert_eq!(resolve_gpui_viewport(600.0, f32::NAN), 600.0);
+    assert_eq!(resolve_gpui_viewport(600.0, f32::INFINITY), 600.0);
+
+    // 2. Thread-local `virtual_list_auto_measured` incorporates recorded variable heights automatically.
+    let list_id = "auto-measured-gpui-list";
+    clear_gpui_item_size_cache(list_id);
+    let _list_cleanup = CacheCleanup(list_id);
+    assert!(gpui_cached_item_sizes(list_id).is_empty());
+
+    let items: Vec<usize> = (0..100).collect();
+    let handle = ScrollHandle::new();
+    set_scroll_handle_offset(&handle, 200.0, false);
+
+    // Before measurements: uniform 40px -> at offset 200 viewport [200, 500) -> items 5..=12.
+    let mut initial_rendered = Vec::new();
+    let mut initial_el = virtual_list_auto_measured(
+        list_id,
+        &handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0),
+        |_item, idx| {
+            initial_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(initial_rendered, (5..=12).collect::<Vec<_>>());
+    assert!(initial_el.downcast_mut::<Stateful<Div>>().is_some());
+
+    // Record real laid-out heights for items 0, 1, 2 -> sub-0.5px repeat returns false!
+    assert!(gpui_record_item_measurements(
+        list_id,
+        &[(0, 120.0), (1, 80.0), (2, 200.0)],
+    ));
+    assert!(!gpui_record_item_measurements(
+        list_id,
+        &[(0, 120.2), (1, 79.8), (2, 200.4)],
+    ));
+    assert_eq!(gpui_cached_item_sizes(list_id).get(&2), Some(&200.0));
+
+    // Next render automatically uses cached heights without manually populating `cfg.measured_sizes`!
+    // Offsets: 0:[0,120), 1:[120,200), 2:[200,400), 3:[400,440), 4:[440,480), 5:[480,520) -> [2,3,4,5].
+    let mut updated_rendered = Vec::new();
+    let _updated_el = virtual_list_auto_measured(
+        list_id,
+        &handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0),
+        |_item, idx| {
+            updated_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(updated_rendered, vec![2, 3, 4, 5]);
+
+    // 3. Explicit shared `Arc<Mutex<VirtualItemSizeCache>>` variant works cleanly in isolation.
+    let shared_cache = Arc::new(Mutex::new(VirtualItemSizeCache::new()));
+    shared_cache.lock().unwrap().record(0, 120.0);
+    shared_cache.lock().unwrap().record(1, 80.0);
+    shared_cache.lock().unwrap().record(2, 200.0);
+    let mut cached_rendered = Vec::new();
+    let _cached_el = virtual_list_with_cache(
+        "shared-cache-list",
+        &handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0),
+        Arc::clone(&shared_cache),
+        |_item, idx| {
+            cached_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(cached_rendered, vec![2, 3, 4, 5]);
+
+    // 4. `virtual_grid_auto_measured` and `virtual_table_auto_measured` compile and render exact slices.
+    let grid_id = "auto-gpui-grid";
+    clear_gpui_item_size_cache(grid_id);
+    let _grid_cleanup = CacheCleanup(grid_id);
+    gpui_record_item_measurements(grid_id, &[(0, 140.0), (1, 40.0)]);
+    let masonry_items: Vec<usize> = (0..6).collect();
+    let grid_handle = ScrollHandle::new();
+    set_scroll_handle_offset(&grid_handle, 150.0, false);
+    let mut grid_rendered = Vec::new();
+    let _grid_el = virtual_grid_auto_measured(
+        grid_id,
+        &grid_handle,
+        &masonry_items,
+        VirtualWindowConfig::new(masonry_items.len(), 50.0)
+            .with_lanes(2)
+            .with_gap(10.0)
+            .with_viewport_size(60.0)
+            .with_overscan(0),
+        |_item, idx| {
+            grid_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(grid_rendered, vec![4, 3, 5]);
+
+    let table_id = "auto-gpui-table";
+    clear_gpui_item_size_cache(table_id);
+    let _table_cleanup = CacheCleanup(table_id);
+    gpui_record_item_measurements(table_id, &[(0, 120.0), (1, 80.0), (2, 200.0)]);
+    let mut table_rendered = Vec::new();
+    let _tbl_el = virtual_table_auto_measured(
+        table_id,
+        &handle,
+        Some(div().child("Header").into_any_element()),
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0),
+        |_item, idx| {
+            table_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(table_rendered, vec![2, 3, 4, 5]);
+}
+
+#[test]
+fn gpui_cache_grid_table_horizontal_auto_measure_and_stale_entry_eviction() {
+    use std::sync::{Arc, Mutex};
+
+    use draki_plugin_virtual::VirtualItemSizeCache;
+    use draki_plugin_virtual::gpui::{
+        clear_gpui_item_size_cache, gpui_cached_item_sizes, gpui_record_item_measurements,
+        virtual_grid_with_cache, virtual_list_auto_measured, virtual_table_with_cache,
+    };
+
+    // 1. `virtual_grid_with_cache`: uses caller-owned shared cache for masonry layout.
+    let masonry_items: Vec<usize> = (0..6).collect();
+    let grid_handle = ScrollHandle::new();
+    set_scroll_handle_offset(&grid_handle, 150.0, false);
+    let grid_cache = Arc::new(Mutex::new(VirtualItemSizeCache::new()));
+
+    let mut unmeasured_grid = Vec::new();
+    let _empty_grid_el = virtual_grid_with_cache(
+        "shared-cache-grid",
+        &grid_handle,
+        &masonry_items,
+        VirtualWindowConfig::new(masonry_items.len(), 50.0)
+            .with_lanes(2)
+            .with_gap(10.0)
+            .with_viewport_size(60.0)
+            .with_overscan(0),
+        Arc::clone(&grid_cache),
+        |item, idx| {
+            assert_eq!(*item, idx);
+            unmeasured_grid.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(unmeasured_grid, vec![4, 5]);
+
+    assert!(grid_cache.lock().unwrap().record(0, 140.0));
+    assert!(grid_cache.lock().unwrap().record(1, 40.0));
+    let mut cached_grid = Vec::new();
+    let mut cached_grid_el = virtual_grid_with_cache(
+        "shared-cache-grid",
+        &grid_handle,
+        &masonry_items,
+        VirtualWindowConfig::new(masonry_items.len(), 50.0)
+            .with_lanes(2)
+            .with_gap(10.0)
+            .with_viewport_size(60.0)
+            .with_overscan(0),
+        Arc::clone(&grid_cache),
+        |item, idx| {
+            assert_eq!(*item, idx);
+            cached_grid.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(cached_grid, vec![4, 3, 5]);
+    let grid_stateful = cached_grid_el
+        .downcast_mut::<Stateful<Div>>()
+        .expect("virtual_grid_with_cache returns Stateful<Div>");
+    assert_eq!(
+        grid_stateful.id(),
+        Some(ElementId::from("shared-cache-grid"))
+    );
+
+    // 2. `virtual_table_with_cache`: renders sticky header + cached row heights, and headless mode.
+    let items: Vec<usize> = (0..100).collect();
+    let table_handle = ScrollHandle::new();
+    set_scroll_handle_offset(&table_handle, 200.0, false);
+    let table_cache = Arc::new(Mutex::new(VirtualItemSizeCache::new()));
+
+    let mut unmeasured_table = Vec::new();
+    let _empty_tbl_el = virtual_table_with_cache(
+        "shared-cache-table",
+        &table_handle,
+        Some(div().child("Header").into_any_element()),
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0),
+        Arc::clone(&table_cache),
+        |item, idx| {
+            assert_eq!(*item, idx);
+            unmeasured_table.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(unmeasured_table, (5..=12).collect::<Vec<_>>());
+
+    {
+        let mut guard = table_cache.lock().unwrap();
+        assert!(guard.record(0, 120.0));
+        assert!(guard.record(1, 80.0));
+        assert!(guard.record(2, 200.0));
+    }
+    let mut cached_table = Vec::new();
+    let mut cached_tbl_el = virtual_table_with_cache(
+        "shared-cache-table",
+        &table_handle,
+        Some(div().child("Header").into_any_element()),
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0),
+        Arc::clone(&table_cache),
+        |item, idx| {
+            assert_eq!(*item, idx);
+            cached_table.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(cached_table, vec![2, 3, 4, 5]);
+    let tbl_root = cached_tbl_el
+        .downcast_mut::<Div>()
+        .expect("table with header returns outer flex-col Div");
+    assert_eq!(tbl_root.style().flex_direction, Some(FlexDirection::Column));
+
+    let mut headless_table = Vec::new();
+    let mut headless_tbl_el = virtual_table_with_cache(
+        "shared-cache-table-headless",
+        &table_handle,
+        None,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0),
+        Arc::clone(&table_cache),
+        |_item, idx| {
+            headless_table.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(headless_table, vec![2, 3, 4, 5]);
+    assert_eq!(
+        headless_tbl_el
+            .downcast_mut::<Stateful<Div>>()
+            .expect("headless cached table returns Stateful<Div>")
+            .id(),
+        Some(ElementId::from("shared-cache-table-headless"))
+    );
+
+    // 3. Horizontal `virtual_list_auto_measured`: applies cached widths + horizontal scroll styles.
+    let h_id = "auto-gpui-horizontal-list";
+    clear_gpui_item_size_cache(h_id);
+    let _h_cleanup = CacheCleanup(h_id);
+    let h_handle = ScrollHandle::new();
+    set_scroll_handle_offset(&h_handle, 200.0, true);
+
+    let mut h_initial = Vec::new();
+    let _h_initial_el = virtual_list_auto_measured(
+        h_id,
+        &h_handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0)
+            .with_horizontal(true),
+        |_item, idx| {
+            h_initial.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(h_initial, (5..=12).collect::<Vec<_>>());
+
+    assert!(gpui_record_item_measurements(
+        h_id,
+        &[(0, 120.0), (1, 80.0), (2, 200.0)],
+    ));
+    let mut h_measured = Vec::new();
+    let mut h_el = virtual_list_auto_measured(
+        h_id,
+        &h_handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0)
+            .with_horizontal(true),
+        |_item, idx| {
+            h_measured.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(h_measured, vec![2, 3, 4, 5]);
+    let h_stateful = h_el
+        .downcast_mut::<Stateful<Div>>()
+        .expect("horizontal virtual_list_auto_measured returns Stateful<Div>");
+    assert_eq!(h_stateful.id(), Some(ElementId::from(h_id)));
+    assert_eq!(h_stateful.style().overflow.x, Some(Overflow::Scroll));
+    assert_eq!(h_stateful.style().overflow.y, None);
+    assert_eq!(h_stateful.style().flex_direction, Some(FlexDirection::Row));
+
+    // 4. Stale-entry eviction (`retain_in_bounds`) when `items.len()` shrinks.
+    let shrink_id = "auto-gpui-shrink-evict";
+    clear_gpui_item_size_cache(shrink_id);
+    let _shrink_cleanup = CacheCleanup(shrink_id);
+    assert!(gpui_record_item_measurements(
+        shrink_id,
+        &[(0, 120.0), (1, 80.0), (2, 200.0), (5, 150.0), (9, 180.0)],
+    ));
+    assert_eq!(
+        gpui_cached_item_sizes(shrink_id)
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 5, 9]
+    );
+
+    let shrink_handle = ScrollHandle::new();
+    let shrunk_items: Vec<usize> = (0..3).collect();
+    let mut shrunk_rendered = Vec::new();
+    let _shrunk_el = virtual_list_auto_measured(
+        shrink_id,
+        &shrink_handle,
+        &shrunk_items,
+        VirtualWindowConfig::new(shrunk_items.len(), 40.0)
+            .with_viewport_size(300.0)
+            .with_overscan(0),
+        |_item, idx| {
+            shrunk_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(shrunk_rendered, vec![0, 1, 2]);
+    assert_eq!(
+        gpui_cached_item_sizes(shrink_id)
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+
+    // Growing back does not resurrect evicted entries at indices 5 and 9.
+    set_scroll_handle_offset(&shrink_handle, 400.0, false);
+    let regrown_items: Vec<usize> = (0..10).collect();
+    let mut regrown_rendered = Vec::new();
+    let _regrown_el = virtual_list_auto_measured(
+        shrink_id,
+        &shrink_handle,
+        &regrown_items,
+        VirtualWindowConfig::new(regrown_items.len(), 40.0)
+            .with_viewport_size(120.0)
+            .with_overscan(0),
+        |_item, idx| {
+            regrown_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    // 0:[0,120), 1:[120,200), 2:[200,400), 3:[400,440), 4:[440,480), 5:[480,520) -> [3, 4, 5].
+    assert_eq!(regrown_rendered, vec![3, 4, 5]);
+    assert!(!gpui_cached_item_sizes(shrink_id).contains_key(&5));
+    assert!(!gpui_cached_item_sizes(shrink_id).contains_key(&9));
+
+    // Shared cache also evicts out-of-bounds indices when `items.len()` shrinks.
+    {
+        let mut guard = grid_cache.lock().unwrap();
+        assert!(guard.record(4, 90.0));
+        assert!(guard.record(8, 110.0));
+    }
+    let shrunk_grid_items: Vec<usize> = (0..2).collect();
+    set_scroll_handle_offset(&grid_handle, 0.0, false);
+    let _shrunk_grid = virtual_grid_with_cache(
+        "shared-cache-grid",
+        &grid_handle,
+        &shrunk_grid_items,
+        VirtualWindowConfig::new(shrunk_grid_items.len(), 50.0)
+            .with_lanes(2)
+            .with_viewport_size(200.0)
+            .with_overscan(0),
+        Arc::clone(&grid_cache),
+        |_item, _idx| div().into_any_element(),
+    );
+    assert_eq!(
+        grid_cache
+            .lock()
+            .unwrap()
+            .as_map()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+}

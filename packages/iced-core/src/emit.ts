@@ -7,14 +7,17 @@ import {
   collectReferencedFontAssets,
   collectReferencedImageAssets,
   emitColorLerpHelper,
+  emitCssTransformParserHelper,
   emitHexColorParserHelper,
   emitImagePoolConstants,
   emitSvgPoolConstants,
   irNodeHasDynamicColor,
+  irNodeHasDynamicTransformString,
   type EmitViewContext,
   type TreeAnimAnalysis,
   type ViewMode,
 } from "./emit/context.ts";
+import { wrapWithDynamicTransform } from "./emit/dynamic_style.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
 import { emitAsStrExpr, emitTextChildren } from "./emit/messages.ts";
 import { createIcedEmitHelpers } from "./emit/plugin_helpers.ts";
@@ -64,11 +67,13 @@ export {
   collectReferencedImageAssets,
   createViewHoistPool,
   emitColorLerpHelper,
+  emitCssTransformParserHelper,
   emitHexColorParserHelper,
   emitImagePoolConstants,
   emitSvgPoolConstants,
   emitTextChildren,
   irNodeHasDynamicColor,
+  irNodeHasDynamicTransformString,
   type EmitViewContext,
   type TreeAnimAnalysis,
   type ViewMode,
@@ -146,6 +151,8 @@ export function emitNode(node: IrNode, ctx: EmitViewContext): string {
   if (node.props.animate?.kind === "string" && node.props.animate.value === "bounce") {
     expr = `iced::widget::container(${expr}).padding(iced::Padding { top: 6.0 - anim.bounce_offset(), bottom: anim.bounce_offset(), left: 0.0, right: 0.0 })`;
   }
+
+  expr = wrapWithDynamicTransform(expr, node, ctx);
 
   if (
     ctx.devtools &&

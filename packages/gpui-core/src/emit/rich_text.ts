@@ -283,5 +283,5 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
   }
 
   const base = `gpui::div().child(${textElementExpr})`;
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "text" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "text", hoverable: true })}.into_any_element()`;
 }

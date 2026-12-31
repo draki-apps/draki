@@ -15,12 +15,36 @@ draki targets --json
 | Capability | GPUI (`gpui`) | Iced (`iced`) | Web (`web`) |
 | :--- | :---: | :---: | :---: |
 | **macOS / Linux / Windows Desktop** | Yes | Yes | No |
-| **WebAssembly (`wasm32-unknown-unknown`)** | Yes (WebGPU / WebGL2) | Yes | Yes (`web-sys` DOM) |
+| **WebAssembly (`wasm32-unknown-unknown`)** | Yes (WebGPU / WebGL2) | Yes | Yes (`web-sys` keyed VDOM + SSR Hydration) |
 | **Raw Window Handle** | Yes | Yes | No |
 | **GPU Motion (`draki-motion`)** | Yes | Yes | Yes (CSS / RAF) |
 | **GPU / SVG Charts (`draki-chart`)** | Yes (GPU paths) | Yes | Yes (SVG) |
+| **Native Vector Lottie (`<Lottie>`)** | Yes (`DrakiLottie` GPU paths) | Yes | Yes (SVG) |
+| **Runtime Virtualization (`@draki/virtual`)** | Yes (auto-measured) | Yes (auto-measured) | Yes (`ResizeObserver` auto-measured) |
 | **Multi-Window Plugin** | Yes | Yes | No |
 | **Dedicated UI Kit** | `@draki/gpui-kit` | `@draki/ui` | `@draki/ui` / `WebHtml` |
+
+## Compile-Time Engine Branching in TSX (`useEngine()` / `useTarget()`)
+
+Inside any TSX component or plugin, inspect the active build target and its `EngineCapabilities` at compile time with `useEngine()` (or its alias `useTarget()`):
+
+```tsx
+import { useEngine, Text } from "@draki/core";
+
+export function RendererBadge() {
+  const target = useEngine();
+
+  if (target.isWeb) {
+    return <Text>Running on Web DOM / SSR Hydration</Text>;
+  }
+  if (target.capabilities.nativeBlur) {
+    return <Text>Desktop GPU surface ({target.engine}) with backdrop blur</Text>;
+  }
+  return <Text>Desktop surface ({target.engine})</Text>;
+}
+```
+
+Because `useEngine()` runs during compile-time partial evaluation, non-matching branches are dead-code eliminated completely before Rust emission.
 
 ## Conditional Rust Compilation (`#[cfg(engine = "...")]`)
 
@@ -44,12 +68,30 @@ pub fn supports_canvas() -> bool {
 }
 ```
 
-## Switching Engines
+## Multi-Engine Projects & Switching Engines
 
-Because `#[draki_model]` and `#[draki_actions]` modules stay GUI-free, switching an app from Iced to GPUI (or adding a companion Web target) requires:
+Because `#[draki_model]` and `#[draki_actions]` modules stay GUI-free, a single project can target multiple engines side-by-side by adding per-engine overrides under `"targets"` in `draki.json`:
 
-1. Updating `"engine"` in `draki.json`.
-2. Swapping the target package (`@draki/iced-core` ↔ `@draki/gpui-core` ↔ `@draki/web-core`).
-3. Running `draki sync && draki build`.
+```json
+{
+  "engine": "gpui",
+  "appDir": "./app",
+  "targets": {
+    "gpui": { "outDir": "./src/generated/gpui" },
+    "iced": { "outDir": "./src/generated/iced" },
+    "web": {
+      "outDir": "./src/generated/web",
+      "web": { "mountSelector": "#draki-app", "syncBrowserHistory": true }
+    }
+  }
+}
+```
+
+Build a specific target or every configured engine from the CLI:
+
+```bash
+draki build --engine web --codegen-only
+draki build --all-engines --codegen-only
+```
 
 Incompatible engine packages (for instance, keeping `@draki/gpui-kit` in an `"engine": "iced"` project) fail fast during `draki sync` so mismatches never leak into Cargo compilation errors.

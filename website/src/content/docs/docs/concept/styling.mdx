@@ -30,6 +30,47 @@ const TAB_CLS =
 - **Dynamic `data-*` expressions** (`data-active={tab.eq("files")}`) pre-evaluate boolean locals (`let __draki_d0: bool = ...;`) before the widget builder and apply matching rules linearly in $O(N)$, avoiding combinatorial style explosion.
 - Modifier order is flexible: `dark:data-[active]:bg-[#e85d3f]`, `hover:data-[active]:text-white`, and `data-[mode=split]:border-[#e85d3f]` all desugar cleanly.
 
+## Dynamic Inline Styles (`style`, `hoverStyle`, `darkStyle`)
+
+When visual properties depend directly on reactive numeric or string expressions (`useUiState`, `model.*`, or `draki_ops` expressions), bind them in inline `style`, `hoverStyle`, and `darkStyle` objects across GPUI, Iced, and Web:
+
+```tsx
+const [panelWidth, setPanelWidth] = useUiState(260, "panelWidth");
+const [opacity, setOpacity] = useUiState(1.0, "opacity");
+const [angle, setAngle] = useUiState(0, "angle");
+const [accentColor, setAccentColor] = useUiState("#e85d3f", "accentColor");
+
+<Container
+  class="rounded-xl p-4 bg-white dark:bg-zinc-900"
+  style={{
+    width: panelWidth,
+    opacity,
+    rotate: angle,
+    scale: 1.0,
+    translateX: 0,
+    borderColor: accentColor,
+  }}
+  hoverStyle={{
+    backgroundColor: "#1d4ed8",
+    scale: 1.03,
+    translateY: -2,
+  }}
+  darkStyle={{
+    backgroundColor: "#18181b",
+    borderColor: accentColor,
+    opacity,
+  }}
+>
+  <Text>Reactive Surface</Text>
+</Container>
+```
+
+Static entries inside `style`, `hoverStyle`, and `darkStyle` fold into compile-time IR style props (`props`, `states.hovered`, `dark.props`), while symbolic entries lower into `dynamic_styles`, `dynamic_states.hovered`, and `dynamic_dark_styles`. Supported dynamic properties:
+
+- **Dimensions & spacing**: `width`, `height`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `padding`, `gap`, `borderRadius`, `borderWidth`, `fontSize`
+- **Colors & opacity**: `backgroundColor`, `color`, `borderColor`, `opacity`
+- **2D transforms**: `scale`, `scaleX`, `scaleY`, `rotate`, `translateX`, `translateY`, `transform`
+
 ## Dark Mode & `useTheme()`
 
 Prefix dark-palette classes with `dark:`. Switch themes declaratively with `useTheme()`:

@@ -18,6 +18,105 @@ pub const DEFAULT_VIEWPORT_SIZE: f32 = 600.0;
 /// Fallback item dimension used when [`VirtualWindowConfig::estimate_size`] is `<= 0` or non-finite.
 pub const DEFAULT_ESTIMATE_SIZE: f32 = 40.0;
 
+/// Minimum delta (in logical pixels) required before recording an updated per-item measurement.
+///
+/// Deduplicating sub-`0.5px` layout jitter prevents `ResizeObserver` and paint-pass feedback loops.
+pub const ITEM_MEASURE_EPSILON: f32 = 0.5;
+
+/// Measured main-axis extent reported for a rendered virtual item at `index`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VirtualItemMeasurement {
+    pub index: usize,
+    pub size: f32,
+}
+
+/// Records a measured item extent into `map`, returning `true` only when `size` is finite,
+/// strictly positive, and differs from any previously recorded size by at least
+/// [`ITEM_MEASURE_EPSILON`] (`0.5px`).
+pub fn apply_item_measurement(map: &mut BTreeMap<usize, f32>, index: usize, size: f32) -> bool {
+    if !size.is_finite() || size <= 0.0 {
+        return false;
+    }
+    if let Some(&prev) = map.get(&index)
+        && (prev - size).abs() < ITEM_MEASURE_EPSILON
+    {
+        return false;
+    }
+    map.insert(index, size);
+    true
+}
+
+/// Reusable per-item size measurement cache with [`ITEM_MEASURE_EPSILON`] (`0.5px`) deduplication.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VirtualItemSizeCache {
+    sizes: BTreeMap<usize, f32>,
+}
+
+impl VirtualItemSizeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a cache seeded from `sizes`, filtering out non-finite or non-positive entries.
+    pub fn from_map(sizes: BTreeMap<usize, f32>) -> Self {
+        let filtered = sizes
+            .into_iter()
+            .filter(|&(_, size)| size.is_finite() && size > 0.0)
+            .collect();
+        Self { sizes: filtered }
+    }
+
+    /// Records a measured extent for `index`, returning `true` only when the cache actually changed
+    /// (`size` is finite and `> 0.0`, and differs from any cached value by at least `0.5px`).
+    pub fn record(&mut self, index: usize, size: f32) -> bool {
+        apply_item_measurement(&mut self.sizes, index, size)
+    }
+
+    /// Returns the cached size for `index`, if measured.
+    pub fn get(&self, index: usize) -> Option<f32> {
+        self.sizes.get(&index).copied()
+    }
+
+    /// Returns an owned snapshot of all cached per-index sizes.
+    pub fn snapshot(&self) -> BTreeMap<usize, f32> {
+        self.sizes.clone()
+    }
+
+    /// Borrows the underlying sorted map of measured sizes.
+    pub fn as_map(&self) -> &BTreeMap<usize, f32> {
+        &self.sizes
+    }
+
+    pub fn len(&self) -> usize {
+        self.sizes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sizes.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.sizes.clear();
+    }
+
+    pub fn remove(&mut self, index: usize) -> Option<f32> {
+        self.sizes.remove(&index)
+    }
+
+    /// Drops cached entries for indices `>= count` when the backing item collection shrinks.
+    pub fn retain_in_bounds(&mut self, count: usize) {
+        self.sizes.retain(|&idx, _| idx < count);
+    }
+
+    /// Merges all cached measurements into `cfg.measured_sizes` (updating any matching keys).
+    pub fn apply_to_config(&self, mut cfg: VirtualWindowConfig) -> VirtualWindowConfig {
+        for (&idx, &size) in &self.sizes {
+            cfg.measured_sizes.insert(idx, size);
+        }
+        cfg
+    }
+}
+
 /// Scroll offset and live viewport extent reported along the active scroll axis.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct VirtualScrollMetrics {

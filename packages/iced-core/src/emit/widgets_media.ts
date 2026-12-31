@@ -18,6 +18,8 @@ import {
   emitDynamicFixedLength,
   emitDynamicHexColor,
   emitDynamicOpacity,
+  emitDynamicRotationRadiansExpr,
+  emitDynamicScaleFactorExpr,
   wrapWithPreludeLets,
 } from "./dynamic_style.ts";
 import { emitBoolExpr } from "./messages.ts";
@@ -60,7 +62,12 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
     ? emitSvgDataStyleMutations(dataRules, dataConds.vars, "style")
     : null;
   const hasDataColor = Boolean(dataMut && dataMut.stmts.length > 0);
+  const dynDark = node.dynamic_dark_styles;
+  const dynHover = node.dynamic_states?.hovered;
   const hasDynColor = Boolean(dyn?.color);
+  const hasDynDarkColor = Boolean(dynDark?.color);
+  const hasDynHoverColor = Boolean(dynHover?.color);
+  const hasAnyDynColor = hasDynColor || hasDynDarkColor || hasDynHoverColor;
 
   const usedDataIndices = new Set<number>(dataMut?.usedIndices ?? []);
   const opacityStmts: string[] = [];
@@ -79,13 +86,26 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   if (dyn?.color) {
     dynLets.push(`let __draki_dyn_color: Option<iced::Color> = ${emitDynamicHexColor(dyn.color, ctx)};`);
   }
+  if (dynDark?.color) {
+    dynLets.push(
+      `let __draki_dyn_dark_color: Option<iced::Color> = ${emitDynamicHexColor(dynDark.color, ctx)};`,
+    );
+  }
+  if (dynHover?.color) {
+    dynLets.push(
+      `let __draki_dyn_hover_color: Option<iced::Color> = ${emitDynamicHexColor(dynHover.color, ctx)};`,
+    );
+  }
 
-  if (hasDataColor || hasDynColor) {
+  if (hasDataColor || hasAnyDynColor) {
     const needsIsDark =
-      Boolean(dataMut?.needsIsDark) || (Boolean(darkColor) && !colorTransition);
+      Boolean(dataMut?.needsIsDark) ||
+      (Boolean(darkColor) && !colorTransition) ||
+      hasDynDarkColor;
     const baseNeedsTheme = !color && !colorTransition;
     const needsTheme = needsIsDark || baseNeedsTheme;
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
+    const statusParam = hasDynHoverColor ? "status" : "_status";
     const lines: string[] = [];
     if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
     if (colorTransition && color && darkColor) {
@@ -106,8 +126,18 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
     if (hasDynColor) {
       lines.push("if let Some(__c) = __draki_dyn_color { style.color = Some(__c); }");
     }
+    if (hasDynDarkColor) {
+      lines.push(
+        "if is_dark && let Some(__c) = __draki_dyn_dark_color { style.color = Some(__c); }",
+      );
+    }
+    if (hasDynHoverColor) {
+      lines.push(
+        "if matches!(status, iced::widget::svg::Status::Hovered) && let Some(__c) = __draki_dyn_hover_color { style.color = Some(__c); }",
+      );
+    }
     lines.push("style");
-    expr += `.style(move |${themeParam}, _status| { ${lines.join(" ")} })`;
+    expr += `.style(move |${themeParam}, ${statusParam}| { ${lines.join(" ")} })`;
   } else if (colorTransition && color && darkColor) {
     expr += `.style(move |_theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t)) })`;
   } else if (darkColor) {
@@ -120,8 +150,13 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   }
 
   const animate = readString(node.props, "animate", "Svg");
-  if (animate === "spin") {
+  const dynRotRad = emitDynamicRotationRadiansExpr(node, ctx);
+  if (animate === "spin" && dynRotRad) {
+    expr += `.rotation(iced::Rotation::Floating(iced::Radians(anim.spin_radians() + (${dynRotRad}))))`;
+  } else if (animate === "spin") {
     expr += `.rotation(iced::Rotation::Floating(iced::Radians(anim.spin_radians())))`;
+  } else if (dynRotRad) {
+    expr += `.rotation(iced::Rotation::Floating(iced::Radians(${dynRotRad})))`;
   }
 
   const activeDataLets =
@@ -129,8 +164,13 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
       ? dataConds.lets.filter((_, idx) => usedDataIndices.has(idx))
       : [];
   const baseOpacity = readNumber(node.props, "opacity", "Svg");
-  if (dyn?.opacity) {
-    const dynOp = emitDynamicOpacity(dyn.opacity, ctx);
+  if (dyn?.opacity || dynDark?.opacity) {
+    const baseOpExpr = dyn?.opacity
+      ? emitDynamicOpacity(dyn.opacity, ctx)
+      : formatFloat(baseOpacity ?? 1);
+    const dynOp = dynDark?.opacity
+      ? `if theme_mode.is_dark() { ${emitDynamicOpacity(dynDark.opacity, ctx)} } else { ${baseOpExpr} }`
+      : baseOpExpr;
     const opExpr = animate === "pulse" ? `(${dynOp}) * anim.pulse()` : dynOp;
     expr += `.opacity(${opExpr})`;
     return wrapWithPreludeLets(expr, [...activeDataLets, ...dynLets]);
@@ -254,9 +294,21 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   }
 
   const opacity = readNumber(node.props, "opacity", "Image");
-  if (dyn?.opacity) expr += `.opacity(${emitDynamicOpacity(dyn.opacity, ctx)})`;
-  else if (opacity !== undefined && opacity !== 1) expr += `.opacity(${formatFloat(opacity)})`;
+  const dynDark = node.dynamic_dark_styles;
+  if (dyn?.opacity || dynDark?.opacity) {
+    const baseOp = dyn?.opacity ? emitDynamicOpacity(dyn.opacity, ctx) : formatFloat(opacity ?? 1);
+    const opExpr = dynDark?.opacity
+      ? `if theme_mode.is_dark() { ${emitDynamicOpacity(dynDark.opacity, ctx)} } else { ${baseOp} }`
+      : baseOp;
+    expr += `.opacity(${opExpr})`;
+  } else if (opacity !== undefined && opacity !== 1) {
+    expr += `.opacity(${formatFloat(opacity)})`;
+  }
+  const dynScale = emitDynamicScaleFactorExpr(dyn, dynDark, ctx);
   const scale = readNumber(node.props, "scale", "Image");
-  if (scale !== undefined) expr += `.scale(${formatFloat(scale)})`;
+  if (dynScale) expr += `.scale(${dynScale})`;
+  else if (scale !== undefined) expr += `.scale(${formatFloat(scale)})`;
+  const dynRotRad = emitDynamicRotationRadiansExpr(node, ctx);
+  if (dynRotRad) expr += `.rotation(iced::Rotation::Floating(iced::Radians(${dynRotRad})))`;
   return expr;
 }

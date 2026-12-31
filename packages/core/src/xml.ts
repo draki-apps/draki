@@ -34,6 +34,19 @@ function formatExprBrief(expr: IrExpr): string {
       return JSON.stringify(expr.value);
     case "literal_string_list":
       return `[${expr.values.join(",")}]`;
+    case "literal_struct":
+      return `{${Object.entries(expr.fields)
+        .map(([k, v]) => `${k}:${formatExprBrief(v)}`)
+        .join(",")}}`;
+    case "literal_struct_list":
+      return `[${expr.items
+        .map(
+          (item) =>
+            `{${Object.entries(item)
+              .map(([k, v]) => `${k}:${formatExprBrief(v)}`)
+              .join(",")}}`,
+        )
+        .join(",")}]`;
     case "op_call":
       return `${expr.op}(${expr.args.map(formatExprBrief).join(",")})`;
     case "method_call":
@@ -83,6 +96,8 @@ function formatLocalOp(op: LocalStateOp): string {
     case "toggle_struct_field":
     case "toggle_struct_at":
       return `${op.op}:${op.field}.${op.struct_field}`;
+    case "set_struct":
+      return `set_struct:${op.field}`;
     default:
       return `${op.op}:${op.field}`;
   }
@@ -302,6 +317,33 @@ function renderNode(node: IrNode, indent: number): string {
       const formatted = formatAttrValue(val);
       if (formatted !== null) {
         attrs.push(`dyn:${key}="${escapeXml(formatted)}"`);
+      }
+    }
+  }
+
+  if (node.dynamic_states) {
+    const prefixMap: Record<string, string> = {
+      hovered: "hover",
+      pressed: "active",
+      disabled: "disabled",
+    };
+    for (const [stateKey, stateProps] of Object.entries(node.dynamic_states)) {
+      if (!stateProps) continue;
+      const prefix = prefixMap[stateKey] ?? stateKey;
+      for (const [key, val] of Object.entries(stateProps)) {
+        const formatted = formatAttrValue(val);
+        if (formatted !== null) {
+          attrs.push(`dyn:${prefix}:${key}="${escapeXml(formatted)}"`);
+        }
+      }
+    }
+  }
+
+  if (node.dynamic_dark_styles) {
+    for (const [key, val] of Object.entries(node.dynamic_dark_styles)) {
+      const formatted = formatAttrValue(val);
+      if (formatted !== null) {
+        attrs.push(`dyn:dark:${key}="${escapeXml(formatted)}"`);
       }
     }
   }

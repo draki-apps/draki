@@ -1,4 +1,4 @@
-import { toSnakeCase } from "@draki/core";
+import { toSnakeCase, type LocalStructField } from "@draki/core";
 import {
   assertIdent,
   emitStructInitExpr,
@@ -40,6 +40,30 @@ export function emitAutoStateModule(
   const debugFields: string[] = [];
   const defaultHelperMethods: string[] = [];
 
+  const emitStructDefRecursive = (
+    structName: string,
+    structFields: readonly LocalStructField[],
+  ): void => {
+    for (const f of structFields) {
+      if ((f.kind === "struct" || f.kind === "struct_list") && f.struct_name && f.struct_fields) {
+        emitStructDefRecursive(f.struct_name, f.struct_fields);
+      }
+    }
+    const structIdent = assertIdent(structName, "struct");
+    if (emittedStructNames.has(structIdent)) return;
+    emittedStructNames.add(structIdent);
+    structDefs.push(
+      "    #[derive(Debug, Clone, PartialEq)]",
+      `    pub struct ${structIdent} {`,
+      ...structFields.map(
+        (f) =>
+          `        pub ${assertIdent(toSnakeCase(f.rust_name), "struct field")}: ${structFieldRustType(f.kind, f.struct_name)},`,
+      ),
+      "    }",
+      "",
+    );
+  };
+
   for (const decl of collector.decls) {
     const field = assertIdent(decl.id, "state field");
     const isIndexScoped = isDeclScopedByIndex(decl);
@@ -47,20 +71,7 @@ export function emitAutoStateModule(
     const scopedKeyType = isKeyScoped ? "String" : isIndexScoped ? "usize" : undefined;
 
     if (decl.kind === "struct" || decl.kind === "struct_list") {
-      const structIdent = assertIdent(decl.struct_name, "struct");
-      if (!emittedStructNames.has(structIdent)) {
-        emittedStructNames.add(structIdent);
-        structDefs.push(
-          "    #[derive(Debug, Clone, PartialEq)]",
-          `    pub struct ${structIdent} {`,
-          ...decl.fields.map(
-            (f) =>
-              `        pub ${assertIdent(toSnakeCase(f.rust_name), "struct field")}: ${structFieldRustType(f.kind)},`,
-          ),
-          "    }",
-          "",
-        );
-      }
+      emitStructDefRecursive(decl.struct_name, decl.fields);
     }
 
     switch (decl.kind) {

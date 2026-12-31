@@ -5,14 +5,15 @@ use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::config::{DrakiConfig, Engine};
 use crate::runner::{
     AmbientRustflags, build_cargo_command, build_engine_cfg_env, canonicalize_clean,
-    resolve_abs_path, run_codegen, spawn_in_process_group, strip_windows_verbatim_prefix,
+    resolve_abs_path, run_codegen_for_config, spawn_in_process_group,
+    strip_windows_verbatim_prefix,
 };
 
 /// Default port for the Draki Chrome-like DevTools server.
@@ -65,6 +66,7 @@ impl RecordEnvConfig {
 #[derive(Debug, Clone)]
 pub struct DevOptions {
     pub config: PathBuf,
+    pub engine: Option<Engine>,
     pub devtools_port: u16,
     pub iced_debug: bool,
     pub time_travel: bool,
@@ -95,7 +97,9 @@ pub fn is_watched_source_path(path: &Path) -> bool {
             prev_is_src = false;
             continue;
         };
-        if matches!(name, ".draki" | "node_modules" | "target" | ".git") {
+        if matches!(name, ".draki" | "node_modules" | "target" | ".git")
+            || name.starts_with(".draki.")
+        {
             return false;
         }
         if prev_is_src && name == "generated" {
@@ -337,13 +341,23 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let config = load_optional_json_config(&abs_config)?;
-    let mut engine = config.as_ref().map(|c| c.engine).unwrap_or(Engine::Iced);
-    let app_rel = config
+    let mut raw_config = load_optional_json_config(&abs_config)?;
+    if raw_config.is_none() && opts.engine.is_some() {
+        bail!("--engine is only supported with JSON draki.json configurations");
+    }
+    let mut resolved_config = raw_config
+        .as_ref()
+        .map(|raw| raw.resolve_for_engine(opts.engine))
+        .transpose()?;
+    let mut engine = resolved_config
+        .as_ref()
+        .map(|c| c.engine)
+        .unwrap_or(Engine::Iced);
+    let app_rel = resolved_config
         .as_ref()
         .map(|c| c.app_dir.as_str())
         .unwrap_or("./app");
-    let out_rel = config
+    let out_rel = resolved_config
         .as_ref()
         .map(|c| c.out_dir.as_str())
         .unwrap_or("./src/generated");
@@ -377,13 +391,30 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
     // terminates the child process group first while SIGINT/SIGTERM is still caught.
     let _signal_guard = shutdown_signal::Guard::install();
 
-    run_codegen(&project_dir, &abs_config, true)?;
+    run_codegen_for_config(
+        &project_dir,
+        &abs_config,
+        raw_config.as_ref(),
+        resolved_config.as_ref(),
+        true,
+    )?;
     if shutdown_signal::requested() {
         return Ok(());
     }
 
-    // Resolve both uncanonicalized and canonicalized forms of `out_dir` after initial codegen.
-    let ignored_out_dirs = resolve_ignored_out_dirs(&project_dir.join(out_rel));
+    // Resolve both uncanonicalized and canonicalized forms of all configured `out_dir`s after initial codegen.
+    let mut ignored_out_dirs = resolve_ignored_out_dirs(&project_dir.join(out_rel));
+    if let Some(raw) = &raw_config {
+        for target_ov in raw.targets.values() {
+            if let Some(target_out) = &target_ov.out_dir {
+                for dir in resolve_ignored_out_dirs(&project_dir.join(target_out)) {
+                    if !ignored_out_dirs.contains(&dir) {
+                        ignored_out_dirs.push(dir);
+                    }
+                }
+            }
+        }
+    }
 
     let mut child = ManagedChild::empty();
     if !opts.codegen_only {
@@ -405,27 +436,37 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
             .unwrap_or(&changed_path);
         println!("[draki dev] Change detected: {}", display_path.display());
 
-        if let Some(updated_engine) = reload_engine_if_json(&abs_config)
-            && updated_engine != engine
+        if let Some((updated_raw, updated_resolved)) =
+            reload_resolved_config_if_json(&abs_config, opts.engine)
         {
-            engine = updated_engine;
-            cargo_args = build_cargo_debug_args(&CargoDebugArgs {
-                subcommand: "run",
-                engine,
-                release: false,
-                devtools: true,
-                iced_debug: opts.iced_debug,
-                time_travel: opts.time_travel,
-            });
-            env_vars = build_dev_cargo_env(
-                engine,
-                opts.devtools_port,
-                &opts.record,
-                &ambient_rustflags,
-            );
+            if updated_resolved.engine != engine {
+                engine = updated_resolved.engine;
+                cargo_args = build_cargo_debug_args(&CargoDebugArgs {
+                    subcommand: "run",
+                    engine,
+                    release: false,
+                    devtools: true,
+                    iced_debug: opts.iced_debug,
+                    time_travel: opts.time_travel,
+                });
+                env_vars = build_dev_cargo_env(
+                    engine,
+                    opts.devtools_port,
+                    &opts.record,
+                    &ambient_rustflags,
+                );
+            }
+            raw_config = Some(updated_raw);
+            resolved_config = Some(updated_resolved);
         }
 
-        if let Err(err) = run_codegen(&project_dir, &abs_config, true) {
+        if let Err(err) = run_codegen_for_config(
+            &project_dir,
+            &abs_config,
+            raw_config.as_ref(),
+            resolved_config.as_ref(),
+            true,
+        ) {
             if shutdown_signal::requested() {
                 break;
             }
@@ -903,14 +944,24 @@ fn load_optional_json_config(abs_config: &Path) -> Result<Option<DrakiConfig>> {
     Ok(None)
 }
 
-fn reload_engine_if_json(abs_config: &Path) -> Option<Engine> {
+fn reload_resolved_config_if_json(
+    abs_config: &Path,
+    engine_override: Option<Engine>,
+) -> Option<(DrakiConfig, DrakiConfig)> {
     if !abs_config
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
     {
         return None;
     }
-    DrakiConfig::load(abs_config).ok().map(|cfg| cfg.engine)
+    let raw = DrakiConfig::load(abs_config).ok()?;
+    let resolved = raw.resolve_for_engine(engine_override).ok()?;
+    Some((raw, resolved))
+}
+
+#[cfg(test)]
+fn reload_engine_if_json(abs_config: &Path) -> Option<Engine> {
+    reload_resolved_config_if_json(abs_config, None).map(|(_, cfg)| cfg.engine)
 }
 
 fn canonicalize_or_keep(path: PathBuf) -> PathBuf {
@@ -937,8 +988,8 @@ mod tests {
             "src/main.rs",
             "src/generated.rs",
             "src/components/generated/helper.rs",
-            "/Users/dev/project/app/routes/settings/page.tsx",
-            "/Users/dev/project/app/PAGE.TSX",
+            "/workspace/project/app/routes/settings/page.tsx",
+            "/workspace/project/app/PAGE.TSX",
         ] {
             assert!(
                 is_watched_source_path(Path::new(accepted)),
@@ -953,9 +1004,11 @@ mod tests {
             "",
             ".tsx",
             "src/generated/mod.rs",
-            "/Users/dev/project/src/generated/routes/home.rs",
+            "/workspace/project/src/generated/routes/home.rs",
             "app/.draki/page.gen.ts",
-            "/Users/dev/project/app/settings/.draki/page.gen.ts",
+            "/workspace/project/app/settings/.draki/page.gen.ts",
+            ".draki.resolved.web.1234.1.json",
+            "/workspace/project/.draki.resolved.iced.99.2.json",
             "target/debug/build/demo/out.rs",
             "node_modules/@draki/core/src/index.ts",
             ".git/config.json",
@@ -2111,6 +2164,41 @@ mod tests {
             Some(crate::config::ConfigError::ParseFailed { path, .. }) if path == &json_cfg
         ));
         assert_eq!(reload_engine_if_json(&json_cfg), None);
+
+        // Multi-engine config respects explicit `--engine` override on reload.
+        fs::write(
+            &json_cfg,
+            r#"{
+                "engine": "iced",
+                "targets": {
+                    "iced": { "outDir": "./src/gen/iced" },
+                    "web": { "outDir": "./src/gen/web" }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(reload_resolved_config_if_json(&ts_cfg, Some(Engine::Web)).is_none());
+
+        let (raw_reloaded, web_reloaded) =
+            reload_resolved_config_if_json(&json_cfg, Some(Engine::Web))
+                .expect("web target should reload");
+        assert!(
+            raw_reloaded.is_multi_engine(),
+            "raw config must retain multi-engine targets so codegen materializes on reload"
+        );
+        assert_eq!(raw_reloaded.targets.len(), 2);
+        assert_eq!(web_reloaded.engine, Engine::Web);
+        assert_eq!(web_reloaded.out_dir, "./src/gen/web");
+        assert!(web_reloaded.targets.is_empty());
+
+        let (raw_default, default_reloaded) = reload_resolved_config_if_json(&json_cfg, None)
+            .expect("default target should reload");
+        assert!(raw_default.is_multi_engine());
+        assert_eq!(default_reloaded.engine, Engine::Iced);
+        assert_eq!(default_reloaded.out_dir, "./src/gen/iced");
+        assert!(default_reloaded.targets.is_empty());
+
+        assert!(reload_resolved_config_if_json(&json_cfg, Some(Engine::Gpui)).is_none());
     }
 
     #[test]

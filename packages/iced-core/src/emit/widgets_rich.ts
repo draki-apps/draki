@@ -1,6 +1,6 @@
 import { StaticEvalError, toSnakeCase, type IrNode } from "@draki/core";
 import type { EmitViewContext, NodeEmitter } from "./context.ts";
-import { emitDynamicFixedLength, emitDynamicPixels } from "./dynamic_style.ts";
+import { emitDynamicFixedLength, emitDynamicPixels, wrapWithPreludeLets } from "./dynamic_style.ts";
 import { emitKeyStringExpr, emitStateReadExpr } from "./expr.ts";
 import {
   emitAsStrExpr,
@@ -211,8 +211,9 @@ export function emitVerticalSlider(node: IrNode, ctx: EmitViewContext): string {
   if (width && width.mode === "fixed") expr += `.width(${formatFloat(width.value)})`;
   const height = readLength(node.props, "height", "VerticalSlider");
   if (height) expr += `.height(${emitLength(height)})`;
-  expr += emitSliderStyle(node);
-  return expr;
+  const sliderStyle = emitSliderStyle(node, ctx);
+  expr += sliderStyle.suffix;
+  return wrapWithPreludeLets(expr, sliderStyle.lets);
 }
 
 export function emitMouseArea(
@@ -376,7 +377,10 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
           ? `&${emitKeyStringExpr(scoped.keyExpr, ctx)}`
           : `&${assertIdent(scoped.indexVar, "loop index")}`;
       if (scoped.structField) {
-        const rf = assertIdent(toSnakeCase(scoped.structField.rust_name), "field");
+        const rf =
+          scoped.rustFieldPath && scoped.rustFieldPath.length > 0
+            ? scoped.rustFieldPath.join(".")
+            : assertIdent(toSnakeCase(scoped.structField.rust_name), "field");
         selectionExpr = `${base}.get(${keyRef}).map(|__s| &__s.${rf}).filter(|s| !s.is_empty())`;
       } else {
         selectionExpr = `${base}.get(${keyRef}).filter(|s| !s.is_empty())`;

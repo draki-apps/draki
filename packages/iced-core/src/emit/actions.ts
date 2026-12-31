@@ -1,8 +1,10 @@
 import {
   StaticEvalError,
   toPascalCase,
+  toSnakeCase,
   type IrExpr,
   type IrValue,
+  type LocalStructField,
   type PrimitiveTag,
 } from "@draki/core";
 import {
@@ -20,6 +22,7 @@ import { COPY_RETURN_OPS, STRING_RETURN_OPS, USIZE_RETURN_OPS } from "./ops.ts";
 import {
   assertIdent,
   escapeRustString,
+  findStructFieldsByName,
   formatFloat,
   getLoopVarInfo,
   isDeclScopedByIndex,
@@ -27,6 +30,7 @@ import {
   isScopedLocalStateInfo,
   lookupEffectiveLocalStateKind,
   lookupLocalStateDecl,
+  lookupLocalStateInfo,
   loopItemExpr,
   statePathExpr,
 } from "./primitives.ts";
@@ -150,6 +154,88 @@ function emitLocalContractAction(
       : variant;
   const inner = `${enumPath}::${variantWithArgs}`;
   return ctx.dataMsgWrap ? ctx.dataMsgWrap(inner) : inner;
+}
+
+function qualifyUiStruct(structName: string, ctx: EmitViewContext): string {
+  const ident = assertIdent(structName, "struct");
+  const modPath =
+    ctx.uiModPath ??
+    (() => {
+      const mp = ctx.uiMsgPath ?? ctx.mode.msgPath;
+      if (!mp) return undefined;
+      const idx = mp.indexOf("::");
+      return idx > 0 ? mp.slice(0, idx) : undefined;
+    })();
+  return modPath ? `${assertIdent(modPath, "module")}::${ident}` : ident;
+}
+
+function emitStructuralStructFields(
+  srcExpr: string,
+  structName: string,
+  fields: readonly LocalStructField[],
+  ctx: EmitViewContext,
+  depth: number,
+): string {
+  const qualName = qualifyUiStruct(structName, ctx);
+  const assigns = fields.map((f) => {
+    const rf = assertIdent(toSnakeCase(f.rust_name), "struct field");
+    const fieldAccess = `${srcExpr}.${rf}`;
+    switch (f.kind) {
+      case "bool":
+        return `${rf}: ${fieldAccess}`;
+      case "int":
+        return `${rf}: (${fieldAccess}) as i32`;
+      case "float":
+        return `${rf}: (${fieldAccess}) as f32`;
+      case "string":
+      case "string_list":
+        return `${rf}: ${fieldAccess}.clone()`;
+      case "struct":
+        if (!f.struct_name || !f.struct_fields) {
+          throw new StaticEvalError(`Nested struct field "${rf}" missing struct metadata.`);
+        }
+        return `${rf}: ${emitStructuralStructFields(fieldAccess, f.struct_name, f.struct_fields, ctx, depth + 1)}`;
+      case "struct_list": {
+        if (!f.struct_name || !f.struct_fields) {
+          throw new StaticEvalError(`Nested struct_list field "${rf}" missing struct metadata.`);
+        }
+        const itVar = `__it${depth}`;
+        return `${rf}: ${fieldAccess}.iter().map(|${itVar}| ${emitStructuralStructFields(itVar, f.struct_name, f.struct_fields, ctx, depth + 1)}).collect()`;
+      }
+    }
+  });
+  return `${qualName} { ${assigns.join(", ")} }`;
+}
+
+function emitLiteralStructArg(
+  structName: string,
+  fields: readonly LocalStructField[],
+  rawFields: Record<string, IrExpr>,
+  ctx: EmitViewContext,
+): string {
+  const qualName = qualifyUiStruct(structName, ctx);
+  const assigns = fields.map((f) => {
+    const rf = assertIdent(toSnakeCase(f.rust_name), "struct field");
+    const fieldExpr = Object.prototype.hasOwnProperty.call(rawFields, f.rust_name)
+      ? rawFields[f.rust_name]
+      : rawFields[f.name];
+    if (!fieldExpr) {
+      throw new StaticEvalError(
+        `literal_struct for "${structName}" is missing field "${f.rust_name}".`,
+      );
+    }
+    const valCode = emitRuntimeExprArg(
+      {
+        kind: f.kind,
+        expr: fieldExpr,
+        ...(f.struct_name ? { structName: f.struct_name } : {}),
+        ...(f.struct_fields ? { structFields: f.struct_fields } : {}),
+      },
+      ctx,
+    );
+    return `${rf}: ${valCode}`;
+  });
+  return `${qualName} { ${assigns.join(", ")} }`;
 }
 
 function emitRuntimeExprArg(
@@ -281,6 +367,121 @@ function emitRuntimeExprArg(
       return `${loopItemExpr(expr.var_name, expr.path)}.clone()`;
     }
     const code = emitIrExpr(expr, ctx);
+    if (ctx.hoistPool?.isHoistedIdent(code)) return `${code}.clone()`;
+    return code;
+  }
+  if (kind === "struct") {
+    const targetStructName =
+      payload.structName ?? (expr.kind === "literal_struct" ? expr.struct_name : undefined);
+    const targetFields =
+      payload.structFields ??
+      findStructFieldsByName(ctx.autoMessages?.decls, targetStructName);
+    if (expr.kind === "literal_struct") {
+      if (!targetStructName || !targetFields) {
+        throw new StaticEvalError(`literal_struct payload is missing target struct metadata.`);
+      }
+      return emitLiteralStructArg(targetStructName, targetFields, expr.fields, ctx);
+    }
+    if (expr.kind === "state") {
+      const info = lookupLocalStateInfo(expr.path, ctx, expr.source);
+      const srcStructName = info?.structField
+        ? info.structField.struct_name
+        : info?.decl.kind === "struct"
+          ? info.decl.struct_name
+          : undefined;
+      const scoped = isScopedLocalStateInfo(
+        expr.path,
+        ctx,
+        expr.source,
+        expr.index_var,
+        expr.key_expr,
+      );
+      if (srcStructName && targetStructName && srcStructName === targetStructName) {
+        if (scoped) {
+          return `${emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)}.clone()`;
+        }
+        return `${statePathExpr(expr.path, ctx, expr.source)}.clone()`;
+      }
+      if (targetStructName && targetFields) {
+        const srcRef = scoped
+          ? emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)
+          : `&${statePathExpr(expr.path, ctx, expr.source)}`;
+        return `{ let __src0 = ${srcRef}; ${emitStructuralStructFields("__src0", targetStructName, targetFields, ctx, 0)} }`;
+      }
+      return scoped
+        ? `${emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)}.clone()`
+        : `${statePathExpr(expr.path, ctx, expr.source)}.clone()`;
+    }
+    if (expr.kind === "loop_item") {
+      const code = loopItemExpr(expr.var_name, expr.path);
+      if (targetStructName && targetFields) {
+        return `{ let __src0 = &${code}; ${emitStructuralStructFields("__src0", targetStructName, targetFields, ctx, 0)} }`;
+      }
+      return `${code}.clone()`;
+    }
+    const code = emitIrExpr(expr, ctx);
+    if (targetStructName && targetFields) {
+      return `{ let __src0 = &(${code}); ${emitStructuralStructFields("__src0", targetStructName, targetFields, ctx, 0)} }`;
+    }
+    return ctx.hoistPool?.isHoistedIdent(code) ? `${code}.clone()` : code;
+  }
+  if (kind === "struct_list") {
+    const targetStructName =
+      payload.structName ?? (expr.kind === "literal_struct_list" ? expr.struct_name : undefined);
+    const targetFields =
+      payload.structFields ??
+      findStructFieldsByName(ctx.autoMessages?.decls, targetStructName);
+    if (expr.kind === "literal_struct_list") {
+      if (expr.items.length === 0) return "Vec::new()";
+      if (!targetStructName || !targetFields) {
+        throw new StaticEvalError(`literal_struct_list payload is missing target struct metadata.`);
+      }
+      const items = expr.items.map((row) =>
+        emitLiteralStructArg(targetStructName, targetFields, row, ctx),
+      );
+      return `vec![${items.join(", ")}]`;
+    }
+    if (expr.kind === "state") {
+      const info = lookupLocalStateInfo(expr.path, ctx, expr.source);
+      const srcStructName = info?.structField
+        ? info.structField.struct_name
+        : info?.decl.kind === "struct_list"
+          ? info.decl.struct_name
+          : undefined;
+      const scoped = isScopedLocalStateInfo(
+        expr.path,
+        ctx,
+        expr.source,
+        expr.index_var,
+        expr.key_expr,
+      );
+      if (srcStructName && targetStructName && srcStructName === targetStructName) {
+        if (scoped) {
+          return `${emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)}.to_vec()`;
+        }
+        return `${statePathExpr(expr.path, ctx, expr.source)}.clone()`;
+      }
+      if (targetStructName && targetFields) {
+        const srcIterTarget = scoped
+          ? emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)
+          : statePathExpr(expr.path, ctx, expr.source);
+        return `${srcIterTarget}.iter().map(|__it0| ${emitStructuralStructFields("__it0", targetStructName, targetFields, ctx, 1)}).collect()`;
+      }
+      return scoped
+        ? `${emitStateReadExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)}.to_vec()`
+        : `${statePathExpr(expr.path, ctx, expr.source)}.clone()`;
+    }
+    if (expr.kind === "loop_item") {
+      const code = loopItemExpr(expr.var_name, expr.path);
+      if (targetStructName && targetFields) {
+        return `${code}.iter().map(|__it0| ${emitStructuralStructFields("__it0", targetStructName, targetFields, ctx, 1)}).collect()`;
+      }
+      return `${code}.clone()`;
+    }
+    const code = emitIrExpr(expr, ctx);
+    if (targetStructName && targetFields) {
+      return `(${code}).iter().map(|__it0| ${emitStructuralStructFields("__it0", targetStructName, targetFields, ctx, 1)}).collect()`;
+    }
     if (ctx.hoistPool?.isHoistedIdent(code)) return `${code}.clone()`;
     return code;
   }

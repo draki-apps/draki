@@ -18,7 +18,9 @@ import {
 import {
   emitDynamicFixedLength,
   emitDynamicPixels,
+  emitGuardedStmts,
   emitTextDynamicStyleInfo,
+  emitTextOpacityCascade,
   wrapWithPreludeLets,
 } from "./dynamic_style.ts";
 import {
@@ -96,6 +98,8 @@ function scanLoopUsage(
         scanExpr(op.expr);
       } else if (op.op === "remove_at" && op.index_expr) {
         scanExpr(op.index_expr);
+      } else if (op.op === "set_struct") {
+        scanExpr(op.value);
       } else if (op.op === "set_struct_field") {
         scanExpr(op.value);
       } else if (op.op === "push_struct") {
@@ -103,6 +107,7 @@ function scanLoopUsage(
       } else if (op.op === "update_struct_at") {
         scanExpr(op.index);
         for (const v of Object.values(op.fields)) scanExpr(v);
+        for (const nf of op.nested_fields ?? []) scanExpr(nf.value);
       } else if (op.op === "toggle_struct_at") {
         scanExpr(op.index);
       } else if (op.op === "clipboard_write") {
@@ -187,6 +192,17 @@ function scanLoopUsage(
     }
     if (n.dynamic_styles) {
       for (const val of Object.values(n.dynamic_styles)) {
+        scanValue(val);
+      }
+    }
+    if (n.dynamic_states) {
+      for (const stateMap of Object.values(n.dynamic_states)) {
+        if (!stateMap) continue;
+        for (const val of Object.values(stateMap)) scanValue(val);
+      }
+    }
+    if (n.dynamic_dark_styles) {
+      for (const val of Object.values(n.dynamic_dark_styles)) {
         scanValue(val);
       }
     }
@@ -431,7 +447,9 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
     ? emitTextDataStyleMutations(dataRules, dataConds.vars, "style")
     : null;
   const hasDataStyles = Boolean(dataMut && dataMut.stmts.length > 0);
-  const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style");
+  const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style", "dyn");
+  const dynDarkText = emitTextDynamicStyleInfo(node.dynamic_dark_styles, ctx, "style", "dyn_dark");
+  const textOpCascade = emitTextOpacityCascade("style", dynText, dynDarkText);
 
   const preludeLets: string[] = [];
   if (dataConds && hasDataStyles && dataMut) {
@@ -443,6 +461,7 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
     !colorTransition &&
     !pulse &&
     !darkColor &&
+    !dynDarkText.hasAny &&
     dynText.hasColor &&
     !dynText.hasOpacity &&
     dynText.colorExpr
@@ -451,11 +470,13 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
       ? `${dynText.colorExpr}.or(Some(${emitColor(color)}))`
       : dynText.colorExpr;
     expr += `.color_maybe(${colorOptExpr})`;
-  } else if (hasDataStyles || dynText.hasAny) {
-    preludeLets.push(...dynText.lets);
+  } else if (hasDataStyles || dynText.hasAny || dynDarkText.hasAny) {
+    preludeLets.push(...dynText.lets, ...dynDarkText.lets);
     const needsIsDark =
-      Boolean(dataMut?.needsIsDark) || (Boolean(darkColor) && !colorTransition);
-    const needsTheme = needsIsDark || pulse || dynText.hasOpacity;
+      Boolean(dataMut?.needsIsDark) ||
+      (Boolean(darkColor) && !colorTransition) ||
+      dynDarkText.hasAny;
+    const needsTheme = needsIsDark || pulse || dynText.hasOpacity || dynDarkText.hasOpacity;
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
     const lines: string[] = [];
     if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
@@ -474,7 +495,11 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
       lines.push("let mut style = iced::widget::text::Style::default();");
     }
     if (dataMut) lines.push(...dataMut.stmts);
-    lines.push(...dynText.stmts);
+    lines.push(...dynText.colorStmts);
+    if (dynDarkText.colorStmts.length > 0) {
+      lines.push(emitGuardedStmts("is_dark", dynDarkText.colorStmts));
+    }
+    if (textOpCascade) lines.push(textOpCascade);
     if (pulse) {
       lines.push(
         "style.color = Some(style.color.unwrap_or_else(|| theme.palette().text).scale_alpha(anim.pulse()));",
@@ -550,8 +575,9 @@ export function emitScrollArea(
   const height = readLength(node.props, "height", "ScrollArea");
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
-  expr += emitScrollAreaStyle(node);
-  return expr;
+  const scrollStyle = emitScrollAreaStyle(node, ctx);
+  expr += scrollStyle.suffix;
+  return wrapWithPreludeLets(expr, scrollStyle.lets);
 }
 
 export function emitSpacer(node: IrNode, ctx?: EmitViewContext): string {

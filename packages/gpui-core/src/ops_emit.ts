@@ -2,6 +2,7 @@ import {
   toSnakeCase,
   type IrExpr,
   type LocalStateDecl,
+  type LocalStructField,
   type LocalStructFieldKind,
 } from "@draki/core";
 import { isLoopItemOwned, type EmitViewContext } from "./emit/context.ts";
@@ -9,6 +10,7 @@ import {
   assertIdent,
   formatFloat,
   loopItemExpr,
+  resolveNestedStructField,
   type StateSource,
 } from "./emit/primitives.ts";
 
@@ -80,6 +82,11 @@ export interface OpEmitCallbacks {
     ctx: EmitViewContext,
     source?: StateSource,
   ) => LocalStateDecl["kind"] | LocalStructFieldKind | undefined;
+  lookupStructFields?: (
+    path: string[],
+    ctx: EmitViewContext,
+    source?: StateSource,
+  ) => readonly LocalStructField[] | undefined;
 }
 
 export function emitOpVarExpr(
@@ -189,10 +196,15 @@ function emitMapLambdaArg(
   const body = lambdaArg.body;
   if (body.kind === "op_var") {
     const code = emitOpVarExpr(body, false);
-    if (body.path && body.path.length === 1 && listArg.kind === "state") {
-      const listDecl = cb.lookupDecl(listArg.path, ctx, listArg.source);
-      if (listDecl?.kind === "struct_list") {
-        const field = listDecl.fields.find((f) => f.rust_name === toSnakeCase(body.path![0]!));
+    if (body.path && body.path.length >= 1 && listArg.kind === "state") {
+      const structFields = cb.lookupStructFields
+        ? cb.lookupStructFields(listArg.path, ctx, listArg.source)
+        : (() => {
+            const listDecl = cb.lookupDecl(listArg.path, ctx, listArg.source);
+            return listDecl?.kind === "struct_list" ? listDecl.fields : undefined;
+          })();
+      if (structFields) {
+        const field = resolveNestedStructField(structFields, body.path);
         if (field && (field.kind === "bool" || field.kind === "int" || field.kind === "float")) {
           return `|${params.join(", ")}| ${code}`;
         }
@@ -333,6 +345,10 @@ export function exprUsesLoopIndex(expr: IrExpr): boolean {
       return true;
     case "state":
       return Boolean(expr.index_var) || (expr.key_expr ? exprUsesLoopIndex(expr.key_expr) : false);
+    case "literal_struct":
+      return Object.values(expr.fields).some((v) => exprUsesLoopIndex(v));
+    case "literal_struct_list":
+      return expr.items.some((row) => Object.values(row).some((v) => exprUsesLoopIndex(v)));
     case "method_call":
     case "op_call":
       return expr.args.some((a) => exprUsesLoopIndex(a));
@@ -349,6 +365,10 @@ export function exprUsesLoopItem(expr: IrExpr): boolean {
       return true;
     case "state":
       return expr.key_expr ? exprUsesLoopItem(expr.key_expr) : false;
+    case "literal_struct":
+      return Object.values(expr.fields).some((v) => exprUsesLoopItem(v));
+    case "literal_struct_list":
+      return expr.items.some((row) => Object.values(row).some((v) => exprUsesLoopItem(v)));
     case "method_call":
     case "op_call":
       return expr.args.some((a) => exprUsesLoopItem(a));
@@ -368,6 +388,10 @@ export function exprUsesOpVar(
       return !bound.has(expr.name);
     case "state":
       return expr.key_expr ? exprUsesOpVar(expr.key_expr, bound) : false;
+    case "literal_struct":
+      return Object.values(expr.fields).some((v) => exprUsesOpVar(v, bound));
+    case "literal_struct_list":
+      return expr.items.some((row) => Object.values(row).some((v) => exprUsesOpVar(v, bound)));
     case "method_call":
     case "op_call":
       return expr.args.some((a) => exprUsesOpVar(a, bound));

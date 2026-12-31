@@ -85,7 +85,7 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
     `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().child(${inputChain})`,
     node,
     ctx,
-    { axisMode: "none" },
+    { axisMode: "none", hoverable: true },
   );
   const aliasStmt = explicitId
     ? ` inputs.register_focus_alias(${escapeRustString(explicitId)}, ${keyExpr});`
@@ -111,7 +111,7 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
     `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().flex_1().child(${textareaExpr})`,
     node,
     ctx,
-    { axisMode: "none" },
+    { axisMode: "none", hoverable: true },
   );
   const aliasStmt = explicitId
     ? ` inputs.register_focus_alias(${escapeRustString(explicitId)}, ${keyExpr});`
@@ -273,7 +273,7 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
       expr += `.on_change({ let __draki_app = cx.entity(); let __val = (${valueExpr}).to_string(); ${preLet}move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
     }
   }
-  return `${applyGpuiStyles(expr, node, ctx, { axisMode: "none" })}.into_any_element()`;
+  return `${applyGpuiStyles(expr, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
 function emitSelectOptionsVecExpr(
@@ -419,7 +419,7 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
     const variant = map[fit] ?? "Contain";
     base += `.object_fit(gpui::ObjectFit::${variant})`;
   }
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
 export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
@@ -427,7 +427,7 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   if (!xml) throw new StaticEvalError(`<Svg> requires static "content" SVG XML string.`);
   const constName = internSvg(xml, ctx);
   const base = `gpui::svg().data(${constName})`;
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
 export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
@@ -530,7 +530,7 @@ export function emitMouseArea(
   }
 
   base += `.child(${emitSingleOrColElement(node.children, "MouseArea", ctx, emitNode)})`;
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
 export function emitTable(
@@ -586,7 +586,7 @@ export function emitTable(
   }
 
   const base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().w_full().child(${headerRow}).children(${rowsExpr})`;
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "column" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "column", hoverable: true })}.into_any_element()`;
 }
 
 export function emitPaneGrid(
@@ -611,7 +611,7 @@ export function emitPaneGrid(
   });
 
   const base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col().size_full().child(${groupFn}${panels.join("")})`;
-  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;
+  return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
 export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {

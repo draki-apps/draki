@@ -9,10 +9,68 @@ Draki ships three composable component layers so you can choose maximum cross-en
 
 Available across GPUI, Iced, and Web engines:
 
-- **Layout**: `Container`, `Column`, `Row`, `Stack`, `Spacer`, `ScrollArea`
-- **Content**: `Text`, `Svg`, `Image`
-- **Controls**: `Button`, `TextInput`, `Checkbox`, `Radio`, `Select`, `Slider`, `Link`, `Tooltip`
-- **Flow**: `Show`, `batch()`, `useUiState`, `useRoute`, `useTheme`, `useWindowTitle`, `useShortcut`
+- **Layout**: `Container`, `Column`, `Row`, `Stack`, `Grid`, `Spacer`, `Divider`, `ScrollArea`, `Opaque`, `PaneGrid`
+- **Content & Media**: `Text`, `RichText`, `Span`, `Markdown`, `Svg`, `Image`, `QrCode`, `Lottie`, `Table`
+- **Controls**: `Button`, `Input`, `TextEditor`, `Checkbox`, `Switch`, `Radio`, `Select`, `ComboBox`, `Slider`, `Progress`, `Link`, `Tooltip`, `Modal`, `MouseArea`
+- **Flow & Hooks**: `Show`, `For` (keyed & unkeyed), `batch()`, `useUiState`, `structSchema`, `createContext`, `useContext`, `useEngine`, `useTarget`, `useRoute`, `useTheme`, `useWindowTitle`, `useShortcut`, `useTextEditor`, `useMarkdown`
+
+### Rich Interactive Primitives Across Desktop & Web
+
+All three engines (`gpui`, `iced`, and `web`) share unified rich primitives:
+
+```tsx
+import {
+  ComboBox,
+  Markdown,
+  PaneGrid,
+  Text,
+  TextEditor,
+  Tooltip,
+  useUiState,
+} from "@draki/core";
+
+const [selectedLang, setSelectedLang] = useUiState("Rust", "selectedLang");
+const [code, setCode] = useUiState("fn main() {}", "code");
+
+<PaneGrid
+  axis="horizontal"
+  ratio={0.5}
+  panes={[
+    {
+      title: "Editor",
+      content: (
+        <TextEditor
+          initialValue="fn main() {}"
+          highlight="rust"
+          placeholder="Write Rust..."
+        />
+      ),
+    },
+    {
+      title: "Preview",
+      content: (
+        <Tooltip content={<Text>Rendered Markdown preview</Text>} position="bottom" delay={200}>
+          <Markdown source={code} size={15} onLinkClick={actions.openLink} />
+        </Tooltip>
+      ),
+    },
+  ]}
+/>
+
+<ComboBox
+  options={["Rust", "TypeScript", "Markdown", "JSON"]}
+  value={selectedLang}
+  placeholder="Filter language..."
+  onSelect={setSelectedLang}
+/>
+```
+
+- **`<ComboBox>`**: searchable filterable dropdown with `options`, `value`, `onSelect`, `onQueryChange`, and `disabled` across GPUI, Iced, and Web.
+- **`<Tooltip>`**: supports both string labels and custom widget `content` nodes with `position` (`"top" | "bottom" | "left" | "right" | "follow"`), `delay` (ms), and `gap`.
+- **`<Markdown>`**: accepts `content` or reactive `source`, `size` (base font size in px), and `onLinkClick`.
+- **`<PaneGrid>`**: interactive draggable split panes with `axis` (`"horizontal" | "vertical"`), initial `ratio`, `onResize`, and `onDrag`.
+- **`<TextEditor>`**: supports `highlight` (e.g. `"rust"`, `"ts"`, `"md"`, `"json"`, `"css"`, `"html"`), `syncPreview`, and `dirtyFlag`.
+- **`<Lottie>`**: renders baked vector animations natively via GPU paths on GPUI (`DrakiLottie`), Iced, and SVG on Web.
 
 ## 2. Target-Agnostic UI Library (`@draki/ui`)
 

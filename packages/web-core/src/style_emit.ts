@@ -391,6 +391,41 @@ export function emitDynamicStyleMethods(
         methods.push(`.custom_prop("border-color", ${str})`);
         break;
       }
+      case "scale": {
+        const num = emitFloatValueExpr(val, ctx);
+        methods.push(`.scale(${num})`);
+        break;
+      }
+      case "scale_x": {
+        const num = emitFloatValueExpr(val, ctx);
+        methods.push(`.scale_x(${num})`);
+        break;
+      }
+      case "scale_y": {
+        const num = emitFloatValueExpr(val, ctx);
+        methods.push(`.scale_y(${num})`);
+        break;
+      }
+      case "rotate": {
+        const num = emitFloatValueExpr(val, ctx);
+        methods.push(`.rotate_deg(${num})`);
+        break;
+      }
+      case "translate_x": {
+        const num = emitFloatValueExpr(val, ctx);
+        methods.push(`.translate_x(${num})`);
+        break;
+      }
+      case "translate_y": {
+        const num = emitFloatValueExpr(val, ctx);
+        methods.push(`.translate_y(${num})`);
+        break;
+      }
+      case "transform": {
+        const str = emitOwnedStringExpr(val, ctx);
+        methods.push(`.transform(${str})`);
+        break;
+      }
       default:
         throw new StaticEvalError(
           `Unsupported dynamic inline style "${key}" on <${tag}> in @draki/web-core.`,
@@ -556,14 +591,14 @@ export function applyWebStyles(
     ...emitVisualStyleMethods(node.props, node.tag),
   ];
   const dynamicMethods = emitDynamicStyleMethods(node.dynamic_styles, node.tag, ctx);
-  const dynamicStyleExpr = buildWebStyleExpr(dynamicMethods);
 
   const darkDiff = diffDarkProps(node.props, node.dark?.props);
-  const darkStyleExpr = buildWebStyleExpr(
-    emitVisualStyleMethods(darkDiff, node.tag, node.props),
-  );
+  const staticDarkMethods = emitVisualStyleMethods(darkDiff, node.tag, node.props);
+  const dynamicDarkMethods = emitDynamicStyleMethods(node.dynamic_dark_styles, node.tag, ctx);
+  const combinedDarkStyleExpr = buildWebStyleExpr([...staticDarkMethods, ...dynamicDarkMethods]);
 
   const states = node.states as ExtendedStateMap | undefined;
+  const dynamicStates = node.dynamic_states as ExtendedStateMap | undefined;
   const darkStates = node.dark?.states as ExtendedStateMap | undefined;
 
   const pseudoSpecs: Array<{
@@ -577,13 +612,14 @@ export function applyWebStyles(
 
   const staticPseudoChains: string[] = [];
   const darkPseudoStmts: string[] = [];
-  let needsDarkVar = Boolean(darkStyleExpr);
+  let needsDarkVar = false;
 
   if (opts.interactive !== false) {
     for (const { stateKey, methodName } of pseudoSpecs) {
-      const lightPseudo = buildWebStyleExpr(
-        emitVisualStyleMethods(states?.[stateKey], node.tag, node.props),
-      );
+      const lightPseudo = buildWebStyleExpr([
+        ...emitVisualStyleMethods(states?.[stateKey], node.tag, node.props),
+        ...emitDynamicStyleMethods(dynamicStates?.[stateKey], node.tag, ctx),
+      ]);
       if (lightPseudo) {
         staticPseudoChains.push(`.${methodName}(${lightPseudo})`);
       }
@@ -621,11 +657,14 @@ export function applyWebStyles(
       );
     }
     if (rLight) {
-      dataStmts.push(`if ${v} { __el = __el.style(${rLight}); }`);
+      dataStmts.push(
+        combinedDarkStyleExpr
+          ? `if ${v} { __el = __el.style(${rLight}).dark_style(${rLight}); }`
+          : `if ${v} { __el = __el.style(${rLight}); }`,
+      );
     }
     if (rDark) {
-      needsDarkVar = true;
-      dataStmts.push(`if ${v} && __draki_dark { __el = __el.style(${rDark}); }`);
+      dataStmts.push(`if ${v} { __el = __el.dark_style(${rDark}); }`);
     }
 
     if (opts.interactive !== false) {
@@ -657,41 +696,35 @@ export function applyWebStyles(
   );
   const hasDisabledStyles =
     Boolean(opts.disabledExpr) && Boolean(disabledLight || disabledDark);
-  if (hasDisabledStyles && disabledDark) {
-    needsDarkVar = true;
-  }
 
-  if (!needsDarkVar && dataLets.length === 0 && !hasDisabledStyles && darkPseudoStmts.length === 0) {
-    const mergedStyleExpr = buildWebStyleExpr([...baseMethods, ...dynamicMethods]);
-    const staticSuffix =
-      attrChain +
-      (mergedStyleExpr ? `.style(${mergedStyleExpr})` : "") +
-      staticPseudoChains.join("");
-    return `${baseExpr}${staticSuffix}`;
-  }
-
-  const baseStyleExpr = buildWebStyleExpr(baseMethods);
+  const mergedStyleExpr = buildWebStyleExpr([...baseMethods, ...dynamicMethods]);
+  const darkSuffix = combinedDarkStyleExpr ? `.dark_style(${combinedDarkStyleExpr})` : "";
   const staticSuffix =
     attrChain +
-    (baseStyleExpr ? `.style(${baseStyleExpr})` : "") +
+    (mergedStyleExpr ? `.style(${mergedStyleExpr})` : "") +
+    darkSuffix +
     staticPseudoChains.join("");
+
+  if (!needsDarkVar && dataLets.length === 0 && !hasDisabledStyles && darkPseudoStmts.length === 0) {
+    return `${baseExpr}${staticSuffix}`;
+  }
 
   const stmts: string[] = [];
   if (needsDarkVar) stmts.push("let __draki_dark = theme_mode.is_dark();");
   stmts.push(...dataLets);
   stmts.push(`let mut __el = ${baseExpr}${staticSuffix};`);
-  if (darkStyleExpr) {
-    stmts.push(`if __draki_dark { __el = __el.style(${darkStyleExpr}); }`);
-  }
-  if (dynamicStyleExpr) {
-    stmts.push(`__el = __el.style(${dynamicStyleExpr});`);
-  }
   stmts.push(...darkPseudoStmts);
   stmts.push(...dataStmts);
   if (hasDisabledStyles && opts.disabledExpr) {
     const dParts: string[] = [];
-    if (disabledLight) dParts.push(`__el = __el.style(${disabledLight});`);
-    if (disabledDark) dParts.push(`if __draki_dark { __el = __el.style(${disabledDark}); }`);
+    if (disabledLight) {
+      dParts.push(
+        combinedDarkStyleExpr
+          ? `__el = __el.style(${disabledLight}).dark_style(${disabledLight});`
+          : `__el = __el.style(${disabledLight});`,
+      );
+    }
+    if (disabledDark) dParts.push(`__el = __el.dark_style(${disabledDark});`);
     stmts.push(`if ${opts.disabledExpr} { ${dParts.join(" ")} }`);
   }
   stmts.push("__el");

@@ -1,14 +1,38 @@
 //! Declarative `draki-web-core` windowed virtual list, grid, and table adapters backed by
 //! [`crate::Virtualizer`].
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use draki_web_core::{
     WebLength, WebNode, WebNodeKind, WebOverflow, WebStyle, column, container, row, scroll_area,
 };
 
 use crate::options::VirtualItem;
+pub use crate::window::{
+    ITEM_MEASURE_EPSILON, VirtualItemMeasurement, VirtualItemSizeCache, apply_item_measurement,
+};
 use crate::window::{
     VirtualLaneSlice, VirtualWindowConfig, compute_virtual_window, sanitize_non_negative,
 };
+
+type ItemMeasureCallback<M> = Rc<dyn Fn(usize, f32) -> M>;
+
+enum WebItemMeasureSink<M> {
+    None,
+    Callback(ItemMeasureCallback<M>),
+    Cache {
+        cache: Rc<RefCell<VirtualItemSizeCache>>,
+        on_updated: Rc<dyn Fn() -> M>,
+    },
+}
+
+impl<M> WebItemMeasureSink<M> {
+    fn is_enabled(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 
 fn format_metric(value: f32) -> String {
     if !value.is_finite() || value.abs() < 0.0001 {
@@ -43,10 +67,12 @@ fn build_spacer_node<M>(size: f32, horizontal: bool, kind: &'static str) -> WebN
     .style(style)
 }
 
-fn wrap_virtual_item<M>(
+fn wrap_virtual_item<M: 'static>(
     id: &str,
     vi: &VirtualItem,
     horizontal: bool,
+    measured_sizes: &BTreeMap<usize, f32>,
+    measure_sink: &WebItemMeasureSink<M>,
     child: WebNode<M>,
 ) -> WebNode<M> {
     let mut style = non_shrinking_style();
@@ -55,18 +81,61 @@ fn wrap_virtual_item<M>(
     } else {
         style = style.width(WebLength::Fill);
     }
-    container(child)
+    let idx = vi.index;
+    let mut node = container(child)
         .data("virtual-item", id)
-        .data("virtual-index", vi.index.to_string())
+        .data("virtual-index", idx.to_string())
+        .data("virtual-item-index", idx.to_string())
         .data("virtual-start", format_metric(vi.start))
         .data("virtual-size", format_metric(vi.size))
         .data("virtual-lane", vi.lane.to_string())
-        .style(style)
+        .style(style);
+
+    match measure_sink {
+        WebItemMeasureSink::None => node,
+        WebItemMeasureSink::Callback(cb) => {
+            let cb = Rc::clone(cb);
+            let prev_size = measured_sizes.get(&idx).copied();
+            node = node.data("resize-box", "border-box").on_resize_opt(move |w, h| {
+                let measured = if horizontal { w } else { h };
+                if !measured.is_finite() || measured <= 0.0 {
+                    return None;
+                }
+                if let Some(prev) = prev_size
+                    && (prev - measured).abs() < ITEM_MEASURE_EPSILON
+                {
+                    return None;
+                }
+                Some(cb(idx, measured))
+            });
+            node
+        }
+        WebItemMeasureSink::Cache { cache, on_updated } => {
+            let cache = Rc::clone(cache);
+            let on_updated = Rc::clone(on_updated);
+            node = node.data("resize-box", "border-box").on_resize_opt(move |w, h| {
+                let measured = if horizontal { w } else { h };
+                if cache.borrow_mut().record(idx, measured) {
+                    Some(on_updated())
+                } else {
+                    None
+                }
+            });
+            node
+        }
+    }
 }
 
-fn apply_virtual_mode_attrs<M>(mut node: WebNode<M>, cfg: &VirtualWindowConfig) -> WebNode<M> {
+fn apply_virtual_mode_attrs<M>(
+    mut node: WebNode<M>,
+    cfg: &VirtualWindowConfig,
+    auto_measure: bool,
+) -> WebNode<M> {
     if !cfg.measured_sizes.is_empty() {
         node = node.data("virtual-measured", "true");
+    }
+    if auto_measure {
+        node = node.data("virtual-auto-measure", "true");
     }
     if !cfg.viewport_size.is_finite() || cfg.viewport_size <= 0.0 {
         node = node.data("virtual-viewport-auto", "true");
@@ -100,12 +169,15 @@ fn build_scroll_style(cfg: &VirtualWindowConfig) -> WebStyle {
     }
 }
 
-fn build_lane_column<T, M, F>(
+#[allow(clippy::too_many_arguments)]
+fn build_lane_column<T, M: 'static, F>(
     id: &str,
     lane_slice: &VirtualLaneSlice,
     items: &[T],
     gap: f32,
     flex_grow: bool,
+    measured_sizes: &BTreeMap<usize, f32>,
+    measure_sink: &WebItemMeasureSink<M>,
     render_item: &mut F,
 ) -> WebNode<M>
 where
@@ -124,7 +196,14 @@ where
         let mut rendered = Vec::with_capacity(lane_slice.items.len());
         for vi in &lane_slice.items {
             if let Some(item) = items.get(vi.index) {
-                rendered.push(wrap_virtual_item(id, vi, false, render_item(item, vi.index)));
+                rendered.push(wrap_virtual_item(
+                    id,
+                    vi,
+                    false,
+                    measured_sizes,
+                    measure_sink,
+                    render_item(item, vi.index),
+                ));
             }
         }
         let mut items_style = non_shrinking_style().width(WebLength::Fill);
@@ -160,12 +239,15 @@ where
         .style(lane_style)
 }
 
-fn wrap_with_sticky<T, M, F>(
+#[allow(clippy::too_many_arguments)]
+fn wrap_with_sticky<T, M: 'static, F>(
     id: &str,
     sticky_items: &[VirtualItem],
     items: &[T],
     horizontal: bool,
     gap: f32,
+    measured_sizes: &BTreeMap<usize, f32>,
+    measure_sink: &WebItemMeasureSink<M>,
     scroll_node: WebNode<M>,
     render_item: &mut F,
 ) -> WebNode<M>
@@ -183,6 +265,8 @@ where
                 id,
                 vi,
                 horizontal,
+                measured_sizes,
+                measure_sink,
                 render_item(item, vi.index),
             ));
         }
@@ -230,17 +314,33 @@ fn attach_resize<M: 'static>(
     }
 }
 
+fn apply_cache_to_config<M>(
+    cfg: VirtualWindowConfig,
+    item_count: usize,
+    measure_sink: &WebItemMeasureSink<M>,
+) -> VirtualWindowConfig {
+    if let WebItemMeasureSink::Cache { cache, .. } = measure_sink {
+        let mut guard = cache.borrow_mut();
+        guard.retain_in_bounds(item_count);
+        guard.apply_to_config(cfg)
+    } else {
+        cfg
+    }
+}
+
 fn virtual_list_inner<T, M: 'static, F>(
     id: &str,
     items: &[T],
-    mut cfg: VirtualWindowConfig,
+    cfg: VirtualWindowConfig,
     on_scroll: impl Fn(f32) -> M + 'static,
     on_resize: Option<impl Fn(f32) -> M + 'static>,
+    measure_sink: WebItemMeasureSink<M>,
     mut render_item: F,
 ) -> WebNode<M>
 where
     F: FnMut(&T, usize) -> WebNode<M>,
 {
+    let mut cfg = apply_cache_to_config(cfg, items.len(), &measure_sink);
     cfg.count = items.len();
     cfg.lanes = 1;
     let horizontal = cfg.horizontal;
@@ -259,7 +359,14 @@ where
             let mut rendered = Vec::with_capacity(flow_lane.items.len());
             for vi in &flow_lane.items {
                 if let Some(item) = items.get(vi.index) {
-                    rendered.push(wrap_virtual_item(id, vi, true, render_item(item, vi.index)));
+                    rendered.push(wrap_virtual_item(
+                        id,
+                        vi,
+                        true,
+                        &cfg.measured_sizes,
+                        &measure_sink,
+                        render_item(item, vi.index),
+                    ));
                 }
             }
             let mut items_style = non_shrinking_style().height(WebLength::Fill);
@@ -275,8 +382,17 @@ where
             .data("virtual-viewport", id)
             .style(non_shrinking_style().height(WebLength::Fill))
     } else {
-        build_lane_column(id, flow_lane, items, gap, false, &mut render_item)
-            .data("virtual-viewport", id)
+        build_lane_column(
+            id,
+            flow_lane,
+            items,
+            gap,
+            false,
+            &cfg.measured_sizes,
+            &measure_sink,
+            &mut render_item,
+        )
+        .data("virtual-viewport", id)
     };
 
     let scroll_node = attach_resize(
@@ -295,6 +411,7 @@ where
                 .data("virtual-total-size", format_metric(slice.total_size))
                 .style(build_scroll_style(&cfg)),
             &cfg,
+            measure_sink.is_enabled(),
         ),
         horizontal,
         on_resize,
@@ -306,6 +423,8 @@ where
         items,
         horizontal,
         gap,
+        &cfg.measured_sizes,
+        &measure_sink,
         scroll_node,
         &mut render_item,
     )
@@ -326,7 +445,15 @@ pub fn virtual_list<T, M: 'static, F>(
 where
     F: FnMut(&T, usize) -> WebNode<M>,
 {
-    virtual_list_inner(id, items, cfg, on_scroll, None::<fn(f32) -> M>, render_item)
+    virtual_list_inner(
+        id,
+        items,
+        cfg,
+        on_scroll,
+        None::<fn(f32) -> M>,
+        WebItemMeasureSink::None,
+        render_item,
+    )
 }
 
 /// Renders a windowed virtual list as a [`draki_web_core::WebNode`] while reporting live scroll
@@ -343,20 +470,89 @@ pub fn virtual_list_measured<T, M: 'static, F>(
 where
     F: FnMut(&T, usize) -> WebNode<M>,
 {
-    virtual_list_inner(id, items, cfg, on_scroll, Some(on_resize), render_item)
+    virtual_list_inner(
+        id,
+        items,
+        cfg,
+        on_scroll,
+        Some(on_resize),
+        WebItemMeasureSink::None,
+        render_item,
+    )
+}
+
+/// Renders a windowed virtual list with automatic viewport measurement (`on_resize`) AND automatic
+/// per-item `ResizeObserver` measurement (`on_item_measure(index, size)`).
+///
+/// Item measurements within `< 0.5px` of the previously recorded size in `cfg.measured_sizes` are
+/// deduplicated without emitting messages or re-rendering.
+pub fn virtual_list_auto_measured<T, M: 'static, F>(
+    id: &str,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: impl Fn(f32) -> M + 'static,
+    on_item_measure: impl Fn(usize, f32) -> M + 'static,
+    render_item: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_list_inner(
+        id,
+        items,
+        cfg,
+        on_scroll,
+        Some(on_resize),
+        WebItemMeasureSink::Callback(Rc::new(on_item_measure)),
+        render_item,
+    )
+}
+
+/// Renders a windowed virtual list whose per-item `ResizeObserver` measurements are tracked
+/// automatically inside `cache`, emitting `on_cache_updated()` only when at least one item's
+/// extent changes by `>= 0.5px`.
+#[allow(clippy::too_many_arguments)]
+pub fn virtual_list_with_cache<T, M: 'static, F>(
+    id: &str,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    cache: Rc<RefCell<VirtualItemSizeCache>>,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: impl Fn(f32) -> M + 'static,
+    on_cache_updated: impl Fn() -> M + 'static,
+    render_item: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_list_inner(
+        id,
+        items,
+        cfg,
+        on_scroll,
+        Some(on_resize),
+        WebItemMeasureSink::Cache {
+            cache,
+            on_updated: Rc::new(on_cache_updated),
+        },
+        render_item,
+    )
 }
 
 fn virtual_grid_inner<T, M: 'static, F>(
     id: &str,
     items: &[T],
-    mut cfg: VirtualWindowConfig,
+    cfg: VirtualWindowConfig,
     on_scroll: impl Fn(f32) -> M + 'static,
     on_resize: Option<impl Fn(f32) -> M + 'static>,
+    measure_sink: WebItemMeasureSink<M>,
     mut render_item: F,
 ) -> WebNode<M>
 where
     F: FnMut(&T, usize) -> WebNode<M>,
 {
+    let mut cfg = apply_cache_to_config(cfg, items.len(), &measure_sink);
     cfg.count = items.len();
     cfg.lanes = cfg.lanes.max(1);
     cfg.horizontal = false;
@@ -371,6 +567,8 @@ where
             items,
             gap,
             true,
+            &cfg.measured_sizes,
+            &measure_sink,
             &mut render_item,
         ));
     }
@@ -398,6 +596,7 @@ where
                 .data("virtual-total-size", format_metric(slice.total_size))
                 .style(build_scroll_style(&cfg)),
             &cfg,
+            measure_sink.is_enabled(),
         ),
         false,
         on_resize,
@@ -409,6 +608,8 @@ where
         items,
         false,
         gap,
+        &cfg.measured_sizes,
+        &measure_sink,
         scroll_node,
         &mut render_item,
     )
@@ -425,7 +626,15 @@ pub fn virtual_grid<T, M: 'static, F>(
 where
     F: FnMut(&T, usize) -> WebNode<M>,
 {
-    virtual_grid_inner(id, items, cfg, on_scroll, None::<fn(f32) -> M>, render_item)
+    virtual_grid_inner(
+        id,
+        items,
+        cfg,
+        on_scroll,
+        None::<fn(f32) -> M>,
+        WebItemMeasureSink::None,
+        render_item,
+    )
 }
 
 /// Renders a windowed multi-lane virtual grid as a [`draki_web_core::WebNode`] while reporting
@@ -441,9 +650,72 @@ pub fn virtual_grid_measured<T, M: 'static, F>(
 where
     F: FnMut(&T, usize) -> WebNode<M>,
 {
-    virtual_grid_inner(id, items, cfg, on_scroll, Some(on_resize), render_item)
+    virtual_grid_inner(
+        id,
+        items,
+        cfg,
+        on_scroll,
+        Some(on_resize),
+        WebItemMeasureSink::None,
+        render_item,
+    )
 }
 
+/// Renders a windowed multi-lane virtual grid with automatic viewport measurement (`on_resize`)
+/// and per-item `ResizeObserver` measurement (`on_item_measure(index, height)`).
+pub fn virtual_grid_auto_measured<T, M: 'static, F>(
+    id: &str,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: impl Fn(f32) -> M + 'static,
+    on_item_measure: impl Fn(usize, f32) -> M + 'static,
+    render_item: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_grid_inner(
+        id,
+        items,
+        cfg,
+        on_scroll,
+        Some(on_resize),
+        WebItemMeasureSink::Callback(Rc::new(on_item_measure)),
+        render_item,
+    )
+}
+
+/// Renders a windowed multi-lane virtual grid backed by a [`VirtualItemSizeCache`].
+#[allow(clippy::too_many_arguments)]
+pub fn virtual_grid_with_cache<T, M: 'static, F>(
+    id: &str,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    cache: Rc<RefCell<VirtualItemSizeCache>>,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: impl Fn(f32) -> M + 'static,
+    on_cache_updated: impl Fn() -> M + 'static,
+    render_item: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_grid_inner(
+        id,
+        items,
+        cfg,
+        on_scroll,
+        Some(on_resize),
+        WebItemMeasureSink::Cache {
+            cache,
+            on_updated: Rc::new(on_cache_updated),
+        },
+        render_item,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn virtual_table_inner<T, M: 'static, F>(
     id: &str,
     header: Option<WebNode<M>>,
@@ -451,6 +723,7 @@ fn virtual_table_inner<T, M: 'static, F>(
     mut cfg: VirtualWindowConfig,
     on_scroll: impl Fn(f32) -> M + 'static,
     on_resize: Option<impl Fn(f32) -> M + 'static>,
+    measure_sink: WebItemMeasureSink<M>,
     render_row: F,
 ) -> WebNode<M>
 where
@@ -458,7 +731,7 @@ where
 {
     cfg.horizontal = false;
     cfg.lanes = 1;
-    let body = virtual_list_inner(id, items, cfg, on_scroll, on_resize, render_row)
+    let body = virtual_list_inner(id, items, cfg, on_scroll, on_resize, measure_sink, render_row)
         .data("virtual-kind", "table-body");
 
     match header {
@@ -505,6 +778,7 @@ where
         cfg,
         on_scroll,
         None::<fn(f32) -> M>,
+        WebItemMeasureSink::None,
         render_row,
     )
 }
@@ -530,6 +804,66 @@ where
         cfg,
         on_scroll,
         Some(on_resize),
+        WebItemMeasureSink::None,
+        render_row,
+    )
+}
+
+/// Renders a virtualized table with an optional sticky header, automatic viewport measurement
+/// (`on_resize`), and per-row `ResizeObserver` height measurement (`on_item_measure(index, height)`).
+#[allow(clippy::too_many_arguments)]
+pub fn virtual_table_auto_measured<T, M: 'static, F>(
+    id: &str,
+    header: Option<WebNode<M>>,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: impl Fn(f32) -> M + 'static,
+    on_item_measure: impl Fn(usize, f32) -> M + 'static,
+    render_row: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_table_inner(
+        id,
+        header,
+        items,
+        cfg,
+        on_scroll,
+        Some(on_resize),
+        WebItemMeasureSink::Callback(Rc::new(on_item_measure)),
+        render_row,
+    )
+}
+
+/// Renders a virtualized table with an optional sticky header backed by a [`VirtualItemSizeCache`].
+#[allow(clippy::too_many_arguments)]
+pub fn virtual_table_with_cache<T, M: 'static, F>(
+    id: &str,
+    header: Option<WebNode<M>>,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    cache: Rc<RefCell<VirtualItemSizeCache>>,
+    on_scroll: impl Fn(f32) -> M + 'static,
+    on_resize: impl Fn(f32) -> M + 'static,
+    on_cache_updated: impl Fn() -> M + 'static,
+    render_row: F,
+) -> WebNode<M>
+where
+    F: FnMut(&T, usize) -> WebNode<M>,
+{
+    virtual_table_inner(
+        id,
+        header,
+        items,
+        cfg,
+        on_scroll,
+        Some(on_resize),
+        WebItemMeasureSink::Cache {
+            cache,
+            on_updated: Rc::new(on_cache_updated),
+        },
         render_row,
     )
 }

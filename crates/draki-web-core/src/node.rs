@@ -26,6 +26,9 @@ pub struct WebKeyEvent {
 /// Resize callback signature receiving `(width, height)` in CSS pixels.
 pub type WebResizeHandler<M> = Rc<dyn Fn((f32, f32)) -> M>;
 
+/// Multi-message / optional resize callback signature receiving `(width, height)` in CSS pixels.
+pub type WebResizeManyHandler<M> = Rc<dyn Fn((f32, f32)) -> Vec<M>>;
+
 /// Event callback set attached to any [`WebNode`].
 pub struct WebHandlers<M> {
     pub on_click: Option<M>,
@@ -46,6 +49,8 @@ pub struct WebHandlers<M> {
     pub on_key_down_many: Option<Rc<dyn Fn(WebKeyEvent) -> Vec<M>>>,
     pub on_scroll: Option<Rc<dyn Fn(f32) -> M>>,
     pub on_resize: Option<WebResizeHandler<M>>,
+    pub on_resize_many: Option<WebResizeManyHandler<M>>,
+    pub on_link_click: Option<Rc<dyn Fn(String) -> M>>,
 }
 
 impl<M> Default for WebHandlers<M> {
@@ -69,6 +74,8 @@ impl<M> Default for WebHandlers<M> {
             on_key_down_many: None,
             on_scroll: None,
             on_resize: None,
+            on_resize_many: None,
+            on_link_click: None,
         }
     }
 }
@@ -94,6 +101,8 @@ impl<M: Clone> Clone for WebHandlers<M> {
             on_key_down_many: self.on_key_down_many.clone(),
             on_scroll: self.on_scroll.clone(),
             on_resize: self.on_resize.clone(),
+            on_resize_many: self.on_resize_many.clone(),
+            on_link_click: self.on_link_click.clone(),
         }
     }
 }
@@ -155,6 +164,14 @@ impl<M: 'static> WebHandlers<M> {
             on_resize: self.on_resize.map(|cb| -> Rc<dyn Fn((f32, f32)) -> U> {
                 Rc::new(move |size| f(cb(size)))
             }),
+            on_resize_many: self.on_resize_many.map(
+                |cb| -> Rc<dyn Fn((f32, f32)) -> Vec<U>> {
+                    Rc::new(move |size| cb(size).into_iter().map(f).collect())
+                },
+            ),
+            on_link_click: self.on_link_click.map(|cb| -> Rc<dyn Fn(String) -> U> {
+                Rc::new(move |href| f(cb(href)))
+            }),
         }
     }
 }
@@ -170,6 +187,7 @@ pub struct WebTextSpan {
     pub underline: bool,
     pub strikethrough: bool,
     pub color: Option<WebColor>,
+    pub href: Option<String>,
 }
 
 impl WebTextSpan {
@@ -183,6 +201,7 @@ impl WebTextSpan {
             underline: false,
             strikethrough: false,
             color: None,
+            href: None,
         }
     }
 
@@ -220,6 +239,11 @@ impl WebTextSpan {
         self.style.merge_from(&style);
         self
     }
+
+    pub fn href(mut self, href: impl Into<String>) -> Self {
+        self.href = Some(href.into());
+        self
+    }
 }
 
 /// Kind of declarative node in the Draki Web virtual DOM tree.
@@ -247,6 +271,7 @@ pub enum WebNodeKind<M> {
         placeholder: String,
         rows: Option<u32>,
         disabled: bool,
+        language: Option<String>,
     },
     Checkbox {
         checked: bool,
@@ -340,6 +365,7 @@ pub struct WebNode<M> {
     pub hover_style: Option<WebStyle>,
     pub active_style: Option<WebStyle>,
     pub focus_style: Option<WebStyle>,
+    pub dark_style: Option<WebStyle>,
     pub attrs: BTreeMap<String, String>,
     pub handlers: WebHandlers<M>,
 }
@@ -355,6 +381,7 @@ impl<M> WebNode<M> {
             hover_style: None,
             active_style: None,
             focus_style: None,
+            dark_style: None,
             attrs: BTreeMap::new(),
             handlers: WebHandlers::default(),
         }
@@ -406,6 +433,57 @@ impl<M> WebNode<M> {
         match &mut self.focus_style {
             Some(existing) => existing.merge_from(&style),
             None => self.focus_style = Some(style),
+        }
+        self
+    }
+
+    pub fn dark_style(mut self, style: WebStyle) -> Self {
+        match &mut self.dark_style {
+            Some(existing) => existing.merge_from(&style),
+            None => self.dark_style = Some(style),
+        }
+        self
+    }
+
+    pub fn font_size(mut self, px: f32) -> Self {
+        self.style = self.style.font_size(px);
+        self
+    }
+
+    pub fn markdown_size(self, px: f32) -> Self {
+        self.font_size(px)
+    }
+
+    pub fn language(mut self, language: impl Into<String>) -> Self {
+        let lang = language.into();
+        let trimmed = lang.trim();
+        if let WebNodeKind::TextArea { language: slot, .. } = &mut self.kind {
+            *slot = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        self
+    }
+
+    pub fn pane_axis(mut self, horizontal: bool) -> Self {
+        let axis = if horizontal { "horizontal" } else { "vertical" };
+        let direction = if horizontal { "column" } else { "row" };
+        self.style = self.style.display("flex").flex_direction(direction);
+        self.attrs.insert("data-axis".to_string(), axis.to_string());
+        if let WebNodeKind::Element { children, .. } = &mut self.kind {
+            for child in children.iter_mut() {
+                if child
+                    .attrs
+                    .get("data-draki-splitter")
+                    .map(String::as_str)
+                    == Some("true")
+                {
+                    let idx = child
+                        .attrs
+                        .get("data-draki-splitter-index")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    *child = build_pane_splitter(idx, horizontal);
+                }
+            }
         }
         self
     }
@@ -613,6 +691,39 @@ impl<M> WebNode<M> {
         self
     }
 
+    /// Attaches a filtered resize handler that only dispatches a message when `f` returns `Some`.
+    pub fn on_resize_opt(mut self, f: impl Fn(f32, f32) -> Option<M> + 'static) -> Self {
+        self.handlers.on_resize_many = Some(Rc::new(move |(w, h)| f(w, h).into_iter().collect()));
+        self
+    }
+
+    /// Convenience resize handler reporting only the primary axis (`width` when `horizontal`, else `height`).
+    pub fn on_resize_axis(self, horizontal: bool, f: impl Fn(f32) -> M + 'static) -> Self {
+        self.on_resize(move |w, h| f(if horizontal { w } else { h }))
+    }
+
+    /// Attaches a border-box `ResizeObserver` on a virtualized item wrapper, tagging
+    /// `data-virtual-item-index` and reporting the item's main-axis extent.
+    pub fn on_item_resize(
+        self,
+        index: usize,
+        horizontal: bool,
+        f: impl Fn(f32) -> M + 'static,
+    ) -> Self {
+        self.data("virtual-item-index", index.to_string())
+            .data("resize-box", "border-box")
+            .on_resize(move |w, h| f(if horizontal { w } else { h }))
+    }
+
+    /// Attaches a delegated link-click handler (`<a href="...">` inside containers such as [`markdown`]).
+    pub fn on_link_click<F>(mut self, f: F) -> Self
+    where
+        F: Fn(String) -> M + 'static,
+    {
+        self.handlers.on_link_click = Some(Rc::new(f));
+        self
+    }
+
     /// Maps every message emitted by this node and its descendants using `f`.
     pub fn map<U: 'static>(self, f: fn(M) -> U) -> WebNode<U>
     where
@@ -646,11 +757,13 @@ impl<M> WebNode<M> {
                 placeholder,
                 rows,
                 disabled,
+                language,
             } => WebNodeKind::TextArea {
                 value,
                 placeholder,
                 rows,
                 disabled,
+                language,
             },
             WebNodeKind::Checkbox {
                 checked,
@@ -773,6 +886,7 @@ impl<M> WebNode<M> {
             hover_style: self.hover_style,
             active_style: self.active_style,
             focus_style: self.focus_style,
+            dark_style: self.dark_style,
             attrs: self.attrs,
             handlers: self.handlers.map(f),
         }
@@ -930,7 +1044,16 @@ pub fn text_editor<M>(value: impl Into<String>, placeholder: impl Into<String>) 
         placeholder: placeholder.into(),
         rows: Some(6),
         disabled: false,
+        language: None,
     })
+}
+
+pub fn text_editor_with_language<M>(
+    value: impl Into<String>,
+    placeholder: impl Into<String>,
+    language: impl Into<String>,
+) -> WebNode<M> {
+    text_editor(value, placeholder).language(language)
 }
 
 pub fn checkbox<M>(checked: bool, label: impl Into<String>) -> WebNode<M> {
@@ -1067,13 +1190,154 @@ pub fn markdown<M: Clone + 'static>(source: impl AsRef<str>) -> WebNode<M> {
     crate::markdown::parse_markdown(source.as_ref())
 }
 
+pub fn markdown_with_size<M: Clone + 'static>(source: impl AsRef<str>, size: f32) -> WebNode<M> {
+    markdown(source).font_size(size)
+}
+
 pub fn mouse_area<M>(child: WebNode<M>) -> WebNode<M> {
     container(child).data("widget", "mouse-area")
 }
 
+/// Builds a resizable split-pane grid with vertical splitters (side-by-side panes).
 pub fn pane_grid<M>(children: Vec<WebNode<M>>) -> WebNode<M> {
-    let cols = children.len().clamp(1, 4) as u16;
-    grid(cols, children).data("widget", "pane-grid")
+    pane_grid_axis(children, false)
+}
+
+/// Builds a resizable split-pane grid along the requested axis:
+/// - `horizontal == false` (`data-axis="vertical"`): vertical splitter bars dividing left/right panes (`flex-direction: row`).
+/// - `horizontal == true` (`data-axis="horizontal"`): horizontal splitter bars dividing top/bottom panes (`flex-direction: column`).
+pub fn pane_grid_axis<M>(children: Vec<WebNode<M>>, horizontal: bool) -> WebNode<M> {
+    let pane_count = children.len();
+    let initial_ratio = if pane_count > 0 {
+        format!("{:.4}", 1.0 / pane_count as f64)
+    } else {
+        "1.0000".to_string()
+    };
+
+    let mut nodes = Vec::with_capacity(pane_count.saturating_mul(2));
+    for (idx, child) in children.into_iter().enumerate() {
+        if idx > 0 {
+            nodes.push(build_pane_splitter(idx - 1, horizontal));
+        }
+        let pane_wrapper = WebNode::from_kind(WebNodeKind::Element {
+            tag: "div".to_string(),
+            children: vec![child],
+        })
+        .data("draki-pane", "true")
+        .data("pane-index", idx.to_string())
+        .data("pane-ratio", initial_ratio.clone())
+        .data("key", format!("pane-{idx}"))
+        .style(
+            WebStyle::new()
+                .display("flex")
+                .flex_direction("column")
+                .custom_prop("flex", "1 1 0%")
+                .min_width(WebLength::Px(0.0))
+                .min_height(WebLength::Px(0.0))
+                .overflow(WebOverflow::Auto),
+        );
+        nodes.push(pane_wrapper);
+    }
+
+    let axis = if horizontal { "horizontal" } else { "vertical" };
+    let direction = if horizontal { "column" } else { "row" };
+
+    WebNode::from_kind(WebNodeKind::Element {
+        tag: "div".to_string(),
+        children: nodes,
+    })
+    .data("widget", "pane-grid")
+    .data("axis", axis)
+    .style(
+        WebStyle::new()
+            .display("flex")
+            .flex_direction(direction)
+            .width(WebLength::Fill)
+            .height(WebLength::Fill)
+            .min_width(WebLength::Px(0.0))
+            .min_height(WebLength::Px(0.0)),
+    )
+}
+
+fn build_pane_splitter<M>(index: usize, horizontal: bool) -> WebNode<M> {
+    let (orientation, cursor) = if horizontal {
+        ("horizontal", "row-resize")
+    } else {
+        ("vertical", "col-resize")
+    };
+    let mut style = WebStyle::new()
+        .cursor(cursor)
+        .bg(WebColor::rgba(148, 163, 184, 0.35))
+        .custom_prop("flex", "0 0 6px")
+        .custom_prop("align-self", "stretch")
+        .custom_prop("touch-action", "none")
+        .custom_prop("user-select", "none");
+    style = if horizontal {
+        style.height(WebLength::Px(6.0))
+    } else {
+        style.width(WebLength::Px(6.0))
+    };
+
+    WebNode::from_kind(WebNodeKind::Element {
+        tag: "div".to_string(),
+        children: Vec::new(),
+    })
+    .data("draki-splitter", "true")
+    .data("draki-splitter-index", index.to_string())
+    .data("axis", orientation)
+    .data("key", format!("splitter-{index}"))
+    .role("separator")
+    .aria("orientation", orientation)
+    .attr("tabindex", "0")
+    .style(style)
+    .hover_style(WebStyle::new().bg(WebColor::rgba(96, 165, 250, 0.7)))
+}
+
+/// Computes clamped adjacent pane ratios and flex percentages for a live `<PaneGrid>` splitter drag.
+///
+/// Returns `Some((prev_ratio, next_ratio, prev_pct, next_pct))` where `prev_ratio` and `next_ratio`
+/// are clamped within `[0.1, 0.9]` and sum to `1.0`, and `prev_pct` / `next_pct` scale those
+/// ratios into the pair's share of `parent_px` so splitters never cause container overflow.
+pub fn compute_pane_resize_ratios(
+    prev_px: f64,
+    next_px: f64,
+    delta_px: f64,
+    parent_px: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if !prev_px.is_finite()
+        || !next_px.is_finite()
+        || !delta_px.is_finite()
+        || !parent_px.is_finite()
+        || parent_px <= 0.0
+    {
+        return None;
+    }
+    let pair_total = prev_px + next_px;
+    if pair_total <= 0.0 {
+        return None;
+    }
+    let raw_prev_ratio = (prev_px + delta_px) / pair_total;
+    let prev_ratio = raw_prev_ratio.clamp(0.1, 0.9);
+    let next_ratio = 1.0 - prev_ratio;
+    let pair_pct = ((pair_total / parent_px) * 100.0).clamp(0.0, 100.0);
+    Some((
+        prev_ratio,
+        next_ratio,
+        prev_ratio * pair_pct,
+        next_ratio * pair_pct,
+    ))
+}
+
+/// Returns `true` when `(width, height)` is valid and differs from `prev` by at least `0.5px`
+/// along either axis, preventing subpixel `ResizeObserver` oscillation loops.
+pub fn resize_dims_changed(prev: Option<(f32, f32)>, width: f32, height: f32) -> bool {
+    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+        return false;
+    }
+    match prev {
+        None => true,
+        Some((pw, ph)) => (width - pw).abs() >= 0.5 || (height - ph).abs() >= 0.5,
+    }
 }
 
 pub fn opaque<M>(child: WebNode<M>) -> WebNode<M> {

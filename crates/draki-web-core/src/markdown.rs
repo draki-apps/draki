@@ -149,7 +149,10 @@ pub fn parse_markdown<M: Clone + 'static>(source: &str) -> WebNode<M> {
         ));
     }
 
-    column(blocks).class("draki-markdown").style(WebStyle::new().gap(8.0))
+    column(blocks)
+        .class("draki-markdown")
+        .data("widget", "markdown")
+        .style(WebStyle::new().gap(8.0))
 }
 
 fn parse_heading(line: &str) -> Option<(usize, &str)> {
@@ -207,12 +210,29 @@ fn parse_inline_spans(input: &str) -> Vec<WebTextSpan> {
             rest = &after[end + 1..];
             continue;
         }
+        if let Some(after_open) = rest.strip_prefix('[')
+            && let Some(mid) = after_open.find("](")
+            && let Some(close_rel) = after_open[mid + 2..].find(')')
+        {
+            let label = &after_open[..mid];
+            let href = &after_open[mid + 2..mid + 2 + close_rel];
+            if !label.is_empty()
+                && !href.is_empty()
+                && !label.contains('\n')
+                && !href.contains('\n')
+            {
+                let safe_href = sanitize_url(href, false).unwrap_or_else(|| "#".to_string());
+                spans.push(WebTextSpan::new(label).href(safe_href));
+                rest = &after_open[mid + 2 + close_rel + 1..];
+                continue;
+            }
+        }
         let first_len = rest.chars().next().map_or(0, char::len_utf8);
         let next_special = rest[first_len..]
-            .find(['*', '`'])
+            .find(['*', '`', '['])
             .map(|idx| idx + first_len)
             .unwrap_or(rest.len());
-        spans.push(WebTextSpan::new(&rest[..next_special]));
+        push_plain_span(&mut spans, &rest[..next_special]);
         rest = &rest[next_special..];
     }
 
@@ -220,4 +240,24 @@ fn parse_inline_spans(input: &str) -> Vec<WebTextSpan> {
         spans.push(WebTextSpan::new(input));
     }
     spans
+}
+
+fn push_plain_span(spans: &mut Vec<WebTextSpan>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && !last.bold
+        && !last.italic
+        && !last.code
+        && !last.underline
+        && !last.strikethrough
+        && last.color.is_none()
+        && last.href.is_none()
+        && last.style.is_empty()
+    {
+        last.text.push_str(text);
+        return;
+    }
+    spans.push(WebTextSpan::new(text));
 }

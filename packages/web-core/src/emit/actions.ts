@@ -1,26 +1,28 @@
 import {
   StaticEvalError,
   toPascalCase,
-  toSnakeCase,
+  type ContractActionBinding,
   type IrExpr,
   type IrValue,
+  type LocalActionBinding,
   type LocalStateDecl,
   type LocalStateOp,
-  type LocalStructFieldKind,
+  type LocalStructField,
   type PrimitiveTag,
 } from "@draki/core";
-import { COPY_RETURN_OPS, STRING_RETURN_OPS, USIZE_RETURN_OPS } from "../ops_emit.ts";
+import { COPY_RETURN_OPS, USIZE_RETURN_OPS } from "../ops_emit.ts";
 import { collectLocalOpsIndexVars, collectLocalOpsKeyExprs } from "../state_emit.ts";
 import { isLoopItemOwned, type EmitViewContext } from "./context.ts";
 import {
-  emitIrBoolExpr,
   emitIrExpr,
   emitKeyStringExpr,
+  emitTypedFieldValue,
+  isScopedEmptyListField,
   lookupScopedStateDecl,
   lookupStateValueKind,
+  lookupStructFieldByPath,
   statePathExpr,
 } from "./expr.ts";
-import { emitFloatValueExpr } from "./messages.ts";
 import {
   assertIdent,
   escapeRustString,
@@ -98,10 +100,10 @@ function emitContractActionArg(
     if (scoped?.kind === "struct") {
       if (arg.path.length === 1) return code;
       if (valKind === "string") return `${code}.to_string()`;
-      if (valKind === "string_list") {
-        const initVal = scoped.initial[toSnakeCase(arg.path[1]!)];
-        return Array.isArray(initVal) && initVal.length === 0 ? `${code}.to_vec()` : code;
+      if (valKind === "string_list" || valKind === "struct_list") {
+        return isScopedEmptyListField(scoped, arg.path.slice(1)) ? `${code}.to_vec()` : code;
       }
+      if (valKind === "struct") return code;
     }
     return `${code}.clone()`;
   }
@@ -165,85 +167,6 @@ function emitUsizeArgExpr(expr: IrExpr, ctx: EmitViewContext): string {
   return `{ let __n = (${numExpr}) as f64; if __n.is_finite() && __n >= 0.0 { __n.round() as usize } else { usize::MAX } }`;
 }
 
-function emitTypedValueArg(
-  expr: IrExpr,
-  kind: LocalStructFieldKind,
-  ctx: EmitViewContext,
-): { rustType: string; argExpr: string } {
-  if (kind === "bool") {
-    return { rustType: "bool", argExpr: emitIrBoolExpr(expr, ctx) };
-  }
-  if (kind === "float") {
-    return {
-      rustType: "f32",
-      argExpr: emitFloatValueExpr({ kind: "expr", expr }, ctx),
-    };
-  }
-  if (kind === "int") {
-    if (expr.kind === "literal_number") {
-      return { rustType: "i32", argExpr: `${Math.round(expr.value)}i32` };
-    }
-    if (expr.kind === "loop_index") {
-      return {
-        rustType: "i32",
-        argExpr: `(${assertIdent(expr.var_name, "loop index")}) as i32`,
-      };
-    }
-    const code = emitIrExpr(expr, ctx);
-    const isBorrowed =
-      (expr.kind === "op_var" && (!expr.path || expr.path.length === 0)) ||
-      (expr.kind === "loop_item" && !isLoopItemOwned(expr.var_name, ctx) && expr.path.length === 0);
-    const deref = isBorrowed ? `(*${code})` : `(${code})`;
-    if (expr.kind === "op_call" && USIZE_RETURN_OPS.has(expr.op)) {
-      return { rustType: "i32", argExpr: `${deref} as i32` };
-    }
-    if (expr.kind === "state" && lookupStateValueKind(expr.path, ctx, expr.source) === "int") {
-      return { rustType: "i32", argExpr: code };
-    }
-    return { rustType: "i32", argExpr: `(${deref} as f64).round() as i32` };
-  }
-  if (kind === "string") {
-    if (expr.kind === "literal_string") {
-      return { rustType: "String", argExpr: `${escapeRustString(expr.value)}.to_string()` };
-    }
-    const code = emitIrExpr(expr, ctx);
-    if (
-      expr.kind === "op_call" &&
-      STRING_RETURN_OPS.has(expr.op) &&
-      !ctx.hoistPool?.isHoistedIdent(code)
-    ) {
-      return { rustType: "String", argExpr: code };
-    }
-    return { rustType: "String", argExpr: `${code}.to_string()` };
-  }
-  // string_list
-  if (expr.kind === "literal_string_list") {
-    return {
-      rustType: "Vec<String>",
-      argExpr: `vec![${expr.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`,
-    };
-  }
-  if (expr.kind === "state") {
-    return {
-      rustType: "Vec<String>",
-      argExpr: `${statePathExpr(expr.path, ctx, expr.source, expr.index_var, expr.key_expr)}.iter().map(ToString::to_string).collect::<Vec<String>>()`,
-    };
-  }
-  if (expr.kind === "loop_item") {
-    return {
-      rustType: "Vec<String>",
-      argExpr: `${loopItemExpr(expr.var_name, expr.path)}.iter().map(ToString::to_string).collect::<Vec<String>>()`,
-    };
-  }
-  const code = emitIrExpr(expr, ctx);
-  return {
-    rustType: "Vec<String>",
-    argExpr: ctx.hoistPool?.isHoistedIdent(code)
-      ? `${code}.iter().map(ToString::to_string).collect::<Vec<String>>()`
-      : `(${code}).into_iter().map(|v| v.to_string()).collect::<Vec<String>>()`,
-  };
-}
-
 function emitSetExprArg(
   op: Extract<LocalStateOp, { op: "set_expr" }>,
   decl: LocalStateDecl,
@@ -255,7 +178,11 @@ function emitSetExprArg(
     decl.kind === "float" ||
     decl.kind === "string"
   ) {
-    return emitTypedValueArg(op.expr, decl.kind, ctx);
+    return emitTypedFieldValue(
+      op.expr,
+      { name: decl.id, rust_name: decl.id, kind: decl.kind },
+      ctx,
+    );
   }
   throw new StaticEvalError(
     `Dynamic setter expression is not supported for state field "${op.field}" (${decl.kind}).`,
@@ -305,7 +232,40 @@ function emitLocalUiAction(
         break;
       }
       case "set_struct_field": {
-        valueSpecs.push(emitTypedValueArg(op.value, op.value_kind, ctx));
+        const decl = ctx.autoMessages.decls.find((d) => d.id === op.field);
+        if (!decl || decl.kind !== "struct") {
+          throw new StaticEvalError(
+            `<${tag} ${propName}> set_struct_field references non-struct useUiState field "${op.field}".`,
+          );
+        }
+        const pathSegs =
+          op.field_path && op.field_path.length > 0
+            ? op.field_path
+            : op.struct_field.split(".");
+        const targetField = lookupStructFieldByPath(decl.fields, pathSegs);
+        if (!targetField) {
+          throw new StaticEvalError(
+            `<${tag} ${propName}> set_struct_field references unknown field "${op.struct_field}" on "${op.field}".`,
+          );
+        }
+        valueSpecs.push(emitTypedFieldValue(op.value, targetField, ctx));
+        break;
+      }
+      case "set_struct": {
+        const decl = ctx.autoMessages.decls.find((d) => d.id === op.field);
+        if (!decl || decl.kind !== "struct") {
+          throw new StaticEvalError(
+            `<${tag} ${propName}> set_struct references non-struct useUiState field "${op.field}".`,
+          );
+        }
+        const rootField: LocalStructField = {
+          name: decl.id,
+          rust_name: decl.id,
+          kind: "struct",
+          struct_name: decl.struct_name,
+          struct_fields: decl.fields,
+        };
+        valueSpecs.push(emitTypedFieldValue(op.value, rootField, ctx));
         break;
       }
       case "push_struct": {
@@ -322,7 +282,7 @@ function emitLocalUiAction(
               `<${tag} ${propName}> push_struct on "${op.field}" is missing field "${f.rust_name}".`,
             );
           }
-          valueSpecs.push(emitTypedValueArg(fExpr, f.kind, ctx));
+          valueSpecs.push(emitTypedFieldValue(fExpr, f, ctx));
         }
         break;
       }
@@ -340,7 +300,22 @@ function emitLocalUiAction(
         for (const f of decl.fields) {
           const fExpr = op.fields[f.rust_name];
           if (!fExpr) continue;
-          valueSpecs.push(emitTypedValueArg(fExpr, f.kind, ctx));
+          valueSpecs.push(emitTypedFieldValue(fExpr, f, ctx));
+        }
+        if (op.nested_fields) {
+          for (const nf of op.nested_fields) {
+            const pathSegs =
+              nf.field_path && nf.field_path.length > 0
+                ? nf.field_path
+                : nf.struct_field.split(".");
+            const targetField = lookupStructFieldByPath(decl.fields, pathSegs);
+            if (!targetField) {
+              throw new StaticEvalError(
+                `<${tag} ${propName}> update_struct_at references unknown nested field "${nf.struct_field}" on "${op.field}".`,
+              );
+            }
+            valueSpecs.push(emitTypedFieldValue(nf.value, targetField, ctx));
+          }
         }
         break;
       }
@@ -426,11 +401,13 @@ export function emitAppMessageExpr(
     if (val.actions.length === 1) {
       return emitAppMessageExpr(val.actions[0]!, tag, propName, ctx);
     }
-    const allLocal = val.actions.every(
-      (act) => act.kind === "contract_action" || act.kind === "local_action",
-    );
-    if (allLocal && ctx.batchMsgCtor) {
-      const innerMsgs = val.actions.map((act) =>
+    const isLocalOrContract = (
+      act: (typeof val.actions)[number],
+    ): act is ContractActionBinding | LocalActionBinding =>
+      act.kind === "contract_action" || act.kind === "local_action";
+    const localActions = val.actions.filter(isLocalOrContract);
+    if (localActions.length === val.actions.length && ctx.batchMsgCtor) {
+      const innerMsgs = localActions.map((act) =>
         act.kind === "contract_action"
           ? emitLocalContractAction(act, tag, propName, ctx)
           : emitLocalUiAction(act, tag, propName, ctx),

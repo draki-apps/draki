@@ -48,7 +48,7 @@ import {
   emitGpuiMotionTrackConstants,
 } from "./motion_emit.ts";
 import { emitGpuiUnitShortcutChecks } from "./shortcuts_emit.ts";
-import { emitDynamicHexColorHelper } from "./style_emit.ts";
+import { emitDynamicHexColorHelper, emitDynamicTransformHelper } from "./style_emit.ts";
 
 function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/");
@@ -388,6 +388,7 @@ interface Collector {
   motionCurves: Map<string, string>;
   motionTracks: Map<string, string>;
   dynamicColorUsed: { value: boolean };
+  dynamicTransformUsed: { value: boolean };
 }
 
 function emitUnit(
@@ -454,6 +455,7 @@ function emitUnit(
     motionCurves: col.motionCurves,
     motionTracks: col.motionTracks,
     dynamicColorUsed: col.dynamicColorUsed,
+    dynamicTransformUsed: col.dynamicTransformUsed,
     hoistPool,
     autoMessages,
     idCounter: new ViewIdCounter(moduleName),
@@ -1314,6 +1316,7 @@ export function generateGpuiAppRs(
     motionCurves: new Map<string, string>(),
     motionTracks: new Map<string, string>(),
     dynamicColorUsed: { value: false },
+    dynamicTransformUsed: { value: false },
   };
 
   // 1. Parallel slots
@@ -2158,6 +2161,7 @@ export function generateGpuiAppRs(
   const motionConsts = emitGpuiMotionCurveConstants(col.motionCurves);
   const motionTrackConsts = emitGpuiMotionTrackConstants(col.motionTracks);
   const hexColorHelperLines = col.dynamicColorUsed.value ? emitDynamicHexColorHelper() : [];
+  const transformHelperLines = col.dynamicTransformUsed.value ? emitDynamicTransformHelper() : [];
   const allIrRoots = [
     ...tree.layouts.map((l) => l.ir.root),
     ...tree.pages.map((p) => p.ir.root),
@@ -2256,6 +2260,8 @@ export function generateGpuiAppRs(
     ...(motionTrackConsts.length > 0 ? [""] : []),
     ...hexColorHelperLines,
     ...(hexColorHelperLines.length > 0 ? [""] : []),
+    ...transformHelperLines,
+    ...(transformHelperLines.length > 0 ? [""] : []),
     ...emitGpuiEffectRuntime(),
     "",
     ...col.modDecls,

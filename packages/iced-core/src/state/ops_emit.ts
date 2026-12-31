@@ -5,6 +5,7 @@ import {
   type IrExpr,
   type LocalStateDecl,
   type LocalStateOp,
+  type LocalStructField,
   type LocalStructFieldKind,
 } from "@draki/core";
 import {
@@ -15,11 +16,16 @@ import {
   formatFloat,
   isDeclScopedByIndex,
   isDeclScopedByKey,
+  resolveStructFieldPath,
 } from "../emit/primitives.ts";
 
 export { escapeRustString, formatFloat };
 
-export function isStaticStructFieldExpr(expr: IrExpr, kind: LocalStructFieldKind): boolean {
+export function isStaticStructFieldExpr(
+  expr: IrExpr,
+  kind: LocalStructFieldKind,
+  structFields?: readonly LocalStructField[],
+): boolean {
   switch (kind) {
     case "bool":
       return expr.kind === "literal_bool";
@@ -30,10 +36,35 @@ export function isStaticStructFieldExpr(expr: IrExpr, kind: LocalStructFieldKind
       return expr.kind === "literal_string";
     case "string_list":
       return expr.kind === "literal_string_list";
+    case "struct": {
+      if (expr.kind !== "literal_struct" || !structFields) return false;
+      return structFields.every((f) => {
+        const valExpr = Object.prototype.hasOwnProperty.call(expr.fields, f.rust_name)
+          ? expr.fields[f.rust_name]
+          : expr.fields[f.name];
+        return valExpr !== undefined && isStaticStructFieldExpr(valExpr, f.kind, f.struct_fields);
+      });
+    }
+    case "struct_list": {
+      if (expr.kind !== "literal_struct_list" || !structFields) return false;
+      return expr.items.every((item) =>
+        structFields.every((f) => {
+          const valExpr = Object.prototype.hasOwnProperty.call(item, f.rust_name)
+            ? item[f.rust_name]
+            : item[f.name];
+          return valExpr !== undefined && isStaticStructFieldExpr(valExpr, f.kind, f.struct_fields);
+        }),
+      );
+    }
   }
 }
 
-export function emitStaticStructFieldExpr(expr: IrExpr, kind: LocalStructFieldKind): string {
+export function emitStaticStructFieldExpr(
+  expr: IrExpr,
+  kind: LocalStructFieldKind,
+  structName?: string,
+  structFields?: readonly LocalStructField[],
+): string {
   switch (kind) {
     case "bool":
       return String((expr as Extract<IrExpr, { kind: "literal_bool" }>).value);
@@ -45,7 +76,46 @@ export function emitStaticStructFieldExpr(expr: IrExpr, kind: LocalStructFieldKi
       return `${escapeRustString((expr as Extract<IrExpr, { kind: "literal_string" }>).value)}.to_string()`;
     case "string_list": {
       const vals = (expr as Extract<IrExpr, { kind: "literal_string_list" }>).values;
+      if (vals.length === 0) return "Vec::new()";
       return `vec![${vals.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`;
+    }
+    case "struct": {
+      const lit = expr as Extract<IrExpr, { kind: "literal_struct" }>;
+      const targetStructName = structName ?? lit.struct_name;
+      if (!targetStructName || !structFields) {
+        throw new StaticEvalError(`Static literal_struct is missing struct_name or struct_fields.`);
+      }
+      const structIdent = assertIdent(targetStructName, "struct");
+      const assigns = structFields.map((f) => {
+        const rustField = assertIdent(toSnakeCase(f.rust_name), "struct field");
+        const valExpr = Object.prototype.hasOwnProperty.call(lit.fields, f.rust_name)
+          ? lit.fields[f.rust_name]!
+          : lit.fields[f.name]!;
+        return `${rustField}: ${emitStaticStructFieldExpr(valExpr, f.kind, f.struct_name, f.struct_fields)}`;
+      });
+      return `${structIdent} { ${assigns.join(", ")} }`;
+    }
+    case "struct_list": {
+      const lit = expr as Extract<IrExpr, { kind: "literal_struct_list" }>;
+      if (lit.items.length === 0) return "Vec::new()";
+      const targetStructName = structName ?? lit.struct_name;
+      if (!targetStructName || !structFields) {
+        throw new StaticEvalError(
+          `Static literal_struct_list is missing struct_name or struct_fields.`,
+        );
+      }
+      const structIdent = assertIdent(targetStructName, "struct");
+      const items = lit.items.map((row) => {
+        const assigns = structFields.map((f) => {
+          const rustField = assertIdent(toSnakeCase(f.rust_name), "struct field");
+          const valExpr = Object.prototype.hasOwnProperty.call(row, f.rust_name)
+            ? row[f.rust_name]!
+            : row[f.name]!;
+          return `${rustField}: ${emitStaticStructFieldExpr(valExpr, f.kind, f.struct_name, f.struct_fields)}`;
+        });
+        return `${structIdent} { ${assigns.join(", ")} }`;
+      });
+      return `vec![${items.join(", ")}]`;
     }
   }
 }
@@ -659,26 +729,54 @@ export function emitSingleLocalOp(
       }
       return { bodyLines: [`self.${field} = ${valParam};`] };
     }
+    case "set_struct": {
+      const field = assertIdent(op.field, "state field");
+      const decl = cb.getDecl(field);
+      if (decl.kind !== "struct") {
+        throw new StaticEvalError(`set_struct requires a struct state field, got "${decl.kind}".`);
+      }
+      const valCode = isStaticStructFieldExpr(op.value, "struct", decl.fields)
+        ? emitStaticStructFieldExpr(op.value, "struct", decl.struct_name, decl.fields)
+        : cb.nextExprParam();
+      const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
+      if (scope) {
+        return { bodyLines: [`self.${field}.insert(${scope.owned()}, ${valCode});`] };
+      }
+      return { bodyLines: [`self.${field} = ${valCode};`] };
+    }
     case "set_struct_field": {
       const field = assertIdent(op.field, "state field");
       const decl = cb.getDecl(field);
       if (decl.kind !== "struct") {
         throw new StaticEvalError(`set_struct_field requires a struct state field, got "${decl.kind}".`);
       }
-      const sf = assertIdent(toSnakeCase(op.struct_field), "struct field");
-      const valCode = isStaticStructFieldExpr(op.value, op.value_kind)
-        ? emitStaticStructFieldExpr(op.value, op.value_kind)
+      const resolved = resolveStructFieldPath(
+        decl.fields,
+        op.field_path ?? op.struct_field,
+        `set_struct_field on "${field}"`,
+      );
+      const valCode = isStaticStructFieldExpr(
+        op.value,
+        resolved.field.kind,
+        resolved.field.struct_fields,
+      )
+        ? emitStaticStructFieldExpr(
+            op.value,
+            resolved.field.kind,
+            resolved.field.struct_name,
+            resolved.field.struct_fields,
+          )
         : cb.nextExprParam();
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
         const initExpr = emitStructInitExpr(decl.struct_name, decl.fields, decl.initial);
         return {
           bodyLines: [
-            `self.${field}.entry(${scope.owned()}).or_insert_with(|| ${initExpr}).${sf} = ${valCode};`,
+            `self.${field}.entry(${scope.owned()}).or_insert_with(|| ${initExpr}).${resolved.dottedRustPath} = ${valCode};`,
           ],
         };
       }
-      return { bodyLines: [`self.${field}.${sf} = ${valCode};`] };
+      return { bodyLines: [`self.${field}.${resolved.dottedRustPath} = ${valCode};`] };
     }
     case "toggle_struct_field": {
       const field = assertIdent(op.field, "state field");
@@ -688,7 +786,11 @@ export function emitSingleLocalOp(
           `toggle_struct_field requires a struct state field, got "${decl.kind}".`,
         );
       }
-      const sf = assertIdent(toSnakeCase(op.struct_field), "struct field");
+      const resolved = resolveStructFieldPath(
+        decl.fields,
+        op.field_path ?? op.struct_field,
+        `toggle_struct_field on "${field}"`,
+      );
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
         const initExpr = emitStructInitExpr(decl.struct_name, decl.fields, decl.initial);
@@ -696,12 +798,16 @@ export function emitSingleLocalOp(
           bodyLines: [
             "{",
             `    let __entry = self.${field}.entry(${scope.owned()}).or_insert_with(|| ${initExpr});`,
-            `    __entry.${sf} = !__entry.${sf};`,
+            `    __entry.${resolved.dottedRustPath} = !__entry.${resolved.dottedRustPath};`,
             "}",
           ],
         };
       }
-      return { bodyLines: [`self.${field}.${sf} = !self.${field}.${sf};`] };
+      return {
+        bodyLines: [
+          `self.${field}.${resolved.dottedRustPath} = !self.${field}.${resolved.dottedRustPath};`,
+        ],
+      };
     }
     case "reset_struct": {
       const field = assertIdent(op.field, "state field");
@@ -736,8 +842,8 @@ export function emitSingleLocalOp(
             `push_struct on "${field}" is missing field "${f.rust_name}".`,
           );
         }
-        const valCode = isStaticStructFieldExpr(valExpr, f.kind)
-          ? emitStaticStructFieldExpr(valExpr, f.kind)
+        const valCode = isStaticStructFieldExpr(valExpr, f.kind, f.struct_fields)
+          ? emitStaticStructFieldExpr(valExpr, f.kind, f.struct_name, f.struct_fields)
           : cb.nextExprParam();
         return `${rustField}: ${valCode}`;
       });
@@ -773,10 +879,30 @@ export function emitSingleLocalOp(
             : op.fields[f.name];
         if (!valExpr) continue;
         const rustField = assertIdent(toSnakeCase(f.rust_name), "struct field");
-        const valCode = isStaticStructFieldExpr(valExpr, f.kind)
-          ? emitStaticStructFieldExpr(valExpr, f.kind)
+        const valCode = isStaticStructFieldExpr(valExpr, f.kind, f.struct_fields)
+          ? emitStaticStructFieldExpr(valExpr, f.kind, f.struct_name, f.struct_fields)
           : cb.nextExprParam();
         patchLines.push(`target.${rustField} = ${valCode};`);
+      }
+      for (const nf of op.nested_fields ?? []) {
+        const resolved = resolveStructFieldPath(
+          decl.fields,
+          nf.field_path ?? nf.struct_field,
+          `update_struct_at on "${field}"`,
+        );
+        const valCode = isStaticStructFieldExpr(
+          nf.value,
+          resolved.field.kind,
+          resolved.field.struct_fields,
+        )
+          ? emitStaticStructFieldExpr(
+              nf.value,
+              resolved.field.kind,
+              resolved.field.struct_name,
+              resolved.field.struct_fields,
+            )
+          : cb.nextExprParam();
+        patchLines.push(`target.${resolved.dottedRustPath} = ${valCode};`);
       }
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
@@ -808,7 +934,11 @@ export function emitSingleLocalOp(
           `toggle_struct_at requires a struct_list state field, got "${decl.kind}".`,
         );
       }
-      const sf = assertIdent(toSnakeCase(op.struct_field), "struct field");
+      const resolved = resolveStructFieldPath(
+        decl.fields,
+        op.field_path ?? op.struct_field,
+        `toggle_struct_at on "${field}"`,
+      );
       const idxCode =
         op.index.kind === "literal_number"
           ? `${Math.max(0, Math.trunc(op.index.value))}`
@@ -821,7 +951,7 @@ export function emitSingleLocalOp(
             "{",
             `    let __entry = self.${field}.entry(${scope.owned()}).or_insert_with(|| ${initList});`,
             `    if let Some(target) = __entry.get_mut(${idxCode}) {`,
-            `        target.${sf} = !target.${sf};`,
+            `        target.${resolved.dottedRustPath} = !target.${resolved.dottedRustPath};`,
             "    }",
             "}",
           ],
@@ -830,7 +960,7 @@ export function emitSingleLocalOp(
       return {
         bodyLines: [
           `if let Some(target) = self.${field}.get_mut(${idxCode}) {`,
-          `    target.${sf} = !target.${sf};`,
+          `    target.${resolved.dottedRustPath} = !target.${resolved.dottedRustPath};`,
           "}",
         ],
       };
@@ -925,7 +1055,8 @@ export function preferredActionVariantName(
       case "set_bool":
       case "set_number":
       case "set_string":
-      case "set_expr": return sanitizeVariantSeed(`Set_${only.field}`);
+      case "set_expr":
+      case "set_struct": return sanitizeVariantSeed(`Set_${only.field}`);
       case "push_literal":
       case "push_from":
       case "push_struct": return sanitizeVariantSeed(`Push_${only.field}`);

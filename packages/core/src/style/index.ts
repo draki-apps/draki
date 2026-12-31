@@ -27,6 +27,7 @@ export {
   partitionInlineStyles,
   transformStylesToIr,
   type DynamicStylePropSpec,
+  type InlineStylePropName,
   type LoweredDataRule,
   type PartitionedInlineStyles,
   type TransformedNodeStyles,

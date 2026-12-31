@@ -14,10 +14,11 @@ node_modules/
 *.ir.json
 *.ir.xml
 
-# Website build artifacts & compiled GPUI WASM bundles
+# Website build artifacts & compiled WASM bundles
 website/dist/
 website/.astro/
 website/public/wasm-examples/
+examples/showcase-web/dist/
 
 # OS / Editor / Local Scratch
 .DS_Store

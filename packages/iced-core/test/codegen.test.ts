@@ -33,6 +33,7 @@ import {
   localLottie,
   navigate,
   runWithEvalContext,
+  structSchema,
   useParams,
   useRoute,
   useShortcut,
@@ -7602,5 +7603,580 @@ describe("@draki/iced-core codegen", () => {
     const codeNoColors = emitSinglePageApp(evalNumericOnly);
     assertValidRustSyntax(codeNoColors);
     assert.doesNotMatch(codeNoColors, /__draki_parse_hex_color/);
+  });
+
+  test("emits nested structs, empty schema-backed struct lists, set_struct, literal_struct/list, and nested field paths", () => {
+    const dataProxy = createContractModelProxy<{
+      boards: ListExpr<{ id: StrExpr }>;
+    }>({
+      structs: { Board: { id: "str" } },
+      fields: { boards: { listStruct: "Board" } },
+    });
+
+    const taskSchema = structSchema({
+      id: "string",
+      title: "string",
+      done: "bool",
+      priority: "int",
+      score: "float",
+      meta: {
+        author: "string",
+        views: "int",
+      },
+      subtasks: [{ label: "string", done: "bool" }],
+    });
+
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [draft] = useUiState("Ship", "draft");
+      const [otherUser] = useUiState(
+        {
+          name: "Grace",
+          profile: {
+            fullBio: "Compiler pioneer",
+            level: 9,
+            verified: true,
+            address: { city: "NYC", zipCode: 10001 },
+          },
+          badges: [{ id: 1, title: "Legend" }],
+        },
+        "otherUser",
+      );
+
+      const [user, setUser] = useUiState(
+        {
+          name: "Ada",
+          profile: {
+            fullBio: "Rust dev",
+            level: 3,
+            verified: false,
+            address: { city: "London", zipCode: 20002 },
+          },
+          badges: [{ id: 1, title: "Core" }],
+        },
+        "user",
+      );
+
+      const [users, setUsers] = useUiState(
+        [
+          {
+            id: 1,
+            meta: { score: 1, isActive: false },
+            subtasks: [{ label: "Init", done: false }],
+          },
+          {
+            id: 2,
+            meta: { score: 2.5, isActive: true },
+            subtasks: [],
+          },
+        ],
+        "users",
+      );
+
+      const [tasks, setTasks] = useUiState([], { name: "tasks", schema: taskSchema });
+
+      useShortcut("CmdOrCtrl+Shift+V", setUser.toggleField("profile.verified"), {
+        when: user.profile.verified,
+      });
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            jsx(Text, { children: user.profile.fullBio }),
+            jsx(Text, { children: user.profile.address.city }),
+            jsx(Text, { children: user.profile.level.add(1) }),
+            jsx(Button, {
+              onClick: setUser.setField("profile.fullBio", "Systems dev"),
+              children: "SetBio",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("profile.address.zipCode", 30303),
+              children: "SetZip",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("profile", {
+                fullBio: "Updated",
+                level: user.profile.level.add(1),
+                verified: true,
+                address: { city: "Paris", zipCode: 75001 },
+              }),
+              children: "SetWholeProfileDyn",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("profile", otherUser.profile),
+              children: "CopyOtherProfile",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("profile", user.profile),
+              children: "CopySelfProfile",
+            }),
+            jsx(Button, {
+              onClick: setUser.toggleField("profile.verified"),
+              children: "ToggleVerified",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("badges", [{ id: 2, title: "Lead" }]),
+              children: "SetBadgesStatic",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("badges", []),
+              children: "ClearBadgesLiteral",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("badges", [{ id: 3, title: draft }]),
+              children: "SetBadgesDyn",
+            }),
+            jsx(Button, {
+              onClick: setUser.setField("badges", otherUser.badges),
+              children: "CopyOtherBadges",
+            }),
+            jsx(Button, {
+              onClick: setUser.set(otherUser),
+              children: "CopyOtherUser",
+            }),
+            jsx(Button, {
+              onClick: setUser.set(user),
+              children: "CopySelfUser",
+            }),
+            jsx(Button, {
+              onClick: setUser.set({
+                name: "StaticUser",
+                profile: {
+                  fullBio: "Bio",
+                  level: 1,
+                  verified: true,
+                  address: { city: "Berlin", zipCode: 10115 },
+                },
+                badges: [],
+              }),
+              children: "SetUserStaticLiteral",
+            }),
+            jsx(Button, {
+              onClick: setUsers.push({
+                id: 3,
+                meta: { score: 4.5, isActive: true },
+                subtasks: [{ label: "Ship", done: false }],
+              }),
+              children: "PushUserStatic",
+            }),
+            jsx(Button, {
+              onClick: setUsers.push({
+                id: 4,
+                meta: { score: user.profile.level.add(0.5), isActive: false },
+                subtasks: [{ label: draft, done: true }],
+              }),
+              children: "PushUserDyn",
+            }),
+            jsx(Button, {
+              onClick: setUsers.updateAt(0, { "meta.score": 9.5 }),
+              children: "UpdateNestedStatic",
+            }),
+            jsx(Button, {
+              onClick: setUsers.toggleAt(0, "meta.isActive"),
+              children: "ToggleNestedStatic",
+            }),
+            users.each((u, idx) =>
+              jsx(Row, {
+                children: [
+                  jsx(Text, { children: u.meta.score }),
+                  jsx(Button, {
+                    onClick: setUsers.setFieldAt(idx, "meta.score", u.meta.score.add(1)),
+                    children: "BumpNestedDyn",
+                  }),
+                  jsx(Button, {
+                    onClick: setUsers.toggleAt(idx, "meta.isActive"),
+                    children: "ToggleNestedDyn",
+                  }),
+                  jsx(Button, {
+                    onClick: setTasks.push({
+                      id: "t1",
+                      title: draft,
+                      done: false,
+                      priority: idx,
+                      score: u.meta.score,
+                      meta: { author: "Ada", views: idx },
+                      subtasks: [{ label: "Sub", done: false }],
+                    }),
+                    children: "PushTaskFromLoop",
+                  }),
+                ],
+              }),
+            ),
+            tasks.each((t) =>
+              jsx(Row, {
+                children: [
+                  jsx(Text, { children: t.title }),
+                  jsx(Text, { children: t.meta.author }),
+                ],
+              }),
+            ),
+            dataProxy.boards.each(
+              (_board) => {
+                const [card, setCard] = useUiState(
+                  {
+                    meta: { title: "Card", pinned: false },
+                    items: [{ label: "One", done: false }],
+                  },
+                  "card",
+                );
+                return jsx(Column, {
+                  children: [
+                    jsx(Text, { children: card.meta.title }),
+                    card.items.each((it) => jsx(Text, { children: it.label })),
+                    jsx(Button, {
+                      onClick: setCard.setField("meta.title", "Renamed"),
+                      children: "RenameScopedNested",
+                    }),
+                    jsx(Button, {
+                      onClick: setCard.toggleField("meta.pinned"),
+                      children: "ToggleScopedNested",
+                    }),
+                    jsx(Button, {
+                      onClick: setCard.set({
+                        meta: { title: draft, pinned: true },
+                        items: [],
+                      }),
+                      children: "SetScopedStruct",
+                    }),
+                  ],
+                });
+              },
+              { key: (b) => b.id },
+            ),
+          ],
+        }),
+      );
+      return { root, decls: ctx.localStates.decls, shortcuts: ctx.localStates.shortcuts };
+    });
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "NestedData",
+      messageName: "NestedMsg",
+      enums: [],
+      fields: [],
+      methods: [],
+    };
+
+    const code = emitSinglePageApp(
+      {
+        version: 1,
+        kind: "page",
+        source: "app/page.tsx",
+        local_states: evalRes.decls,
+        shortcuts: evalRes.shortcuts,
+        root: evalRes.root,
+      },
+      contract,
+    );
+    assertValidRustSyntax(code);
+
+    // Depth-first nested struct definitions (children emitted before parents, deduplicated)
+    const idxAddr = code.indexOf("pub struct UiUserProfileAddress");
+    const idxProf = code.indexOf("pub struct UiUserProfile ");
+    const idxBadges = code.indexOf("pub struct UiUserBadgesItem");
+    const idxUser = code.indexOf("pub struct UiUser ");
+    assert.ok(idxAddr > 0 && idxProf > idxAddr, "UiUserProfileAddress emitted before UiUserProfile");
+    assert.ok(idxBadges > 0 && idxUser > idxProf && idxUser > idxBadges, "UiUser emitted after children");
+    assert.match(code, /pub profile: UiUserProfile,/);
+    assert.match(code, /pub address: UiUserProfileAddress,/);
+    assert.match(code, /pub badges: Vec<UiUserBadgesItem>,/);
+
+    // Schema-backed empty struct_list initializes with Vec::new()
+    assert.match(code, /pub tasks: Vec<UiTasksItem>,/);
+    assert.match(code, /tasks: Vec::new\(\),/);
+    assert.match(code, /pub struct UiTasksItemMeta\s*\{\s*pub author: String,\s*pub views: i32,\s*\}/);
+    assert.match(code, /pub struct UiTasksItemSubtasksItem\s*\{\s*pub label: String,\s*pub done: bool,\s*\}/);
+
+    // Nested field path ops: set_struct_field, toggle_struct_field, update_struct_at, toggle_struct_at
+    assert.match(code, /self\.user\.profile\.full_bio = "Systems dev"\.to_string\(\);/);
+    assert.match(code, /self\.user\.profile\.address\.zip_code = 30303;/);
+    assert.match(code, /self\.user\.profile\.verified = !self\.user\.profile\.verified;/);
+    assert.match(code, /self\.user\.badges = vec!\[UiUserBadgesItem\s*\{\s*id: 2,\s*title: "Lead"\.to_string\(\),?\s*\}\];/);
+    assert.match(code, /self\.user\.badges = Vec::new\(\);/);
+    assert.match(code, /target\.meta\.score = 9\.5_f32;/);
+    assert.match(code, /target\.meta\.score = v1;/);
+    assert.match(code, /target\.meta\.is_active = !target\.meta\.is_active;/);
+
+    // Dynamic nested literal_struct and literal_struct_list use qualified UI module path (`page_home_ui::...`)
+    assert.match(code, /page_home_ui::UiUserProfile\s*\{/);
+    assert.match(code, /page_home_ui::UiUserProfileAddress\s*\{/);
+    assert.match(code, /page_home_ui::UiUserBadgesItem\s*\{/);
+    assert.match(code, /page_home_ui::UiUsersItemMeta\s*\{/);
+    assert.match(code, /page_home_ui::UiTasksItemMeta\s*\{/);
+
+    // set_struct: static literal, same-struct clone, and cross-struct structural copy (UiOtherUser -> UiUser)
+    assert.match(code, /self\.user = UiUser\s*\{\s*name: "StaticUser"\.to_string\(\)/);
+    assert.match(code, /state\.ui\.user\.clone\(\)/);
+    assert.match(code, /let __src0 = &state\.ui\.other_user;\s*page_home_ui::UiUser\s*\{/);
+    assert.match(code, /__src0\s*\.badges\s*\.iter\(\)\s*\.map\(\|__it0\|\s*\{?\s*page_home_ui::UiUserBadgesItem/);
+    assert.match(code, /state\s*\.ui\s*\.other_user\s*\.badges\s*\.iter\(\)\s*\.map\(\|__it0\|\s*\{?\s*page_home_ui::UiUserBadgesItem/);
+
+    // Key-scoped nested struct reads & mutations
+    assert.match(
+      code,
+      /state\s*\.ui\s*\.card\s*\.get\(&item\.id\.to_string\(\)\)\s*\.map\(\|__s\| __s\.meta\.title\.as_str\(\)\)\s*\.unwrap_or\("Card"\)/,
+    );
+    assert.match(
+      code,
+      /state\s*\.ui\s*\.card\s*\.get\(&item\.id\.to_string\(\)\)\s*\.map\(\|__s\| __s\.items\.as_slice\(\)\)\s*\.unwrap_or_else\(\|\| state\.ui\.__draki_default_card\(\)\.items\.as_slice\(\)\)/,
+    );
+    assert.match(code, /\.meta\s*\.title = "Renamed"\.to_string\(\);/);
+    assert.match(code, /__entry\.meta\.pinned = !__entry\.meta\.pinned;/);
+    assert.match(code, /self\.card\.insert\(v0, v1\);/);
+
+    // Nested loop usage scanning kept `index` and `item` inside literal_struct push
+    assert.match(code, /\.enumerate\(\)\.map\(\|\(index, item\)\|/);
+  });
+
+  test("emits dynamic transforms, dynamic_dark_styles, and dynamic_states.hovered with safe move-capture lifetimes", () => {
+    const dataProxy = createContractModelProxy<{
+      cards: ListExpr<{ id: StrExpr; hoverHex: StrExpr; darkHex: StrExpr }>;
+    }>({
+      structs: { Card: { id: "str", hoverHex: "str", darkHex: "str" } },
+      fields: { cards: { listStruct: "Card" } },
+    });
+
+    const evalRes = runWithEvalContext({}, (ctx) => {
+      const [s] = useUiState(1.1, "s");
+      const [sx] = useUiState(1.2, "sx");
+      const [sy] = useUiState(0.8, "sy");
+      const [deg] = useUiState(30, "deg");
+      const [tx] = useUiState(12, "tx");
+      const [ty] = useUiState(-6, "ty");
+      const [tf] = useUiState("translateX(8px) scale(1.05)", "tf");
+      const [baseOp] = useUiState(0.9, "baseOp");
+      const [darkBg] = useUiState("#0f172a", "darkBg");
+      const [darkFg] = useUiState("#f8fafc", "darkFg");
+      const [darkOp] = useUiState(0.85, "darkOp");
+      const [hoverBg] = useUiState("#2563eb", "hoverBg");
+      const [hoverBorder] = useUiState("#60a5fa", "hoverBorder");
+      const [hoverOp] = useUiState(1.0, "hoverOp");
+      const [txt, setTxt] = useUiState("hello", "txt");
+      const [checked, setChecked] = useUiState(true, "checked");
+
+      const root = validateAndLowerNode(
+        jsx(Column, {
+          children: [
+            // Container with all 7 dynamic transform props
+            jsx(Container, {
+              style: {
+                scale: s,
+                scaleX: sx,
+                scaleY: sy,
+                rotate: deg,
+                translateX: tx,
+                translateY: ty,
+                transform: tf,
+              },
+              children: jsx(Text, { children: "AllTransforms" }),
+            }),
+            // Container with dynamic darkStyle only (stays iced::widget::container)
+            jsx(Container, {
+              style: { backgroundColor: "#ffffff", opacity: baseOp },
+              darkStyle: {
+                backgroundColor: darkBg,
+                color: darkFg,
+                borderColor: hoverBorder,
+                opacity: darkOp,
+              },
+              children: jsx(Text, {
+                darkStyle: { color: darkFg, opacity: darkOp },
+                children: "DarkOnlyCard",
+              }),
+            }),
+            // Container with dynamic hoverStyle + darkStyle + transform (promoted to interactive hover button)
+            jsx(Container, {
+              style: { padding: 12, backgroundColor: "#1e293b", scale: 1.0 },
+              hoverStyle: {
+                backgroundColor: "#1d4ed8",
+                borderColor: hoverBg,
+                opacity: hoverOp,
+              },
+              darkStyle: {
+                backgroundColor: darkBg,
+                color: darkFg,
+                opacity: darkOp,
+              },
+              children: jsx(Text, { children: "HoverCard" }),
+            }),
+            // Button with dynamic hoverStyle, darkStyle, base opacity, and hover transform
+            jsx(Button, {
+              onClick: setChecked.toggle,
+              style: { backgroundColor: "#2563eb", opacity: baseOp },
+              hoverStyle: {
+                backgroundColor: hoverBg,
+                borderColor: hoverBorder,
+                opacity: hoverOp,
+                translateY: ty,
+              },
+              darkStyle: {
+                backgroundColor: darkBg,
+                color: darkFg,
+                opacity: darkOp,
+              },
+              children: "AdaptiveBtn",
+            }),
+            // RichText with dynamic darkStyle
+            jsx(RichText, {
+              darkStyle: { color: darkFg, opacity: darkOp },
+              children: jsx(Span, { children: "DarkRich" }),
+            }),
+            // Svg with dynamic rotate, scale, hoverStyle color, darkStyle color & opacity
+            jsx(Svg, {
+              content: "<svg></svg>",
+              style: { rotate: deg, scale: s },
+              hoverStyle: { color: hoverBg },
+              darkStyle: { color: darkFg, opacity: darkOp },
+            }),
+            // Input & Checkbox with dynamic hoverStyle & darkStyle
+            jsx(Input, {
+              value: txt,
+              onChange: setTxt,
+              hoverStyle: { borderColor: hoverBorder },
+              darkStyle: { backgroundColor: darkBg, color: darkFg },
+            }),
+            jsx(Checkbox, {
+              checked,
+              onToggle: setChecked,
+              hoverStyle: { borderColor: hoverBorder },
+              darkStyle: { backgroundColor: darkBg },
+            }),
+            // Loop referencing `item` ONLY inside hoverStyle & darkStyle (must NOT emit `_item`)
+            dataProxy.cards.each((card) =>
+              jsx(Button, {
+                onClick: setChecked.toggle,
+                hoverStyle: { backgroundColor: card.hoverHex },
+                darkStyle: { backgroundColor: card.darkHex },
+                children: "CardBtn",
+              }),
+            ),
+          ],
+        }),
+      );
+      return { root, decls: ctx.localStates.decls };
+    });
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "StyleData",
+      messageName: "StyleMsg",
+      enums: [],
+      fields: [],
+      methods: [],
+    };
+
+    const code = emitSinglePageApp(
+      {
+        version: 1,
+        kind: "page",
+        source: "app/page.tsx",
+        local_states: evalRes.decls,
+        root: evalRes.root,
+      },
+      contract,
+    );
+    assertValidRustSyntax(code);
+
+    // Both runtime helpers emitted
+    assert.match(code, /fn __draki_parse_hex_color\(raw: &str\) -> Option<iced::Color>/);
+    assert.match(code, /fn __draki_parse_css_transform\(raw: &str\) -> \(f32, f32, f32, f32\)/);
+
+    // Dynamic transforms wrapped with iced::widget::float + move closure capturing Copy f32
+    assert.match(
+      code,
+      /let \(__draki_tf_tx, __draki_tf_ty, __draki_tf_scale, _\) =\s*__draki_parse_css_transform\(AsRef::<str>::as_ref\(&state\.ui\.tf\)\);/,
+    );
+    assert.match(
+      code,
+      /let __draki_dyn_scale: f32 =\s*\(\(\(state\.ui\.s\) as f32\)\.max\(0\.001_f32\)\s*\*\s*\(\(\(state\.ui\.sx\) as f32\)\.max\(0\.001_f32\)\s*\*\s*\(\(state\.ui\.sy\) as f32\)\.max\(0\.001_f32\)\)\s*\.sqrt\(\)\s*\*\s*__draki_tf_scale\)\s*\.max\(0\.001_f32\);/,
+    );
+    assert.match(
+      code,
+      /let __draki_dyn_tx: f32 =\s*\(\(state\.ui\.tx\) as f32\)\s*\+\s*__draki_tf_tx;/,
+    );
+    assert.match(
+      code,
+      /let __draki_dyn_ty: f32 =\s*\(\(state\.ui\.ty\) as f32\)\s*\+\s*__draki_tf_ty;/,
+    );
+    assert.match(code, /iced::widget::float\([\s\S]*?\.scale\(__draki_dyn_scale\)\s*\.translate\(move \|_, _\| iced::Vector::new\(__draki_dyn_tx, __draki_dyn_ty\)\)/);
+
+    // Container dynamic_dark_styles inside theme closure with Copy pre-bindings
+    assert.match(
+      code,
+      /let __draki_dyn_dark_bg: Option<iced::Color> =\s*__draki_parse_hex_color\(AsRef::<str>::as_ref\(&state\.ui\.dark_bg\)\);/,
+    );
+    assert.match(
+      code,
+      /let __draki_dyn_dark_color: Option<iced::Color> =\s*__draki_parse_hex_color\(AsRef::<str>::as_ref\(&state\.ui\.dark_fg\)\);/,
+    );
+    assert.match(
+      code,
+      /let __draki_dyn_dark_opacity: f32 =\s*\(\(state\.ui\.dark_op\) as f32\)\.clamp\(0\.0_f32, 1\.0_f32\);/,
+    );
+    assert.match(code, /if is_dark\s*\{[\s\S]*?if let Some\(__c\) = __draki_dyn_dark_bg/);
+
+    // Hover-interactive Container & Button capture Copy pre-bindings before `move |theme, status|`
+    assert.match(
+      code,
+      /let __draki_dyn_hover_bg: Option<iced::Color> =\s*__draki_parse_hex_color\(AsRef::<str>::as_ref\(&state\.ui\.hover_bg\)\);/,
+    );
+    assert.match(
+      code,
+      /let __draki_dyn_hover_border_color: Option<iced::Color> =\s*__draki_parse_hex_color\(AsRef::<str>::as_ref\(&state\.ui\.hover_border\)\);/,
+    );
+    assert.match(
+      code,
+      /let __draki_dyn_hover_opacity: f32 =\s*\(\(state\.ui\.hover_op\) as f32\)\.clamp\(0\.0_f32, 1\.0_f32\);/,
+    );
+    assert.match(code, /iced::widget::button::Status::Hovered =>[\s\S]*?if let Some\(__c\) = __draki_dyn_hover_bg/);
+    assert.match(code, /iced::widget::button::Status::Hovered =>[\s\S]*?if let Some\(__c\) = __draki_dyn_hover_border_color/);
+    // Non-compounding opacity cascade across hover > dark > base
+    assert.match(
+      code,
+      /let __draki_op = if matches!\(status, iced::widget::button::Status::Hovered\)\s*\{\s*__draki_dyn_hover_opacity\s*\}\s*else if is_dark\s*\{\s*__draki_dyn_dark_opacity\s*\}\s*else\s*\{\s*__draki_dyn_opacity\s*\};/,
+    );
+
+    // Svg native rotation + hover Status::Hovered + dark color/opacity
+    assert.match(
+      code,
+      /\.rotation\(iced::Rotation::Floating\(iced::Radians\(\s*\(\(state\.ui\.deg\) as f32\)\.to_radians\(\),?\s*\)\)\)/,
+    );
+    assert.match(code, /matches!\(status, iced::widget::svg::Status::Hovered\)/);
+    assert.match(code, /if theme_mode\.is_dark\(\)\s*\{\s*\(\(state\.ui\.dark_op\) as f32\)\.clamp\(0\.0_f32, 1\.0_f32\)/);
+
+    // Input & Checkbox dynamic hover/dark styles
+    assert.match(code, /matches!\(\s*status,\s*iced::widget::text_input::Status::Hovered\s*\|\s*iced::widget::text_input::Status::Focused \{ is_hovered: true \}\s*,?\s*\)/);
+    assert.match(code, /matches!\(status, iced::widget::checkbox::Status::Hovered \{ \.\. \}\)/);
+
+    // Loop scanLoopUsage preserves `item` when only referenced inside hoverStyle/darkStyle
+    assert.doesNotMatch(code, /state\.data\.cards\.iter\(\)\.map\(\|_item\|/);
+    assert.match(code, /state\.data\.cards\.iter\(\)\.map\(\|item\|/);
+
+    // Conditional omission of __draki_parse_css_transform when no `transform` string is used,
+    // AND conditional emission of __draki_parse_hex_color when color ONLY appears in darkStyle/hoverStyle
+    const evalDarkColorOnly = runWithEvalContext({}, (ctx) => {
+      const [darkBg2] = useUiState("#111827", "darkBg2");
+      const [s2] = useUiState(1.05, "s2");
+      const root = validateAndLowerNode(
+        jsx(Container, {
+          style: { scale: s2 },
+          darkStyle: { backgroundColor: darkBg2 },
+          children: jsx(Text, { children: "DarkColorOnly" }),
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+    const codeDarkColorOnly = emitSinglePageApp(evalDarkColorOnly);
+    assertValidRustSyntax(codeDarkColorOnly);
+    assert.match(codeDarkColorOnly, /fn __draki_parse_hex_color/);
+    assert.doesNotMatch(codeDarkColorOnly, /__draki_parse_css_transform/);
   });
 });

@@ -62,6 +62,7 @@ import {
   runWithEvalContext,
   setActiveStylePlugin,
   snapToEnd,
+  structSchema,
   useContext,
   useMarkdown,
   useParams,
@@ -100,6 +101,7 @@ import {
   formatFloat,
 } from "../src/emit/primitives.ts";
 import { allocWidgetIdExpr } from "../src/emit/context.ts";
+import { emitIrExpr } from "../src/emit/expr.ts";
 import { emitWebShortcutBindingConst } from "../src/shortcuts_emit.ts";
 import { clearRegisteredImages } from "../../core/src/images.ts";
 import { clearRegisteredLotties } from "../../core/src/lottie/bake.ts";
@@ -4561,6 +4563,611 @@ describe("@draki/web-core Web primitives, styles, plugins, and codegen", () => {
         '        let box2 = style_map(&driver, "dyn-box");',
         '        assert_eq!(box2.get("width").map(String::as_str), Some("0"));',
         '        assert_eq!(box2.get("opacity").map(String::as_str), Some("1"));',
+        "    }",
+        "}",
+      ].join("\n"),
+    });
+  });
+
+  test("emits, compiles, and executes Markdown (onLinkClick/size), PaneGrid (both axes), TextEditor (syntax language), nested structs/schema-backed empty lists/set_struct/nested paths, and dynamic transforms/hoverStyle/darkStyle", () => {
+    // 1. Direct IR unit checks for Markdown props.size (static + dynamic) & TextEditor props.language (static + dynamic)
+    const mdDirectRust = emitWebNode(
+      {
+        tag: "Markdown",
+        props: {
+          source: { kind: "string", value: "[Docs](https://draki.dev)" },
+          size: { kind: "state", path: ["md_size"], source: "ui" },
+          on_link_click: { kind: "contract_action", variant: "OpenUrl", acceptsPayload: true },
+        },
+        children: [],
+      },
+      {
+        mode: {
+          kind: "routed_page",
+          pages: [{ segments: [], variantName: "Home" }],
+          msgPath: "page_home::Message",
+          appMsgVariant: "PageHome",
+        },
+      },
+    );
+    assertValidRustSyntax(`fn _check() { let _ = ${mdDirectRust}; }`);
+    assert.ok(mdDirectRust.includes(".markdown_size((state.md_size) as f32)"));
+    assert.ok(
+      mdDirectRust.includes(
+        ".on_link_click(move |__v: String| AppMessage::PageHome(page_home::Message::OpenUrl(__v)))",
+      ),
+    );
+    assert.ok(!mdDirectRust.includes(".font_size("));
+
+    const editorDirectRust = emitWebNode(
+      {
+        tag: "TextEditor",
+        props: {
+          initial_value: { kind: "string", value: "const x = 1;" },
+          language: { kind: "state", path: ["lang"], source: "ui" },
+        },
+        children: [],
+      },
+      {
+        mode: { kind: "routed_page", pages: [] },
+      },
+    );
+    assertValidRustSyntax(`fn _check() { let _ = ${editorDirectRust}; }`);
+    assert.ok(
+      editorDirectRust.includes(
+        ".language(AsRef::<str>::as_ref(&state.lang).to_string())",
+      ),
+    );
+
+    const litStructExpr = emitIrExpr(
+      {
+        kind: "literal_struct",
+        struct_name: "UiBadge",
+        fields: { code: { kind: "literal_string", value: "core" }, level: { kind: "literal_number", value: 2 } },
+      },
+      {
+        mode: { kind: "routed_page", pages: [], msgPath: "page_home::Message" },
+      },
+    );
+    assertValidRustSyntax(`fn _check() { let _ = ${litStructExpr}; }`);
+    assert.equal(litStructExpr, 'page_home::UiBadge { code: "core".to_string(), level: 2i32 }');
+
+    const emptyLitStructListExpr = emitIrExpr(
+      { kind: "literal_struct_list", struct_name: "UiBadge", items: [] },
+      { mode: { kind: "routed_page", pages: [], msgPath: "page_home::Message" } },
+    );
+    assertValidRustSyntax(`fn _check() { let _ = ${emptyLitStructListExpr}; }`);
+    assert.equal(emptyLitStructListExpr, "Vec::<page_home::UiBadge>::new()");
+
+    const nonEmptyLitStructListExpr = emitIrExpr(
+      {
+        kind: "literal_struct_list",
+        struct_name: "UiBadge",
+        items: [{ code: { kind: "literal_string", value: "a" }, level: { kind: "literal_number", value: 1 } }],
+      },
+      { mode: { kind: "routed_page", pages: [], msgPath: "page_home::Message" } },
+    );
+    assertValidRustSyntax(`fn _check() { let _ = ${nonEmptyLitStructListExpr}; }`);
+    assert.equal(
+      nonEmptyLitStructListExpr,
+      'vec![page_home::UiBadge { code: "a".to_string(), level: 1i32 }]',
+    );
+
+    // 2. Full end-to-end TSX evaluation, codegen, rustfmt, cargo compilation (#![deny(warnings)]), and WebTestDriver execution
+    const projectDir = "/tmp/draki-web-wave2-full";
+    const TaskSchema = structSchema({
+      id: "int",
+      title: "string",
+      meta: {
+        verified: "bool",
+        note: "string",
+        score: "float",
+      },
+      subtasks: [{ label: "string", done: "bool" }],
+    });
+
+    const homeIr = runWithEvalContext({}, (ctx) => {
+      const theme = useTheme();
+      const [mdSrc] = useUiState(
+        "Visit [Draki Docs](https://draki.dev/docs) now.",
+        "mdSrc",
+      );
+      const [mdSize, setMdSize] = useUiState(18, "mdSize");
+      const [lastLink, setLastLink] = useUiState("", "lastLink");
+      const [linkClicks, setLinkClicks] = useUiState(0, "linkClicks");
+      const codeEditor = useTextEditor("fn main() {\n    let x: i32 = 42;\n}", "codeEditor");
+      const [draftCity, setDraftCity] = useUiState("Berlin", "draftCity");
+
+      // Nested struct state
+      const [account, setAccount] = useUiState(
+        {
+          handle: "ada",
+          profile: {
+            bio: "Engineer",
+            verified: false,
+            address: { city: "London", zip: 10001 },
+            badges: [{ code: "core", level: 1 }],
+          },
+        },
+        "account",
+      );
+      const [backupAccount] = useUiState(
+        {
+          handle: "alan",
+          profile: {
+            bio: "Mathematician",
+            verified: true,
+            address: { city: "Cambridge", zip: 20002 },
+            badges: [{ code: "enigma", level: 5 }],
+          },
+        },
+        "backupAccount",
+      );
+
+      // Empty schema-backed struct list with nested struct + nested struct list
+      const [tasks, setTasks] = useUiState([], { name: "tasks", schema: TaskSchema });
+
+      // Dynamic transform / hoverStyle / darkStyle states
+      const [cardScale, setCardScale] = useUiState(1.1, "cardScale");
+      const [cardScaleX, setCardScaleX] = useUiState(1.2, "cardScaleX");
+      const [cardScaleY, setCardScaleY] = useUiState(0.8, "cardScaleY");
+      const [cardRot, setCardRot] = useUiState(15, "cardRot");
+      const [cardTx, setCardTx] = useUiState(12, "cardTx");
+      const [cardTy, setCardTy] = useUiState(-6, "cardTy");
+      const [rawTransform, setRawTransform] = useUiState("skewX(8deg)", "rawTransform");
+      const [hoverScale, setHoverScale] = useUiState(1.08, "hoverScale");
+      const [hoverColor, setHoverColor] = useUiState("#facc15", "hoverColor");
+      const [darkText, setDarkText] = useUiState("#38bdf8", "darkText");
+      const [darkScale, setDarkScale] = useUiState(1.04, "darkScale");
+
+      const root = validateAndLowerNode(
+        <Column class="gap-3 p-4">
+          <Button data-testid="toggle-theme" onClick={theme.toggle}>
+            ToggleTheme
+          </Button>
+
+          {/* --- 1. Markdown with static/dynamic size & payload/unit onLinkClick --- */}
+          <Markdown
+            data-testid="md-static-size"
+            source={mdSrc}
+            style={{ fontSize: 18 }}
+            onLinkClick={setLastLink}
+          />
+          <Markdown
+            data-testid="md-dyn-size"
+            content="[Guide](https://draki.dev/guide)"
+            style={{ fontSize: mdSize }}
+            onLinkClick={setLinkClicks.inc(1)}
+          />
+          <Button data-testid="md-grow" onClick={setMdSize(22)}>
+            GrowMd
+          </Button>
+          <Text>
+            MdState: Link={lastLink} Clicks={linkClicks}
+          </Text>
+
+          {/* --- 2. PaneGrid horizontal & vertical draggable splitters --- */}
+          <PaneGrid
+            data-testid="pg-vertical"
+            axis="vertical"
+            panes={[
+              { title: "Left", content: <Text>VLeft</Text> },
+              { title: "Right", content: <Text>VRight</Text> },
+            ]}
+          />
+          <PaneGrid
+            data-testid="pg-horizontal"
+            axis="horizontal"
+            panes={[
+              { title: "Top", content: <Text>HTop</Text> },
+              { title: "Bottom", content: <Text>HBottom</Text> },
+            ]}
+          />
+
+          {/* --- 3. TextEditor with syntax highlighting --- */}
+          <TextEditor
+            data-testid="rust-ed"
+            content={codeEditor}
+            highlight="rust"
+            placeholder="Write Rust"
+          />
+
+          {/* --- 4. Nested structs, empty schema-backed struct list, set_struct, nested field paths --- */}
+          <Text>
+            Account: {account.handle}|{account.profile.bio}|V={account.profile.verified}|
+            {account.profile.address.city}:{account.profile.address.zip}|Badges=
+            {account.profile.badges.len()}
+          </Text>
+          <For each={account.profile.badges}>
+            {(b) => (
+              <Text>
+                Badge:{b.code}={b.level}
+              </Text>
+            )}
+          </For>
+          <Input
+            data-testid="city-input"
+            value={draftCity}
+            onChange={setDraftCity}
+            placeholder="City"
+          />
+          <Button
+            data-testid="acct-bio"
+            onClick={setAccount.setField("profile.bio", "Principal Engineer")}
+          >
+            SetBio
+          </Button>
+          <Button
+            data-testid="acct-city"
+            onClick={setAccount.setField("profile.address.city", draftCity)}
+          >
+            SetCity
+          </Button>
+          <Button
+            data-testid="acct-verify"
+            onClick={setAccount.toggleField("profile.verified")}
+          >
+            ToggleVerify
+          </Button>
+          <Button
+            data-testid="acct-addr"
+            onClick={setAccount.setField("profile.address", { city: "Tokyo", zip: 15000 })}
+          >
+            ReplaceAddr
+          </Button>
+          <Button
+            data-testid="acct-badges"
+            onClick={setAccount.setField("profile.badges", [
+              { code: "rust", level: 3 },
+              { code: "wasm", level: 2 },
+            ])}
+          >
+            SetBadges
+          </Button>
+          <Button
+            data-testid="acct-clear-badges"
+            onClick={setAccount.setField("profile.badges", [])}
+          >
+            ClearBadges
+          </Button>
+          <Button
+            data-testid="acct-replace"
+            onClick={setAccount.set({
+              handle: "grace",
+              profile: {
+                bio: "Admiral",
+                verified: true,
+                address: { city: "NYC", zip: 10011 },
+                badges: [{ code: "cobol", level: 9 }],
+              },
+            })}
+          >
+            ReplaceAccount
+          </Button>
+          <Button
+            data-testid="acct-copy-backup"
+            onClick={setAccount.setField("profile.address.city", backupAccount.profile.address.city)}
+          >
+            CopyBackupCity
+          </Button>
+          <Button
+            data-testid="acct-copy-self"
+            onClick={setAccount.set(account)}
+          >
+            CopySelf
+          </Button>
+
+          <Text>TasksCount={tasks.len()}</Text>
+          <Button
+            data-testid="task-push"
+            onClick={setTasks.push({
+              id: 1,
+              title: "Ship Wave 2",
+              meta: { verified: false, note: "wip", score: 4.5 },
+              subtasks: [{ label: "web", done: true }],
+            })}
+          >
+            PushTask
+          </Button>
+          <Button
+            data-testid="task-update0"
+            onClick={setTasks.updateAt(0, {
+              title: "Shipped",
+              "meta.note": "done",
+              "meta.score": 5.0,
+            })}
+          >
+            UpdateTask0
+          </Button>
+          <Button
+            data-testid="task-set-note0"
+            onClick={setTasks.setFieldAt(0, "meta.note", "audited")}
+          >
+            SetNote0
+          </Button>
+          <Button
+            data-testid="task-toggle-v0"
+            onClick={setTasks.toggleAt(0, "meta.verified")}
+          >
+            ToggleTaskVerified0
+          </Button>
+          <For each={tasks} key={(t) => t.id}>
+            {(t) => {
+              const [rowNested, setRowNested] = useUiState(
+                { info: { label: "init", pinned: false } },
+                "rowNested",
+              );
+              const [rowLogs, setRowLogs] = useUiState([], {
+                name: "rowLogs",
+                schema: { msg: "string", ok: "bool" },
+              });
+              return (
+                <Column>
+                  <Text>
+                    Task#{t.id}={t.title}|V={t.meta.verified}|N={t.meta.note}|S={t.meta.score}|Sub=
+                    {t.subtasks.len()}|Row={rowNested.info.label}:{rowNested.info.pinned}|Logs=
+                    {rowLogs.len()}
+                  </Text>
+                  <Button
+                    data-testid="task-row-mutate"
+                    onClick={batch(
+                      setRowNested.setField("info.label", "starred"),
+                      setRowNested.toggleField("info.pinned"),
+                      setRowLogs.push({ msg: "ok", ok: true }),
+                    )}
+                  >
+                    MutateRowNested
+                  </Button>
+                  <Button
+                    data-testid="task-row-set-whole"
+                    onClick={setRowNested.set({ info: { label: "replaced", pinned: false } })}
+                  >
+                    ReplaceRowNested
+                  </Button>
+                  <For each={t.subtasks}>
+                    {(st) => (
+                      <Text>
+                        Subtask:{st.label}={st.done}
+                      </Text>
+                    )}
+                  </For>
+                </Column>
+              );
+            }}
+          </For>
+
+          {/* --- 5. Dynamic transforms, hoverStyle, and darkStyle --- */}
+          <Container
+            data-testid="xf-box"
+            style={{
+              scale: cardScale,
+              scaleX: cardScaleX,
+              scaleY: cardScaleY,
+              rotate: cardRot,
+              translateX: cardTx,
+              translateY: cardTy,
+            }}
+          >
+            <Text>Transformed</Text>
+          </Container>
+          <Container data-testid="raw-xf-box" style={{ transform: rawTransform }}>
+            <Text>RawTransform</Text>
+          </Container>
+          <Button
+            data-testid="hover-dark-box"
+            class="bg-white hover:bg-blue-600 dark:bg-zinc-900"
+            hoverStyle={{ scale: hoverScale, translateY: -4, color: hoverColor }}
+            darkStyle={{ color: darkText, scale: darkScale, rotate: 5 }}
+          >
+            HoverDark
+          </Button>
+          <Container
+            data-testid="hover-dark-card"
+            style={{ backgroundColor: "#ffffff" }}
+            hoverStyle={{ backgroundColor: "#1d4ed8", scale: hoverScale }}
+            darkStyle={{ backgroundColor: "#27272a", color: darkText }}
+          >
+            <Text>HoverDarkCard</Text>
+          </Container>
+          <Button
+            data-testid="xf-mutate"
+            onClick={batch(
+              setCardScale(1.25),
+              setCardScaleX(1.5),
+              setCardScaleY(0.75),
+              setCardRot(-30),
+              setCardTx(24),
+              setCardTy(10),
+              setRawTransform("perspective(600px) rotateY(20deg)"),
+              setHoverScale(1.15),
+              setHoverColor("#fb7185"),
+              setDarkText("#a78bfa"),
+              setDarkScale(1.12),
+            )}
+          >
+            MutateTransforms
+          </Button>
+        </Column>,
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const generated = generateWebAppRs(
+      {
+        appDir: `${projectDir}/app`,
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: `${projectDir}/app/page.tsx`,
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: homeIr,
+          },
+        ],
+      },
+      `${projectDir}/src/generated`,
+    );
+
+    assertValidRustSyntax(generated);
+    // Verify generated code structure for every Wave 2 feature
+    assert.ok(generated.includes(".markdown_size(18.0_f32)"));
+    assert.ok(generated.includes(".markdown_size(((state.md_size) as f32).max(1.0_f32))"));
+    assert.ok(generated.includes(".on_link_click(move |__v: String|"));
+    assert.ok(generated.includes(".on_link_click({ let __draki_msg ="));
+    assert.ok(generated.includes("draki_web_core::pane_grid_axis(vec!["));
+    assert.ok(generated.includes("], false)"));
+    assert.ok(generated.includes("], true)"));
+    assert.ok(generated.includes('.language("rust")'));
+    // Depth-first nested structs & empty schema-backed struct list Vec::new()
+    assert.ok(generated.includes("pub struct UiAccountProfileAddress"));
+    assert.ok(generated.includes("pub struct UiAccountProfileBadgesItem"));
+    assert.ok(generated.includes("pub struct UiAccountProfile"));
+    assert.ok(generated.includes("pub struct UiAccount"));
+    assert.ok(generated.includes("pub struct UiTasksItemMeta"));
+    assert.ok(generated.includes("pub struct UiTasksItemSubtasksItem"));
+    assert.ok(generated.includes("pub struct UiTasksItem"));
+    assert.ok(generated.includes("pub fn __draki_default_tasks() -> Vec<UiTasksItem> {\n        Vec::new()\n    }"));
+    assert.ok(generated.includes("self.account = __val_0;"));
+    assert.ok(generated.includes("self.account.profile.address.city = __val_0;"));
+    assert.ok(generated.includes("self.account.profile.verified = !self.account.profile.verified;"));
+    assert.ok(generated.includes("__item.meta.verified = !__item.meta.verified;"));
+    // Dynamic transforms, hover_style, dark_style
+    assert.ok(generated.includes(".scale((state.card_scale) as f32)"));
+    assert.ok(generated.includes(".scale_x((state.card_scale_x) as f32)"));
+    assert.ok(generated.includes(".scale_y((state.card_scale_y) as f32)"));
+    assert.ok(generated.includes(".rotate_deg((state.card_rot) as f32)"));
+    assert.ok(generated.includes(".translate_x((state.card_tx) as f32)"));
+    assert.ok(generated.includes(".translate_y((state.card_ty) as f32)"));
+    assert.ok(generated.includes(".transform(AsRef::<str>::as_ref(&state.raw_transform).to_string())"));
+    assert.ok(generated.includes(".hover_style(draki_web_core::WebStyle::new().bg("));
+    assert.ok(generated.includes(".scale((state.hover_scale) as f32).translate_y(-4.0_f32)"));
+    assert.ok(generated.includes(".dark_style(draki_web_core::WebStyle::new().bg("));
+    assert.ok(generated.includes(".scale((state.dark_scale) as f32).rotate_deg(5.0_f32)"));
+
+    runIsolatedCargoProbe({
+      probeName: "wave2-parity-nested-transforms",
+      generatedRs: generated,
+      testBodyRs: [
+        "#[cfg(test)]",
+        "mod tests {",
+        "    use crate::generated::App;",
+        "",
+        "    #[test]",
+        "    fn wave2_markdown_panegrid_syntax_nested_structs_and_transforms_execute_live() {",
+        "        let mut driver = App::into_driver().unwrap();",
+        "",
+        "        // 1. Markdown size + onLinkClick (payload setter + unit action)",
+        '        let md_static_id = driver.find_by_test_id("md-static-size").unwrap().draki_id.clone();',
+        '        let md_dyn_id = driver.find_by_test_id("md-dyn-size").unwrap().draki_id.clone();',
+        '        assert!(driver.html().contains("font-size: 18px"));',
+        '        assert!(driver.click_markdown_link(&md_static_id, "https://draki.dev/docs"));',
+        '        assert!(driver.click_markdown_link(&md_dyn_id, "https://draki.dev/guide"));',
+        '        assert!(driver.text_content().contains("MdState: Link=https://draki.dev/docs Clicks=1"), "txt={}", driver.text_content());',
+        '        assert!(driver.click("md-grow"));',
+        '        assert!(driver.html().contains("font-size: 22px"));',
+        "",
+        "        // 2. PaneGrid interactive draggable splitters on BOTH vertical & horizontal axes",
+        '        let pg_v = driver.find_by_test_id("pg-vertical").unwrap();',
+        '        assert_eq!(pg_v.attrs.get("data-widget").map(String::as_str), Some("pane-grid"));',
+        '        assert_eq!(pg_v.attrs.get("data-axis").map(String::as_str), Some("vertical"));',
+        '        let pg_h = driver.find_by_test_id("pg-horizontal").unwrap();',
+        '        assert_eq!(pg_h.attrs.get("data-widget").map(String::as_str), Some("pane-grid"));',
+        '        assert_eq!(pg_h.attrs.get("data-axis").map(String::as_str), Some("horizontal"));',
+        '        let splitters = driver.find_by_attr("data-draki-splitter", "true");',
+        "        assert_eq!(splitters.len(), 2);",
+        '        assert!(splitters.iter().any(|s| s.attrs.get("aria-orientation").map(String::as_str) == Some("vertical")));',
+        '        assert!(splitters.iter().any(|s| s.attrs.get("aria-orientation").map(String::as_str) == Some("horizontal")));',
+        '        assert!(driver.html().contains("cursor: col-resize"));',
+        '        assert!(driver.html().contains("cursor: row-resize"));',
+        "",
+        "        // 3. TextEditor syntax highlighting (.language(\"rust\"))",
+        '        let editors = driver.find_by_attr("data-widget", "text-editor");',
+        "        assert_eq!(editors.len(), 1);",
+        '        assert_eq!(editors[0].attrs.get("data-language").map(String::as_str), Some("rust"));',
+        '        assert_eq!(driver.find_by_attr("data-draki-syntax-layer", "true").len(), 1);',
+        '        assert!(driver.html().contains("<span class=\\"draki-tok-keyword\\">fn</span>"));',
+        '        assert!(driver.scoped_css().contains(".draki-tok-keyword"));',
+        "",
+        "        // 4. Nested structs, schema-backed empty struct list, set_struct, nested field updates",
+        '        assert!(driver.text_content().contains("Account: ada|Engineer|V=false|London:10001|Badges=1"));',
+        '        assert!(driver.text_content().contains("Badge:core=1"));',
+        '        assert!(driver.text_content().contains("TasksCount=0"));',
+        '        assert!(driver.click("acct-bio"));',
+        '        assert!(driver.click("acct-city"));',
+        '        assert!(driver.click("acct-verify"));',
+        '        assert!(driver.text_content().contains("Account: ada|Principal Engineer|V=true|Berlin:10001|Badges=1"));',
+        '        assert!(driver.click("acct-addr"));',
+        '        assert!(driver.text_content().contains("Tokyo:15000"));',
+        '        assert!(driver.click("acct-badges"));',
+        '        assert!(driver.text_content().contains("Badges=2"));',
+        '        assert!(driver.text_content().contains("Badge:rust=3"));',
+        '        assert!(driver.text_content().contains("Badge:wasm=2"));',
+        '        assert!(driver.click("acct-clear-badges"));',
+        '        assert!(driver.text_content().contains("Badges=0"));',
+        '        assert!(driver.click("acct-replace"));',
+        '        assert!(driver.text_content().contains("Account: grace|Admiral|V=true|NYC:10011|Badges=1"));',
+        '        assert!(driver.text_content().contains("Badge:cobol=9"));',
+        '        assert!(driver.click("acct-copy-backup"));',
+        '        assert!(driver.text_content().contains("Cambridge:10011"));',
+        '        assert!(driver.click("acct-copy-self"));',
+        '        assert!(driver.text_content().contains("Account: grace|Admiral|V=true|Cambridge:10011|Badges=1"));',
+        "",
+        '        assert!(driver.click("task-push"));',
+        '        assert!(driver.text_content().contains("TasksCount=1"));',
+        '        assert!(driver.text_content().contains("Task#1=Ship Wave 2|V=false|N=wip|S=4.5|Sub=1|Row=init:false|Logs=0"));',
+        '        assert!(driver.text_content().contains("Subtask:web=true"));',
+        '        assert!(driver.click("task-update0"));',
+        '        assert!(driver.text_content().contains("Task#1=Shipped|V=false|N=done|S=5|Sub=1"));',
+        '        assert!(driver.click("task-set-note0"));',
+        '        assert!(driver.text_content().contains("N=audited"));',
+        '        assert!(driver.click("task-toggle-v0"));',
+        '        assert!(driver.text_content().contains("V=true|N=audited"));',
+        '        assert!(driver.click("task-row-mutate"));',
+        '        assert!(driver.text_content().contains("Row=starred:true|Logs=1"));',
+        '        assert!(driver.click("task-row-set-whole"));',
+        '        assert!(driver.text_content().contains("Row=replaced:false|Logs=1"));',
+        "",
+        "        // 5. Dynamic transforms, hoverStyle (static + dynamic), darkStyle (static + dynamic)",
+        '        let html0 = driver.html().to_string();',
+        '        assert!(html0.contains("transform: scale(1.1) scaleX(1.2) scaleY(0.8) rotate(15deg) translateX(12px) translateY(-6px)"), "html={html0}");',
+        '        assert!(html0.contains("transform: skewX(8deg)"), "html={html0}");',
+        '        let css0 = driver.scoped_css().to_string();',
+        '        assert!(css0.contains(":hover { background-color: #155dfc !important; transform: scale(1.08) translateY(-4px) !important; color: #facc15 !important; }"), "css={css0}");',
+        '        assert!(css0.contains(":hover { background-color: #1d4ed8 !important; transform: scale(1.08) !important; }"), "css={css0}");',
+        '        assert!(css0.contains("[data-theme=\\"dark\\"]") && css0.contains("background-color: #18181b !important") && css0.contains("transform: scale(1.04) rotate(5deg) !important") && css0.contains("color: #38bdf8 !important"), "css={css0}");',
+        '        assert!(css0.contains("background-color: #27272a !important; color: #38bdf8 !important"), "css={css0}");',
+        "",
+        '        assert!(driver.click("xf-mutate"));',
+        '        let html1 = driver.html().to_string();',
+        '        assert!(html1.contains("transform: scale(1.25) scaleX(1.5) scaleY(0.75) rotate(-30deg) translateX(24px) translateY(10px)"), "html={html1}");',
+        '        assert!(html1.contains("transform: perspective(600px) rotateY(20deg)"), "html={html1}");',
+        '        assert!(html1.contains("background-color: #27272a") && html1.contains("color: #a78bfa") && html1.contains("scale(1.12)"), "dark html={html1}");',
+        '        let css1 = driver.scoped_css().to_string();',
+        '        assert!(css1.contains("transform: scale(1.15) translateY(-4px) !important") && css1.contains("color: #fb7185 !important"), "css={css1}");',
+        '        assert!(css1.contains("transform: scale(1.12) rotate(5deg) !important") && css1.contains("color: #a78bfa !important"), "css={css1}");',
+        "",
+        "        // Toggle Dark -> Light: inline dark override clears while [data-theme=\"dark\"] scoped rule stays",
+        '        assert!(driver.click("toggle-theme"));',
+        '        let light_html = driver.html().to_string();',
+        '        assert!(!light_html.contains("background-color: #27272a"), "light_html={light_html}");',
+        '        assert!(!light_html.contains("color: #a78bfa"), "light_html={light_html}");',
+        '        assert!(!light_html.contains("scale(1.12)"), "light_html={light_html}");',
+        '        assert!(light_html.contains("background-color: #ffffff"), "light_html={light_html}");',
+        '        let light_css = driver.scoped_css().to_string();',
+        '        assert!(light_css.contains("[data-theme=\\"dark\\"]") && light_css.contains("color: #a78bfa !important"));',
         "    }",
         "}",
       ].join("\n"),

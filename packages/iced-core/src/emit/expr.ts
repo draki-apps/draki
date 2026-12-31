@@ -2,8 +2,10 @@ import {
   StaticEvalError,
   matchHrefToRoute,
   parseHrefUrl,
+  toSnakeCase,
   type IrExpr,
   type LocalStateDecl,
+  type LocalStructField,
 } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
 import {
@@ -18,6 +20,7 @@ import {
   assertIdent,
   emitStateValueExpr,
   escapeRustString,
+  findStructFieldsByName,
   formatFloat,
   getLoopVarInfo,
   isScopedLocalStateInfo,
@@ -144,6 +147,124 @@ export function emitStateReadExpr(
   return emitStateValueExpr(path, ctx, source, indexVar, keyCode);
 }
 
+function qualifyExprStructName(structName: string, ctx: EmitViewContext): string {
+  const ident = assertIdent(structName, "struct");
+  const modPath =
+    ctx.uiModPath ??
+    (() => {
+      const mp = ctx.uiMsgPath ?? ctx.mode.msgPath;
+      if (!mp) return undefined;
+      const idx = mp.indexOf("::");
+      return idx > 0 ? mp.slice(0, idx) : undefined;
+    })();
+  return modPath ? `${assertIdent(modPath, "module")}::${ident}` : ident;
+}
+
+function emitLiteralStructFieldValue(
+  valExpr: IrExpr,
+  field: LocalStructField | undefined,
+  ctx: EmitViewContext,
+): string {
+  if (field) {
+    switch (field.kind) {
+      case "bool":
+        return emitIrBoolExpr(valExpr, ctx);
+      case "int":
+        return valExpr.kind === "literal_number"
+          ? `${Math.round(valExpr.value)}`
+          : `(${emitIrExpr(valExpr, ctx)}) as i32`;
+      case "float":
+        return valExpr.kind === "literal_number"
+          ? formatFloat(valExpr.value)
+          : `(${emitIrExpr(valExpr, ctx)}) as f32`;
+      case "string":
+        if (valExpr.kind === "literal_string") {
+          return `${escapeRustString(valExpr.value)}.to_string()`;
+        }
+        return `(${emitIrExpr(valExpr, ctx)}).to_string()`;
+      case "string_list":
+        if (valExpr.kind === "literal_string_list") {
+          return valExpr.values.length === 0
+            ? "Vec::new()"
+            : `vec![${valExpr.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`;
+        }
+        return `${emitIrExpr(valExpr, ctx)}.clone()`;
+      case "struct":
+        if (valExpr.kind === "literal_struct") {
+          return emitLiteralStructExpr(
+            valExpr.struct_name ?? field.struct_name,
+            valExpr.fields,
+            field.struct_fields,
+            ctx,
+          );
+        }
+        return `${emitIrExpr(valExpr, ctx)}.clone()`;
+      case "struct_list":
+        if (valExpr.kind === "literal_struct_list") {
+          return emitLiteralStructListExpr(
+            valExpr.struct_name ?? field.struct_name,
+            valExpr.items,
+            field.struct_fields,
+            ctx,
+          );
+        }
+        return `${emitIrExpr(valExpr, ctx)}.clone()`;
+    }
+  }
+  if (valExpr.kind === "literal_string") return `${escapeRustString(valExpr.value)}.to_string()`;
+  if (valExpr.kind === "literal_struct") {
+    return emitLiteralStructExpr(valExpr.struct_name, valExpr.fields, undefined, ctx);
+  }
+  if (valExpr.kind === "literal_struct_list") {
+    return emitLiteralStructListExpr(valExpr.struct_name, valExpr.items, undefined, ctx);
+  }
+  return emitIrExpr(valExpr, ctx);
+}
+
+function emitLiteralStructExpr(
+  structName: string | undefined,
+  fieldsObj: Record<string, IrExpr>,
+  schemaFields: readonly LocalStructField[] | undefined,
+  ctx: EmitViewContext,
+): string {
+  if (!structName) {
+    throw new StaticEvalError(`literal_struct expression requires struct_name.`);
+  }
+  const qualName = qualifyExprStructName(structName, ctx);
+  const resolvedFields =
+    schemaFields ?? findStructFieldsByName(ctx.autoMessages?.decls, structName);
+  if (resolvedFields) {
+    const assigns = resolvedFields.map((f) => {
+      const rf = assertIdent(toSnakeCase(f.rust_name), "struct field");
+      const valExpr = Object.prototype.hasOwnProperty.call(fieldsObj, f.rust_name)
+        ? fieldsObj[f.rust_name]!
+        : fieldsObj[f.name]!;
+      return `${rf}: ${emitLiteralStructFieldValue(valExpr, f, ctx)}`;
+    });
+    return `${qualName} { ${assigns.join(", ")} }`;
+  }
+  const assigns = Object.entries(fieldsObj).map(([k, v]) => {
+    const rf = assertIdent(toSnakeCase(k), "struct field");
+    return `${rf}: ${emitLiteralStructFieldValue(v, undefined, ctx)}`;
+  });
+  return `${qualName} { ${assigns.join(", ")} }`;
+}
+
+function emitLiteralStructListExpr(
+  structName: string | undefined,
+  items: ReadonlyArray<Record<string, IrExpr>>,
+  schemaFields: readonly LocalStructField[] | undefined,
+  ctx: EmitViewContext,
+): string {
+  if (items.length === 0) {
+    return structName ? `Vec::<${qualifyExprStructName(structName, ctx)}>::new()` : "Vec::new()";
+  }
+  const emitted = items.map((row) =>
+    emitLiteralStructExpr(structName, row, schemaFields, ctx),
+  );
+  return `vec![${emitted.join(", ")}]`;
+}
+
 export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
   switch (expr.kind) {
     case "state":
@@ -180,6 +301,10 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
       const items = expr.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
       return `vec![${items}]`;
     }
+    case "literal_struct":
+      return emitLiteralStructExpr(expr.struct_name, expr.fields, undefined, ctx);
+    case "literal_struct_list":
+      return emitLiteralStructListExpr(expr.struct_name, expr.items, undefined, ctx);
     case "method_call": {
       const method = assertIdent(expr.method, "contract getter");
       const recv = ctx.dataReceiver ?? "state";
@@ -238,6 +363,10 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return String(expr.value.length > 0);
     case "literal_string_list":
       return String(expr.values.length > 0);
+    case "literal_struct":
+      return "true";
+    case "literal_struct_list":
+      return String(expr.items.length > 0);
     case "literal_number":
       return String(expr.value !== 0);
     case "state": {

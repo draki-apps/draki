@@ -170,17 +170,25 @@ const TS_PACKAGE_SPECS: Record<string, string[]> = {
   "web-core": ["tests/bdd/specs/core_engines_iced_gpui_web.feature"],
 };
 
+function isShowcaseFeature(rel: string): boolean {
+  const parsed = parseGherkinFeature(readFileSync(join(REPO_ROOT, rel), "utf8"));
+  return parsed.tags.includes("@showcase");
+}
+
 describe("Draki workspace-wide BDD coverage completeness audit", () => {
   test("every .feature file in the repository parses strictly cleanly and no headless spec is orphaned", () => {
-    const showcaseFeatures = collectFeatureFiles("tests/bdd/features").filter((rel) =>
-      /\/0[1-8]_/.test(rel),
-    );
+    const bddFeatures = collectFeatureFiles("tests/bdd/features");
+    const showcaseFeatures = bddFeatures.filter(isShowcaseFeature);
     const headlessFeatures = [
-      ...collectFeatureFiles("tests/bdd/features").filter((rel) => !/\/0[1-8]_/.test(rel)),
+      ...bddFeatures.filter((rel) => !isShowcaseFeature(rel)),
       ...collectFeatureFiles("tests/bdd/specs"),
       ...collectFeatureFiles("plugins"),
       ...collectFeatureFiles("packages"),
     ];
+    assert.ok(
+      showcaseFeatures.includes("tests/bdd/features/16_web_showcase_e2e.feature"),
+      "Expected tests/bdd/features/16_web_showcase_e2e.feature to carry @showcase tag",
+    );
     const allFeatureFiles = [
       ...showcaseFeatures,
       ...headlessFeatures,
@@ -276,7 +284,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
 
   test("headless specs in tests/bdd/features/ carry @headless and CI runs feature-gated Rust BDD suites", () => {
     const headlessFeatureFiles = collectFeatureFiles("tests/bdd/features").filter(
-      (rel) => !/\/0[1-8]_/.test(rel),
+      (rel) => !isShowcaseFeature(rel),
     );
     assert.ok(
       headlessFeatureFiles.length >= 6,
@@ -291,6 +299,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
     }
 
     const ciYml = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
+    assert.ok(ciYml.includes("pnpm typecheck"), "ci.yml must run pnpm typecheck");
     assert.ok(ciYml.includes("pnpm test:ts"), "ci.yml must run pnpm test:ts");
     assert.ok(
       ciYml.includes("cargo test --workspace"),
@@ -300,6 +309,14 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
       ciYml.includes("cargo clippy --workspace --all-targets -- -D warnings"),
       "ci.yml must run workspace clippy across all targets",
     );
+    assert.ok(
+      ciYml.includes("cargo clippy --target wasm32-unknown-unknown -p draki-web-core"),
+      "ci.yml must lint draki-web-core on wasm32-unknown-unknown",
+    );
+
+    const bddYml = readFileSync(join(REPO_ROOT, ".github/workflows/bdd.yml"), "utf8");
+    assert.ok(bddYml.includes("--engine web"), "bdd.yml must run --engine web");
+    assert.ok(bddYml.includes("PYTHONUTF8"), "bdd.yml must set PYTHONUTF8 for Windows UTF-8 safety");
 
     const dndCargoToml = readFileSync(
       join(REPO_ROOT, "plugins/draki-plugin-dnd/Cargo.toml"),

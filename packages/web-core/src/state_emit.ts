@@ -6,7 +6,7 @@ import {
   type LocalStateDecl,
   type LocalStateOp,
   type LocalStructField,
-  type LocalStructFieldKind,
+  type LocalStructInitialRecord,
   type LocalStructInitialValue,
   type LocalWidgetActionBinding,
 } from "@draki/core";
@@ -88,8 +88,8 @@ function isScopedDecl(decl: LocalStateDecl): boolean {
   return isIndexScopedDecl(decl) || isKeyScopedDecl(decl);
 }
 
-function structFieldRustType(kind: LocalStructFieldKind): string {
-  switch (kind) {
+function structFieldRustType(field: LocalStructField): string {
+  switch (field.kind) {
     case "bool":
       return "bool";
     case "int":
@@ -100,14 +100,28 @@ function structFieldRustType(kind: LocalStructFieldKind): string {
       return "String";
     case "string_list":
       return "Vec<String>";
+    case "struct": {
+      if (!field.struct_name) {
+        throw new StaticEvalError(`Nested struct field "${field.name}" is missing struct_name.`);
+      }
+      return assertIdent(field.struct_name, "struct");
+    }
+    case "struct_list": {
+      if (!field.struct_name) {
+        throw new StaticEvalError(
+          `Nested struct_list field "${field.name}" is missing struct_name.`,
+        );
+      }
+      return `Vec<${assertIdent(field.struct_name, "struct")}>`;
+    }
   }
 }
 
 function emitStructFieldInitialLiteral(
-  kind: LocalStructFieldKind,
+  field: LocalStructField,
   value: LocalStructInitialValue,
 ): string {
-  switch (kind) {
+  switch (field.kind) {
     case "bool":
       return String(Boolean(value));
     case "int":
@@ -118,13 +132,34 @@ function emitStructFieldInitialLiteral(
       return `${escapeRustString(String(value))}.to_string()`;
     case "string_list": {
       const arr = Array.isArray(value) ? (value as string[]) : [];
+      if (arr.length === 0) return "Vec::new()";
       return `vec![${arr.map((s) => `${escapeRustString(s)}.to_string()`).join(", ")}]`;
+    }
+    case "struct": {
+      if (!field.struct_name || !field.struct_fields) {
+        throw new StaticEvalError(`Nested struct field "${field.name}" is missing schema metadata.`);
+      }
+      const rec =
+        value && typeof value === "object" && !Array.isArray(value)
+          ? (value as LocalStructInitialRecord)
+          : undefined;
+      return emitStructLiteral(field.struct_name, field.struct_fields, rec);
+    }
+    case "struct_list": {
+      if (!field.struct_name || !field.struct_fields) {
+        throw new StaticEvalError(
+          `Nested struct_list field "${field.name}" is missing schema metadata.`,
+        );
+      }
+      const rows = Array.isArray(value) ? (value as LocalStructInitialRecord[]) : [];
+      if (rows.length === 0) return "Vec::new()";
+      return `vec![${rows.map((row) => emitStructLiteral(field.struct_name!, field.struct_fields!, row)).join(", ")}]`;
     }
   }
 }
 
-function emitStructFieldZeroLiteral(kind: LocalStructFieldKind): string {
-  switch (kind) {
+function emitStructFieldZeroLiteral(field: LocalStructField): string {
+  switch (field.kind) {
     case "bool":
       return "false";
     case "int":
@@ -135,23 +170,92 @@ function emitStructFieldZeroLiteral(kind: LocalStructFieldKind): string {
       return "String::new()";
     case "string_list":
       return "Vec::new()";
+    case "struct": {
+      if (!field.struct_name || !field.struct_fields) {
+        throw new StaticEvalError(`Nested struct field "${field.name}" is missing schema metadata.`);
+      }
+      return emitStructLiteral(field.struct_name, field.struct_fields, undefined);
+    }
+    case "struct_list":
+      return "Vec::new()";
   }
 }
 
 function emitStructLiteral(
   structName: string,
   fields: readonly LocalStructField[],
-  values?: Record<string, LocalStructInitialValue>,
+  values?: LocalStructInitialRecord,
 ): string {
   const inits = fields.map((f) => {
     const fIdent = assertIdent(f.rust_name, "struct field");
     const valExpr =
       values && f.rust_name in values
-        ? emitStructFieldInitialLiteral(f.kind, values[f.rust_name]!)
-        : emitStructFieldZeroLiteral(f.kind);
+        ? emitStructFieldInitialLiteral(f, values[f.rust_name]!)
+        : emitStructFieldZeroLiteral(f);
     return `${fIdent}: ${valExpr}`;
   });
   return `${assertIdent(structName, "struct")} { ${inits.join(", ")} }`;
+}
+
+function emitStructDefsRecursive(
+  structName: string,
+  fields: readonly LocalStructField[],
+  emittedStructNames: Set<string>,
+  structDefLines: string[],
+  initialForDefault?: LocalStructInitialRecord,
+): void {
+  for (const f of fields) {
+    if ((f.kind === "struct" || f.kind === "struct_list") && f.struct_fields) {
+      if (!f.struct_name) {
+        throw new StaticEvalError(`Nested ${f.kind} field "${f.name}" is missing struct_name.`);
+      }
+      const childInitial =
+        f.kind === "struct" &&
+        initialForDefault &&
+        typeof initialForDefault[f.rust_name] === "object" &&
+        initialForDefault[f.rust_name] !== null &&
+        !Array.isArray(initialForDefault[f.rust_name])
+          ? (initialForDefault[f.rust_name] as LocalStructInitialRecord)
+          : undefined;
+      emitStructDefsRecursive(
+        f.struct_name,
+        f.struct_fields,
+        emittedStructNames,
+        structDefLines,
+        childInitial,
+      );
+    }
+  }
+  const structIdent = assertIdent(structName, "struct");
+  if (emittedStructNames.has(structIdent)) return;
+  emittedStructNames.add(structIdent);
+  structDefLines.push(
+    "    #[derive(Debug, Clone, PartialEq)]",
+    `    pub struct ${structIdent} {`,
+    ...fields.map(
+      (f) => `        pub ${assertIdent(f.rust_name, "struct field")}: ${structFieldRustType(f)},`,
+    ),
+    "    }",
+    "",
+    `    impl Default for ${structIdent} {`,
+    "        fn default() -> Self {",
+    `            ${emitStructLiteral(structIdent, fields, initialForDefault)}`,
+    "        }",
+    "    }",
+    "",
+  );
+}
+
+function resolveStructAccessPath(
+  structField: string,
+  fieldPath?: readonly string[],
+): string {
+  const segments =
+    fieldPath && fieldPath.length > 0 ? fieldPath : structField.split(".");
+  if (segments.length === 0 || segments.some((s) => s.length === 0)) {
+    throw new StaticEvalError(`Invalid struct field path "${structField}".`);
+  }
+  return segments.map((seg) => assertIdent(seg, "struct field")).join(".");
 }
 
 function keyExprCanonicalKey(expr: IrExpr): string {
@@ -274,7 +378,18 @@ function canonicalizeOpsForKey(
           op: "set_struct_field",
           field: op.field,
           struct_field: op.struct_field,
+          ...(op.field_path ? { field_path: op.field_path } : {}),
           value_kind: op.value_kind,
+          rust_type: rustType,
+          ...mapIdx(op.index_var),
+          ...mapKey(op.key_expr),
+        };
+      }
+      case "set_struct": {
+        const rustType = valueTypes[valIdx++] ?? "struct";
+        return {
+          op: "set_struct",
+          field: op.field,
           rust_type: rustType,
           ...mapIdx(op.index_var),
           ...mapKey(op.key_expr),
@@ -309,12 +424,19 @@ function canonicalizeOpsForKey(
             }
           }
         }
+        const nestedPatches = (op.nested_fields ?? []).map((nf) => ({
+          field_path: nf.field_path,
+          struct_field: nf.struct_field,
+          value_kind: nf.value_kind,
+          rust_type: valueTypes[valIdx++] ?? nf.value_kind,
+        }));
         return {
           op: "update_struct_at",
           field: op.field,
           index_type: indexType,
           patched_fields: patchedFields,
           field_types: fieldTypes,
+          ...(nestedPatches.length > 0 ? { nested_fields: nestedPatches } : {}),
           ...mapIdx(op.index_var),
           ...mapKey(op.key_expr),
         };
@@ -325,6 +447,7 @@ function canonicalizeOpsForKey(
           op: "toggle_struct_at",
           field: op.field,
           struct_field: op.struct_field,
+          ...(op.field_path ? { field_path: op.field_path } : {}),
           index_type: indexType,
           ...mapIdx(op.index_var),
           ...mapKey(op.key_expr),
@@ -402,7 +525,8 @@ function preferredActionVariantName(ops: readonly LocalStateOp[], fallbackIdx: n
       case "set_bool":
       case "set_number":
       case "set_string":
-      case "set_expr": return sanitizeVariantSeed(`Set_${only.field}`);
+      case "set_expr":
+      case "set_struct": return sanitizeVariantSeed(`Set_${only.field}`);
       case "set_struct_field": return sanitizeVariantSeed(`Set_${only.field}_${only.struct_field}`);
       case "toggle_struct_field": return sanitizeVariantSeed(`Toggle_${only.field}_${only.struct_field}`);
       case "reset_struct":
@@ -1208,7 +1332,7 @@ export class AutoMessageCollector {
       }
       case "set_struct_field": {
         const field = assertIdent(op.field, "state field");
-        const structField = assertIdent(op.struct_field, "struct field");
+        const accessPath = resolveStructAccessPath(op.struct_field, op.field_path);
         const decl = this.getDecl(field);
         if (decl.kind !== "struct") {
           throw new StaticEvalError(`set_struct_field requires struct state field "${field}".`);
@@ -1225,15 +1349,35 @@ export class AutoMessageCollector {
         if (scope.mode !== "none") {
           return {
             bodyLines: [
-              `self.${field}.entry(${scope.entryArg}).or_insert_with(__draki_default_${field}).${structField} = ${valParam};`,
+              `self.${field}.entry(${scope.entryArg}).or_insert_with(__draki_default_${field}).${accessPath} = ${valParam};`,
             ],
           };
         }
-        return { bodyLines: [`self.${field}.${structField} = ${valParam};`] };
+        return { bodyLines: [`self.${field}.${accessPath} = ${valParam};`] };
+      }
+      case "set_struct": {
+        const field = assertIdent(op.field, "state field");
+        const decl = this.getDecl(field);
+        if (decl.kind !== "struct") {
+          throw new StaticEvalError(`set_struct requires struct state field "${field}".`);
+        }
+        const valParam = takeValParam();
+        const scope = this.resolveScopeAccess(
+          field,
+          decl,
+          op.index_var,
+          op.key_expr,
+          idxSlotMap,
+          keySlotMap,
+        );
+        if (scope.mode !== "none") {
+          return { bodyLines: [`self.${field}.insert(${scope.insertArg}, ${valParam});`] };
+        }
+        return { bodyLines: [`self.${field} = ${valParam};`] };
       }
       case "toggle_struct_field": {
         const field = assertIdent(op.field, "state field");
-        const structField = assertIdent(op.struct_field, "struct field");
+        const accessPath = resolveStructAccessPath(op.struct_field, op.field_path);
         const decl = this.getDecl(field);
         if (decl.kind !== "struct") {
           throw new StaticEvalError(`toggle_struct_field requires struct state field "${field}".`);
@@ -1250,11 +1394,11 @@ export class AutoMessageCollector {
           return {
             bodyLines: [
               `let __entry = self.${field}.entry(${scope.entryArg}).or_insert_with(__draki_default_${field});`,
-              `__entry.${structField} = !__entry.${structField};`,
+              `__entry.${accessPath} = !__entry.${accessPath};`,
             ],
           };
         }
-        return { bodyLines: [`self.${field}.${structField} = !self.${field}.${structField};`] };
+        return { bodyLines: [`self.${field}.${accessPath} = !self.${field}.${accessPath};`] };
       }
       case "reset_struct": {
         const field = assertIdent(op.field, "state field");
@@ -1317,6 +1461,12 @@ export class AutoMessageCollector {
           const fIdent = assertIdent(f.rust_name, "struct field");
           assignLines.push(`    __item.${fIdent} = ${takeValParam()};`);
         }
+        if (op.nested_fields) {
+          for (const nf of op.nested_fields) {
+            const accessPath = resolveStructAccessPath(nf.struct_field, nf.field_path);
+            assignLines.push(`    __item.${accessPath} = ${takeValParam()};`);
+          }
+        }
         const scope = this.resolveScopeAccess(
           field,
           decl,
@@ -1345,7 +1495,7 @@ export class AutoMessageCollector {
       }
       case "toggle_struct_at": {
         const field = assertIdent(op.field, "state field");
-        const structField = assertIdent(op.struct_field, "struct field");
+        const accessPath = resolveStructAccessPath(op.struct_field, op.field_path);
         const decl = this.getDecl(field);
         if (decl.kind !== "struct_list") {
           throw new StaticEvalError(`toggle_struct_at requires struct_list state field "${field}".`);
@@ -1364,7 +1514,7 @@ export class AutoMessageCollector {
             bodyLines: [
               `let __list = self.${field}.entry(${scope.entryArg}).or_insert_with(__draki_default_${field});`,
               `if let Some(__item) = __list.get_mut(${targetIdx}) {`,
-              `    __item.${structField} = !__item.${structField};`,
+              `    __item.${accessPath} = !__item.${accessPath};`,
               "}",
             ],
           };
@@ -1372,7 +1522,7 @@ export class AutoMessageCollector {
         return {
           bodyLines: [
             `if let Some(__item) = self.${field}.get_mut(${targetIdx}) {`,
-            `    __item.${structField} = !__item.${structField};`,
+            `    __item.${accessPath} = !__item.${accessPath};`,
             "}",
           ],
         };
@@ -1851,25 +2001,13 @@ export function emitAutoStateModule(
     const field = assertIdent(decl.id, "state field");
     if (decl.kind === "struct" || decl.kind === "struct_list") {
       const structIdent = assertIdent(decl.struct_name, "struct");
-      if (!emittedStructNames.has(structIdent)) {
-        emittedStructNames.add(structIdent);
-        structDefLines.push(
-          "    #[derive(Debug, Clone, PartialEq)]",
-          `    pub struct ${structIdent} {`,
-          ...decl.fields.map(
-            (f) =>
-              `        pub ${assertIdent(f.rust_name, "struct field")}: ${structFieldRustType(f.kind)},`,
-          ),
-          "    }",
-          "",
-          `    impl Default for ${structIdent} {`,
-          "        fn default() -> Self {",
-          `            ${emitStructLiteral(structIdent, decl.fields, decl.kind === "struct" ? decl.initial : undefined)}`,
-          "        }",
-          "    }",
-          "",
-        );
-      }
+      emitStructDefsRecursive(
+        structIdent,
+        decl.fields,
+        emittedStructNames,
+        structDefLines,
+        decl.kind === "struct" ? decl.initial : undefined,
+      );
       if (decl.kind === "struct") {
         structDefLines.push(
           `    pub fn __draki_default_${field}() -> ${structIdent} {`,
@@ -1878,12 +2016,13 @@ export function emitAutoStateModule(
           "",
         );
       } else {
-        const items = decl.initial
-          .map((row) => emitStructLiteral(structIdent, decl.fields, row))
-          .join(", ");
+        const bodyExpr =
+          decl.initial.length === 0
+            ? "Vec::new()"
+            : `vec![${decl.initial.map((row) => emitStructLiteral(structIdent, decl.fields, row)).join(", ")}]`;
         structDefLines.push(
           `    pub fn __draki_default_${field}() -> Vec<${structIdent}> {`,
-          `        vec![${items}]`,
+          `        ${bodyExpr}`,
           "    }",
           "",
         );

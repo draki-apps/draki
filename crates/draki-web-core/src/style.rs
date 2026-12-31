@@ -333,6 +333,8 @@ pub struct WebStyle {
     pub transition: Option<String>,
     pub backdrop_filter: Option<String>,
     pub user_select: Option<String>,
+    pub hover: Option<Box<WebStyle>>,
+    pub dark: Option<Box<WebStyle>>,
     pub custom: BTreeMap<String, String>,
 }
 
@@ -536,6 +538,78 @@ impl WebStyle {
         self
     }
 
+    fn append_transform(&mut self, part: String) {
+        match &mut self.transform {
+            Some(existing) if !existing.is_empty() => {
+                existing.push(' ');
+                existing.push_str(&part);
+            }
+            slot => *slot = Some(part),
+        }
+    }
+
+    pub fn scale(mut self, factor: f32) -> Self {
+        let f = if factor.is_finite() { factor } else { 1.0 };
+        self.append_transform(format!("scale({})", trim_float(f)));
+        self
+    }
+
+    pub fn scale_x(mut self, factor: f32) -> Self {
+        let f = if factor.is_finite() { factor } else { 1.0 };
+        self.append_transform(format!("scaleX({})", trim_float(f)));
+        self
+    }
+
+    pub fn scale_y(mut self, factor: f32) -> Self {
+        let f = if factor.is_finite() { factor } else { 1.0 };
+        self.append_transform(format!("scaleY({})", trim_float(f)));
+        self
+    }
+
+    pub fn scale_xy(mut self, x: f32, y: f32) -> Self {
+        let sx = if x.is_finite() { x } else { 1.0 };
+        let sy = if y.is_finite() { y } else { 1.0 };
+        self.append_transform(format!("scale({}, {})", trim_float(sx), trim_float(sy)));
+        self
+    }
+
+    pub fn rotate_deg(mut self, deg: f32) -> Self {
+        let d = if deg.is_finite() { deg } else { 0.0 };
+        self.append_transform(format!("rotate({}deg)", trim_float(d)));
+        self
+    }
+
+    pub fn translate_x(mut self, px: f32) -> Self {
+        self.append_transform(format!("translateX({})", format_px(px)));
+        self
+    }
+
+    pub fn translate_y(mut self, px: f32) -> Self {
+        self.append_transform(format!("translateY({})", format_px(px)));
+        self
+    }
+
+    pub fn translate(mut self, x_px: f32, y_px: f32) -> Self {
+        self.append_transform(format!("translate({}, {})", format_px(x_px), format_px(y_px)));
+        self
+    }
+
+    pub fn hover_style(mut self, style: WebStyle) -> Self {
+        match &mut self.hover {
+            Some(existing) => existing.merge_from(&style),
+            None => self.hover = Some(Box::new(style)),
+        }
+        self
+    }
+
+    pub fn dark_style(mut self, style: WebStyle) -> Self {
+        match &mut self.dark {
+            Some(existing) => existing.merge_from(&style),
+            None => self.dark = Some(Box::new(style)),
+        }
+        self
+    }
+
     pub fn transition(mut self, transition: impl Into<String>) -> Self {
         self.transition = Some(transition.into());
         self
@@ -609,14 +683,28 @@ impl WebStyle {
         merge_opt!(transition);
         merge_opt!(backdrop_filter);
         merge_opt!(user_select);
+        if let Some(other_hover) = &other.hover {
+            match &mut self.hover {
+                Some(existing) => existing.merge_from(other_hover),
+                None => self.hover = Some(other_hover.clone()),
+            }
+        }
+        if let Some(other_dark) = &other.dark {
+            match &mut self.dark {
+                Some(existing) => existing.merge_from(other_dark),
+                None => self.dark = Some(other_dark.clone()),
+            }
+        }
         for (k, v) in &other.custom {
             self.custom.insert(k.clone(), v.clone());
         }
     }
 
-    /// Returns `true` when no CSS declarations are present.
+    /// Returns `true` when no CSS declarations or nested hover/dark overrides are present.
     pub fn is_empty(&self) -> bool {
         self.to_css_declarations().is_empty()
+            && self.hover.as_deref().is_none_or(Self::is_empty)
+            && self.dark.as_deref().is_none_or(Self::is_empty)
     }
 
     /// Serializes all populated fields into deterministic, sanitized CSS property declarations.
@@ -787,6 +875,16 @@ impl WebStyle {
         self.to_css_declarations()
             .into_iter()
             .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Serializes into `!important` CSS declarations for scoped `:hover`/`:active`/`:focus` and
+    /// `[data-theme="dark"]` stylesheet rules so they override inline `style="..."` properties.
+    pub(crate) fn to_important_inline_css(&self) -> String {
+        self.to_css_declarations()
+            .into_iter()
+            .map(|(k, v)| format!("{k}: {v} !important"))
             .collect::<Vec<_>>()
             .join("; ")
     }

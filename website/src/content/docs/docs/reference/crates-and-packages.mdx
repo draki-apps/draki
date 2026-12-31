@@ -15,15 +15,16 @@ description: Complete index of Draki Rust workspace crates, plugin crates, and @
 | `draki-motion` | Analytical spring physics, decay, FLIP layout tracking, keyframe curves |
 | `draki-chart` | Engine-agnostic scene-graph chart kernel (12 chart types + SVG export) |
 | `draki-devtools` | Embedded HTTP/WebSocket DevTools server, trace recorder, RGBA overlay compositor |
-| `draki-gpui-core` | GPUI 0.3 + `gpui-component` 1.1 runtime & single-threaded `wasm32` bootstrap |
+| `draki-gpui-core` | GPUI 0.3 + `gpui-component` 1.1 runtime, GPU vector `DrakiLottie`, & single-threaded `wasm32` bootstrap |
 | `draki-iced-core` | Iced 0.14 companion runtime (`host`, `motion`, `chart`, `lottie`, `devtools`) |
-| `draki-web-core` | Pure-Rust WebNode virtual DOM, `web-sys` mount, SSR HTML, and `WebTestDriver` |
+| `draki-web-core` | Pure-Rust keyed VDOM (`diff_vdom`), `web-sys` mount + SSR hydration, `ResizeObserver`, syntax highlighting, and `WebTestDriver` |
 
 ## Compile-Time npm Packages (`packages/`)
 
 | Package | Purpose |
 | :--- | :--- |
-| `@draki/core` | Partial evaluator, contract parser, `draki_ops` fluent IR, App Router, JSX runtime |
+| `draki` | Top-level facade package re-exporting `@draki/core` |
+| `@draki/core` | Lazy top-down partial evaluator, contract parser, `draki_ops`, `createContext`, `structSchema`, `useEngine`, App Router, JSX runtime |
 | `@draki/tailwind` | Tailwind CSS & `data-[...]:` compile-time style lowering |
 | `@draki/gpui-core` | GPUI 0.3 code generator & GPUI primitives |
 | `@draki/gpui-kit` | High-craft Liquid Glass & Typora Markdown component kit for GPUI |
@@ -32,7 +33,7 @@ description: Complete index of Draki Rust workspace crates, plugin crates, and @
 | `@draki/ui` | Cross-engine shadcn-style native component kit |
 | `@draki/motion` | Declarative `Motion`, `AnimatePresence`, `Collapsible`, `MotionGroup` |
 | `@draki/chart` | 12 declarative chart components, accessible palettes, and value formatters |
-| `@draki/virtual` | TanStack-style `useVirtualizer`, `VirtualList`, `VirtualGrid`, `VirtualTable` |
+| `@draki/virtual` | Runtime-windowed `useVirtualizer`, `VirtualList`, `VirtualGrid`, `VirtualTable` with `measureItems` auto-measurement |
 | `@draki/dnd` | Cross-engine drag-and-drop compiler plugin |
 | `@draki/a11y` | AccessKit tree & WCAG accessibility helpers |
 | `@draki/i18n` | Compile-time & runtime internationalization |

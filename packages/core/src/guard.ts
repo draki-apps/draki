@@ -543,8 +543,8 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
   }
 
   const partitionedStyle =
-    rawProps.style !== undefined
-      ? partitionInlineStyles(rawProps.style, tag)
+    tag !== "Motion" && rawProps.style !== undefined
+      ? partitionInlineStyles(rawProps.style, tag, "style")
       : undefined;
   const inlineDeclarations =
     partitionedStyle && partitionedStyle.declarations.length > 0
@@ -552,12 +552,39 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
       : undefined;
   const dynamicStyles = partitionedStyle?.dynamicStyles;
 
-  if (resolvedClassStyles || inlineDeclarations) {
+  const partitionedHoverStyle =
+    tag !== "Motion" && rawProps.hoverStyle !== undefined
+      ? partitionInlineStyles(rawProps.hoverStyle, tag, "hoverStyle")
+      : undefined;
+  const inlineHoverDeclarations =
+    partitionedHoverStyle && partitionedHoverStyle.declarations.length > 0
+      ? partitionedHoverStyle.declarations
+      : undefined;
+  const dynamicHoverStyles = partitionedHoverStyle?.dynamicStyles;
+
+  const partitionedDarkStyle =
+    tag !== "Motion" && rawProps.darkStyle !== undefined
+      ? partitionInlineStyles(rawProps.darkStyle, tag, "darkStyle")
+      : undefined;
+  const inlineDarkDeclarations =
+    partitionedDarkStyle && partitionedDarkStyle.declarations.length > 0
+      ? partitionedDarkStyle.declarations
+      : undefined;
+  const dynamicDarkStyles = partitionedDarkStyle?.dynamicStyles;
+
+  if (
+    resolvedClassStyles ||
+    inlineDeclarations ||
+    inlineHoverDeclarations ||
+    inlineDarkDeclarations
+  ) {
     const transformed = transformStylesToIr({
       tag,
       spec,
       ...(resolvedClassStyles ? { classStyles: resolvedClassStyles } : {}),
       ...(inlineDeclarations ? { inlineDeclarations } : {}),
+      ...(inlineHoverDeclarations ? { inlineHoverDeclarations } : {}),
+      ...(inlineDarkDeclarations ? { inlineDarkDeclarations } : {}),
     });
 
     Object.assign(props, transformed.props);
@@ -664,6 +691,8 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
         rawKey === "class" ||
         rawKey === "className" ||
         rawKey === "style" ||
+        rawKey === "hoverStyle" ||
+        rawKey === "darkStyle" ||
         rawKey.startsWith("data-")
       ) {
         continue;
@@ -796,6 +825,12 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
   if (dataStyles.length > 0) node.data_styles = dataStyles;
   if (dynamicStyles && Object.keys(dynamicStyles).length > 0) {
     node.dynamic_styles = dynamicStyles;
+  }
+  if (dynamicHoverStyles && Object.keys(dynamicHoverStyles).length > 0) {
+    node.dynamic_states = { hovered: dynamicHoverStyles };
+  }
+  if (dynamicDarkStyles && Object.keys(dynamicDarkStyles).length > 0) {
+    node.dynamic_dark_styles = dynamicDarkStyles;
   }
   const testId = dataAttrs.testid?.kind === "string" ? dataAttrs.testid.value : undefined;
   const debug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs), testId);

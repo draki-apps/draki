@@ -114,21 +114,29 @@ mod tests {
             (
                 Commands::Build {
                     config: c1,
+                    engine: e1,
+                    all_engines: ae1,
                     codegen_only: co1,
                     release: r1,
                     devtools: dt1,
                 },
                 Commands::Build {
                     config: c2,
+                    engine: e2,
+                    all_engines: ae2,
                     codegen_only: co2,
                     release: r2,
                     devtools: dt2,
                 },
             ) => {
                 assert_eq!(c1, c2);
+                assert_eq!(e1, e2);
+                assert_eq!(ae1, ae2);
                 assert_eq!(co1, co2);
                 assert_eq!(r1, r2);
                 assert_eq!(dt1, dt2);
+                assert_eq!(e1, None);
+                assert!(!ae1);
                 assert!(co1);
                 assert!(r1);
                 assert!(!dt1);
@@ -220,6 +228,8 @@ mod tests {
             "cargo-draki",
             "draki",
             "bundle",
+            "--engine",
+            "gpui",
             "--target",
             "x86_64-pc-windows-msvc",
             "--bundles",
@@ -234,6 +244,7 @@ mod tests {
 
         match bundle_cli.command {
             Commands::Bundle {
+                engine,
                 target,
                 bundles,
                 runner,
@@ -242,6 +253,7 @@ mod tests {
                 dry_run,
                 ..
             } => {
+                assert_eq!(engine, Some(crate::config::Engine::Gpui));
                 assert_eq!(target.as_deref(), Some("x86_64-pc-windows-msvc"));
                 assert_eq!(
                     bundles,

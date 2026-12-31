@@ -1,5 +1,6 @@
 import type { EngineEmitHelpers, IrNode, IrValue } from "@draki/core";
 import {
+  emitOnMeasureItemCallback,
   emitOnScrollCallback,
   emitOnViewportResizeCallback,
   emitVirtualItemsSlice,
@@ -68,6 +69,33 @@ function wrapWebBoxStyle(
   return `draki_web_core::container(${innerExpr}).style(${style})`;
 }
 
+function emitWebOnMeasureItemCallback(
+  node: IrNode,
+  helpers: EngineEmitHelpers,
+): string | undefined {
+  const val = node.props.on_measure_item;
+  if (!val) return undefined;
+  let payloadExpr = "__measurement";
+  if (val.kind === "local_setter") {
+    const decl = helpers.getLocalSetterDecl(val.field);
+    if (decl?.kind === "int") {
+      payloadExpr = "f32::round(__measurement.1) as i32";
+    } else if (decl?.kind === "float") {
+      payloadExpr = "__measurement.1";
+    } else if (decl?.kind === "string") {
+      payloadExpr = 'format!("{}:{}", __measurement.0, __measurement.1)';
+    } else if (decl?.kind === "bool") {
+      payloadExpr = "true";
+    }
+  }
+  const innerCb = emitOnMeasureItemCallback(node, helpers, {
+    eventParam: "__measurement",
+    eventType: "(usize, f32)",
+    payloadExpr,
+  })!;
+  return `{ let __draki_on_measure = ${innerCb}; move |__idx: usize, __size: f32| __draki_on_measure((__idx, __size)) }`;
+}
+
 function emitWebVirtualCall(
   kind: "list" | "grid" | "table",
   idLit: string,
@@ -91,6 +119,32 @@ function emitWebVirtualCall(
   const headerPrefix = headerArg !== undefined ? `${headerArg}, ` : "";
   const hasViewportResize = node.props.on_viewport_resize !== undefined;
   const shouldThrottle = spec.throttleScroll === true;
+  const autoMeasureDisabled = spec.measureItems === false;
+  const hasOnMeasureItem = !autoMeasureDisabled && node.props.on_measure_item !== undefined;
+  const useAutoMeasureCache = !hasOnMeasureItem && spec.measureItems === true;
+
+  if (hasOnMeasureItem) {
+    const onResize = hasViewportResize
+      ? emitOnViewportResizeCallback(node, helpers)
+      : "|_: f32| AppMessage::Noop";
+    const onMeasureItem = emitWebOnMeasureItemCallback(node, helpers)!;
+    if (shouldThrottle) {
+      return `{ let __draki_vitems = ${itemsSlice}; let mut __draki_vcfg = ${cfgExpr}; __draki_vcfg.count = __draki_vitems.len(); let __draki_vcfg_check = __draki_vcfg.clone(); let __draki_prev_off = __draki_vcfg.scroll_offset; let __draki_prev_vp = __draki_vcfg.viewport_size; let __draki_on_scroll = ${onScroll}; ${NS}::virtual_${kind}_auto_measured(${idLit}, ${headerPrefix}__draki_vitems, __draki_vcfg, move |__scroll_offset: f32| { if draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check, __draki_prev_off, __draki_prev_vp, __scroll_offset, __draki_prev_vp) { __draki_on_scroll(__scroll_offset) } else { AppMessage::Noop } }, ${onResize}, ${onMeasureItem}, ${renderClosure}) }`;
+    }
+    return `${NS}::virtual_${kind}_auto_measured(${idLit}, ${headerPrefix}${itemsSlice}, ${cfgExpr}, ${onScroll}, ${onResize}, ${onMeasureItem}, ${renderClosure})`;
+  }
+
+  if (useAutoMeasureCache) {
+    const onResize = hasViewportResize
+      ? emitOnViewportResizeCallback(node, helpers)
+      : "|_: f32| AppMessage::Noop";
+    const cacheInit =
+      "std::thread_local! { static __DRAKI_VMEASURE_CACHE: std::rc::Rc<std::cell::RefCell<draki_plugin_virtual::VirtualItemSizeCache>> = std::rc::Rc::new(std::cell::RefCell::new(draki_plugin_virtual::VirtualItemSizeCache::new())); } let __draki_vcache = __DRAKI_VMEASURE_CACHE.with(std::rc::Rc::clone);";
+    if (shouldThrottle) {
+      return `{ ${cacheInit} let __draki_vitems = ${itemsSlice}; let mut __draki_vcfg = ${cfgExpr}; if let Ok(mut __draki_c) = __draki_vcache.try_borrow_mut() { __draki_c.retain_in_bounds(__draki_vitems.len()); __draki_vcfg = __draki_c.apply_to_config(__draki_vcfg); } __draki_vcfg.count = __draki_vitems.len(); let __draki_vcfg_check = __draki_vcfg.clone(); let __draki_prev_off = __draki_vcfg.scroll_offset; let __draki_prev_vp = __draki_vcfg.viewport_size; let __draki_on_scroll = ${onScroll}; ${NS}::virtual_${kind}_with_cache(${idLit}, ${headerPrefix}__draki_vitems, __draki_vcfg, __draki_vcache, move |__scroll_offset: f32| { if draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check, __draki_prev_off, __draki_prev_vp, __scroll_offset, __draki_prev_vp) { __draki_on_scroll(__scroll_offset) } else { AppMessage::Noop } }, ${onResize}, || AppMessage::Noop, ${renderClosure}) }`;
+    }
+    return `{ ${cacheInit} ${NS}::virtual_${kind}_with_cache(${idLit}, ${headerPrefix}${itemsSlice}, ${cfgExpr}, __draki_vcache, ${onScroll}, ${onResize}, || AppMessage::Noop, ${renderClosure}) }`;
+  }
 
   if (hasViewportResize) {
     const onResize = emitOnViewportResizeCallback(node, helpers);

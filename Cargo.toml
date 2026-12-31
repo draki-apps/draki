@@ -40,6 +40,7 @@ members = [
     "examples/multi-window-gpui",
     "examples/showcase-iced",
     "examples/showcase-gpui",
+    "examples/showcase-web",
     "examples/gpui-wasm-counter",
     "examples/gpui-wasm-charts",
     "examples/gpui-wasm-studio",
