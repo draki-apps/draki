@@ -63,6 +63,11 @@ export interface ContractMethod {
   thenPayloadRustType?: string;
   /** True when annotated with `#[draki(on_mount)]` (invoked automatically in `on_mount()`). */
   onMount?: boolean;
+  /**
+   * Host plugin event subscribed via `#[draki(on_plugin_event = "plugin:kind")]`.
+   * The action takes no parameters, or one `String` payload.
+   */
+  onPluginEvent?: { plugin: string; kind: string };
 }
 
 export interface RustContractSpec {

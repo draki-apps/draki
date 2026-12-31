@@ -2,7 +2,8 @@
 //!
 //! - `#[draki_model]` validates and strips `#[draki(...)]` field attributes (`set`, `toggle`)
 //!   after `draki build` reads them to generate typed `.draki/*.gen.ts` bindings and Rust `Message`/`update()`.
-//! - `#[draki_actions]` validates and strips `#[draki(...)]` method attributes (`on_mount`, `then = "<ident>"`).
+//! - `#[draki_actions]` validates and strips `#[draki(...)]` method attributes
+//!   (`on_mount`, `then = "<ident>"`, `on_plugin_event = "<plugin>:<kind>"`).
 //! - `#[draki_enum]` marks a Rust enum for TS union export and `AsRef<str>` generation, rejecting
 //!   unsupported `#[draki(...)]` helper attributes.
 
@@ -28,9 +29,15 @@ impl AttrScope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AttrToken {
     Ident(String),
-    Punct { ch: char, joint: bool },
+    Punct {
+        ch: char,
+        joint: bool,
+    },
     Literal(String),
-    Group { delimiter: char, tokens: Vec<AttrToken> },
+    Group {
+        delimiter: char,
+        tokens: Vec<AttrToken>,
+    },
 }
 
 impl AttrToken {
@@ -180,7 +187,12 @@ fn extract_draki_items(
         ));
     };
     let inner = match rest {
-        [AttrToken::Group { delimiter: '(', tokens }] => tokens,
+        [
+            AttrToken::Group {
+                delimiter: '(',
+                tokens,
+            },
+        ] => tokens,
         [] => {
             return Err(format!(
                 "invalid #[draki] attribute on {scope_name}: expected parenthesized arguments #[draki(...)]"
@@ -229,9 +241,33 @@ fn validate_model_items(items: &[&[AttrToken]]) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_plugin_event_spec(spec: &str) -> Result<(), String> {
+    let Some((plugin, kind)) = spec.split_once(':') else {
+        return Err(format!(
+            "invalid #[draki(on_plugin_event = \"{spec}\")] attribute on #[draki_actions]; expected `\"<plugin>:<kind>\"` containing `:`"
+        ));
+    };
+    if plugin.is_empty() {
+        return Err(format!(
+            "invalid #[draki(on_plugin_event = \"{spec}\")] attribute on #[draki_actions]; plugin name must be non-empty"
+        ));
+    }
+    if kind.is_empty() {
+        return Err(format!(
+            "invalid #[draki(on_plugin_event = \"{spec}\")] attribute on #[draki_actions]; event kind must be non-empty"
+        ));
+    }
+    Ok(())
+}
+
+fn actions_attr_expected() -> &'static str {
+    "expected `on_mount`, `then = \"<ident>\"`, or `on_plugin_event = \"<plugin>:<kind>\"`"
+}
+
 fn validate_actions_items(items: &[&[AttrToken]]) -> Result<(), String> {
     let mut saw_on_mount = false;
     let mut saw_then = false;
+    let mut saw_on_plugin_event = false;
     for item in items {
         match item {
             [AttrToken::Ident(name)] if name == "on_mount" => {
@@ -245,7 +281,32 @@ fn validate_actions_items(items: &[&[AttrToken]]) -> Result<(), String> {
             }
             [
                 AttrToken::Ident(name),
-                AttrToken::Punct { ch: '=', joint: false },
+                AttrToken::Punct {
+                    ch: '=',
+                    joint: false,
+                },
+                AttrToken::Literal(raw_lit),
+            ] if name == "on_plugin_event" => {
+                if saw_on_plugin_event {
+                    return Err(
+                        "duplicate `on_plugin_event` in #[draki(...)] attribute on #[draki_actions]"
+                            .to_string(),
+                    );
+                }
+                let Some(spec) = parse_string_literal(raw_lit) else {
+                    return Err(format!(
+                        "invalid #[draki(on_plugin_event = {raw_lit})] attribute on #[draki_actions]; expected a string literal like `on_plugin_event = \"plugin:kind\"`"
+                    ));
+                };
+                validate_plugin_event_spec(&spec)?;
+                saw_on_plugin_event = true;
+            }
+            [
+                AttrToken::Ident(name),
+                AttrToken::Punct {
+                    ch: '=',
+                    joint: false,
+                },
                 AttrToken::Literal(raw_lit),
             ] if name == "then" => {
                 if saw_then {
@@ -268,8 +329,9 @@ fn validate_actions_items(items: &[&[AttrToken]]) -> Result<(), String> {
             }
             _ => {
                 return Err(format!(
-                    "invalid #[draki(...)] attribute `{}` on #[draki_actions]; expected `on_mount` or `then = \"<ident>\"`",
-                    format_tokens(item)
+                    "invalid #[draki(...)] attribute `{}` on #[draki_actions]; {}",
+                    format_tokens(item),
+                    actions_attr_expected()
                 ));
             }
         }
@@ -278,7 +340,10 @@ fn validate_actions_items(items: &[&[AttrToken]]) -> Result<(), String> {
 }
 
 /// Validates the token sequence inside `[ ... ]` for an attribute starting with `draki`.
-fn validate_draki_bracket_tokens(scope: AttrScope, bracket_tokens: &[AttrToken]) -> Result<(), String> {
+fn validate_draki_bracket_tokens(
+    scope: AttrScope,
+    bracket_tokens: &[AttrToken],
+) -> Result<(), String> {
     match scope {
         AttrScope::Enum => Err(format!(
             "#[draki(...)] helper attributes are not supported on {} items",
@@ -302,7 +367,10 @@ fn make_compile_error(message: &str, span: Span) -> TokenStream {
     bang.set_span(span);
     let mut lit = Literal::string(message);
     lit.set_span(span);
-    let mut group = Group::new(Delimiter::Parenthesis, TokenStream::from(TokenTree::Literal(lit)));
+    let mut group = Group::new(
+        Delimiter::Parenthesis,
+        TokenStream::from(TokenTree::Literal(lit)),
+    );
     group.set_span(span);
     let mut semi = Punct::new(';', Spacing::Alone);
     semi.set_span(span);
@@ -427,7 +495,8 @@ fn process_draki_tokens(
             continue;
         }
 
-        let starts_item = matches!(&tokens[i], TokenTree::Ident(id) if is_item_keyword(&id.to_string()));
+        let starts_item =
+            matches!(&tokens[i], TokenTree::Ident(id) if is_item_keyword(&id.to_string()));
         if header_phase && starts_item {
             for attr in pending.drain(..) {
                 errors.push((
@@ -558,8 +627,14 @@ mod tests {
 
     #[test]
     fn draki_model_accepts_set_toggle_and_rejects_typos_empty_or_duplicates() {
-        assert!(validate_draki_bracket_tokens(AttrScope::Model, &draki_parens(vec![ident("set")])).is_ok());
-        assert!(validate_draki_bracket_tokens(AttrScope::Model, &draki_parens(vec![ident("toggle")])).is_ok());
+        assert!(
+            validate_draki_bracket_tokens(AttrScope::Model, &draki_parens(vec![ident("set")]))
+                .is_ok()
+        );
+        assert!(
+            validate_draki_bracket_tokens(AttrScope::Model, &draki_parens(vec![ident("toggle")]))
+                .is_ok()
+        );
         assert!(
             validate_draki_bracket_tokens(
                 AttrScope::Model,
@@ -575,11 +650,9 @@ mod tests {
             .is_ok()
         );
 
-        let typo = validate_draki_bracket_tokens(
-            AttrScope::Model,
-            &draki_parens(vec![ident("togle")]),
-        )
-        .expect_err("typo `togle` must be rejected");
+        let typo =
+            validate_draki_bracket_tokens(AttrScope::Model, &draki_parens(vec![ident("togle")]))
+                .expect_err("typo `togle` must be rejected");
         assert_eq!(
             typo,
             "invalid #[draki(...)] attribute `togle` on #[draki_model]; expected `set` or `toggle`"
@@ -642,11 +715,9 @@ mod tests {
             "invalid #[draki[set]] attribute on #[draki_model]: expected #[draki(...)]"
         );
 
-        let action_attr_on_model = validate_draki_bracket_tokens(
-            AttrScope::Model,
-            &draki_parens(vec![ident("on_mount")]),
-        )
-        .expect_err("on_mount on model must be rejected");
+        let action_attr_on_model =
+            validate_draki_bracket_tokens(AttrScope::Model, &draki_parens(vec![ident("on_mount")]))
+                .expect_err("on_mount on model must be rejected");
         assert!(action_attr_on_model.contains("`on_mount` on #[draki_model]"));
 
         let kv_on_model = validate_draki_bracket_tokens(
@@ -680,8 +751,11 @@ mod tests {
     #[test]
     fn draki_actions_accepts_on_mount_and_then_ident_and_rejects_invalid_values() {
         assert!(
-            validate_draki_bracket_tokens(AttrScope::Actions, &draki_parens(vec![ident("on_mount")]))
-                .is_ok()
+            validate_draki_bracket_tokens(
+                AttrScope::Actions,
+                &draki_parens(vec![ident("on_mount")])
+            )
+            .is_ok()
         );
         assert!(
             validate_draki_bracket_tokens(
@@ -743,7 +817,7 @@ mod tests {
         .expect_err("joint == must be rejected");
         assert_eq!(
             joint_eq,
-            "invalid #[draki(...)] attribute `then == \"on_saved\"` on #[draki_actions]; expected `on_mount` or `then = \"<ident>\"`"
+            "invalid #[draki(...)] attribute `then == \"on_saved\"` on #[draki_actions]; expected `on_mount`, `then = \"<ident>\"`, or `on_plugin_event = \"<plugin>:<kind>\"`"
         );
 
         let ident_rhs = validate_draki_bracket_tokens(
@@ -751,7 +825,9 @@ mod tests {
             &draki_parens(vec![ident("then"), punct('='), ident("on_saved")]),
         )
         .expect_err("unquoted ident rhs must be rejected");
-        assert!(ident_rhs.contains("expected `on_mount` or `then = \"<ident>\"`"));
+        assert!(ident_rhs.contains(
+            "expected `on_mount`, `then = \"<ident>\"`, or `on_plugin_event = \"<plugin>:<kind>\"`"
+        ));
 
         let dup_on_mount = validate_draki_bracket_tokens(
             AttrScope::Actions,
@@ -781,31 +857,128 @@ mod tests {
             "duplicate `then` in #[draki(...)] attribute on #[draki_actions]"
         );
 
-        let model_attr_on_actions = validate_draki_bracket_tokens(
-            AttrScope::Actions,
-            &draki_parens(vec![ident("toggle")]),
-        )
-        .expect_err("toggle on actions must be rejected");
+        let model_attr_on_actions =
+            validate_draki_bracket_tokens(AttrScope::Actions, &draki_parens(vec![ident("toggle")]))
+                .expect_err("toggle on actions must be rejected");
         assert!(model_attr_on_actions.contains("`toggle` on #[draki_actions]"));
     }
 
     #[test]
-    fn draki_enum_rejects_all_draki_helper_attributes() {
-        let err_known = validate_draki_bracket_tokens(
-            AttrScope::Enum,
-            &draki_parens(vec![ident("set")]),
+    fn draki_actions_accepts_on_plugin_event_and_rejects_invalid_specs() {
+        assert!(
+            validate_draki_bracket_tokens(
+                AttrScope::Actions,
+                &draki_parens(vec![
+                    ident("on_plugin_event"),
+                    punct('='),
+                    lit("\"spark-host:refresh-summon\""),
+                ]),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_draki_bracket_tokens(
+                AttrScope::Actions,
+                &draki_parens(vec![
+                    ident("on_plugin_event"),
+                    punct('='),
+                    lit("\"spark-host:locale-changed\""),
+                    punct(','),
+                    ident("then"),
+                    punct('='),
+                    lit("\"on_locale\""),
+                ]),
+            )
+            .is_ok()
+        );
+
+        let missing_colon = validate_draki_bracket_tokens(
+            AttrScope::Actions,
+            &draki_parens(vec![
+                ident("on_plugin_event"),
+                punct('='),
+                lit("\"spark-host\""),
+            ]),
         )
-        .expect_err("draki_enum must reject #[draki(set)]");
+        .expect_err("missing colon must be rejected");
+        assert!(missing_colon.contains("containing `:`"));
+
+        let empty_plugin = validate_draki_bracket_tokens(
+            AttrScope::Actions,
+            &draki_parens(vec![
+                ident("on_plugin_event"),
+                punct('='),
+                lit("\":refresh\""),
+            ]),
+        )
+        .expect_err("empty plugin must be rejected");
+        assert!(empty_plugin.contains("plugin name must be non-empty"));
+
+        let empty_kind = validate_draki_bracket_tokens(
+            AttrScope::Actions,
+            &draki_parens(vec![
+                ident("on_plugin_event"),
+                punct('='),
+                lit("\"spark-host:\""),
+            ]),
+        )
+        .expect_err("empty kind must be rejected");
+        assert!(empty_kind.contains("event kind must be non-empty"));
+
+        let dup = validate_draki_bracket_tokens(
+            AttrScope::Actions,
+            &draki_parens(vec![
+                ident("on_plugin_event"),
+                punct('='),
+                lit("\"a:b\""),
+                punct(','),
+                ident("on_plugin_event"),
+                punct('='),
+                lit("\"c:d\""),
+            ]),
+        )
+        .expect_err("duplicate on_plugin_event must be rejected");
+        assert_eq!(
+            dup,
+            "duplicate `on_plugin_event` in #[draki(...)] attribute on #[draki_actions]"
+        );
+
+        let on_model = validate_draki_bracket_tokens(
+            AttrScope::Model,
+            &draki_parens(vec![
+                ident("on_plugin_event"),
+                punct('='),
+                lit("\"spark-host:refresh\""),
+            ]),
+        )
+        .expect_err("on_plugin_event on model must be rejected");
+        assert!(on_model.contains("on #[draki_model]"));
+
+        let on_enum = validate_draki_bracket_tokens(
+            AttrScope::Enum,
+            &draki_parens(vec![
+                ident("on_plugin_event"),
+                punct('='),
+                lit("\"spark-host:refresh\""),
+            ]),
+        )
+        .expect_err("on_plugin_event on enum must be rejected");
+        assert!(on_enum.contains("not supported on #[draki_enum]"));
+    }
+
+    #[test]
+    fn draki_enum_rejects_all_draki_helper_attributes() {
+        let err_known =
+            validate_draki_bracket_tokens(AttrScope::Enum, &draki_parens(vec![ident("set")]))
+                .expect_err("draki_enum must reject #[draki(set)]");
         assert_eq!(
             err_known,
             "#[draki(...)] helper attributes are not supported on #[draki_enum] items"
         );
 
-        let err_unknown = validate_draki_bracket_tokens(
-            AttrScope::Enum,
-            &draki_parens(vec![ident("rename")]),
-        )
-        .expect_err("draki_enum must reject #[draki(rename)]");
+        let err_unknown =
+            validate_draki_bracket_tokens(AttrScope::Enum, &draki_parens(vec![ident("rename")]))
+                .expect_err("draki_enum must reject #[draki(rename)]");
         assert_eq!(
             err_unknown,
             "#[draki(...)] helper attributes are not supported on #[draki_enum] items"
@@ -814,13 +987,22 @@ mod tests {
 
     #[test]
     fn string_literal_and_rust_ident_helpers_handle_boundaries() {
-        assert_eq!(parse_string_literal("\"on_saved\"").as_deref(), Some("on_saved"));
+        assert_eq!(
+            parse_string_literal("\"on_saved\"").as_deref(),
+            Some("on_saved")
+        );
         assert_eq!(
             parse_string_literal(r#""a\"b\\c\n\r\t\0\'""#).as_deref(),
             Some("a\"b\\c\n\r\t\0'")
         );
-        assert_eq!(parse_string_literal("r\"raw_fn\"").as_deref(), Some("raw_fn"));
-        assert_eq!(parse_string_literal("r#\"raw_fn\"#").as_deref(), Some("raw_fn"));
+        assert_eq!(
+            parse_string_literal("r\"raw_fn\"").as_deref(),
+            Some("raw_fn")
+        );
+        assert_eq!(
+            parse_string_literal("r#\"raw_fn\"#").as_deref(),
+            Some("raw_fn")
+        );
         assert_eq!(parse_string_literal("r##\"\"##").as_deref(), Some(""));
         assert_eq!(parse_string_literal("r#\"mismatched\"##"), None);
         assert_eq!(parse_string_literal("r#\"unclosed"), None);
@@ -859,7 +1041,8 @@ mod tests {
         let then_b = extract_draki_items(AttrScope::Actions, &then_group_b).unwrap();
         let mut thens = then_a;
         thens.extend(then_b);
-        let then_err = validate_actions_items(&thens).expect_err("duplicate then across attributes");
+        let then_err =
+            validate_actions_items(&thens).expect_err("duplicate then across attributes");
         assert_eq!(
             then_err,
             "duplicate `then` in #[draki(...)] attribute on #[draki_actions]"

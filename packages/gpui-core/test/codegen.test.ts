@@ -6802,4 +6802,145 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(!code.includes("intercept_keystrokes"));
     assert.match(code, /\.accessory\(true\)/);
   });
+
+  test("dispatches on_plugin_event only for the visible page and focuses named inputs", () => {
+    const pageEval = (label: string) =>
+      runWithEvalContext({}, (ctx) => {
+        const [ready, setReady] = useUiState(false, label);
+        const root = validateAndLowerNode(
+          jsxs(Column, {
+            children: [
+              jsx(Button, { onClick: setReady.toggle, children: label }),
+              jsx(Show, { when: ready, children: jsx(Text, { children: "yes" }) }),
+            ],
+          }),
+        );
+        return { root, localStates: ctx.localStates.decls };
+      });
+    const homeEval = pageEval("homeReady");
+    const settingsEval = pageEval("settingsReady");
+    const homeContract: RustContractSpec = {
+      rsPath: "/tmp/draki-gpui-plugin-events/app/page.rs",
+      genTsPath: "/tmp/draki-gpui-plugin-events/app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [],
+      methods: [
+        {
+          name: "refresh_summon",
+          kind: "async_action",
+          params: [],
+          thenMethod: "on_refreshed",
+          onPluginEvent: { plugin: "spark-host", kind: "refresh-summon" },
+        },
+        { name: "on_refreshed", kind: "callback", params: [] },
+        {
+          name: "apply_locale",
+          kind: "action",
+          params: [{ name: "payload", rustType: "String", tsType: "string" }],
+          onPluginEvent: { plugin: "spark-host", kind: "locale-changed" },
+        },
+      ],
+    };
+    const settingsContract: RustContractSpec = {
+      rsPath: "/tmp/draki-gpui-plugin-events/app/settings/page.rs",
+      genTsPath: "/tmp/draki-gpui-plugin-events/app/settings/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [],
+      methods: [
+        {
+          name: "note_progress",
+          kind: "action",
+          params: [{ name: "payload", rustType: "String", tsType: "string" }],
+          onPluginEvent: { plugin: "updater", kind: "progress" },
+        },
+      ],
+    };
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-plugin-events/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-plugin-events/app/page.tsx",
+            rsPath: homeContract.rsPath,
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            contract: homeContract,
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              local_states: homeEval.localStates,
+              root: homeEval.root,
+            },
+          },
+          {
+            segments: [{ kind: "static", name: "settings" }],
+            tsxPath: "/tmp/draki-gpui-plugin-events/app/settings/page.tsx",
+            rsPath: settingsContract.rsPath,
+            variantName: "Settings",
+            moduleName: "page_settings",
+            appMsgVariant: "PageSettings",
+            viewFnName: "view_page_settings",
+            params: [],
+            layoutIndices: [],
+            contract: settingsContract,
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/settings/page.tsx",
+              local_states: settingsEval.localStates,
+              root: settingsEval.root,
+            },
+          },
+        ],
+      },
+      "/tmp/draki-gpui-plugin-events/src/generated",
+    );
+    assertValidRustSyntax(code);
+
+    const handleCmdBody = sliceRustSection(code, "pub fn handle_host_command(", "pub fn dispatch(");
+    assert.match(handleCmdBody, /WindowCommand::FocusInput \{ id \}/);
+    assert.match(
+      handleCmdBody,
+      /AppCommand::Window\(WindowCommand::FocusInput \{ id \}\) => \{\s*self\.inputs\.focus_by_id\(&id, window, cx\);\s*cx\.notify\(\);/,
+    );
+    assert.match(
+      handleCmdBody,
+      /AppCommand::Window\(WindowCommand::Target \{ label, command \}\)\s*if label == self\.window_label\s*&& matches!\(command\.as_ref\(\), WindowCommand::FocusInput \{ \.\. \}\)/,
+    );
+    assert.match(handleCmdBody, /if let WindowCommand::FocusInput \{ id \} = \*command/);
+    assert.match(
+      handleCmdBody,
+      /match \(&self\.state\.page, reply\.plugin\.as_str\(\), reply\.kind\.as_str\(\)\)/,
+    );
+    assert.match(
+      handleCmdBody,
+      /\(PageState::Home\(_\), "spark-host", "refresh-summon"\) => \{\s*self\.dispatch\(\s*AppMessage::PageHome\(page_home_combined::Message::Data\(page_home_msg::Message::RefreshSummon\)\),/,
+    );
+    assert.match(
+      handleCmdBody,
+      /\(PageState::Home\(_\), "spark-host", "locale-changed"\) => \{\s*self\.dispatch\(\s*AppMessage::PageHome\(page_home_combined::Message::Data\(page_home_msg::Message::ApplyLocale\(reply\.payload\.clone\(\)\)\)\),/,
+    );
+    assert.match(
+      handleCmdBody,
+      /\(PageState::Settings\(_\), "updater", "progress"\) => \{\s*self\.dispatch\(\s*AppMessage::PageSettings\(page_settings_combined::Message::Data\(page_settings_msg::Message::NoteProgress\(reply\.payload\.clone\(\)\)\)\),/,
+    );
+    assert.ok(!handleCmdBody.includes("PageState::Settings(_), \"spark-host\""));
+    assert.match(
+      handleCmdBody,
+      /draki_gpui_core::dispatch_plugin_event_hooks\(&reply\.plugin, &reply\.kind, &reply\.payload\)/,
+    );
+  });
 });

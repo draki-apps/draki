@@ -437,7 +437,8 @@ fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowComma
         | WindowCommand::RequestScreenshot { .. }
         | WindowCommand::Open(_)
         | WindowCommand::Target { .. }
-        | WindowCommand::NavigateWindow { .. } => {}
+        | WindowCommand::NavigateWindow { .. }
+        | WindowCommand::FocusInput { .. } => {}
     }
 }
 
@@ -713,6 +714,13 @@ struct CommandDispatchPlan {
     should_quit: bool,
 }
 
+fn window_command_updates_view(command: &WindowCommand) -> bool {
+    matches!(
+        command,
+        WindowCommand::SetTitle(_) | WindowCommand::FocusInput { .. }
+    )
+}
+
 fn plan_command_dispatch(
     command: AppCommand,
     lifecycle: &Weak<Mutex<AppLifecycle>>,
@@ -727,8 +735,8 @@ fn plan_command_dispatch(
             }
         }
         AppCommand::Window(win_cmd) => {
-            let view_cmd = matches!(win_cmd, WindowCommand::SetTitle(_))
-                .then(|| AppCommand::Window(win_cmd.clone()));
+            let view_cmd =
+                window_command_updates_view(&win_cmd).then(|| AppCommand::Window(win_cmd.clone()));
             CommandDispatchPlan {
                 window_cmd: Some(win_cmd),
                 view_cmd,
@@ -1134,7 +1142,7 @@ fn dispatch_targeted_window_command<V, H>(
         return;
     };
     let view_cmd =
-        matches!(win_cmd, WindowCommand::SetTitle(_)).then(|| AppCommand::Window(win_cmd.clone()));
+        window_command_updates_view(&win_cmd).then(|| AppCommand::Window(win_cmd.clone()));
     let _ = cx.update_window(any_window, |_root, window, cx| {
         apply_window_command(win_cmd, window, cx);
         if let Some(vc) = view_cmd {
@@ -1970,6 +1978,20 @@ mod tests {
             CommandDispatchPlan {
                 window_cmd: Some(WindowCommand::Focus),
                 view_cmd: None,
+                should_quit: false,
+            }
+        );
+
+        let focus_input = WindowCommand::FocusInput {
+            id: "spark-query".to_string(),
+        };
+        let focus_input_plan =
+            plan_command_dispatch(AppCommand::Window(focus_input.clone()), &weak);
+        assert_eq!(
+            focus_input_plan,
+            CommandDispatchPlan {
+                window_cmd: Some(focus_input.clone()),
+                view_cmd: Some(AppCommand::Window(focus_input)),
                 should_quit: false,
             }
         );

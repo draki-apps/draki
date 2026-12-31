@@ -6,8 +6,10 @@ import {
   collectDevToolsManifest,
   comparePrefixSpecificity,
   compareRouteSpecificity,
+  escapeRustString,
   formatRoutePattern,
   isCatchAllSegment,
+  toPascalCase,
   isFsSegmentPrefix,
   isParamSegment,
   isSegmentPrefix,
@@ -1346,6 +1348,132 @@ function formatGpuiF32(n: number): string {
   return `${text}.0_f32`;
 }
 
+interface PluginEventPageMeta {
+  pagePat: string;
+  moduleName: string;
+  appMsgVariant: string;
+  contract?: RustContractSpec;
+  isCombined: boolean;
+  msgModName: string;
+  messageType?: string;
+}
+
+function isOwnedStringRustType(rustType: string): boolean {
+  const norm = rustType.trim().replace(/\s+/g, "").replace(/^::/, "");
+  return norm === "String" || norm === "std::string::String" || norm === "alloc::string::String";
+}
+
+/** Page-scoped plugin event arms. Empty when no page subscribes, preserving the legacy hook path. */
+function emitVisiblePagePluginEventLines(pages: readonly PluginEventPageMeta[]): string[] {
+  interface Group {
+    pat: string;
+    plugin: string;
+    kind: string;
+    dispatches: string[];
+  }
+  const groups: Group[] = [];
+  const indexByKey = new Map<string, number>();
+
+  for (const page of pages) {
+    const contract = page.contract;
+    if (!contract) continue;
+    for (const method of contract.methods) {
+      const spec = method.onPluginEvent;
+      if (!spec) continue;
+      if (method.kind === "getter" || !page.messageType) {
+        throw new StaticEvalError(
+          `Method "${method.name}" in ${contract.rsPath} uses #[draki(on_plugin_event = "${spec.plugin}:${spec.kind}")] but cannot be dispatched as a page message.`,
+        );
+      }
+      const takesPayload = method.params.length > 0;
+      if (
+        method.params.length > 1 ||
+        (takesPayload && !isOwnedStringRustType(method.params[0]!.rustType))
+      ) {
+        throw new StaticEvalError(
+          `Method "${method.name}" in ${contract.rsPath} uses #[draki(on_plugin_event = "${spec.plugin}:${spec.kind}")] and must take no parameters or one String parameter.`,
+        );
+      }
+      const variant = assertIdent(toPascalCase(method.name), "plugin event action");
+      const appMsg = assertIdent(page.appMsgVariant, "app message variant");
+      const modIdent = assertIdent(page.moduleName, "page module");
+      const outerType = assertIdent(page.messageType, "page message");
+      const dataMod = page.isCombined ? `${modIdent}_msg` : page.msgModName;
+      const dataType = page.isCombined
+        ? assertIdent(contract.messageName, "contract message")
+        : outerType;
+      const payload = takesPayload ? "(reply.payload.clone())" : "";
+      const dataMsg = `${dataMod}::${dataType}::${variant}${payload}`;
+      const message = page.isCombined
+        ? `AppMessage::${appMsg}(${page.msgModName}::${outerType}::Data(${dataMsg}))`
+        : `AppMessage::${appMsg}(${dataMsg})`;
+      const key = `${page.pagePat}\0${spec.plugin}\0${spec.kind}`;
+      let groupIdx = indexByKey.get(key);
+      if (groupIdx === undefined) {
+        groupIdx = groups.length;
+        indexByKey.set(key, groupIdx);
+        groups.push({ pat: page.pagePat, plugin: spec.plugin, kind: spec.kind, dispatches: [] });
+      }
+      groups[groupIdx]!.dispatches.push(`self.dispatch(${message}, window, cx);`);
+    }
+  }
+
+  if (groups.length === 0) {
+    return [
+      "                } else if !__draki_is_plugin_result_kind(&reply.kind)",
+      "                    && !__draki_is_plugin_error_kind(&reply.kind)",
+      "                    && draki_gpui_core::dispatch_plugin_event_hooks(&reply.plugin, &reply.kind, &reply.payload)",
+      "                {",
+      "                    cx.notify();",
+      "                }",
+    ];
+  }
+
+  const lines = [
+    "                } else if !__draki_is_plugin_result_kind(&reply.kind)",
+    "                    && !__draki_is_plugin_error_kind(&reply.kind)",
+    "                {",
+    "                    let handled = match (&self.state.page, reply.plugin.as_str(), reply.kind.as_str()) {",
+  ];
+  for (const group of groups) {
+    lines.push(
+      `                        (${group.pat}, ${escapeRustString(group.plugin)}, ${escapeRustString(group.kind)}) => {`,
+    );
+    for (const dispatch of group.dispatches) {
+      lines.push(`                            ${dispatch}`);
+    }
+    lines.push("                            true");
+    lines.push("                        }");
+  }
+  lines.push(
+    "                        _ => false,",
+    "                    };",
+    "                    if draki_gpui_core::dispatch_plugin_event_hooks(&reply.plugin, &reply.kind, &reply.payload)",
+    "                        && !handled",
+    "                    {",
+    "                        cx.notify();",
+    "                    }",
+    "                }",
+  );
+  return lines;
+}
+
+const FOCUS_INPUT_COMMAND_LINES = [
+  "            AppCommand::Window(WindowCommand::FocusInput { id }) => {",
+  "                self.inputs.focus_by_id(&id, window, cx);",
+  "                cx.notify();",
+  "            }",
+  "            AppCommand::Window(WindowCommand::Target { label, command })",
+  "                if label == self.window_label",
+  "                    && matches!(command.as_ref(), WindowCommand::FocusInput { .. }) =>",
+  "            {",
+  "                if let WindowCommand::FocusInput { id } = *command {",
+  "                    self.inputs.focus_by_id(&id, window, cx);",
+  "                    cx.notify();",
+  "                }",
+  "            }",
+];
+
 /** Generates a complete, compiling GPUI 0.3 + `gpui-component 1.1` Rust application module (`mod.rs`). */
 export function generateGpuiAppRs(
   tree: AppIrTree,
@@ -1796,6 +1924,7 @@ export function generateGpuiAppRs(
     col.routeMatchBlocks.push(`        if ${cond} {\n            return Some(${ctor});\n        }`);
   }
 
+  const pluginEventPages: PluginEventPageMeta[] = [];
   for (let pageIdx = 0; pageIdx < tree.pages.length; pageIdx++) {
     const page = tree.pages[pageIdx]!;
     validateRouteParams(page.params);
@@ -2015,6 +2144,15 @@ export function generateGpuiAppRs(
           : page.params.length === 0
             ? `PageState::${page.variantName}(_)`
             : `PageState::${page.variantName} { .. }`;
+    pluginEventPages.push({
+      pagePat: wildPat,
+      moduleName: page.moduleName,
+      appMsgVariant: page.appMsgVariant,
+      contract: page.contract,
+      isCombined: unit.isCombined,
+      msgModName: unit.msgModName,
+      messageType: unit.messageType,
+    });
     col.viewArms.push(`            ${pat} => ${wrapExpr},`);
 
     if (col.hasAnyShortcuts) {
@@ -2351,6 +2489,8 @@ export function generateGpuiAppRs(
         "",
       ]
     : [];
+
+  const pluginEventTail = emitVisiblePagePluginEventLines(pluginEventPages);
 
   return [
     "// @generated by @draki/gpui-core (GPUI 0.3 + gpui-component 1.1) — DO NOT EDIT.",
@@ -3796,6 +3936,7 @@ export function generateGpuiAppRs(
     "                window.set_window_title(&title);",
     "                cx.notify();",
     "            }",
+    ...FOCUS_INPUT_COMMAND_LINES,
     "            AppCommand::Plugin(reply) => {",
     "                let result_msg = if __draki_is_plugin_result_kind(&reply.kind) {",
     "                    __draki_match_pending_plugin_result(&self.pending_plugin_results, &reply).map(|idx| {",
@@ -3812,12 +3953,7 @@ export function generateGpuiAppRs(
     "                };",
     "                if let Some(next_msg) = result_msg {",
     "                    self.dispatch(next_msg, window, cx);",
-    "                } else if !__draki_is_plugin_result_kind(&reply.kind)",
-    "                    && !__draki_is_plugin_error_kind(&reply.kind)",
-    "                    && draki_gpui_core::dispatch_plugin_event_hooks(&reply.plugin, &reply.kind, &reply.payload)",
-    "                {",
-    "                    cx.notify();",
-    "                }",
+    ...pluginEventTail,
     "            }",
     "            other => self.dispatch(AppMessage::HostCommand(other), window, cx),",
     "        }",

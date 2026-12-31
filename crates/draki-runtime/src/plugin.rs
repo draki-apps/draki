@@ -249,6 +249,11 @@ pub enum WindowCommand {
     PreviewFile {
         path: String,
     },
+    /// Focuses the input widget registered under `id` (for example `"spark-query"`).
+    /// Engines without an input host no-op; GPUI applies this in the generated view.
+    FocusInput {
+        id: String,
+    },
 }
 
 impl WindowCommand {

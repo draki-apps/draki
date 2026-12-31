@@ -2028,6 +2028,126 @@ pub struct State { pub mode: Model }
       (err: unknown) => err instanceof StaticEvalError && /collides with the generated Model interface/.test(err.message),
     );
   });
+
+  test("parses on_plugin_event for async and String actions and rejects invalid specs", async () => {
+    const spec = await parseFixtureStrict(`
+use std::future::Future;
+use draki_contract::{draki_actions, draki_model};
+
+#[draki_model]
+pub struct State { pub locale: String }
+
+#[draki_actions]
+impl State {
+    #[draki(on_plugin_event = "spark-host:refresh-summon", then = "on_refreshed")]
+    pub fn refresh_summon(&mut self) -> impl Future<Output = ()> + Send + 'static {
+        async {}
+    }
+
+    pub fn on_refreshed(&mut self) {}
+
+    #[draki(on_plugin_event = "spark-host:locale-changed")]
+    pub fn apply_locale(&mut self, payload: String) {
+        self.locale = payload;
+    }
+}
+`);
+    const refresh = spec.methods.find((method) => method.name === "refresh_summon");
+    const locale = spec.methods.find((method) => method.name === "apply_locale");
+    assert.equal(refresh?.kind, "async_action");
+    assert.equal(refresh?.thenMethod, "on_refreshed");
+    assert.deepEqual(refresh?.onPluginEvent, { plugin: "spark-host", kind: "refresh-summon" });
+    assert.equal(locale?.kind, "action");
+    assert.deepEqual(locale?.onPluginEvent, { plugin: "spark-host", kind: "locale-changed" });
+    assert.equal(spec.methods.find((method) => method.name === "on_refreshed")?.onPluginEvent, undefined);
+
+    const badAttrs: Array<[string, RegExp]> = [
+      ['#[draki(on_plugin_event = "spark-host")]', /containing `:`/],
+      ['#[draki(on_plugin_event = ":refresh")]', /plugin name must be non-empty/],
+      ['#[draki(on_plugin_event = "spark-host:")]', /event kind must be non-empty/],
+      ['#[draki(on_plugin_event = "a:b", on_plugin_event = "c:d")]', /Duplicate `on_plugin_event`/],
+    ];
+    for (const [attr, pattern] of badAttrs) {
+      await assert.rejects(
+        () =>
+          parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    ${attr}
+    pub fn run(&mut self) {}
+}
+`),
+        (err: unknown) => err instanceof StaticEvalError && pattern.test((err as Error).message),
+        `expected ${attr} to match ${pattern}`,
+      );
+    }
+
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(on_plugin_event = "spark-host:refresh")]
+    pub fn read(&self) -> i32 { self.x }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /takes &self/.test((err as Error).message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(on_plugin_event = "spark-host:refresh")]
+    pub fn run(&mut self, n: i32) { let _ = n; }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /one `String` parameter/.test((err as Error).message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State { pub x: i32 }
+#[draki_actions]
+impl State {
+    #[draki(on_plugin_event = "spark-host:refresh")]
+    pub fn run(&mut self, a: String, b: String) { let _ = (a, b); }
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /one `String` parameter/.test((err as Error).message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_model]
+pub struct State {
+    #[draki(on_plugin_event = "spark-host:refresh")]
+    pub x: i32,
+}
+`),
+      (err: unknown) => err instanceof StaticEvalError && /on #\[draki_model\]/.test((err as Error).message),
+    );
+    await assert.rejects(
+      () =>
+        parseFixture(`
+#[draki_enum]
+pub enum Mode {
+    #[draki(on_plugin_event = "spark-host:refresh")]
+    A,
+}
+#[draki_model]
+pub struct State { pub mode: Mode }
+`),
+      (err: unknown) => err instanceof StaticEvalError && /not supported on #\[draki_enum\]/.test((err as Error).message),
+    );
+  });
 });
 
 describe("Image disk paths and ScrollArea padding", () => {

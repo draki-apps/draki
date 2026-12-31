@@ -390,12 +390,44 @@ function parseModelFieldDrakiAttrs(attrs: readonly string[], rsPath: string): { 
   return { autoSet: sawSet || sawToggle, autoToggle: sawToggle };
 }
 
+const ACTION_ATTR_EXPECT = 'expected `on_mount`, `then = "<ident>"`, or `on_plugin_event = "<plugin>:<kind>"`';
+
+function parsePluginEventLiteral(rawRhs: string, rsPath: string): { plugin: string; kind: string } {
+  const rhs = rawRhs.trim();
+  const spec = parseRustStringLiteral(rhs);
+  if (spec === null) {
+    throw new StaticEvalError(
+      `Invalid #[draki(on_plugin_event = ${rhs})] attribute on #[draki_actions] in ${rsPath}; expected a string literal like \`on_plugin_event = "plugin:kind"\`.`,
+    );
+  }
+  const colon = spec.indexOf(":");
+  if (colon < 0) {
+    throw new StaticEvalError(
+      `Invalid #[draki(on_plugin_event = "${spec}")] attribute on #[draki_actions] in ${rsPath}; expected \`"<plugin>:<kind>"\` containing \`:\`.`,
+    );
+  }
+  const plugin = spec.slice(0, colon);
+  const kind = spec.slice(colon + 1);
+  if (plugin.length === 0) {
+    throw new StaticEvalError(
+      `Invalid #[draki(on_plugin_event = "${spec}")] attribute on #[draki_actions] in ${rsPath}; plugin name must be non-empty.`,
+    );
+  }
+  if (kind.length === 0) {
+    throw new StaticEvalError(
+      `Invalid #[draki(on_plugin_event = "${spec}")] attribute on #[draki_actions] in ${rsPath}; event kind must be non-empty.`,
+    );
+  }
+  return { plugin, kind };
+}
+
 function parseActionMethodDrakiAttrs(
   attrs: readonly string[],
   rsPath: string,
-): { onMount: boolean; thenMethod?: string; hasAny: boolean } {
+): { onMount: boolean; thenMethod?: string; onPluginEvent?: { plugin: string; kind: string }; hasAny: boolean } {
   let sawOnMount = false;
   let thenMethod: string | undefined;
+  let onPluginEvent: { plugin: string; kind: string } | undefined;
   let hasAny = false;
   for (const a of attrs) {
     if (!isDrakiHelperAttr(a)) continue;
@@ -408,31 +440,45 @@ function parseActionMethodDrakiAttrs(
         sawOnMount = true;
         continue;
       }
-      const eqMatch = item.match(/^then\s*=\s*([\s\S]+)$/);
-      if (!eqMatch || eqMatch[1]!.trimStart().startsWith("=")) {
-        throw new StaticEvalError(
-          `Invalid #[draki(...)] attribute \`${item}\` on #[draki_actions] in ${rsPath}; expected \`on_mount\` or \`then = "<ident>"\`.`,
-        );
+      const thenMatch = item.match(/^then\s*=\s*([\s\S]+)$/);
+      if (thenMatch && !thenMatch[1]!.trimStart().startsWith("=")) {
+        if (thenMethod !== undefined) {
+          throw new StaticEvalError(`Duplicate \`then\` in #[draki(...)] attribute on #[draki_actions] in ${rsPath}.`);
+        }
+        const rhs = thenMatch[1]!.trim();
+        const target = parseRustStringLiteral(rhs);
+        if (target === null) {
+          throw new StaticEvalError(
+            `Invalid #[draki(then = ${rhs})] attribute on #[draki_actions] in ${rsPath}; expected a string literal identifier like \`then = "on_done"\`.`,
+          );
+        }
+        if (!isValidRustIdent(target)) {
+          throw new StaticEvalError(
+            `Invalid #[draki(then = "${target}")] attribute on #[draki_actions] in ${rsPath}; \`${target}\` is not a valid Rust identifier.`,
+          );
+        }
+        thenMethod = target;
+        continue;
       }
-      if (thenMethod !== undefined) {
-        throw new StaticEvalError(`Duplicate \`then\` in #[draki(...)] attribute on #[draki_actions] in ${rsPath}.`);
+      const pluginMatch = item.match(/^on_plugin_event\s*=\s*([\s\S]+)$/);
+      if (pluginMatch && !pluginMatch[1]!.trimStart().startsWith("=")) {
+        if (onPluginEvent !== undefined) {
+          throw new StaticEvalError(`Duplicate \`on_plugin_event\` in #[draki(...)] attribute on #[draki_actions] in ${rsPath}.`);
+        }
+        onPluginEvent = parsePluginEventLiteral(pluginMatch[1]!, rsPath);
+        continue;
       }
-      const rhs = eqMatch[1]!.trim();
-      const target = parseRustStringLiteral(rhs);
-      if (target === null) {
-        throw new StaticEvalError(
-          `Invalid #[draki(then = ${rhs})] attribute on #[draki_actions] in ${rsPath}; expected a string literal identifier like \`then = "on_done"\`.`,
-        );
-      }
-      if (!isValidRustIdent(target)) {
-        throw new StaticEvalError(
-          `Invalid #[draki(then = "${target}")] attribute on #[draki_actions] in ${rsPath}; \`${target}\` is not a valid Rust identifier.`,
-        );
-      }
-      thenMethod = target;
+      throw new StaticEvalError(
+        `Invalid #[draki(...)] attribute \`${item}\` on #[draki_actions] in ${rsPath}; ${ACTION_ATTR_EXPECT}.`,
+      );
     }
   }
-  return { onMount: sawOnMount, ...(thenMethod !== undefined ? { thenMethod } : {}), hasAny };
+  return {
+    onMount: sawOnMount,
+    ...(thenMethod !== undefined ? { thenMethod } : {}),
+    ...(onPluginEvent !== undefined ? { onPluginEvent } : {}),
+    hasAny,
+  };
 }
 
 const pascalToKebab = (name: string) =>
@@ -552,6 +598,11 @@ const STRING_RUST_TYPES = new Set([
   "alloc::string::String",
 ]);
 
+function isOwnedStringRustType(rustType: string): boolean {
+  const norm = rustType.trim().replace(/^::/, "");
+  return norm === "String" || norm === "std::string::String" || norm === "alloc::string::String";
+}
+
 function rustTypeToTs(
   rustType: string,
   enums: ReadonlySet<string>,
@@ -604,7 +655,7 @@ function applyTypeAliases(
 
 interface RawField { name: string; rustType: string; autoSet: boolean; autoToggle: boolean; }
 interface RawPlainStruct { name: string; rawFields: Array<{ name: string; rustType: string }>; }
-interface RawMethod { name: string; receiver: "ref" | "mut"; params: Array<{ name: string; rustType: string }>; returnRustType?: string; thenMethod?: string; onMount?: boolean; }
+interface RawMethod { name: string; receiver: "ref" | "mut"; params: Array<{ name: string; rustType: string }>; returnRustType?: string; thenMethod?: string; onMount?: boolean; onPluginEvent?: { plugin: string; kind: string }; }
 
 function parsePlainStructFields(body: string): Array<{ name: string; rustType: string }> {
   const fields: Array<{ name: string; rustType: string }> = [];
@@ -816,6 +867,7 @@ function parseImplMethods(body: string, rsPath: string): RawMethod[] {
       ...(retClean ? { returnRustType: normType(retClean) } : {}),
       ...(drakiAttrs.thenMethod ? { thenMethod: drakiAttrs.thenMethod } : {}),
       ...(drakiAttrs.onMount ? { onMount: true } : {}),
+      ...(drakiAttrs.onPluginEvent ? { onPluginEvent: drakiAttrs.onPluginEvent } : {}),
     });
   }
   return methods;
@@ -1067,12 +1119,23 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
       if (m.thenMethod) {
         throw new StaticEvalError(`Method "${m.name}" in ${rsPath} uses #[draki(then = "${m.thenMethod}")] but takes &self (expected &mut self).`);
       }
+      if (m.onPluginEvent) {
+        throw new StaticEvalError(`Method "${m.name}" in ${rsPath} uses #[draki(on_plugin_event = "${m.onPluginEvent.plugin}:${m.onPluginEvent.kind}")] but takes &self (expected &mut self).`);
+      }
       const { rustType: returnRustType, tsType: returnTsType } = resolveType(m.returnRustType ?? "()");
       const isListReturn = matchVecInner(returnRustType) !== null;
       return { name: m.name, kind: "getter", params, returnRustType, returnTsType, ...(isListReturn ? { isListReturn: true } : {}) };
     }
     if (m.onMount && params.length > 0) {
       throw new StaticEvalError(`Method "${m.name}" in ${rsPath} uses #[draki(on_mount)] and must take no parameters beyond &mut self.`);
+    }
+    if (m.onPluginEvent) {
+      const ok = params.length === 0 || (params.length === 1 && isOwnedStringRustType(params[0]!.rustType));
+      if (!ok) {
+        throw new StaticEvalError(
+          `Method "${m.name}" in ${rsPath} uses #[draki(on_plugin_event = "${m.onPluginEvent.plugin}:${m.onPluginEvent.kind}")] and must take no parameters or one \`String\` parameter beyond &mut self.`,
+        );
+      }
     }
     const retRust = m.returnRustType ? applyTypeAliases(expandType(m.returnRustType, useMap, localTypes), typeAliases, localTypes) : undefined;
     if (m.thenMethod) {
@@ -1083,6 +1146,7 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
         ...(retRust ? { returnRustType: retRust } : {}),
         thenMethod: m.thenMethod,
         ...(m.onMount ? { onMount: true } : {}),
+        ...(m.onPluginEvent ? { onPluginEvent: m.onPluginEvent } : {}),
       };
     }
     const returnsTask = Boolean(retRust && /^(?:[A-Za-z_][A-Za-z0-9_]*::)*Task<\s*\(\s*\)\s*>$/.test(retRust));
@@ -1093,6 +1157,7 @@ export async function parseRustContract(rsPath: string, genTsPath: string): Prom
       ...(retRust ? { returnRustType: retRust } : {}),
       returnsTask,
       ...(m.onMount ? { onMount: true } : {}),
+      ...(m.onPluginEvent ? { onPluginEvent: m.onPluginEvent } : {}),
     };
   });
 
