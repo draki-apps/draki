@@ -7,6 +7,11 @@ on:
         description: Skip CLI smoke check before upload
         type: boolean
         default: false
+      release_tag:
+        description: GitHub Release tag to attach assets to (empty = artifacts only, never upload to Release)
+        type: string
+        required: false
+        default: ""
   workflow_call:
     inputs:
       release_tag:
@@ -87,8 +92,8 @@ jobs:
           name: draki-cli-${{ matrix.target }}
           path: dist/cli/*
           if-no-files-found: error
-      - name: Attach CLI assets to GitHub Release (release workflow_call only)
-        if: ${{ github.event_name == 'workflow_call' && inputs.release_tag != '' }}
+      - name: Attach CLI assets to GitHub Release
+        if: ${{ inputs.release_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -226,8 +231,8 @@ jobs:
           name: markdown-editor-${{ matrix.platform }}
           path: dist/upload-${{ matrix.platform }}/*
           if-no-files-found: error
-      - name: Attach markdown-editor bundles to GitHub Release (release workflow_call only)
-        if: ${{ github.event_name == 'workflow_call' && inputs.release_tag != '' }}
+      - name: Attach markdown-editor bundles to GitHub Release
+        if: ${{ inputs.release_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
