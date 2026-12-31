@@ -17,7 +17,18 @@ use thiserror::Error;
 
 /// Supported rendering engines for Draki applications.
 #[derive(
-    Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ValueEnum,
+    Debug,
+    Display,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    ValueEnum,
 )]
 #[display("{}", self.as_str())]
 #[serde(rename_all = "lowercase")]
@@ -718,10 +729,7 @@ fn merge_web_config(
     }
 }
 
-fn merge_mdx_config(
-    base: Option<MdxConfig>,
-    override_cfg: Option<MdxConfig>,
-) -> Option<MdxConfig> {
+fn merge_mdx_config(base: Option<MdxConfig>, override_cfg: Option<MdxConfig>) -> Option<MdxConfig> {
     match (base, override_cfg) {
         (None, None) => None,
         (Some(b), None) => Some(b),
@@ -779,6 +787,7 @@ fn merge_bundle_config(
                 resources: merge_non_empty_vec(b.resources, o.resources),
                 url_schemes: merge_non_empty_vec(b.url_schemes, o.url_schemes),
                 file_associations: merge_non_empty_vec(b.file_associations, o.file_associations),
+                category: o.category.or(b.category),
                 targets: merge_non_empty_vec(b.targets, o.targets),
                 macos: MacosBundleConfig {
                     minimum_system_version: o
@@ -820,10 +829,16 @@ fn merge_bundle_config(
                     canvas_id: o.wasm.canvas_id.or(b.wasm.canvas_id),
                     mount_id: o.wasm.mount_id.or(b.wasm.mount_id),
                     public_dir: o.wasm.public_dir.or(b.wasm.public_dir),
-                    optimize: b.wasm.optimize && o.wasm.optimize,
+                    optimize: o.wasm.optimize.or(b.wasm.optimize),
                 },
                 updater: UpdaterBundleConfig {
-                    enabled: b.updater.enabled || o.updater.enabled,
+                    enabled: o.updater.enabled.or(b.updater.enabled),
+                    pub_date: o.updater.pub_date.or(b.updater.pub_date),
+                    signing: if o.updater.signing.private_key.is_some() {
+                        o.updater.signing
+                    } else {
+                        b.updater.signing
+                    },
                     endpoints: merge_non_empty_vec(b.updater.endpoints, o.updater.endpoints),
                     channel: o.updater.channel.or(b.updater.channel),
                     pubkey: o.updater.pubkey.or(b.updater.pubkey),
@@ -893,10 +908,7 @@ mod tests {
 
     #[test]
     fn engine_helpers_and_capabilities_match_explicit_contract() {
-        assert_eq!(
-            Engine::all(),
-            &[Engine::Iced, Engine::Gpui, Engine::Web]
-        );
+        assert_eq!(Engine::all(), &[Engine::Iced, Engine::Gpui, Engine::Web]);
 
         assert_eq!(Engine::Iced.as_str(), "iced");
         assert_eq!(Engine::Iced.to_string(), "iced");
@@ -1098,7 +1110,7 @@ mod tests {
         assert_eq!(bundle.product_name.as_deref(), Some("Acme Notes"));
         assert_eq!(bundle.version.as_deref(), Some("1.2.3"));
         assert_eq!(bundle.targets, vec![BundleFormat::App, BundleFormat::Dmg]);
-        assert!(bundle.updater.enabled);
+        assert!(bundle.updater.is_enabled());
         assert_eq!(bundle.updater.channel.as_deref(), Some("stable"));
 
         let meta = cfg.resolve_plugin_bundle_metadata("acme-notes");
@@ -1200,7 +1212,10 @@ mod tests {
     #[test]
     fn rejects_invalid_mdx_config_field_types() {
         for (raw, expected_substr) in [
-            (r#"{"engine": "iced", "mdx": "enabled"}"#, "struct MdxConfig"),
+            (
+                r#"{"engine": "iced", "mdx": "enabled"}"#,
+                "struct MdxConfig",
+            ),
             (r#"{"engine": "iced", "mdx": [1]}"#, "struct MdxProseConfig"),
             (
                 r#"{"engine": "iced", "mdx": {"prose": {"copyableCode": "true"}}}"#,
@@ -1254,10 +1269,7 @@ mod tests {
         let meta = cfg.resolve_plugin_bundle_metadata("pulse-desk");
         assert_eq!(meta.macos_url_schemes, vec!["customscheme"]);
         assert_eq!(meta.windows_url_schemes, vec!["customscheme"]);
-        assert_eq!(
-            meta.linux_mime_types,
-            vec!["x-scheme-handler/customscheme"]
-        );
+        assert_eq!(meta.linux_mime_types, vec!["x-scheme-handler/customscheme"]);
         assert!(
             meta.macos_info_plist
                 .iter()

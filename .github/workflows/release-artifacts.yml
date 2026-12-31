@@ -132,16 +132,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v makensis >/dev/null 2>&1; then
-            if [ -d "/c/Program Files (x86)/NSIS" ]; then
-              echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
-            elif command -v choco >/dev/null 2>&1; then
-              choco install nsis -y --no-progress || true
-              if [ -d "/c/Program Files (x86)/NSIS" ]; then
-                echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
-              fi
-            fi
+          if command -v makensis >/dev/null 2>&1; then
+            exit 0
           fi
+          if [ -d "/c/Program Files (x86)/NSIS" ]; then
+            echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+            exit 0
+          fi
+          if ! command -v choco >/dev/null 2>&1; then
+            echo "::error::NSIS (makensis) is required for the nsis bundle and neither makensis nor choco is available"
+            exit 1
+          fi
+          choco install nsis -y --no-progress
+          if [ ! -d "/c/Program Files (x86)/NSIS" ]; then
+            echo "::error::NSIS install finished but makensis was not found under Program Files (x86)/NSIS"
+            exit 1
+          fi
+          echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -160,14 +167,13 @@ jobs:
           set -euo pipefail
           OUT_DIR="dist/markdown-editor-${{ matrix.platform }}"
           if [ "${RUNNER_OS}" = "Windows" ]; then
-            BUNDLES="${{ matrix.bundles }}"
             if ! command -v makensis >/dev/null 2>&1; then
-              echo "makensis not found on PATH; falling back to zip bundle"
-              BUNDLES="zip"
+              echo "::error::makensis is required to build the NSIS installer; refusing to publish a zip-only Windows bundle"
+              exit 1
             fi
             ./target/release/draki.exe bundle \
               --config examples/markdown-editor/draki.json \
-              --bundles "$BUNDLES" \
+              --bundles "${{ matrix.bundles }}" \
               --no-sign \
               --updater \
               --out-dir "$OUT_DIR"
@@ -204,9 +210,42 @@ jobs:
           else
             cp "$OUT_DIR"/zip/*.zip "$UPLOAD_DIR/"
             cp "$OUT_DIR"/zip/*.blockmap "$UPLOAD_DIR/" 2>/dev/null || true
-            cp "$OUT_DIR"/nsis/*-setup.exe "$UPLOAD_DIR/" 2>/dev/null || true
+            shopt -s nullglob
+            nsis_setups=( "$OUT_DIR"/nsis/*-setup.exe )
+            if [ "${#nsis_setups[@]}" -eq 0 ]; then
+              echo "::error::NSIS installer was not produced under $OUT_DIR/nsis"
+              exit 1
+            fi
+            cp "${nsis_setups[@]}" "$UPLOAD_DIR/"
             cp "$OUT_DIR"/nsis/*.blockmap "$UPLOAD_DIR/" 2>/dev/null || true
           fi
+          # GitHub Release assets are flat. Strip packager directory prefixes so
+          # updater URLs match the uploaded basenames instead of dmg/, deb/, etc.
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const file = process.argv[1];
+            const prefixes = ["dmg/", "deb/", "rpm/", "appimage/", "zip/", "nsis/", "macos/"];
+            const flatten = (value) => {
+              if (typeof value !== "string" || value.includes("://")) return value;
+              let out = value.replaceAll("\\", "/");
+              for (const prefix of prefixes) {
+                if (out.startsWith(prefix)) out = out.slice(prefix.length);
+              }
+              return out;
+            };
+            const manifest = JSON.parse(readFileSync(file, "utf8"));
+            for (const entry of Object.values(manifest.platforms ?? {})) {
+              if (entry.url) entry.url = flatten(entry.url);
+              if (entry.blockmap_url) entry.blockmap_url = flatten(entry.blockmap_url);
+            }
+            for (const artifact of manifest.artifacts ?? []) {
+              if (artifact.relativePath) artifact.relativePath = flatten(artifact.relativePath);
+              if (artifact.relative_path) artifact.relative_path = flatten(artifact.relative_path);
+              if (artifact.blockmapFile) artifact.blockmapFile = flatten(artifact.blockmapFile);
+              if (artifact.blockmap_file) artifact.blockmap_file = flatten(artifact.blockmap_file);
+            }
+            writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n");
+          ' "$UPLOAD_DIR/update-manifest-${{ matrix.platform }}.json"
           ls -la "$UPLOAD_DIR"
       - name: Upload markdown-editor bundle artifact
         uses: actions/upload-artifact@v7

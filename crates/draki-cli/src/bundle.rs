@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use draki_bundler::{
     BuildCommandSpec, BuildRunner, BundleConfig, BundleOptions, BundlePlan, BundlePlanRequest,
@@ -196,24 +196,36 @@ fn resolve_bundle_execution_with_target_dir(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let cargo_meta = read_cargo_package_meta(&project_dir.join("Cargo.toml"));
+    let cargo_meta = read_cargo_package_meta(&project_dir.join("Cargo.toml"))?;
     let explicit_binary = match &args.binary {
         Some(path) => Some(resolve_abs_path(path)?),
         None => None,
     };
 
-    let binary_name = cargo_meta
-        .bin_name
-        .clone()
-        .or_else(|| cargo_meta.package_name.clone())
-        .or_else(|| {
-            explicit_binary
-                .as_ref()
-                .and_then(|p| p.file_stem())
-                .and_then(|s| s.to_str())
-                .map(ToString::to_string)
-        })
-        .unwrap_or_else(|| "draki-app".to_string());
+    let wasm_target = args.target.as_deref().is_some_and(|target| {
+        let lower = target.trim().to_ascii_lowercase();
+        lower == "wasm" || lower.starts_with("wasm32")
+    }) || (args.target.is_none() && config.engine == Engine::Web);
+    let binary_name = if wasm_target {
+        cargo_meta
+            .lib_name
+            .clone()
+            .or_else(|| cargo_meta.package_name.clone())
+            .or_else(|| cargo_meta.bin_name.clone())
+    } else {
+        cargo_meta
+            .bin_name
+            .clone()
+            .or_else(|| cargo_meta.package_name.clone())
+    }
+    .or_else(|| {
+        explicit_binary
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+    })
+    .unwrap_or_else(|| "draki-app".to_string());
 
     let mut bundle_config = config.bundle.clone().unwrap_or_default();
     if config.engine == Engine::Web {
@@ -267,8 +279,9 @@ fn resolve_bundle_execution_with_target_dir(
         runner: args.runner.into(),
         out_dir,
         explicit_binary,
+        project_dir: Some(project_dir.clone()),
         release: !args.debug,
-        emit_updater_manifest: args.updater || bundle_config.updater.enabled,
+        emit_updater_manifest: args.updater || bundle_config.updater.is_enabled(),
     })?;
 
     if config.devtools && plan.target_platform == TargetPlatform::Wasm {
@@ -517,18 +530,28 @@ fn print_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) 
 struct CargoPackageMeta {
     package_name: Option<String>,
     bin_name: Option<String>,
+    lib_name: Option<String>,
     version: Option<String>,
     description: Option<String>,
     homepage: Option<String>,
 }
 
-fn read_cargo_package_meta(cargo_toml_path: &Path) -> CargoPackageMeta {
-    let Ok(raw) = fs::read_to_string(cargo_toml_path) else {
-        return CargoPackageMeta::default();
-    };
-    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
-        return CargoPackageMeta::default();
-    };
+fn read_cargo_package_meta(cargo_toml_path: &Path) -> Result<CargoPackageMeta> {
+    if !cargo_toml_path.is_file() {
+        return Ok(CargoPackageMeta::default());
+    }
+    let raw = fs::read_to_string(cargo_toml_path).with_context(|| {
+        format!(
+            "failed to read Cargo manifest {}",
+            cargo_toml_path.display()
+        )
+    })?;
+    let doc: toml::Value = toml::from_str(&raw).with_context(|| {
+        format!(
+            "failed to parse Cargo manifest {}",
+            cargo_toml_path.display()
+        )
+    })?;
 
     let pkg = doc.get("package").and_then(toml::Value::as_table);
     let first_bin = doc
@@ -542,13 +565,35 @@ fn read_cargo_package_meta(cargo_toml_path: &Path) -> CargoPackageMeta {
 
     let mut workspace_pkg_cache = None;
 
-    CargoPackageMeta {
-        package_name: pkg
-            .and_then(|t| t.get("name"))
+    let package_name = pkg
+        .and_then(|t| t.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(ToString::to_string);
+    let lib_table = doc.get("lib").and_then(toml::Value::as_table);
+    let has_lib = lib_table.is_some()
+        || cargo_toml_path
+            .parent()
+            .is_some_and(|dir| dir.join("src/lib.rs").is_file());
+    let lib_name = if has_lib {
+        lib_table
+            .and_then(|table| table.get("name"))
             .and_then(toml::Value::as_str)
-            .map(ToString::to_string),
+            .map(ToString::to_string)
+            .or_else(|| package_name.clone())
+    } else {
+        None
+    };
+
+    Ok(CargoPackageMeta {
+        package_name,
         bin_name: first_bin,
-        version: resolve_pkg_string_field(pkg, "version", &mut workspace_pkg_cache, cargo_toml_path),
+        lib_name,
+        version: resolve_pkg_string_field(
+            pkg,
+            "version",
+            &mut workspace_pkg_cache,
+            cargo_toml_path,
+        ),
         description: resolve_pkg_string_field(
             pkg,
             "description",
@@ -561,7 +606,7 @@ fn read_cargo_package_meta(cargo_toml_path: &Path) -> CargoPackageMeta {
             &mut workspace_pkg_cache,
             cargo_toml_path,
         ),
-    }
+    })
 }
 
 fn resolve_pkg_string_field(
@@ -604,10 +649,7 @@ fn find_workspace_package_table(
             continue;
         };
         if let Some(ws) = doc.get("workspace").and_then(toml::Value::as_table) {
-            return ws
-                .get("package")
-                .and_then(toml::Value::as_table)
-                .cloned();
+            return ws.get("package").and_then(toml::Value::as_table).cloned();
         }
     }
     None
@@ -679,10 +721,7 @@ mod tests {
             format_targets_output(Some(Engine::Gpui), false).expect("render gpui targets table");
         let web_text =
             format_targets_output(Some(Engine::Web), false).expect("render web targets table");
-        assert_eq!(
-            all_text,
-            format!("{iced_text}\n{gpui_text}\n{web_text}")
-        );
+        assert_eq!(all_text, format!("{iced_text}\n{gpui_text}\n{web_text}"));
 
         assert!(iced_text.contains("Engine: iced"));
         assert!(iced_text.contains("wasm-bundle=true"));
@@ -789,7 +828,10 @@ mod tests {
         assert_eq!(plan.plan.target_platform, TargetPlatform::Wasm);
         assert_eq!(plan.plan.target_triple, "wasm32-unknown-unknown");
         assert_eq!(plan.plan.formats, vec![BundleFormat::Wasm]);
-        assert_eq!(plan.bundle_config.wasm.mount_id.as_deref(), Some("draki-app"));
+        assert_eq!(
+            plan.bundle_config.wasm.mount_id.as_deref(),
+            Some("draki-app")
+        );
         let build_cmd = plan
             .plan
             .build_command
@@ -1984,11 +2026,8 @@ fn main() {
             vec!["build", "--features=draki-iced-core/devtools"]
         );
 
-        let mut with_empty_separate = vec![
-            "build".to_string(),
-            "--features".to_string(),
-            String::new(),
-        ];
+        let mut with_empty_separate =
+            vec!["build".to_string(), "--features".to_string(), String::new()];
         append_cargo_feature(&mut with_empty_separate, "draki-iced-core/devtools");
         assert_eq!(
             with_empty_separate,

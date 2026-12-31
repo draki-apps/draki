@@ -7,6 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
+use aws_lc_rs::signature::Ed25519KeyPair;
 use draki_runtime::{BundleFormat, TargetPlatform};
 use serde::{Deserialize, Serialize};
 use updater_plus::{BlockMap, ChunkerConfig};
@@ -45,6 +46,9 @@ pub struct UpdatePlatformEntry {
     pub blockmap_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Ed25519 signature over the canonical `draki-update-manifest-v1` payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_signature: Option<String>,
 }
 
 /// Top-level `update-manifest.json` structure emitted by `draki bundle --updater`.
@@ -99,30 +103,49 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
 }
 
 /// Computes a deterministic recursive SHA-256 digest and total byte size over a directory tree.
+/// Symlinks contribute their target path bytes instead of being skipped.
 pub fn sha256_directory(root: &Path) -> Result<(String, u64)> {
-    let mut files = Vec::new();
-    collect_files_sorted(root, root, &mut files)?;
+    let mut entries = Vec::new();
+    collect_hash_entries(root, root, &mut entries)?;
 
     let mut ctx = digest::Context::new(&digest::SHA256);
     let mut buf = [0u8; HASH_BUF_SIZE];
     let mut total_size = 0u64;
 
-    for (rel_posix, abs_path) in files {
-        let meta = fs::metadata(&abs_path).map_err(|err| BundlerError::io(&abs_path, err))?;
-        ctx.update(rel_posix.as_bytes());
-        ctx.update(&[0u8]);
-        ctx.update(&meta.len().to_le_bytes());
-
-        let mut file = File::open(&abs_path).map_err(|err| BundlerError::io(&abs_path, err))?;
-        loop {
-            let read = file
-                .read(&mut buf)
-                .map_err(|err| BundlerError::io(&abs_path, err))?;
-            if read == 0 {
-                break;
+    for entry in entries {
+        match entry {
+            HashEntry::File {
+                rel_posix,
+                abs_path,
+            } => {
+                let meta = fs::symlink_metadata(&abs_path)
+                    .map_err(|err| BundlerError::io(&abs_path, err))?;
+                ctx.update(rel_posix.as_bytes());
+                ctx.update(&[0u8]);
+                ctx.update(b"file");
+                ctx.update(&[0u8]);
+                ctx.update(&meta.len().to_le_bytes());
+                let mut file =
+                    File::open(&abs_path).map_err(|err| BundlerError::io(&abs_path, err))?;
+                loop {
+                    let read = file
+                        .read(&mut buf)
+                        .map_err(|err| BundlerError::io(&abs_path, err))?;
+                    if read == 0 {
+                        break;
+                    }
+                    ctx.update(&buf[..read]);
+                    total_size += read as u64;
+                }
             }
-            ctx.update(&buf[..read]);
-            total_size += read as u64;
+            HashEntry::Symlink { rel_posix, target } => {
+                ctx.update(rel_posix.as_bytes());
+                ctx.update(&[0u8]);
+                ctx.update(b"link");
+                ctx.update(&[0u8]);
+                ctx.update(&target);
+                total_size += target.len() as u64;
+            }
         }
     }
 
@@ -185,12 +208,7 @@ fn build_update_manifest(
                 .unwrap_or(&bm_path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            (
-                "file".to_string(),
-                file_hash,
-                Some(bm_rel),
-                Some(bm_sha256),
-            )
+            ("file".to_string(), file_hash, Some(bm_rel), Some(bm_sha256))
         };
 
         let file_name = artifact
@@ -237,6 +255,8 @@ fn build_update_manifest(
         })
         .filter(|base| !base.is_empty());
 
+    let pub_date = resolve_pub_date(options);
+    let signing = load_signing_key(options)?;
     let mut platforms = BTreeMap::new();
     if let Some(primary) = select_primary_artifact(&entries) {
         let url = join_artifact_url(endpoint_base.as_deref(), &primary.relative_path);
@@ -244,6 +264,26 @@ fn build_update_manifest(
             .blockmap_file
             .as_deref()
             .map(|rel| join_artifact_url(endpoint_base.as_deref(), rel));
+        let signature = match &signing {
+            Some(key) => {
+                let path = artifact_path_for(options, artifacts, primary)?;
+                Some(sign_artifact(key, &path)?)
+            }
+            None => None,
+        };
+        let manifest_signature = signing.as_ref().map(|key| {
+            let payload = canonical_manifest_payload(
+                &version,
+                &options.target_triple,
+                &url,
+                &primary.sha256,
+                primary.size,
+                blockmap_url.as_deref().unwrap_or(""),
+                primary.blockmap_sha256.as_deref().unwrap_or(""),
+                pub_date.as_deref().unwrap_or(""),
+            );
+            encode_base64(key.sign(payload.as_bytes()).as_ref())
+        });
         platforms.insert(
             options.target_triple.clone(),
             UpdatePlatformEntry {
@@ -252,10 +292,11 @@ fn build_update_manifest(
                 size: primary.size,
                 blockmap_url,
                 blockmap_sha256: primary.blockmap_sha256.clone(),
-                signature: None,
+                signature,
+                manifest_signature,
             },
         );
-    }
+    };
 
     Ok(UpdateManifest {
         version,
@@ -264,7 +305,7 @@ fn build_update_manifest(
         target: options.target_triple.clone(),
         platform: options.target_platform,
         notes: None,
-        pub_date: None,
+        pub_date,
         channel: options.config.updater.channel.clone(),
         endpoints: options.config.updater.endpoints.clone(),
         pubkey: options.config.updater.pubkey.clone(),
@@ -293,7 +334,10 @@ fn primary_artifact_rank(entry: &UpdateArtifactEntry) -> u8 {
 
 fn join_artifact_url(base: Option<&str>, relative_path: &str) -> String {
     let encoded_rel = encode_url_path(relative_path.trim_start_matches('/'));
-    match base.map(|b| b.trim_end_matches('/')).filter(|b| !b.is_empty()) {
+    match base
+        .map(|b| b.trim_end_matches('/'))
+        .filter(|b| !b.is_empty())
+    {
         Some(base) if encoded_rel.is_empty() => base.to_string(),
         Some(base) => format!("{base}/{encoded_rel}"),
         None => encoded_rel,
@@ -377,32 +421,266 @@ fn percent_encode(input: &str, allow_slash: bool) -> String {
     out
 }
 
-fn collect_files_sorted(
-    root: &Path,
-    current: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<()> {
+enum HashEntry {
+    File {
+        rel_posix: String,
+        abs_path: PathBuf,
+    },
+    Symlink {
+        rel_posix: String,
+        target: Vec<u8>,
+    },
+}
+
+fn collect_hash_entries(root: &Path, current: &Path, out: &mut Vec<HashEntry>) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(current)
         .map_err(|err| BundlerError::io(current, err))?
         .collect::<std::io::Result<Vec<_>>>()
         .map_err(|err| BundlerError::io(current, err))?;
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|err| BundlerError::io(&path, err))?;
-        if meta.is_dir() {
-            collect_files_sorted(root, &path, out)?;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path).map_err(|err| BundlerError::io(&path, err))?;
+            out.push(HashEntry::Symlink {
+                rel_posix: rel,
+                target: symlink_target_bytes(&target),
+            });
+        } else if meta.is_dir() {
+            collect_hash_entries(root, &path, out)?;
         } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, path));
+            out.push(HashEntry::File {
+                rel_posix: rel,
+                abs_path: path,
+            });
         }
     }
     Ok(())
+}
+
+fn symlink_target_bytes(target: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        target.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        target.to_string_lossy().as_bytes().to_vec()
+    }
+}
+
+fn resolve_pub_date(options: &BundleOptions) -> Option<String> {
+    if let Some(configured) = options
+        .config
+        .updater
+        .pub_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(configured.to_string());
+    }
+    Some(utc_now_rfc3339())
+}
+
+fn artifact_path_for(
+    options: &BundleOptions,
+    artifacts: &[BundleArtifact],
+    entry: &UpdateArtifactEntry,
+) -> Result<PathBuf> {
+    artifacts
+        .iter()
+        .find(|artifact| {
+            let rel = artifact
+                .path
+                .strip_prefix(&options.out_dir)
+                .unwrap_or(&artifact.path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            rel == entry.relative_path
+        })
+        .map(|artifact| artifact.path.clone())
+        .ok_or_else(|| BundlerError::InvalidConfig {
+            message: format!("missing artifact for {}", entry.relative_path),
+        })
+}
+
+fn sign_artifact(key: &Ed25519KeyPair, path: &Path) -> Result<String> {
+    let bytes = fs::read(path).map_err(|err| BundlerError::io(path, err))?;
+    Ok(encode_base64(key.sign(&bytes).as_ref()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_manifest_payload(
+    version: &str,
+    platform_key: &str,
+    url: &str,
+    sha256: &str,
+    size: u64,
+    blockmap_url: &str,
+    blockmap_sha256: &str,
+    pub_date: &str,
+) -> String {
+    format!(
+        "draki-update-manifest-v1\nversion={version}\nplatform={platform_key}\nurl={url}\nsha256={sha256}\nsize={size}\nblockmap_url={blockmap_url}\nblockmap_sha256={blockmap_sha256}\npub_date={pub_date}\n"
+    )
+}
+
+fn load_signing_key(options: &BundleOptions) -> Result<Option<Ed25519KeyPair>> {
+    let from_env = std::env::var("DRAKI_SIGNING_PRIVATE_KEY").ok();
+    let configured = options.config.updater.signing.private_key.as_deref();
+    let raw = from_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| configured.map(str::trim).filter(|value| !value.is_empty()));
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    parse_ed25519_private_key(raw).map(Some)
+}
+
+fn parse_ed25519_private_key(raw: &str) -> Result<Ed25519KeyPair> {
+    let trimmed = raw.trim();
+    let der = if trimmed.contains("BEGIN") {
+        let body: String = trimmed
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect::<String>()
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        decode_base64(&body)?
+    } else {
+        decode_base64(trimmed)?
+    };
+    if der.len() == 32 {
+        return Ed25519KeyPair::from_seed_unchecked(&der).map_err(|err| {
+            BundlerError::InvalidConfig {
+                message: format!("invalid Ed25519 seed: {err}"),
+            }
+        });
+    }
+    Ed25519KeyPair::from_pkcs8(&der)
+        .or_else(|_| Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der))
+        .map_err(|err| BundlerError::InvalidConfig {
+            message: format!("invalid Ed25519 PKCS#8 private key: {err}"),
+        })
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut index = 0;
+    while index + 3 <= bytes.len() {
+        let chunk = ((bytes[index] as u32) << 16)
+            | ((bytes[index + 1] as u32) << 8)
+            | bytes[index + 2] as u32;
+        out.push(TABLE[((chunk >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((chunk >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((chunk >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(chunk & 0x3F) as usize] as char);
+        index += 3;
+    }
+    let rest = bytes.len() - index;
+    if rest == 1 {
+        let chunk = (bytes[index] as u32) << 16;
+        out.push(TABLE[((chunk >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((chunk >> 12) & 0x3F) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rest == 2 {
+        let chunk = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
+        out.push(TABLE[((chunk >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((chunk >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((chunk >> 6) & 0x3F) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let compact: String = input.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let url_safe = compact.contains('-') || compact.contains('_');
+    let normalized: String = if url_safe {
+        compact.replace('-', "+").replace('_', "/")
+    } else {
+        compact
+    };
+    let mut padded = normalized;
+    while !padded.len().is_multiple_of(4) {
+        padded.push('=');
+    }
+    fn val(ch: u8) -> Result<u8> {
+        match ch {
+            b'A'..=b'Z' => Ok(ch - b'A'),
+            b'a'..=b'z' => Ok(ch - b'a' + 26),
+            b'0'..=b'9' => Ok(ch - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(BundlerError::InvalidConfig {
+                message: "invalid base64 private key".to_string(),
+            }),
+        }
+    }
+    let bytes = padded.as_bytes();
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 4 {
+            break;
+        }
+        let (a, b, c, d) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+        let av = val(a)?;
+        let bv = val(b)?;
+        out.push((av << 2) | (bv >> 4));
+        if c != b'=' {
+            let cv = val(c)?;
+            out.push((bv << 4) | (cv >> 2));
+            if d != b'=' {
+                let dv = val(d)?;
+                out.push((cv << 6) | dv);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn utc_now_rfc3339() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    format_rfc3339(secs)
+}
+
+fn format_rfc3339(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = (unix_secs % 86_400) as u32;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn blockmap_path_for(artifact_path: &Path) -> PathBuf {
@@ -424,8 +702,10 @@ fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BundleConfig, UpdaterBundleConfig};
-    use draki_runtime::PluginBundleMetadata;
+    use crate::{
+        BundleArtifact, BundleConfig, BundleOptions, UpdaterBundleConfig, UpdaterSigningConfig,
+    };
+    use draki_runtime::{PluginBundleMetadata, TargetPlatform};
     use tempfile::TempDir;
 
     fn sample_entry(format: BundleFormat, file_name: &str, kind: &str) -> UpdateArtifactEntry {
@@ -436,7 +716,8 @@ mod tests {
             kind: kind.to_string(),
             size: 128,
             sha256: "a".repeat(64),
-            blockmap_file: (kind == "file").then(|| format!("{}/{file_name}.blockmap", format.as_str())),
+            blockmap_file: (kind == "file")
+                .then(|| format!("{}/{file_name}.blockmap", format.as_str())),
             blockmap_sha256: (kind == "file").then(|| "b".repeat(64)),
         }
     }
@@ -463,7 +744,11 @@ mod tests {
         let linux_real_appimage = vec![
             sample_entry(BundleFormat::Deb, "sample_1.0.0_amd64.deb", "file"),
             sample_entry(BundleFormat::Rpm, "sample-1.0.0-1.x86_64.rpm", "file"),
-            sample_entry(BundleFormat::AppImage, "Sample_1.0.0_x86_64.AppImage", "file"),
+            sample_entry(
+                BundleFormat::AppImage,
+                "Sample_1.0.0_x86_64.AppImage",
+                "file",
+            ),
         ];
         assert_eq!(
             select_primary_artifact(&linux_real_appimage).map(|e| e.format),
@@ -471,7 +756,11 @@ mod tests {
         );
 
         let linux_appdir_fallback = vec![
-            sample_entry(BundleFormat::AppImage, "Sample_1.0.0_x86_64.AppDir.tar.gz", "file"),
+            sample_entry(
+                BundleFormat::AppImage,
+                "Sample_1.0.0_x86_64.AppDir.tar.gz",
+                "file",
+            ),
             sample_entry(BundleFormat::Deb, "sample_1.0.0_amd64.deb", "file"),
         ];
         assert_eq!(
@@ -596,10 +885,7 @@ mod tests {
             join_artifact_url(None, "/dmg/Café #1?v=100%.dmg"),
             "dmg/Caf%C3%A9%20%231%3Fv%3D100%25.dmg"
         );
-        assert_eq!(
-            join_artifact_url(Some(""), "/dmg/app.dmg"),
-            "dmg/app.dmg"
-        );
+        assert_eq!(join_artifact_url(Some(""), "/dmg/app.dmg"), "dmg/app.dmg");
         assert_eq!(
             join_artifact_url(Some("https://releases.draki.dev/"), "/zip/App.zip"),
             "https://releases.draki.dev/zip/App.zip"
@@ -607,7 +893,8 @@ mod tests {
     }
 
     #[test]
-    fn generate_update_manifest_populates_snake_case_platforms_and_handles_directory_only_and_whitespace_endpoints() {
+    fn generate_update_manifest_populates_snake_case_platforms_and_handles_directory_only_and_whitespace_endpoints()
+     {
         let tmp = TempDir::new().expect("temp dir");
         let out_dir = tmp.path().join("out");
         let dmg_dir = out_dir.join("dmg");
@@ -633,10 +920,12 @@ mod tests {
                 identifier: Some("dev.draki.sample".to_string()),
                 version: Some("2.1.0".to_string()),
                 updater: UpdaterBundleConfig {
-                    enabled: true,
+                    enabled: Some(true),
                     endpoints,
                     channel: Some("stable".to_string()),
                     pubkey: Some("ed25519:testkey".to_string()),
+                    pub_date: Some("2026-12-26T00:00:00Z".to_string()),
+                    signing: Default::default(),
                 },
                 ..BundleConfig::default()
             },
@@ -698,15 +987,19 @@ mod tests {
         assert!(!platform_obj.contains_key("signature"));
 
         // Whitespace-only endpoints fall back to percent-encoded relative URLs without leading `/`.
-        let relative_manifest = generate_update_manifest(&make_options(vec!["  ".to_string()]), &artifacts)
-            .expect("relative manifest should succeed");
+        let relative_manifest =
+            generate_update_manifest(&make_options(vec!["  ".to_string()]), &artifacts)
+                .expect("relative manifest should succeed");
         let rel_entry = &relative_manifest.platforms["aarch64-apple-darwin"];
         assert_eq!(rel_entry.url, "dmg/Draki%20Sample_2.1.0_aarch64.dmg");
         assert_eq!(
             rel_entry.blockmap_url.as_deref(),
             Some("dmg/Draki%20Sample_2.1.0_aarch64.dmg.blockmap")
         );
-        assert_eq!(rel_entry.blockmap_sha256.as_deref(), Some(expected_bm_sha.as_str()));
+        assert_eq!(
+            rel_entry.blockmap_sha256.as_deref(),
+            Some(expected_bm_sha.as_str())
+        );
 
         // Directory-only artifacts must NOT populate `platforms`.
         let dir_only_manifest = generate_update_manifest(
@@ -730,5 +1023,102 @@ mod tests {
         assert_eq!(opt_json["notes"], "Release notes");
         assert_eq!(opt_json["pub_date"], "2026-12-26T00:00:00Z");
         assert!(opt_json.get("pubDate").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sha256_directory_hashes_symlink_targets() {
+        let tmp = TempDir::new().expect("temp dir");
+        fs::write(tmp.path().join("file.txt"), b"hello").unwrap();
+        std::os::unix::fs::symlink("file.txt", tmp.path().join("link.txt")).unwrap();
+        let (first, size) = sha256_directory(tmp.path()).unwrap();
+        assert!(size >= b"hello".len() as u64 + b"file.txt".len() as u64);
+        fs::remove_file(tmp.path().join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("other", tmp.path().join("link.txt")).unwrap();
+        let (second, _) = sha256_directory(tmp.path()).unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn signs_primary_artifact_and_canonical_manifest_payload() {
+        use aws_lc_rs::signature::{ED25519, KeyPair, UnparsedPublicKey};
+
+        let tmp = TempDir::new().expect("temp dir");
+        let out_dir = tmp.path().join("out");
+        let dmg_dir = out_dir.join("dmg");
+        fs::create_dir_all(&dmg_dir).unwrap();
+        let dmg_path = dmg_dir.join("App_1.0.0_aarch64.dmg");
+        let bytes = b"artifact-bytes";
+        fs::write(&dmg_path, bytes).unwrap();
+        let seed = [9u8; 32];
+        let options = BundleOptions {
+            project_dir: tmp.path().to_path_buf(),
+            binary_path: tmp.path().join("app"),
+            binary_name: "app".to_string(),
+            out_dir,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::Dmg],
+            config: BundleConfig {
+                product_name: Some("App".to_string()),
+                identifier: Some("dev.draki.app".to_string()),
+                version: Some("1.0.0".to_string()),
+                updater: UpdaterBundleConfig {
+                    enabled: Some(true),
+                    endpoints: Vec::new(),
+                    channel: None,
+                    pubkey: None,
+                    pub_date: Some("2026-12-31T00:00:00Z".to_string()),
+                    signing: UpdaterSigningConfig {
+                        private_key: Some(encode_base64(&seed)),
+                    },
+                },
+                ..BundleConfig::default()
+            },
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: true,
+            tool_search_paths: Some(Vec::new()),
+        };
+        let manifest = generate_update_manifest(
+            &options,
+            &[BundleArtifact {
+                format: BundleFormat::Dmg,
+                path: dmg_path,
+                notes: Vec::new(),
+            }],
+        )
+        .expect("signed manifest");
+        let entry = &manifest.platforms["aarch64-apple-darwin"];
+        assert_eq!(manifest.pub_date.as_deref(), Some("2026-12-31T00:00:00Z"));
+        let key = Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed");
+        let verifier = UnparsedPublicKey::new(&ED25519, key.public_key().as_ref());
+        let artifact_sig =
+            decode_base64(entry.signature.as_deref().expect("artifact signature")).unwrap();
+        verifier
+            .verify(bytes, &artifact_sig)
+            .expect("artifact signature verifies");
+        let payload = canonical_manifest_payload(
+            "1.0.0",
+            "aarch64-apple-darwin",
+            &entry.url,
+            &entry.sha256,
+            entry.size,
+            entry.blockmap_url.as_deref().unwrap_or(""),
+            entry.blockmap_sha256.as_deref().unwrap_or(""),
+            "2026-12-31T00:00:00Z",
+        );
+        assert!(payload.starts_with("draki-update-manifest-v1\n"));
+        assert!(payload.contains("\npub_date=2026-12-31T00:00:00Z\n"));
+        let manifest_sig = decode_base64(
+            entry
+                .manifest_signature
+                .as_deref()
+                .expect("manifest signature"),
+        )
+        .unwrap();
+        verifier
+            .verify(payload.as_bytes(), &manifest_sig)
+            .expect("manifest signature verifies");
     }
 }

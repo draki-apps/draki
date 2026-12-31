@@ -48,6 +48,7 @@ fn sample_bundle_config() -> BundleConfig {
             mime_type: Some("application/x-draki-doc".to_string()),
             role: Some("Editor".to_string()),
         }],
+        category: None,
         targets: Vec::new(),
         macos: MacosBundleConfig {
             minimum_system_version: Some("12.0".to_string()),
@@ -70,13 +71,15 @@ fn sample_bundle_config() -> BundleConfig {
             canvas_id: Some("sample-canvas".to_string()),
             mount_id: None,
             public_dir: None,
-            optimize: false,
+            optimize: Some(false),
         },
         updater: UpdaterBundleConfig {
-            enabled: false,
+            enabled: Some(false),
             endpoints: vec!["https://updates.draki.dev/{{target}}/latest.json".to_string()],
             channel: Some("stable".to_string()),
             pubkey: None,
+            pub_date: None,
+            signing: Default::default(),
         },
     }
 }
@@ -260,6 +263,7 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         runner: BuildRunner::Auto,
         out_dir: None,
         explicit_binary: None,
+        project_dir: None,
         release: true,
         emit_updater_manifest: false,
     })
@@ -292,7 +296,10 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         release: true,
         build_lib: false,
     });
-    assert_eq!(resolve_built_binary_path(&spec_in_tmp, "my-app"), hyphen_wasm);
+    assert_eq!(
+        resolve_built_binary_path(&spec_in_tmp, "my-app"),
+        hyphen_wasm
+    );
     let underscore_wasm = wasm_rel_dir.join("my_app.wasm");
     fs::write(&underscore_wasm, b"\0asm\x01\x00\x00\x00").unwrap();
     assert_eq!(
@@ -314,6 +321,9 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
         b"#!/bin/sh\necho hello draki\n",
     );
 
+    let mut config = sample_bundle_config();
+    // Pin pub_date so a second generate_update_manifest call matches the written manifest.
+    config.updater.pub_date = Some("2026-12-31T00:00:00Z".to_string());
     let options = BundleOptions {
         project_dir: project_dir.clone(),
         binary_path: bin_path,
@@ -322,7 +332,7 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
         target_triple: "aarch64-apple-darwin".to_string(),
         target_platform: TargetPlatform::Macos,
         formats: vec![BundleFormat::App, BundleFormat::Dmg],
-        config: sample_bundle_config(),
+        config,
         plugin_metadata: sample_plugin_metadata(),
         no_sign: true,
         emit_updater_manifest: true,
@@ -343,7 +353,11 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&exec_path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o755, "executable must have 0o755 permissions");
+        assert_eq!(
+            mode & 0o777,
+            0o755,
+            "executable must have 0o755 permissions"
+        );
     }
 
     let icns_path = app_path.join("Contents/Resources/AppIcon.icns");
@@ -356,11 +370,12 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
         "should encode multiple icon sizes"
     );
 
-    let plist_val = plist::Value::from_file(app_path.join("Contents/Info.plist"))
-        .expect("parse Info.plist");
+    let plist_val =
+        plist::Value::from_file(app_path.join("Contents/Info.plist")).expect("parse Info.plist");
     let dict = plist_val.as_dictionary().expect("Info.plist root dict");
     assert_eq!(
-        dict.get("CFBundleIdentifier").and_then(plist::Value::as_string),
+        dict.get("CFBundleIdentifier")
+            .and_then(plist::Value::as_string),
         Some("dev.draki.sample")
     );
     assert_eq!(
@@ -547,10 +562,13 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
     assert_eq!(dmg_blockmap.version, "2");
     assert_eq!(dmg_blockmap.total_size(), dmg_bytes.len() as u64);
     assert_eq!(dmg_blockmap.chunker_config(), ChunkerConfig::default());
-    let expected_dmg_bm =
-        BlockMap::generate(std::io::Cursor::new(&dmg_bytes), "file", ChunkerConfig::default())
-            .unwrap()
-            .blockmap;
+    let expected_dmg_bm = BlockMap::generate(
+        std::io::Cursor::new(&dmg_bytes),
+        "file",
+        ChunkerConfig::default(),
+    )
+    .unwrap()
+    .blockmap;
     let dmg_self_plan =
         DownloadPlan::build(&dmg_blockmap, &expected_dmg_bm, PlanOptions::default()).unwrap();
     assert_eq!(
@@ -573,11 +591,7 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
 
     // Cross-check directly against raw `aws_lc_rs::digest::SHA256`.
     let direct = digest::digest(&digest::SHA256, &dmg_bytes);
-    let direct_hex: String = direct
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let direct_hex: String = direct.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(dmg_entry.sha256, direct_hex);
 
     // 4. Verify unified `platforms[target]` snake_case schema matches `draki-plugin-updater`.
@@ -809,7 +823,9 @@ fn ds_store_encodes_buddy_header_dsdb_toc_and_five_sorted_records() {
         cursor += 4;
         let mut utf16 = Vec::with_capacity(name_units);
         for _ in 0..name_units {
-            utf16.push(u16::from_be_bytes(leaf[cursor..cursor + 2].try_into().unwrap()));
+            utf16.push(u16::from_be_bytes(
+                leaf[cursor..cursor + 2].try_into().unwrap(),
+            ));
             cursor += 2;
         }
         let filename = String::from_utf16(&utf16).expect("valid UTF-16 filename");
@@ -832,7 +848,10 @@ fn ds_store_encodes_buddy_header_dsdb_toc_and_five_sorted_records() {
             }
             other => panic!("unexpected DS_Store data type: {other:?}"),
         };
-        keys.push((filename.to_lowercase().encode_utf16().collect(), structure_id));
+        keys.push((
+            filename.to_lowercase().encode_utf16().collect(),
+            structure_id,
+        ));
         decoded.insert((filename, structure_id), value);
     }
 
@@ -906,7 +925,8 @@ fn ds_store_encodes_buddy_header_dsdb_toc_and_five_sorted_records() {
         Some("none")
     );
     assert_eq!(
-        icvp.get("backgroundType").and_then(plist::Value::as_signed_integer),
+        icvp.get("backgroundType")
+            .and_then(plist::Value::as_signed_integer),
         Some(0)
     );
     assert_eq!(
@@ -975,7 +995,8 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
         vec!["debian-binary", "control.tar.gz", "data.tar.gz"]
     );
 
-    let mut control_tar = tar::Archive::new(GzDecoder::new(std::io::Cursor::new(control_tar_bytes)));
+    let mut control_tar =
+        tar::Archive::new(GzDecoder::new(std::io::Cursor::new(control_tar_bytes)));
     let mut control_text = String::new();
     for entry in control_tar.entries().unwrap() {
         let mut entry = entry.unwrap();
@@ -1007,7 +1028,9 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
             entry.read_to_end(&mut png).unwrap();
             assert_eq!(&png[..4], b"\x89PNG");
             found_icon = true;
-        } else if path.trim_end_matches('/').ends_with("usr/share/draki-sample")
+        } else if path
+            .trim_end_matches('/')
+            .ends_with("usr/share/draki-sample")
             && entry.header().entry_type().is_dir()
         {
             found_share_dir_idx = Some(idx);
@@ -1048,7 +1071,10 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
     assert!(app_run.is_file());
     let app_run_contents = fs::read_to_string(&app_run).expect("read AppRun");
     assert!(app_run_contents.starts_with("#!/bin/sh\n"));
-    assert!(app_run_contents.contains(r#"exec "${HERE}/usr/bin/draki-sample" "$@""#));
+    assert!(
+        app_run_contents.contains(r#"exec "${HERE}/usr/bin/"'draki-sample' "$@""#),
+        "AppRun must single-quote the binary name, got {app_run_contents}"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1098,8 +1124,7 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
     assert!(tar_entries.contains(&"Draki Sample.AppDir/draki-sample.png".to_string()));
     assert!(tar_entries.contains(&"Draki Sample.AppDir/.DirIcon".to_string()));
     assert!(
-        tar_entries
-            .contains(&"Draki Sample.AppDir/usr/share/draki-sample/hello.txt".to_string())
+        tar_entries.contains(&"Draki Sample.AppDir/usr/share/draki-sample/hello.txt".to_string())
     );
     assert_eq!(tar_apprun_mode, Some(0o755));
 }
@@ -1301,17 +1326,33 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
         !wxs.contains("<ProgId"),
         "perUser WiX manifest must register file associations under HKCU Software\\Classes"
     );
-    assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\dev.draki.sample.assoc.0">"#));
+    assert!(
+        wxs.contains(
+            r#"<RegistryKey Root="HKCU" Key="Software\Classes\dev.draki.sample.assoc.0">"#
+        )
+    );
     assert!(wxs.contains(r#"<RegistryValue Type="string" Value="Draki project document" />"#));
-    assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\dev.draki.sample.assoc.1">"#));
+    assert!(
+        wxs.contains(
+            r#"<RegistryKey Root="HKCU" Key="Software\Classes\dev.draki.sample.assoc.1">"#
+        )
+    );
     assert!(wxs.contains(r#"<RegistryValue Type="string" Value="Plain Text" />"#));
     assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\.drk">"#));
-    assert!(wxs.contains(r#"<RegistryValue Type="string" Name="Content Type" Value="application/x-draki-doc" />"#));
+    assert!(wxs.contains(
+        r#"<RegistryValue Type="string" Name="Content Type" Value="application/x-draki-doc" />"#
+    ));
     assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\.md">"#));
     assert!(wxs.contains(r#"<RegistryKey Root="HKCU" Key="Software\Classes\.txt">"#));
-    assert!(wxs.contains(r#"<RegistryValue Type="string" Name="Content Type" Value="text/plain" />"#));
-    assert!(wxs.contains(r#"<RegistryValue Type="string" Name="dev.draki.sample.assoc.0" Value="" />"#));
-    assert!(wxs.contains(r#"<RegistryValue Type="string" Name="dev.draki.sample.assoc.1" Value="" />"#));
+    assert!(
+        wxs.contains(r#"<RegistryValue Type="string" Name="Content Type" Value="text/plain" />"#)
+    );
+    assert!(
+        wxs.contains(r#"<RegistryValue Type="string" Name="dev.draki.sample.assoc.0" Value="" />"#)
+    );
+    assert!(
+        wxs.contains(r#"<RegistryValue Type="string" Name="dev.draki.sample.assoc.1" Value="" />"#)
+    );
 
     // Verify WiX v4 `perMachine` mode (`File ... KeyPath="yes"`), `upgrade_code` XML escaping, and MSI version clamping.
     let mut machine_opts = options.clone();
@@ -1323,7 +1364,9 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
     assert!(machine_wxs.contains("UpgradeCode=\"A&amp;B&lt;&quot;GUID&quot;&gt;\""));
     assert!(machine_wxs.contains("Scope=\"perMachine\""));
     assert!(machine_wxs.contains("<StandardDirectory Id=\"ProgramFiles64Folder\">"));
-    assert!(machine_wxs.contains(r#"<RegistryKey Root="HKLM" Key="Software\Classes\draki-plugin">"#));
+    assert!(
+        machine_wxs.contains(r#"<RegistryKey Root="HKLM" Key="Software\Classes\draki-plugin">"#)
+    );
     let per_machine_file_line = machine_wxs
         .lines()
         .find(|line| line.contains("<File Id=\"MainExecutable\""))
@@ -1518,8 +1561,14 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
         wasm_payload
     );
     assert!(wasm_out.join("robots.txt").is_file());
-    assert_eq!(&fs::read(wasm_out.join("icon-192.png")).unwrap()[..4], b"\x89PNG");
-    assert_eq!(&fs::read(wasm_out.join("icon-512.png")).unwrap()[..4], b"\x89PNG");
+    assert_eq!(
+        &fs::read(wasm_out.join("icon-192.png")).unwrap()[..4],
+        b"\x89PNG"
+    );
+    assert_eq!(
+        &fs::read(wasm_out.join("icon-512.png")).unwrap()[..4],
+        b"\x89PNG"
+    );
 
     let index_html = fs::read_to_string(wasm_out.join("index.html")).unwrap();
     assert!(index_html.contains("<canvas id=\"sample-canvas\"></canvas>"));
@@ -1574,7 +1623,7 @@ fn wasm_bundle_escapes_html_and_sanitizes_unsafe_canvas_id() {
             canvas_id: Some("bad} body{display:none".to_string()),
             mount_id: None,
             public_dir: None,
-            optimize: false,
+            optimize: Some(false),
         },
         ..BundleConfig::default()
     };
@@ -1600,7 +1649,9 @@ fn wasm_bundle_escapes_html_and_sanitizes_unsafe_canvas_id() {
         "<title>&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt; &amp; &quot;Demo&quot;</title>"
     ));
     assert!(index_html.contains("content=\"&quot;&gt;&lt;img src=x&gt;\""));
-    assert!(index_html.contains("background: #000&lt;/style&gt;&lt;script&gt;bad()&lt;/script&gt;;"));
+    assert!(
+        index_html.contains("background: #000&lt;/style&gt;&lt;script&gt;bad()&lt;/script&gt;;")
+    );
     assert!(!index_html.contains("<script>alert"));
     assert!(!index_html.contains("</style><script>bad()"));
     assert!(index_html.contains("<canvas id=\"draki-canvas\"></canvas>"));
@@ -1630,7 +1681,7 @@ fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
         config: BundleConfig {
             wasm: WasmBundleConfig {
                 mount_id: Some("draki-app".to_string()),
-                optimize: false,
+                optimize: Some(false),
                 ..WasmBundleConfig::default()
             },
             ..BundleConfig::default()
@@ -1657,7 +1708,7 @@ fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
         config: BundleConfig {
             wasm: WasmBundleConfig {
                 mount_id: Some("bad} body{display:none".to_string()),
-                optimize: false,
+                optimize: Some(false),
                 ..WasmBundleConfig::default()
             },
             ..BundleConfig::default()
@@ -1667,7 +1718,8 @@ fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
         emit_updater_manifest: false,
         tool_search_paths: Some(vec![mock_tools]),
     };
-    let unsafe_out = bundle_project(&unsafe_opts).expect("unsafe mount_id should fall back cleanly");
+    let unsafe_out =
+        bundle_project(&unsafe_opts).expect("unsafe mount_id should fall back cleanly");
     let unsafe_html = fs::read_to_string(unsafe_out.artifacts[0].path.join("index.html")).unwrap();
     assert!(!unsafe_html.contains("body{display:none"));
     assert!(unsafe_html.contains("<div id=\"draki-app\"></div>"));
@@ -1701,7 +1753,7 @@ fn wasm_bundle_sanitizes_unsafe_binary_stem_in_index_html_script_tag() {
         config: BundleConfig {
             wasm: WasmBundleConfig {
                 mount_id: Some("draki-app".to_string()),
-                optimize: false,
+                optimize: Some(false),
                 ..WasmBundleConfig::default()
             },
             ..BundleConfig::default()
@@ -1819,6 +1871,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         runner: BuildRunner::Auto,
         out_dir: None,
         explicit_binary: None,
+        project_dir: None,
         release: true,
         emit_updater_manifest: false,
     })
@@ -1851,6 +1904,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
             runner: BuildRunner::Auto,
             out_dir: None,
             explicit_binary,
+            project_dir: None,
             release: true,
             emit_updater_manifest: false,
         })
@@ -1876,6 +1930,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         runner: BuildRunner::Auto,
         out_dir: None,
         explicit_binary: None,
+        project_dir: None,
         release: true,
         emit_updater_manifest: false,
     })
@@ -1898,6 +1953,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         runner: BuildRunner::Auto,
         out_dir: None,
         explicit_binary: None,
+        project_dir: None,
         release: true,
         emit_updater_manifest: false,
     })
@@ -1918,6 +1974,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         runner: BuildRunner::Auto,
         out_dir: None,
         explicit_binary: None,
+        project_dir: None,
         release: true,
         emit_updater_manifest: false,
     })
@@ -2051,7 +2108,10 @@ fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timest
 
     let deb_1 = fs::read(&linux_1.artifacts[0].path).unwrap();
     let deb_2 = fs::read(&linux_2.artifacts[0].path).unwrap();
-    assert_eq!(deb_1, deb_2, ".deb builds must be byte-for-byte deterministic");
+    assert_eq!(
+        deb_1, deb_2,
+        ".deb builds must be byte-for-byte deterministic"
+    );
 
     let appdir_1 = fs::read(&linux_1.artifacts[1].path).unwrap();
     let appdir_2 = fs::read(&linux_2.artifacts[1].path).unwrap();
@@ -2072,12 +2132,20 @@ fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timest
         if name.ends_with(".tar.gz") {
             let mut gz_bytes = Vec::new();
             entry.read_to_end(&mut gz_bytes).unwrap();
-            assert_eq!(&gz_bytes[4..8], &[0, 0, 0, 0], "{name} gzip MTIME must be 0");
+            assert_eq!(
+                &gz_bytes[4..8],
+                &[0, 0, 0, 0],
+                "{name} gzip MTIME must be 0"
+            );
             assert_eq!(gz_bytes[9], 0x03, "{name} gzip OS must be Unix (3)");
             let mut tar_archive = tar::Archive::new(GzDecoder::new(std::io::Cursor::new(gz_bytes)));
             for tar_entry in tar_archive.entries().unwrap() {
                 let tar_entry = tar_entry.unwrap();
-                let path = tar_entry.path().unwrap().to_string_lossy().replace('\\', "/");
+                let path = tar_entry
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 assert_eq!(
                     tar_entry.header().mtime().unwrap(),
                     0,
@@ -2117,7 +2185,11 @@ fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timest
         ".deb resources and nested directory entries must be sorted deterministically"
     );
 
-    assert_eq!(&appdir_1[4..8], &[0, 0, 0, 0], "AppDir.tar.gz MTIME must be 0");
+    assert_eq!(
+        &appdir_1[4..8],
+        &[0, 0, 0, 0],
+        "AppDir.tar.gz MTIME must be 0"
+    );
     assert_eq!(appdir_1[9], 0x03, "AppDir.tar.gz OS must be Unix (3)");
     let mut appdir_tar = tar::Archive::new(GzDecoder::new(std::io::Cursor::new(&appdir_1)));
     let mut appdir_file_paths = Vec::new();
@@ -2196,7 +2268,10 @@ fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timest
 
     let zip_1 = fs::read(&win_1.artifacts[0].path).unwrap();
     let zip_2 = fs::read(&win_2.artifacts[0].path).unwrap();
-    assert_eq!(zip_1, zip_2, ".zip builds must be byte-for-byte deterministic");
+    assert_eq!(
+        zip_1, zip_2,
+        ".zip builds must be byte-for-byte deterministic"
+    );
 
     let mut zip_archive = zip::ZipArchive::new(std::io::Cursor::new(&zip_1)).unwrap();
     let mut zip_entries = Vec::with_capacity(zip_archive.len());
@@ -2293,7 +2368,11 @@ fn deb_and_zip_single_resource_change_preserves_high_blockmap_download_plan_reus
         "{{\"en\":\"{}\",\"version\":2}}\n",
         "Hello Draki! ".repeat(48)
     );
-    fs::write(assets_dir.join("01-locales.json"), updated_locale.as_bytes()).unwrap();
+    fs::write(
+        assets_dir.join("01-locales.json"),
+        updated_locale.as_bytes(),
+    )
+    .unwrap();
     cfg.version = Some("1.4.3".to_string());
 
     let deb_v2_out = tmp.path().join("deb-v2");

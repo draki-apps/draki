@@ -20,9 +20,7 @@ pub fn build_app_bundle(options: &BundleOptions, parent_dir: &Path) -> Result<(P
     let macos_dir = contents_dir.join("MacOS");
     let resources_dir = contents_dir.join("Resources");
 
-    if app_dir.exists() {
-        fs::remove_dir_all(&app_dir).map_err(|err| BundlerError::io(&app_dir, err))?;
-    }
+    crate::paths::remove_dir_within(parent_dir, &app_dir)?;
 
     fs::create_dir_all(&macos_dir).map_err(|err| BundlerError::io(&macos_dir, err))?;
     fs::create_dir_all(&resources_dir).map_err(|err| BundlerError::io(&resources_dir, err))?;
@@ -124,10 +122,10 @@ pub fn build_info_plist(options: &BundleOptions, product_name: &str) -> Dictiona
     );
     dict.insert("NSHighResolutionCapable".to_string(), Value::Boolean(true));
 
-    if let Some(category) = &cfg.macos.category {
+    if let Some(category) = cfg.resolved_macos_category() {
         dict.insert(
             "LSApplicationCategoryType".to_string(),
-            Value::String(category.clone()),
+            Value::String(category),
         );
     }
     if let Some(copyright) = &cfg.copyright {
@@ -275,8 +273,6 @@ fn merge_entitlements_dict(options: &BundleOptions) -> Result<Option<Dictionary>
 
 #[cfg(target_os = "macos")]
 fn sign_app_bundle(app_dir: &Path, options: &BundleOptions) -> Result<()> {
-    use std::process::Command;
-
     use crate::runner::find_tool;
 
     let Some(codesign) = find_tool("codesign", options.tool_search_paths.as_deref()) else {
@@ -314,24 +310,128 @@ fn sign_app_bundle(app_dir: &Path, options: &BundleOptions) -> Result<()> {
             (None, None)
         };
 
-    let mut cmd = Command::new(&codesign);
-    cmd.args(["--force", "--deep", "--sign", identity]);
-    if let Some(ent_path) = &entitlements_path {
+    for target in collect_codesign_targets(app_dir) {
+        let entitlements = if target == app_dir {
+            entitlements_path.as_deref()
+        } else {
+            None
+        };
+        run_codesign(&codesign, &target, identity, entitlements)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_codesign(
+    codesign: &Path,
+    target: &Path,
+    identity: &str,
+    entitlements: Option<&Path>,
+) -> Result<()> {
+    use std::process::Command;
+    let mut cmd = Command::new(codesign);
+    cmd.args(["--force", "--sign", identity]);
+    if identity != "-" {
+        cmd.args(["--options", "runtime", "--timestamp"]);
+    }
+    if let Some(ent_path) = entitlements {
         cmd.arg("--entitlements").arg(ent_path);
     }
-    cmd.arg(app_dir);
-
-    let output = cmd.output().map_err(|err| BundlerError::io(&codesign, err))?;
-
+    cmd.arg(target);
+    let output = cmd
+        .output()
+        .map_err(|err| BundlerError::io(codesign, err))?;
     if !output.status.success() {
         return Err(BundlerError::CommandFailed {
-            program: format!("codesign --force --deep --sign {identity}"),
+            program: format!("codesign --force --sign {identity} {}", target.display()),
             status: output.status.to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-
     Ok(())
+}
+
+pub(crate) fn sign_path(path: &Path, options: &BundleOptions) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::runner::find_tool;
+        let Some(codesign) = find_tool("codesign", options.tool_search_paths.as_deref()) else {
+            return Err(BundlerError::MissingExternalTool {
+                tool: "codesign".to_string(),
+                purpose: "signing macOS bundle artifact".to_string(),
+            });
+        };
+        let identity = options
+            .config
+            .macos
+            .signing_identity
+            .as_deref()
+            .unwrap_or("-");
+        run_codesign(&codesign, path, identity, None)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, options);
+        Ok(())
+    }
+}
+
+pub(crate) fn collect_codesign_targets(app_dir: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    collect_signable(app_dir, &mut targets);
+    targets.sort_by(|left, right| {
+        right
+            .components()
+            .count()
+            .cmp(&left.components().count())
+            .then_with(|| left.cmp(right))
+    });
+    targets.retain(|path| path != app_dir);
+    targets.push(app_dir.to_path_buf());
+    targets
+}
+
+fn collect_signable(path: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    let bundle = name.ends_with(".framework")
+        || name.ends_with(".app")
+        || name.ends_with(".xpc")
+        || name.ends_with(".appex");
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                collect_signable(&entry.path(), out);
+            }
+        }
+        if bundle {
+            out.push(path.to_path_buf());
+        }
+        return;
+    }
+    let executable = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    if executable || name.ends_with(".dylib") || name.ends_with(".so") {
+        out.push(path.to_path_buf());
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -364,57 +464,75 @@ fn resolve_project_path(project_dir: &Path, path: &Path) -> PathBuf {
 }
 
 pub(crate) fn copy_path_recursive(src: &Path, dst: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(src).map_err(|err| BundlerError::io(src, err))?;
-    if meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
-            }
-            if let Ok(dst_meta) = fs::symlink_metadata(dst) {
-                if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
-                    fs::remove_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
-                } else {
-                    fs::remove_file(dst).map_err(|err| BundlerError::io(dst, err))?;
+    let root = match fs::symlink_metadata(src) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => src.to_path_buf(),
+        _ => src.parent().unwrap_or(src).to_path_buf(),
+    };
+    copy_path_recursive_inner(src, dst, &root, &mut Vec::new())
+}
+
+fn copy_path_recursive_inner(
+    src: &Path,
+    dst: &Path,
+    root: &Path,
+    stack: &mut Vec<PathBuf>,
+) -> Result<()> {
+    use crate::paths::{ClassifiedPath, classify_within};
+    match classify_within(root, src, stack)? {
+        ClassifiedPath::Symlink { link_target, .. } => {
+            #[cfg(unix)]
+            {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
                 }
+                if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+                    if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
+                        fs::remove_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
+                    } else {
+                        fs::remove_file(dst).map_err(|err| BundlerError::io(dst, err))?;
+                    }
+                }
+                std::os::unix::fs::symlink(&link_target, dst)
+                    .map_err(|err| BundlerError::io(dst, err))?;
+                Ok(())
             }
-            let target = fs::read_link(src).map_err(|err| BundlerError::io(src, err))?;
-            std::os::unix::fs::symlink(&target, dst)
-                .map_err(|err| BundlerError::io(dst, err))?;
-            return Ok(());
+            #[cfg(not(unix))]
+            {
+                let _ = link_target;
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
+                }
+                fs::copy(src, dst).map_err(|err| BundlerError::io(src, err))?;
+                Ok(())
+            }
         }
-        #[cfg(not(unix))]
-        {
-            let target_meta = fs::metadata(src).map_err(|err| BundlerError::io(src, err))?;
-            if target_meta.is_dir() {
-                return copy_dir_recursive(src, dst);
+        ClassifiedPath::Dir => {
+            fs::create_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
+            let mut entries: Vec<_> = fs::read_dir(src)
+                .map_err(|err| BundlerError::io(src, err))?
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|err| BundlerError::io(src, err))?;
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                copy_path_recursive_inner(
+                    &entry.path(),
+                    &dst.join(entry.file_name()),
+                    root,
+                    stack,
+                )?;
             }
+            stack.pop();
+            Ok(())
+        }
+        ClassifiedPath::File => {
+            stack.pop();
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
             }
             fs::copy(src, dst).map_err(|err| BundlerError::io(src, err))?;
-            return Ok(());
+            Ok(())
         }
     }
-
-    if meta.is_dir() {
-        copy_dir_recursive(src, dst)
-    } else {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
-        }
-        fs::copy(src, dst).map_err(|err| BundlerError::io(src, err))?;
-        Ok(())
-    }
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
-    for entry in fs::read_dir(src).map_err(|err| BundlerError::io(src, err))? {
-        let entry = entry.map_err(|err| BundlerError::io(src, err))?;
-        copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -533,7 +651,9 @@ mod tests {
             "boolean entitlements must remain booleans"
         );
         assert!(
-            !merged.keys().any(|k| k.starts_with("keychain-access-groups:")),
+            !merged
+                .keys()
+                .any(|k| k.starts_with("keychain-access-groups:")),
             "prefixed keychain-access-groups entries must not be inserted as boolean keys"
         );
         assert_eq!(

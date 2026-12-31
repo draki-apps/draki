@@ -14,6 +14,9 @@ use crate::runner::{canonicalize_clean, resolve_abs_dir};
 /// - Unscoped third-party packages: `draki-<name>`
 /// - Scoped third-party packages: `@<scope>/draki-<name>`
 pub fn is_draki_package_name(name: &str) -> bool {
+    if name == "draki" {
+        return true;
+    }
     if let Some(rest) = name.strip_prefix("@draki/") {
         return !rest.is_empty() && !rest.contains('/');
     }
@@ -56,6 +59,8 @@ pub struct PackageJson {
     pub dependencies: BTreeMap<String, String>,
     #[serde(default)]
     pub dev_dependencies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub peer_dependencies: BTreeMap<String, String>,
     pub draki: Option<DrakiPackageManifest>,
 }
 
@@ -183,6 +188,8 @@ pub struct ExistingCrateDep {
     pub features: BTreeSet<String>,
     pub default_features: Option<bool>,
     pub optional: bool,
+    /// Cargo.toml alias key when `package = "<real name>"` renames the dependency.
+    pub rename: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +216,7 @@ pub struct CargoAddAction {
     pub no_default_features: bool,
     pub optional: bool,
     pub is_update_existing: bool,
+    pub rename: Option<String>,
 }
 
 impl CargoAddAction {
@@ -216,21 +224,10 @@ impl CargoAddAction {
     pub fn to_cargo_args(&self) -> Vec<String> {
         let mut args = vec!["add".to_string()];
         match &self.source {
-            CrateSource::Registry { version } => {
-                if !self.is_update_existing {
-                    if let Some(ver) = version {
-                        args.push(format!("{}@{ver}", self.crate_name));
-                    } else {
-                        args.push(self.crate_name.clone());
-                    }
-                } else {
-                    args.push(self.crate_name.clone());
-                }
-            }
+            CrateSource::Registry { .. } | CrateSource::Workspace => {}
             CrateSource::Path(path) => {
                 args.push("--path".to_string());
                 args.push(path.clone());
-                args.push(self.crate_name.clone());
             }
             CrateSource::Git {
                 url,
@@ -252,24 +249,38 @@ impl CargoAddAction {
                     args.push("--rev".to_string());
                     args.push(rev.clone());
                 }
-                args.push(self.crate_name.clone());
-            }
-            CrateSource::Workspace => {
-                args.push(self.crate_name.clone());
             }
         }
-
+        if let Some(alias) = &self.rename {
+            args.push("--rename".to_string());
+            args.push(alias.clone());
+        }
         if !self.features_to_add.is_empty() {
             args.push("--features".to_string());
             args.push(self.features_to_add.join(","));
         }
-        if self.no_default_features && !self.is_update_existing {
+        if self.no_default_features {
             args.push("--no-default-features".to_string());
         }
-        if self.optional && !self.is_update_existing {
+        if self.optional {
             args.push("--optional".to_string());
         }
+        args.push("--".to_string());
+        args.push(self.package_spec());
         args
+    }
+
+    fn package_spec(&self) -> String {
+        match &self.source {
+            CrateSource::Registry { version } if version.is_some() && !self.is_update_existing => {
+                format!(
+                    "{}@{}",
+                    self.crate_name,
+                    version.as_deref().unwrap_or_default()
+                )
+            }
+            _ => self.crate_name.clone(),
+        }
     }
 }
 
@@ -325,14 +336,18 @@ pub enum ManifestError {
         allowed: String,
     },
 
-    #[error(
-        "package `{package}` supports targets {allowed}, which does not include `{target}`"
-    )]
+    #[error("package `{package}` supports targets {allowed}, which does not include `{target}`")]
     IncompatibleTarget {
         package: String,
         target: TargetPlatform,
         allowed: String,
     },
+
+    #[error("invalid crate requirement for `{crate_name}`: {reason}")]
+    InvalidCrateRequirement { crate_name: String, reason: String },
+
+    #[error("conflicting requirement for crate `{crate_name}`: {reason}")]
+    ConflictingCrateRequirement { crate_name: String, reason: String },
 }
 
 #[derive(Debug, Default)]
@@ -351,25 +366,38 @@ struct AggregatedCrate {
 }
 
 impl AggregatedCrate {
-    fn merge(&mut self, spec: CrateSpec) {
+    fn merge(&mut self, crate_name: &str, spec: CrateSpec) -> Result<(), ManifestError> {
+        validate_crate_requirement(crate_name, &spec)?;
         if !self.initialized {
             self.all_optional = spec.optional.unwrap_or(false);
             self.initialized = true;
-        } else {
+        } else if spec.optional.is_some() {
             self.all_optional &= spec.optional.unwrap_or(false);
         }
 
-        if self.version.is_none() {
-            self.version = spec.version;
+        assign_same(crate_name, "version", &mut self.version, spec.version)?;
+        let incoming_source = source_label(spec.path.as_deref(), spec.git.as_deref());
+        let existing_source = source_label(self.path.as_deref(), self.git.as_deref());
+        if let (Some(existing), Some(incoming)) =
+            (existing_source.as_deref(), incoming_source.as_deref())
+            && existing != incoming
+        {
+            return Err(ManifestError::ConflictingCrateRequirement {
+                crate_name: crate_name.to_string(),
+                reason: format!("source {existing} conflicts with {incoming}"),
+            });
         }
-        if self.path.is_none() {
-            self.path = spec.path;
-        }
+        assign_same(crate_name, "path", &mut self.path, spec.path)?;
         if self.git.is_none() {
             self.git = spec.git;
             self.branch = spec.branch;
             self.tag = spec.tag;
             self.rev = spec.rev;
+        } else if let Some(git) = spec.git {
+            assign_same(crate_name, "git", &mut self.git, Some(git))?;
+            assign_same(crate_name, "branch", &mut self.branch, spec.branch)?;
+            assign_same(crate_name, "tag", &mut self.tag, spec.tag)?;
+            assign_same(crate_name, "rev", &mut self.rev, spec.rev)?;
         }
         for feature in spec.features {
             if !feature.is_empty() {
@@ -381,6 +409,7 @@ impl AggregatedCrate {
             Some(true) => self.default_features_enabled = true,
             None => {}
         }
+        Ok(())
     }
 
     fn no_default_features(&self) -> bool {
@@ -409,16 +438,54 @@ pub fn parse_cargo_dependencies(
         source,
     })?;
 
-    let mut deps = BTreeMap::new();
-    let Some(table) = doc.get("dependencies").and_then(toml::Value::as_table) else {
-        return Ok(deps);
-    };
-
-    for (key, value) in table {
-        let dep = parse_single_dep(key, value);
-        deps.insert(dep.name.clone(), dep);
+    let mut deps: BTreeMap<String, ExistingCrateDep> = BTreeMap::new();
+    for table in dependency_tables(&doc) {
+        for (key, value) in table {
+            let dep = parse_single_dep(key, value);
+            deps.entry(dep.name.clone())
+                .and_modify(|existing| {
+                    existing.features.extend(dep.features.iter().cloned());
+                    if existing.version.is_none() {
+                        existing.version = dep.version.clone();
+                    }
+                    if existing.path.is_none() {
+                        existing.path = dep.path.clone();
+                    }
+                    if existing.git.is_none() {
+                        existing.git = dep.git.clone();
+                        existing.branch = dep.branch.clone();
+                        existing.tag = dep.tag.clone();
+                        existing.rev = dep.rev.clone();
+                    }
+                    if existing.rename.is_none() {
+                        existing.rename = dep.rename.clone();
+                    }
+                    if dep.optional {
+                        existing.optional = true;
+                    }
+                    if dep.default_features.is_some() && existing.default_features.is_none() {
+                        existing.default_features = dep.default_features;
+                    }
+                })
+                .or_insert(dep);
+        }
     }
     Ok(deps)
+}
+
+fn dependency_tables(doc: &toml::Value) -> Vec<&toml::map::Map<String, toml::Value>> {
+    let mut tables = Vec::new();
+    if let Some(table) = doc.get("dependencies").and_then(toml::Value::as_table) {
+        tables.push(table);
+    }
+    if let Some(target) = doc.get("target").and_then(toml::Value::as_table) {
+        for value in target.values() {
+            if let Some(deps) = value.get("dependencies").and_then(toml::Value::as_table) {
+                tables.push(deps);
+            }
+        }
+    }
+    tables
 }
 
 fn parse_single_dep(key: &str, value: &toml::Value) -> ExistingCrateDep {
@@ -441,12 +508,18 @@ fn parse_single_dep(key: &str, value: &toml::Value) -> ExistingCrateDep {
                     arr.iter()
                         .filter_map(toml::Value::as_str)
                         .map(ToString::to_string)
-                        .collect()
+                        .collect::<BTreeSet<_>>()
                 })
                 .unwrap_or_default();
 
+            let rename = if actual_name != key {
+                Some(key.to_string())
+            } else {
+                None
+            };
             ExistingCrateDep {
                 name: actual_name,
+                rename,
                 version: tbl
                     .get("version")
                     .and_then(toml::Value::as_str)
@@ -476,9 +549,7 @@ fn parse_single_dep(key: &str, value: &toml::Value) -> ExistingCrateDep {
                     .and_then(toml::Value::as_bool)
                     .unwrap_or(false),
                 features,
-                default_features: tbl
-                    .get("default-features")
-                    .and_then(toml::Value::as_bool),
+                default_features: tbl.get("default-features").and_then(toml::Value::as_bool),
                 optional: tbl
                     .get("optional")
                     .and_then(toml::Value::as_bool)
@@ -500,24 +571,41 @@ pub fn plan_crate_sync(
     existing_deps: &BTreeMap<String, ExistingCrateDep>,
     project_dir: &Path,
 ) -> Result<Vec<CargoAddAction>, ManifestError> {
+    plan_crate_sync_with(project_engine, packages, existing_deps, project_dir, false)
+}
+
+/// Like [`plan_crate_sync`], but multi-engine projects can skip packages for other engines.
+pub fn plan_crate_sync_with(
+    project_engine: Engine,
+    packages: &[PackageManifestEntry],
+    existing_deps: &BTreeMap<String, ExistingCrateDep>,
+    project_dir: &Path,
+    skip_foreign_engines: bool,
+) -> Result<Vec<CargoAddAction>, ManifestError> {
     let mut aggregated: BTreeMap<String, AggregatedCrate> = BTreeMap::new();
 
     for entry in packages {
-        entry
+        if let Err(err) = entry
             .manifest
-            .check_engine_compatibility(&entry.package_name, project_engine)?;
+            .check_engine_compatibility(&entry.package_name, project_engine)
+        {
+            if skip_foreign_engines {
+                continue;
+            }
+            return Err(err);
+        }
         for (crate_name, requirement) in &entry.manifest.crates {
             aggregated
                 .entry(crate_name.clone())
                 .or_default()
-                .merge(requirement.clone().into_spec());
+                .merge(crate_name, requirement.clone().into_spec())?;
         }
         if let Some(per_engine) = entry.manifest.engine_crates.get(&project_engine) {
             for (crate_name, requirement) in per_engine {
                 aggregated
                     .entry(crate_name.clone())
                     .or_default()
-                    .merge(requirement.clone().into_spec());
+                    .merge(crate_name, requirement.clone().into_spec())?;
             }
         }
     }
@@ -546,11 +634,27 @@ fn plan_update_existing(
     let missing_features: Vec<String> = req
         .features
         .iter()
-        .filter(|f| !existing.features.contains(*f))
+        .filter(|feature| !existing.features.contains(*feature))
         .cloned()
         .collect();
+    let registry_dep = existing.path.is_none() && existing.git.is_none() && !existing.workspace;
+    let version_mismatch = registry_dep
+        && match (&req.version, &existing.version) {
+            (Some(want), Some(have)) => want != have,
+            (Some(_), None) => true,
+            _ => false,
+        };
+    let optional_mismatch = req.initialized
+        && existing.optional != req.all_optional
+        && (existing.optional || req.all_optional);
+    let default_features_mismatch = (req.saw_no_default_features || req.default_features_enabled)
+        && req.no_default_features() != (existing.default_features == Some(false));
 
-    if missing_features.is_empty() {
+    if missing_features.is_empty()
+        && !version_mismatch
+        && !optional_mismatch
+        && !default_features_mismatch
+    {
         return None;
     }
 
@@ -565,6 +669,10 @@ fn plan_update_existing(
             tag: existing.tag.clone(),
             rev: existing.rev.clone(),
         }
+    } else if version_mismatch {
+        CrateSource::Registry {
+            version: req.version.clone().or_else(|| existing.version.clone()),
+        }
     } else {
         CrateSource::Registry {
             version: existing.version.clone(),
@@ -575,9 +683,10 @@ fn plan_update_existing(
         crate_name: crate_name.to_string(),
         source,
         features_to_add: missing_features,
-        no_default_features: false,
-        optional: false,
-        is_update_existing: true,
+        no_default_features: default_features_mismatch && req.no_default_features(),
+        optional: optional_mismatch && req.all_optional,
+        is_update_existing: !version_mismatch,
+        rename: existing.rename.clone(),
     })
 }
 
@@ -595,7 +704,8 @@ fn plan_add_missing(
             tag: req.tag.clone(),
             rev: req.rev.clone(),
         }
-    } else if let Some(rel_workspace_path) = find_sibling_workspace_crate(abs_project_dir, crate_name)
+    } else if let Some(rel_workspace_path) =
+        find_sibling_workspace_crate(abs_project_dir, crate_name)
     {
         CrateSource::Path(rel_workspace_path)
     } else {
@@ -611,20 +721,224 @@ fn plan_add_missing(
         no_default_features: req.no_default_features(),
         optional: req.all_optional,
         is_update_existing: false,
+        rename: None,
     }
 }
 
 fn find_sibling_workspace_crate(abs_project_dir: &Path, crate_name: &str) -> Option<String> {
     for (depth, ancestor) in abs_project_dir.ancestors().enumerate() {
+        if !workspace_contains_project(ancestor, abs_project_dir) {
+            continue;
+        }
         for dir_name in ["crates", "plugins"] {
             let candidate = ancestor.join(dir_name).join(crate_name).join("Cargo.toml");
-            if candidate.is_file() {
+            if candidate.is_file() && cargo_package_name_is(&candidate, crate_name) {
                 let prefix = "../".repeat(depth);
                 return Some(format!("{prefix}{dir_name}/{crate_name}"));
             }
         }
+        break;
     }
     None
+}
+
+fn workspace_contains_project(ancestor: &Path, abs_project_dir: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(ancestor.join("Cargo.toml")) else {
+        return false;
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return false;
+    };
+    let Some(workspace) = doc.get("workspace").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    if ancestor == abs_project_dir {
+        return true;
+    }
+    let Ok(rel) = abs_project_dir.strip_prefix(ancestor) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let Some(members) = workspace.get("members").and_then(toml::Value::as_array) else {
+        return false;
+    };
+    members
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .any(|pattern| workspace_member_matches(pattern, &rel))
+}
+
+fn workspace_member_matches(pattern: &str, rel: &str) -> bool {
+    if pattern == rel {
+        return true;
+    }
+    let Some((prefix, suffix)) = pattern.split_once('*') else {
+        return false;
+    };
+    rel.starts_with(prefix)
+        && rel.ends_with(suffix)
+        && !rel[prefix.len()..rel.len().saturating_sub(suffix.len())].contains('/')
+}
+
+fn cargo_package_name_is(cargo_toml: &Path, crate_name: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(cargo_toml) else {
+        return false;
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return false;
+    };
+    doc.get("package")
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(toml::Value::as_str)
+        == Some(crate_name)
+}
+
+fn assign_same(
+    crate_name: &str,
+    field: &str,
+    slot: &mut Option<String>,
+    incoming: Option<String>,
+) -> Result<(), ManifestError> {
+    match (&*slot, incoming) {
+        (Some(existing), Some(next)) if existing != &next => {
+            Err(ManifestError::ConflictingCrateRequirement {
+                crate_name: crate_name.to_string(),
+                reason: format!("{field} `{existing}` conflicts with `{next}`"),
+            })
+        }
+        (None, next) => {
+            *slot = next;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn source_label(path: Option<&str>, git: Option<&str>) -> Option<String> {
+    match (path, git) {
+        (Some(path), _) => Some(format!("path:{path}")),
+        (_, Some(git)) => Some(format!("git:{git}")),
+        _ => None,
+    }
+}
+
+fn validate_crate_requirement(crate_name: &str, spec: &CrateSpec) -> Result<(), ManifestError> {
+    validate_crate_name(crate_name)?;
+    if let Some(version) = &spec.version {
+        validate_token(crate_name, "version", version)?;
+    }
+    for feature in &spec.features {
+        if feature.starts_with('-')
+            || feature
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(ManifestError::InvalidCrateRequirement {
+                crate_name: crate_name.to_string(),
+                reason: format!(
+                    "feature `{feature}` must not start with '-' or contain whitespace"
+                ),
+            });
+        }
+    }
+    if let Some(git) = &spec.git {
+        let allowed =
+            git.starts_with("https://") || git.starts_with("ssh://") || git.starts_with("git@");
+        if !allowed || git.starts_with('-') {
+            return Err(ManifestError::InvalidCrateRequirement {
+                crate_name: crate_name.to_string(),
+                reason: format!("git URL `{git}` must use https://, ssh://, or git@"),
+            });
+        }
+    }
+    for (field, value) in [
+        ("branch", &spec.branch),
+        ("tag", &spec.tag),
+        ("rev", &spec.rev),
+    ] {
+        if let Some(value) = value {
+            validate_token(crate_name, field, value)?;
+        }
+    }
+    if let Some(path) = &spec.path {
+        validate_npm_crate_path(crate_name, path)?;
+    }
+    Ok(())
+}
+
+fn validate_crate_name(crate_name: &str) -> Result<(), ManifestError> {
+    let mut chars = crate_name.chars();
+    let Some(first) = chars.next() else {
+        return Err(ManifestError::InvalidCrateRequirement {
+            crate_name: crate_name.to_string(),
+            reason: "crate name is empty".to_string(),
+        });
+    };
+    let valid = first != '-'
+        && crate_name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if !valid {
+        return Err(ManifestError::InvalidCrateRequirement {
+            crate_name: crate_name.to_string(),
+            reason: "crate name must match [A-Za-z0-9_-]+ and must not start with '-'".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_token(crate_name: &str, field: &str, value: &str) -> Result<(), ManifestError> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ManifestError::InvalidCrateRequirement {
+            crate_name: crate_name.to_string(),
+            reason: format!("{field} `{value}` must not start with '-' or contain whitespace"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_npm_crate_path(crate_name: &str, path: &str) -> Result<(), ManifestError> {
+    if path.starts_with('-') || path.contains('\0') || path.chars().any(|ch| ch.is_control()) {
+        return Err(ManifestError::InvalidCrateRequirement {
+            crate_name: crate_name.to_string(),
+            reason: format!("path `{path}` is not a safe relative path"),
+        });
+    }
+    let parsed = Path::new(path);
+    if parsed.is_absolute() {
+        return Err(ManifestError::InvalidCrateRequirement {
+            crate_name: crate_name.to_string(),
+            reason: format!("path `{path}` must not be absolute"),
+        });
+    }
+    let mut depth = 0i32;
+    for component in parsed.components() {
+        match component {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(ManifestError::InvalidCrateRequirement {
+                        crate_name: crate_name.to_string(),
+                        reason: format!("path `{path}` escapes the project directory"),
+                    });
+                }
+            }
+            _ => {
+                return Err(ManifestError::InvalidCrateRequirement {
+                    crate_name: crate_name.to_string(),
+                    reason: format!("path `{path}` must not be absolute"),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_project_draki_package_names(project_dir: &Path) -> Result<Vec<String>, ManifestError> {
@@ -633,6 +947,7 @@ fn read_project_draki_package_names(project_dir: &Path) -> Result<Vec<String>, M
         .dependencies
         .keys()
         .chain(pkg_json.dev_dependencies.keys())
+        .chain(pkg_json.peer_dependencies.keys())
         .filter(|name| is_draki_package_name(name))
         .cloned()
         .collect::<BTreeSet<_>>()
@@ -646,8 +961,22 @@ pub fn plan_project_sync(
     project_dir: &Path,
     project_engine: Engine,
 ) -> Result<SyncPlan, ManifestError> {
+    plan_project_sync_with(project_dir, project_engine, false)
+}
+
+/// Plans a sync, optionally skipping npm packages that belong to other engines.
+pub fn plan_project_sync_with(
+    project_dir: &Path,
+    project_engine: Engine,
+    skip_foreign_engines: bool,
+) -> Result<SyncPlan, ManifestError> {
     let draki_packages = read_project_draki_package_names(project_dir)?;
-    plan_packages_sync(project_dir, project_engine, &draki_packages)
+    plan_packages_sync_with(
+        project_dir,
+        project_engine,
+        &draki_packages,
+        skip_foreign_engines,
+    )
 }
 
 /// Recursively discovers installed Draki-prefixed npm packages starting from `package_names`,
@@ -692,7 +1021,7 @@ pub fn discover_draki_packages(
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| abs_project_dir.clone());
-                for dep_name in pkg.dependencies.keys() {
+                for dep_name in pkg.dependencies.keys().chain(pkg.peer_dependencies.keys()) {
                     if is_draki_package_name(dep_name) {
                         let next_key = (dep_name.clone(), pkg_dir.clone());
                         if queued.insert(next_key.clone()) {
@@ -738,15 +1067,26 @@ pub fn plan_packages_sync(
     project_engine: Engine,
     package_names: &[String],
 ) -> Result<SyncPlan, ManifestError> {
+    plan_packages_sync_with(project_dir, project_engine, package_names, false)
+}
+
+/// Plans Cargo sync for `package_names`, optionally skipping foreign-engine packages.
+pub fn plan_packages_sync_with(
+    project_dir: &Path,
+    project_engine: Engine,
+    package_names: &[String],
+    skip_foreign_engines: bool,
+) -> Result<SyncPlan, ManifestError> {
     let abs_project_dir = resolve_abs_dir(project_dir);
     let existing_deps = read_cargo_dependencies(&abs_project_dir.join("Cargo.toml"))?;
     let discovered = discover_draki_packages(&abs_project_dir, package_names)?;
 
-    let actions = plan_crate_sync(
+    let actions = plan_crate_sync_with(
         project_engine,
         &discovered.entries,
         &existing_deps,
         &abs_project_dir,
+        skip_foreign_engines,
     )?;
     Ok(SyncPlan {
         actions,
@@ -820,7 +1160,7 @@ mod tests {
         assert!(!is_draki_package_name("tailwind-merge"));
         assert!(!is_draki_package_name("@fontsource/inter"));
         assert!(!is_draki_package_name("@foo/bar"));
-        assert!(!is_draki_package_name("draki"));
+        assert!(is_draki_package_name("draki"));
         assert!(!is_draki_package_name("draki-"));
         assert!(!is_draki_package_name("@draki/"));
         assert!(!is_draki_package_name("@/draki-bad"));
@@ -830,9 +1170,15 @@ mod tests {
 
     #[test]
     fn extracts_package_name_without_version_specifier() {
-        assert_eq!(extract_package_name("@draki/iced-core@^0.1.0"), "@draki/iced-core");
+        assert_eq!(
+            extract_package_name("@draki/iced-core@^0.1.0"),
+            "@draki/iced-core"
+        );
         assert_eq!(extract_package_name("@draki/iced-core"), "@draki/iced-core");
-        assert_eq!(extract_package_name("@acme/draki-webview@1.2.3"), "@acme/draki-webview");
+        assert_eq!(
+            extract_package_name("@acme/draki-webview@1.2.3"),
+            "@acme/draki-webview"
+        );
         assert_eq!(extract_package_name("draki-charts@latest"), "draki-charts");
         assert_eq!(extract_package_name("draki-charts"), "draki-charts");
     }
@@ -906,15 +1252,15 @@ mod tests {
         assert_eq!(actions.len(), 3);
         assert_eq!(
             actions[0].to_cargo_args(),
-            vec!["add", "draki-ext-widgets@0.1"]
+            vec!["add", "--", "draki-ext-widgets@0.1"]
         );
         assert_eq!(
             actions[1].to_cargo_args(),
-            vec!["add", "iced@0.14", "--features", "canvas,image,svg"]
+            vec!["add", "--features", "canvas,image,svg", "--", "iced@0.14",]
         );
         assert_eq!(
             actions[2].to_cargo_args(),
-            vec!["add", "tiny-skia@0.11", "--no-default-features"]
+            vec!["add", "--no-default-features", "--", "tiny-skia@0.11"]
         );
     }
 
@@ -965,16 +1311,17 @@ iced = { workspace = true, features = ["svg"] }
                 "add",
                 "--path",
                 "../../crates/draki-iced-core",
-                "draki-iced-core",
                 "--features",
-                "chart"
+                "chart",
+                "--",
+                "draki-iced-core",
             ]
         );
 
         // iced preserves `workspace = true` (no `@0.14`) and adds only the missing `image` feature.
         assert_eq!(
             actions[1].to_cargo_args(),
-            vec!["add", "iced", "--features", "image"]
+            vec!["add", "--features", "image", "--", "iced",]
         );
     }
 
@@ -1015,9 +1362,10 @@ custom-ui = { git = "https://example.com/custom-ui.git", branch = "main", featur
                 "https://example.com/custom-ui.git",
                 "--branch",
                 "main",
-                "custom-ui",
                 "--features",
-                "b"
+                "b",
+                "--",
+                "custom-ui",
             ]
         );
     }
@@ -1030,15 +1378,19 @@ custom-ui = { git = "https://example.com/custom-ui.git", branch = "main", featur
         fs::create_dir_all(&sibling_crate).unwrap();
         fs::create_dir_all(&app_dir).unwrap();
         fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"examples/my-app\", \"crates/*\"]\n",
+        )
+        .unwrap();
+        fs::write(
             sibling_crate.join("Cargo.toml"),
             "[package]\nname = \"draki-iced-core\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
 
-        let manifest: DrakiPackageManifest = serde_json::from_str(
-            r#"{ "engine": "iced", "crates": { "draki-iced-core": "0.1" } }"#,
-        )
-        .unwrap();
+        let manifest: DrakiPackageManifest =
+            serde_json::from_str(r#"{ "engine": "iced", "crates": { "draki-iced-core": "0.1" } }"#)
+                .unwrap();
 
         let entries = vec![PackageManifestEntry {
             package_name: "@draki/iced-core".to_string(),
@@ -1049,7 +1401,13 @@ custom-ui = { git = "https://example.com/custom-ui.git", branch = "main", featur
         assert_eq!(actions.len(), 1);
         assert_eq!(
             actions[0].to_cargo_args(),
-            vec!["add", "--path", "../../crates/draki-iced-core", "draki-iced-core"]
+            vec![
+                "add",
+                "--path",
+                "../../crates/draki-iced-core",
+                "--",
+                "draki-iced-core",
+            ]
         );
     }
 
@@ -1112,10 +1470,13 @@ custom-ui = { git = "https://example.com/custom-ui.git", branch = "main", featur
         assert_eq!(plan.actions[0].crate_name, "draki-ext-runtime");
         assert_eq!(
             plan.actions[0].to_cargo_args(),
-            vec!["add", "draki-ext-runtime@0.1"]
+            vec!["add", "--", "draki-ext-runtime@0.1"]
         );
         assert_eq!(plan.actions[1].crate_name, "rodio");
-        assert_eq!(plan.actions[1].to_cargo_args(), vec!["add", "rodio@0.20"]);
+        assert_eq!(
+            plan.actions[1].to_cargo_args(),
+            vec!["add", "--", "rodio@0.20"]
+        );
     }
 
     #[test]
@@ -1173,21 +1534,52 @@ rt = { package = "draki-runtime", version = "0.1" }
         assert!(!actions.iter().any(|a| a.crate_name == "draki-runtime"));
 
         let iced = actions.iter().find(|a| a.crate_name == "iced").unwrap();
-        assert_eq!(iced.to_cargo_args(), vec!["add", "iced", "--features", "svg"]);
+        assert_eq!(
+            iced.to_cargo_args(),
+            vec![
+                "add",
+                "--features",
+                "svg",
+                "--no-default-features",
+                "--optional",
+                "--",
+                "iced",
+            ]
+        );
 
         let opt_only = actions.iter().find(|a| a.crate_name == "opt-only").unwrap();
         assert_eq!(
             opt_only.to_cargo_args(),
-            vec!["add", "opt-only@0.2", "--no-default-features", "--optional"]
+            vec![
+                "add",
+                "--no-default-features",
+                "--optional",
+                "--",
+                "opt-only@0.2",
+            ]
         );
 
-        let mixed = actions.iter().find(|a| a.crate_name == "mixed-flags").unwrap();
-        assert_eq!(mixed.to_cargo_args(), vec!["add", "mixed-flags@1.0"]);
+        let mixed = actions
+            .iter()
+            .find(|a| a.crate_name == "mixed-flags")
+            .unwrap();
+        assert_eq!(mixed.to_cargo_args(), vec!["add", "--", "mixed-flags@1.0"]);
 
-        let git = actions.iter().find(|a| a.crate_name == "custom-git").unwrap();
+        let git = actions
+            .iter()
+            .find(|a| a.crate_name == "custom-git")
+            .unwrap();
         assert_eq!(
             git.to_cargo_args(),
-            vec!["add", "--git", "https://example.com/repo.git", "--tag", "v1.0", "custom-git"]
+            vec![
+                "add",
+                "--git",
+                "https://example.com/repo.git",
+                "--tag",
+                "v1.0",
+                "--",
+                "custom-git",
+            ]
         );
 
         // Error variants: Io, Json, Toml
@@ -1213,6 +1605,11 @@ rt = { package = "draki-runtime", version = "0.1" }
         let app_dir = root.path().join("examples/my-app");
         fs::create_dir_all(&plugin_crate).unwrap();
         fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"examples/my-app\", \"plugins/*\"]\n",
+        )
+        .unwrap();
         fs::write(
             plugin_crate.join("Cargo.toml"),
             "[package]\nname = \"draki-plugin-screenshot\"\nversion = \"0.1.0\"\n",
@@ -1240,7 +1637,8 @@ rt = { package = "draki-runtime", version = "0.1" }
                 "add",
                 "--path",
                 "../../plugins/draki-plugin-screenshot",
-                "draki-plugin-screenshot"
+                "--",
+                "draki-plugin-screenshot",
             ]
         );
 
@@ -1284,18 +1682,24 @@ rt = { package = "draki-runtime", version = "0.1" }
         assert_eq!(iced_actions.len(), 2);
         assert_eq!(
             iced_actions[0].to_cargo_args(),
-            vec!["add", "draki-iced-core@0.1", "--features", "motion"]
+            vec!["add", "--features", "motion", "--", "draki-iced-core@0.1",]
         );
-        assert_eq!(iced_actions[1].to_cargo_args(), vec!["add", "draki-motion@0.1"]);
+        assert_eq!(
+            iced_actions[1].to_cargo_args(),
+            vec!["add", "--", "draki-motion@0.1"]
+        );
 
         let gpui_actions =
             plan_crate_sync(Engine::Gpui, &entries, &BTreeMap::new(), dir.path()).unwrap();
         assert_eq!(gpui_actions.len(), 2);
         assert_eq!(
             gpui_actions[0].to_cargo_args(),
-            vec!["add", "draki-gpui-core@0.1", "--features", "motion"]
+            vec!["add", "--features", "motion", "--", "draki-gpui-core@0.1",]
         );
-        assert_eq!(gpui_actions[1].to_cargo_args(), vec!["add", "draki-motion@0.1"]);
+        assert_eq!(
+            gpui_actions[1].to_cargo_args(),
+            vec!["add", "--", "draki-motion@0.1"]
+        );
 
         // Updating an existing path-based engine crate preserves its local path and adds only `motion`.
         let existing = parse_cargo_dependencies(
@@ -1313,12 +1717,16 @@ rt = { package = "draki-runtime", version = "0.1" }
                 "add",
                 "--path",
                 "../../crates/draki-iced-core",
-                "draki-iced-core",
                 "--features",
-                "motion"
+                "motion",
+                "--",
+                "draki-iced-core",
             ]
         );
-        assert_eq!(update_actions[1].to_cargo_args(), vec!["add", "draki-motion@0.1"]);
+        assert_eq!(
+            update_actions[1].to_cargo_args(),
+            vec!["add", "--", "draki-motion@0.1"]
+        );
     }
     #[test]
     fn merges_compiler_plugin_base_crate_with_engine_specific_features() {
@@ -1359,10 +1767,11 @@ rt = { package = "draki-runtime", version = "0.1" }
             iced_actions[0].to_cargo_args(),
             vec![
                 "add",
-                "draki-plugin-ext@0.1",
                 "--features",
                 "core-feat,iced",
-                "--no-default-features"
+                "--no-default-features",
+                "--",
+                "draki-plugin-ext@0.1",
             ]
         );
 
@@ -1373,10 +1782,11 @@ rt = { package = "draki-runtime", version = "0.1" }
             gpui_actions[0].to_cargo_args(),
             vec![
                 "add",
-                "draki-plugin-ext@0.1",
                 "--features",
                 "core-feat,gpui",
-                "--no-default-features"
+                "--no-default-features",
+                "--",
+                "draki-plugin-ext@0.1",
             ]
         );
 
@@ -1396,15 +1806,17 @@ rt = { package = "draki-runtime", version = "0.1" }
                 "add",
                 "--path",
                 "../../plugins/draki-plugin-ext",
-                "draki-plugin-ext",
                 "--features",
-                "iced"
+                "iced",
+                "--no-default-features",
+                "--",
+                "draki-plugin-ext",
             ]
         );
 
         // Existing dep with all required features already enabled produces zero actions.
         let satisfied = parse_cargo_dependencies(
-            "[dependencies]\ndraki-plugin-ext = { path = \"../../plugins/draki-plugin-ext\", features = [\"core-feat\", \"iced\"] }\n",
+            "[dependencies]\ndraki-plugin-ext = { path = \"../../plugins/draki-plugin-ext\", features = [\"core-feat\", \"iced\"], default-features = false }\n",
             Path::new("Cargo.toml"),
         )
         .unwrap();
@@ -1467,14 +1879,17 @@ rt = { package = "draki-runtime", version = "0.1" }
         .expect("web engine crate sync should succeed");
 
         assert_eq!(actions.len(), 3);
-        assert_eq!(actions[0].to_cargo_args(), vec!["add", "draki-motion@0.1"]);
+        assert_eq!(
+            actions[0].to_cargo_args(),
+            vec!["add", "--", "draki-motion@0.1"]
+        );
         assert_eq!(
             actions[1].to_cargo_args(),
-            vec!["add", "draki-plugin-dnd@0.1", "--features", "web"]
+            vec!["add", "--features", "web", "--", "draki-plugin-dnd@0.1",]
         );
         assert_eq!(
             actions[2].to_cargo_args(),
-            vec!["add", "draki-web-core@0.1", "--features", "motion"]
+            vec!["add", "--features", "motion", "--", "draki-web-core@0.1",]
         );
 
         let gpui_kit: DrakiPackageManifest = serde_json::from_str(
@@ -1611,8 +2026,8 @@ rt = { package = "draki-runtime", version = "0.1" }
         )
         .unwrap();
 
-        let plan = plan_project_sync(root.path(), Engine::Gpui)
-            .expect("transitive sync should succeed");
+        let plan =
+            plan_project_sync(root.path(), Engine::Gpui).expect("transitive sync should succeed");
         assert_eq!(
             plan.inspected_packages,
             vec![
@@ -1624,21 +2039,26 @@ rt = { package = "draki-runtime", version = "0.1" }
         );
         assert!(plan.missing_packages.is_empty());
 
-        let args: Vec<Vec<String>> = plan.actions.iter().map(CargoAddAction::to_cargo_args).collect();
+        let args: Vec<Vec<String>> = plan
+            .actions
+            .iter()
+            .map(CargoAddAction::to_cargo_args)
+            .collect();
         assert_eq!(
             args,
             vec![
-                vec!["add", "bezier-math@0.3"],
+                vec!["add", "--", "bezier-math@0.3"],
                 vec![
                     "add",
                     "--path",
                     "../../crates/draki-gpui-core",
-                    "draki-gpui-core",
                     "--features",
                     "motion",
+                    "--",
+                    "draki-gpui-core",
                 ],
-                vec!["add", "draki-motion@0.1"],
-                vec!["add", "gpui-component@1.1"],
+                vec!["add", "--", "draki-motion@0.1"],
+                vec!["add", "--", "gpui-component@1.1"],
             ]
         );
     }
@@ -1691,10 +2111,17 @@ rt = { package = "draki-runtime", version = "0.1" }
 
         assert_eq!(plan.inspected_packages, vec!["@draki/alpha", "@draki/beta"]);
         assert_eq!(plan.missing_packages, vec!["@draki/missing-leaf"]);
-        let args: Vec<Vec<String>> = plan.actions.iter().map(CargoAddAction::to_cargo_args).collect();
+        let args: Vec<Vec<String>> = plan
+            .actions
+            .iter()
+            .map(CargoAddAction::to_cargo_args)
+            .collect();
         assert_eq!(
             args,
-            vec![vec!["add", "crate-a@0.1"], vec!["add", "crate-b@0.2"]]
+            vec![
+                vec!["add", "--", "crate-a@0.1"],
+                vec!["add", "--", "crate-b@0.2"]
+            ]
         );
     }
 
@@ -1745,7 +2172,7 @@ rt = { package = "draki-runtime", version = "0.1" }
         assert_eq!(plan.actions.len(), 1);
         assert_eq!(
             plan.actions[0].to_cargo_args(),
-            vec!["add", "shared-crate@0.4"]
+            vec!["add", "--", "shared-crate@0.4"]
         );
 
         // Transitive IncompatibleEngine error propagates cleanly.
@@ -1764,12 +2191,9 @@ rt = { package = "draki-runtime", version = "0.1" }
         )
         .unwrap();
 
-        let compat_err = plan_packages_sync(
-            root.path(),
-            Engine::Iced,
-            &["@draki/wrapper".to_string()],
-        )
-        .expect_err("transitive engine incompatibility must fail");
+        let compat_err =
+            plan_packages_sync(root.path(), Engine::Iced, &["@draki/wrapper".to_string()])
+                .expect_err("transitive engine incompatibility must fail");
         assert!(matches!(
             compat_err,
             ManifestError::IncompatibleEngine {
@@ -1815,7 +2239,12 @@ rt = { package = "draki-runtime", version = "0.1" }
             .join("store/.pnpm/@draki+kit@0.1.0/node_modules/@draki/motion");
         let app_hoisted_extra = app_dir.join("node_modules/@draki/extra");
 
-        for dir in [&app_dir, &pnpm_kit_dir, &pnpm_peer_motion, &app_hoisted_extra] {
+        for dir in [
+            &app_dir,
+            &pnpm_kit_dir,
+            &pnpm_peer_motion,
+            &app_hoisted_extra,
+        ] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(
@@ -1858,13 +2287,197 @@ rt = { package = "draki-runtime", version = "0.1" }
             vec!["@draki/extra", "@draki/kit", "@draki/motion"]
         );
         assert!(plan.missing_packages.is_empty());
-        let args: Vec<Vec<String>> = plan.actions.iter().map(CargoAddAction::to_cargo_args).collect();
+        let args: Vec<Vec<String>> = plan
+            .actions
+            .iter()
+            .map(CargoAddAction::to_cargo_args)
+            .collect();
         assert_eq!(
             args,
             vec![
-                vec!["add", "draki-motion@0.1"],
-                vec!["add", "extra-crate@0.2"],
+                vec!["add", "--", "draki-motion@0.1"],
+                vec!["add", "--", "extra-crate@0.2"],
             ]
+        );
+    }
+
+    #[test]
+    fn rejects_flag_injection_and_escaping_crate_requirements() {
+        let dir = TempDir::new().expect("temp dir");
+        let cases = [
+            r#"{"crates":{"-evil":"1.0"}}"#,
+            r#"{"crates":{"demo":{"version":"-1.0"}}}"#,
+            r#"{"crates":{"demo":{"features":["-Zunstable"]}}}"#,
+            r#"{"crates":{"demo":{"git":"http://example.com/repo.git"}}}"#,
+            r#"{"crates":{"demo":{"git":"-https://example.com/repo.git"}}}"#,
+            r#"{"crates":{"demo":{"git":"https://example.com/repo.git","branch":"-main"}}}"#,
+            r#"{"crates":{"demo":{"path":"/etc/passwd"}}}"#,
+            r#"{"crates":{"demo":{"path":"../../outside"}}}"#,
+        ];
+        for raw in cases {
+            let manifest: DrakiPackageManifest = serde_json::from_str(raw).unwrap();
+            let err = plan_crate_sync(
+                Engine::Iced,
+                &[PackageManifestEntry {
+                    package_name: "@draki/evil".to_string(),
+                    manifest,
+                }],
+                &BTreeMap::new(),
+                dir.path(),
+            )
+            .expect_err("unsafe crate requirement must be rejected");
+            assert!(matches!(err, ManifestError::InvalidCrateRequirement { .. }));
+        }
+    }
+
+    #[test]
+    fn reports_conflicting_versions_and_preserves_rename_on_update() {
+        let dir = TempDir::new().expect("temp dir");
+        let left: DrakiPackageManifest =
+            serde_json::from_str(r#"{"crates":{"shared":"1.0"}}"#).unwrap();
+        let right: DrakiPackageManifest =
+            serde_json::from_str(r#"{"crates":{"shared":"2.0"}}"#).unwrap();
+        let err = plan_crate_sync(
+            Engine::Iced,
+            &[
+                PackageManifestEntry {
+                    package_name: "@draki/a".to_string(),
+                    manifest: left,
+                },
+                PackageManifestEntry {
+                    package_name: "@draki/b".to_string(),
+                    manifest: right,
+                },
+            ],
+            &BTreeMap::new(),
+            dir.path(),
+        )
+        .expect_err("conflicting versions must fail");
+        assert!(matches!(
+            err,
+            ManifestError::ConflictingCrateRequirement { .. }
+        ));
+
+        let existing = parse_cargo_dependencies(
+            r#"
+[dependencies]
+rt = { package = "draki-runtime", version = "0.1", optional = false, default-features = true }
+[target.'cfg(unix)'.dependencies]
+unix-only = { version = "0.1", optional = true, default-features = false }
+"#,
+            Path::new("Cargo.toml"),
+        )
+        .unwrap();
+        assert!(existing["unix-only"].optional);
+        assert_eq!(existing["unix-only"].default_features, Some(false));
+        assert_eq!(existing["draki-runtime"].rename.as_deref(), Some("rt"));
+
+        let manifest: DrakiPackageManifest = serde_json::from_str(
+            r#"{"crates":{"draki-runtime":{"version":"0.2","features":["extra"]},"unix-only":{"version":"0.1","optional":true,"defaultFeatures":false}}}"#,
+        )
+        .unwrap();
+        let actions = plan_crate_sync(
+            Engine::Iced,
+            &[PackageManifestEntry {
+                package_name: "@draki/core".to_string(),
+                manifest,
+            }],
+            &existing,
+            dir.path(),
+        )
+        .unwrap();
+        let renamed = actions
+            .iter()
+            .find(|action| action.crate_name == "draki-runtime")
+            .unwrap();
+        assert_eq!(
+            renamed.to_cargo_args(),
+            vec![
+                "add",
+                "--rename",
+                "rt",
+                "--features",
+                "extra",
+                "--",
+                "draki-runtime@0.2",
+            ]
+        );
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.crate_name != "unix-only")
+        );
+    }
+
+    #[test]
+    fn multi_engine_sync_skips_foreign_packages_and_reads_peer_dependencies() {
+        let root = TempDir::new().expect("temp dir");
+        fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"demo","dependencies":{"@draki/gpui-core":"0.1.0"},"peerDependencies":{"draki":"0.1.0","react":"19.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n",
+        )
+        .unwrap();
+        let umbrella = root.path().join("node_modules/draki");
+        let gpui = root.path().join("node_modules/@draki/gpui-core");
+        fs::create_dir_all(&umbrella).unwrap();
+        fs::create_dir_all(&gpui).unwrap();
+        fs::write(
+            umbrella.join("package.json"),
+            r#"{"name":"draki","draki":{"crates":{"draki-runtime":"0.1"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            gpui.join("package.json"),
+            r#"{"name":"@draki/gpui-core","draki":{"engine":"gpui","crates":{"gpui":"=0.3.0"}}}"#,
+        )
+        .unwrap();
+
+        let strict = plan_project_sync(root.path(), Engine::Iced)
+            .expect_err("foreign engine package must fail when not skipped");
+        assert!(matches!(strict, ManifestError::IncompatibleEngine { .. }));
+
+        let plan = plan_project_sync_with(root.path(), Engine::Iced, true).unwrap();
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].crate_name, "draki-runtime");
+        assert!(plan.inspected_packages.contains(&"draki".to_string()));
+        assert!(
+            plan.inspected_packages
+                .contains(&"@draki/gpui-core".to_string())
+        );
+    }
+
+    #[test]
+    fn sibling_workspace_requires_membership_and_matching_package_name() {
+        let root = TempDir::new().expect("temp dir");
+        let app_dir = root.path().join("examples/my-app");
+        let sibling = root.path().join("crates/draki-iced-core");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"other-app\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            sibling.join("Cargo.toml"),
+            "[package]\nname = \"not-the-crate\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let manifest: DrakiPackageManifest =
+            serde_json::from_str(r#"{ "crates": { "draki-iced-core": "0.1" } }"#).unwrap();
+        let entries = vec![PackageManifestEntry {
+            package_name: "@draki/iced-core".to_string(),
+            manifest,
+        }];
+        let actions = plan_crate_sync(Engine::Iced, &entries, &BTreeMap::new(), &app_dir).unwrap();
+        assert_eq!(
+            actions[0].to_cargo_args(),
+            vec!["add", "--", "draki-iced-core@0.1"]
         );
     }
 }

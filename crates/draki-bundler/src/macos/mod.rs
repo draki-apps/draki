@@ -15,7 +15,10 @@ use crate::error::{BundlerError, Result};
 use crate::{BundleArtifact, BundleOptions};
 
 /// Produces all requested macOS bundle formats (`.app`, `.dmg`) for `options`.
-pub fn bundle_macos(options: &BundleOptions, formats: &[BundleFormat]) -> Result<Vec<BundleArtifact>> {
+pub fn bundle_macos(
+    options: &BundleOptions,
+    formats: &[BundleFormat],
+) -> Result<Vec<BundleArtifact>> {
     let want_app = formats.contains(&BundleFormat::App);
     let want_dmg = formats.contains(&BundleFormat::Dmg);
 
@@ -51,6 +54,9 @@ pub fn bundle_macos(options: &BundleOptions, formats: &[BundleFormat]) -> Result
                 "macos.dmgBackground ({}) was skipped because custom background rendering is not yet applied in .DS_Store",
                 bg.display()
             ));
+        }
+        if !options.no_sign {
+            app::sign_path(&dmg_path, options)?;
         }
         artifacts.push(BundleArtifact {
             format: BundleFormat::Dmg,

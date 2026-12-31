@@ -61,6 +61,15 @@ pub fn find_runner_script(project_dir: &Path) -> Result<PathBuf> {
             return Ok(installed);
         }
 
+        let umbrella = ancestor
+            .join("node_modules")
+            .join("draki")
+            .join("src")
+            .join("runner.ts");
+        if umbrella.is_file() {
+            return Ok(umbrella);
+        }
+
         let workspace_pkg = ancestor
             .join("packages")
             .join("core")
@@ -68,6 +77,15 @@ pub fn find_runner_script(project_dir: &Path) -> Result<PathBuf> {
             .join("runner.ts");
         if workspace_pkg.is_file() {
             return Ok(workspace_pkg);
+        }
+
+        let workspace_umbrella = ancestor
+            .join("packages")
+            .join("draki")
+            .join("src")
+            .join("runner.ts");
+        if workspace_umbrella.is_file() {
+            return Ok(workspace_umbrella);
         }
     }
 
@@ -79,22 +97,36 @@ pub fn find_runner_script(project_dir: &Path) -> Result<PathBuf> {
 
 /// Locates a local `node_modules/.bin/tsx` executable walking up from `project_dir`.
 pub fn find_local_tsx(project_dir: &Path) -> Option<PathBuf> {
+    find_local_tool(project_dir, "tsx")
+}
+
+/// Resolves `node_modules/.bin/<tool>` including Windows `.cmd`/`.exe` shims.
+pub fn find_local_tool(project_dir: &Path, tool: &str) -> Option<PathBuf> {
     let abs = resolve_abs_dir(project_dir);
     for ancestor in abs.ancestors() {
         let bin_dir = ancestor.join("node_modules").join(".bin");
         #[cfg(windows)]
         {
-            let cmd = bin_dir.join("tsx.cmd");
-            if cmd.is_file() {
-                return Some(cmd);
+            for ext in ["cmd", "exe", "bat"] {
+                let candidate = bin_dir.join(format!("{tool}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
-        let tsx = bin_dir.join("tsx");
-        if tsx.is_file() {
-            return Some(tsx);
+        let direct = bin_dir.join(tool);
+        if direct.is_file() {
+            return Some(direct);
         }
     }
     None
+}
+
+/// Prefers a local package-manager shim and falls back to the bare program name.
+pub fn resolve_local_program(project_dir: &Path, program: &str) -> String {
+    find_local_tool(project_dir, program)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.to_string())
 }
 
 /// Invokes `packages/core/src/runner.ts` via `tsx` (or the detected package manager fallback).
@@ -108,13 +140,16 @@ pub fn invoke_ts_runner(project_dir: &Path, runner_args: &[String]) -> Result<()
     } else {
         match detect_package_manager(&abs_project) {
             PackageManager::Pnpm => (
-                "pnpm".to_string(),
+                resolve_local_program(&abs_project, "pnpm"),
                 vec!["exec".to_string(), "tsx".to_string(), runner_str],
             ),
-            PackageManager::Bun => ("bun".to_string(), vec![runner_str]),
-            PackageManager::Yarn => ("yarn".to_string(), vec!["tsx".to_string(), runner_str]),
+            PackageManager::Bun => (resolve_local_program(&abs_project, "bun"), vec![runner_str]),
+            PackageManager::Yarn => (
+                resolve_local_program(&abs_project, "yarn"),
+                vec!["tsx".to_string(), runner_str],
+            ),
             PackageManager::Npm => (
-                "npx".to_string(),
+                resolve_local_program(&abs_project, "npx"),
                 vec!["--no-install".to_string(), "tsx".to_string(), runner_str],
             ),
         }
@@ -421,7 +456,10 @@ pub(crate) fn build_cargo_command(
 ) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args(args).current_dir(project_dir);
-    if envs.iter().any(|(key, _)| key == CARGO_ENCODED_RUSTFLAGS_ENV) {
+    if envs
+        .iter()
+        .any(|(key, _)| key == CARGO_ENCODED_RUSTFLAGS_ENV)
+    {
         cmd.env_remove(RUSTFLAGS_ENV);
     }
     for (key, value) in envs {
@@ -779,7 +817,7 @@ fn main() {
 
     #[test]
     fn prepare_resolved_codegen_config_reuses_single_engine_and_materializes_multi_engine_with_raii_cleanup()
-    {
+     {
         let tmp = tempfile::tempdir().expect("create temp project dir");
         let config_path = tmp.path().join("draki.json");
         fs::write(&config_path, r#"{"engine": "iced"}"#).unwrap();
@@ -810,7 +848,10 @@ fn main() {
             assert!(!ts_reused.is_materialized());
             assert_eq!(ts_reused.path(), ts_path.as_path());
         }
-        assert!(ts_path.is_file(), "Drop must preserve legacy draki.config.ts");
+        assert!(
+            ts_path.is_file(),
+            "Drop must preserve legacy draki.config.ts"
+        );
 
         // CLI `--engine web` override on single-engine config materializes a watcher-ignored JSON config.
         let cli_overridden = single_raw.resolve_for_engine(Some(Engine::Web)).unwrap();
@@ -897,7 +938,10 @@ fn main() {
             );
             iced_guard.path().to_path_buf()
         };
-        assert!(!iced_path.exists(), "Drop must clean up iced materialized config");
+        assert!(
+            !iced_path.exists(),
+            "Drop must clean up iced materialized config"
+        );
 
         let web_resolved = multi_raw.resolve_for_engine(Some(Engine::Web)).unwrap();
         let web_path = {
@@ -933,6 +977,29 @@ fn main() {
             err.to_string()
                 .contains("failed to create resolved codegen config"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn find_runner_script_accepts_umbrella_package_and_workspace_copy() {
+        let installed = tempfile::tempdir().expect("temp");
+        let umbrella = installed.path().join("node_modules/draki/src");
+        fs::create_dir_all(&umbrella).unwrap();
+        let runner = umbrella.join("runner.ts");
+        fs::write(&runner, "export {}\n").unwrap();
+        assert_eq!(
+            fs::canonicalize(find_runner_script(installed.path()).unwrap()).unwrap(),
+            fs::canonicalize(&runner).unwrap()
+        );
+
+        let workspace = tempfile::tempdir().expect("temp");
+        let workspace_runner_dir = workspace.path().join("packages/draki/src");
+        fs::create_dir_all(&workspace_runner_dir).unwrap();
+        let workspace_runner = workspace_runner_dir.join("runner.ts");
+        fs::write(&workspace_runner, "export {}\n").unwrap();
+        assert_eq!(
+            fs::canonicalize(find_runner_script(workspace.path()).unwrap()).unwrap(),
+            fs::canonicalize(&workspace_runner).unwrap()
         );
     }
 }

@@ -60,6 +60,7 @@ draki-bundler = { version = "0.1.0", path = "crates/draki-bundler" }
 draki-chart = { version = "0.1.0", path = "crates/draki-chart" }
 draki-contract = { version = "0.1.0", path = "crates/draki-contract" }
 draki-devtools = { version = "0.1.0", path = "crates/draki-devtools" }
+draki-gpui-core = { version = "0.1.0", path = "crates/draki-gpui-core" }
 draki-motion = { version = "0.1.0", path = "crates/draki-motion" }
 draki-ops = { version = "0.1.0", path = "crates/draki-ops" }
 draki-plugin-screenshot = { version = "0.1.0", path = "plugins/draki-plugin-screenshot" }

@@ -30,9 +30,7 @@ pub fn build_appimage(
 
     let appimage_dir = options.out_dir.join("appimage");
     let app_dir = appimage_dir.join(format!("{product_name}.AppDir"));
-    if app_dir.exists() {
-        fs::remove_dir_all(&app_dir).map_err(|err| BundlerError::io(&app_dir, err))?;
-    }
+    crate::paths::remove_dir_within(&appimage_dir, &app_dir)?;
 
     let usr_bin = app_dir.join("usr").join("bin");
     let usr_apps = app_dir.join("usr").join("share").join("applications");
@@ -54,14 +52,14 @@ pub fn build_appimage(
     set_exec_mode(&bin_dest)?;
 
     let app_run_path = app_dir.join("AppRun");
+    let quoted_bin = crate::paths::shell_single_quote(bin);
     let app_run_script = format!(
         "#!/bin/sh\n\
          HERE=\"$(dirname \"$(readlink -f \"${{0}}\")\")\"\n\
          export PATH=\"${{HERE}}/usr/bin:${{PATH}}\"\n\
-         exec \"${{HERE}}/usr/bin/{bin}\" \"$@\"\n"
+         exec \"${{HERE}}/usr/bin/\"{quoted_bin} \"$@\"\n"
     );
-    fs::write(&app_run_path, app_run_script)
-        .map_err(|err| BundlerError::io(&app_run_path, err))?;
+    fs::write(&app_run_path, app_run_script).map_err(|err| BundlerError::io(&app_run_path, err))?;
     set_exec_mode(&app_run_path)?;
 
     let root_desktop = app_dir.join(format!("{bin}.desktop"));
@@ -76,8 +74,7 @@ pub fn build_appimage(
         app_dir.join(".DirIcon"),
         usr_icons.join(format!("{bin}.png")),
     ] {
-        fs::write(&icon_path, assets.icon_256)
-            .map_err(|err| BundlerError::io(&icon_path, err))?;
+        fs::write(&icon_path, assets.icon_256).map_err(|err| BundlerError::io(&icon_path, err))?;
     }
 
     for res in &options.config.resources {
@@ -136,9 +133,7 @@ fn run_appimage_tool(
 ) -> Result<()> {
     let mut cmd = Command::new(tool);
     if is_uruntime {
-        cmd.arg("--appimage-mkdwarfs")
-            .arg(app_dir)
-            .arg(out_path);
+        cmd.arg("--appimage-mkdwarfs").arg(app_dir).arg(out_path);
     } else {
         cmd.env("ARCH", arch).arg(app_dir).arg(out_path);
     }
@@ -158,7 +153,14 @@ fn pack_appdir_tarball(app_dir: &Path, root_name: &str, tarball_path: &Path) -> 
     let file = File::create(tarball_path).map_err(|err| BundlerError::io(tarball_path, err))?;
     let encoder = RsyncableGzipWriter::new(file, Compression::default());
     let mut tar = tar::Builder::new(encoder);
-    append_appdir_path_sorted(&mut tar, app_dir, root_name, tarball_path)?;
+    append_appdir_path_sorted(
+        &mut tar,
+        app_dir,
+        root_name,
+        tarball_path,
+        app_dir,
+        &mut Vec::new(),
+    )?;
     let encoder = tar
         .into_inner()
         .map_err(|err| BundlerError::io(tarball_path, err))?;
@@ -173,10 +175,17 @@ fn append_appdir_path_sorted<W: std::io::Write>(
     src: &Path,
     tar_path: &str,
     tarball_path: &Path,
+    root: &Path,
+    stack: &mut Vec<std::path::PathBuf>,
 ) -> Result<()> {
+    use crate::paths::{ClassifiedPath, classify_within};
     let meta = fs::symlink_metadata(src).map_err(|err| BundlerError::io(src, err))?;
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(src).map_err(|err| BundlerError::io(src, err))?;
+        let ClassifiedPath::Symlink { link_target, .. } = classify_within(root, src, stack)? else {
+            return Err(BundlerError::InvalidConfig {
+                message: format!("expected symlink at {}", src.display()),
+            });
+        };
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Symlink);
         header.set_mode(0o777);
@@ -185,7 +194,7 @@ fn append_appdir_path_sorted<W: std::io::Write>(
         header.set_gid(0);
         header.set_mtime(0);
         header.set_cksum();
-        tar.append_link(&mut header, tar_path, &target)
+        tar.append_link(&mut header, tar_path, &link_target)
             .map_err(|err| BundlerError::io(tarball_path, err))?;
         return Ok(());
     }
@@ -219,7 +228,7 @@ fn append_appdir_path_sorted<W: std::io::Write>(
         });
         for entry in entries {
             let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
-            append_appdir_path_sorted(tar, &entry.path(), &child_tar, tarball_path)?;
+            append_appdir_path_sorted(tar, &entry.path(), &child_tar, tarball_path, root, stack)?;
         }
         return Ok(());
     }

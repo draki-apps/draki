@@ -13,8 +13,12 @@ use crate::macos::icon::{encode_png_resized, load_or_generate_icon_rgba};
 use crate::{BundleArtifact, BundleOptions};
 
 /// Produces all requested Linux bundle formats (`.deb`, `.rpm`, `.AppImage`).
-pub fn bundle_linux(options: &BundleOptions, formats: &[BundleFormat]) -> Result<Vec<BundleArtifact>> {
-    let icon_rgba = load_or_generate_icon_rgba(&options.project_dir, options.config.icon.as_deref())?;
+pub fn bundle_linux(
+    options: &BundleOptions,
+    formats: &[BundleFormat],
+) -> Result<Vec<BundleArtifact>> {
+    let icon_rgba =
+        load_or_generate_icon_rgba(&options.project_dir, options.config.icon.as_deref())?;
     let icon_256 = encode_png_resized(&icon_rgba, 256)?;
     let icon_512 = encode_png_resized(&icon_rgba, 512)?;
     let desktop_entry = render_desktop_entry(options);
@@ -64,29 +68,37 @@ pub struct LinuxPackageAssets<'a> {
 /// Renders a freedesktop.org `.desktop` entry merging plugin MIME types,
 /// URL scheme handlers, and configured file associations.
 pub fn render_desktop_entry(options: &BundleOptions) -> String {
-    let product_name = options.config.resolved_product_name(&options.binary_name);
-    let comment = options.config.resolved_description(&options.binary_name);
-    let categories = if options.config.linux.desktop_categories.is_empty() {
-        "Utility;".to_string()
-    } else {
-        let mut joined = options.config.linux.desktop_categories.join(";");
-        if !joined.ends_with(';') {
-            joined.push(';');
+    let product_name = desktop_field(&options.config.resolved_product_name(&options.binary_name));
+    let comment = desktop_field(&options.config.resolved_description(&options.binary_name));
+    let categories = {
+        let values = options.config.resolved_linux_categories();
+        if values.is_empty() {
+            "Utility;".to_string()
+        } else {
+            let mut joined = values
+                .iter()
+                .map(|value| desktop_field(value))
+                .collect::<Vec<_>>()
+                .join(";");
+            if !joined.ends_with(';') {
+                joined.push(';');
+            }
+            joined
         }
-        joined
     };
 
     let mime_types = collect_linux_mime_types(options);
+    let bin = desktop_field(&options.binary_name);
+    let exec = desktop_exec(&bin);
     let mut out = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name={product_name}\n\
          Comment={comment}\n\
-         Exec={bin} %U\n\
+         Exec={exec} %U\n\
          Icon={bin}\n\
          Terminal=false\n\
          Categories={categories}\n",
-        bin = options.binary_name,
     );
 
     if !mime_types.is_empty() {
@@ -98,12 +110,25 @@ pub fn render_desktop_entry(options: &BundleOptions) -> String {
     out
 }
 
+fn desktop_field(value: &str) -> String {
+    crate::paths::strip_line_breaks(value)
+}
+
+fn desktop_exec(bin: &str) -> String {
+    format!(
+        "\"{}\"",
+        desktop_field(bin)
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    )
+}
+
 pub(crate) fn collect_linux_mime_types(options: &BundleOptions) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut ordered = Vec::new();
 
     let mut push = |mime: String| {
-        let trimmed = mime.trim().to_string();
+        let trimmed = desktop_field(&mime).trim().to_string();
         if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
             ordered.push(trimmed);
         }
@@ -139,7 +164,11 @@ pub(crate) fn sanitize_linux_package_name(raw: &str) -> String {
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() {
         "draki-app".to_string()
-    } else if !trimmed.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+    } else if !trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
         format!("draki-{trimmed}")
     } else {
         trimmed

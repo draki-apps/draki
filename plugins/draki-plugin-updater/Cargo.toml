@@ -27,5 +27,5 @@ updater-plus = { version = "0.7", default-features = false }
 url = { version = "2", features = ["serde"] }
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
-draki-bundler = { path = "../../crates/draki-bundler" }
+draki-bundler.workspace = true
 tempfile = "3"

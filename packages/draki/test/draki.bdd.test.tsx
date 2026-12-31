@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -111,6 +113,16 @@ defineFeatureSuite<FacadeWorld>(
             err instanceof CoreStaticEvalError &&
             /Unknown runner command "__unknown_facade_cmd__"/.test(err.message),
         );
+        const tsxBin = resolve(__dirname, "../../../node_modules/.bin/tsx");
+        if (existsSync(tsxBin)) {
+          const direct = spawnSync(
+            tsxBin,
+            [resolve(__dirname, "../src/runner.ts"), "__unknown_direct_runner__"],
+            { encoding: "utf8" },
+          );
+          assert.notEqual(direct.status, 0, `${direct.stdout}\n${direct.stderr}`);
+          assert.match(`${direct.stderr}`, /Unknown runner command "__unknown_direct_runner__"/);
+        }
         break;
       }
       default:

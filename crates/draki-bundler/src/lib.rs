@@ -11,6 +11,7 @@ pub mod config;
 pub mod error;
 pub mod linux;
 pub mod macos;
+pub mod paths;
 pub mod rsyncable;
 pub mod runner;
 pub mod updater;
@@ -23,7 +24,7 @@ use draki_runtime::{BundleFormat, EngineKind, PluginBundleMetadata, TargetPlatfo
 
 pub use config::{
     BuildRunner, BundleConfig, FileAssociation, LinuxBundleConfig, MacosBundleConfig,
-    UpdaterBundleConfig, WasmBundleConfig, WindowsBundleConfig,
+    UpdaterBundleConfig, UpdaterSigningConfig, WasmBundleConfig, WindowsBundleConfig,
 };
 pub use error::{BundlerError, Result};
 pub use rsyncable::{RsyncableDeflateWriter, RsyncableGzipWriter};
@@ -48,6 +49,8 @@ pub struct BundlePlanRequest {
     pub runner: BuildRunner,
     pub out_dir: Option<PathBuf>,
     pub explicit_binary: Option<PathBuf>,
+    /// Project root containing `Cargo.toml`. Used to decide WASM `--lib` and the cdylib filename.
+    pub project_dir: Option<PathBuf>,
     pub release: bool,
     pub emit_updater_manifest: bool,
 }
@@ -154,15 +157,16 @@ pub fn plan_bundle(req: &BundlePlanRequest) -> Result<BundlePlan> {
     let (build_command, binary_path) = if let Some(explicit_bin) = &req.explicit_binary {
         (None, explicit_bin.clone())
     } else {
+        let (build_lib, artifact_name) = wasm_build_layout(req, target_platform, &req.binary_name);
         let cmd = plan_build_command(&BuildPlanInput {
             target_dir: &req.target_dir,
-            binary_name: &req.binary_name,
+            binary_name: &artifact_name,
             host_triple: &req.host_triple,
             target_triple: &target_triple,
             target_platform,
             requested_runner: req.runner,
             release: req.release,
-            build_lib: req.engine == EngineKind::Web && target_platform == TargetPlatform::Wasm,
+            build_lib,
         });
         let expected_bin = cmd.expected_binary_path.clone();
         (Some(cmd), expected_bin)
@@ -187,6 +191,7 @@ pub fn plan_bundle(req: &BundlePlanRequest) -> Result<BundlePlan> {
 
 /// Packages a compiled binary into the requested platform bundles and optional updater manifest.
 pub fn bundle_project(options: &BundleOptions) -> Result<BundleOutput> {
+    validate_bundle_identity(options)?;
     if !options.binary_path.is_file() {
         return Err(BundlerError::MissingBinary {
             path: options.binary_path.clone(),
@@ -216,7 +221,7 @@ pub fn bundle_project(options: &BundleOptions) -> Result<BundleOutput> {
         TargetPlatform::Wasm => vec![wasm::bundle_wasm(options)?],
     };
 
-    let updater_manifest = if options.emit_updater_manifest || options.config.updater.enabled {
+    let updater_manifest = if options.emit_updater_manifest || options.config.updater.is_enabled() {
         Some(updater::write_update_manifest(options, &artifacts)?)
     } else {
         None
@@ -236,4 +241,46 @@ fn dedup_preserve_order<T: Eq + Copy>(items: Vec<T>) -> Vec<T> {
         }
     }
     out
+}
+
+fn wasm_build_layout(
+    req: &BundlePlanRequest,
+    target_platform: TargetPlatform,
+    fallback_name: &str,
+) -> (bool, String) {
+    if target_platform != TargetPlatform::Wasm {
+        return (false, fallback_name.to_string());
+    }
+    if let Some(project_dir) = req.project_dir.as_deref()
+        && let Some(layout) = runner::inspect_wasm_cargo_layout(project_dir)
+    {
+        // A declared `[lib]` / `src/lib.rs` wins for every engine. Web still builds
+        // the package library when Cargo.toml has no explicit lib target, so an
+        // auxiliary `[[bin]]` cannot replace the wasm-bindgen cdylib.
+        if layout.build_lib || req.engine == EngineKind::Web {
+            return (true, layout.artifact_name);
+        }
+        return (false, fallback_name.to_string());
+    }
+    (req.engine == EngineKind::Web, fallback_name.to_string())
+}
+
+fn validate_bundle_identity(options: &BundleOptions) -> Result<()> {
+    let product = options.config.resolved_product_name(&options.binary_name);
+    let version = options.config.resolved_version();
+    let identifier = options.config.resolved_identifier(&options.binary_name);
+    paths::validate_bundle_component("productName", &product)?;
+    paths::validate_bundle_component("version", &version)?;
+    paths::validate_bundle_component("binary_name", &options.binary_name)?;
+    paths::validate_bundle_component("identifier", &identifier)?;
+    for scheme in options
+        .config
+        .url_schemes
+        .iter()
+        .chain(options.plugin_metadata.macos_url_schemes.iter())
+        .chain(options.plugin_metadata.windows_url_schemes.iter())
+    {
+        paths::validate_url_scheme(scheme)?;
+    }
+    Ok(())
 }

@@ -122,7 +122,7 @@ pub struct WindowsBundleConfig {
 }
 
 /// WebAssembly static web bundle options.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WasmBundleConfig {
     #[serde(default)]
@@ -137,40 +137,54 @@ pub struct WasmBundleConfig {
     pub mount_id: Option<String>,
     #[serde(default)]
     pub public_dir: Option<PathBuf>,
-    #[serde(default = "default_wasm_optimize")]
-    pub optimize: bool,
+    /// `None` keeps the default (`true`). Explicit `false` disables `wasm-opt`.
+    #[serde(default)]
+    pub optimize: Option<bool>,
 }
 
-fn default_wasm_optimize() -> bool {
-    true
-}
-
-impl Default for WasmBundleConfig {
-    fn default() -> Self {
-        Self {
-            title: None,
-            theme_color: None,
-            background_color: None,
-            canvas_id: None,
-            mount_id: None,
-            public_dir: None,
-            optimize: true,
-        }
+impl WasmBundleConfig {
+    /// Returns whether `wasm-opt` should run. Omitted config defaults to `true`.
+    pub fn optimize_enabled(&self) -> bool {
+        self.optimize.unwrap_or(true)
     }
+}
+
+/// Optional Ed25519 signing material for updater manifests.
+///
+/// `private_key` accepts a PKCS#8 PEM/DER (base64) document or a raw 32-byte seed
+/// encoded as standard or URL-safe base64. `DRAKI_SIGNING_PRIVATE_KEY` overrides it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterSigningConfig {
+    #[serde(default)]
+    pub private_key: Option<String>,
 }
 
 /// Updater metadata emitted alongside bundle artifacts when `--updater` or `updater.enabled` is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdaterBundleConfig {
+    /// `None` means disabled. Explicit `true` or `false` is preserved across target overrides.
     #[serde(default)]
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub endpoints: Vec<String>,
     #[serde(default)]
     pub channel: Option<String>,
     #[serde(default)]
     pub pubkey: Option<String>,
+    /// Optional RFC 3339 timestamp. When omitted, manifest generation uses the current UTC time.
+    #[serde(default)]
+    pub pub_date: Option<String>,
+    #[serde(default)]
+    pub signing: UpdaterSigningConfig,
+}
+
+impl UpdaterBundleConfig {
+    /// Returns whether updater manifest emission is enabled by config. Omitted means `false`.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(false)
+    }
 }
 
 /// Top-level `bundle` section of `draki.json`.
@@ -199,6 +213,9 @@ pub struct BundleConfig {
     pub url_schemes: Vec<String>,
     #[serde(default)]
     pub file_associations: Vec<FileAssociation>,
+    /// Top-level category fallback used when `linux.desktopCategories` / `macos.category` are unset.
+    #[serde(default)]
+    pub category: Option<String>,
     #[serde(default)]
     pub targets: Vec<BundleFormat>,
     #[serde(default)]
@@ -266,7 +283,40 @@ impl BundleConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| format!("{} desktop application", self.resolved_product_name(fallback_bin)))
+            .unwrap_or_else(|| {
+                format!(
+                    "{} desktop application",
+                    self.resolved_product_name(fallback_bin)
+                )
+            })
+    }
+
+    /// Top-level `bundle.category`, trimmed.
+    pub fn resolved_category(&self) -> Option<String> {
+        self.category
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+    }
+
+    /// macOS `LSApplicationCategoryType`, falling back to top-level `bundle.category`.
+    pub fn resolved_macos_category(&self) -> Option<String> {
+        self.macos
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.resolved_category())
+    }
+
+    /// Linux `.desktop` categories, falling back to top-level `bundle.category`.
+    pub fn resolved_linux_categories(&self) -> Vec<String> {
+        if !self.linux.desktop_categories.is_empty() {
+            return self.linux.desktop_categories.clone();
+        }
+        self.resolved_category().into_iter().collect()
     }
 
     /// Resolves the publisher / vendor string.
@@ -279,5 +329,71 @@ impl BundleConfig {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| "Draki Apps".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_level_category_falls_back_until_platform_override() {
+        let cfg = BundleConfig {
+            category: Some("Office".to_string()),
+            ..BundleConfig::default()
+        };
+        assert_eq!(cfg.resolved_linux_categories(), vec!["Office".to_string()]);
+        assert_eq!(cfg.resolved_macos_category().as_deref(), Some("Office"));
+
+        let overridden = BundleConfig {
+            category: Some("Office".to_string()),
+            linux: LinuxBundleConfig {
+                desktop_categories: vec!["Utility".to_string()],
+                ..LinuxBundleConfig::default()
+            },
+            macos: MacosBundleConfig {
+                category: Some("public.app-category.developer-tools".to_string()),
+                ..MacosBundleConfig::default()
+            },
+            ..BundleConfig::default()
+        };
+        assert_eq!(
+            overridden.resolved_linux_categories(),
+            vec!["Utility".to_string()]
+        );
+        assert_eq!(
+            overridden.resolved_macos_category().as_deref(),
+            Some("public.app-category.developer-tools")
+        );
+    }
+
+    #[test]
+    fn option_bool_overrides_can_toggle_either_direction() {
+        let wasm = WasmBundleConfig {
+            optimize: Some(false),
+            ..WasmBundleConfig::default()
+        };
+        assert!(!wasm.optimize_enabled());
+        let enabled = WasmBundleConfig {
+            optimize: Some(true),
+            ..WasmBundleConfig::default()
+        };
+        assert!(enabled.optimize_enabled());
+        assert!(WasmBundleConfig::default().optimize_enabled());
+        assert!(!UpdaterBundleConfig::default().is_enabled());
+        assert!(
+            UpdaterBundleConfig {
+                enabled: Some(true),
+                ..UpdaterBundleConfig::default()
+            }
+            .is_enabled()
+        );
+        assert!(
+            !UpdaterBundleConfig {
+                enabled: Some(false),
+                ..UpdaterBundleConfig::default()
+            }
+            .is_enabled()
+        );
     }
 }

@@ -11,7 +11,7 @@ use crate::dev::{
     build_devtools_env_with_recording, print_debug_banner_with_recording, run_dev_loop,
 };
 use crate::manifest::{
-    extract_package_name, is_draki_package_name, plan_packages_sync, plan_project_sync,
+    extract_package_name, is_draki_package_name, plan_packages_sync_with, plan_project_sync_with,
 };
 use crate::pm::detect_package_manager;
 use crate::runner::{
@@ -472,9 +472,14 @@ fn cmd_add(opts: &AddOptions<'_>) -> Result<()> {
         return Ok(());
     }
 
-    let config =
-        DrakiConfig::load(&opts.project_dir.join("draki.json"))?.resolve_for_engine(opts.engine)?;
-    let plan = plan_packages_sync(opts.project_dir, config.engine, &draki_pkgs)?;
+    let raw = DrakiConfig::load(&opts.project_dir.join("draki.json"))?;
+    let config = raw.resolve_for_engine(opts.engine)?;
+    let plan = plan_packages_sync_with(
+        opts.project_dir,
+        config.engine,
+        &draki_pkgs,
+        raw.is_multi_engine(),
+    )?;
     for missing in &plan.missing_packages {
         eprintln!(
             "warning: Draki package `{missing}` was not found in node_modules; skipping Cargo sync for it"
@@ -506,8 +511,14 @@ fn preview_add_cargo_sync(
         return Ok(());
     }
 
-    let config = DrakiConfig::load(&config_path)?.resolve_for_engine(engine)?;
-    let plan = plan_packages_sync(project_dir, config.engine, &draki_pkgs)?;
+    let raw = DrakiConfig::load(&config_path)?;
+    let config = raw.resolve_for_engine(engine)?;
+    let plan = plan_packages_sync_with(
+        project_dir,
+        config.engine,
+        &draki_pkgs,
+        raw.is_multi_engine(),
+    )?;
     apply_cargo_actions(project_dir, &plan.actions, true)?;
     for missing in &plan.missing_packages {
         println!(
@@ -518,8 +529,9 @@ fn preview_add_cargo_sync(
 }
 
 fn cmd_sync(project_dir: &Path, engine: Option<Engine>, dry_run: bool) -> Result<()> {
-    let config = DrakiConfig::load(&project_dir.join("draki.json"))?.resolve_for_engine(engine)?;
-    let plan = plan_project_sync(project_dir, config.engine)?;
+    let raw = DrakiConfig::load(&project_dir.join("draki.json"))?;
+    let config = raw.resolve_for_engine(engine)?;
+    let plan = plan_project_sync_with(project_dir, config.engine, raw.is_multi_engine())?;
 
     for missing in &plan.missing_packages {
         eprintln!(
@@ -614,7 +626,8 @@ fn cmd_build(opts: &BuildOptions<'_>) -> Result<()> {
         let Some(raw) = raw_cfg.as_ref() else {
             bail!("--all-engines requires a JSON draki.json configuration");
         };
-        let launches = plan_multi_engine_build_launches(raw, opts.release, opts.devtools, &ambient)?;
+        let launches =
+            plan_multi_engine_build_launches(raw, opts.release, opts.devtools, &ambient)?;
         for (resolved, plan) in launches {
             run_codegen_for_config(
                 &project_dir,
@@ -637,12 +650,7 @@ fn cmd_build(opts: &BuildOptions<'_>) -> Result<()> {
         .as_ref()
         .map(|raw| raw.resolve_for_engine(opts.engine))
         .transpose()?;
-    let plan = plan_build_launch(
-        resolved_cfg.as_ref(),
-        opts.release,
-        opts.devtools,
-        &ambient,
-    );
+    let plan = plan_build_launch(resolved_cfg.as_ref(), opts.release, opts.devtools, &ambient);
     run_codegen_for_config(
         &project_dir,
         &abs_config,
@@ -1800,9 +1808,8 @@ mod tests {
             }
         ));
 
-        let build_all =
-            Cli::try_parse_from(["draki", "build", "--all-engines", "--codegen-only"])
-                .expect("`draki build --all-engines --codegen-only` should parse");
+        let build_all = Cli::try_parse_from(["draki", "build", "--all-engines", "--codegen-only"])
+            .expect("`draki build --all-engines --codegen-only` should parse");
         assert!(matches!(
             build_all.command,
             Commands::Build {

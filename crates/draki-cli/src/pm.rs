@@ -54,6 +54,7 @@ impl PackageManager {
                 }
             }
         }
+        args.push("--".to_string());
         args.extend(packages.iter().cloned());
         args
     }
@@ -61,22 +62,18 @@ impl PackageManager {
     /// Executes `<pm> add <packages...>` in `project_dir`.
     pub fn run_add(self, project_dir: &Path, packages: &[String], dev: bool) -> Result<()> {
         let args = self.add_args(packages, dev);
-        let status = Command::new(self.program())
+        let program = crate::runner::resolve_local_program(project_dir, self.program());
+        let status = Command::new(&program)
             .args(&args)
             .current_dir(project_dir)
             .status()
             .with_context(|| {
-                format!(
-                    "failed to invoke `{}` in {}",
-                    self.program(),
-                    project_dir.display()
-                )
+                format!("failed to invoke `{program}` in {}", project_dir.display())
             })?;
 
         if !status.success() {
             bail!(
-                "`{} {}` failed with status {}",
-                self.program(),
+                "`{program} {}` failed with status {}",
                 args.join(" "),
                 status
             );
@@ -142,10 +139,8 @@ mod tests {
     impl TestDir {
         fn new(label: &str) -> Self {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "draki-cli-pm-{label}-{}-{n}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("draki-cli-pm-{label}-{}-{n}", std::process::id()));
             fs::create_dir_all(&path).expect("create temp test dir");
             Self(path)
         }
@@ -199,35 +194,35 @@ mod tests {
 
         assert_eq!(
             PackageManager::Pnpm.add_args(&pkgs, false),
-            vec!["add", "@draki/ui", "draki-icons"]
+            vec!["add", "--", "@draki/ui", "draki-icons"]
         );
         assert_eq!(
             PackageManager::Pnpm.add_args(&pkgs, true),
-            vec!["add", "-D", "@draki/ui", "draki-icons"]
+            vec!["add", "-D", "--", "@draki/ui", "draki-icons"]
         );
         assert_eq!(
             PackageManager::Bun.add_args(&pkgs, false),
-            vec!["add", "@draki/ui", "draki-icons"]
+            vec!["add", "--", "@draki/ui", "draki-icons"]
         );
         assert_eq!(
             PackageManager::Bun.add_args(&pkgs, true),
-            vec!["add", "-d", "@draki/ui", "draki-icons"]
+            vec!["add", "-d", "--", "@draki/ui", "draki-icons"]
         );
         assert_eq!(
             PackageManager::Yarn.add_args(&pkgs, false),
-            vec!["add", "@draki/ui", "draki-icons"]
+            vec!["add", "--", "@draki/ui", "draki-icons"]
         );
         assert_eq!(
             PackageManager::Yarn.add_args(&pkgs, true),
-            vec!["add", "-D", "@draki/ui", "draki-icons"]
+            vec!["add", "-D", "--", "@draki/ui", "draki-icons"]
         );
         assert_eq!(
             PackageManager::Npm.add_args(&pkgs, false),
-            vec!["install", "@draki/ui", "draki-icons"]
+            vec!["install", "--", "@draki/ui", "draki-icons"]
         );
         assert_eq!(
             PackageManager::Npm.add_args(&pkgs, true),
-            vec!["install", "--save-dev", "@draki/ui", "draki-icons"]
+            vec!["install", "--save-dev", "--", "@draki/ui", "draki-icons"]
         );
     }
 }

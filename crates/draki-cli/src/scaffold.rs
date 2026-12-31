@@ -24,7 +24,10 @@ pub fn init_project(dir: &Path, engine: Engine, explicit_name: Option<&str>) -> 
         .context("failed to serialize draki.json")?;
 
     write_file(&dir.join("draki.json"), &format!("{draki_json}\n"))?;
-    write_file(&dir.join("Cargo.toml"), &render_cargo_toml(&pkg_name, engine))?;
+    write_file(
+        &dir.join("Cargo.toml"),
+        &render_cargo_toml(&pkg_name, engine),
+    )?;
     write_file(
         &dir.join("package.json"),
         &render_package_json(&pkg_name, engine),
@@ -158,9 +161,7 @@ fn render_cargo_toml(pkg_name: &str, engine: Engine) -> String {
         Engine::Iced => {
             "iced = { version = \"0.14\", features = [\"svg\", \"image\"] }\ndraki-iced-core = \"0.1\""
         }
-        Engine::Gpui => {
-            "gpui = \"=0.3.0\"\ngpui-component = \"1.1\"\ndraki-gpui-core = \"0.1\""
-        }
+        Engine::Gpui => "gpui = \"=0.3.0\"\ngpui-component = \"1.1\"\ndraki-gpui-core = \"0.1\"",
         Engine::Web => "draki-web-core = \"0.1\"",
     };
 
@@ -303,6 +304,7 @@ const TSCONFIG_JSON: &str = r#"{
     "noEmit": true,
     "jsx": "react-jsx",
     "jsxImportSource": "@draki/core",
+    "allowImportingTsExtensions": true,
     "baseUrl": ".",
     "paths": {
       "@/*": ["./*"]
@@ -316,6 +318,7 @@ const GITIGNORE: &str = r#"/target
 /node_modules
 /src/generated
 app/**/.draki
+.draki.resolved.*.json
 "#;
 
 const APP_LAYOUT_TSX: &str = r#"import { Container, type LayoutProps } from "@draki/core";
@@ -362,10 +365,8 @@ mod tests {
     impl TempDir {
         fn new(label: &str) -> Self {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "draki-cli-init-{label}-{}-{n}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("draki-cli-init-{label}-{}-{n}", std::process::id()));
             Self(path)
         }
     }
@@ -467,8 +468,8 @@ mod tests {
     #[test]
     fn init_scaffolds_web_project_without_build_rs() {
         let dir = TempDir::new("web");
-        let name = init_project(&dir.0, Engine::Web, Some("my-web-app"))
-            .expect("init web should succeed");
+        let name =
+            init_project(&dir.0, Engine::Web, Some("my-web-app")).expect("init web should succeed");
         assert_eq!(name, "my-web-app");
         assert!(!dir.0.join("build.rs").exists());
         assert!(dir.0.join("src/lib.rs").is_file());
@@ -483,7 +484,8 @@ mod tests {
         let crate_types = cargo_doc["lib"]["crate-type"]
             .as_array()
             .expect("web Cargo.toml must declare [lib] crate-type");
-        let crate_type_strs: Vec<&str> = crate_types.iter().filter_map(toml::Value::as_str).collect();
+        let crate_type_strs: Vec<&str> =
+            crate_types.iter().filter_map(toml::Value::as_str).collect();
         assert_eq!(crate_type_strs, vec!["cdylib", "rlib"]);
         assert_eq!(
             cargo_doc["target"]["cfg(target_arch = \"wasm32\")"]["dependencies"]["wasm-bindgen"]
@@ -535,8 +537,14 @@ mod tests {
         let err = init_project(&dir.0, Engine::Gpui, Some("other-app"))
             .expect_err("re-initializing existing project must fail");
         assert!(err.to_string().contains("already contains a draki.json"));
-        assert_eq!(fs::read_to_string(dir.0.join("draki.json")).unwrap(), before_cfg);
-        assert_eq!(fs::read_to_string(dir.0.join("Cargo.toml")).unwrap(), before_cargo);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("draki.json")).unwrap(),
+            before_cfg
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("Cargo.toml")).unwrap(),
+            before_cargo
+        );
     }
 
     #[test]
@@ -550,7 +558,9 @@ mod tests {
             resolve_package_name(&dir.0, Some("   ")).unwrap(),
             dir.0.file_name().unwrap().to_str().unwrap()
         );
-        for bad in ["---", "123app", "_leading", "crate", "self", "Self", "super"] {
+        for bad in [
+            "---", "123app", "_leading", "crate", "self", "Self", "super",
+        ] {
             let err = resolve_package_name(&dir.0, Some(bad))
                 .expect_err(&format!("invalid name `{bad}` must fail"));
             assert!(

@@ -1,5 +1,6 @@
 //! Target triple resolution, cross-compile runner selection, and Cargo build execution.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -40,19 +41,39 @@ pub const fn host_target_triple() -> &'static str {
     {
         "x86_64-apple-darwin"
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+    {
+        "x86_64-unknown-linux-musl"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
     {
         "x86_64-unknown-linux-gnu"
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+    {
+        "aarch64-unknown-linux-musl"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(target_env = "musl")))]
     {
         "aarch64-unknown-linux-gnu"
     }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
+    {
+        "x86_64-pc-windows-gnu"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", not(target_env = "gnu")))]
     {
         "x86_64-pc-windows-msvc"
     }
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "windows", target_arch = "aarch64", target_env = "gnu"))]
+    {
+        "aarch64-pc-windows-gnu"
+    }
+    #[cfg(all(
+        target_os = "windows",
+        target_arch = "aarch64",
+        not(target_env = "gnu")
+    ))]
     {
         "aarch64-pc-windows-msvc"
     }
@@ -78,11 +99,10 @@ pub fn resolve_target_triple(raw: Option<&str>) -> Result<(String, TargetPlatfor
         return Ok((host, platform));
     };
 
-    let platform = TargetPlatform::from_triple(raw).ok_or_else(|| {
-        BundlerError::UnsupportedTarget {
+    let platform =
+        TargetPlatform::from_triple(raw).ok_or_else(|| BundlerError::UnsupportedTarget {
             triple: raw.to_string(),
-        }
-    })?;
+        })?;
 
     let lower = raw.to_ascii_lowercase();
     let canonical_triple = match lower.as_str() {
@@ -249,7 +269,10 @@ fn build_step_command(
         // ambient `CARGO_BUILD_TARGET` that would silently redirect output into a triple subdir.
         cmd.env_remove(CARGO_BUILD_TARGET_ENV);
     }
-    if envs.iter().any(|(key, _)| key == CARGO_ENCODED_RUSTFLAGS_ENV) {
+    if envs
+        .iter()
+        .any(|(key, _)| key == CARGO_ENCODED_RUSTFLAGS_ENV)
+    {
         cmd.env_remove(RUSTFLAGS_ENV);
     }
     for (key, value) in envs {
@@ -336,7 +359,7 @@ pub fn find_tool_on_path(tool: &str) -> Option<PathBuf> {
 fn find_tool_in_dirs<'a>(tool: &str, dirs: impl IntoIterator<Item = &'a Path>) -> Option<PathBuf> {
     for dir in dirs {
         let candidate = dir.join(tool);
-        if candidate.is_file() {
+        if is_executable_candidate(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
@@ -350,6 +373,64 @@ fn find_tool_in_dirs<'a>(tool: &str, dirs: impl IntoIterator<Item = &'a Path>) -
         }
     }
     None
+}
+
+fn is_executable_candidate(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// WASM crate layout derived from `Cargo.toml` `[lib]` / `src/lib.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmCargoLayout {
+    pub build_lib: bool,
+    pub artifact_name: String,
+}
+
+/// Inspects `project_dir/Cargo.toml` so WASM builds use the cdylib/`[lib]` name, never an auxiliary bin.
+pub fn inspect_wasm_cargo_layout(project_dir: &Path) -> Option<WasmCargoLayout> {
+    let manifest = project_dir.join("Cargo.toml");
+    let raw = std::fs::read_to_string(&manifest).ok()?;
+    let doc: toml::Value = toml::from_str(&raw).ok()?;
+    let package_name = doc
+        .get("package")
+        .and_then(|value| value.get("name"))
+        .and_then(|value| value.as_str())?
+        .to_string();
+    let lib = doc.get("lib").and_then(|value| value.as_table());
+    let crate_types = lib
+        .and_then(|table| table.get("crate-type"))
+        .and_then(|value| value.as_array());
+    let has_cdylib = crate_types.is_some_and(|types| {
+        types.iter().any(|value| {
+            matches!(
+                value.as_str(),
+                Some("cdylib" | "lib" | "rlib" | "dylib" | "staticlib")
+            )
+        })
+    });
+    let has_lib = lib.is_some() || has_cdylib || project_dir.join("src").join("lib.rs").is_file();
+    let artifact_name = lib
+        .and_then(|table| table.get("name"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(package_name.as_str())
+        .to_string();
+    Some(WasmCargoLayout {
+        build_lib: has_lib,
+        artifact_name,
+    })
 }
 
 #[cfg(test)]
@@ -468,5 +549,100 @@ mod tests {
             fail_err,
             BundlerError::CommandFailed { ref stderr, .. } if !stderr.is_empty()
         ));
+    }
+
+    #[test]
+    fn host_target_triple_respects_target_env() {
+        let triple = host_target_triple();
+        if cfg!(target_os = "linux") {
+            if cfg!(target_env = "musl") {
+                assert!(triple.contains("linux-musl"), "{triple}");
+            } else {
+                assert!(triple.contains("linux-gnu"), "{triple}");
+            }
+        } else if cfg!(target_os = "windows") {
+            if cfg!(target_env = "gnu") {
+                assert!(triple.contains("windows-gnu"), "{triple}");
+            } else {
+                assert!(triple.contains("windows-msvc"), "{triple}");
+            }
+        } else if cfg!(target_os = "macos") {
+            assert!(triple.contains("apple-darwin"), "{triple}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_tool_in_dirs_requires_execute_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let plain = tmp.path().join("wasm-opt");
+        fs::write(&plain, b"#!/bin/sh\necho no\n").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(find_tool_in_dirs("wasm-opt", [tmp.path()]).is_none());
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            find_tool_in_dirs("wasm-opt", [tmp.path()]).as_deref(),
+            Some(plain.as_path())
+        );
+    }
+
+    #[test]
+    fn inspect_wasm_layout_uses_lib_name_not_auxiliary_bin() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            r#"[package]
+name = "showcase-web"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "showcase_web"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "ssr_snapshot"
+path = "src/bin/ssr_snapshot.rs"
+"#,
+        )
+        .unwrap();
+        let layout = inspect_wasm_cargo_layout(tmp.path()).expect("layout");
+        assert!(layout.build_lib);
+        assert_eq!(layout.artifact_name, "showcase_web");
+
+        for engine in [
+            draki_runtime::EngineKind::Web,
+            draki_runtime::EngineKind::Gpui,
+            draki_runtime::EngineKind::Iced,
+        ] {
+            let plan = crate::plan_bundle(&crate::BundlePlanRequest {
+                engine,
+                target_dir: tmp.path().join("target"),
+                binary_name: "ssr_snapshot".to_string(),
+                host_triple: "aarch64-apple-darwin".to_string(),
+                target: Some("wasm".to_string()),
+                requested_formats: None,
+                configured_formats: Vec::new(),
+                runner: BuildRunner::Cargo,
+                out_dir: None,
+                explicit_binary: None,
+                project_dir: Some(tmp.path().to_path_buf()),
+                release: true,
+                emit_updater_manifest: false,
+            })
+            .expect("wasm plan");
+            let cmd = plan.build_command.expect("build command");
+            assert!(
+                cmd.args.iter().any(|arg| arg == "--lib"),
+                "{engine:?} {cmd:?}"
+            );
+            assert!(
+                cmd.expected_binary_path.ends_with("showcase_web.wasm"),
+                "{engine:?} {}",
+                cmd.expected_binary_path.display()
+            );
+            assert!(!cmd.expected_binary_path.ends_with("ssr_snapshot.wasm"));
+        }
     }
 }

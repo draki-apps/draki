@@ -12,14 +12,17 @@ use crate::linux::{LinuxPackageAssets, deb_arch_from_triple, sanitize_linux_pack
 use crate::rsyncable::RsyncableGzipWriter;
 
 /// Builds a Debian `.deb` package (`debian-binary`, `control.tar.gz`, `data.tar.gz`) in pure Rust.
-pub fn build_deb_package(options: &BundleOptions, assets: &LinuxPackageAssets<'_>) -> Result<PathBuf> {
+pub fn build_deb_package(
+    options: &BundleOptions,
+    assets: &LinuxPackageAssets<'_>,
+) -> Result<PathBuf> {
     let pkg_name = sanitize_linux_package_name(&options.binary_name);
     let identifier = options.config.resolved_identifier(&options.binary_name);
     let version = options.config.resolved_version();
     let arch = deb_arch_from_triple(&options.target_triple);
 
-    let binary_bytes =
-        fs::read(&options.binary_path).map_err(|err| BundlerError::io(&options.binary_path, err))?;
+    let binary_bytes = fs::read(&options.binary_path)
+        .map_err(|err| BundlerError::io(&options.binary_path, err))?;
 
     let (data_tar_gz, installed_bytes) =
         build_data_tar_gz(options, &identifier, &binary_bytes, assets)?;
@@ -36,7 +39,12 @@ pub fn build_deb_package(options: &BundleOptions, assets: &LinuxPackageAssets<'_
     let mut ar_builder = ar::Builder::new(out_file);
 
     append_ar_entry(&mut ar_builder, b"debian-binary", b"2.0\n", &deb_path)?;
-    append_ar_entry(&mut ar_builder, b"control.tar.gz", &control_tar_gz, &deb_path)?;
+    append_ar_entry(
+        &mut ar_builder,
+        b"control.tar.gz",
+        &control_tar_gz,
+        &deb_path,
+    )?;
     append_ar_entry(&mut ar_builder, b"data.tar.gz", &data_tar_gz, &deb_path)?;
 
     Ok(deb_path)
@@ -139,10 +147,7 @@ fn build_data_tar_gz(
             let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
                 message: format!("resource path has no file name: {}", src.display()),
             })?;
-            sorted_resources.push((
-                format!("./usr/share/{bin}/{}", name.to_string_lossy()),
-                src,
-            ));
+            sorted_resources.push((format!("./usr/share/{bin}/{}", name.to_string_lossy()), src));
         }
         sorted_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -197,34 +202,62 @@ fn append_host_path_to_tar<W: std::io::Write>(
     src: &Path,
     tar_path: &str,
 ) -> Result<u64> {
-    let meta = fs::metadata(src).map_err(|err| BundlerError::io(src, err))?;
-    if meta.is_dir() {
-        let dir_path = if tar_path.ends_with('/') {
-            tar_path.to_string()
-        } else {
-            format!("{tar_path}/")
-        };
-        append_tar_dir(tar, &dir_path)?;
-        let mut entries: Vec<_> = fs::read_dir(src)
-            .map_err(|err| BundlerError::io(src, err))?
-            .collect::<std::io::Result<Vec<_>>>()
-            .map_err(|err| BundlerError::io(src, err))?;
-        entries.sort_by(|a, b| {
-            a.file_name()
-                .to_string_lossy()
-                .cmp(&b.file_name().to_string_lossy())
-                .then_with(|| a.file_name().cmp(&b.file_name()))
-        });
-        let mut total = 0u64;
-        for entry in entries {
-            let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
-            total += append_host_path_to_tar(tar, &entry.path(), &child_tar)?;
-        }
-        Ok(total)
+    let root = if fs::symlink_metadata(src)
+        .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        src.to_path_buf()
     } else {
-        let data = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
-        append_tar_file(tar, tar_path, &data, 0o644)?;
-        Ok(data.len() as u64)
+        src.parent().unwrap_or(src).to_path_buf()
+    };
+    append_host_path_to_tar_inner(tar, src, tar_path, &root, &mut Vec::new())
+}
+
+fn append_host_path_to_tar_inner<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    src: &Path,
+    tar_path: &str,
+    root: &Path,
+    stack: &mut Vec<std::path::PathBuf>,
+) -> Result<u64> {
+    use crate::paths::{ClassifiedPath, bundled_file_mode, classify_within};
+    match classify_within(root, src, stack)? {
+        ClassifiedPath::Dir => {
+            let dir_path = if tar_path.ends_with('/') {
+                tar_path.to_string()
+            } else {
+                format!("{tar_path}/")
+            };
+            append_tar_dir(tar, &dir_path)?;
+            let mut entries: Vec<_> = fs::read_dir(src)
+                .map_err(|err| BundlerError::io(src, err))?
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|err| BundlerError::io(src, err))?;
+            entries.sort_by(|a, b| {
+                a.file_name()
+                    .to_string_lossy()
+                    .cmp(&b.file_name().to_string_lossy())
+                    .then_with(|| a.file_name().cmp(&b.file_name()))
+            });
+            let mut total = 0u64;
+            for entry in entries {
+                let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
+                total +=
+                    append_host_path_to_tar_inner(tar, &entry.path(), &child_tar, root, stack)?;
+            }
+            stack.pop();
+            Ok(total)
+        }
+        ClassifiedPath::File => {
+            stack.pop();
+            let meta = fs::symlink_metadata(src).map_err(|err| BundlerError::io(src, err))?;
+            let data = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
+            append_tar_file(tar, tar_path, &data, bundled_file_mode(&meta))?;
+            Ok(data.len() as u64)
+        }
+        ClassifiedPath::Symlink { resolved, .. } => {
+            append_host_path_to_tar_inner(tar, &resolved, tar_path, root, stack)
+        }
     }
 }
 
@@ -235,28 +268,26 @@ fn render_control_file(
     arch: &str,
     installed_kib: u64,
 ) -> String {
-    let maintainer = options
-        .config
-        .linux
-        .maintainer
-        .clone()
-        .unwrap_or_else(|| format!("{} <maintainers@draki.dev>", options.config.resolved_publisher()));
-    let section = options
-        .config
-        .linux
-        .section
-        .as_deref()
-        .unwrap_or("utils");
+    let maintainer = options.config.linux.maintainer.clone().unwrap_or_else(|| {
+        format!(
+            "{} <maintainers@draki.dev>",
+            options.config.resolved_publisher()
+        )
+    });
+    let section = options.config.linux.section.as_deref().unwrap_or("utils");
     let priority = options
         .config
         .linux
         .priority
         .as_deref()
         .unwrap_or("optional");
-    let description = options
-        .config
-        .resolved_description(&options.binary_name)
-        .replace('\n', " ");
+    let description = control_field(&options.config.resolved_description(&options.binary_name));
+    let pkg_name = control_field(pkg_name);
+    let version = control_field(version);
+    let arch = control_field(arch);
+    let maintainer = control_field(&maintainer);
+    let section = control_field(section);
+    let priority = control_field(priority);
 
     let mut out = format!(
         "Package: {pkg_name}\n\
@@ -269,14 +300,76 @@ fn render_control_file(
     );
 
     if !options.config.linux.depends.is_empty() {
+        let depends = options
+            .config
+            .linux
+            .depends
+            .iter()
+            .map(|dep| control_field(dep))
+            .collect::<Vec<_>>()
+            .join(", ");
         out.push_str("Depends: ");
-        out.push_str(&options.config.linux.depends.join(", "));
+        out.push_str(&depends);
         out.push('\n');
     }
     if let Some(homepage) = &options.config.homepage {
+        let homepage = control_field(homepage);
         out.push_str(&format!("Homepage: {homepage}\n"));
     }
 
     out.push_str(&format!("Description: {description}\n"));
     out
+}
+
+fn control_field(value: &str) -> String {
+    crate::paths::strip_line_breaks(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BundleConfig, BundleOptions, LinuxBundleConfig};
+    use draki_runtime::{PluginBundleMetadata, TargetPlatform};
+
+    #[test]
+    fn every_control_field_strips_line_breaks() {
+        let options = BundleOptions {
+            project_dir: PathBuf::from("."),
+            binary_path: PathBuf::from("bin"),
+            binary_name: "demo".to_string(),
+            out_dir: PathBuf::from("out"),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_platform: TargetPlatform::Linux,
+            formats: Vec::new(),
+            config: BundleConfig {
+                homepage: Some("https://example.test\nInjected: yes".to_string()),
+                linux: LinuxBundleConfig {
+                    maintainer: Some("Mallory\n <evil@example.test>".to_string()),
+                    section: Some("utils\nextra".to_string()),
+                    priority: Some("optional\rhigh".to_string()),
+                    depends: vec!["libc6\nmalicious".to_string()],
+                    ..LinuxBundleConfig::default()
+                },
+                ..BundleConfig::default()
+            },
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: false,
+            tool_search_paths: None,
+        };
+        let control = render_control_file(&options, "demo\napp", "1.2.3\r\n0", "amd64", 12);
+        assert!(!control.contains('\r'));
+        assert!(control.contains("Package: demo app\n"));
+        assert!(control.contains("Version: 1.2.3  0\n"));
+        assert!(control.contains("Maintainer: Mallory  <evil@example.test>\n"));
+        assert!(control.contains("Section: utils extra\n"));
+        assert!(control.contains("Priority: optional high\n"));
+        assert!(control.contains("Depends: libc6 malicious\n"));
+        assert!(control.contains("Homepage: https://example.test Injected: yes\n"));
+        assert!(
+            !control
+                .lines()
+                .any(|line| line.contains("Injected:") && !line.starts_with("Homepage:"))
+        );
+    }
 }

@@ -97,10 +97,8 @@ fn exec_cli_step(world: &mut CliWorld, step: &Step) {
         }
         "every normalized argv sequence matches its expected output" => {
             assert_eq!(world.normalized_results.len(), world.argv_cases.len());
-            for (actual, (_, expected)) in world
-                .normalized_results
-                .iter()
-                .zip(world.argv_cases.iter())
+            for (actual, (_, expected)) in
+                world.normalized_results.iter().zip(world.argv_cases.iter())
             {
                 assert_eq!(actual, expected);
             }
@@ -161,9 +159,17 @@ fn exec_cli_step(world: &mut CliWorld, step: &Step) {
         }
         _ if text.starts_with("init_project scaffolds engine ") => {
             let args = quoted_args(text);
-            assert_eq!(args.len(), 2, "expected engine and package name in `{text}`");
+            assert_eq!(
+                args.len(),
+                2,
+                "expected engine and package name in `{text}`"
+            );
             let engine = parse_engine(&args[0]);
-            let dir = world.temp_dir.as_ref().expect("temp_dir initialized").path();
+            let dir = world
+                .temp_dir
+                .as_ref()
+                .expect("temp_dir initialized")
+                .path();
             let res = init_project(dir, engine, Some(&args[1]));
             assert!(res.is_ok(), "init_project failed: {res:?}");
             world.scaffold_result = Some(res.map_err(|e| e.to_string()));
@@ -171,10 +177,16 @@ fn exec_cli_step(world: &mut CliWorld, step: &Step) {
         _ if text.starts_with("init_project attempts to scaffold engine ") => {
             let args = quoted_args(text);
             let engine = parse_engine(&args[0]);
-            let dir = world.temp_dir.as_ref().expect("temp_dir initialized").path();
-            world.scaffold_result = Some(init_project(dir, engine, None).map_err(|e| e.to_string()));
+            let dir = world
+                .temp_dir
+                .as_ref()
+                .expect("temp_dir initialized")
+                .path();
+            world.scaffold_result =
+                Some(init_project(dir, engine, None).map_err(|e| e.to_string()));
         }
-        r#"the scaffolded project contains "draki.json", "Cargo.toml", "package.json", "tsconfig.json", and "src/main.rs""# => {
+        r#"the scaffolded project contains "draki.json", "Cargo.toml", "package.json", "tsconfig.json", and "src/main.rs""# =>
+        {
             let dir = world.temp_dir.as_ref().expect("temp_dir").path();
             for rel in [
                 "draki.json",
@@ -252,7 +264,10 @@ fn exec_cli_step(world: &mut CliWorld, step: &Step) {
                     .expect("expected draki.json docstring"),
             );
         }
-        _ if text.starts_with("DrakiConfig parses the document and resolves plugin bundle metadata for ") => {
+        _ if text.starts_with(
+            "DrakiConfig parses the document and resolves plugin bundle metadata for ",
+        ) =>
+        {
             let fallback_bin = &quoted_args(text)[0];
             let raw = world
                 .raw_config_json
@@ -264,7 +279,8 @@ fn exec_cli_step(world: &mut CliWorld, step: &Step) {
             world.parsed_config = Some(cfg);
             world.plugin_meta = Some(meta);
         }
-        r#"the parsed config uses engine "gpui" with default theme "light" and devtools enabled"# => {
+        r#"the parsed config uses engine "gpui" with default theme "light" and devtools enabled"# =>
+        {
             let cfg = world.parsed_config.as_ref().expect("parsed_config");
             assert_eq!(cfg.engine, Engine::Gpui);
             assert_eq!(cfg.default_theme, ThemeMode::Light);
@@ -275,7 +291,8 @@ fn exec_cli_step(world: &mut CliWorld, step: &Step) {
             assert_eq!(win.height, Some(900.0));
             assert_eq!(win.transparent_titlebar, Some(true));
         }
-        r#"the resolved macOS Info.plist includes "NSScreenCaptureUsageDescription", "NSUserNotificationAlertStyle", and "NSAppleEventsUsageDescription""# => {
+        r#"the resolved macOS Info.plist includes "NSScreenCaptureUsageDescription", "NSUserNotificationAlertStyle", and "NSAppleEventsUsageDescription""# =>
+        {
             let meta = world.plugin_meta.as_ref().expect("plugin_meta");
             let keys: Vec<&str> = meta
                 .macos_info_plist
@@ -293,7 +310,8 @@ fn exec_cli_step(world: &mut CliWorld, step: &Step) {
                 );
             }
         }
-        r#"the resolved URL schemes include "drakistudio" and "studio-link" across macOS, Linux, and Windows"# => {
+        r#"the resolved URL schemes include "drakistudio" and "studio-link" across macOS, Linux, and Windows"# =>
+        {
             let meta = world.plugin_meta.as_ref().expect("plugin_meta");
             for scheme in ["drakistudio", "studio-link"] {
                 assert!(meta.macos_url_schemes.iter().any(|s| s == scheme));
@@ -426,7 +444,8 @@ iced = { workspace = true, features = ["svg"] }
                 plan_crate_sync(engine, &world.manifest_entries, &world.existing_deps, dir)
                     .expect("plan_crate_sync succeeds");
         }
-        "existing path and workspace crate sources are preserved with only missing features added" => {
+        "existing path and workspace crate sources are preserved with only missing features added" =>
+        {
             let iced_core_action = world
                 .sync_actions
                 .iter()
@@ -456,7 +475,7 @@ iced = { workspace = true, features = ["svg"] }
             assert_eq!(iced_action.features_to_add, vec!["canvas", "image"]);
             assert_eq!(
                 iced_action.to_cargo_args(),
-                vec!["add", "iced", "--features", "canvas,image"]
+                vec!["add", "--features", "canvas,image", "--", "iced",]
             );
         }
         "missing registry crates are planned with their version and flags" => {
@@ -465,7 +484,10 @@ iced = { workspace = true, features = ["svg"] }
                 .iter()
                 .find(|a| a.crate_name == "draki-ext-widgets")
                 .expect("draki-ext-widgets add action");
-            assert_eq!(ext.to_cargo_args(), vec!["add", "draki-ext-widgets@0.2"]);
+            assert_eq!(
+                ext.to_cargo_args(),
+                vec!["add", "--", "draki-ext-widgets@0.2"]
+            );
 
             let skia = world
                 .sync_actions
@@ -474,25 +496,31 @@ iced = { workspace = true, features = ["svg"] }
                 .expect("tiny-skia add action");
             assert_eq!(
                 skia.to_cargo_args(),
-                vec!["add", "tiny-skia@0.11", "--no-default-features"]
+                vec!["add", "--no-default-features", "--", "tiny-skia@0.11"]
             );
         }
-        r#"build_engine_cfg_env runs for engine "gpui" with ambient encoded flags "-C\u001fopt-level=2" and fallback RUSTFLAGS "-D warnings""# => {
+        r#"build_engine_cfg_env runs for engine "gpui" with ambient encoded flags "-C\u001fopt-level=2" and fallback RUSTFLAGS "-D warnings""# =>
+        {
             let ambient = AmbientRustflags {
                 encoded: Some("-C\x1fopt-level=2".to_string()),
                 rustflags: Some("-D warnings".to_string()),
             };
             world.cfg_env = Some(build_engine_cfg_env(Engine::Gpui, &ambient));
         }
-        r#"CARGO_ENCODED_RUSTFLAGS preserves "-C" and "opt-level=2" with precedence over RUSTFLAGS"# => {
+        r#"CARGO_ENCODED_RUSTFLAGS preserves "-C" and "opt-level=2" with precedence over RUSTFLAGS"# =>
+        {
             let (key, val) = world.cfg_env.as_ref().expect("cfg_env");
             assert_eq!(key, CARGO_ENCODED_RUSTFLAGS_ENV);
             let parts: Vec<&str> = val.split('\x1f').collect();
             assert_eq!(parts[0], "-C");
             assert_eq!(parts[1], "opt-level=2");
-            assert!(!parts.contains(&"-D"), "RUSTFLAGS must be ignored when encoded is set");
+            assert!(
+                !parts.contains(&"-D"),
+                "RUSTFLAGS must be ignored when encoded is set"
+            );
         }
-        r#"build_engine_cfg_env runs for engine "web" with only ambient RUSTFLAGS "-C target-feature=+simd128""# => {
+        r#"build_engine_cfg_env runs for engine "web" with only ambient RUSTFLAGS "-C target-feature=+simd128""# =>
+        {
             let ambient = AmbientRustflags {
                 encoded: None,
                 rustflags: Some("-C target-feature=+simd128".to_string()),
@@ -566,7 +594,8 @@ iced = { workspace = true, features = ["svg"] }
                 time_travel: true,
             });
         }
-        r#"the Cargo args include "--features" with "draki-iced-core/devtools,iced/time-travel""# => {
+        r#"the Cargo args include "--features" with "draki-iced-core/devtools,iced/time-travel""# =>
+        {
             assert_eq!(
                 world.debug_args,
                 vec![
@@ -576,7 +605,8 @@ iced = { workspace = true, features = ["svg"] }
                 ]
             );
         }
-        r#"build_devtools_env_with_recording runs with record_out "trace.mp4" and record_fps 120"# => {
+        r#"build_devtools_env_with_recording runs with record_out "trace.mp4" and record_fps 120"# =>
+        {
             let record = RecordEnvConfig {
                 record: false,
                 record_out: Some(PathBuf::from("trace.mp4")),
@@ -586,7 +616,8 @@ iced = { workspace = true, features = ["svg"] }
             world.devtools_env = build_devtools_env_with_recording(false, None, &record);
             world.record_cfg = Some(record);
         }
-        r#"the environment enables DRAKI_DEVTOOLS, DRAKI_DEVTOOLS_RECORD, DRAKI_DEVTOOLS_OVERLAY, and clamps FPS to "60""# => {
+        r#"the environment enables DRAKI_DEVTOOLS, DRAKI_DEVTOOLS_RECORD, DRAKI_DEVTOOLS_OVERLAY, and clamps FPS to "60""# =>
+        {
             let map: BTreeMap<&str, &str> = world
                 .devtools_env
                 .iter()
@@ -599,7 +630,8 @@ iced = { workspace = true, features = ["svg"] }
             assert_eq!(map.get("DRAKI_DEVTOOLS_RECORD_FPS"), Some(&"60"));
             assert_eq!(map.get("DRAKI_DEVTOOLS_OVERLAY"), Some(&"1"));
         }
-        r#"watched source filtering accepts "app/page.tsx" and rejects "src/generated/mod.rs" and "node_modules/pkg/index.ts""# => {
+        r#"watched source filtering accepts "app/page.tsx" and rejects "src/generated/mod.rs" and "node_modules/pkg/index.ts""# =>
+        {
             assert!(is_watched_source_path(Path::new("app/page.tsx")));
             assert!(is_watched_source_path(Path::new("app/docs/guide.mdx")));
             assert!(!is_watched_source_path(Path::new("src/generated/mod.rs")));
@@ -609,7 +641,8 @@ iced = { workspace = true, features = ["svg"] }
             assert!(!is_watched_source_path(Path::new("target/debug/app.rs")));
             assert!(!is_watched_source_path(Path::new("app/.draki/page.gen.ts")));
         }
-        "the formatted debug banner includes the active recording output path and pointer overlay status" => {
+        "the formatted debug banner includes the active recording output path and pointer overlay status" =>
+        {
             let record = world.record_cfg.as_ref().expect("record_cfg");
             let banner =
                 format_debug_banner_with_recording(Engine::Iced, Some(9229), false, true, record);
@@ -676,7 +709,8 @@ iced = { workspace = true, features = ["svg"] }
             assert_eq!(web_bundle.identifier.as_deref(), Some("dev.draki.multi"));
             assert_eq!(web_bundle.targets, vec![BundleFormat::Wasm]);
         }
-        "a targets-only draki.json defaults to its first canonical engine and rejects unconfigured engines" => {
+        "a targets-only draki.json defaults to its first canonical engine and rejects unconfigured engines" =>
+        {
             let targets_only = DrakiConfig::parse_str(
                 r#"{
                     "targets": {
@@ -726,7 +760,8 @@ iced = { workspace = true, features = ["svg"] }
                 } if path == Path::new("src/generated/mod.rs")
             ));
         }
-        r#"clap parses "--engine" and "--all-engines" flags across build, run, dev, bundle, and eval"# => {
+        r#"clap parses "--engine" and "--all-engines" flags across build, run, dev, bundle, and eval"# =>
+        {
             world.parsed_engine_cmds = [
                 "cargo-draki draki build --engine web --codegen-only",
                 "draki build --all-engines --codegen-only",
@@ -753,7 +788,8 @@ iced = { workspace = true, features = ["svg"] }
                 .kind(),
             );
         }
-        r#"every subcommand captures its engine override and rejects conflicting "--engine" with "--all-engines""# => {
+        r#"every subcommand captures its engine override and rejects conflicting "--engine" with "--all-engines""# =>
+        {
             assert_eq!(world.parsed_engine_cmds.len(), 8);
             assert!(matches!(
                 world.parsed_engine_cmds[0],
@@ -824,7 +860,8 @@ iced = { workspace = true, features = ["svg"] }
                 Some(clap::error::ErrorKind::ArgumentConflict)
             );
         }
-        "prepare_resolved_codegen_config materializes an isolated single-engine JSON config and removes it on drop" => {
+        "prepare_resolved_codegen_config materializes an isolated single-engine JSON config and removes it on drop" =>
+        {
             let dir = world.temp_dir.as_ref().expect("temp_dir").path();
             let config_path = dir.join("draki.json");
             let raw_json = r#"{

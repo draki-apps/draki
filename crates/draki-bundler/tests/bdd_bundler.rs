@@ -170,6 +170,7 @@ fn sample_bundle_config() -> BundleConfig {
             mime_type: Some("application/x-draki-doc".to_string()),
             role: Some("Editor".to_string()),
         }],
+        category: None,
         targets: Vec::new(),
         macos: MacosBundleConfig {
             minimum_system_version: Some("12.0".to_string()),
@@ -192,13 +193,15 @@ fn sample_bundle_config() -> BundleConfig {
             canvas_id: Some("bdd-canvas".to_string()),
             mount_id: None,
             public_dir: None,
-            optimize: false,
+            optimize: Some(false),
         },
         updater: UpdaterBundleConfig {
-            enabled: false,
+            enabled: Some(false),
             endpoints: vec!["https://updates.draki.dev/{{target}}/latest.json".to_string()],
             channel: Some("stable".to_string()),
             pubkey: None,
+            pub_date: None,
+            signing: Default::default(),
         },
     }
 }
@@ -251,6 +254,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 runner: BuildRunner::Auto,
                 out_dir: None,
                 explicit_binary: None,
+                project_dir: None,
                 release: true,
                 emit_updater_manifest: false,
             })
@@ -275,6 +279,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 runner: BuildRunner::Auto,
                 out_dir: None,
                 explicit_binary: None,
+                project_dir: None,
                 release: true,
                 emit_updater_manifest: false,
             })
@@ -301,6 +306,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 runner: BuildRunner::Auto,
                 out_dir: None,
                 explicit_binary: None,
+                project_dir: None,
                 release: true,
                 emit_updater_manifest: false,
             })
@@ -319,6 +325,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 runner: BuildRunner::Auto,
                 out_dir: None,
                 explicit_binary: None,
+                project_dir: None,
                 release: true,
                 emit_updater_manifest: false,
             })
@@ -343,6 +350,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 runner: BuildRunner::Auto,
                 out_dir: None,
                 explicit_binary: None,
+                project_dir: None,
                 release: true,
                 emit_updater_manifest: false,
             })
@@ -387,7 +395,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 assert_eq!(actual, expected, "runner mismatch for {host} -> {target}");
             }
         }
-        "plan_build_command produces cargo xwin args for Windows MSVC and underscore wasm path for WASM" => {
+        "plan_build_command produces cargo xwin args for Windows MSVC and underscore wasm path for WASM" =>
+        {
             let tmp = TempDir::new().expect("temp dir");
             let xwin = plan_build_command(&BuildPlanInput {
                 target_dir: tmp.path(),
@@ -434,7 +443,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
         "a deterministic 512 KiB synthetic binary payload" => {
             world.payload = deterministic_payload(512 * 1024, 0x1234_5678_9ABC_DEF0);
         }
-        "the payload is compressed with RsyncableDeflateWriter using 17-byte and 4096-byte writes" => {
+        "the payload is compressed with RsyncableDeflateWriter using 17-byte and 4096-byte writes" =>
+        {
             let mut w_small = RsyncableDeflateWriter::new(Vec::new(), Compression::default());
             for chunk in world.payload.chunks(17) {
                 w_small.write_all(chunk).expect("write 17-byte chunk");
@@ -455,7 +465,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 .expect("decode raw deflate");
             assert_eq!(decoded, world.payload);
         }
-        "the payload is compressed with RsyncableGzipWriter before and after an early 64-byte mutation" => {
+        "the payload is compressed with RsyncableGzipWriter before and after an early 64-byte mutation" =>
+        {
             let mut gz1 = RsyncableGzipWriter::new(Vec::new(), Compression::default());
             gz1.write_all(&world.payload).expect("write gz v1");
             world.gzip_v1 = gz1.finish().expect("finish gz v1");
@@ -478,14 +489,24 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 .expect("decode rsyncable gzip");
             assert_eq!(decoded, world.payload);
         }
-        "the v2 BlockMap differential DownloadPlan reuses more than 60 percent of the mutated GZIP archive" => {
-            let bm1 = BlockMap::generate(Cursor::new(&world.gzip_v1), "v1.gz", ChunkerConfig::default())
-                .expect("blockmap v1")
-                .blockmap;
-            let bm2 = BlockMap::generate(Cursor::new(&world.gzip_v2), "v2.gz", ChunkerConfig::default())
-                .expect("blockmap v2")
-                .blockmap;
-            let plan = DownloadPlan::build(&bm1, &bm2, PlanOptions::default()).expect("download plan");
+        "the v2 BlockMap differential DownloadPlan reuses more than 60 percent of the mutated GZIP archive" =>
+        {
+            let bm1 = BlockMap::generate(
+                Cursor::new(&world.gzip_v1),
+                "v1.gz",
+                ChunkerConfig::default(),
+            )
+            .expect("blockmap v1")
+            .blockmap;
+            let bm2 = BlockMap::generate(
+                Cursor::new(&world.gzip_v2),
+                "v2.gz",
+                ChunkerConfig::default(),
+            )
+            .expect("blockmap v2")
+            .blockmap;
+            let plan =
+                DownloadPlan::build(&bm1, &bm2, PlanOptions::default()).expect("download plan");
             assert!(plan.download_bytes > 0);
             assert!(
                 plan.saved_percent() > 60.0,
@@ -501,8 +522,11 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             fs::write(dir_artifact.join("Contents/Info.plist"), b"<plist/>").expect("write plist");
 
             let file_artifact = out_dir.join("draki_1.4.2.dmg");
-            fs::write(&file_artifact, deterministic_payload(48 * 1024, 0x5555_AAAA))
-                .expect("write file artifact");
+            fs::write(
+                &file_artifact,
+                deterministic_payload(48 * 1024, 0x5555_AAAA),
+            )
+            .expect("write file artifact");
 
             world.manifest_out_dir = Some(out_dir);
             world.manifest_artifacts = vec![
@@ -540,13 +564,13 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                     .expect("write_update_manifest"),
             );
         }
-        "the file artifact entry contains a 64-char SHA-256 matching sha256_bytes and a valid gzip v2 .blockmap" => {
+        "the file artifact entry contains a 64-char SHA-256 matching sha256_bytes and a valid gzip v2 .blockmap" =>
+        {
             let out_dir = world.manifest_out_dir.as_ref().expect("out_dir");
             let manifest_path = world.manifest_path.as_ref().expect("manifest_path");
-            let manifest: UpdateManifest = serde_json::from_str(
-                &fs::read_to_string(manifest_path).expect("read manifest"),
-            )
-            .expect("parse UpdateManifest");
+            let manifest: UpdateManifest =
+                serde_json::from_str(&fs::read_to_string(manifest_path).expect("read manifest"))
+                    .expect("parse UpdateManifest");
 
             let dmg_entry = manifest
                 .artifacts
@@ -569,12 +593,12 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             assert_eq!(bm.version, "2");
             assert_eq!(bm.total_size(), dmg_bytes.len() as u64);
         }
-        "the directory artifact entry contains a deterministic SHA-256 and omits blockmap fields" => {
+        "the directory artifact entry contains a deterministic SHA-256 and omits blockmap fields" =>
+        {
             let manifest_path = world.manifest_path.as_ref().expect("manifest_path");
-            let manifest: UpdateManifest = serde_json::from_str(
-                &fs::read_to_string(manifest_path).expect("read manifest"),
-            )
-            .expect("parse UpdateManifest");
+            let manifest: UpdateManifest =
+                serde_json::from_str(&fs::read_to_string(manifest_path).expect("read manifest"))
+                    .expect("parse UpdateManifest");
             let app_entry = manifest
                 .artifacts
                 .iter()
@@ -613,7 +637,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             };
             world.bundle_output = Some(bundle_project(&options).expect("macOS bundle_project"));
         }
-        "the generated .app contains a valid Info.plist with plugin keys, URL schemes, document types, and AppIcon.icns" => {
+        "the generated .app contains a valid Info.plist with plugin keys, URL schemes, document types, and AppIcon.icns" =>
+        {
             let out = world.bundle_output.as_ref().expect("bundle_output");
             let app_path = &out.artifacts[0].path;
             assert_eq!(out.artifacts[0].format, BundleFormat::App);
@@ -622,26 +647,32 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             let icns_bytes =
                 fs::read(app_path.join("Contents/Resources/AppIcon.icns")).expect("read icns");
             assert_eq!(&icns_bytes[..4], b"icns");
-            let family = tauri_icns::IconFamily::read(Cursor::new(&icns_bytes)).expect("parse icns");
+            let family =
+                tauri_icns::IconFamily::read(Cursor::new(&icns_bytes)).expect("parse icns");
             assert!(family.available_icons().len() >= 4);
 
             let plist_val =
                 plist::Value::from_file(app_path.join("Contents/Info.plist")).expect("Info.plist");
             let dict = plist_val.as_dictionary().expect("Info.plist dict");
             assert_eq!(
-                dict.get("CFBundleIdentifier").and_then(plist::Value::as_string),
+                dict.get("CFBundleIdentifier")
+                    .and_then(plist::Value::as_string),
                 Some("dev.draki.bdd")
             );
             assert!(dict.get("NSScreenCaptureUsageDescription").is_some());
             assert!(dict.get("CFBundleURLTypes").is_some());
             assert!(dict.get("CFBundleDocumentTypes").is_some());
         }
-        "the generated .dmg carries a UDIF koly trailer, passes pure-Rust HFS+ verification, and includes /Applications and .DS_Store" => {
+        "the generated .dmg carries a UDIF koly trailer, passes pure-Rust HFS+ verification, and includes /Applications and .DS_Store" =>
+        {
             let out = world.bundle_output.as_ref().expect("bundle_output");
             let dmg_path = &out.artifacts[1].path;
             assert_eq!(out.artifacts[1].format, BundleFormat::Dmg);
             let dmg_bytes = fs::read(dmg_path).expect("read dmg");
-            assert_eq!(&dmg_bytes[dmg_bytes.len() - 512..dmg_bytes.len() - 508], b"koly");
+            assert_eq!(
+                &dmg_bytes[dmg_bytes.len() - 512..dmg_bytes.len() - 508],
+                b"koly"
+            );
 
             let mut archive = udif::DmgArchive::open(dmg_path).expect("open dmg");
             let hfs_bytes = archive.extract_main_partition().expect("extract HFS+");
@@ -662,7 +693,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 .expect("read .DS_Store");
             assert_eq!(&ds[4..8], b"Bud1");
         }
-        "standalone generate_ds_store encodes a Bud1 allocator with DSDB superblock and 5 sorted records" => {
+        "standalone generate_ds_store encodes a Bud1 allocator with DSDB superblock and 5 sorted records" =>
+        {
             let layout = DmgWindowLayout::standard("Draki BDD.app", 640, 420, 128);
             let bytes = generate_ds_store(&layout).expect("generate .DS_Store");
             assert_eq!(&bytes[0..4], &1u32.to_be_bytes());
@@ -685,7 +717,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             world.binary_path = Some(bin_path);
             world.temp_dir = Some(tmp);
         }
-        r#"bundle_project packages Linux "deb" and "appimage" twice with reversed resource ordering"# => {
+        r#"bundle_project packages Linux "deb" and "appimage" twice with reversed resource ordering"# =>
+        {
             let tmp = world.temp_dir.as_ref().expect("temp_dir");
             let mut cfg_a = sample_bundle_config();
             cfg_a.resources = vec![PathBuf::from("assets"), PathBuf::from("extra.txt")];
@@ -707,8 +740,10 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 tool_search_paths: Some(Vec::new()),
             };
 
-            world.bundle_output = Some(bundle_project(&make_opts("linux-a", cfg_a)).expect("linux-a"));
-            world.bundle_output_b = Some(bundle_project(&make_opts("linux-b", cfg_b)).expect("linux-b"));
+            world.bundle_output =
+                Some(bundle_project(&make_opts("linux-a", cfg_a)).expect("linux-a"));
+            world.bundle_output_b =
+                Some(bundle_project(&make_opts("linux-b", cfg_b)).expect("linux-b"));
         }
         "both .deb files are byte-for-byte identical with zeroed ar, gzip, and tar timestamps" => {
             let a = world.bundle_output.as_ref().expect("bundle_output");
@@ -739,7 +774,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 }
             }
         }
-        "both .AppDir.tar.gz archives are byte-for-byte identical and contain an executable AppRun launcher" => {
+        "both .AppDir.tar.gz archives are byte-for-byte identical and contain an executable AppRun launcher" =>
+        {
             let a = world.bundle_output.as_ref().expect("bundle_output");
             let b = world.bundle_output_b.as_ref().expect("bundle_output_b");
             let tar_a = fs::read(&a.artifacts[1].path).expect("read appdir a");
@@ -749,7 +785,11 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             let mut found_apprun = false;
             for entry in archive.entries().expect("appdir entries") {
                 let mut entry = entry.expect("entry");
-                let path = entry.path().expect("path").to_string_lossy().replace('\\', "/");
+                let path = entry
+                    .path()
+                    .expect("path")
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 if path.ends_with("/AppRun") {
                     found_apprun = true;
                     assert_eq!(entry.header().mode().expect("mode") & 0o777, 0o755);
@@ -760,7 +800,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             }
             assert!(found_apprun, "AppRun launcher missing from AppDir.tar.gz");
         }
-        "the .deb archive contains valid debian-binary, control metadata, usr/bin binary, and desktop MIME types" => {
+        "the .deb archive contains valid debian-binary, control metadata, usr/bin binary, and desktop MIME types" =>
+        {
             let a = world.bundle_output.as_ref().expect("bundle_output");
             let deb = fs::read(&a.artifacts[0].path).expect("read deb");
             let mut reader = ar::Archive::new(Cursor::new(&deb));
@@ -772,7 +813,10 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 entry.read_to_end(&mut buf).expect("read entry");
                 entries.insert(name, buf);
             }
-            assert_eq!(entries.get("debian-binary").map(Vec::as_slice), Some(&b"2.0\n"[..]));
+            assert_eq!(
+                entries.get("debian-binary").map(Vec::as_slice),
+                Some(&b"2.0\n"[..])
+            );
 
             let mut control_text = String::new();
             let mut control_tar =
@@ -818,9 +862,15 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
         r#"bundle_project packages Windows "zip" twice with reversed resource ordering"# => {
             let tmp = world.temp_dir.as_ref().expect("temp_dir");
             let mut cfg_a = sample_bundle_config();
-            cfg_a.resources = vec![PathBuf::from("assets/readme.txt"), PathBuf::from("notes.txt")];
+            cfg_a.resources = vec![
+                PathBuf::from("assets/readme.txt"),
+                PathBuf::from("notes.txt"),
+            ];
             let mut cfg_b = sample_bundle_config();
-            cfg_b.resources = vec![PathBuf::from("notes.txt"), PathBuf::from("assets/readme.txt")];
+            cfg_b.resources = vec![
+                PathBuf::from("notes.txt"),
+                PathBuf::from("assets/readme.txt"),
+            ];
 
             let opts_a = BundleOptions {
                 project_dir: world.project_dir.clone().expect("project_dir"),
@@ -844,7 +894,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             world.bundle_output_b = Some(bundle_project(&opts_b).expect("win zip b"));
             world.windows_options = Some(opts_a);
         }
-        "both portable .zip archives are byte-for-byte identical with default DOS timestamps and sorted entries" => {
+        "both portable .zip archives are byte-for-byte identical with default DOS timestamps and sorted entries" =>
+        {
             let a = world.bundle_output.as_ref().expect("win a");
             let b = world.bundle_output_b.as_ref().expect("win b");
             let zip_a = fs::read(&a.artifacts[0].path).expect("read zip a");
@@ -872,7 +923,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             let script = generate_nsis_script(&opts, Path::new("nsis/setup.exe"));
             world.nsis_script = Some(script);
         }
-        r#"the NSIS script uses non-solid "SetCompressor zlib", escapes special characters, and registers URL schemes and file associations"# => {
+        r#"the NSIS script uses non-solid "SetCompressor zlib", escapes special characters, and registers URL schemes and file associations"# =>
+        {
             let nsi = world.nsis_script.as_deref().expect("nsis_script");
             assert!(nsi.contains("SetCompressor zlib"));
             assert!(!nsi.to_ascii_uppercase().contains("/SOLID"));
@@ -898,14 +950,16 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             assert!(wxs.contains(r#"Name="Installed" Type="integer" Value="1" KeyPath="yes""#));
             assert!(wxs.contains(r#"<RemoveFolder Id="RemoveInstallFolder" On="uninstall" />"#));
         }
-        "the perMachine WiX manifest clamps MSI version numbers, escapes UpgradeCode XML, and targets ProgramFiles64Folder" => {
+        "the perMachine WiX manifest clamps MSI version numbers, escapes UpgradeCode XML, and targets ProgramFiles64Folder" =>
+        {
             let wxs = world.wix_per_machine.as_deref().expect("wix_per_machine");
             assert!(wxs.contains(r#"Version="255.255.1""#));
             assert!(wxs.contains(r#"UpgradeCode="A&amp;B&lt;&quot;GUID&quot;&gt;""#));
             assert!(wxs.contains(r#"Scope="perMachine""#));
             assert!(wxs.contains(r#"<StandardDirectory Id="ProgramFiles64Folder">"#));
         }
-        r#"build_msi_installer fails cleanly with MissingExternalTool for "wix" when tool paths are empty"# => {
+        r#"build_msi_installer fails cleanly with MissingExternalTool for "wix" when tool paths are empty"# =>
+        {
             let opts = world.windows_options.as_ref().expect("windows_options");
             let err = build_msi_installer(opts).expect_err("missing wix must fail");
             assert!(matches!(
@@ -945,7 +999,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             };
             world.wasm_mount_output = Some(bundle_project(&opts).expect("wasm mount_id bundle"));
         }
-        r#"index.html mounts a "<div id=\"draki-app\"></div>" DOM root without a canvas element"# => {
+        r#"index.html mounts a "<div id=\"draki-app\"></div>" DOM root without a canvas element"# =>
+        {
             let out = world.wasm_mount_output.as_ref().expect("wasm_mount_output");
             let html = fs::read_to_string(out.artifacts[0].path.join("index.html")).expect("html");
             assert!(html.contains(r#"<div id="draki-app"></div>"#));
@@ -961,10 +1016,17 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             .expect("valid PWA manifest");
             assert_eq!(pwa["name"], "Draki BDD");
             assert_eq!(pwa["display"], "standalone");
-            assert_eq!(&fs::read(dir.join("icon-192.png")).expect("192")[..4], b"\x89PNG");
-            assert_eq!(&fs::read(dir.join("icon-512.png")).expect("512")[..4], b"\x89PNG");
+            assert_eq!(
+                &fs::read(dir.join("icon-192.png")).expect("192")[..4],
+                b"\x89PNG"
+            );
+            assert_eq!(
+                &fs::read(dir.join("icon-512.png")).expect("512")[..4],
+                b"\x89PNG"
+            );
         }
-        "bundle_project packages a WASM bundle with malicious HTML title, styles, and unsafe canvas_id" => {
+        "bundle_project packages a WASM bundle with malicious HTML title, styles, and unsafe canvas_id" =>
+        {
             let tmp = world.temp_dir.as_ref().expect("temp_dir");
             let mock_tools = tmp.path().join("mock-tools");
             create_mock_wasm_bindgen(&mock_tools);
@@ -976,7 +1038,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                     canvas_id: Some("bad} body{display:none".to_string()),
                     mount_id: None,
                     public_dir: None,
-                    optimize: false,
+                    optimize: Some(false),
                 },
                 ..BundleConfig::default()
             };
@@ -1018,7 +1080,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
 
             world.wasm_xss_output = Some(bundle_project(&opts).expect("wasm xss bundle"));
         }
-        r#"index.html escapes all HTML and style-closing payloads and falls back to safe canvas_id "draki-canvas""# => {
+        r#"index.html escapes all HTML and style-closing payloads and falls back to safe canvas_id "draki-canvas""# =>
+        {
             let out = world.wasm_xss_output.as_ref().expect("wasm_xss_output");
             let html = fs::read_to_string(out.artifacts[0].path.join("index.html")).expect("html");
             assert!(html.contains(
@@ -1030,7 +1093,10 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             assert!(!html.contains("body{display:none"));
             assert!(html.contains(r#"<canvas id="draki-canvas"></canvas>"#));
         }
-        other => panic!("Unrecognized @bundler BDD step (line {}): {other}", step.line),
+        other => panic!(
+            "Unrecognized @bundler BDD step (line {}): {other}",
+            step.line
+        ),
     }
 }
 

@@ -47,9 +47,7 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
     };
 
     let wasm_dir = options.out_dir.join("wasm");
-    if wasm_dir.exists() {
-        fs::remove_dir_all(&wasm_dir).map_err(|err| BundlerError::io(&wasm_dir, err))?;
-    }
+    crate::paths::remove_dir_within(&options.out_dir, &wasm_dir)?;
     fs::create_dir_all(&wasm_dir).map_err(|err| BundlerError::io(&wasm_dir, err))?;
     let mut cleanup = RemoveDirGuard::new(wasm_dir.clone());
 
@@ -104,21 +102,25 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
         });
     }
 
-    if options.config.wasm.optimize
+    if options.config.wasm.optimize_enabled()
         && let Some(wasm_opt) = find_tool("wasm-opt", search_paths)
     {
         let opt_tmp = wasm_dir.join(format!("{module_stem}_bg.opt.wasm"));
         let output = Command::new(&wasm_opt)
-            .args(["-Oz", "-o"])
+            .args([
+                "-Oz",
+                "--enable-bulk-memory",
+                "--enable-sign-ext",
+                "--enable-nontrapping-float-to-int",
+                "--enable-reference-types",
+                "-o",
+            ])
             .arg(&opt_tmp)
             .arg(&wasm_out_path)
             .output()
             .map_err(|err| BundlerError::io(&wasm_opt, err))?;
         if output.status.success() && opt_tmp.is_file() {
-            fs::remove_file(&wasm_out_path)
-                .map_err(|err| BundlerError::io(&wasm_out_path, err))?;
-            fs::rename(&opt_tmp, &wasm_out_path)
-                .map_err(|err| BundlerError::io(&wasm_out_path, err))?;
+            replace_file_atomic(&opt_tmp, &wasm_out_path)?;
         } else {
             let _ = fs::remove_file(&opt_tmp);
             notes.push(format!(
@@ -165,6 +167,24 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
         path: wasm_dir,
         notes,
     })
+}
+
+fn replace_file_atomic(from: &Path, to: &Path) -> Result<()> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let backup = to.with_extension("wasm.bak");
+    if to.exists() {
+        fs::rename(to, &backup).map_err(|err| BundlerError::io(to, err))?;
+    }
+    if let Err(err) = fs::rename(from, to) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, to);
+        }
+        return Err(BundlerError::io(to, err));
+    }
+    let _ = fs::remove_file(backup);
+    Ok(())
 }
 
 fn render_pwa_manifest(options: &BundleOptions) -> Result<String> {
@@ -411,7 +431,7 @@ mod tests {
             canvas_id: Some("bad} body{display:none".to_string()),
             mount_id: None,
             public_dir: None,
-            optimize: false,
+            optimize: Some(false),
         };
 
         let html = render_index_html(&opts, "demo_app");
@@ -517,8 +537,7 @@ mod tests {
              printf 'export default async function init() {}\\n' > \"$out_dir/$out_name.js\"\n",
         );
         let js_only_opts = wasm_options(&tmp, wasm_bin.clone(), Some(vec![tools_js_only]));
-        let js_only_err =
-            bundle_wasm(&js_only_opts).expect_err("js-only output must fail");
+        let js_only_err = bundle_wasm(&js_only_opts).expect_err("js-only output must fail");
         assert!(matches!(
             js_only_err,
             BundlerError::CommandFailed { ref stderr, .. }
@@ -542,8 +561,7 @@ mod tests {
              printf '\\000asm\\001\\000\\000\\000' > \"$out_dir/${out_name}_bg.wasm\"\n",
         );
         let wasm_only_opts = wasm_options(&tmp, wasm_bin, Some(vec![tools_wasm_only]));
-        let wasm_only_err =
-            bundle_wasm(&wasm_only_opts).expect_err("wasm-only output must fail");
+        let wasm_only_err = bundle_wasm(&wasm_only_opts).expect_err("wasm-only output must fail");
         assert!(matches!(
             wasm_only_err,
             BundlerError::CommandFailed { ref stderr, .. }
@@ -604,7 +622,7 @@ mod tests {
         fs::set_permissions(&wasm_opt, fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut opts = wasm_options(&tmp, wasm_bin, Some(vec![tools_dir.clone()]));
-        opts.config.wasm.optimize = true;
+        opts.config.wasm.optimize = Some(true);
         let artifact = bundle_wasm(&opts).expect("failed wasm-opt should fall back with note");
         assert_eq!(
             fs::read(artifact.path.join("demo_app_bg.wasm")).unwrap(),

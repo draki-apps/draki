@@ -39,7 +39,12 @@ draki sync            # alias: draki update
 # Compile TSX -> src/generated/mod.rs and build/run Rust binary
 draki build           # or: cargo draki build --codegen-only
 draki run
+draki dev             # watch app/, src/, components/, and draki.json css
 draki eval --entry app/page.tsx --xml
+
+# List engine targets and package native/WASM bundles
+draki targets
+draki bundle --bundles app,dmg
 ```
 
 During `draki build`, `draki run`, `draki dev`, and `draki bundle`, the CLI automatically injects `rustc` `--cfg` and `--check-cfg` flags for the active `draki.json` engine via `CARGO_ENCODED_RUSTFLAGS` (preserving any existing `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`), so Rust code can branch cleanly using either `#[cfg(engine = "iced")]` / `#[cfg(engine = "gpui")]` / `#[cfg(engine = "web")]` or the shorthand `#[cfg(iced)]` / `#[cfg(gpui)]` / `#[cfg(web)]` (as well as `cfg!(...)`) without `unexpected_cfgs` warnings.
@@ -70,20 +75,23 @@ app/**/{page,layout}.rs  ──▶  [@draki/core Contract Parser]  ──▶  ap
 app/** + components/**   ──▶  [@draki/core Partial Eval]     ──▶  Canonical H-Tree IR (IrDocument)
   (TSX, useUiState, draki_ops,  (JSX flatten + Tailwind data-*               │
    cva, twMerge, batch)        desugar + Proxy guards + router)            ├──▶ @draki/iced-core ──▶ src/generated/mod.rs (Iced 0.14)
-                                                                           └──▶ @draki/gpui-core ──▶ src/generated/mod.rs (GPUI 0.3 + gpui-component 1.1)
+                                                                           ├──▶ @draki/gpui-core ──▶ src/generated/mod.rs (GPUI 0.3 + gpui-component 1.1)
+                                                                           └──▶ @draki/web-core  ──▶ src/generated/mod.rs (Web / DOM / WebAssembly)
 ```
 
 ## Workspace Structure
 
-- `crates/draki-cli`: Pure-Rust dual-binary CLI (`draki` & `cargo-draki`) providing `init`, `add`, `sync`/`update`, `build`, `run`, and `eval`.
+- `crates/draki-cli`: Pure-Rust dual-binary CLI (`draki` & `cargo-draki`) providing `init`, `add`, `sync`/`update`, `build`, `run`, `dev`, `eval`, `targets`, and `bundle`.
+- `crates/draki-bundler`: Cross-platform packager for `.app`/`.dmg`, `.deb`/`.rpm`/AppImage, NSIS/MSI/zip, and WASM, plus Ed25519 updater manifests.
 - `crates/draki-contract`: Zero-dependency proc-macros (`#[draki_model]`, `#[draki_actions]`, `#[draki_enum]`) stripping `#[draki(set|toggle|then|on_mount)]` helper attributes while keeping Rust business modules 100% GUI-free and unit-testable.
 - `crates/draki-ops`: Zero-dependency pure Rust view operator library (`filter`, `map`, `reduce`, `contains_ci`, `select_str`, etc.) mapped 1-to-1 from TypeScript fluent `Expr<T>` handles with automatic CSE hoisting.
-- `crates/draki-runtime`: Zero-dependency, target-agnostic Rust core runtime (`Location`, `Router`, `DrakiRoute`, `RouteEvent`, `ThemeMode`, `ThemePreference`, `ThemeContext`, `ThemeMessage`, `AnimClock`) shared across all native targets.
+- `crates/draki-runtime`: Target-agnostic Rust core runtime (`Location`, `Router`, `DrakiRoute`, `RouteEvent`, theme, lifecycle, plugins, shortcuts, and `AnimClock`) shared across Iced, GPUI, and Web.
 - `crates/draki-motion`: Engine-agnostic physics & animation kernel (analytical springs, decay, FLIP layout tracking, keyframe tracks) shared by Iced and GPUI.
 - `crates/draki-chart`: Engine-agnostic pure-Rust chart engine (DisplayList scene graph, scales with negative/log support, Line/Area/Bar/Stacked/Horizontal/Combo/Donut/Scatter/Radar/Radial/Sparkline, interactive legend toggling, zoom/pan, click hit-testing, smooth data transitions, and SVG export).
 - `crates/draki-iced-core`: Feature-gated Iced 0.14 companion widgets (`default = ["host"]`; optional `motion`, `chart`, `lottie`, `devtools` features).
 - `crates/draki-gpui-core`: GPUI 0.3 + `gpui-component` 1.1 companion runtime (unified glass window bootstrap, theme sync, persistent input/textarea host, markdown rendering, motion & chart element adapters).
 - `crates/draki-web-core`: Web / DOM / WebAssembly companion runtime (declarative `WebNode` virtual DOM, CSS style engine, SSR/HTML renderer, `web-sys` browser DOM mount with RAII listener cleanup, `draki-motion` and `draki-chart` SVG adapters, and headless `WebTestDriver`).
+- `packages/draki` (`draki`): Umbrella npm facade that re-exports `@draki/core` and runs `src/runner.ts` when invoked directly.
 - `packages/core` (`@draki/core`): Target-agnostic compiler core, standard cross-backend UI primitives, contract parser, `draki_ops` fluent IR, `useUiState` & `batch()`, Tailwind + `data-[...]:` desugaring, App Router scanner, and minimal internal TSX runner.
 - `packages/chart` (`@draki/chart`): Engine-agnostic TSX chart component kit (`LineChart`, `AreaChart`, `BarChart`, `StackedBarChart`, `HorizontalBarChart`, `ComboChart`, `DonutChart`, `PieChart`, `ScatterChart`, `RadarChart`, `RadialChart`, `Sparkline`, palettes & formatters) with automatic `draki-chart` + engine adapter manifest syncing.
 - `packages/ui` (`@draki/ui`): Target-agnostic shadcn-style native component library built purely on `@draki/core`.
@@ -95,6 +103,7 @@ app/** + components/**   ──▶  [@draki/core Partial Eval]     ──▶  Ca
 - `examples/app-router-demo`: Multi-page App Router demo with nested layouts, dynamic `[section]` route, parallel `@inspector` slot, animations, Fontsource, and React Icons (`engine: "iced"`).
 - `examples/markdown-editor`: **DrakiMark** native Markdown Studio redesigned with an **iOS 26 Liquid Glass × Typora** aesthetic (`engine: "iced"`).
 - `examples/markdown-editor-gpui`: **DrakiMark GPUI** native Markdown Studio built on GPUI 0.3 + `@draki/gpui-kit` with iOS 26 Liquid Glass floating chrome and Typora editorial canvas (`engine: "gpui"`).
+- `examples/multi-window-iced`, `examples/multi-window-gpui`, `examples/showcase-iced`, `examples/showcase-gpui`, `examples/showcase-web`, `examples/gpui-wasm-counter`, `examples/gpui-wasm-charts`, and `examples/gpui-wasm-studio`: additional desktop, web, and GPUI WASM examples (12 examples total).
 
 ## Quickstart
 
@@ -105,7 +114,7 @@ pnpm install
 # 2. Run all TypeScript compiler & component kit tests
 pnpm test:ts
 
-# 3. Generate Rust UI code for all 4 demos via the Rust CLI (no build.rs)
+# 3. Generate Rust UI code for all 12 examples via the Rust CLI (no build.rs)
 pnpm build:demos
 
 # 4. Run full Rust workspace tests & clippy

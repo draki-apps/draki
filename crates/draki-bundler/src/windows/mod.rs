@@ -70,8 +70,8 @@ pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
         .compression_method(CompressionMethod::Deflated)
         .last_modified_time(zip::DateTime::default());
 
-    let bin_bytes =
-        fs::read(&options.binary_path).map_err(|err| BundlerError::io(&options.binary_path, err))?;
+    let bin_bytes = fs::read(&options.binary_path)
+        .map_err(|err| BundlerError::io(&options.binary_path, err))?;
     zip.start_file(format!("{product_name}/{exe_name}"), file_opts)?;
     zip.write_all(&bin_bytes)
         .map_err(|err| BundlerError::io(&zip_path, err))?;
@@ -87,10 +87,7 @@ pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
         let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
             message: format!("resource path has no file name: {}", src.display()),
         })?;
-        sorted_resources.push((
-            format!("{product_name}/{}", name.to_string_lossy()),
-            src,
-        ));
+        sorted_resources.push((format!("{product_name}/{}", name.to_string_lossy()), src));
     }
     sorted_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -109,29 +106,73 @@ fn add_path_to_zip(
     file_opts: SimpleFileOptions,
     zip_path: &Path,
 ) -> Result<()> {
-    let meta = fs::metadata(src).map_err(|err| BundlerError::io(src, err))?;
-    if meta.is_dir() {
-        let mut entries: Vec<_> = fs::read_dir(src)
-            .map_err(|err| BundlerError::io(src, err))?
-            .collect::<std::io::Result<Vec<_>>>()
-            .map_err(|err| BundlerError::io(src, err))?;
-        entries.sort_by(|a, b| {
-            a.file_name()
-                .to_string_lossy()
-                .cmp(&b.file_name().to_string_lossy())
-                .then_with(|| a.file_name().cmp(&b.file_name()))
-        });
-        for entry in entries {
-            let child = format!("{entry_name}/{}", entry.file_name().to_string_lossy());
-            add_path_to_zip(zip, &entry.path(), &child, file_opts, zip_path)?;
+    let root = walk_root(src);
+    add_path_to_zip_inner(
+        zip,
+        src,
+        entry_name,
+        file_opts,
+        zip_path,
+        &root,
+        &mut Vec::new(),
+    )
+}
+
+fn add_path_to_zip_inner(
+    zip: &mut ZipWriter<File>,
+    src: &Path,
+    entry_name: &str,
+    file_opts: SimpleFileOptions,
+    zip_path: &Path,
+    root: &Path,
+    stack: &mut Vec<std::path::PathBuf>,
+) -> Result<()> {
+    use crate::paths::{ClassifiedPath, classify_within};
+    match classify_within(root, src, stack)? {
+        ClassifiedPath::Dir => {
+            let mut entries: Vec<_> = fs::read_dir(src)
+                .map_err(|err| BundlerError::io(src, err))?
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|err| BundlerError::io(src, err))?;
+            entries.sort_by(|a, b| {
+                a.file_name()
+                    .to_string_lossy()
+                    .cmp(&b.file_name().to_string_lossy())
+                    .then_with(|| a.file_name().cmp(&b.file_name()))
+            });
+            for entry in entries {
+                let child = format!("{entry_name}/{}", entry.file_name().to_string_lossy());
+                add_path_to_zip_inner(
+                    zip,
+                    &entry.path(),
+                    &child,
+                    file_opts,
+                    zip_path,
+                    root,
+                    stack,
+                )?;
+            }
+            stack.pop();
         }
-    } else {
-        let bytes = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
-        zip.start_file(entry_name, file_opts)?;
-        zip.write_all(&bytes)
-            .map_err(|err| BundlerError::io(zip_path, err))?;
+        ClassifiedPath::File => {
+            stack.pop();
+            let bytes = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
+            zip.start_file(entry_name, file_opts)?;
+            zip.write_all(&bytes)
+                .map_err(|err| BundlerError::io(zip_path, err))?;
+        }
+        ClassifiedPath::Symlink { resolved, .. } => {
+            add_path_to_zip_inner(zip, &resolved, entry_name, file_opts, zip_path, root, stack)?;
+        }
     }
     Ok(())
+}
+
+fn walk_root(src: &Path) -> std::path::PathBuf {
+    match fs::symlink_metadata(src) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => src.to_path_buf(),
+        _ => src.parent().unwrap_or(src).to_path_buf(),
+    }
 }
 
 /// Generates a complete NSIS `.nsi` script including custom URL scheme registry keys
@@ -503,8 +544,9 @@ impl WixResourceRenderState {
                 ))
             };
 
-            self.out
-                .push_str(&format!("{indent}<Component Id=\"{comp_id}\" Guid=\"{guid}\">\n"));
+            self.out.push_str(&format!(
+                "{indent}<Component Id=\"{comp_id}\" Guid=\"{guid}\">\n"
+            ));
             if self.per_machine {
                 self.out.push_str(&format!(
                     "{inner_indent}<File Id=\"{file_id}\" Name=\"{esc_name}\" Source=\"{esc_src}\" KeyPath=\"yes\" />\n"
@@ -535,8 +577,9 @@ impl WixResourceRenderState {
                 "draki-component:{}:dir:{rel_dir_lower}",
                 self.raw_identifier
             ));
-            self.out
-                .push_str(&format!("{indent}<Component Id=\"{comp_id}\" Guid=\"{guid}\">\n"));
+            self.out.push_str(&format!(
+                "{indent}<Component Id=\"{comp_id}\" Guid=\"{guid}\">\n"
+            ));
             self.out.push_str(&format!(
                 "{inner_indent}<RegistryValue Root=\"HKCU\" Key=\"{}\" Name=\"{comp_id}\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n",
                 self.reg_key_prefix
@@ -614,11 +657,7 @@ fn collect_wix_resource_tree(options: &BundleOptions, raw_exe_name: &str) -> Wix
     root
 }
 
-fn collect_wix_dir_recursive(
-    dir: &Path,
-    node: &mut WixDirNode,
-    visited: &mut BTreeSet<PathBuf>,
-) {
+fn collect_wix_dir_recursive(dir: &Path, node: &mut WixDirNode, visited: &mut BTreeSet<PathBuf>) {
     let Ok(canonical) = fs::canonicalize(dir) else {
         return;
     };
@@ -868,8 +907,22 @@ fn deterministic_guid(seed: &str) -> String {
     b[8] = (b[8] & 0x3F) | 0x80; // RFC 4122 variant
     format!(
         "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -879,6 +932,8 @@ fn nsis_escape(input: &str) -> String {
         match ch {
             '$' => out.push_str("$$"),
             '"' => out.push_str("$\\\""),
+            '\'' => out.push_str("$'"),
+            '`' => out.push_str("$`"),
             '\r' => out.push_str("$\\r"),
             '\n' => out.push_str("$\\n"),
             '\t' => out.push_str("$\\t"),
@@ -900,6 +955,17 @@ fn xml_escape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nsis_escape_quotes_dollars_newlines_and_backticks() {
+        assert_eq!(nsis_escape("a$b"), "a$$b");
+        assert_eq!(nsis_escape("say 'hi' `there`"), "say $'hi$' $`there$`");
+        assert_eq!(nsis_escape("a\"b"), "a$\\\"b");
+        let escaped = nsis_escape("line\r\n");
+        assert!(!escaped.contains('\n') && !escaped.contains('\r'));
+        assert!(escaped.contains("$\\r") && escaped.contains("$\\n"));
+    }
+
     use crate::{BundleConfig, FileAssociation, WindowsBundleConfig};
     use draki_runtime::{PluginBundleMetadata, TargetPlatform};
     use tempfile::TempDir;
@@ -1130,7 +1196,10 @@ mod tests {
 
         // 1. perUser mode uses HKCU Software\Classes registry entries (no mixed-scope <ProgId>).
         let per_user = generate_wix_manifest(&opts);
-        assert!(per_user.contains("<Directory Id=\"ResourceDir_0\" Name=\"R&amp;D &apos;Assets&apos;\">"));
+        assert!(
+            per_user
+                .contains("<Directory Id=\"ResourceDir_0\" Name=\"R&amp;D &apos;Assets&apos;\">")
+        );
         assert!(per_user.contains(&format!(
             "<File Id=\"ResourceFile_0\" Name=\"a&amp;b&apos;c.txt\" Source=\"{escaped_special_src}\" />"
         )));
@@ -1138,7 +1207,9 @@ mod tests {
             !per_user.contains("<ProgId"),
             "perUser manifest must use HKCU RegistryKey instead of <ProgId> (ICE57)"
         );
-        assert!(per_user.contains("<RegistryKey Root=\"HKCU\" Key=\"Software\\Classes\\dev.draki.test.assoc.0\">"));
+        assert!(per_user.contains(
+            "<RegistryKey Root=\"HKCU\" Key=\"Software\\Classes\\dev.draki.test.assoc.0\">"
+        ));
         assert!(per_user.contains(
             "<RegistryValue Type=\"string\" Value=\"Draki &amp; &lt;Markup&gt; &quot;File&quot; &apos;1&apos;\" />"
         ));
@@ -1152,7 +1223,9 @@ mod tests {
             1,
             "duplicate extensions differing only by case/dot must be deduplicated"
         );
-        assert!(per_user.contains("<RegistryValue Type=\"string\" Name=\"dev.draki.test.assoc.0\" Value=\"\" />"));
+        assert!(per_user.contains(
+            "<RegistryValue Type=\"string\" Name=\"dev.draki.test.assoc.0\" Value=\"\" />"
+        ));
         assert!(per_user.contains("<RegistryValue Type=\"string\" Value=\"Named Fallback\" />"));
         assert!(per_user.contains(
             "<RegistryValue Type=\"string\" Value=\"Draki &amp; &quot;Co&quot; &lt;Pro&gt;\" />"
@@ -1171,8 +1244,14 @@ mod tests {
         assert!(per_machine.contains(
             "<ProgId Id=\"dev.draki.test.assoc.0\" Description=\"Draki &amp; &lt;Markup&gt; &quot;File&quot; &apos;1&apos;\" Icon=\"MainExecutable\" IconIndex=\"0\" Advertise=\"no\">"
         ));
-        assert!(per_machine.contains("<Extension Id=\"drk\" ContentType=\"application/x-draki&amp;doc\">"));
-        assert!(per_machine.contains("<Extension Id=\"md\" ContentType=\"application/x-draki&amp;doc\">"));
+        assert!(
+            per_machine
+                .contains("<Extension Id=\"drk\" ContentType=\"application/x-draki&amp;doc\">")
+        );
+        assert!(
+            per_machine
+                .contains("<Extension Id=\"md\" ContentType=\"application/x-draki&amp;doc\">")
+        );
         assert_eq!(per_machine.matches("<Extension Id=\"md\"").count(), 1);
         assert!(per_machine.contains(
             "<Verb Id=\"open\" Command=\"Open\" TargetFile=\"MainExecutable\" Argument=\"&quot;%1&quot;\" />"
