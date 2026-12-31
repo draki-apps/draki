@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { describe, test } from "node:test";
@@ -61,26 +62,138 @@ function stripCodeComments(source: string): string {
     .replace(/(^|[^:])\/\/.*$/gm, "$1");
 }
 
+const PLACEHOLDER_ASSERT_RES: readonly RegExp[] = [
+  /assert!\(\s*true\s*\)/,
+  /assert\.ok\(\s*true\s*\)/,
+  /(^|[^\w.])assert\(\s*true\s*\)/,
+];
+
+const REAL_ASSERT_RE =
+  /assert(?:!|_eq!|_ne!|\.(?:equal|deepEqual|deepStrictEqual|strictEqual|notEqual|notStrictEqual|ok|match|doesNotMatch|throws|doesNotThrow|fail|rejects))\b/;
+
+function withoutPlaceholderAsserts(code: string): string {
+  return code
+    .replace(/assert!\(\s*true\s*\)/g, "")
+    .replace(/assert\.ok\(\s*true\s*\)/g, "")
+    .replace(/(^|[^\w.])assert\(\s*true\s*\)/g, "$1");
+}
+
+function findPlaceholderSteps(rel: string, code: string): string[] {
+  const problems: string[] = [];
+  for (const pattern of PLACEHOLDER_ASSERT_RES) {
+    if (pattern.test(code)) problems.push(`${rel}: placeholder assertion ${pattern}`);
+  }
+
+  for (const match of code.matchAll(
+    /#\[test\][\s\S]{0,240}?fn\s+([A-Za-z0-9_]+)\s*(?:<[^>{]*>)?\s*\([^)]*\)\s*(?:->\s*[^{]+)?\{\s*\}/g,
+  )) {
+    problems.push(`${rel}: empty/comment-only Rust test fn ${match[1]}`);
+  }
+
+  for (const match of code.matchAll(
+    /\b(?:test|it)\(\s*(["'\`])((?:\\.|(?!\1).)*?)\1\s*,\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_][\w]*)\s*=>\s*\{\s*\}/g,
+  )) {
+    problems.push(`${rel}: empty/comment-only test callback "${match[2]}"`);
+  }
+
+  const emptyArms = [
+    ...code.matchAll(/"([^"\n]+)"\s*=>\s*\{\s*\}/g),
+    ...code.matchAll(/case\s+(["'\`])([^"'\`\n]+)\1\s*:\s*(?:\{\s*(?:break\s*;)?\s*\}|break\s*;)/g),
+  ].map((match) => match[2] ?? match[1]!);
+  const hasNonEmptyArm =
+    /"[^"\n]+"\s*=>\s*\{(?!\s*\})/.test(code) ||
+    /case\s+["'\`][^"'\`\n]+["'\`]\s*:\s*\{(?!\s*(?:break\s*;)?\s*\})/.test(code);
+  if (emptyArms.length > 0 && !hasNonEmptyArm && !REAL_ASSERT_RE.test(withoutPlaceholderAsserts(code))) {
+    for (const arm of emptyArms) {
+      problems.push(`${rel}: empty/comment-only scenario step "${arm}"`);
+    }
+  }
+
+  for (const match of code.matchAll(/"([^"\n]+)"\s*=>\s*\{\s*assert!\(\s*true\s*\)\s*;?\s*\}/g)) {
+    problems.push(`${rel}: placeholder step "${match[1]}"`);
+  }
+  return problems;
+}
+
+function assertRunnersHaveNoPlaceholderSteps(runners: string[]): void {
+  for (const rel of runners) {
+    const code = stripCodeComments(readFileSync(join(REPO_ROOT, rel), "utf8"));
+    const problems = findPlaceholderSteps(rel, code);
+    assert.deepEqual(
+      problems,
+      [],
+      `${rel} contains empty or placeholder BDD steps:\n${problems.join("\n")}`,
+    );
+  }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function featureIsExecuted(code: string, basename: string): boolean {
+  if (!code.includes(basename)) return false;
+  const executes =
+    /(?:defineFeatureSuite|run_feature_with_tag|run_feature|executeStep|execute_step|\.steps\b|for\s+(?:const\s+)?step\b)/.test(
+      code,
+    );
+  if (!executes) return false;
+
+  const escaped = escapeRegExp(basename);
+  const direct = new RegExp(
+    `(?:defineFeatureSuite|parse_feature_scenarios|parseFeatureScenarios|parse_feature_file|parse_feature|include_str!|read_to_string|readFileSync|resolve_workspace_file|resolve|join)\\s*(?:<[^>\\n]*>)?\\s*\\([\\s\\S]{0,800}${escaped}`,
+  );
+  if (direct.test(code)) return true;
+
+  const ids = new Set<string>();
+  let from = 0;
+  while (from < code.length) {
+    const idx = code.indexOf(basename, from);
+    if (idx === -1) break;
+    const before = code.slice(Math.max(0, idx - 500), idx);
+    const bindings = [
+      ...before.matchAll(/(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/g),
+      ...before.matchAll(/\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/g),
+    ];
+    const id = bindings.at(-1)?.[1];
+    if (id) ids.add(id);
+    from = idx + basename.length;
+  }
+
+  for (const id of ids) {
+    const used = new RegExp(
+      `(?:defineFeatureSuite|parse_feature_scenarios|parseFeatureScenarios|parse_feature_file|parse_feature|readFileSync|read_to_string|include_str!)\\s*(?:<[^>\\n]*>)?\\s*\\(\\s*&?\\s*${id}\\b`,
+    );
+    if (used.test(code)) return true;
+  }
+  return false;
+}
+
 function assertEverySpecLoadedByRunners(
   unitLabel: string,
   specs: string[],
   runners: string[],
   loaderPattern: RegExp,
 ): void {
+  assertRunnersHaveNoPlaceholderSteps(runners);
   const runnerSources = runners.map((rel) => ({
     rel,
     code: stripCodeComments(readFileSync(join(REPO_ROOT, rel), "utf8")),
   }));
 
   for (const spec of specs) {
-    assert.ok(existsSync(join(REPO_ROOT, spec)), `Missing Gherkin spec for ${unitLabel}: ${spec}`);
+    const specPath = join(REPO_ROOT, spec);
+    assert.ok(existsSync(specPath), `Missing Gherkin spec for ${unitLabel}: ${spec}`);
+    const parsed = parseGherkinFeature(readFileSync(specPath, "utf8"));
+    assert.ok(parsed.scenarios.length > 0, `Feature ${spec} has zero scenarios`);
     const basename = spec.split("/").pop()!;
     const loaded = runnerSources.some(
-      ({ code }) => code.includes(basename) && loaderPattern.test(code),
+      ({ code }) =>
+        code.includes(basename) && loaderPattern.test(code) && featureIsExecuted(code, basename),
     );
     assert.ok(
       loaded,
-      `${unitLabel}: registered spec "${spec}" is not loaded by an executable runner call in [${runners.join(", ")}]`,
+      `${unitLabel}: registered spec "${spec}" is not executed by a step runner in [${runners.join(", ")}] (a comment mention is not enough)`,
     );
   }
 }
@@ -258,11 +371,29 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
       scripts: Record<string, string>;
     };
     const testTsCmd = rootPkg.scripts["test:ts"] ?? "";
-    const testTokens = new Set(testTsCmd.split(/\s+/));
-
+    assert.match(
+      testTsCmd,
+      /scripts\/run-ts-tests\.mjs/,
+      "Root package.json scripts['test:ts'] must run scripts/run-ts-tests.mjs",
+    );
+    const listed = spawnSync(process.execPath, ["scripts/run-ts-tests.mjs", "--list"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    assert.equal(listed.status, 0, listed.stderr || listed.stdout);
+    const discovered = new Set(
+      (listed.stdout ?? "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0),
+    );
     assert.ok(
-      testTokens.has("tests/bdd/bdd_coverage_audit.test.ts"),
-      "Root package.json scripts['test:ts'] must include tests/bdd/bdd_coverage_audit.test.ts",
+      discovered.size >= 44,
+      `scripts/run-ts-tests.mjs must discover at least 44 test files, found ${discovered.size}`,
+    );
+    assert.ok(
+      discovered.has("tests/bdd/bdd_coverage_audit.test.ts"),
+      "scripts/run-ts-tests.mjs must discover tests/bdd/bdd_coverage_audit.test.ts",
     );
 
     for (const pkg of actualPackages) {
@@ -274,8 +405,8 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
       );
       for (const runner of runners) {
         assert.ok(
-          testTokens.has(runner),
-          `TS BDD runner ${runner} is NOT registered in root package.json scripts['test:ts']`,
+          discovered.has(runner),
+          `TS BDD runner ${runner} is NOT discovered by scripts/run-ts-tests.mjs`,
         );
       }
       assertEverySpecLoadedByRunners(`package @draki/${pkg}`, specs, runners, TS_LOADER_RE);

@@ -21,10 +21,37 @@
     "tsx"
   ],
   "files": [
-    "src"
+    "dist",
+    "README.md"
   ],
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      },
+      "./compiler": {
+        "types": "./dist/compiler.d.ts",
+        "import": "./dist/compiler.js"
+      },
+      "./loader": {
+        "types": "./dist/loader.d.ts",
+        "import": "./dist/loader.js"
+      },
+      "./shiki": {
+        "types": "./dist/shiki.d.ts",
+        "import": "./dist/shiki.js"
+      },
+      "./prose": {
+        "types": "./dist/prose.d.ts",
+        "import": "./dist/prose.js"
+      },
+      "./types": {
+        "types": "./dist/mdx.d.ts",
+        "import": "./dist/mdx.d.ts"
+      }
+    }
   },
   "exports": {
     ".": "./src/index.ts",

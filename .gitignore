@@ -9,6 +9,9 @@ Cargo.lock
 # JavaScript / pnpm
 node_modules/
 
+# Compiled npm package output (`pnpm build:packages`)
+packages/*/dist/
+
 # Temp dumps
 *.generated.rs
 *.ir.json

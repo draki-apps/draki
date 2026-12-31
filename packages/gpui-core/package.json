@@ -21,10 +21,21 @@
     "native-ui"
   ],
   "files": [
-    "src"
+    "dist",
+    "README.md"
   ],
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      },
+      "./primitives": {
+        "types": "./dist/primitives.d.ts",
+        "import": "./dist/primitives.js"
+      }
+    }
   },
   "exports": {
     ".": "./src/index.ts",

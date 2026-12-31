@@ -34,6 +34,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build npm packages
+        run: pnpm build:packages
+
       - name: Publish workspace packages to npm (OIDC + Provenance)
         shell: bash
         run: |

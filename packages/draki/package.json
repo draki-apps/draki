@@ -1,7 +1,7 @@
 {
   "name": "draki",
   "version": "0.1.0",
-  "description": "Draki — compile-time TSX-to-Native declarative routing and view framework for Rust UI engines (Iced, GPUI, Web/WASM)",
+  "description": "Draki \u2014 compile-time TSX-to-Native declarative routing and view framework for Rust UI engines (Iced, GPUI, Web/WASM)",
   "type": "module",
   "license": "MIT",
   "homepage": "https://draki-apps.github.io/draki/",
@@ -23,10 +23,33 @@
     "wasm"
   ],
   "files": [
-    "src"
+    "dist",
+    "README.md"
   ],
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      },
+      "./jsx-runtime": {
+        "types": "./dist/jsx-runtime.d.ts",
+        "import": "./dist/jsx-runtime.js"
+      },
+      "./jsx-dev-runtime": {
+        "types": "./dist/jsx-dev-runtime.d.ts",
+        "import": "./dist/jsx-dev-runtime.js"
+      },
+      "./eval": {
+        "types": "./dist/eval.d.ts",
+        "import": "./dist/eval.js"
+      },
+      "./runner": {
+        "types": "./dist/runner.d.ts",
+        "import": "./dist/runner.js"
+      }
+    }
   },
   "exports": {
     ".": "./src/index.ts",
