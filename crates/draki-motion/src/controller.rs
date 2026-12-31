@@ -1,5 +1,8 @@
 //! Engine-agnostic animation controller state machine driving both Iced and GPUI adapters.
 
+/// Upper bound on a single frame delta so a hitch cannot skip an entire tween.
+const MAX_FRAME_DT: f32 = 1.0;
+
 use crate::curve::{LINEAR_CURVE, sample_curve, sample_track};
 use crate::layout::{LayoutDelta, LayoutRect, LayoutTracker};
 use crate::pose::{MotionPose, MotionVelocity};
@@ -382,6 +385,13 @@ impl MotionController {
 
     /// Deterministically evaluates the pose at `elapsed` seconds (used by Tween playback & DevTools scrub).
     pub fn evaluate_elapsed(&self, config: MotionConfig, elapsed: f32) -> (MotionPose, bool) {
+        if !elapsed.is_finite() {
+            return if elapsed.is_infinite() && elapsed.is_sign_positive() {
+                (self.to, false)
+            } else {
+                (self.from, true)
+            };
+        }
         let elapsed = elapsed.max(0.0);
         if elapsed < self.delay {
             return (self.from, true);
@@ -402,6 +412,46 @@ impl MotionController {
         }
     }
 
+    fn effective_repeat(&self, config: MotionConfig) -> i32 {
+        if self.interactive_override
+            || !self.active_when
+            || (self.suppress_finite_repeat && config.repeat > 0)
+        {
+            0
+        } else {
+            config.repeat
+        }
+    }
+
+    /// Wraps infinite tween clocks so `accumulated_secs` cannot grow until `dt` is absorbed.
+    fn wrap_infinite_clock(&mut self, config: MotionConfig) {
+        let duration = match config.driver {
+            TransitionDriver::Tween { duration, .. } => duration,
+            TransitionDriver::Spring(_) if self.use_keyframes && !self.interactive_override => 0.5,
+            TransitionDriver::Spring(_) => return,
+        };
+        if self.effective_repeat(config) >= 0 {
+            return;
+        }
+        if !self.accumulated_secs.is_finite() {
+            self.accumulated_secs = 0.0;
+            return;
+        }
+        let duration = if duration.is_finite() {
+            duration.max(0.001)
+        } else {
+            0.001
+        };
+        let delay = if self.delay.is_finite() { self.delay.max(0.0) } else { 0.0 };
+        if self.accumulated_secs <= delay {
+            return;
+        }
+        let cycle = if config.reverse { duration * 2.0 } else { duration };
+        let active = f64::from(self.accumulated_secs - delay);
+        let wrapped = active.rem_euclid(f64::from(cycle)) as f32;
+        self.accumulated_secs = delay + if wrapped.is_finite() { wrapped } else { 0.0 };
+    }
+
     fn evaluate_periodic(
         &self,
         config: MotionConfig,
@@ -409,28 +459,36 @@ impl MotionController {
         duration: f32,
         active_secs: f32,
     ) -> (MotionPose, bool) {
-        let active_t = active_secs / duration.max(0.001);
-        let effective_repeat = if self.interactive_override
-            || !self.active_when
-            || (self.suppress_finite_repeat && config.repeat > 0)
-        {
-            0
+        let duration = if duration.is_finite() {
+            duration.max(0.001)
         } else {
-            config.repeat
+            0.001
         };
+        if !active_secs.is_finite() {
+            return if active_secs.is_infinite() && active_secs.is_sign_positive() && self.effective_repeat(config) >= 0 {
+                let final_t = if config.reverse && (self.effective_repeat(config) % 2 == 1) {
+                    0.0
+                } else {
+                    1.0
+                };
+                (self.sample_tween_pose(config, curve, final_t), false)
+            } else {
+                (self.from, self.effective_repeat(config) < 0)
+            };
+        }
+        let active_t = f64::from(active_secs) / f64::from(duration);
+        let effective_repeat = self.effective_repeat(config);
 
         if effective_repeat < 0 {
-            let cycle = active_t.floor() as u64;
-            let frac = active_t.fract();
-            let dir_t = if config.reverse && cycle % 2 == 1 {
-                1.0 - frac
-            } else {
-                frac
-            };
+            let cycle_len = if config.reverse { 2.0 } else { 1.0 };
+            let wrapped = active_t.rem_euclid(cycle_len);
+            let cycle = wrapped.floor() as u64;
+            let frac = (wrapped - wrapped.floor()) as f32;
+            let dir_t = directional_t(config.reverse, cycle, frac);
             return (self.sample_tween_pose(config, curve, dir_t), true);
         }
 
-        let total_cycles = (effective_repeat as f32) + 1.0;
+        let total_cycles = f64::from(effective_repeat) + 1.0;
         if active_t >= total_cycles {
             let final_t = if config.reverse && (effective_repeat % 2 == 1) {
                 0.0
@@ -440,13 +498,9 @@ impl MotionController {
             return (self.sample_tween_pose(config, curve, final_t), false);
         }
 
-        let cycle = active_t.floor() as i32;
-        let frac = active_t.fract();
-        let dir_t = if config.reverse && cycle % 2 == 1 {
-            1.0 - frac
-        } else {
-            frac
-        };
+        let cycle = active_t.floor() as u64;
+        let frac = (active_t - active_t.floor()) as f32;
+        let dir_t = directional_t(config.reverse, cycle, frac);
         (self.sample_tween_pose(config, curve, dir_t), true)
     }
 
@@ -514,8 +568,7 @@ impl MotionController {
             return false;
         }
 
-        let scale = draki_runtime::anim_debug::anim_time_scale();
-        let scaled_dt = (raw_dt_secs.max(0.0)) * scale;
+        let scaled_dt = scaled_frame_dt(raw_dt_secs);
 
         let layout_running = self.layout_tracker.tick(config.layout_spring(), scaled_dt);
 
@@ -523,7 +576,12 @@ impl MotionController {
             return layout_running;
         }
 
-        self.accumulated_secs += scaled_dt;
+        if self.accumulated_secs.is_finite() && scaled_dt.is_finite() {
+            self.accumulated_secs += scaled_dt;
+        } else {
+            self.accumulated_secs = 0.0;
+        }
+        self.wrap_infinite_clock(config);
 
         if self.accumulated_secs < self.delay {
             return true;
@@ -543,13 +601,16 @@ impl MotionController {
                     && !self.interactive_override
                     && (config.repeat < 0 || self.completed_repeats < config.repeat)
                 {
-                    self.completed_repeats += 1;
-                    let prev_from = self.from;
-                    self.from = self.to;
+                    // Infinite repeats must not overflow `completed_repeats`.
+                    if config.repeat > 0 {
+                        self.completed_repeats = self.completed_repeats.saturating_add(1);
+                    }
                     if config.reverse {
-                        self.to = prev_from;
+                        std::mem::swap(&mut self.from, &mut self.to);
                     } else {
-                        self.current = prev_from;
+                        // Keep the original endpoints and replay from `from`.
+                        // Assigning `from = to` here froze every repeat after the first.
+                        self.current = self.from;
                     }
                     self.velocity = MotionVelocity::ZERO;
                     true
@@ -578,6 +639,31 @@ impl MotionController {
 
         still_running || layout_running
     }
+}
+
+fn directional_t(reverse: bool, cycle: u64, frac: f32) -> f32 {
+    let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
+    if reverse && cycle % 2 == 1 {
+        1.0 - frac
+    } else {
+        frac
+    }
+}
+
+fn scaled_frame_dt(raw_dt_secs: f32) -> f32 {
+    let raw = if raw_dt_secs.is_finite() {
+        raw_dt_secs.clamp(0.0, MAX_FRAME_DT)
+    } else if raw_dt_secs.is_infinite() && raw_dt_secs.is_sign_positive() {
+        MAX_FRAME_DT
+    } else {
+        0.0
+    };
+    let scale = draki_runtime::anim_debug::anim_time_scale();
+    if !scale.is_finite() {
+        return 0.0;
+    }
+    let scaled = raw * scale.max(0.0);
+    if scaled.is_finite() { scaled } else { MAX_FRAME_DT }
 }
 
 #[cfg(test)]
@@ -910,5 +996,117 @@ mod tests {
         assert!(!drawer.tick(zero_width_cfg, 0.3));
         assert_eq!(drawer.phase(), MotionPhase::Exited);
         assert!(!drawer.is_interactive(zero_width_cfg));
+    }
+
+    #[test]
+    fn spring_repeat_without_reverse_replays_original_endpoints() {
+        let _g = AnimDebugGuard::lock();
+        let cfg = MotionConfig {
+            initial: MotionPose::transform(0.0, 0.0, 1.0),
+            animate: MotionPose::transform(100.0, 0.0, 1.0),
+            driver: TransitionDriver::Spring(SpringParams::new(900.0, 60.0, 1.0)),
+            repeat: -1,
+            reverse: false,
+            ..MotionConfig::default()
+        };
+        let mut ctrl = MotionController::new(cfg, true);
+        let mut restarts = 0;
+        let mut saw_high = false;
+        for _ in 0..1200 {
+            ctrl.tick(cfg, 1.0 / 60.0);
+            let x = ctrl.current_pose().x;
+            assert!(x.is_finite(), "repeat pose poisoned");
+            if x > 90.0 {
+                saw_high = true;
+            } else if saw_high && x < 15.0 {
+                restarts += 1;
+                saw_high = false;
+            }
+        }
+        assert!(
+            restarts >= 3,
+            "non-reversing spring must keep replaying from the original pose, restarts={restarts}"
+        );
+
+        let finite = MotionConfig {
+            repeat: 2,
+            ..cfg
+        };
+        let mut ctrl = MotionController::new(finite, true);
+        let mut restarts = 0;
+        let mut saw_high = false;
+        let mut running = true;
+        let mut frames = 0;
+        while running && frames < 2000 {
+            running = ctrl.tick(finite, 1.0 / 60.0);
+            frames += 1;
+            let x = ctrl.current_pose().x;
+            if x > 90.0 {
+                saw_high = true;
+            } else if saw_high && x < 15.0 {
+                restarts += 1;
+                saw_high = false;
+            }
+        }
+        assert!(!running, "finite repeat must settle");
+        assert_eq!(restarts, 2, "repeat=2 plays the outward trip three times");
+        assert!(ctrl.current_pose().x > 95.0);
+    }
+
+    #[test]
+    fn tween_dt_is_clamped_and_infinite_repeat_does_not_lose_precision() {
+        let _g = AnimDebugGuard::lock();
+        let cfg = MotionConfig {
+            initial: MotionPose::transform(0.0, 0.0, 1.0),
+            animate: MotionPose::transform(100.0, 0.0, 1.0),
+            driver: TransitionDriver::Tween {
+                duration: 2.0,
+                curve: &LINEAR_CURVE,
+            },
+            ..MotionConfig::default()
+        };
+        let mut ctrl = MotionController::new(cfg, true);
+        assert!(ctrl.tick(cfg, f32::NAN));
+        assert!(ctrl.current_pose().approx_eq(cfg.initial));
+        assert!(ctrl.tick(cfg, f32::INFINITY));
+        assert!(
+            (ctrl.current_pose().x - 50.0).abs() < 1e-3,
+            "a hitch must clamp to 1s, got {}",
+            ctrl.current_pose().x
+        );
+
+        let loop_cfg = MotionConfig {
+            driver: TransitionDriver::Tween {
+                duration: 0.4,
+                curve: &LINEAR_CURVE,
+            },
+            repeat: -1,
+            ..cfg
+        };
+        let mut ctrl = MotionController::new(loop_cfg, true);
+        for _ in 0..4000 {
+            assert!(ctrl.tick(loop_cfg, 0.1));
+            assert!(ctrl.current_pose().x.is_finite());
+        }
+        assert!(ctrl.is_animating());
+        let before = ctrl.current_pose().x;
+        assert!(ctrl.tick(loop_cfg, 0.05));
+        assert!(
+            (ctrl.current_pose().x - before).abs() > 1.0,
+            "infinite tween clock froze at {before}"
+        );
+        let big = 10_000_000.0_f32;
+        let duration = 0.4_f32;
+        let wrapped_t = (f64::from(big) / f64::from(duration)).rem_euclid(1.0);
+        let small = (wrapped_t * f64::from(duration)) as f32;
+        let (huge, huge_running) = ctrl.evaluate_elapsed(loop_cfg, big);
+        let (precise, precise_running) = ctrl.evaluate_elapsed(loop_cfg, small);
+        assert!(huge_running && precise_running);
+        assert!(
+            huge.approx_eq(precise),
+            "huge scrub {} diverged from wrapped {}",
+            huge.x,
+            precise.x
+        );
     }
 }

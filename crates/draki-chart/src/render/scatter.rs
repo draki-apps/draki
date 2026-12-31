@@ -320,11 +320,9 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                 stroke: StrokeStyle::solid(col, 1.3),
             });
 
-            if spec.show_tooltip
-                && let Some(cursor) = state.cursor
-            {
+            if let Some(cursor) = state.cursor.filter(|c| c.x.is_finite() && c.y.is_finite()) {
                 let d = ((cursor.x - pt.x).powi(2) + (cursor.y - pt.y).powi(2)).sqrt();
-                if d <= (r + 14.0) && best.as_ref().is_none_or(|b| d < b.dist) {
+                if d.is_finite() && d <= (r + 14.0) && best.as_ref().is_none_or(|b| d < b.dist) {
                     best = Some(HitCandidate {
                         dist: d,
                         si,
@@ -344,23 +342,11 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     if let Some(hit) = best {
         let ser = &spec.series[hit.si];
         let col = ser.resolved_color(is_dark);
-        scene.push(DrawCommand::StrokeCircle {
-            center: hit.pt,
-            radius: hit.radius + 3.0,
-            stroke: StrokeStyle::solid(col, 2.0),
-        });
         let title = spec
             .labels
             .get(hit.pi)
             .cloned()
             .unwrap_or_else(|| ser.label.clone());
-        let mut rows = vec![
-            (col, "X".to_string(), spec.x_axis.format.format(hit.xv)),
-            (col, "Y".to_string(), spec.y_axis.format.format(hit.yv)),
-        ];
-        if let Some(sv) = hit.sv {
-            rows.push((col, "Size".to_string(), spec.y_axis.format.format(sv)));
-        }
         scene.hovered_click = Some(ChartClickEvent {
             series_index: hit.si,
             series_label: ser.label.clone(),
@@ -368,6 +354,20 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             label: title.clone(),
             value: hit.yv,
         });
-        draw_tooltip(scene, state.cursor.unwrap_or(hit.pt), &title, &rows, palette);
+        if spec.show_tooltip {
+            scene.push(DrawCommand::StrokeCircle {
+                center: hit.pt,
+                radius: hit.radius + 3.0,
+                stroke: StrokeStyle::solid(col, 2.0),
+            });
+            let mut rows = vec![
+                (col, "X".to_string(), spec.x_axis.format.format(hit.xv)),
+                (col, "Y".to_string(), spec.y_axis.format.format(hit.yv)),
+            ];
+            if let Some(sv) = hit.sv {
+                rows.push((col, "Size".to_string(), spec.y_axis.format.format(sv)));
+            }
+            draw_tooltip(scene, state.cursor.unwrap_or(hit.pt), &title, &rows, palette);
+        }
     }
 }

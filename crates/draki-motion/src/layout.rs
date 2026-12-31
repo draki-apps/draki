@@ -31,6 +31,12 @@ impl LayoutRect {
     pub fn resized_from(self, prev: Self) -> bool {
         (self.width - prev.width).abs() > 0.5 || (self.height - prev.height).abs() > 0.5
     }
+
+    /// Returns `false` when any edge is NaN or infinite so layout springs stay finite.
+    #[inline]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.width.is_finite() && self.height.is_finite()
+    }
 }
 
 /// Instantaneous visual inverse transform produced by [`LayoutTracker`] to glide a moved
@@ -164,6 +170,9 @@ impl SharedLayoutRegistry {
 
     /// Records the latest observed bounds for `layout_id` and returns the previous bounds if any.
     pub fn record(layout_id: &str, rect: LayoutRect) -> Option<LayoutRect> {
+        if !rect.is_finite() {
+            return None;
+        }
         let mut guard = Self::store()
             .lock()
             .expect("shared layout registry mutex poisoned");
@@ -252,6 +261,9 @@ impl LayoutTracker {
 
     /// Observes the element's new layout rectangle; returns `true` if a new FLIP animation started.
     pub fn observe(&mut self, rect: LayoutRect, layout_id: Option<&str>) -> bool {
+        if !rect.is_finite() {
+            return false;
+        }
         let prev = match self.last_rect {
             Some(r) => Some(r),
             None => layout_id.and_then(SharedLayoutRegistry::last),
@@ -522,5 +534,24 @@ mod tests {
         assert_eq!(store.entries.get("b").map(|e| e.rect), Some(rect_b));
         assert_eq!(store.entries.get("c").map(|e| e.rect), Some(rect_c));
         assert!(store.entries["b"].seq < store.entries["c"].seq);
+    }
+
+    #[test]
+    fn non_finite_layout_rects_are_ignored() {
+        let _g = SharedLayoutGuard::lock();
+        let mut tracker = LayoutTracker::new();
+        assert!(!tracker.observe(LayoutRect::new(f32::NAN, 1.0, 20.0, 10.0), Some("poison")));
+        assert_eq!(SharedLayoutRegistry::last("poison"), None);
+        assert!(!tracker.is_animating());
+
+        let good = LayoutRect::new(4.0, 8.0, 40.0, 16.0);
+        assert!(!tracker.observe(good, Some("poison")));
+        assert_eq!(SharedLayoutRegistry::last("poison"), Some(good));
+
+        assert!(!tracker.observe(LayoutRect::new(f32::INFINITY, 8.0, 40.0, 16.0), Some("poison")));
+        assert_eq!(SharedLayoutRegistry::last("poison"), Some(good));
+        assert!(!tracker.is_animating());
+        assert!(SharedLayoutRegistry::record("poison", LayoutRect::new(1.0, f32::NAN, 2.0, 2.0)).is_none());
+        assert_eq!(SharedLayoutRegistry::last("poison"), Some(good));
     }
 }

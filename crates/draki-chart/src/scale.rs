@@ -42,8 +42,8 @@ impl NumericScale {
         forced_min: Option<f32>,
         forced_max: Option<f32>,
     ) -> Self {
-        let mut lo = if raw_min.is_finite() { raw_min } else { 0.0 };
-        let mut hi = if raw_max.is_finite() { raw_max } else { 10.0 };
+        let mut lo = if raw_min.is_finite() { f64::from(raw_min) } else { 0.0 };
+        let mut hi = if raw_max.is_finite() { f64::from(raw_max) } else { 10.0 };
         if lo > hi {
             std::mem::swap(&mut lo, &mut hi);
         }
@@ -55,67 +55,96 @@ impl NumericScale {
                 hi = 0.0;
             }
         }
+        // Forced bounds are applied before the ordering check so an inverted
+        // `forced_min > forced_max` cannot produce a negative span.
         if let Some(fmin) = forced_min.filter(|v| v.is_finite()) {
-            lo = fmin;
+            lo = f64::from(fmin);
         }
         if let Some(fmax) = forced_max.filter(|v| v.is_finite()) {
-            hi = fmax;
+            hi = f64::from(fmax);
         }
-        if (hi - lo).abs() < 1e-6 {
-            if hi.abs() < 1e-6 {
+        if lo > hi {
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        let mut span = hi - lo;
+        if !span.is_finite() || span.abs() < 1e-6 {
+            if !lo.is_finite() || !hi.is_finite() || hi.abs() < 1e-6 {
                 lo = 0.0;
                 hi = 10.0;
             } else {
                 let pad = (hi.abs() * 0.2).max(1.0);
-                lo = if include_zero && lo >= 0.0 { 0.0 } else { lo - pad };
-                hi = if include_zero && hi <= 0.0 { 0.0 } else { hi + pad };
+                let base_lo = lo;
+                let base_hi = hi;
+                lo = if include_zero && base_lo >= 0.0 { 0.0 } else { base_lo - pad };
+                hi = if include_zero && base_hi <= 0.0 { 0.0 } else { base_hi + pad };
+                if lo > hi {
+                    std::mem::swap(&mut lo, &mut hi);
+                }
             }
+            span = hi - lo;
         }
 
-        let intervals = (tick_count - 1).max(1) as f32;
-        let raw_step = (hi - lo) / intervals;
-        let step = nice_step(raw_step);
+        let intervals = (tick_count - 1).max(1) as f64;
+        let raw_step = if span.is_finite() { (span / intervals).abs() } else { 1.0 };
+        let step = nice_step_f64(raw_step).max(1e-6);
 
         let nice_min = if forced_min.is_some() {
             lo
         } else {
             (lo / step).floor() * step
         };
-        let nice_max = if forced_max.is_some() {
+        let mut nice_max = if forced_max.is_some() {
             hi
         } else {
             (hi / step).ceil() * step
         };
-        let nice_max = if (nice_max - nice_min).abs() < 1e-6 {
-            nice_min + step
-        } else {
-            nice_max
-        };
+        if !nice_min.is_finite() || !nice_max.is_finite() || (nice_max - nice_min).abs() < 1e-6 {
+            nice_max = nice_min + step;
+        }
+        if nice_min > nice_max {
+            nice_max = nice_min + step;
+        }
+
+        let min = finite_domain(nice_min, 0.0);
+        let mut max = finite_domain(nice_max, min);
+        if !max.is_finite() || max <= min {
+            let room = if min.is_finite() { f32::MAX - min } else { 1.0 };
+            max = if room.is_finite() && room > 0.0 {
+                min + room.clamp(f32::MIN_POSITIVE, 1.0)
+            } else {
+                min
+            };
+        }
+        let step_f = finite_domain(step.abs().max(1e-6), 1.0);
 
         let mut ticks = Vec::new();
         if forced_min.is_some() || forced_max.is_some() {
             for i in 0..tick_count {
-                let frac = i as f32 / (tick_count - 1).max(1) as f32;
-                let v = nice_min + (nice_max - nice_min) * frac;
-                ticks.push(snap_zero(v, step));
+                let frac = i as f64 / (tick_count - 1).max(1) as f64;
+                let v = f64::from(min) + (f64::from(max) - f64::from(min)) * frac;
+                ticks.push(snap_zero(finite_domain(v, min), step_f));
             }
         } else {
-            let mut cur = nice_min;
-            let limit = nice_max + step * 0.001;
+            let mut cur = f64::from(min);
+            let limit = f64::from(max) + f64::from(step_f) * 0.001;
             let mut guard = 0usize;
             while cur <= limit && guard < 24 {
-                ticks.push(snap_zero(cur, step));
-                cur += step;
+                ticks.push(snap_zero(finite_domain(cur, min), step_f));
+                let next = cur + f64::from(step_f);
+                if !next.is_finite() || next <= cur {
+                    break;
+                }
+                cur = next;
                 guard += 1;
             }
             if ticks.len() < 2 {
-                ticks = vec![nice_min, nice_max];
+                ticks = vec![min, max];
             }
         }
 
         Self {
-            min: nice_min,
-            max: nice_max,
+            min,
+            max,
             scale: AxisScale::Linear,
             ticks,
         }
@@ -127,35 +156,80 @@ impl NumericScale {
         forced_min: Option<f32>,
         forced_max: Option<f32>,
     ) -> Self {
-        let mut lo = forced_min
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or_else(|| if raw_min.is_finite() && raw_min > 0.0 { raw_min } else { 1.0 });
-        let mut hi = forced_max
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or_else(|| if raw_max.is_finite() && raw_max > 0.0 { raw_max } else { 100.0 });
+        // f32 overflows `10^n` outside roughly `-38..=38` (`10^39 == inf`).
+        const EXP_MIN: i32 = -38;
+        const EXP_MAX: i32 = 38;
+        let mut lo = clamp_log_domain(
+            forced_min
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(if raw_min.is_finite() && raw_min > 0.0 { raw_min } else { 1.0 }),
+            1.0,
+        );
+        let mut hi = clamp_log_domain(
+            forced_max
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(if raw_max.is_finite() && raw_max > 0.0 { raw_max } else { 100.0 }),
+            100.0,
+        );
         if hi <= lo {
-            hi = lo * 10.0;
+            let bumped = f64::from(lo) * 10.0;
+            hi = if bumped.is_finite() {
+                clamp_log_domain(bumped as f32, lo)
+            } else {
+                lo
+            };
+            if hi <= lo {
+                lo = clamp_log_domain((f64::from(hi) / 10.0) as f32, 1.0);
+                if hi <= lo {
+                    hi = clamp_log_domain((f64::from(lo) * 10.0) as f32, 10.0);
+                }
+            }
         }
-        let min_exp = lo.log10().floor() as i32;
-        let max_exp = hi.log10().ceil().max((min_exp + 1) as f32) as i32;
-        lo = 10.0_f32.powi(min_exp);
-        hi = 10.0_f32.powi(max_exp);
+        let mut min_exp = bounded_log10_floor(lo, EXP_MIN, EXP_MAX);
+        let mut max_exp = bounded_log10_ceil(hi, EXP_MIN, EXP_MAX).max(min_exp);
+        if max_exp <= min_exp {
+            if min_exp >= EXP_MAX {
+                min_exp = EXP_MAX - 1;
+                max_exp = EXP_MAX;
+            } else {
+                max_exp = min_exp + 1;
+            }
+        }
+        let lo = 10.0_f32.powi(min_exp);
+        let hi = 10.0_f32.powi(max_exp);
 
-        let span = (max_exp - min_exp).max(1);
+        let span = max_exp.saturating_sub(min_exp).max(1);
         let exp_step = (span / 6).max(1);
         let mut ticks = Vec::new();
         let mut e = min_exp;
-        while e <= max_exp {
-            ticks.push(10.0_f32.powi(e));
-            e += exp_step;
+        let mut guard = 0usize;
+        while e <= max_exp && guard < 64 {
+            let tick = 10.0_f32.powi(e);
+            if tick.is_finite() && tick > 0.0 {
+                ticks.push(tick);
+            }
+            guard += 1;
+            match e.checked_add(exp_step) {
+                Some(next) => e = next,
+                None => break,
+            }
         }
-        if ticks.last().copied() != Some(hi) {
+        if ticks.last().copied() != Some(hi) && hi.is_finite() {
             ticks.push(hi);
+        }
+        if ticks.len() < 2 {
+            ticks.clear();
+            if lo.is_finite() {
+                ticks.push(lo);
+            }
+            if hi.is_finite() {
+                ticks.push(hi);
+            }
         }
 
         Self {
-            min: lo,
-            max: hi,
+            min: if lo.is_finite() { lo } else { 1.0 },
+            max: if hi.is_finite() && hi > lo { hi } else { 10.0 },
             scale: AxisScale::Log,
             ticks,
         }
@@ -164,27 +238,33 @@ impl NumericScale {
     /// Maps a domain value into `[0.0, 1.0]` along this scale (unclamped if outside domain).
     #[inline]
     pub fn normalize(&self, v: f32) -> f32 {
-        match self.scale {
+        if !v.is_finite() || !self.min.is_finite() || !self.max.is_finite() {
+            return 0.0;
+        }
+        let n = match self.scale {
             AxisScale::Linear => {
-                let span = self.max - self.min;
+                let span = f64::from(self.max) - f64::from(self.min);
                 if span.abs() < 1e-9 {
                     0.0
                 } else {
-                    (v - self.min) / span
+                    (f64::from(v) - f64::from(self.min)) / span
                 }
             }
             AxisScale::Log => {
-                let safe_v = v.max(self.min).max(1e-6);
-                let lo = self.min.max(1e-6).log10();
-                let hi = self.max.max(self.min * 1.01).log10();
+                let min = f64::from(self.min).max(1e-6);
+                let max = f64::from(self.max).max(min * 1.01).max(1e-6);
+                let safe_v = f64::from(v).max(min).max(1e-6);
+                let lo = min.log10();
+                let hi = max.log10();
                 let span = hi - lo;
-                if span.abs() < 1e-9 {
+                if !span.is_finite() || span.abs() < 1e-9 {
                     0.0
                 } else {
                     (safe_v.log10() - lo) / span
                 }
             }
-        }
+        };
+        if n.is_finite() { n as f32 } else { 0.0 }
     }
 
     /// Returns the baseline domain value (`0.0` clamped inside `[min, max]` for linear, `min` for log).
@@ -235,5 +315,76 @@ pub fn nice_max(raw: f32) -> f32 {
 
 #[inline]
 fn snap_zero(v: f32, step: f32) -> f32 {
-    if v.abs() < step * 1e-4 { 0.0 } else { v }
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let tol = f64::from(step).abs() * 1e-4;
+    if tol.is_finite() && f64::from(v).abs() < tol {
+        0.0
+    } else {
+        v
+    }
+}
+
+fn nice_step_f64(raw: f64) -> f64 {
+    if raw <= 0.0 || !raw.is_finite() {
+        return 1.0;
+    }
+    let exp = raw.log10().floor();
+    let mag = 10.0_f64.powf(exp);
+    if !mag.is_finite() || mag == 0.0 {
+        return 1.0;
+    }
+    let norm = raw / mag;
+    let nice = if norm <= 1.0 {
+        1.0
+    } else if norm <= 2.0 {
+        2.0
+    } else if norm <= 2.5 {
+        2.5
+    } else if norm <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    let step = nice * mag;
+    if step.is_finite() { step } else { 1.0 }
+}
+
+fn finite_domain(v: f64, fallback: f32) -> f32 {
+    if !v.is_finite() {
+        return fallback;
+    }
+    if v >= f64::from(f32::MAX) {
+        f32::MAX
+    } else if v <= f64::from(f32::MIN) {
+        f32::MIN
+    } else {
+        v as f32
+    }
+}
+
+fn clamp_log_domain(v: f32, fallback: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        return fallback;
+    }
+    v.clamp(1.0e-38, 1.0e38)
+}
+
+fn bounded_log10_floor(v: f32, exp_min: i32, exp_max: i32) -> i32 {
+    let exp = f64::from(v.max(1.0e-38)).log10().floor();
+    if exp.is_finite() {
+        (exp as i32).clamp(exp_min, exp_max)
+    } else {
+        exp_min
+    }
+}
+
+fn bounded_log10_ceil(v: f32, exp_min: i32, exp_max: i32) -> i32 {
+    let exp = f64::from(v.max(1.0e-38)).log10().ceil();
+    if exp.is_finite() {
+        (exp as i32).clamp(exp_min, exp_max)
+    } else {
+        exp_max
+    }
 }

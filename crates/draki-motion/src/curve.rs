@@ -15,20 +15,52 @@ pub const LINEAR_CURVE: [f32; 65] = {
 
 /// Linearly samples a 65-point baked easing curve LUT at normalized progress `t` in `[0, 1]`.
 pub fn sample_curve(curve: &[f32; 65], t: f32) -> f32 {
+    if !t.is_finite() {
+        let end = t.is_infinite() && t.is_sign_positive();
+        return finite_or(if end { curve[64] } else { curve[0] }, if end { 1.0 } else { 0.0 });
+    }
     let clamped = t.clamp(0.0, 1.0);
     let scaled = clamped * 64.0;
     let idx = (scaled as usize).min(63);
     let frac = scaled - idx as f32;
-    curve[idx] + (curve[idx + 1] - curve[idx]) * frac
+    let y = curve[idx] + (curve[idx + 1] - curve[idx]) * frac;
+    if y.is_finite() { y } else { clamped }
 }
 
 /// Linearly samples a 65-point baked keyframe pose track at normalized progress `t` in `[0, 1]`.
 pub fn sample_track(track: &[MotionPose; 65], t: f32) -> MotionPose {
+    if !t.is_finite() {
+        return if t.is_infinite() && t.is_sign_positive() { track[64] } else { track[0] };
+    }
     let clamped = t.clamp(0.0, 1.0);
     let scaled = clamped * 64.0;
     let idx = (scaled as usize).min(63);
     let frac = scaled - idx as f32;
-    track[idx].lerp(track[idx + 1], frac)
+    let pose = track[idx].lerp(track[idx + 1], frac);
+    if pose_is_finite(pose) {
+        pose
+    } else if clamped >= 1.0 {
+        track[64]
+    } else {
+        track[0]
+    }
+}
+
+#[inline]
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline]
+fn pose_is_finite(pose: MotionPose) -> bool {
+    pose.x.is_finite()
+        && pose.y.is_finite()
+        && pose.scale_x.is_finite()
+        && pose.scale_y.is_finite()
+        && pose.rotate.is_finite()
+        && pose.opacity.is_finite()
+        && pose.width.is_none_or(|w| w.is_finite())
+        && pose.height.is_none_or(|h| h.is_finite())
 }
 
 #[inline]
@@ -45,6 +77,12 @@ fn cubic_deriv_at(p1: f32, p2: f32, u: f32) -> f32 {
 
 /// Evaluates standard CSS/Motion `cubic-bezier(x1, y1, x2, y2)` at progress `x` in `[0, 1]`.
 pub fn evaluate_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    if !x.is_finite() {
+        return if x.is_infinite() && x.is_sign_positive() { 1.0 } else { 0.0 };
+    }
+    if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return x.clamp(0.0, 1.0);
+    }
     if x <= 0.0 {
         return 0.0;
     }
@@ -80,7 +118,8 @@ pub fn evaluate_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 
             u = (lo + hi) * 0.5;
         }
     }
-    cubic_at(y1, y2, u)
+    let y = cubic_at(y1, y2, u);
+    if y.is_finite() { y } else { x.clamp(0.0, 1.0) }
 }
 
 #[cfg(test)]
@@ -99,6 +138,9 @@ mod tests {
         assert!((sample_curve(&quad, 1.5) - 1.0).abs() < 1e-6);
         let expected_interp = 0.5 * (quad[16] + quad[17]);
         assert!((sample_curve(&quad, 16.5 / 64.0) - expected_interp).abs() < 1e-6);
+        assert_eq!(sample_curve(&quad, f32::NAN), 0.0);
+        assert!((sample_curve(&quad, f32::INFINITY) - 1.0).abs() < 1e-6);
+        assert!((sample_curve(&quad, f32::NEG_INFINITY) - 0.0).abs() < 1e-6);
 
         // sample_track interpolates between pose samples and clamps out-of-range inputs.
         let a = MotionPose::transform(0.0, 10.0, 1.0);
@@ -107,6 +149,11 @@ mod tests {
         assert!(sample_track(&track, -0.25).approx_eq(a));
         assert!(sample_track(&track, 1.25).approx_eq(b));
         assert!(sample_track(&track, 0.5 / 64.0).approx_eq(a.lerp(b, 0.5 / 64.0)));
+        assert!(sample_track(&track, f32::NAN).approx_eq(a));
+        assert!(sample_track(&track, f32::INFINITY).approx_eq(b));
+        assert_eq!(evaluate_cubic_bezier(f32::NAN, 1.0, 0.36, 1.0, 0.4), 0.4);
+        assert_eq!(evaluate_cubic_bezier(0.22, 1.0, 0.36, 1.0, f32::NAN), 0.0);
+        assert_eq!(evaluate_cubic_bezier(0.22, 1.0, 0.36, 1.0, f32::INFINITY), 1.0);
 
         // Cubic-bezier boundaries, linear fast-path, and exact parametric identity B_y(u) at B_x(u).
         assert_eq!(evaluate_cubic_bezier(0.22, 1.0, 0.36, 1.0, -0.2), 0.0);

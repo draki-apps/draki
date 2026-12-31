@@ -6,8 +6,8 @@ use crate::scene::{ChartScene, DrawCommand, PathCmd, TextAlignH, TextAlignV};
 
 /// Serializes a rendered [`ChartScene`] display list into a standalone SVG 1.1 document.
 pub fn scene_to_svg(scene: &ChartScene) -> String {
-    let w = scene.size.width.max(1.0);
-    let h = scene.size.height.max(1.0);
+    let w = svg_num(scene.size.width).max(1.0);
+    let h = svg_num(scene.size.height).max(1.0);
     let mut out = String::with_capacity(scene.commands.len() * 64 + 128);
     let mut defs = String::new();
     let mut body = String::new();
@@ -22,7 +22,7 @@ pub fn scene_to_svg(scene: &ChartScene) -> String {
                 let _ = write!(
                     defs,
                     r#"<clipPath id="{id}"><rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}"/></clipPath>"#,
-                    rect.x, rect.y, rect.width, rect.height
+                    svg_num(rect.x), svg_num(rect.y), svg_num(rect.width), svg_num(rect.height)
                 );
                 let _ = write!(body, r#"<g clip-path="url(#{id})">"#);
                 open_clips += 1;
@@ -45,7 +45,7 @@ pub fn scene_to_svg(scene: &ChartScene) -> String {
                 let d = format_path_d(commands);
                 let dash = stroke
                     .dash
-                    .map(|[a, b]| format!(r#" stroke-dasharray="{a:.1} {b:.1}""#))
+                    .map(|[a, b]| format!(r#" stroke-dasharray="{:.1} {:.1}""#, svg_num(a), svg_num(b)))
                     .unwrap_or_default();
                 let cap = if stroke.round_cap { "round" } else { "butt" };
                 let join = if stroke.round_join { "round" } else { "miter" };
@@ -53,7 +53,7 @@ pub fn scene_to_svg(scene: &ChartScene) -> String {
                     body,
                     r#"<path d="{d}" fill="none" stroke="{}" stroke-width="{:.2}" stroke-linecap="{cap}" stroke-linejoin="{join}"{dash}/>"#,
                     stroke.color.to_css_rgba(),
-                    stroke.width
+                    svg_num(stroke.width)
                 );
             }
             DrawCommand::FillRect {
@@ -64,11 +64,11 @@ pub fn scene_to_svg(scene: &ChartScene) -> String {
                 let _ = write!(
                     body,
                     r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" rx="{:.2}" fill="{}"/>"#,
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    radius,
+                    svg_num(rect.x),
+                    svg_num(rect.y),
+                    svg_num(rect.width),
+                    svg_num(rect.height),
+                    svg_num(*radius),
                     color.to_css_rgba()
                 );
             }
@@ -80,13 +80,13 @@ pub fn scene_to_svg(scene: &ChartScene) -> String {
                 let _ = write!(
                     body,
                     r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" rx="{:.2}" fill="none" stroke="{}" stroke-width="{:.2}"/>"#,
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    radius,
+                    svg_num(rect.x),
+                    svg_num(rect.y),
+                    svg_num(rect.width),
+                    svg_num(rect.height),
+                    svg_num(*radius),
                     stroke.color.to_css_rgba(),
-                    stroke.width
+                    svg_num(stroke.width)
                 );
             }
             DrawCommand::FillCircle {
@@ -97,9 +97,9 @@ pub fn scene_to_svg(scene: &ChartScene) -> String {
                 let _ = write!(
                     body,
                     r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="{}"/>"#,
-                    center.x,
-                    center.y,
-                    radius,
+                    svg_num(center.x),
+                    svg_num(center.y),
+                    svg_num(*radius),
                     color.to_css_rgba()
                 );
             }
@@ -111,27 +111,27 @@ pub fn scene_to_svg(scene: &ChartScene) -> String {
                 let _ = write!(
                     body,
                     r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="none" stroke="{}" stroke-width="{:.2}"/>"#,
-                    center.x,
-                    center.y,
-                    radius,
+                    svg_num(center.x),
+                    svg_num(center.y),
+                    svg_num(*radius),
                     stroke.color.to_css_rgba(),
-                    stroke.width
+                    svg_num(stroke.width)
                 );
             }
             DrawCommand::Line { from, to, stroke } => {
                 let dash = stroke
                     .dash
-                    .map(|[a, b]| format!(r#" stroke-dasharray="{a:.1} {b:.1}""#))
+                    .map(|[a, b]| format!(r#" stroke-dasharray="{:.1} {:.1}""#, svg_num(a), svg_num(b)))
                     .unwrap_or_default();
                 let _ = write!(
                     body,
                     r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{}" stroke-width="{:.2}"{dash}/>"#,
-                    from.x,
-                    from.y,
-                    to.x,
-                    to.y,
+                    svg_num(from.x),
+                    svg_num(from.y),
+                    svg_num(to.x),
+                    svg_num(to.y),
                     stroke.color.to_css_rgba(),
-                    stroke.width
+                    svg_num(stroke.width)
                 );
             }
             DrawCommand::Text(t) => {
@@ -153,10 +153,10 @@ pub fn scene_to_svg(scene: &ChartScene) -> String {
                 let _ = write!(
                     body,
                     r#"<text x="{:.2}" y="{:.2}" fill="{}" font-size="{:.1}" font-family="system-ui, sans-serif" text-anchor="{anchor}" dominant-baseline="{baseline}"{weight}>{}</text>"#,
-                    t.position.x,
-                    t.position.y,
+                    svg_num(t.position.x),
+                    svg_num(t.position.y),
                     t.color.to_css_rgba(),
-                    t.size,
+                    svg_num(t.size),
                     escape_xml(&t.content)
                 );
             }
@@ -185,16 +185,16 @@ fn format_path_d(commands: &[PathCmd]) -> String {
     for cmd in commands {
         match *cmd {
             PathCmd::MoveTo(p) => {
-                let _ = write!(d, "M{:.2} {:.2} ", p.x, p.y);
+                let _ = write!(d, "M{:.2} {:.2} ", svg_num(p.x), svg_num(p.y));
             }
             PathCmd::LineTo(p) => {
-                let _ = write!(d, "L{:.2} {:.2} ", p.x, p.y);
+                let _ = write!(d, "L{:.2} {:.2} ", svg_num(p.x), svg_num(p.y));
             }
             PathCmd::CubicTo { c1, c2, to } => {
                 let _ = write!(
                     d,
                     "C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} ",
-                    c1.x, c1.y, c2.x, c2.y, to.x, to.y
+                    svg_num(c1.x), svg_num(c1.y), svg_num(c2.x), svg_num(c2.y), svg_num(to.x), svg_num(to.y)
                 );
             }
             PathCmd::Close => d.push_str("Z "),
@@ -208,4 +208,9 @@ fn escape_xml(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[inline]
+fn svg_num(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
 }

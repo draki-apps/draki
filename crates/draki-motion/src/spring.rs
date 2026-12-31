@@ -11,6 +11,8 @@ use crate::pose::{MotionPose, MotionVelocity};
 
 /// Maximum single-step delta (seconds) to avoid extreme jumps after system sleep/suspend.
 const MAX_STEP_DT: f32 = 0.25;
+/// Hard cap on scrub integration steps (`MAX_STEP_DT * MAX_EVAL_STEPS` seconds).
+const MAX_EVAL_STEPS: usize = 4096;
 
 /// Settling tolerances for a single animated channel.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,7 +75,24 @@ impl SpringParams {
         dt: f32,
         tol: ChannelTolerance,
     ) -> (f32, f32, bool) {
-        let dt = dt.clamp(0.0, MAX_STEP_DT);
+        // `f32::NAN.clamp(...)` returns NaN, so reject non-finite inputs before clamping.
+        if !pos.is_finite()
+            || !target.is_finite()
+            || !vel.is_finite()
+            || !self.stiffness.is_finite()
+            || !self.damping.is_finite()
+            || !self.mass.is_finite()
+        {
+            let safe_target = if target.is_finite() { target } else { 0.0 };
+            return (safe_target, 0.0, true);
+        }
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, MAX_STEP_DT)
+        } else if dt.is_infinite() && dt.is_sign_positive() {
+            MAX_STEP_DT
+        } else {
+            0.0
+        };
         let x0 = pos - target;
         if x0.abs() <= tol.pos_eps && vel.abs() <= tol.vel_eps {
             return (target, 0.0, true);
@@ -82,44 +101,20 @@ impl SpringParams {
             return (pos, vel, false);
         }
 
-        let k = self.stiffness.max(1e-3);
-        let c = self.damping.max(1e-3);
-        let m = self.mass.max(1e-3);
-
-        let w0 = (k / m).sqrt();
-        let zeta = c / (2.0 * (k * m).sqrt());
-
-        let (x, v) = if (zeta - 1.0).abs() < 1e-4 {
-            // Critically damped: x(t) = e^(-w0*t) * (A + B*t)
-            let a = x0;
-            let b = vel + w0 * x0;
-            let exp = (-w0 * dt).exp();
-            let x = exp * (a + b * dt);
-            let v = exp * (b - w0 * (a + b * dt));
-            (x, v)
-        } else if zeta < 1.0 {
-            // Underdamped: oscillatory decay
-            let wd = w0 * (1.0 - zeta * zeta).sqrt();
-            let a = x0;
-            let b = (vel + zeta * w0 * x0) / wd;
-            let exp = (-zeta * w0 * dt).exp();
-            let (sin, cos) = (wd * dt).sin_cos();
-            let x = exp * (a * cos + b * sin);
-            let v = exp * ((-zeta * w0 * a + wd * b) * cos + (-zeta * w0 * b - wd * a) * sin);
-            (x, v)
-        } else {
-            // Overdamped: two real exponential roots
-            let gamma = w0 * (zeta * zeta - 1.0).sqrt();
-            let r1 = -w0 * zeta + gamma;
-            let r2 = -w0 * zeta - gamma;
-            let denom = r1 - r2;
-            let c1 = (vel - r2 * x0) / denom;
-            let c2 = (r1 * x0 - vel) / denom;
-            let e1 = (r1 * dt).exp();
-            let e2 = (r2 * dt).exp();
-            let x = c1 * e1 + c2 * e2;
-            let v = c1 * r1 * e1 + c2 * r2 * e2;
-            (x, v)
+        // Integrate in f64 so large `k * m` / zeta never overflow f32 or cancel.
+        let (x, v) = step_scalar_f64(
+            self.stiffness as f64,
+            self.damping as f64,
+            self.mass as f64,
+            x0 as f64,
+            vel as f64,
+            dt as f64,
+        );
+        let Some(x) = finite_f32(x) else {
+            return (target, 0.0, true);
+        };
+        let Some(v) = finite_f32(v) else {
+            return (target, 0.0, true);
         };
 
         if x.abs() <= tol.pos_eps && v.abs() <= tol.vel_eps {
@@ -132,14 +127,32 @@ impl SpringParams {
     /// Evaluates the closed-form pose at absolute `elapsed` seconds starting from `from` with
     /// initial velocity `0` (used for deterministic DevTools scrub previews).
     pub fn evaluate_pose_at(self, from: MotionPose, to: MotionPose, elapsed: f32) -> (MotionPose, bool) {
-        let t = elapsed.max(0.0);
-        // Split long scrub durations into chunks <= MAX_STEP_DT so large scrub values stay exact.
+        // Non-finite scrub times must not enter the stepper. `+Inf` is the settled end
+        // pose; NaN / -Inf match a zero-elapsed sample.
+        if !elapsed.is_finite() {
+            return if elapsed.is_infinite() && elapsed.is_sign_positive() {
+                (to, true)
+            } else {
+                (from, from.approx_eq(to))
+            };
+        }
+        if elapsed <= 0.0 {
+            return (from, from.approx_eq(to));
+        }
+        // Cap scrub length so `1e9 - 0.25 == 1e9` cannot spin forever.
+        let max_scrub = MAX_STEP_DT * MAX_EVAL_STEPS as f32;
+        let mut remaining = elapsed.min(max_scrub);
         let mut pose = from;
         let mut vel = MotionVelocity::ZERO;
-        let mut remaining = t;
         let mut settled = false;
-        while remaining > 0.0 {
+        for _ in 0..MAX_EVAL_STEPS {
+            if remaining <= 0.0 {
+                break;
+            }
             let chunk = remaining.min(MAX_STEP_DT);
+            if !chunk.is_finite() || chunk <= 0.0 {
+                break;
+            }
             let (next_pose, next_vel, done) = self.step_pose(pose, to, vel, chunk);
             pose = next_pose;
             vel = next_vel;
@@ -147,10 +160,11 @@ impl SpringParams {
             if done {
                 break;
             }
-            remaining -= chunk;
-        }
-        if t == 0.0 {
-            settled = from.approx_eq(to);
+            let next_remaining = remaining - chunk;
+            if !next_remaining.is_finite() || next_remaining >= remaining {
+                break;
+            }
+            remaining = next_remaining;
         }
         (pose, settled)
     }
@@ -229,16 +243,23 @@ impl SpringParams {
 /// - `bounce > 0.0`: underdamped (playful overshoot)
 /// - `bounce < 0.0`: overdamped (extra smooth/heavy)
 pub fn spring_from_bounce(bounce: f32, visual_duration: f32) -> SpringParams {
+    if !bounce.is_finite() || !visual_duration.is_finite() {
+        return SpringParams::SNAPPY;
+    }
     let duration = visual_duration.clamp(0.05, 5.0);
     let bounce = bounce.clamp(-0.95, 0.95);
     let mass = 1.0_f32;
     let stiffness = (TAU / duration).powi(2) * mass;
+    // `bounce` is clamped above -1, so `1 + bounce` stays >= 0.05.
     let damping_ratio = if bounce >= 0.0 {
         1.0 - bounce
     } else {
         1.0 / (1.0 + bounce)
     };
     let damping = 2.0 * damping_ratio * (stiffness * mass).sqrt();
+    if !stiffness.is_finite() || !damping.is_finite() || damping_ratio <= 0.0 {
+        return SpringParams::SNAPPY;
+    }
     SpringParams::new(stiffness, damping, mass)
 }
 
@@ -263,14 +284,31 @@ impl Default for DecayParams {
 impl DecayParams {
     /// Advances a scalar value under pure exponential friction (`v(t) = v0 * e^(-t / tau)`).
     pub fn step_scalar(self, pos: f32, vel: f32, dt: f32) -> (f32, f32, bool) {
-        let dt = dt.clamp(0.0, MAX_STEP_DT);
+        if !pos.is_finite() || !vel.is_finite() || !self.time_constant.is_finite() || !self.rest_speed.is_finite()
+        {
+            let safe_pos = if pos.is_finite() { pos } else { 0.0 };
+            return (safe_pos, 0.0, true);
+        }
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, MAX_STEP_DT)
+        } else if dt.is_infinite() && dt.is_sign_positive() {
+            MAX_STEP_DT
+        } else {
+            0.0
+        };
         let tau = self.time_constant.max(1e-3);
         if vel.abs() <= self.rest_speed {
             return (pos, 0.0, true);
         }
-        let decay = (-dt / tau).exp();
-        let next_pos = pos + vel * tau * (1.0 - decay);
-        let next_vel = vel * decay;
+        if dt <= 0.0 {
+            return (pos, vel, false);
+        }
+        let decay = (-(dt as f64) / (tau as f64)).exp();
+        let next_pos = pos as f64 + vel as f64 * tau as f64 * (1.0 - decay);
+        let next_vel = vel as f64 * decay;
+        let (Some(next_pos), Some(next_vel)) = (finite_f32(next_pos), finite_f32(next_vel)) else {
+            return (pos, 0.0, true);
+        };
         if next_vel.abs() <= self.rest_speed {
             (next_pos, 0.0, true)
         } else {
@@ -280,7 +318,79 @@ impl DecayParams {
 
     /// Computes the exact resting target position for initial `(pos, vel)`.
     pub fn projected_target(self, pos: f32, vel: f32) -> f32 {
-        pos + vel * self.time_constant.max(1e-3)
+        if !pos.is_finite() || !vel.is_finite() || !self.time_constant.is_finite() {
+            return if pos.is_finite() { pos } else { 0.0 };
+        }
+        let tau = self.time_constant.max(1e-3) as f64;
+        finite_f32(pos as f64 + vel as f64 * tau).unwrap_or(pos)
+    }
+}
+
+#[inline]
+fn finite_f32(v: f64) -> Option<f32> {
+    if v.is_finite() && v.abs() <= f64::from(f32::MAX) {
+        Some(v as f32)
+    } else {
+        None
+    }
+}
+
+/// Closed-form damped harmonic step evaluated in `f64`.
+///
+/// Overdamped roots use the stable pair `r2 = -w0 * (zeta + sqrt(zeta^2 - 1))`,
+/// `r1 = w0^2 / r2` so `zeta > 4096` does not cancel to `0` in `f32`.
+fn step_scalar_f64(stiffness: f64, damping: f64, mass: f64, x0: f64, vel: f64, dt: f64) -> (f64, f64) {
+    let k = stiffness.max(1e-3);
+    let c = damping.max(1e-3);
+    let m = mass.max(1e-3);
+    let w0 = (k / m).sqrt();
+    let zeta = c / (2.0 * (k * m).sqrt());
+    if !w0.is_finite() || !zeta.is_finite() {
+        return (0.0, 0.0);
+    }
+
+    if (zeta - 1.0).abs() < 1e-4 {
+        let a = x0;
+        let b = vel + w0 * x0;
+        let exp = (-w0 * dt).exp();
+        let x = exp * (a + b * dt);
+        let v = exp * (b - w0 * (a + b * dt));
+        (x, v)
+    } else if zeta < 1.0 {
+        let wd = w0 * (1.0 - zeta * zeta).max(0.0).sqrt();
+        if wd < 1e-8 {
+            let a = x0;
+            let b = vel + w0 * x0;
+            let exp = (-w0 * dt).exp();
+            let x = exp * (a + b * dt);
+            let v = exp * (b - w0 * (a + b * dt));
+            return (x, v);
+        }
+        let a = x0;
+        let b = (vel + zeta * w0 * x0) / wd;
+        let exp = (-zeta * w0 * dt).exp();
+        let (sin, cos) = (wd * dt).sin_cos();
+        let x = exp * (a * cos + b * sin);
+        let v = exp * ((-zeta * w0 * a + wd * b) * cos + (-zeta * w0 * b - wd * a) * sin);
+        (x, v)
+    } else {
+        let disc = (zeta * zeta - 1.0).max(0.0).sqrt();
+        let r2 = -w0 * (zeta + disc);
+        if !r2.is_finite() || r2.abs() < 1e-12 {
+            return (0.0, 0.0);
+        }
+        let r1 = (w0 * w0) / r2;
+        let denom = r1 - r2;
+        if !r1.is_finite() || !denom.is_finite() || denom.abs() < 1e-12 {
+            return (0.0, 0.0);
+        }
+        let c1 = (vel - r2 * x0) / denom;
+        let c2 = (r1 * x0 - vel) / denom;
+        let e1 = (r1 * dt).exp();
+        let e2 = (r2 * dt).exp();
+        let x = c1 * e1 + c2 * e2;
+        let v = c1 * r1 * e1 + c2 * r2 * e2;
+        (x, v)
     }
 }
 
@@ -471,5 +581,63 @@ mod tests {
 
         let (p_end, done_end) = spring.evaluate_pose_at(from, to, 2.0);
         assert!(done_end && p_end.approx_eq(to));
+    }
+
+    #[test]
+    fn non_finite_inputs_do_not_poison_spring_decay_or_scrub() {
+        let spring = SpringParams::SNAPPY;
+        let tol = ChannelTolerance::new(0.05, 0.2);
+        let (p, v, settled) = spring.step_scalar(f32::NAN, 10.0, 3.0, 0.016, tol);
+        assert!(settled && p == 10.0 && v == 0.0);
+        let (p, v, settled) = spring.step_scalar(1.0, f32::INFINITY, 0.0, 0.016, tol);
+        assert!(settled && p == 0.0 && v == 0.0);
+        let (p, v, settled) = spring.step_scalar(2.0, 10.0, f32::NAN, 0.016, tol);
+        assert!(settled && p == 10.0 && v == 0.0);
+        let (p, v, settled) = spring.step_scalar(2.0, 10.0, 1.0, f32::NAN, tol);
+        assert!(!settled && p == 2.0 && v == 1.0);
+        let poisoned = SpringParams::new(f32::NAN, 1.0, 1.0);
+        let (p, v, settled) = poisoned.step_scalar(2.0, 10.0, 1.0, 0.016, tol);
+        assert!(settled && p == 10.0 && v == 0.0);
+
+        let from = MotionPose::transform(0.0, 0.0, 1.0);
+        let to = MotionPose::transform(40.0, 0.0, 1.0);
+        let (pose, done) = spring.evaluate_pose_at(from, to, f32::INFINITY);
+        assert!(done && pose.approx_eq(to));
+        let (pose, done) = spring.evaluate_pose_at(from, to, f32::NAN);
+        assert!(!done && pose.approx_eq(from));
+        let (pose, done) = spring.evaluate_pose_at(from, to, f32::NEG_INFINITY);
+        assert!(!done && pose.approx_eq(from));
+        let (pose, done) = spring.evaluate_pose_at(from, to, -4.0);
+        assert!(!done && pose.approx_eq(from));
+        let started = std::time::Instant::now();
+        let (pose, done) = spring.evaluate_pose_at(from, to, 1.0e9);
+        assert!(started.elapsed().as_millis() < 500, "scrub of 1e9 must stay bounded");
+        assert!(done && pose.approx_eq(to) && pose.x.is_finite());
+
+        let bounce = spring_from_bounce(f32::NAN, f32::INFINITY);
+        assert!(bounce.stiffness.is_finite() && bounce.damping.is_finite() && bounce.mass.is_finite());
+
+        let decay = DecayParams::default();
+        let (p, v, settled) = decay.step_scalar(f32::NAN, 20.0, 0.1);
+        assert!(settled && p == 0.0 && v == 0.0);
+        let (p, v, settled) = decay.step_scalar(4.0, 20.0, f32::NAN);
+        assert!(!settled && p == 4.0 && v == 20.0);
+        assert_eq!(DecayParams { time_constant: f32::NAN, rest_speed: 1.0 }.projected_target(3.0, 9.0), 3.0);
+        assert!(decay.projected_target(f32::INFINITY, 1.0).is_finite());
+    }
+
+    #[test]
+    fn extreme_overdamped_zeta_and_large_mass_still_advance() {
+        // zeta ~= 5000. The naive root `-w0*zeta + w0*sqrt(zeta^2-1)` collapses to 0 in f32.
+        let spring = SpringParams::new(1.0, 10_000.0, 1.0);
+        let tol = ChannelTolerance::new(1e-4, 1e-4);
+        let (p, v, settled) = spring.step_scalar(0.0, 1.0, 0.0, MAX_STEP_DT, tol);
+        assert!(!settled, "extreme damping must not look already settled");
+        assert!(p.is_finite() && v.is_finite() && p > 0.0 && p < 1.0, "got pos={p} vel={v}");
+
+        // k*m = 1e40 overflows f32 but is exact in the f64 solver (critically damped).
+        let heavy = SpringParams::new(1.0e20, 2.0e20, 1.0e20);
+        let (p, v, settled) = heavy.step_scalar(0.0, 10.0, 0.0, 0.05, tol);
+        assert!(!settled && p.is_finite() && v.is_finite() && p > 0.0 && p < 10.0, "got {p}");
     }
 }

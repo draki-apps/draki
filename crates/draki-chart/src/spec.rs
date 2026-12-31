@@ -49,32 +49,35 @@ impl ChartColor {
             r: f32::from(r) / 255.0,
             g: f32::from(g) / 255.0,
             b: f32::from(b) / 255.0,
-            a: a.clamp(0.0, 1.0),
+            a: finite_unit(a, 1.0),
         }
     }
 
     #[inline]
     pub fn with_alpha(self, a: f32) -> Self {
         Self {
-            a: a.clamp(0.0, 1.0),
+            a: finite_unit(a, 1.0),
             ..self
         }
     }
 
     #[inline]
     pub fn scale_alpha(self, factor: f32) -> Self {
-        Self {
-            a: (self.a * factor).clamp(0.0, 1.0),
-            ..self
-        }
+        let a = if self.a.is_finite() && factor.is_finite() {
+            (self.a * factor).clamp(0.0, 1.0)
+        } else {
+            finite_unit(self.a, 1.0)
+        };
+        Self { a, ..self }
     }
 
     pub fn to_hex(self) -> String {
-        let r = (self.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let b = (self.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-        if self.a < 0.999 {
-            let a = (self.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let r = (finite_unit(self.r, 0.0) * 255.0).round() as u8;
+        let g = (finite_unit(self.g, 0.0) * 255.0).round() as u8;
+        let b = (finite_unit(self.b, 0.0) * 255.0).round() as u8;
+        let a = finite_unit(self.a, 1.0);
+        if a < 0.999 {
+            let a = (a * 255.0).round() as u8;
             format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
         } else {
             format!("#{r:02x}{g:02x}{b:02x}")
@@ -82,15 +85,21 @@ impl ChartColor {
     }
 
     pub fn to_css_rgba(self) -> String {
-        let r = (self.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let b = (self.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-        if self.a < 0.999 {
-            format!("rgba({r},{g},{b},{:.3})", self.a.clamp(0.0, 1.0))
+        let r = (finite_unit(self.r, 0.0) * 255.0).round() as u8;
+        let g = (finite_unit(self.g, 0.0) * 255.0).round() as u8;
+        let b = (finite_unit(self.b, 0.0) * 255.0).round() as u8;
+        let a = finite_unit(self.a, 1.0);
+        if a < 0.999 {
+            format!("rgba({r},{g},{b},{a:.3})")
         } else {
             format!("rgb({r},{g},{b})")
         }
     }
+}
+
+#[inline]
+fn finite_unit(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
 }
 
 /// Built-in 8-color accessible light-mode palette.

@@ -4,11 +4,13 @@
 use draki_runtime::chart_debug::LiveChartSnapshot;
 
 use crate::scene::{ChartScene, Point, Size};
-use crate::spec::{ChartClickEvent, ChartSpec, build_live_chart_snapshot};
+use crate::spec::{ChartClickEvent, ChartKind, ChartSpec, build_live_chart_snapshot};
 
 pub const CHART_ENTRANCE_DURATION_SECS: f32 = 0.65;
 pub const CHART_DATA_TRANSITION_SECS: f32 = 0.35;
 const MIN_ZOOM_SPAN: f32 = 0.08;
+/// Largest accepted frame delta. Existing transition tests step by up to `0.65s`.
+const MAX_CHART_DT: f32 = 1.0;
 
 /// Result of handling a primary pointer down event on a chart.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -63,20 +65,23 @@ impl ChartState {
     /// Synchronizes incoming `spec` series data into state, triggering a smooth transition
     /// whenever values change after initial mount. Returns `true` if a transition started.
     pub fn sync_spec(&mut self, spec: &ChartSpec) -> bool {
-        if self.hidden_series.len() != spec.series.len() {
-            self.hidden_series.resize(spec.series.len(), false);
+        let slots = hidden_slot_count(spec);
+        if self.hidden_series.len() != slots {
+            self.hidden_series.resize(slots, false);
         }
-        let incoming: Vec<Vec<f32>> = spec.series.iter().map(|s| s.values.clone()).collect();
         if !self.data_initialized {
+            let incoming = clone_series_values(spec);
             self.prev_values = incoming.clone();
             self.target_values = incoming;
             self.data_anim_elapsed = CHART_DATA_TRANSITION_SECS;
             self.data_initialized = true;
             return false;
         }
-        if series_values_eq(&incoming, &self.target_values) {
+        // Compare against the spec slices first so unchanged frames allocate nothing.
+        if series_matches_spec(&self.target_values, spec) {
             return false;
         }
+        let incoming = clone_series_values(spec);
         // Snapshot currently rendered values (prev -> previous target) before retargeting.
         let current = self.blend_internal(spec.animate);
         self.prev_values = current;
@@ -113,7 +118,19 @@ impl ChartState {
         }
 
         let scale = draki_runtime::anim_debug::anim_time_scale();
-        let step = dt_secs.max(0.0) * scale;
+        let dt = if dt_secs.is_finite() {
+            dt_secs.clamp(0.0, MAX_CHART_DT)
+        } else if dt_secs.is_infinite() && dt_secs.is_sign_positive() {
+            MAX_CHART_DT
+        } else {
+            0.0
+        };
+        let step = if scale.is_finite() {
+            let scaled = dt * scale.max(0.0);
+            if scaled.is_finite() { scaled } else { 0.0 }
+        } else {
+            0.0
+        };
         if self.elapsed < CHART_ENTRANCE_DURATION_SECS {
             self.elapsed = (self.elapsed + step).min(CHART_ENTRANCE_DURATION_SECS);
         }
@@ -243,6 +260,9 @@ impl ChartState {
 
     /// Handles pointer movement (or exit when `pos` is `None`). Returns `true` if redraw is needed.
     pub fn on_pointer_move(&mut self, pos: Option<Point>, size: Size, spec: &ChartSpec) -> bool {
+        self.recover_zoom();
+        // NaN fails every comparison, and `NaN.clamp` returns NaN — drop it before any clamp.
+        let pos = pos.filter(|p| p.x.is_finite() && p.y.is_finite());
         self.cursor = pos;
         let is_over = pos.is_some();
 
@@ -250,13 +270,20 @@ impl ChartState {
             && spec.zoomable
             && let Some(pt) = pos
         {
+            if !size.width.is_finite() || !self.pan_anchor_x.is_finite() {
+                self.was_hovered = true;
+                return true;
+            }
             let span = (self.pan_start_range.1 - self.pan_start_range.0).clamp(MIN_ZOOM_SPAN, 1.0);
-            let width = size.width.max(40.0);
+            let width = if size.width.is_finite() { size.width.max(40.0) } else { 40.0 };
             let dx_frac = (pt.x - self.pan_anchor_x) / width * span;
-            let mut next_start = self.pan_start_range.0 - dx_frac;
-            next_start = next_start.clamp(0.0, 1.0 - span);
-            self.zoom_start = next_start;
-            self.zoom_end = next_start + span;
+            if dx_frac.is_finite() && span.is_finite() {
+                let next_start = (self.pan_start_range.0 - dx_frac).clamp(0.0, (1.0 - span).max(0.0));
+                if next_start.is_finite() {
+                    self.zoom_start = next_start;
+                    self.zoom_end = (next_start + span).min(1.0);
+                }
+            }
             self.was_hovered = true;
             return true;
         }
@@ -339,22 +366,43 @@ impl ChartState {
     /// Handles scroll-wheel zoom centered on `pos.x` when `spec.zoomable` is enabled.
     /// Positive `delta_y` zooms in; negative zooms out.
     pub fn on_scroll(&mut self, pos: Point, delta_y: f32, size: Size, spec: &ChartSpec) -> bool {
-        if !spec.zoomable || delta_y.abs() < 1e-4 {
+        self.recover_zoom();
+        if !spec.zoomable || !delta_y.is_finite() || delta_y.abs() < 1e-4 {
+            return false;
+        }
+        if !pos.x.is_finite() || !pos.y.is_finite() || !size.width.is_finite() || size.width <= 0.0 {
             return false;
         }
         let anchor = (pos.x / size.width.max(1.0)).clamp(0.0, 1.0);
         let cur_span = (self.zoom_end - self.zoom_start).clamp(MIN_ZOOM_SPAN, 1.0);
+        if !anchor.is_finite() || !cur_span.is_finite() {
+            return false;
+        }
         let factor = if delta_y > 0.0 { 0.85 } else { 1.18 };
         let next_span = (cur_span * factor).clamp(MIN_ZOOM_SPAN, 1.0);
-        if (next_span - cur_span).abs() < 1e-4 {
+        if !next_span.is_finite() || (next_span - cur_span).abs() < 1e-4 {
             return false;
         }
         let domain_anchor = self.zoom_start + cur_span * anchor;
-        let mut next_start = domain_anchor - next_span * anchor;
-        next_start = next_start.clamp(0.0, 1.0 - next_span);
+        let next_start = (domain_anchor - next_span * anchor).clamp(0.0, (1.0 - next_span).max(0.0));
+        if !next_start.is_finite() {
+            return false;
+        }
         self.zoom_start = next_start;
         self.zoom_end = (next_start + next_span).min(1.0);
         true
+    }
+
+    fn recover_zoom(&mut self) {
+        if !self.zoom_start.is_finite()
+            || !self.zoom_end.is_finite()
+            || self.zoom_end < self.zoom_start
+        {
+            self.zoom_start = 0.0;
+            self.zoom_end = 1.0;
+            self.pan_start_range = (0.0, 1.0);
+            self.is_panning = false;
+        }
     }
 
     /// Reports live series snapshot to `draki_runtime::chart_debug` when changed.
@@ -367,13 +415,26 @@ impl ChartState {
     }
 }
 
-fn series_values_eq(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(sa, sb)| {
-            sa.len() == sb.len()
-                && sa
+fn clone_series_values(spec: &ChartSpec) -> Vec<Vec<f32>> {
+    spec.series.iter().map(|s| s.values.clone()).collect()
+}
+
+fn series_matches_spec(target: &[Vec<f32>], spec: &ChartSpec) -> bool {
+    target.len() == spec.series.len()
+        && target.iter().zip(spec.series.iter()).all(|(saved, series)| {
+            saved.len() == series.values.len()
+                && saved
                     .iter()
-                    .zip(sb.iter())
+                    .zip(series.values.iter())
                     .all(|(x, y)| (x.is_nan() && y.is_nan()) || x == y)
         })
+}
+
+/// Single-series donuts toggle individual slices, so hidden flags outlive `series.len()`.
+fn hidden_slot_count(spec: &ChartSpec) -> usize {
+    if spec.kind == ChartKind::Donut && spec.series.len() == 1 {
+        spec.series[0].values.len().max(1)
+    } else {
+        spec.series.len()
+    }
 }

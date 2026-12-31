@@ -248,8 +248,13 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
         draw_legend(scene, &legend_entries, spec.legend_position, palette, pad_l);
     }
 
-    // 4. Hover index calculation.
+    // 4. Hover index calculation (independent of tooltip visibility so clicks still resolve).
     let hover_info = compute_hover(&ctx);
+    let hover_visual = if spec.show_tooltip {
+        hover_info.map(|(hi, _)| hi)
+    } else {
+        None
+    };
 
     // 5. Series rendering clipped to plot bounds (with generous vertical margin for stroke caps).
     scene.push(DrawCommand::PushClip(Rect::new(
@@ -258,7 +263,7 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
         plot.width + 4.0,
         plot.height + 12.0,
     )));
-    draw_bar_series(&ctx, hover_info.map(|(hi, _)| hi), &y_fmt, scene);
+    draw_bar_series(&ctx, hover_visual, &y_fmt, scene);
     draw_line_and_area_series(&ctx, &y_fmt, is_spark, scene);
     draw_reference_lines(&ctx, scene);
     scene.push(DrawCommand::PopClip);
@@ -1002,10 +1007,10 @@ fn draw_line_and_area_series(
 }
 
 fn compute_hover(ctx: &CartesianContext<'_>) -> Option<(usize, Point)> {
-    if !ctx.spec.show_tooltip {
+    let pos = ctx.state.cursor?;
+    if !pos.x.is_finite() || !pos.y.is_finite() {
         return None;
     }
-    let pos = ctx.state.cursor?;
     if pos.x < ctx.plot.x - 8.0
         || pos.x > ctx.plot.right() + 8.0
         || pos.y < ctx.plot.y - 6.0
@@ -1036,11 +1041,13 @@ fn draw_cartesian_hover(
     scene: &mut ChartScene,
 ) {
     let hx = ctx.x_for(hi);
-    scene.push(DrawCommand::Line {
-        from: Point::new(hx, ctx.plot.y),
-        to: Point::new(hx, ctx.plot.bottom()),
-        stroke: StrokeStyle::dashed(ctx.palette.crosshair, 1.0, 3.0, 3.0),
-    });
+    if ctx.spec.show_tooltip {
+        scene.push(DrawCommand::Line {
+            from: Point::new(hx, ctx.plot.y),
+            to: Point::new(hx, ctx.plot.bottom()),
+            stroke: StrokeStyle::dashed(ctx.palette.crosshair, 1.0, 3.0, 3.0),
+        });
+    }
 
     let title = ctx
         .spec
@@ -1090,7 +1097,7 @@ fn draw_cartesian_hover(
         };
         let py = ctx.y_for_animated(plot_val, s.y_axis);
 
-        if resolved_kind != SeriesKind::Bar {
+        if ctx.spec.show_tooltip && resolved_kind != SeriesKind::Bar {
             scene.push(DrawCommand::FillCircle {
                 center: Point::new(hx, py),
                 radius: 5.4,
@@ -1135,7 +1142,7 @@ fn draw_cartesian_hover(
     if let Some((_, ev)) = best_click {
         scene.hovered_click = Some(ev);
     }
-    if !rows.is_empty() {
+    if ctx.spec.show_tooltip && !rows.is_empty() {
         draw_tooltip(scene, cursor_pos, &title, &rows, ctx.palette);
     }
 }
@@ -1259,20 +1266,17 @@ fn render_horizontal_bar(
     }
 
     let row_h = plot.height / n_rows as f32;
-    let hover_row = if spec.show_tooltip {
-        state.cursor.and_then(|pos| {
-            if plot.contains(pos) {
-                let r = (((pos.y - plot.y) / plot.height) * n_rows as f32)
-                    .floor()
-                    .clamp(0.0, (n_rows - 1) as f32) as usize;
-                Some((r, pos))
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
+    let hover_row = state.cursor.filter(|pos| pos.x.is_finite() && pos.y.is_finite()).and_then(|pos| {
+        if plot.contains(pos) {
+            let r = (((pos.y - plot.y) / plot.height) * n_rows as f32)
+                .floor()
+                .clamp(0.0, (n_rows - 1) as f32) as usize;
+            Some((r, pos))
+        } else {
+            None
+        }
+    });
+    let highlight_row = spec.show_tooltip.then_some(hover_row).flatten();
 
     for row in 0..n_rows {
         let cy = plot.y + (row as f32 + 0.5) * row_h;
@@ -1330,7 +1334,7 @@ fn render_horizontal_bar(
                 let x1 = x_for(v1);
                 let rect = Rect::new(x0.min(x1), by, (x1 - x0).abs().max(1.0), bh);
                 let base_col = spec.series[si].resolved_color(is_dark);
-                let col = if hover_row.is_some_and(|(hr, _)| hr == row) {
+                let col = if highlight_row.is_some_and(|(hr, _)| hr == row) {
                     base_col
                 } else {
                     base_col.scale_alpha(0.88)
@@ -1366,7 +1370,7 @@ fn render_horizontal_bar(
                 let vx = x_for(raw);
                 let rect = Rect::new(vx.min(zero_x), by, (vx - zero_x).abs().max(1.0), bh);
                 let base_col = spec.series[si].resolved_color(is_dark);
-                let col = if hover_row.is_some_and(|(hr, _)| hr == row) {
+                let col = if highlight_row.is_some_and(|(hr, _)| hr == row) {
                     base_col
                 } else {
                     base_col.scale_alpha(0.86)
@@ -1429,6 +1433,8 @@ fn render_horizontal_bar(
                 }
             }
         }
-        draw_tooltip(scene, cursor_pos, &title, &rows, palette);
+        if spec.show_tooltip {
+            draw_tooltip(scene, cursor_pos, &title, &rows, palette);
+        }
     }
 }
