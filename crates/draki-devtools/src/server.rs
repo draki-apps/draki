@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::hub::DevToolsHub;
+use crate::hub::{DevToolsHub, ScreenshotRequestError};
 use crate::protocol::DevToolsCommand;
 use crate::security;
 use crate::ws::{self, WsFrame};
@@ -22,6 +22,10 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const IO_POLL_TIMEOUT: Duration = Duration::from_millis(25);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_AWAIT_FRAME_TIMEOUT_MS: u64 = 2_000;
+const MIN_AWAIT_FRAME_TIMEOUT_MS: u64 = 50;
+const MAX_AWAIT_FRAME_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Local HTTP + WebSocket DevTools server. Dropping shuts down the listener and joins threads.
 pub struct DevToolsServer {
@@ -53,7 +57,9 @@ impl DevToolsServer {
         let thread_hub = Arc::clone(&hub);
         let listener_thread = thread::Builder::new()
             .name(format!("draki-devtools-{actual_port}"))
-            .spawn(move || accept_loop(listener, actual_port, thread_hub, token, thread_shutdown))?;
+            .spawn(move || {
+                accept_loop(listener, actual_port, thread_hub, token, thread_shutdown)
+            })?;
 
         Ok(Self {
             port: actual_port,
@@ -320,6 +326,45 @@ fn handle_connection(
                 body.as_bytes(),
             );
         }
+        ("GET", "/api/windows") => {
+            let body =
+                serde_json::to_string(&hub.live_windows()).unwrap_or_else(|_| "{}".to_string());
+            let _ = write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+        }
+        ("GET", "/api/screenshot") => {
+            let window_label = security::extract_query_param(req.query.as_deref(), "window");
+            match hub.request_screenshot(window_label.as_deref(), DEFAULT_SCREENSHOT_TIMEOUT) {
+                Ok(png_bytes) => {
+                    let _ = write_http_response(&mut stream, 200, "OK", "image/png", &png_bytes);
+                }
+                Err(ScreenshotRequestError::WindowNotFound(err)) => {
+                    let body = serde_json::json!({ "error": err }).to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                    );
+                }
+                Err(ScreenshotRequestError::Unavailable(err)) => {
+                    let body = serde_json::json!({ "error": err }).to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                    );
+                }
+            }
+        }
         ("GET", "/api/trace") => {
             let body = serde_json::to_string(&hub.export_trace_bundle())
                 .unwrap_or_else(|_| "{}".to_string());
@@ -378,17 +423,58 @@ fn handle_connection(
                 }
             }
         }
-        ("POST", "/api/command") => match serde_json::from_slice::<DevToolsCommand>(&req.body) {
-            Ok(cmd) => {
-                let snap = hub.apply_command(cmd);
-                let body = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
-                let _ = write_http_response(
-                    &mut stream,
-                    200,
-                    "OK",
-                    "application/json; charset=utf-8",
-                    body.as_bytes(),
-                );
+        ("POST", "/api/command") => match serde_json::from_slice::<serde_json::Value>(&req.body) {
+            Ok(raw_val) => {
+                let body_await_frame = raw_val
+                    .get("await_frame")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let query_await_frame =
+                    security::extract_query_param(req.query.as_deref(), "await_frame")
+                        .is_some_and(|v| security::is_truthy_env(&v));
+                let await_frame = body_await_frame || query_await_frame;
+                let timeout_ms = raw_val
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| {
+                        security::extract_query_param(req.query.as_deref(), "timeout_ms")
+                            .and_then(|v| v.parse::<u64>().ok())
+                    })
+                    .unwrap_or(DEFAULT_AWAIT_FRAME_TIMEOUT_MS)
+                    .clamp(MIN_AWAIT_FRAME_TIMEOUT_MS, MAX_AWAIT_FRAME_TIMEOUT_MS);
+
+                match serde_json::from_value::<DevToolsCommand>(raw_val) {
+                    Ok(cmd) => {
+                        let (mut snap, cmd_id, seq_before) = hub.apply_command_tracked(cmd);
+                        if await_frame {
+                            let _ = hub.wait_for_command_frame(
+                                cmd_id,
+                                seq_before,
+                                Duration::from_millis(timeout_ms),
+                            );
+                            snap = hub.snapshot();
+                        }
+                        let body =
+                            serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+                        let _ = write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let body = serde_json::json!({ "error": err.to_string() }).to_string();
+                        let _ = write_http_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            "application/json; charset=utf-8",
+                            body.as_bytes(),
+                        );
+                    }
+                }
             }
             Err(err) => {
                 let body = serde_json::json!({ "error": err.to_string() }).to_string();
@@ -402,12 +488,14 @@ fn handle_connection(
             }
         },
         ("GET", "/ws") => {
-            let upgrade_ok = req.headers.get("upgrade").is_some_and(|v| {
-                header_contains_token(v, "websocket")
-            });
-            let connection_ok = req.headers.get("connection").is_some_and(|v| {
-                header_contains_token(v, "upgrade")
-            });
+            let upgrade_ok = req
+                .headers
+                .get("upgrade")
+                .is_some_and(|v| header_contains_token(v, "websocket"));
+            let connection_ok = req
+                .headers
+                .get("connection")
+                .is_some_and(|v| header_contains_token(v, "upgrade"));
             let version_ok = req
                 .headers
                 .get("sec-websocket-version")
@@ -506,7 +594,6 @@ fn run_websocket_session(
     }
 }
 
-
 fn header_contains_token(value: &str, token: &str) -> bool {
     value
         .split(',')
@@ -533,7 +620,12 @@ fn read_http_request(
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(None),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
                     return Ok(None);
                 }
@@ -591,7 +683,9 @@ fn read_http_request(
     }
 
     if headers.get("transfer-encoding").is_some_and(|value| {
-        value.split(',').any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+        value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
     }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -633,7 +727,10 @@ fn read_http_request(
                 }
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
                 Err(e)
-                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
                 {
                     if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
                         return Ok(None);
@@ -803,7 +900,10 @@ mod tests {
         let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("jump snap");
         assert_eq!(snap.router.cursor, 1);
         assert_eq!(snap.router.pathname, "/docs");
-        assert_eq!(snap.router.query.get("section").map(String::as_str), Some("intro"));
+        assert_eq!(
+            snap.router.query.get("section").map(String::as_str),
+            Some("intro")
+        );
 
         // POST /api/command — SetStyleOverride
         let (status, body) = post_command(
@@ -820,7 +920,9 @@ mod tests {
         assert_eq!(status, 200);
         let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("style snap");
         assert_eq!(
-            snap.style_overrides.get("hero-card").and_then(|s| s.bg.as_deref()),
+            snap.style_overrides
+                .get("hero-card")
+                .and_then(|s| s.bg.as_deref()),
             Some("#1e293b")
         );
 
@@ -846,7 +948,9 @@ mod tests {
         assert_eq!(status, 200);
         let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("chart snap");
         assert_eq!(
-            snap.chart_overrides.get("http-test-chart").and_then(|c| c.show_grid),
+            snap.chart_overrides
+                .get("http-test-chart")
+                .and_then(|c| c.show_grid),
             Some(false)
         );
         let _ = post_command(
@@ -925,10 +1029,9 @@ mod tests {
         assert!(!initial_snap.layout_explain);
 
         // 2. Send a masked WebSocket command frame and receive the live broadcast snapshot.
-        let cmd_json = serde_json::to_string(&DevToolsCommand::ToggleLayoutExplain {
-            enabled: true,
-        })
-        .expect("serialize ws cmd");
+        let cmd_json =
+            serde_json::to_string(&DevToolsCommand::ToggleLayoutExplain { enabled: true })
+                .expect("serialize ws cmd");
         let frame = ws::encode_client_text_frame(&cmd_json, [0x11, 0x22, 0x33, 0x44]);
         stream.write_all(&frame).expect("send ws cmd");
         stream.flush().expect("flush ws cmd");
@@ -967,8 +1070,8 @@ mod tests {
 
         let dir = TempDirGuard::new("server-trace-export");
         let outside = TempDirGuard::new("server-trace-outside");
-        let hub = DevToolsHub::new("iced", "Trace API App", "{}")
-            .with_allowed_export_dir(dir.path());
+        let hub =
+            DevToolsHub::new("iced", "Trace API App", "{}").with_allowed_export_dir(dir.path());
         hub.start_recording(RecorderConfig {
             fps: 10,
             show_overlay: true,
@@ -1077,6 +1180,7 @@ mod tests {
             test_id: Some("nav-forms".into()),
             tag: Some("Link".into()),
             text: Some("Forms".into()),
+            window_label: String::new(),
             x: 16.0,
             y: 88.0,
             width: 180.0,
@@ -1091,7 +1195,10 @@ mod tests {
         let nodes: crate::protocol::LiveNodesSnapshot =
             serde_json::from_str(&nodes_body).expect("live nodes json");
         assert_eq!(nodes.frame_seq, 1);
-        assert_eq!((nodes.viewport_width, nodes.viewport_height), (1024.0, 768.0));
+        assert_eq!(
+            (nodes.viewport_width, nodes.viewport_height),
+            (1024.0, 768.0)
+        );
         assert_eq!(nodes.nodes.len(), 1);
         assert_eq!(nodes.nodes[0].test_id.as_deref(), Some("nav-forms"));
         assert_eq!(nodes.nodes[0].text.as_deref(), Some("Forms"));
@@ -1099,14 +1206,21 @@ mod tests {
         // Path traversal, outside dir, and flag-prefixed export paths are rejected with 400.
         let unsafe_cases = [
             (
-                outside.path().join("escaped.draki-trace.json").display().to_string(),
+                outside
+                    .path()
+                    .join("escaped.draki-trace.json")
+                    .display()
+                    .to_string(),
                 "outside allowed export directory",
             ),
             (
                 "../escaped.draki-trace.json".to_string(),
                 "parent directory traversal",
             ),
-            ("-flag.draki-trace.json".to_string(), "must not start with '-'"),
+            (
+                "-flag.draki-trace.json".to_string(),
+                "must not start with '-'",
+            ),
         ];
         for (unsafe_path, expected_substr) in unsafe_cases {
             let body = serde_json::json!({
@@ -1125,7 +1239,10 @@ mod tests {
                 body.len()
             );
             let (status, resp) = http_exchange(port, &req);
-            assert_eq!(status, 400, "expected 400 for unsafe path {unsafe_path}, got {resp}");
+            assert_eq!(
+                status, 400,
+                "expected 400 for unsafe path {unsafe_path}, got {resp}"
+            );
             let err_json: serde_json::Value = serde_json::from_str(&resp).expect("400 json");
             assert!(
                 err_json["error"]
@@ -1159,7 +1276,9 @@ mod tests {
         ] {
             let (_, head, _) = http_exchange_raw(port, &req);
             assert!(
-                !head.to_ascii_lowercase().contains("access-control-allow-origin"),
+                !head
+                    .to_ascii_lowercase()
+                    .contains("access-control-allow-origin"),
                 "unexpected CORS header in response for {req:?}: {head}"
             );
         }
@@ -1219,7 +1338,11 @@ mod tests {
             );
             let (status, head, body) = http_exchange_raw(port, &opt_req);
             assert_eq!(status, 403);
-            assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+            assert!(
+                !head
+                    .to_ascii_lowercase()
+                    .contains("access-control-allow-origin")
+            );
             let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 opt json");
             assert_eq!(err_json["error"], expected_error);
 
@@ -1274,7 +1397,11 @@ mod tests {
             );
             let (status, head, _) = http_exchange_raw(port, &opt_req);
             assert_eq!(status, 204);
-            assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+            assert!(
+                !head
+                    .to_ascii_lowercase()
+                    .contains("access-control-allow-origin")
+            );
 
             let get_req = format!(
                 "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\r\n"
@@ -1310,8 +1437,14 @@ mod tests {
             ),
         ] {
             let (status, body) = http_exchange(port, &dup_req);
-            assert_eq!(status, 400, "expected 400 for duplicate header request: {dup_req:?}");
-            assert!(body.contains("duplicate singleton http header"), "unexpected: {body}");
+            assert_eq!(
+                status, 400,
+                "expected 400 for duplicate header request: {dup_req:?}"
+            );
+            assert!(
+                body.contains("duplicate singleton http header"),
+                "unexpected: {body}"
+            );
         }
 
         drop(server);
@@ -1425,7 +1558,9 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .expect("timeout");
-            stream.write_all(upgrade_req.as_bytes()).expect("send ws auth");
+            stream
+                .write_all(upgrade_req.as_bytes())
+                .expect("send ws auth");
             stream.flush().expect("flush ws auth");
             let mut resp = Vec::new();
             let mut byte = [0u8; 1];
@@ -1501,6 +1636,186 @@ mod tests {
         );
         let (status, _) = http_exchange(port, &bad_version);
         assert_eq!(status, 400);
+        drop(server);
+    }
+
+    fn http_exchange_bytes(port: u16, raw_request: &str) -> (u16, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        stream.write_all(raw_request.as_bytes()).expect("write");
+        stream.flush().expect("flush");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read");
+        let split = find_subslice(&raw, b"\r\n\r\n").expect("http separator");
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status: u16 = head
+            .lines()
+            .next()
+            .expect("status line")
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("u16 status");
+        (status, head, raw[split + 4..].to_vec())
+    }
+
+    #[test]
+    fn http_windows_screenshot_and_await_frame_endpoints_work_deterministically() {
+        use crate::compositor::encode_rgba_to_png;
+        use crate::protocol::{LiveWindowInfo, LiveWindowsSnapshot};
+
+        let hub = DevToolsHub::new("gpui", "Multi-Window API", "{}");
+        hub.upsert_window_info(LiveWindowInfo {
+            label: "main".into(),
+            title: "Main Window".into(),
+            route: "/".into(),
+            visible: true,
+            focused: false,
+            viewport_width: 1200.0,
+            viewport_height: 800.0,
+            frame_seq: 0,
+            page_state_debug: "MainState".into(),
+        });
+        hub.upsert_window_info(LiveWindowInfo {
+            label: "settings".into(),
+            title: "Settings Window".into(),
+            route: "/settings".into(),
+            visible: true,
+            focused: true,
+            viewport_width: 600.0,
+            viewport_height: 450.0,
+            frame_seq: 0,
+            page_state_debug: "SettingsState".into(),
+        });
+        hub.begin_frame_nodes_for("main", 1200.0, 800.0);
+        hub.commit_frame_nodes_for("main");
+        hub.begin_frame_nodes_for("settings", 600.0, 450.0);
+        hub.commit_frame_nodes_for("settings");
+
+        let main_png = encode_rgba_to_png(4, 4, &[0x11u8; 4 * 4 * 4]).expect("main png");
+        let settings_png = encode_rgba_to_png(6, 4, &[0x77u8; 6 * 4 * 4]).expect("settings png");
+
+        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
+        let port = server.port();
+
+        // 1. GET /api/windows returns both windows with focus and viewport metadata.
+        let (status, body) = http_exchange(
+            port,
+            &format!("GET /api/windows HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        let wins: LiveWindowsSnapshot = serde_json::from_str(&body).expect("windows json");
+        assert_eq!(wins.focused_window.as_deref(), Some("settings"));
+        assert_eq!(wins.windows.len(), 2);
+        assert_eq!(wins.windows[0].label, "main");
+        assert_eq!(wins.windows[1].label, "settings");
+        assert!(wins.windows[1].focused);
+
+        // 2. GET /api/screenshot returns 503 when no frame exists, 404 for unknown window.
+        let (status, _, _) = http_exchange_bytes(
+            port,
+            &format!("GET /api/screenshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 503);
+
+        let (status, _, _) = http_exchange_bytes(
+            port,
+            &format!(
+                "GET /api/screenshot?window=missing HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert_eq!(status, 404);
+
+        // 3. Cached PNGs serve exact raw image/png bytes per window label.
+        hub.set_window_screenshot_png("main", main_png.clone());
+        hub.set_window_screenshot_png("settings", settings_png.clone());
+
+        let (status, head, bytes) = http_exchange_bytes(
+            port,
+            &format!("GET /api/screenshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        assert!(head.contains("Content-Type: image/png"));
+        assert_eq!(bytes, settings_png);
+
+        let (status, head, bytes) = http_exchange_bytes(
+            port,
+            &format!("GET /api/screenshot?window=main HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        assert!(head.contains("Content-Type: image/png"));
+        assert_eq!(bytes, main_png);
+
+        // 4. On-demand live poller fulfills GET /api/screenshot?window=settings dynamically.
+        let live_png = encode_rgba_to_png(8, 6, &[0xAAu8; 8 * 6 * 4]).expect("live png");
+        let poller_hub = Arc::clone(&hub);
+        let poller_png = live_png.clone();
+        let poller_guard = hub.register_live_poller();
+        let poller_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let reqs = poller_hub.drain_screenshot_requests_for_window("settings");
+                if !reqs.is_empty() {
+                    for req in reqs {
+                        req.respond(Ok(poller_png.clone()));
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let (status, head, bytes) = http_exchange_bytes(
+            port,
+            &format!(
+                "GET /api/screenshot?window=settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        poller_thread.join().expect("poller join");
+        assert_eq!(status, 200);
+        assert!(head.contains("Content-Type: image/png"));
+        assert_eq!(bytes, live_png);
+
+        // 5. POST /api/command with await_frame=true waits until command drains AND frame advances.
+        let await_hub = Arc::clone(&hub);
+        let await_worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let cmds = await_hub.drain_commands_for_window("main");
+                if !cmds.is_empty() {
+                    await_hub.update_state(
+                        "PostFrameState { clicked: true }".into(),
+                        String::new(),
+                        String::new(),
+                    );
+                    await_hub.begin_frame_nodes_for("main", 1200.0, 800.0);
+                    await_hub.commit_frame_nodes_for("main");
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let payload =
+            r#"{"type":"click_node","test_id":"go-btn","window_label":"main","await_frame":true}"#;
+        let req = format!(
+            "POST /api/command HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {payload}",
+            payload.len()
+        );
+        let (status, resp_body) = http_exchange(port, &req);
+        await_worker.join().expect("await worker join");
+        drop(poller_guard);
+        assert_eq!(status, 200);
+        let snap: DevToolsSnapshot = serde_json::from_str(&resp_body).expect("post-frame snap");
+        assert_eq!(snap.page_state_debug, "PostFrameState { clicked: true }");
+
         drop(server);
     }
 }

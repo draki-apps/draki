@@ -3,8 +3,8 @@
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -626,9 +626,9 @@ pub fn export_video_with_ffmpeg(
                         )));
                     }
                 }
-                stdin
-                    .flush()
-                    .map_err(|err| WriteFailure::Pipe(format!("failed flushing ffmpeg stdin: {err}")))
+                stdin.flush().map_err(|err| {
+                    WriteFailure::Pipe(format!("failed flushing ffmpeg stdin: {err}"))
+                })
             })()
         };
 
@@ -805,7 +805,14 @@ fn draw_click_ripples(canvas: &mut RgbaCanvas<'_>, overlay: &LivePointerTrailSta
         let outer_radius = 6.0 + 26.0 * eased;
         let outer_stroke = 2.6 * (1.0 - 0.35 * progress);
         let outer_alpha = 0.9 * (1.0 - progress);
-        canvas.draw_ring(ripple.x, ripple.y, outer_radius, outer_stroke, color, outer_alpha);
+        canvas.draw_ring(
+            ripple.x,
+            ripple.y,
+            outer_radius,
+            outer_stroke,
+            color,
+            outer_alpha,
+        );
 
         let inner_radius = 4.5 * (1.0 - 0.55 * progress);
         let inner_alpha = 0.95 * (1.0 - progress);
@@ -1067,7 +1074,8 @@ mod tests {
         assert_eq!(decoded, rgba);
 
         // RGB, Grayscale, and GrayscaleAlpha normalize cleanly to RGBA8888.
-        let rgb_png = encode_png_with_color_type(2, 1, png::ColorType::Rgb, &[10, 20, 30, 40, 50, 60]);
+        let rgb_png =
+            encode_png_with_color_type(2, 1, png::ColorType::Rgb, &[10, 20, 30, 40, 50, 60]);
         assert_eq!(
             decode_png_to_rgba(&rgb_png).expect("decode rgb"),
             (2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255])
@@ -1091,9 +1099,15 @@ mod tests {
         let zero_h = encode_rgba_to_png(10, 0, &[]).expect_err("zero height");
         assert!(zero_h.contains("greater than zero"), "unexpected: {zero_h}");
         let mismatch = encode_rgba_to_png(4, 4, &[0u8; 12]).expect_err("size mismatch");
-        assert!(mismatch.contains("buffer size mismatch"), "unexpected: {mismatch}");
+        assert!(
+            mismatch.contains("buffer size mismatch"),
+            "unexpected: {mismatch}"
+        );
         let corrupt = decode_png_to_rgba(b"not-a-png").expect_err("corrupt png");
-        assert!(corrupt.contains("failed to read PNG header"), "unexpected: {corrupt}");
+        assert!(
+            corrupt.contains("failed to read PNG header"),
+            "unexpected: {corrupt}"
+        );
 
         // VideoFormat label parsing & extension.
         assert_eq!(VideoFormat::from_str_label("MP4"), Some(VideoFormat::Mp4));
@@ -1113,9 +1127,21 @@ mod tests {
             recording: true,
             cursor: Some((30.0, 22.0)),
             trail: vec![
-                TrailPoint { x: 8.0, y: 10.0, age_ms: 200 },
-                TrailPoint { x: 20.0, y: 16.0, age_ms: 80 },
-                TrailPoint { x: 30.0, y: 22.0, age_ms: 10 },
+                TrailPoint {
+                    x: 8.0,
+                    y: 10.0,
+                    age_ms: 200,
+                },
+                TrailPoint {
+                    x: 20.0,
+                    y: 16.0,
+                    age_ms: 80,
+                },
+                TrailPoint {
+                    x: 30.0,
+                    y: 22.0,
+                    age_ms: 10,
+                },
             ],
             ripples: vec![
                 // Isolated Right-click amber ripple away from the trail so it cannot be masked.
@@ -1176,8 +1202,16 @@ mod tests {
             recording: false,
             cursor: Some((-5.0, 10.0)),
             trail: vec![
-                TrailPoint { x: -10.0, y: -10.0, age_ms: 20 },
-                TrailPoint { x: 10.0, y: 10.0, age_ms: 10 },
+                TrailPoint {
+                    x: -10.0,
+                    y: -10.0,
+                    age_ms: 20,
+                },
+                TrailPoint {
+                    x: 10.0,
+                    y: 10.0,
+                    age_ms: 10,
+                },
             ],
             ripples: vec![],
             recent_keys: vec![],
@@ -1200,8 +1234,16 @@ mod tests {
             recording: false,
             cursor: Some((f32::NAN, 10.0)),
             trail: vec![
-                TrailPoint { x: f32::NAN, y: 5.0, age_ms: 10 },
-                TrailPoint { x: 10.0, y: f32::INFINITY, age_ms: 5 },
+                TrailPoint {
+                    x: f32::NAN,
+                    y: 5.0,
+                    age_ms: 10,
+                },
+                TrailPoint {
+                    x: 10.0,
+                    y: f32::INFINITY,
+                    age_ms: 5,
+                },
             ],
             ripples: vec![ClickRipple {
                 x: f32::NAN,
@@ -1246,9 +1288,13 @@ mod tests {
             actions: Vec::new(),
             frames: Vec::new(),
         };
-        let empty_err =
-            export_video_with_ffmpeg(&empty_trace, &dir.path().join("empty.mp4"), VideoFormat::Mp4, true)
-                .expect_err("empty trace must fail");
+        let empty_err = export_video_with_ffmpeg(
+            &empty_trace,
+            &dir.path().join("empty.mp4"),
+            VideoFormat::Mp4,
+            true,
+        )
+        .expect_err("empty trace must fail");
         if is_ffmpeg_available() {
             assert!(
                 empty_err.contains("no recorded frames"),
@@ -1325,7 +1371,11 @@ mod tests {
         let saved_mp4 = export_video_with_ffmpeg(&trace, &mp4_path, VideoFormat::Mp4, true)
             .expect("export mp4");
         let mp4_bytes = std::fs::read(&saved_mp4).expect("read mp4");
-        assert!(mp4_bytes.len() > 128, "mp4 unexpectedly tiny: {}", mp4_bytes.len());
+        assert!(
+            mp4_bytes.len() > 128,
+            "mp4 unexpectedly tiny: {}",
+            mp4_bytes.len()
+        );
         assert!(
             mp4_bytes.windows(4).take(16).any(|w| w == b"ftyp"),
             "expected MP4 ftyp box header"
@@ -1339,7 +1389,11 @@ mod tests {
         let saved_gif = export_video_with_ffmpeg(&trace, &gif_path, VideoFormat::Gif, true)
             .expect("export gif");
         let gif_bytes = std::fs::read(&saved_gif).expect("read gif");
-        assert!(gif_bytes.len() > 64, "gif unexpectedly tiny: {}", gif_bytes.len());
+        assert!(
+            gif_bytes.len() > 64,
+            "gif unexpectedly tiny: {}",
+            gif_bytes.len()
+        );
         assert!(gif_bytes.starts_with(b"GIF89a"), "expected GIF89a header");
         assert_eq!(gif_bytes.last(), Some(&0x3B), "expected GIF trailer byte");
 
@@ -1353,14 +1407,18 @@ mod tests {
             false,
         )
         .expect_err("oversized viewport must fail");
-        assert!(huge_err.contains("exceed maximum"), "unexpected: {huge_err}");
+        assert!(
+            huge_err.contains("exceed maximum"),
+            "unexpected: {huge_err}"
+        );
 
         // Mid-stream decode error must kill/reap ffmpeg, clean staging, and preserve pre-existing files.
         let mut corrupt_trace = trace;
         corrupt_trace.frames[1].png_base64 = "!!!not-base64!!!".into();
         let corrupt_out = dir.path().join("corrupt.mp4");
-        let decode_err = export_video_with_ffmpeg(&corrupt_trace, &corrupt_out, VideoFormat::Mp4, false)
-            .expect_err("corrupt second frame must fail");
+        let decode_err =
+            export_video_with_ffmpeg(&corrupt_trace, &corrupt_out, VideoFormat::Mp4, false)
+                .expect_err("corrupt second frame must fail");
         assert!(
             decode_err.contains("invalid base64 in frame #2"),
             "expected mid-stream decode error, got: {decode_err}"
@@ -1396,7 +1454,13 @@ mod tests {
 
     #[test]
     fn build_ffmpeg_command_pins_explicit_muxer_formats() {
-        let mp4_cmd = build_ffmpeg_command(64, 48, 15, Path::new("/tmp/frame_%03d.png"), VideoFormat::Mp4);
+        let mp4_cmd = build_ffmpeg_command(
+            64,
+            48,
+            15,
+            Path::new("/tmp/frame_%03d.png"),
+            VideoFormat::Mp4,
+        );
         let mp4_args: Vec<String> = mp4_cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1406,7 +1470,8 @@ mod tests {
             "expected explicit -f mp4 muxer in args: {mp4_args:?}"
         );
 
-        let gif_cmd = build_ffmpeg_command(64, 48, 15, Path::new("/tmp/stream.m3u8"), VideoFormat::Gif);
+        let gif_cmd =
+            build_ffmpeg_command(64, 48, 15, Path::new("/tmp/stream.m3u8"), VideoFormat::Gif);
         let gif_args: Vec<String> = gif_cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1451,7 +1516,10 @@ mod tests {
             (PathBuf::from("-y.mp4"), "must not start with '-'"),
             (PathBuf::from(" -loglevel.mp4"), "must not start with '-'"),
             (dir.path().join("-flag.mp4"), "must not start with '-'"),
-            (dir.path().join("-dir").join("out.mp4"), "must not start with '-'"),
+            (
+                dir.path().join("-dir").join("out.mp4"),
+                "must not start with '-'",
+            ),
             (dir.path().join("bad\0name.mp4"), "control characters"),
             (dir.path().join("bad\nname.mp4"), "control characters"),
             (dir.path().to_path_buf(), "not a directory"),
@@ -1472,7 +1540,10 @@ mod tests {
                 .expect("create symlink");
             let err = export_video_with_ffmpeg(&empty_trace, &link, VideoFormat::Mp4, false)
                 .expect_err("symlink output must be rejected");
-            assert!(err.contains("must not be a symlink"), "unexpected error: {err}");
+            assert!(
+                err.contains("must not be a symlink"),
+                "unexpected error: {err}"
+            );
         }
     }
 
@@ -1487,7 +1558,10 @@ mod tests {
 
         // Simulated transient spawn failure resets in_flight so a retry can begin.
         assert!(cache.try_begin_probe());
-        assert!(!cache.try_begin_probe(), "concurrent probe while in-flight must deduplicate");
+        assert!(
+            !cache.try_begin_probe(),
+            "concurrent probe while in-flight must deduplicate"
+        );
         cache.abort_probe();
         assert_eq!(cache.cached(), None);
 
@@ -1498,7 +1572,10 @@ mod tests {
         let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
 
         assert!(cache.try_begin_probe());
-        assert!(!cache.try_begin_probe(), "second caller must not spawn duplicate probe");
+        assert!(
+            !cache.try_begin_probe(),
+            "second caller must not spawn duplicate probe"
+        );
 
         let worker_cache = Arc::clone(&cache);
         let worker_calls = Arc::clone(&probe_calls);
@@ -1511,8 +1588,15 @@ mod tests {
         });
 
         started_rx.recv().expect("probe thread entered");
-        assert_eq!(cache.cached(), None, "cache stays None until probe finishes");
-        assert!(!cache.try_begin_probe(), "probe still deduplicated while running");
+        assert_eq!(
+            cache.cached(),
+            None,
+            "cache stays None until probe finishes"
+        );
+        assert!(
+            !cache.try_begin_probe(),
+            "probe still deduplicated while running"
+        );
 
         release_tx.send(()).expect("release probe");
         done_rx.recv().expect("probe completed");
@@ -1575,7 +1659,10 @@ mod tests {
     #[test]
     fn downsample_rgba_handles_identity_retina_2x_fractional_and_invalid_inputs() {
         let solid = make_solid_rgba(4, 3, [20, 40, 60, 255]);
-        assert_eq!(downsample_rgba(4, 3, &solid, 4, 3).expect("identity"), solid);
+        assert_eq!(
+            downsample_rgba(4, 3, &solid, 4, 3).expect("identity"),
+            solid
+        );
 
         // 2x2 Retina box filter: populate all 4 quadrants to verify X/Y strides and rounding.
         let mut retina = vec![0u8; 4 * 4 * 4];
@@ -1614,7 +1701,13 @@ mod tests {
         let mut ramp = vec![0u8; 6 * 3 * 4];
         for y in 0..3 {
             for x in 0..6 {
-                set_px(&mut ramp, 6, x, y, [(x * 40) as u8, (y * 100) as u8, 10, 255]);
+                set_px(
+                    &mut ramp,
+                    6,
+                    x,
+                    y,
+                    [(x * 40) as u8, (y * 100) as u8, 10, 255],
+                );
             }
         }
         let frac = downsample_rgba(6, 3, &ramp, 4, 2).expect("1.5x non-square bilinear");

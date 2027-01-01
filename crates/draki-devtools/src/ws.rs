@@ -42,7 +42,10 @@ pub fn compute_accept_key(sec_websocket_key: &str) -> String {
 }
 
 /// Writes the HTTP `101 Switching Protocols` WebSocket handshake response.
-pub fn write_handshake_response(writer: &mut impl Write, sec_websocket_key: &str) -> io::Result<()> {
+pub fn write_handshake_response(
+    writer: &mut impl Write,
+    sec_websocket_key: &str,
+) -> io::Result<()> {
     let accept = compute_accept_key(sec_websocket_key);
     write!(
         writer,
@@ -179,7 +182,10 @@ pub(crate) fn read_frame_stateful(
                 read_exact_retry(reader, &mut ext, shutdown, deadline)?;
                 let len64 = u64::from_be_bytes(ext);
                 usize::try_from(len64).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "websocket frame length overflow")
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "websocket frame length overflow",
+                    )
                 })?
             }
             len => len as usize,
@@ -283,7 +289,10 @@ pub(crate) fn read_frame_stateful(
                 }
                 buf.data.extend_from_slice(&payload);
                 if fin {
-                    let finished = ingress.fragment.take().expect("fragment buffer just mutated");
+                    let finished = ingress
+                        .fragment
+                        .take()
+                        .expect("fragment buffer just mutated");
                     return match finished.kind {
                         FragmentKind::Text => {
                             let text = String::from_utf8(finished.data).map_err(|e| {
@@ -353,7 +362,6 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8>
     out
 }
 
-
 fn read_payload_chunked(
     reader: &mut impl Read,
     payload_len: usize,
@@ -410,7 +418,12 @@ fn read_first_byte(reader: &mut impl Read) -> io::Result<Option<u8>> {
                 ));
             }
             Ok(_) => return Ok(Some(byte[0])),
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Ok(None);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -427,7 +440,10 @@ fn read_exact_retry(
 ) -> io::Result<()> {
     while !buf.is_empty() {
         if shutdown.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "server shutdown"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "server shutdown",
+            ));
         }
         match reader.read(buf) {
             Ok(0) => {
@@ -445,9 +461,17 @@ fn read_exact_retry(
                     ));
                 }
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 if shutdown.load(Ordering::Acquire) {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "server shutdown"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "server shutdown",
+                    ));
                 }
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
@@ -540,7 +564,9 @@ mod tests {
     fn rfc6455_section_5_7_masked_hello_vector_decodes_cleanly() {
         let shutdown = AtomicBool::new(false);
         // RFC 6455 §5.7: A single-frame masked text message containing "Hello".
-        let raw = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+        let raw = [
+            0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58,
+        ];
         let mut cursor = Cursor::new(raw);
         assert_eq!(
             read_frame(&mut cursor, &shutdown).expect("decode rfc vector"),
@@ -634,8 +660,7 @@ mod tests {
         );
 
         // Slow-Loris: 1 byte of frame header arrived, then stalls indefinitely -> TimedOut.
-        let mut partial_header =
-            ScriptedReader::new(vec![MockStep::Bytes(vec![0x81])], true);
+        let mut partial_header = ScriptedReader::new(vec![MockStep::Bytes(vec![0x81])], true);
         let err = read_frame_with_deadline(&mut partial_header, &shutdown, Duration::ZERO)
             .expect_err("partial header must time out");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -718,8 +743,7 @@ mod tests {
 
         // Shutdown interrupts partial single-frame reads and exits fragmented reads cleanly.
         let shutdown_active = AtomicBool::new(true);
-        let mut partial_on_shutdown =
-            ScriptedReader::new(vec![MockStep::Bytes(vec![0x81])], true);
+        let mut partial_on_shutdown = ScriptedReader::new(vec![MockStep::Bytes(vec![0x81])], true);
         let err = read_frame_with_deadline(
             &mut partial_on_shutdown,
             &shutdown_active,
@@ -768,7 +792,8 @@ mod tests {
     }
 
     #[test]
-    fn client_frames_reject_unmasked_fragmented_or_oversized_control_and_keep_fragments_across_ping() {
+    fn client_frames_reject_unmasked_fragmented_or_oversized_control_and_keep_fragments_across_ping()
+     {
         let shutdown = AtomicBool::new(false);
         let mut ingress = WsIngress::default();
         let unmasked = [0x81u8, 0x05, b'h', b'e', b'l', b'l', b'o'];
@@ -806,7 +831,11 @@ mod tests {
         start[0] = OPCODE_TEXT;
         bytes.extend_from_slice(&start);
         bytes.extend_from_slice(&encode_client_frame(OPCODE_PING, b"p", [4, 3, 2, 1]));
-        bytes.extend_from_slice(&encode_client_frame(OPCODE_CONTINUATION, b"lo", [8, 7, 6, 5]));
+        bytes.extend_from_slice(&encode_client_frame(
+            OPCODE_CONTINUATION,
+            b"lo",
+            [8, 7, 6, 5],
+        ));
         let mut cursor = Cursor::new(bytes);
         let mut ingress = WsIngress::default();
         assert_eq!(

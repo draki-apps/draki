@@ -254,7 +254,15 @@ pub fn build_overlay_at_time(events: &[RecordedInputEvent], t_ms: u64) -> LivePo
                 if x.is_finite() && y.is_finite() {
                     cursor = Some((*x, *y));
                     if age_ms <= TRAIL_LIFETIME_MS {
-                        push_bounded(&mut trail, TrailPoint { x: *x, y: *y, age_ms }, MAX_TRAIL_POINTS);
+                        push_bounded(
+                            &mut trail,
+                            TrailPoint {
+                                x: *x,
+                                y: *y,
+                                age_ms,
+                            },
+                            MAX_TRAIL_POINTS,
+                        );
                     }
                 }
             }
@@ -267,7 +275,15 @@ pub fn build_overlay_at_time(events: &[RecordedInputEvent], t_ms: u64) -> LivePo
                 if x.is_finite() && y.is_finite() {
                     cursor = Some((*x, *y));
                     if age_ms <= TRAIL_LIFETIME_MS {
-                        push_bounded(&mut trail, TrailPoint { x: *x, y: *y, age_ms }, MAX_TRAIL_POINTS);
+                        push_bounded(
+                            &mut trail,
+                            TrailPoint {
+                                x: *x,
+                                y: *y,
+                                age_ms,
+                            },
+                            MAX_TRAIL_POINTS,
+                        );
                     }
                     if age_ms <= RIPPLE_LIFETIME_MS {
                         push_bounded(
@@ -294,11 +310,7 @@ pub fn build_overlay_at_time(events: &[RecordedInputEvent], t_ms: u64) -> LivePo
                 if age_ms <= KEY_BADGE_LIFETIME_MS {
                     let label = format_key_badge(key, modifiers);
                     if !label.is_empty() {
-                        push_bounded(
-                            &mut recent_keys,
-                            KeyBadge { label, age_ms },
-                            MAX_LIVE_KEYS,
-                        );
+                        push_bounded(&mut recent_keys, KeyBadge { label, age_ms }, MAX_LIVE_KEYS);
                     }
                 }
             }
@@ -595,6 +607,10 @@ impl RecorderStore {
         self.config.output_dir.clone()
     }
 
+    pub(crate) fn latest_frame_png_base64(&self) -> Option<String> {
+        self.frames.back().map(|f| f.png_base64.clone())
+    }
+
     pub(crate) fn start(&mut self, config: RecorderConfig) {
         let config = config.normalized();
         self.overlay_enabled = config.show_overlay;
@@ -676,15 +692,19 @@ impl RecorderStore {
         }
         self.live_cursor = Some((x, y));
         self.prune_live(now);
-        push_bounded(&mut self.live_trail, TimedPoint { x, y, at: now }, MAX_TRAIL_POINTS);
+        push_bounded(
+            &mut self.live_trail,
+            TimedPoint { x, y, at: now },
+            MAX_TRAIL_POINTS,
+        );
 
         if !self.recording {
             return;
         }
 
-        let throttled = self
-            .last_move_recorded_at
-            .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(POINTER_MOVE_THROTTLE_MS));
+        let throttled = self.last_move_recorded_at.is_some_and(|prev| {
+            now.duration_since(prev) < Duration::from_millis(POINTER_MOVE_THROTTLE_MS)
+        });
         if throttled {
             return;
         }
@@ -706,7 +726,11 @@ impl RecorderStore {
         let now = Instant::now();
         self.live_cursor = Some((x, y));
         self.prune_live(now);
-        push_bounded(&mut self.live_trail, TimedPoint { x, y, at: now }, MAX_TRAIL_POINTS);
+        push_bounded(
+            &mut self.live_trail,
+            TimedPoint { x, y, at: now },
+            MAX_TRAIL_POINTS,
+        );
 
         let click_index = if self.recording {
             self.click_count = self.click_count.saturating_add(1);
@@ -777,7 +801,11 @@ impl RecorderStore {
         self.prune_live(now);
         let label = format_key_badge(&key, &modifiers);
         if !label.is_empty() {
-            push_bounded(&mut self.live_keys, TimedKey { label, at: now }, MAX_LIVE_KEYS);
+            push_bounded(
+                &mut self.live_keys,
+                TimedKey { label, at: now },
+                MAX_LIVE_KEYS,
+            );
         }
         if self.recording {
             self.push_event(RecordedInputKind::KeyDown { key, modifiers }, None);
@@ -1274,7 +1302,8 @@ mod tests {
         override_map.insert("DRAKI_DEVTOOLS_OVERLAY", "0");
         override_map.insert("DRAKI_DEVTOOLS_RECORD_FPS", "0");
         override_map.insert("DRAKI_DEVTOOLS_RECORD_OUT", "   ");
-        let s_ov = EnvRecordSettings::from_lookup(|k| override_map.get(k).map(|s| (*s).to_string()));
+        let s_ov =
+            EnvRecordSettings::from_lookup(|k| override_map.get(k).map(|s| (*s).to_string()));
         assert!(s_ov.auto_start);
         assert!(!s_ov.overlay);
         assert_eq!(s_ov.fps, 1);

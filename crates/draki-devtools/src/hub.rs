@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -15,7 +17,7 @@ use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, Router, ThemeMode, ThemePref
 use crate::compositor::{VideoFormat, encode_rgba_to_png, export_video_with_ffmpeg};
 use crate::protocol::{
     ActionLogEntry, DevToolsCommand, DevToolsSnapshot, LiveNodeBounds, LiveNodesSnapshot,
-    PerfSummary, RouterSnapshot, StyleOverride, ThemeSnapshot,
+    LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot, StyleOverride, ThemeSnapshot,
 };
 use crate::recorder::{
     DrakiTraceBundle, LivePointerTrailState, PointerButton, RecorderConfig, RecorderStatusSnapshot,
@@ -97,6 +99,12 @@ struct WindowFrameNodes {
     viewport: (f32, f32),
     participating: bool,
     commit_seq: u64,
+    frame_seq: u64,
+    meta_registered: bool,
+    title: String,
+    route: String,
+    visible: bool,
+    page_state_debug: String,
 }
 
 #[derive(Default)]
@@ -105,7 +113,57 @@ struct LiveNodesStore {
     staging_label: String,
     committed: LiveNodesSnapshot,
     next_commit_seq: u64,
+    drained_cmd_frames: VecDeque<(u64, u64)>,
 }
+
+const MAX_DRAINED_CMD_FRAMES: usize = 128;
+const MAX_PENDING_SCREENSHOT_REQUESTS: usize = 16;
+
+/// On-demand screenshot request dispatched to a live window poller.
+pub struct PendingScreenshotRequest {
+    pub window_label: String,
+    reply_tx: flume::Sender<Result<Vec<u8>, String>>,
+}
+
+impl PendingScreenshotRequest {
+    /// Delivers the captured PNG bytes (or capture error) back to the waiting HTTP client.
+    pub fn respond(self, result: Result<Vec<u8>, String>) {
+        let _ = self.reply_tx.try_send(result);
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.reply_tx.is_disconnected()
+    }
+}
+
+/// Error returned by [`DevToolsHub::request_screenshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenshotRequestError {
+    WindowNotFound(String),
+    Unavailable(String),
+}
+
+impl ScreenshotRequestError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::WindowNotFound(msg) | Self::Unavailable(msg) => msg.as_str(),
+        }
+    }
+}
+
+/// RAII guard marking an active window DevTools poller attached to a [`DevToolsHub`].
+pub struct LivePollerGuard {
+    hub: Arc<DevToolsHub>,
+}
+
+impl Drop for LivePollerGuard {
+    fn drop(&mut self) {
+        self.hub.live_pollers.fetch_sub(1, Ordering::AcqRel);
+        self.hub.frame_sync.notify_all();
+    }
+}
+
+type ScreenshotHandler = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
 
 struct Subscriber {
     #[cfg(not(target_arch = "wasm32"))]
@@ -120,15 +178,21 @@ pub struct DevToolsHub {
     state: RwLock<HubState>,
     recorder: Mutex<RecorderStore>,
     live_nodes: Mutex<LiveNodesStore>,
+    frame_sync: Condvar,
     allowed_export_dir: Mutex<Option<PathBuf>>,
     recording_active: AtomicBool,
     overlay_active: AtomicBool,
     has_visual_state: AtomicBool,
     recording_session_id: AtomicU64,
-    cmd_tx: flume::Sender<DevToolsCommand>,
-    cmd_rx: flume::Receiver<DevToolsCommand>,
-    pending_commands: Mutex<VecDeque<DevToolsCommand>>,
+    next_cmd_id: AtomicU64,
+    cmd_tx: flume::Sender<(u64, DevToolsCommand)>,
+    cmd_rx: flume::Receiver<(u64, DevToolsCommand)>,
+    pending_commands: Mutex<VecDeque<(u64, DevToolsCommand)>>,
     focused_window: Mutex<Option<String>>,
+    live_pollers: AtomicUsize,
+    latest_window_pngs: Mutex<BTreeMap<String, Vec<u8>>>,
+    screenshot_requests: Mutex<VecDeque<PendingScreenshotRequest>>,
+    screenshot_handler: Mutex<Option<ScreenshotHandler>>,
     #[cfg(not(target_arch = "wasm32"))]
     next_sub_id: AtomicU64,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -179,15 +243,21 @@ impl DevToolsHub {
                 }),
                 recorder: Mutex::new(RecorderStore::new(initial_route)),
                 live_nodes: Mutex::new(LiveNodesStore::default()),
+                frame_sync: Condvar::new(),
                 allowed_export_dir: Mutex::new(None),
                 recording_active: AtomicBool::new(false),
                 overlay_active: AtomicBool::new(false),
                 has_visual_state: AtomicBool::new(false),
                 recording_session_id: AtomicU64::new(0),
+                next_cmd_id: AtomicU64::new(1),
                 cmd_tx,
                 cmd_rx,
                 pending_commands: Mutex::new(VecDeque::new()),
                 focused_window: Mutex::new(None),
+                live_pollers: AtomicUsize::new(0),
+                latest_window_pngs: Mutex::new(BTreeMap::new()),
+                screenshot_requests: Mutex::new(VecDeque::new()),
+                screenshot_handler: Mutex::new(None),
                 #[cfg(not(target_arch = "wasm32"))]
                 next_sub_id: AtomicU64::new(1),
                 subscribers: Mutex::new(Vec::new()),
@@ -250,7 +320,7 @@ impl DevToolsHub {
             .expect("devtools hub live_nodes lock poisoned")
     }
 
-    fn lock_pending_commands(&self) -> MutexGuard<'_, VecDeque<DevToolsCommand>> {
+    fn lock_pending_commands(&self) -> MutexGuard<'_, VecDeque<(u64, DevToolsCommand)>> {
         self.pending_commands
             .lock()
             .expect("devtools hub pending commands lock poisoned")
@@ -262,8 +332,39 @@ impl DevToolsHub {
             .expect("devtools hub focused window lock poisoned")
     }
 
+    fn lock_latest_window_pngs(&self) -> MutexGuard<'_, BTreeMap<String, Vec<u8>>> {
+        self.latest_window_pngs
+            .lock()
+            .expect("devtools hub latest window pngs lock poisoned")
+    }
+
+    fn lock_screenshot_requests(&self) -> MutexGuard<'_, VecDeque<PendingScreenshotRequest>> {
+        self.screenshot_requests
+            .lock()
+            .expect("devtools hub screenshot requests lock poisoned")
+    }
+
+    /// Registers an active window poller loop; dropping the returned guard decrements the count.
+    pub fn register_live_poller(self: &Arc<Self>) -> LivePollerGuard {
+        self.live_pollers.fetch_add(1, Ordering::AcqRel);
+        LivePollerGuard {
+            hub: Arc::clone(self),
+        }
+    }
+
+    /// Returns `true` when at least one live window poller is attached.
+    #[inline]
+    pub fn has_live_poller(&self) -> bool {
+        self.live_pollers.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns the monotonically increasing committed live-nodes frame sequence number.
+    pub fn frame_seq(&self) -> u64 {
+        self.lock_live_nodes().committed.frame_seq
+    }
+
     pub fn begin_frame_nodes(&self, viewport_width: f32, viewport_height: f32) {
-        self.begin_frame_nodes_for("", viewport_width, viewport_height);
+        self.begin_frame_nodes_for(PRIMARY_WINDOW_LABEL, viewport_width, viewport_height);
     }
 
     /// Starts a frame for `window_label` without clearing any other window's committed nodes.
@@ -273,14 +374,15 @@ impl DevToolsHub {
         viewport_width: f32,
         viewport_height: f32,
     ) {
+        let label = normalize_window_label(window_label);
         let mut store = self.lock_live_nodes();
-        store.staging_label = window_label.to_string();
-        let entry = store.windows.entry(window_label.to_string()).or_default();
+        store.staging_label = label.clone();
+        let entry = store.windows.entry(label).or_default();
         entry.staging_viewport = sanitize_viewport(viewport_width, viewport_height);
         entry.staging_nodes.clear();
     }
 
-    pub fn record_node_bounds(&self, node: LiveNodeBounds) {
+    pub fn record_node_bounds(&self, mut node: LiveNodeBounds) {
         if !node.x.is_finite()
             || !node.y.is_finite()
             || !node.width.is_finite()
@@ -289,32 +391,337 @@ impl DevToolsHub {
             return;
         }
         let mut store = self.lock_live_nodes();
-        let label = store.staging_label.clone();
+        let staging_label = normalize_window_label(&store.staging_label);
+        let target_label = if node.window_label.trim().is_empty() {
+            staging_label
+        } else {
+            normalize_window_label(&node.window_label)
+        };
+        node.window_label = target_label.clone();
         store
             .windows
-            .entry(label)
+            .entry(target_label)
             .or_default()
             .staging_nodes
             .push(node);
     }
 
     pub fn commit_frame_nodes(&self) {
-        let mut store = self.lock_live_nodes();
-        let label = store.staging_label.clone();
-        Self::commit_window_frame(&mut store, &label);
+        {
+            let mut store = self.lock_live_nodes();
+            let label = normalize_window_label(&store.staging_label);
+            Self::commit_window_frame(&mut store, &label);
+        }
+        self.frame_sync.notify_all();
     }
 
     /// Commits only `window_label`'s staged nodes into the merged `/api/nodes` snapshot.
     pub fn commit_frame_nodes_for(&self, window_label: &str) {
-        let mut store = self.lock_live_nodes();
-        Self::commit_window_frame(&mut store, window_label);
+        let label = normalize_window_label(window_label);
+        {
+            let mut store = self.lock_live_nodes();
+            Self::commit_window_frame(&mut store, &label);
+        }
+        self.frame_sync.notify_all();
     }
 
-    /// Drops committed nodes for a closed window and leaves every other window intact.
+    /// Drops committed nodes, window metadata, and cached screenshots for a closed window
+    /// while leaving every other window intact.
     pub fn clear_window_nodes(&self, window_label: &str) {
+        let label = normalize_window_label(window_label);
+        let removed = {
+            let mut store = self.lock_live_nodes();
+            if store.windows.remove(&label).is_some() {
+                Self::rebuild_live_nodes(&mut store);
+                true
+            } else {
+                false
+            }
+        };
+        self.lock_latest_window_pngs().remove(&label);
+        {
+            let mut focused = self.lock_focused_window();
+            if focused.as_deref() == Some(label.as_str()) {
+                *focused = None;
+            }
+        }
+        if removed {
+            self.frame_sync.notify_all();
+            self.notify_subscribers();
+        }
+    }
+
+    /// Updates live metadata for a single window served by `GET /api/windows`.
+    pub fn upsert_window_info(&self, mut info: LiveWindowInfo) {
+        let label = normalize_window_label(&info.label);
+        info.label = label.clone();
+        let viewport = sanitize_viewport(info.viewport_width, info.viewport_height);
+        if info.focused {
+            self.set_focused_window_label(&label);
+        }
         let mut store = self.lock_live_nodes();
-        if store.windows.remove(window_label).is_some() {
-            Self::rebuild_live_nodes(&mut store);
+        let entry = store.windows.entry(label).or_default();
+        entry.meta_registered = true;
+        entry.title = info.title;
+        entry.route = info.route;
+        entry.visible = info.visible;
+        entry.page_state_debug = info.page_state_debug;
+        if viewport.0 > 0.0 || viewport.1 > 0.0 || !entry.participating {
+            entry.viewport = viewport;
+        }
+    }
+
+    /// Returns metadata for all registered or live-node-participating windows (`GET /api/windows`).
+    pub fn live_windows(&self) -> LiveWindowsSnapshot {
+        let focused = self.focused_window_label();
+        let (default_title, default_route) = {
+            let state = self.read_state();
+            (state.app_title.clone(), state.router.current_url.clone())
+        };
+        let store = self.lock_live_nodes();
+        let mut windows = Vec::with_capacity(store.windows.len());
+        for (label, entry) in &store.windows {
+            if !entry.participating && !entry.meta_registered {
+                continue;
+            }
+            let title = if entry.title.is_empty() && label == PRIMARY_WINDOW_LABEL {
+                default_title.clone()
+            } else {
+                entry.title.clone()
+            };
+            let route = if entry.route.is_empty() && label == PRIMARY_WINDOW_LABEL {
+                default_route.clone()
+            } else {
+                entry.route.clone()
+            };
+            let visible = if entry.meta_registered {
+                entry.visible
+            } else {
+                true
+            };
+            windows.push(LiveWindowInfo {
+                label: label.clone(),
+                title,
+                route,
+                visible,
+                focused: focused.as_deref() == Some(label.as_str()),
+                viewport_width: entry.viewport.0,
+                viewport_height: entry.viewport.1,
+                frame_seq: entry.frame_seq,
+                page_state_debug: entry.page_state_debug.clone(),
+            });
+        }
+        // Keep primary window first for deterministic BDD assertions, then alphabetical.
+        windows.sort_by(|a, b| {
+            let a_primary = a.label == PRIMARY_WINDOW_LABEL;
+            let b_primary = b.label == PRIMARY_WINDOW_LABEL;
+            b_primary
+                .cmp(&a_primary)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        LiveWindowsSnapshot {
+            focused_window: focused,
+            windows,
+        }
+    }
+
+    /// Looks up live committed node bounds by `test_id` (falling back to exact `node_id`).
+    ///
+    /// When `window_label` is provided, restricts the search to that window. Otherwise prefers
+    /// the focused window, then the most recently committed window owning the node.
+    pub fn find_node_bounds(
+        &self,
+        test_id: &str,
+        window_label: Option<&str>,
+    ) -> Option<LiveNodeBounds> {
+        let needle = test_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let focused = self.focused_window_label();
+        let store = self.lock_live_nodes();
+
+        if let Some(explicit) = nonempty_label(window_label) {
+            let entry = store.windows.get(&explicit)?;
+            return entry
+                .participating
+                .then(|| select_node_by_id(&entry.committed_nodes, needle).cloned())
+                .flatten();
+        }
+
+        if let Some(ref focused_label) = focused
+            && let Some(entry) = store.windows.get(focused_label)
+            && entry.participating
+            && let Some(node) = select_node_by_id(&entry.committed_nodes, needle)
+        {
+            return Some(node.clone());
+        }
+
+        let mut best: Option<(u64, &LiveNodeBounds)> = None;
+        for entry in store.windows.values() {
+            if !entry.participating {
+                continue;
+            }
+            if let Some(node) = select_node_by_id(&entry.committed_nodes, needle) {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(seq, _)| entry.commit_seq >= *seq);
+                if replace {
+                    best = Some((entry.commit_seq, node));
+                }
+            }
+        }
+        best.map(|(_, node)| node.clone())
+    }
+
+    /// Resolves the owning window label and logical center `(x, y)` of `test_id` for clicking.
+    pub fn resolve_click_node(
+        &self,
+        test_id: &str,
+        window_label: Option<&str>,
+    ) -> Option<(String, f32, f32)> {
+        let node = self.find_node_bounds(test_id, window_label)?;
+        let cx = node.x + node.width * 0.5;
+        let cy = node.y + node.height * 0.5;
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
+        Some((node.window_label, cx, cy))
+    }
+
+    /// Stores the latest PNG screenshot bytes captured for `window_label`.
+    pub fn set_window_screenshot_png(&self, window_label: &str, png_bytes: Vec<u8>) {
+        if png_bytes.is_empty() {
+            return;
+        }
+        let label = normalize_window_label(window_label);
+        self.lock_latest_window_pngs().insert(label, png_bytes);
+    }
+
+    /// Registers a fallback screenshot capture handler (used by Linux `XcapBackend` or tests).
+    pub fn set_screenshot_handler(&self, handler: ScreenshotHandler) {
+        *self
+            .screenshot_handler
+            .lock()
+            .expect("devtools hub screenshot handler lock poisoned") = Some(handler);
+    }
+
+    /// Returns `true` when at least one HTTP client is waiting on an on-demand screenshot.
+    pub fn has_pending_screenshot_requests(&self) -> bool {
+        let mut queue = self.lock_screenshot_requests();
+        queue.retain(|req| !req.is_disconnected());
+        !queue.is_empty()
+    }
+
+    /// Drains on-demand screenshot requests targeting `window_label`.
+    pub fn drain_screenshot_requests_for_window(
+        &self,
+        window_label: &str,
+    ) -> Vec<PendingScreenshotRequest> {
+        let label = normalize_window_label(window_label);
+        let mut queue = self.lock_screenshot_requests();
+        let mut mine = Vec::new();
+        let mut rest = VecDeque::with_capacity(queue.len());
+        while let Some(req) = queue.pop_front() {
+            if req.is_disconnected() {
+                continue;
+            }
+            if req.window_label == label {
+                mine.push(req);
+            } else {
+                rest.push_back(req);
+            }
+        }
+        *queue = rest;
+        mine
+    }
+
+    /// Requests a live PNG screenshot for `window_label` (or focused/primary window when `None`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_screenshot(
+        &self,
+        window_label: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ScreenshotRequestError> {
+        let explicit = nonempty_label(window_label);
+        let target = explicit.clone().unwrap_or_else(|| {
+            self.focused_window_label()
+                .unwrap_or_else(|| PRIMARY_WINDOW_LABEL.to_string())
+        });
+
+        let window_known = {
+            let store = self.lock_live_nodes();
+            store
+                .windows
+                .get(&target)
+                .is_some_and(|w| w.participating || w.meta_registered)
+        };
+        let has_cached = self.lock_latest_window_pngs().contains_key(&target);
+
+        if explicit.is_some() && self.has_live_poller() && !window_known && !has_cached {
+            return Err(ScreenshotRequestError::WindowNotFound(format!(
+                "window `{target}` is not registered"
+            )));
+        }
+
+        if self.has_live_poller() && (window_known || explicit.is_none()) {
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            {
+                let mut queue = self.lock_screenshot_requests();
+                queue.retain(|req| !req.is_disconnected());
+                while queue.len() >= MAX_PENDING_SCREENSHOT_REQUESTS {
+                    queue.pop_front();
+                }
+                queue.push_back(PendingScreenshotRequest {
+                    window_label: target.clone(),
+                    reply_tx,
+                });
+            }
+            if let Ok(Ok(png)) = reply_rx.recv_timeout(timeout)
+                && !png.is_empty()
+            {
+                self.set_window_screenshot_png(&target, png.clone());
+                return Ok(png);
+            }
+        }
+
+        let handler = self
+            .screenshot_handler
+            .lock()
+            .expect("devtools hub screenshot handler lock poisoned")
+            .clone();
+        if let Some(handler) = handler
+            && let Ok(png) = handler(&target)
+            && !png.is_empty()
+        {
+            self.set_window_screenshot_png(&target, png.clone());
+            return Ok(png);
+        }
+
+        if let Some(png) = self.lock_latest_window_pngs().get(&target).cloned() {
+            return Ok(png);
+        }
+
+        if explicit.is_none() {
+            if let Some((_, png)) = self.lock_latest_window_pngs().iter().next() {
+                return Ok(png.clone());
+            }
+            if let Some(b64) = self.lock_recorder().latest_frame_png_base64()
+                && let Ok(png) = BASE64_STANDARD.decode(b64)
+                && !png.is_empty()
+            {
+                return Ok(png);
+            }
+        }
+
+        if explicit.is_some() && !window_known {
+            Err(ScreenshotRequestError::WindowNotFound(format!(
+                "window `{target}` is not registered"
+            )))
+        } else {
+            Err(ScreenshotRequestError::Unavailable(format!(
+                "no screenshot available for window `{target}`"
+            )))
         }
     }
 
@@ -327,6 +734,7 @@ impl DevToolsHub {
             entry.committed_nodes = std::mem::take(&mut entry.staging_nodes);
             entry.participating = true;
             entry.commit_seq = seq;
+            entry.frame_seq = entry.frame_seq.saturating_add(1);
         }
         Self::rebuild_live_nodes(store);
     }
@@ -463,6 +871,13 @@ impl DevToolsHub {
     /// Applies a DevTools command immediately to hub/runtime debug controllers and forwards it
     /// non-blockingly onto the host command channel for the native UI engine.
     pub fn apply_command(&self, cmd: DevToolsCommand) -> DevToolsSnapshot {
+        self.apply_command_tracked(cmd).0
+    }
+
+    /// Applies `cmd` and returns `(snapshot, cmd_id, frame_seq_before)` so callers (such as
+    /// `POST /api/command?await_frame=true`) can deterministically wait for the post-drain frame.
+    pub fn apply_command_tracked(&self, cmd: DevToolsCommand) -> (DevToolsSnapshot, u64, u64) {
+        let seq_before = self.frame_seq();
         match &cmd {
             DevToolsCommand::RouterPush { url } => {
                 let loc = Location::parse(url);
@@ -667,47 +1082,131 @@ impl DevToolsHub {
                         self.export_recording(format, path.as_deref().map(Path::new), draw_cursor);
                 }
             }
-            DevToolsCommand::InjectInput { .. } => {}
+            DevToolsCommand::InjectInput { .. }
+            | DevToolsCommand::CloseWindow { .. }
+            | DevToolsCommand::FocusInput { .. }
+            | DevToolsCommand::ClickNode { .. }
+            | DevToolsCommand::TypeInto { .. } => {}
+            DevToolsCommand::FocusWindow { label } => {
+                if !label.trim().is_empty() {
+                    self.set_focused_window_label(label);
+                }
+            }
         }
 
-        let _ = self.cmd_tx.try_send(cmd);
+        let cmd_id = self.next_cmd_id.fetch_add(1, Ordering::AcqRel);
+        let _ = self.cmd_tx.try_send((cmd_id, cmd));
         let snap = self.snapshot();
         self.notify_subscribers();
-        snap
+        (snap, cmd_id, seq_before)
+    }
+
+    fn record_drained_cmd_ids(&self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        {
+            let mut store = self.lock_live_nodes();
+            let frame_seq = store.committed.frame_seq;
+            for &id in ids {
+                if store.drained_cmd_frames.len() >= MAX_DRAINED_CMD_FRAMES {
+                    store.drained_cmd_frames.pop_front();
+                }
+                store.drained_cmd_frames.push_back((id, frame_seq));
+            }
+        }
+        self.frame_sync.notify_all();
+    }
+
+    /// Waits up to `timeout` until a frame commits after `cmd_id` has been drained (when a live
+    /// poller is attached) or until `frame_seq` advances past `seq_before` (standalone hub).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_command_frame(&self, cmd_id: u64, seq_before: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.lock_live_nodes();
+        loop {
+            let ready = if self.has_live_poller() {
+                guard
+                    .drained_cmd_frames
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| *id == cmd_id)
+                    .is_some_and(|(_, drain_frame)| guard.committed.frame_seq > *drain_frame)
+            } else {
+                guard.committed.frame_seq > seq_before
+            };
+            if ready {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, wait_res) = self
+                .frame_sync
+                .wait_timeout(guard, remaining)
+                .expect("devtools hub frame_sync condvar poisoned");
+            guard = next_guard;
+            if wait_res.timed_out() {
+                return if self.has_live_poller() {
+                    guard
+                        .drained_cmd_frames
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| *id == cmd_id)
+                        .is_some_and(|(_, drain_frame)| guard.committed.frame_seq > *drain_frame)
+                } else {
+                    guard.committed.frame_seq > seq_before
+                };
+            }
+        }
     }
 
     pub fn drain_commands(&self) -> Vec<DevToolsCommand> {
-        let mut pending = self.lock_pending_commands();
-        let mut out: Vec<DevToolsCommand> = pending.drain(..).collect();
-        out.extend(self.cmd_rx.try_iter());
-        out
+        let drained: Vec<(u64, DevToolsCommand)> = {
+            let mut pending = self.lock_pending_commands();
+            let mut out: Vec<(u64, DevToolsCommand)> = pending.drain(..).collect();
+            out.extend(self.cmd_rx.try_iter());
+            out
+        };
+        let ids: Vec<u64> = drained.iter().map(|(id, _)| *id).collect();
+        self.record_drained_cmd_ids(&ids);
+        drained.into_iter().map(|(_, cmd)| cmd).collect()
     }
 
     /// Drains commands that should run on `window_label`, leaving the rest queued.
     ///
-    /// `InjectInput` is routed by explicit `window_label`, then by the window that owns
-    /// `test_id`, then by the focused window. Every other command stays on the primary window
-    /// so secondary pollers cannot double-apply navigation or theme changes.
+    /// Window-targeted commands (`InjectInput`, `FocusWindow`, `CloseWindow`, `FocusInput`,
+    /// `ClickNode`, `TypeInto`) route to their resolved window. Every other command stays on
+    /// the primary window so secondary pollers cannot double-apply navigation or theme changes.
     pub fn drain_commands_for_window(&self, window_label: &str) -> Vec<DevToolsCommand> {
-        let mut pending = self.lock_pending_commands();
-        let mut queued: Vec<DevToolsCommand> = pending.drain(..).collect();
-        queued.extend(self.cmd_rx.try_iter());
-        let mut mine = Vec::new();
-        let mut deferred = VecDeque::new();
-        for cmd in queued {
-            if self.command_targets_window(window_label, &cmd) {
-                mine.push(cmd);
-            } else {
-                deferred.push_back(cmd);
+        let label = normalize_window_label(window_label);
+        let (mine_ids, mine_cmds) = {
+            let mut pending = self.lock_pending_commands();
+            let mut queued: Vec<(u64, DevToolsCommand)> = pending.drain(..).collect();
+            queued.extend(self.cmd_rx.try_iter());
+            let mut mine_ids = Vec::new();
+            let mut mine_cmds = Vec::new();
+            let mut deferred = VecDeque::new();
+            for (cmd_id, cmd) in queued {
+                if self.command_targets_window(&label, &cmd) {
+                    mine_ids.push(cmd_id);
+                    mine_cmds.push(cmd);
+                } else {
+                    deferred.push_back((cmd_id, cmd));
+                }
             }
-        }
-        if deferred.len() > COMMAND_CHANNEL_CAPACITY {
-            // `try_send` drops the newest commands once the queue is full. Keep that bound
-            // after commands are parked for another window.
-            deferred.truncate(COMMAND_CHANNEL_CAPACITY);
-        }
-        *pending = deferred;
-        mine
+            if deferred.len() > COMMAND_CHANNEL_CAPACITY {
+                // `try_send` drops the newest commands once the queue is full. Keep that bound
+                // after commands are parked for another window.
+                deferred.truncate(COMMAND_CHANNEL_CAPACITY);
+            }
+            *pending = deferred;
+            (mine_ids, mine_cmds)
+        };
+        self.record_drained_cmd_ids(&mine_ids);
+        mine_cmds
     }
 
     fn command_targets_window(&self, window_label: &str, cmd: &DevToolsCommand) -> bool {
@@ -717,6 +1216,25 @@ impl DevToolsHub {
                 test_id,
                 ..
             } => self.resolve_input_window(target.as_deref(), test_id.as_deref()) == window_label,
+            DevToolsCommand::FocusWindow { label } | DevToolsCommand::CloseWindow { label } => {
+                normalize_window_label(label) == window_label
+            }
+            DevToolsCommand::FocusInput {
+                id,
+                window_label: target,
+            } => self.resolve_input_window(target.as_deref(), Some(id.as_str())) == window_label,
+            DevToolsCommand::ClickNode {
+                test_id,
+                window_label: target,
+                ..
+            }
+            | DevToolsCommand::TypeInto {
+                test_id,
+                window_label: target,
+                ..
+            } => {
+                self.resolve_input_window(target.as_deref(), Some(test_id.as_str())) == window_label
+            }
             _ => window_label == PRIMARY_WINDOW_LABEL,
         }
     }
@@ -968,6 +1486,10 @@ impl DevToolsHub {
         let Ok(png_bytes) = encode_rgba_to_png(width, height, rgba) else {
             return;
         };
+        let active_label = self
+            .focused_window_label()
+            .unwrap_or_else(|| PRIMARY_WINDOW_LABEL.to_string());
+        self.set_window_screenshot_png(&active_label, png_bytes.clone());
         let png_base64 = BASE64_STANDARD.encode(&png_bytes);
         let should_notify = self.lock_recorder().push_frame(width, height, png_base64);
         if should_notify {
@@ -979,6 +1501,10 @@ impl DevToolsHub {
         if !self.is_recording() || width == 0 || height == 0 || png_bytes.is_empty() {
             return;
         }
+        let active_label = self
+            .focused_window_label()
+            .unwrap_or_else(|| PRIMARY_WINDOW_LABEL.to_string());
+        self.set_window_screenshot_png(&active_label, png_bytes.to_vec());
         let png_base64 = BASE64_STANDARD.encode(png_bytes);
         let should_notify = self.lock_recorder().push_frame(width, height, png_base64);
         if should_notify {
@@ -1288,6 +1814,25 @@ fn sanitize_viewport(width: f32, height: f32) -> (f32, f32) {
     )
 }
 
+fn normalize_window_label(label: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        PRIMARY_WINDOW_LABEL.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn select_node_by_id<'a>(nodes: &'a [LiveNodeBounds], needle: &str) -> Option<&'a LiveNodeBounds> {
+    let is_visible = |n: &&LiveNodeBounds| n.width > 0.0 && n.height > 0.0;
+    nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some(needle) && is_visible(n))
+        .or_else(|| nodes.iter().find(|n| n.test_id.as_deref() == Some(needle)))
+        .or_else(|| nodes.iter().find(|n| n.node_id == needle && is_visible(n)))
+        .or_else(|| nodes.iter().find(|n| n.node_id == needle))
+}
+
 fn nonempty_label(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
@@ -1506,6 +2051,7 @@ mod tests {
             test_id: Some("save-btn".into()),
             tag: Some("Button".into()),
             text: Some("Save".into()),
+            window_label: String::new(),
             x: 120.0,
             y: 44.0,
             width: 96.0,
@@ -1517,6 +2063,7 @@ mod tests {
             test_id: Some("bad".into()),
             tag: None,
             text: None,
+            window_label: String::new(),
             x: f32::NAN,
             y: 0.0,
             width: 10.0,
@@ -1552,6 +2099,7 @@ mod tests {
             test_id: Some("other".into()),
             tag: Some("Text".into()),
             text: Some("Other".into()),
+            window_label: String::new(),
             x: 10.0,
             y: 20.0,
             width: 30.0,
@@ -1580,6 +2128,7 @@ mod tests {
             test_id: Some(test_id.to_string()),
             tag: Some("Button".to_string()),
             text: Some(test_id.to_string()),
+            window_label: String::new(),
             x,
             y: 10.0,
             width: 80.0,
@@ -1870,5 +2419,131 @@ mod tests {
             Some(newest.as_str())
         );
         assert_ne!(snap.router.history.first().map(String::as_str), Some("/"));
+    }
+
+    #[test]
+    fn hub_tracks_multi_window_metadata_node_labels_click_resolution_and_high_level_commands() {
+        let hub = DevToolsHub::new("gpui", "Studio", "{}");
+
+        hub.upsert_window_info(LiveWindowInfo {
+            label: "main".into(),
+            title: "Studio Main".into(),
+            route: "/".into(),
+            visible: true,
+            focused: true,
+            viewport_width: 1280.0,
+            viewport_height: 800.0,
+            frame_seq: 0,
+            page_state_debug: "HomeState { count: 1 }".into(),
+        });
+        hub.begin_frame_nodes_for("main", 1280.0, 800.0);
+        hub.record_node_bounds(sample_node("page:Home#1", "open-settings", 100.0));
+        hub.commit_frame_nodes_for("main");
+
+        hub.upsert_window_info(LiveWindowInfo {
+            label: "settings".into(),
+            title: "Studio Settings".into(),
+            route: "/settings".into(),
+            visible: true,
+            focused: true,
+            viewport_width: 640.0,
+            viewport_height: 480.0,
+            frame_seq: 0,
+            page_state_debug: "SettingsState {}".into(),
+        });
+        hub.begin_frame_nodes_for("settings", 640.0, 480.0);
+        hub.record_node_bounds(sample_node("page:Settings#2", "save-btn", 40.0));
+        hub.commit_frame_nodes_for("settings");
+
+        // Live nodes auto-tag their owning window_label.
+        let nodes = hub.live_nodes();
+        let main_node = nodes
+            .nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("open-settings"))
+            .expect("main node");
+        assert_eq!(main_node.window_label, "main");
+        let sec_node = nodes
+            .nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("save-btn"))
+            .expect("settings node");
+        assert_eq!(sec_node.window_label, "settings");
+
+        // live_windows orders primary first, then alphabetical, with accurate focus & frame_seq.
+        let wins = hub.live_windows();
+        assert_eq!(wins.focused_window.as_deref(), Some("settings"));
+        assert_eq!(wins.windows.len(), 2);
+        assert_eq!(wins.windows[0].label, "main");
+        assert!(!wins.windows[0].focused);
+        assert_eq!(wins.windows[0].frame_seq, 1);
+        assert_eq!(wins.windows[1].label, "settings");
+        assert!(wins.windows[1].focused);
+        assert_eq!(wins.windows[1].route, "/settings");
+        assert_eq!(wins.windows[1].frame_seq, 1);
+
+        // resolve_click_node computes center coordinates and owning window.
+        let (owner, cx, cy) = hub
+            .resolve_click_node("save-btn", None)
+            .expect("resolve save-btn");
+        assert_eq!(owner, "settings");
+        assert!((cx - 80.0).abs() < 1e-3);
+        assert!((cy - 22.0).abs() < 1e-3);
+
+        // High-level commands route to their target windows.
+        hub.apply_command(DevToolsCommand::FocusWindow {
+            label: "main".into(),
+        });
+        assert_eq!(hub.focused_window_label().as_deref(), Some("main"));
+        hub.apply_command(DevToolsCommand::ClickNode {
+            test_id: "save-btn".into(),
+            button: Some("left".into()),
+            window_label: None,
+        });
+        hub.apply_command(DevToolsCommand::TypeInto {
+            test_id: "save-btn".into(),
+            text: "简体中文".into(),
+            clear: Some(true),
+            window_label: None,
+        });
+        hub.apply_command(DevToolsCommand::FocusInput {
+            id: "email".into(),
+            window_label: Some("main".into()),
+        });
+        hub.apply_command(DevToolsCommand::CloseWindow {
+            label: "settings".into(),
+        });
+
+        let main_cmds = hub.drain_commands_for_window("main");
+        assert_eq!(main_cmds.len(), 2);
+        assert!(matches!(
+            &main_cmds[0],
+            DevToolsCommand::FocusWindow { label } if label == "main"
+        ));
+        assert!(matches!(
+            &main_cmds[1],
+            DevToolsCommand::FocusInput { id, .. } if id == "email"
+        ));
+
+        let settings_cmds = hub.drain_commands_for_window("settings");
+        assert_eq!(settings_cmds.len(), 3);
+        assert!(matches!(
+            &settings_cmds[0],
+            DevToolsCommand::ClickNode { test_id, .. } if test_id == "save-btn"
+        ));
+        assert!(matches!(
+            &settings_cmds[1],
+            DevToolsCommand::TypeInto { test_id, clear: Some(true), .. } if test_id == "save-btn"
+        ));
+        assert!(matches!(
+            &settings_cmds[2],
+            DevToolsCommand::CloseWindow { label } if label == "settings"
+        ));
+
+        // Closing settings clears both its nodes and its window metadata.
+        hub.clear_window_nodes("settings");
+        let after_close = hub.live_windows();
+        assert_eq!(after_close.windows.len(), 1);
+        assert_eq!(after_close.windows[0].label, "main");
     }
 }

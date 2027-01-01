@@ -82,7 +82,9 @@ fn http_exchange(port: u16, raw_request: &str) -> (u16, String) {
     stream
         .set_write_timeout(Some(Duration::from_secs(3)))
         .expect("write timeout");
-    stream.write_all(raw_request.as_bytes()).expect("write http req");
+    stream
+        .write_all(raw_request.as_bytes())
+        .expect("write http req");
     let _ = stream.flush();
 
     let mut raw = Vec::new();
@@ -155,6 +157,7 @@ impl DevToolsWorld {
                     test_id: Some("save-btn".into()),
                     tag: Some("Button".into()),
                     text: Some("Save".into()),
+                    window_label: "main".into(),
                     x: 20.0,
                     y: 40.0,
                     width: 120.0,
@@ -166,6 +169,7 @@ impl DevToolsWorld {
                     test_id: None,
                     tag: None,
                     text: None,
+                    window_label: "main".into(),
                     x: f32::NAN,
                     y: 0.0,
                     width: 10.0,
@@ -180,7 +184,10 @@ impl DevToolsWorld {
                 assert_eq!(snap.engine, "gpui");
                 assert_eq!(snap.app_title, "DevTools BDD");
                 assert_eq!(snap.router.pathname, "/settings");
-                assert_eq!(snap.router.query.get("tab").map(String::as_str), Some("audio"));
+                assert_eq!(
+                    snap.router.query.get("tab").map(String::as_str),
+                    Some("audio")
+                );
                 assert_eq!(snap.router.hash.as_deref(), Some("eq"));
                 assert_eq!(snap.router.matched_route.as_deref(), Some("Settings"));
                 assert_eq!(snap.theme.mode, "light");
@@ -189,7 +196,10 @@ impl DevToolsWorld {
 
                 let nodes = hub.live_nodes();
                 assert_eq!(nodes.frame_seq, 1);
-                assert_eq!((nodes.viewport_width, nodes.viewport_height), (1280.0, 800.0));
+                assert_eq!(
+                    (nodes.viewport_width, nodes.viewport_height),
+                    (1280.0, 800.0)
+                );
                 assert_eq!(nodes.nodes.len(), 1);
                 assert_eq!(nodes.nodes[0].node_id, "page:Settings#1");
                 assert_eq!(nodes.nodes[0].test_id.as_deref(), Some("save-btn"));
@@ -241,7 +251,8 @@ impl DevToolsWorld {
                     });
                 }
             }
-            "apply_command never blocks and drain_commands returns exactly 256 buffered commands" => {
+            "apply_command never blocks and drain_commands returns exactly 256 buffered commands" =>
+            {
                 let hub = self.hub.as_ref().expect("hub");
                 let drained = hub.drain_commands();
                 assert_eq!(drained.len(), COMMAND_CHANNEL_CAPACITY);
@@ -383,7 +394,13 @@ impl DevToolsWorld {
                 self.debug_guard = Some(DebugResetGuard::lock());
                 self.guard_dirs.clear();
                 self.guard_paths.clear();
-                for label in ["always", "never", "onfail-pass", "onfail-mark", "onfail-panic"] {
+                for label in [
+                    "always",
+                    "never",
+                    "onfail-pass",
+                    "onfail-mark",
+                    "onfail-panic",
+                ] {
                     self.guard_dirs.push(TempDirGuard::new(label));
                 }
             }
@@ -404,7 +421,8 @@ impl DevToolsWorld {
                     hub.record_pointer_down(10.0, 10.0, PointerButton::Left, None);
                     let written = guard.finish();
                     assert_eq!(written.len(), 1);
-                    self.guard_paths.push(("always".into(), dir.join("always-case.draki-trace.json")));
+                    self.guard_paths
+                        .push(("always".into(), dir.join("always-case.draki-trace.json")));
                 }
                 // 1: Never
                 {
@@ -423,7 +441,8 @@ impl DevToolsWorld {
                     guard.mark_failed();
                     let written = guard.finish();
                     assert!(written.is_empty());
-                    self.guard_paths.push(("never".into(), dir.join("never-case.draki-trace.json")));
+                    self.guard_paths
+                        .push(("never".into(), dir.join("never-case.draki-trace.json")));
                 }
                 // 2: OnFailure (passing)
                 {
@@ -441,7 +460,8 @@ impl DevToolsWorld {
                     hub.record_pointer_down(10.0, 10.0, PointerButton::Left, None);
                     let written = guard.finish();
                     assert!(written.is_empty());
-                    self.guard_paths.push(("onfail-pass".into(), dir.join("pass-case.draki-trace.json")));
+                    self.guard_paths
+                        .push(("onfail-pass".into(), dir.join("pass-case.draki-trace.json")));
                 }
                 // 3: OnFailure (mark_failed)
                 {
@@ -460,7 +480,10 @@ impl DevToolsWorld {
                     guard.mark_failed();
                     let written = guard.finish();
                     assert_eq!(written.len(), 1);
-                    self.guard_paths.push(("onfail-mark".into(), dir.join("marked-case.draki-trace.json")));
+                    self.guard_paths.push((
+                        "onfail-mark".into(),
+                        dir.join("marked-case.draki-trace.json"),
+                    ));
                 }
                 // 4: OnFailure (panic unwind)
                 {
@@ -487,16 +510,19 @@ impl DevToolsWorld {
                         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                         .unwrap_or("");
                     assert_eq!(panic_msg, "simulated test assertion failure");
-                    self.guard_paths.push(("onfail-panic".into(), dir.join("panic-case.draki-trace.json")));
+                    self.guard_paths.push((
+                        "onfail-panic".into(),
+                        dir.join("panic-case.draki-trace.json"),
+                    ));
                 }
             }
-            "Always, OnFailure-marked, and OnFailure-panic persist trace files while Never and OnFailure-pass discard artifacts cleanly" =>
-            {
+            "Always, OnFailure-marked, and OnFailure-panic persist trace files while Never and OnFailure-pass discard artifacts cleanly" => {
                 for (label, path) in &self.guard_paths {
                     match label.as_str() {
                         "always" | "onfail-mark" | "onfail-panic" => {
                             assert!(path.exists(), "expected retained trace for {label}");
-                            let loaded = DrakiTraceBundle::load_from_path(path).expect("load trace");
+                            let loaded =
+                                DrakiTraceBundle::load_from_path(path).expect("load trace");
                             assert_eq!(loaded.events.len(), 1);
                         }
                         "never" | "onfail-pass" => {
@@ -568,7 +594,10 @@ impl DevToolsWorld {
                     .zip(self.rgba_buf.as_chunks::<4>().0.iter())
                     .filter(|(a, b)| a != b)
                     .count();
-                assert!(changed_pixels > 20, "expected visible overlay pixels, got {changed_pixels}");
+                assert!(
+                    changed_pixels > 20,
+                    "expected visible overlay pixels, got {changed_pixels}"
+                );
             }
             "a DevToolsHub started on DevToolsServer ephemeral port 0" => {
                 self.debug_guard = Some(DebugResetGuard::lock());
@@ -579,6 +608,7 @@ impl DevToolsWorld {
                     test_id: Some("hero".into()),
                     tag: Some("Column".into()),
                     text: Some("Welcome".into()),
+                    window_label: "main".into(),
                     x: 0.0,
                     y: 0.0,
                     width: 800.0,
@@ -596,15 +626,21 @@ impl DevToolsWorld {
                 let port = self.http_port;
                 let (st_h, body_h) = http_exchange(
                     port,
-                    &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+                    &format!(
+                        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                    ),
                 );
-                self.http_health = Some((st_h, serde_json::from_str(&body_h).expect("health json")));
+                self.http_health =
+                    Some((st_h, serde_json::from_str(&body_h).expect("health json")));
 
                 let (st_s, body_s) = http_exchange(
                     port,
-                    &format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+                    &format!(
+                        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                    ),
                 );
-                self.http_snap = Some((st_s, serde_json::from_str(&body_s).expect("snapshot json")));
+                self.http_snap =
+                    Some((st_s, serde_json::from_str(&body_s).expect("snapshot json")));
 
                 let payload = r#"{"type":"theme_set","mode":"light"}"#;
                 let (st_c, body_c) = http_exchange(
@@ -618,13 +654,17 @@ impl DevToolsWorld {
 
                 let (st_n, body_n) = http_exchange(
                     port,
-                    &format!("GET /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+                    &format!(
+                        "GET /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                    ),
                 );
                 self.http_nodes = Some((st_n, serde_json::from_str(&body_n).expect("nodes json")));
 
                 let (st_t, body_t) = http_exchange(
                     port,
-                    &format!("GET /api/trace HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+                    &format!(
+                        "GET /api/trace HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                    ),
                 );
                 self.http_trace = Some((st_t, serde_json::from_str(&body_t).expect("trace json")));
             }

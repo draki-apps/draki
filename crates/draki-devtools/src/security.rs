@@ -32,11 +32,7 @@ pub fn should_start_from_env(is_debug_build: bool, allow_release: bool) -> bool 
 /// with an optional exact matching `:port` to prevent DNS rebinding attacks.
 pub fn validate_host_header(host: &str, port: u16) -> Result<(), &'static str> {
     let trimmed = host.trim_matches(HTTP_OWS);
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("invalid Host header");
     }
 
@@ -79,9 +75,7 @@ pub fn validate_origin_header(origin: Option<&str>, port: u16) -> Result<(), &'s
     let trimmed = raw.trim_matches(HTTP_OWS);
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("null")
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err("invalid Origin header");
     }
@@ -176,18 +170,14 @@ fn extract_bearer_token(authorization_header: Option<&str>) -> Option<&str> {
         return None;
     }
     let token = rest.trim_start_matches(HTTP_OWS);
-    if token.is_empty()
-        || token
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
     Some(token)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> {
+pub(crate) fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> {
     let query = query?;
     let mut found: Option<String> = None;
     for pair in query.split('&') {
@@ -329,7 +319,9 @@ pub fn ensure_secure_export_dir(dir: &Path) -> Result<PathBuf, String> {
         Ok(meta) => meta,
         Err(err) => {
             let source = create_err.unwrap_or(err);
-            return Err(format!("failed to prepare allowed export directory: {source}"));
+            return Err(format!(
+                "failed to prepare allowed export directory: {source}"
+            ));
         }
     };
     if meta.file_type().is_symlink() {
@@ -369,7 +361,9 @@ pub fn ensure_secure_export_dir(dir: &Path) -> Result<PathBuf, String> {
         }
         dir_fd
             .set_permissions(std::fs::Permissions::from_mode(0o700))
-            .map_err(|err| format!("failed to tighten allowed export directory permissions: {err}"))?;
+            .map_err(|err| {
+                format!("failed to tighten allowed export directory permissions: {err}")
+            })?;
         let verified = std::fs::symlink_metadata(&normalized_dir)
             .map_err(|err| format!("failed to re-stat allowed export directory: {err}"))?;
         if verified.file_type().is_symlink()
@@ -403,7 +397,9 @@ pub fn ensure_secure_export_dir(dir: &Path) -> Result<PathBuf, String> {
         Ok(meta) => meta,
         Err(err) => {
             let source = create_err.unwrap_or(err);
-            return Err(format!("failed to prepare allowed export directory: {source}"));
+            return Err(format!(
+                "failed to prepare allowed export directory: {source}"
+            ));
         }
     };
     if meta.file_type().is_symlink() {
@@ -840,8 +836,14 @@ mod tests {
             ("[::1]extra", "invalid authority suffix"),
             ("evil.example", "non-loopback Host header rejected"),
             ("evil.example:9229", "non-loopback Host header rejected"),
-            ("127.0.0.1.evil.example:9229", "non-loopback Host header rejected"),
-            ("localhost.evil.example:9229", "non-loopback Host header rejected"),
+            (
+                "127.0.0.1.evil.example:9229",
+                "non-loopback Host header rejected",
+            ),
+            (
+                "localhost.evil.example:9229",
+                "non-loopback Host header rejected",
+            ),
             ("0.0.0.0:9229", "non-loopback Host header rejected"),
             ("127.0.0.1:9999", "Host header port mismatch"),
             ("127.0.0.1:", "Host header port mismatch"),
@@ -902,14 +904,20 @@ mod tests {
             ("http://127.0.0.1:9229\n", "invalid Origin header"),
             ("\x0bhttp://127.0.0.1:9229", "invalid Origin header"),
             ("\u{00a0}http://127.0.0.1:9229", "invalid Origin header"),
-            ("http://127.0.0.1:9229 http://evil.example", "invalid Origin header"),
+            (
+                "http://127.0.0.1:9229 http://evil.example",
+                "invalid Origin header",
+            ),
             ("not-a-url", "malformed Origin header"),
             ("https://evil.example", "non-http Origin rejected"),
             ("https://127.0.0.1:9229", "non-http Origin rejected"),
             ("file://localhost", "non-http Origin rejected"),
             ("http://127.0.0.1:9229/", "malformed Origin authority"),
             ("http://127.0.0.1:9229/path", "malformed Origin authority"),
-            ("http://127.0.0.1:9229@evil.example", "malformed Origin authority"),
+            (
+                "http://127.0.0.1:9229@evil.example",
+                "malformed Origin authority",
+            ),
             ("http://evil.example:9229", "foreign Origin rejected"),
             ("http://127.0.0.1:9999", "Origin port mismatch"),
             ("http://127.0.0.1", "Origin port mismatch"),
@@ -1018,8 +1026,12 @@ mod tests {
             let parts: Vec<&str> = rest.split('-').collect();
             assert_eq!(parts.len(), 3, "unexpected auto export stem format: {stem}");
             let pid: u32 = parts[0].parse().expect("valid pid in auto export stem");
-            let ts: u64 = parts[1].parse().expect("valid timestamp in auto export stem");
-            let seq: u64 = parts[2].parse().expect("valid sequence in auto export stem");
+            let ts: u64 = parts[1]
+                .parse()
+                .expect("valid timestamp in auto export stem");
+            let seq: u64 = parts[2]
+                .parse()
+                .expect("valid sequence in auto export stem");
             (pid, ts, seq)
         };
 
@@ -1082,7 +1094,10 @@ mod tests {
             (Path::new("bad\0name.mp4"), "control characters"),
             (Path::new("bad\nname.mp4"), "control characters"),
             (Path::new("../escape.mp4"), "parent directory traversal"),
-            (Path::new("sub/../../escape.mp4"), "parent directory traversal"),
+            (
+                Path::new("sub/../../escape.mp4"),
+                "parent directory traversal",
+            ),
         ];
         for &(bad, expected_substr) in bad_cases {
             let err = resolve_safe_export_path(dir.path(), Some(bad), "mp4")
@@ -1228,8 +1243,8 @@ mod tests {
             let dangling_link = base.path().join("dangling_symlink");
             symlink(base.path().join("nonexistent_target"), &dangling_link)
                 .expect("create dangling symlink");
-            let err = ensure_secure_export_dir(&dangling_link)
-                .expect_err("dangling symlink rejected");
+            let err =
+                ensure_secure_export_dir(&dangling_link).expect_err("dangling symlink rejected");
             assert!(err.contains("must not be a symlink"), "unexpected: {err}");
 
             // Group-writable (0o720), world-writable (0o702), and 0o777 dirs are rejected.
@@ -1249,8 +1264,8 @@ mod tests {
             let tighten_dir = TempDirGuard::new("security-tighten");
             std::fs::set_permissions(tighten_dir.path(), std::fs::Permissions::from_mode(0o755))
                 .expect("chmod 755");
-            let tightened = ensure_secure_export_dir(tighten_dir.path())
-                .expect("0o755 dir tightened to 0o700");
+            let tightened =
+                ensure_secure_export_dir(tighten_dir.path()).expect("0o755 dir tightened to 0o700");
             assert_eq!(tightened, tighten_dir.path());
             let mode = std::fs::symlink_metadata(tighten_dir.path())
                 .expect("stat tightened")
@@ -1267,7 +1282,10 @@ mod tests {
         let target = dir.path().join("trace.json");
 
         write_file_atomically_no_symlink(&target, b"{\"ok\":true}").expect("atomic write");
-        assert_eq!(std::fs::read(&target).expect("read written"), b"{\"ok\":true}");
+        assert_eq!(
+            std::fs::read(&target).expect("read written"),
+            b"{\"ok\":true}"
+        );
 
         #[cfg(unix)]
         {
@@ -1313,6 +1331,9 @@ mod tests {
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|name| name.starts_with(".draki-export-tmp-"))
             .collect();
-        assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging files: {leftovers:?}"
+        );
     }
 }

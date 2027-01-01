@@ -66,6 +66,18 @@ pub fn resolve_mac_key_spec(
         "end" => Some((0x77, "\u{f72b}", true)),
         "pageup" | "prior" => Some((0x74, "\u{f72c}", true)),
         "pagedown" | "next" => Some((0x79, "\u{f72d}", true)),
+        "f1" => Some((0x7a, "\u{f704}", true)),
+        "f2" => Some((0x78, "\u{f705}", true)),
+        "f3" => Some((0x63, "\u{f706}", true)),
+        "f4" => Some((0x76, "\u{f707}", true)),
+        "f5" => Some((0x60, "\u{f708}", true)),
+        "f6" => Some((0x61, "\u{f709}", true)),
+        "f7" => Some((0x62, "\u{f70a}", true)),
+        "f8" => Some((0x64, "\u{f70b}", true)),
+        "f9" => Some((0x65, "\u{f70c}", true)),
+        "f10" => Some((0x6d, "\u{f70d}", true)),
+        "f11" => Some((0x67, "\u{f70e}", true)),
+        "f12" => Some((0x6f, "\u{f70f}", true)),
         _ => None,
     };
 
@@ -287,7 +299,8 @@ mod appkit {
     }
 
     unsafe impl Encode for CGRect {
-        const ENCODING: Encoding = Encoding::Struct("CGRect", &[CGPoint::ENCODING, CGSize::ENCODING]);
+        const ENCODING: Encoding =
+            Encoding::Struct("CGRect", &[CGPoint::ENCODING, CGSize::ENCODING]);
     }
 
     unsafe impl RefEncode for CGRect {
@@ -300,8 +313,7 @@ mod appkit {
     }
 
     unsafe impl RefEncode for __CGEvent {
-        const ENCODING_REF: Encoding =
-            Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -418,10 +430,7 @@ mod appkit {
     ///
     /// # Safety
     /// `ns_view` must be a valid Objective-C `NSView` pointer owned by the current process.
-    pub unsafe fn dispatch_input_to_ns_view_async(
-        ns_view: *mut c_void,
-        event: DevToolsInputEvent,
-    ) {
+    pub unsafe fn dispatch_input_to_ns_view_async(ns_view: *mut c_void, event: DevToolsInputEvent) {
         if ns_view.is_null() {
             return;
         }
@@ -504,8 +513,7 @@ mod appkit {
     ) {
         let win_pt = unsafe { view_logical_to_window_point(ns_view, x, y) };
         let cg_pt = unsafe { window_point_to_cgevent_point(win_pt) };
-        let cg_ev =
-            unsafe { CGEventCreateMouseEvent(ptr::null(), cg_type, cg_pt, cg_button) };
+        let cg_ev = unsafe { CGEventCreateMouseEvent(ptr::null(), cg_type, cg_pt, cg_button) };
         let _cg_guard = CfGuard(cg_ev);
         if cg_ev.is_null() {
             return;
@@ -515,8 +523,7 @@ mod appkit {
         let Some(ns_event_cls) = AnyClass::get(c"NSEvent") else {
             return;
         };
-        let ns_ev: *mut AnyObject =
-            unsafe { msg_send![ns_event_cls, eventWithCGEvent: cg_ev] };
+        let ns_ev: *mut AnyObject = unsafe { msg_send![ns_event_cls, eventWithCGEvent: cg_ev] };
         if ns_ev.is_null() {
             return;
         }
@@ -551,13 +558,7 @@ mod appkit {
         }
     }
 
-    unsafe fn dispatch_scroll(
-        ns_view: *mut AnyObject,
-        x: f32,
-        y: f32,
-        delta_x: f32,
-        delta_y: f32,
-    ) {
+    unsafe fn dispatch_scroll(ns_view: *mut AnyObject, x: f32, y: f32, delta_x: f32, delta_y: f32) {
         let win_pt = unsafe { view_logical_to_window_point(ns_view, x, y) };
         let cg_pt = unsafe { window_point_to_cgevent_point(win_pt) };
         let dy = delta_y.round().clamp(-50.0, 50.0) as i32;
@@ -573,8 +574,7 @@ mod appkit {
         let Some(ns_event_cls) = AnyClass::get(c"NSEvent") else {
             return;
         };
-        let ns_ev: *mut AnyObject =
-            unsafe { msg_send![ns_event_cls, eventWithCGEvent: cg_ev] };
+        let ns_ev: *mut AnyObject = unsafe { msg_send![ns_event_cls, eventWithCGEvent: cg_ev] };
         if ns_ev.is_null() {
             return;
         }
@@ -634,10 +634,61 @@ mod appkit {
         }
     }
 
-    unsafe fn dispatch_input_to_ns_view_sync(
-        ns_view: *mut AnyObject,
-        event: &DevToolsInputEvent,
-    ) {
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct NSRange {
+        location: usize,
+        length: usize,
+    }
+
+    unsafe impl Encode for NSRange {
+        const ENCODING: Encoding =
+            Encoding::Struct("_NSRange", &[usize::ENCODING, usize::ENCODING]);
+    }
+
+    unsafe impl RefEncode for NSRange {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
+    }
+
+    const NS_NOT_FOUND: usize = usize::MAX;
+
+    unsafe fn dispatch_insert_text(ns_view: *mut AnyObject, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(ns_text) = unsafe { make_ns_string(text) } {
+            let replace_sel = objc2::sel!(insertText:replacementRange:);
+            let responds_replace: Bool =
+                unsafe { msg_send![ns_view, respondsToSelector: replace_sel] };
+            if responds_replace.as_bool() {
+                let range = NSRange {
+                    location: NS_NOT_FOUND,
+                    length: 0,
+                };
+                unsafe {
+                    let _: () = msg_send![ns_view, insertText: ns_text, replacementRange: range];
+                }
+                return;
+            }
+            let simple_sel = objc2::sel!(insertText:);
+            let responds_simple: Bool =
+                unsafe { msg_send![ns_view, respondsToSelector: simple_sel] };
+            if responds_simple.as_bool() {
+                unsafe {
+                    let _: () = msg_send![ns_view, insertText: ns_text];
+                }
+                return;
+            }
+        }
+        for spec in expand_insert_text_specs(text) {
+            unsafe {
+                dispatch_key(ns_view, &spec, true);
+                dispatch_key(ns_view, &spec, false);
+            }
+        }
+    }
+
+    unsafe fn dispatch_input_to_ns_view_sync(ns_view: *mut AnyObject, event: &DevToolsInputEvent) {
         if ns_view.is_null() {
             return;
         }
@@ -745,12 +796,7 @@ mod appkit {
                 }
             }
             DevToolsInputEvent::InsertText { text } => {
-                for spec in expand_insert_text_specs(text) {
-                    unsafe {
-                        dispatch_key(ns_view, &spec, true);
-                        dispatch_key(ns_view, &spec, false);
-                    }
-                }
+                unsafe { dispatch_insert_text(ns_view, text) };
             }
         }
     }
@@ -878,5 +924,25 @@ mod tests {
         assert!(expand_insert_text_specs("").is_empty());
         assert_eq!(resolve_mac_key_spec("", &[], None), None);
         assert_eq!(resolve_mac_key_spec("", &[], Some("")), None);
+
+        // Function keys F1-F12 map to Apple virtual keycodes with MOD_FUNCTION.
+        assert_eq!(
+            resolve_mac_key_spec("F1", &[], None),
+            Some(MacKeySpec {
+                key_code: 0x7a,
+                characters: "\u{f704}".into(),
+                characters_ignoring_modifiers: "\u{f704}".into(),
+                modifier_flags: MOD_FUNCTION,
+            })
+        );
+        assert_eq!(
+            resolve_mac_key_spec("f12", &["cmd".into()], None),
+            Some(MacKeySpec {
+                key_code: 0x6f,
+                characters: "\u{f70f}".into(),
+                characters_ignoring_modifiers: "\u{f70f}".into(),
+                modifier_flags: MOD_COMMAND | MOD_FUNCTION,
+            })
+        );
     }
 }

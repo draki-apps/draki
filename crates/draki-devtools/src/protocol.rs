@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use draki_runtime::{
-    AnimDebugSnapshot, ChartOverride, LiveChartSnapshot, Location, Router, ThemeMode,
-    ThemePreference,
+    AnimDebugSnapshot, ChartOverride, LiveChartSnapshot, Location, PRIMARY_WINDOW_LABEL, Router,
+    ThemeMode, ThemePreference,
 };
 use serde::{Deserialize, Serialize};
 
@@ -242,6 +242,20 @@ pub fn parse_hex_rgba(hex: &str) -> Option<(u8, u8, u8, f32)> {
     }
 }
 
+fn default_window_label() -> String {
+    PRIMARY_WINDOW_LABEL.to_string()
+}
+
+/// Parses an optional button label (`"left"`, `"right"`, `"middle"`, `"other"`) into a [`PointerButton`].
+pub fn parse_pointer_button(raw: Option<&str>) -> PointerButton {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("right") => PointerButton::Right,
+        Some("middle") => PointerButton::Middle,
+        Some("other") => PointerButton::Other,
+        _ => PointerButton::Left,
+    }
+}
+
 /// Single rendered UI element bounding rectangle and optional rendered text captured per frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveNodeBounds {
@@ -252,6 +266,8 @@ pub struct LiveNodeBounds {
     pub tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default = "default_window_label")]
+    pub window_label: String,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -265,6 +281,29 @@ pub struct LiveNodesSnapshot {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub nodes: Vec<LiveNodeBounds>,
+}
+
+/// Live metadata for a single registered application window served via `GET /api/windows`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveWindowInfo {
+    pub label: String,
+    pub title: String,
+    pub route: String,
+    pub visible: bool,
+    pub focused: bool,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub frame_seq: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub page_state_debug: String,
+}
+
+/// Atomic snapshot of all live windows served via `GET /api/windows`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveWindowsSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_window: Option<String>,
+    pub windows: Vec<LiveWindowInfo>,
 }
 
 /// Complete live DevTools state pushed to WebSocket subscribers and served via `GET /api/snapshot`.
@@ -419,6 +458,32 @@ pub enum DevToolsCommand {
         /// Routes to the window whose live nodes contain this `test_id` when `window_label` is absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         test_id: Option<String>,
+    },
+    FocusWindow {
+        label: String,
+    },
+    CloseWindow {
+        label: String,
+    },
+    FocusInput {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_label: Option<String>,
+    },
+    ClickNode {
+        test_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_label: Option<String>,
+    },
+    TypeInto {
+        test_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_label: Option<String>,
     },
 }
 
@@ -631,6 +696,62 @@ mod tests {
             missing_field.to_string().contains("delta_y"),
             "unexpected: {missing_field}"
         );
+
+        // Multi-window & high-level BDD command variants roundtrip.
+        let high_level_cases: &[(&str, DevToolsCommand)] = &[
+            (
+                r#"{"type":"focus_window","label":"settings"}"#,
+                DevToolsCommand::FocusWindow {
+                    label: "settings".into(),
+                },
+            ),
+            (
+                r#"{"type":"close_window","label":"settings"}"#,
+                DevToolsCommand::CloseWindow {
+                    label: "settings".into(),
+                },
+            ),
+            (
+                r#"{"type":"focus_input","id":"email"}"#,
+                DevToolsCommand::FocusInput {
+                    id: "email".into(),
+                    window_label: None,
+                },
+            ),
+            (
+                r#"{"type":"click_node","test_id":"save-btn","button":"right","window_label":"settings"}"#,
+                DevToolsCommand::ClickNode {
+                    test_id: "save-btn".into(),
+                    button: Some("right".into()),
+                    window_label: Some("settings".into()),
+                },
+            ),
+            (
+                r#"{"type":"type_into","test_id":"search","text":"简体中文 rust!","clear":true}"#,
+                DevToolsCommand::TypeInto {
+                    test_id: "search".into(),
+                    text: "简体中文 rust!".into(),
+                    clear: Some(true),
+                    window_label: None,
+                },
+            ),
+        ];
+        for (raw, expected) in high_level_cases {
+            let parsed: DevToolsCommand =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("parse {raw}: {e}"));
+            assert_eq!(&parsed, expected);
+            let encoded = serde_json::to_string(&parsed).expect("serialize high-level cmd");
+            let reparsed: DevToolsCommand =
+                serde_json::from_str(&encoded).expect("reparse high-level cmd");
+            assert_eq!(&reparsed, expected);
+        }
+
+        // LiveNodeBounds defaults window_label to "main" when omitted in legacy JSON.
+        let legacy_node: LiveNodeBounds = serde_json::from_str(
+            r#"{"node_id":"page:Home#0","x":1.0,"y":2.0,"width":10.0,"height":20.0}"#,
+        )
+        .expect("parse legacy LiveNodeBounds");
+        assert_eq!(legacy_node.window_label, PRIMARY_WINDOW_LABEL);
     }
 
     #[test]

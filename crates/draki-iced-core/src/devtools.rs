@@ -142,7 +142,12 @@ pub fn map_command(cmd: DevToolsCommand) -> IcedDevToolsPoll {
         | DevToolsCommand::RecordStop
         | DevToolsCommand::RecordClear
         | DevToolsCommand::RecordToggleOverlay { .. }
-        | DevToolsCommand::RecordExport { .. } => IcedDevToolsPoll::Refresh,
+        | DevToolsCommand::RecordExport { .. }
+        | DevToolsCommand::FocusWindow { .. }
+        | DevToolsCommand::CloseWindow { .. }
+        | DevToolsCommand::FocusInput { .. }
+        | DevToolsCommand::ClickNode { .. }
+        | DevToolsCommand::TypeInto { .. } => IcedDevToolsPoll::Refresh,
     }
 }
 
@@ -664,6 +669,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for BoundsTracker
             test_id: self.test_id.map(str::to_string),
             tag: Some(self.tag.to_string()),
             text: self.text.clone(),
+            window_label: String::new(),
             x: bounds.x,
             y: bounds.y,
             width: bounds.width,

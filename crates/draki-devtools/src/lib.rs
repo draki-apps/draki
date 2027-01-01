@@ -21,10 +21,14 @@ pub use compositor::{
     downsample_rgba, encode_rgba_to_png, export_video_with_ffmpeg, is_ffmpeg_available,
     warm_ffmpeg_availability_async,
 };
-pub use hub::{COMMAND_CHANNEL_CAPACITY, DevToolsHub, MAX_ACTION_LOG_ENTRIES};
+pub use hub::{
+    COMMAND_CHANNEL_CAPACITY, DevToolsHub, LivePollerGuard, MAX_ACTION_LOG_ENTRIES,
+    PendingScreenshotRequest, ScreenshotRequestError,
+};
 pub use protocol::{
     ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, LiveNodeBounds,
-    LiveNodesSnapshot, PerfSummary, RouterSnapshot, StyleOverride, ThemeSnapshot, parse_hex_rgba,
+    LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot,
+    StyleOverride, ThemeSnapshot, parse_hex_rgba, parse_pointer_button,
 };
 pub use recorder::{
     ClickRipple, DrakiTraceBundle, EnvRecordSettings, KEY_BADGE_LIFETIME_MS, KeyBadge,
@@ -436,10 +440,13 @@ mod tests {
 
     #[test]
     fn session_starts_on_ephemeral_port_and_exposes_url_and_hub() {
-        let session = DevToolsSession::start_on_port(0, "iced", "Session Test", "{}")
-            .expect("start session");
+        let session =
+            DevToolsSession::start_on_port(0, "iced", "Session Test", "{}").expect("start session");
         assert_ne!(session.port(), 0);
-        assert_eq!(session.url(), format!("http://127.0.0.1:{}", session.port()));
+        assert_eq!(
+            session.url(),
+            format!("http://127.0.0.1:{}", session.port())
+        );
         assert_eq!(session.hub().snapshot().app_title, "Session Test");
     }
 
@@ -450,13 +457,16 @@ mod tests {
         let expected_path = dir.path().join("capture.draki-trace.json");
 
         {
-            let mut session = DevToolsSession::start_on_port(0, "gpui", "AutoDrop", "{}")
-                .expect("start session");
+            let mut session =
+                DevToolsSession::start_on_port(0, "gpui", "AutoDrop", "{}").expect("start session");
             session.auto_export_path = Some(out_path);
             session.hub().start_recording(RecorderConfig::default());
-            session
-                .hub()
-                .record_pointer_down(12.0, 34.0, PointerButton::Left, Some("ok-btn".into()));
+            session.hub().record_pointer_down(
+                12.0,
+                34.0,
+                PointerButton::Left,
+                Some("ok-btn".into()),
+            );
         }
 
         let loaded = DrakiTraceBundle::load_from_path(&expected_path).expect("load auto trace");
