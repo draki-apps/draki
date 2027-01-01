@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { generateContractTs, parseRustContract } from "./contract.ts";
+import { withBarrelImportWarningScope } from "./esbuild_eval.ts";
 import { evaluatePageFile } from "./eval.ts";
 import type { EngineCapabilities } from "./target.ts";
 import {
@@ -160,6 +161,13 @@ export interface DiscoverAppTreeOptions {
 export async function discoverAndEvaluateAppTree(
   appDir: string,
   options: DiscoverAppTreeOptions = {},
+): Promise<AppIrTree> {
+  return withBarrelImportWarningScope(() => discoverAndEvaluateAppTreeInner(appDir, options));
+}
+
+async function discoverAndEvaluateAppTreeInner(
+  appDir: string,
+  options: DiscoverAppTreeOptions,
 ): Promise<AppIrTree> {
   const absAppDir = resolve(appDir);
   if (!(await isDir(absAppDir))) {

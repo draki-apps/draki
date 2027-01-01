@@ -3,8 +3,16 @@ import { withEvalEntryDir } from "./caller_dir.ts";
 import { runWithEvalContext } from "./context.ts";
 import { runInEvalSession, withEvalSourceBaseDir } from "./session.ts";
 import {
+  BARREL_IMPORT_MODULE_THRESHOLD,
+  KNOWN_ICON_BARREL_HINTS,
+  analyzeBarrelImports,
   bundleWithEsbuild,
   evaluateModuleWithEsbuild,
+  extractNodeModulesPackageName,
+  formatBarrelImportWarning,
+  resetBarrelImportWarnings,
+  withBarrelImportWarningScope,
+  type BarrelImportDiagnostic,
   type BundledPageArtifact,
   type EsbuildBundleOptions,
 } from "./esbuild_eval.ts";
@@ -21,8 +29,16 @@ import {
 } from "./types.ts";
 
 export {
+  BARREL_IMPORT_MODULE_THRESHOLD,
+  KNOWN_ICON_BARREL_HINTS,
+  analyzeBarrelImports,
   bundleWithEsbuild,
   evaluateModuleWithEsbuild,
+  extractNodeModulesPackageName,
+  formatBarrelImportWarning,
+  resetBarrelImportWarnings,
+  withBarrelImportWarningScope,
+  type BarrelImportDiagnostic,
   type BundledPageArtifact,
   type EsbuildBundleOptions,
 };

@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { evaluateModuleWithEsbuild } from "./esbuild_eval.ts";
+import { evaluateModuleWithEsbuild, withBarrelImportWarningScope } from "./esbuild_eval.ts";
 import { clearRegisteredFonts } from "./fonts.ts";
 import { clearRegisteredImages } from "./images.ts";
 import { clearRegisteredLotties } from "./lottie/bake.ts";
@@ -49,81 +49,96 @@ export async function loadDrakiConfig(configPath: string): Promise<DrakiConfig> 
   return mod.default as DrakiConfig;
 }
 
+export interface BuildProjectOptions {
+  /** Optional override path for the emitted sidecar `.draki-codemap.json` file. */
+  codemapOut?: string;
+}
+
 export async function buildProject(
   config: DrakiConfig,
   projectDir: string,
+  options: BuildProjectOptions = {},
 ): Promise<BuildResult> {
-  clearRegisteredAssets();
-  const absProjectDir = resolve(projectDir);
-  const targets = normalizeTargets(config.target);
+  return withBarrelImportWarningScope(async () => {
+    clearRegisteredAssets();
+    const absProjectDir = resolve(projectDir);
+    const targets = normalizeTargets(config.target);
 
-  if (targets.length === 0) {
-    throw new StaticEvalError(`draki.config.ts must specify at least one target.`);
-  }
-  if (!config.appDir) {
-    throw new StaticEvalError(`draki.config.ts must specify "appDir".`);
-  }
-
-  const absAppDir = resolve(absProjectDir, config.appDir);
-  const explicitMdx =
-    Boolean(config.mdx) ||
-    Boolean(
-      config.plugins?.some((p) => {
-        const norm = p.trim().toLowerCase();
-        return norm === "mdx" || norm === "@draki/mdx" || norm === "draki-plugin-mdx";
-      }),
-    );
-  const isReleaseBuild =
-    process.env.NODE_ENV === "production" || process.env.DRAKI_RELEASE === "1";
-  const effectiveMdxConfig: DrakiMdxConfig | undefined =
-    config.devtools && !isReleaseBuild
-      ? {
-          ...config.mdx,
-          compile: {
-            development: true,
-            ...config.mdx?.compile,
-          },
-        }
-      : config.mdx;
-  await tryPrepareMdxProject(absProjectDir, effectiveMdxConfig, explicitMdx);
-  await prepareStylePluginForProject(absProjectDir, {
-    ...(config.css ? { cssPath: config.css } : {}),
-    ...(config.stylePlugin ? { stylePlugin: config.stylePlugin } : {}),
-  });
-  const writtenFiles: GeneratedFile[] = [];
-  const preRegisteredPlugins = getCompilerPlugins();
-
-  for (const target of targets) {
-    const targetCapabilities = resolveEngineCapabilities(target.name, target.capabilities);
-    const files = await withCompilerPluginsAsync(preRegisteredPlugins, async () => {
-      await prepareCompilerPluginsForProject(absProjectDir, {
-        ...(config.plugins ? { plugins: config.plugins } : {}),
-        engine: target.name,
-        engines: [target.name],
-        capabilities: targetCapabilities,
-      });
-
-      const tree = await discoverAndEvaluateAppTree(absAppDir, {
-        engine: target.name,
-        capabilities: targetCapabilities,
-      });
-
-      return target.emitAppRouter(tree, {
-        projectDir: absProjectDir,
-        ...(config.devtools ? { devtools: true } : {}),
-      });
-    });
-    for (const file of files) {
-      await writeGeneratedFile(file);
-      writtenFiles.push(file);
+    if (targets.length === 0) {
+      throw new StaticEvalError(`draki.config.ts must specify at least one target.`);
     }
-  }
+    if (!config.appDir) {
+      throw new StaticEvalError(`draki.config.ts must specify "appDir".`);
+    }
 
-  return {
-    projectDir: absProjectDir,
-    targets: targets.map((t) => t.name),
-    files: writtenFiles,
-  };
+    const absCodemapOut = options.codemapOut
+      ? resolve(absProjectDir, options.codemapOut)
+      : undefined;
+    const absAppDir = resolve(absProjectDir, config.appDir);
+    const explicitMdx =
+      Boolean(config.mdx) ||
+      Boolean(
+        config.plugins?.some((p) => {
+          const norm = p.trim().toLowerCase();
+          return norm === "mdx" || norm === "@draki/mdx" || norm === "draki-plugin-mdx";
+        }),
+      );
+    const isReleaseBuild =
+      process.env.NODE_ENV === "production" || process.env.DRAKI_RELEASE === "1";
+    const effectiveMdxConfig: DrakiMdxConfig | undefined =
+      config.devtools && !isReleaseBuild
+        ? {
+            ...config.mdx,
+            compile: {
+              development: true,
+              ...config.mdx?.compile,
+            },
+          }
+        : config.mdx;
+    await tryPrepareMdxProject(absProjectDir, effectiveMdxConfig, explicitMdx);
+    await prepareStylePluginForProject(absProjectDir, {
+      ...(config.css ? { cssPath: config.css } : {}),
+      ...(config.stylePlugin ? { stylePlugin: config.stylePlugin } : {}),
+    });
+    const writtenFiles: GeneratedFile[] = [];
+    const preRegisteredPlugins = getCompilerPlugins();
+
+    for (const target of targets) {
+      const targetCapabilities = resolveEngineCapabilities(target.name, target.capabilities);
+      const files = await withCompilerPluginsAsync(preRegisteredPlugins, async () => {
+        await prepareCompilerPluginsForProject(absProjectDir, {
+          ...(config.plugins ? { plugins: config.plugins } : {}),
+          engine: target.name,
+          engines: [target.name],
+          capabilities: targetCapabilities,
+        });
+
+        const tree = await discoverAndEvaluateAppTree(absAppDir, {
+          engine: target.name,
+          capabilities: targetCapabilities,
+        });
+
+        return target.emitAppRouter(tree, {
+          projectDir: absProjectDir,
+          ...(config.devtools ? { devtools: true } : {}),
+        });
+      });
+      for (const rawFile of files) {
+        const file =
+          absCodemapOut && rawFile.path.toLowerCase().endsWith(".draki-codemap.json")
+            ? { ...rawFile, path: absCodemapOut }
+            : rawFile;
+        await writeGeneratedFile(file);
+        writtenFiles.push(file);
+      }
+    }
+
+    return {
+      projectDir: absProjectDir,
+      targets: targets.map((t) => t.name),
+      files: writtenFiles,
+    };
+  });
 }
 
 async function writeGeneratedFile(file: GeneratedFile): Promise<void> {

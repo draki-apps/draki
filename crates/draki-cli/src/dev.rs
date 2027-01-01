@@ -12,9 +12,8 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::config::{DrakiConfig, Engine};
 use crate::runner::{
-    AmbientRustflags, build_cargo_command, build_engine_cfg_env, canonicalize_clean,
-    resolve_abs_path, run_codegen_for_config, spawn_in_process_group,
-    strip_windows_verbatim_prefix,
+    AmbientRustflags, WarmRunner, build_cargo_command, build_engine_cfg_env, canonicalize_clean,
+    resolve_abs_path, spawn_in_process_group, strip_windows_verbatim_prefix,
 };
 
 /// Minimum supported frame capture rate for DevTools session recording.
@@ -528,12 +527,12 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         &opts.record,
     );
 
-    // Install shutdown signal guard before spawning `ManagedChild` so LIFO drop
-    // terminates the child process group first while SIGINT/SIGTERM is still caught.
+    // Install shutdown signal guard before spawning `WarmRunner` / `ManagedChild` so LIFO drop
+    // terminates child process groups first while SIGINT/SIGTERM is still caught.
     let _signal_guard = shutdown_signal::Guard::install();
+    let mut warm_runner = WarmRunner::new(&project_dir);
 
-    run_codegen_for_config(
-        &project_dir,
+    warm_runner.run_codegen_for_config(
         &abs_config,
         raw_config.as_ref(),
         resolved_config.as_ref(),
@@ -651,8 +650,7 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
             }
         }
 
-        if let Err(err) = run_codegen_for_config(
-            &project_dir,
+        if let Err(err) = warm_runner.run_codegen_for_config(
             &abs_config,
             raw_config.as_ref(),
             resolved_config.as_ref(),

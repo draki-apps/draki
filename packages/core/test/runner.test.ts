@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { clearCompilerPluginCache } from "../src/plugin_loader.ts";
-import { parseDrakiJson, runRunner } from "../src/runner.ts";
+import {
+  parseDrakiJson,
+  runRunner,
+  runRunnerDaemon,
+  type RunnerDaemonResponse,
+} from "../src/runner.ts";
 import {
   clearStylePluginCache,
   getActiveStylePlugin,
@@ -14,6 +21,56 @@ import {
 import { StaticEvalError } from "../src/types.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const RUNNER_ENTRY = resolve(THIS_DIR, "../src/runner.ts");
+const REPO_ROOT = resolve(THIS_DIR, "../../..");
+
+function resolveLocalTsxLoaderArgs(): string[] {
+  const tsxLoader = resolve(REPO_ROOT, "node_modules/tsx/dist/loader.mjs");
+  if (existsSync(tsxLoader)) {
+    return ["--import", pathToFileURL(tsxLoader).href];
+  }
+  return ["--experimental-strip-types"];
+}
+
+function scaffoldTempIcedProject(dir: string, initialText: string): void {
+  const coreIndexUrl = pathToFileURL(resolve(THIS_DIR, "../src/index.ts")).href;
+  const coreJsxUrl = pathToFileURL(resolve(THIS_DIR, "../src/jsx-runtime.ts")).href;
+  const icedCoreIndexUrl = pathToFileURL(resolve(THIS_DIR, "../../iced-core/src/index.ts")).href;
+
+  mkdirSync(join(dir, "app"), { recursive: true });
+  mkdirSync(join(dir, "node_modules/@draki/iced-core"), { recursive: true });
+  writeFileSync(
+    join(dir, "node_modules/@draki/iced-core/package.json"),
+    JSON.stringify({ name: "@draki/iced-core", type: "module", main: "./index.mjs" }),
+  );
+  writeFileSync(
+    join(dir, "node_modules/@draki/iced-core/index.mjs"),
+    `export * from ${JSON.stringify(icedCoreIndexUrl)};\n`,
+  );
+  void coreJsxUrl;
+  writeFileSync(
+    join(dir, "app", "page.tsx"),
+    [
+      `import { Text } from ${JSON.stringify(coreIndexUrl)};`,
+      "export default function Page() {",
+      `  return <Text>${initialText}</Text>;`,
+      "}",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "draki.json"),
+    JSON.stringify(
+      {
+        engine: "iced",
+        appDir: "./app",
+        outDir: "./src/generated",
+        format: false,
+      },
+      null,
+      2,
+    ),
+  );
+}
 
 describe("draki runner draki.json parsing & native engine codegen", () => {
   test("parses supported engines and rejects removed web engine", async () => {
@@ -47,44 +104,7 @@ describe("draki runner draki.json parsing & native engine codegen", () => {
     const dir = mkdtempSync(join(tmpdir(), "draki-runner-iced-build-"));
     const prevStylePlugin = getActiveStylePlugin();
     try {
-      const coreIndexUrl = pathToFileURL(resolve(THIS_DIR, "../src/index.ts")).href;
-      const coreJsxUrl = pathToFileURL(resolve(THIS_DIR, "../src/jsx-runtime.ts")).href;
-      const icedCoreIndexUrl = pathToFileURL(resolve(THIS_DIR, "../../iced-core/src/index.ts")).href;
-
-      mkdirSync(join(dir, "app"), { recursive: true });
-      mkdirSync(join(dir, "node_modules/@draki/iced-core"), { recursive: true });
-      writeFileSync(
-        join(dir, "node_modules/@draki/iced-core/package.json"),
-        JSON.stringify({ name: "@draki/iced-core", type: "module", main: "./index.mjs" }),
-      );
-      writeFileSync(
-        join(dir, "node_modules/@draki/iced-core/index.mjs"),
-        `export * from ${JSON.stringify(icedCoreIndexUrl)};\n`,
-      );
-      writeFileSync(
-        join(dir, "app", "page.tsx"),
-        [
-          `import { Text } from ${JSON.stringify(coreIndexUrl)};`,
-          `import { jsx } from ${JSON.stringify(coreJsxUrl)};`,
-          "export default function Page() {",
-          '  return jsx(Text, { children: "Native Root" });',
-          "}",
-        ].join("\n"),
-      );
-      writeFileSync(
-        join(dir, "draki.json"),
-        JSON.stringify(
-          {
-            engine: "iced",
-            appDir: "./app",
-            outDir: "./src/generated",
-            format: false,
-          },
-          null,
-          2,
-        ),
-      );
-
+      scaffoldTempIcedProject(dir, "Native Root");
       await runRunner(["build", "--config", join(dir, "draki.json")]);
       const generated = readFileSync(join(dir, "src", "generated", "mod.rs"), "utf8");
       assert.ok(generated.includes("Native Root"));
@@ -173,7 +193,7 @@ describe("draki runner draki.json parsing & native engine codegen", () => {
           JSON.stringify({ engine: "gpui", devtools: { [key]: badVal } }),
         );
         await assert.rejects(
-          () => parseDrakiJson(badSub),
+          () => parseDrakiJson(badPathSafe(dir, key)),
           (err: unknown) =>
             err instanceof StaticEvalError &&
             err.message.includes(`invalid "devtools.${key}"; expected boolean`),
@@ -194,4 +214,275 @@ describe("draki runner draki.json parsing & native engine codegen", () => {
       (err: unknown) => err instanceof StaticEvalError && /requires a value/.test(err.message),
     );
   });
+
+  test("runRunnerDaemon handles multi-request NDJSON rebuilds, error recovery, codemapOut, release mode, and clean EOF exit", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "draki-runner-daemon-session-"));
+    const prevStylePlugin = getActiveStylePlugin();
+    const prevReleaseEnv = process.env.DRAKI_RELEASE;
+    const prevIncludeAbsEnv = process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+    process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS = "1";
+    try {
+      scaffoldTempIcedProject(dir, "Warm Pass 1");
+      const coreIndexUrl = pathToFileURL(resolve(THIS_DIR, "../src/index.ts")).href;
+      const coreJsxUrl = pathToFileURL(resolve(THIS_DIR, "../src/jsx-runtime.ts")).href;
+
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const errorOutput = new PassThrough();
+
+      let stderrText = "";
+      errorOutput.setEncoding("utf8");
+      errorOutput.on("data", (chunk: string) => {
+        stderrText += chunk;
+      });
+
+      const responseQueue: RunnerDaemonResponse[] = [];
+      let pendingWaiter: ((resp: RunnerDaemonResponse) => void) | null = null;
+      let stdoutRemainder = "";
+      output.setEncoding("utf8");
+      output.on("data", (chunk: string) => {
+        stdoutRemainder += chunk;
+        let newlineIdx = stdoutRemainder.indexOf("\n");
+        while (newlineIdx !== -1) {
+          const line = stdoutRemainder.slice(0, newlineIdx);
+          stdoutRemainder = stdoutRemainder.slice(newlineIdx + 1);
+          const parsed = JSON.parse(line) as RunnerDaemonResponse;
+          if (pendingWaiter) {
+            const waiter = pendingWaiter;
+            pendingWaiter = null;
+            waiter(parsed);
+          } else {
+            responseQueue.push(parsed);
+          }
+          newlineIdx = stdoutRemainder.indexOf("\n");
+        }
+      });
+
+      const nextResponse = (): Promise<RunnerDaemonResponse> => {
+        if (responseQueue.length > 0) {
+          return Promise.resolve(responseQueue.shift()!);
+        }
+        return new Promise<RunnerDaemonResponse>((res) => {
+          pendingWaiter = res;
+        });
+      };
+
+      const daemonPromise = runRunnerDaemon({ input, output, errorOutput });
+
+      // 1. Initial build with `rootDir`, `devtools: true`, and custom `codemapOut`.
+      input.write(
+        `${JSON.stringify({
+          id: 1,
+          rootDir: dir,
+          devtools: true,
+          codemapOut: "./symbols/custom.draki-codemap.json",
+        })}\n`,
+      );
+      const res1 = await nextResponse();
+      assert.equal(res1.ok, true);
+      if (res1.ok) {
+        assert.equal(res1.id, 1);
+        assert.deepEqual(res1.targets, ["iced"]);
+        assert.ok(res1.files.some((f) => f.replace(/\\/g, "/") === "src/generated/mod.rs"));
+        assert.ok(
+          res1.files.some(
+            (f) => f.replace(/\\/g, "/") === "symbols/custom.draki-codemap.json",
+          ),
+        );
+      }
+      const gen1 = readFileSync(join(dir, "src/generated/mod.rs"), "utf8");
+      assert.ok(gen1.includes("Warm Pass 1"));
+      const codemap1 = readFileSync(join(dir, "symbols/custom.draki-codemap.json"), "utf8");
+      assert.ok(codemap1.includes("absFile"), "dev build should retain absFile in CodeMap");
+      assert.ok(
+        stderrText.includes("[draki:iced] generated"),
+        "diagnostic generated logs must go to stderr stream, never stdout",
+      );
+
+      // 2. Malformed JSON line + invalid field type recover without crashing the daemon.
+      input.write("   \n{bad-json\n");
+      const badJsonRes = await nextResponse();
+      assert.equal(badJsonRes.ok, false);
+      if (!badJsonRes.ok) {
+        assert.match(badJsonRes.error, /Invalid NDJSON build request/);
+      }
+
+      input.write(`${JSON.stringify({ id: 99, rootDir: dir, devtools: "yes" })}\n`);
+      const badTypeRes = await nextResponse();
+      assert.equal(badTypeRes.ok, false);
+      if (!badTypeRes.ok) {
+        assert.equal(badTypeRes.id, 99);
+        assert.match(badTypeRes.error, /field "devtools" must be a boolean/);
+      }
+
+      // 3. Compile-time TSX error (`StaticEvalError`) returns `{ ok: false }` while keeping daemon alive.
+      writeFileSync(
+        join(dir, "app/page.tsx"),
+        "export default function BrokenPage() { return 42; }\n",
+      );
+      input.write(`${JSON.stringify({ id: 2, rootDir: dir })}\n`);
+      const res2 = await nextResponse();
+      assert.equal(res2.ok, false);
+      if (!res2.ok) {
+        assert.equal(res2.id, 2);
+        assert.equal(res2.kind, "StaticEvalError");
+        assert.match(res2.error, /StaticEvalError/);
+      }
+
+      // 4. Subsequent fixed TSX rebuild succeeds on the same warm daemon and honors per-request `release: true`.
+      void coreJsxUrl;
+      writeFileSync(
+        join(dir, "app/page.tsx"),
+        [
+          `import { Text } from ${JSON.stringify(coreIndexUrl)};`,
+          "export default function Page() {",
+          "  return <Text>Warm Pass 3 Recovered</Text>;",
+          "}",
+        ].join("\n"),
+      );
+      input.write(
+        `${JSON.stringify({
+          id: "req-3",
+          rootDir: dir,
+          devtools: true,
+          release: true,
+          codemapOut: "./symbols/release.draki-codemap.json",
+        })}\n`,
+      );
+      const res3 = await nextResponse();
+      assert.equal(res3.ok, true);
+      if (res3.ok) {
+        assert.equal(res3.id, "req-3");
+      }
+      const gen3 = readFileSync(join(dir, "src/generated/mod.rs"), "utf8");
+      assert.ok(gen3.includes("Warm Pass 3 Recovered"));
+      const releaseCodemap = readFileSync(join(dir, "symbols/release.draki-codemap.json"), "utf8");
+      assert.ok(
+        !releaseCodemap.includes("absFile"),
+        "release: true request must strip absFile via scoped DRAKI_RELEASE=1",
+      );
+      assert.equal(
+        process.env.DRAKI_RELEASE,
+        prevReleaseEnv,
+        "scoped DRAKI_RELEASE must restore ambient process.env.DRAKI_RELEASE",
+      );
+
+      // 5. EOF on stdin exits daemon loop cleanly with zero leftover bytes on stdout.
+      input.end();
+      await daemonPromise;
+      assert.equal(stdoutRemainder, "");
+    } finally {
+      if (prevIncludeAbsEnv === undefined) {
+        delete process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+      } else {
+        process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS = prevIncludeAbsEnv;
+      }
+      if (prevReleaseEnv === undefined) {
+        delete process.env.DRAKI_RELEASE;
+      } else {
+        process.env.DRAKI_RELEASE = prevReleaseEnv;
+      }
+      setActiveStylePlugin(prevStylePlugin);
+      clearStylePluginCache();
+      clearCompilerPluginCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("spawned runner child in --daemon and DRAKI_RUNNER_DAEMON=1 modes keeps stdout pure NDJSON and exits 0 on stdin EOF", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "draki-runner-daemon-child-"));
+    try {
+      scaffoldTempIcedProject(dir, "Subprocess Build 1");
+      const coreIndexUrl = pathToFileURL(resolve(THIS_DIR, "../src/index.ts")).href;
+      const coreJsxUrl = pathToFileURL(resolve(THIS_DIR, "../src/jsx-runtime.ts")).href;
+
+      // Component intentionally calls `console.log(...)` during render to prove stdout stays pure NDJSON!
+      writeFileSync(
+        join(dir, "app/page.tsx"),
+        [
+          `import { Text } from ${JSON.stringify(coreIndexUrl)};`,
+          `import { jsx } from ${JSON.stringify(coreJsxUrl)};`,
+          "export default function Page() {",
+          '  console.log("USER_COMPONENT_CONSOLE_LOG_NOISE");',
+          '  return jsx(Text, { children: "Pure NDJSON Output" });',
+          "}",
+        ].join("\n"),
+      );
+
+      for (const mode of ["flag", "env"] as const) {
+        const loaderArgs = resolveLocalTsxLoaderArgs();
+        const args =
+          mode === "flag"
+            ? [...loaderArgs, RUNNER_ENTRY, "--daemon"]
+            : [...loaderArgs, RUNNER_ENTRY];
+        const env =
+          mode === "env"
+            ? { ...process.env, DRAKI_RUNNER_DAEMON: "1" }
+            : { ...process.env };
+
+        const child = spawn(process.execPath, args, {
+          cwd: dir,
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+
+        let stdoutText = "";
+        let stderrText = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          stdoutText += chunk;
+        });
+        child.stderr.on("data", (chunk: string) => {
+          stderrText += chunk;
+        });
+
+        child.stdin.write(`${JSON.stringify({ id: 10, rootDir: dir })}\n`);
+        child.stdin.write(`${JSON.stringify({ id: 11, config: join(dir, "missing.json") })}\n`);
+        child.stdin.end();
+
+        const exitCode = await new Promise<number | null>((res, rej) => {
+          child.once("error", rej);
+          child.once("close", (code) => res(code));
+        });
+
+        assert.equal(
+          exitCode,
+          0,
+          `daemon subprocess (${mode}) exited with ${exitCode}; stderr:\n${stderrText}`,
+        );
+
+        const lines = stdoutText
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean);
+        assert.equal(
+          lines.length,
+          2,
+          `expected exactly 2 pure NDJSON lines on stdout (${mode}), got:\n${stdoutText}`,
+        );
+        const first = JSON.parse(lines[0]!) as RunnerDaemonResponse;
+        const second = JSON.parse(lines[1]!) as RunnerDaemonResponse;
+        assert.equal(first.ok, true);
+        if (first.ok) assert.equal(first.id, 10);
+        assert.equal(second.ok, false);
+        if (!second.ok) assert.equal(second.id, 11);
+
+        assert.ok(
+          stderrText.includes("USER_COMPONENT_CONSOLE_LOG_NOISE"),
+          "console.log during daemon build must be routed to stderr",
+        );
+        assert.ok(
+          !stdoutText.includes("USER_COMPONENT_CONSOLE_LOG_NOISE"),
+          "console.log must never leak onto NDJSON stdout",
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
+
+function badPathSafe(dir: string, key: string): string {
+  return join(dir, `bad-${key}.json`);
+}

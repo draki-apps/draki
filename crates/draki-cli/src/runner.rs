@@ -1,11 +1,12 @@
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{DrakiConfig, Engine, MdxConfig, ThemeMode, WindowConfig};
 use crate::manifest::CargoAddAction;
@@ -109,18 +110,12 @@ pub fn resolve_local_program(project_dir: &Path, program: &str) -> String {
         .unwrap_or_else(|| program.to_string())
 }
 
-/// Invokes `@draki/core`'s runner directly via `node` for compiled `dist/runner.js`
-/// or via `tsx` (or detected package manager fallback) for monorepo `src/runner.ts`.
-pub fn invoke_ts_runner(project_dir: &Path, runner_args: &[String]) -> Result<()> {
-    invoke_ts_runner_with_env(project_dir, runner_args, &[])
-}
-
-/// Invokes `@draki/core`'s runner with extra environment variables (e.g. `DRAKI_RELEASE=1`).
-pub fn invoke_ts_runner_with_env(
+/// Resolves `(abs_project_dir, program, base_args)` used to invoke `@draki/core`'s runner
+/// directly via `node` for compiled `dist/runner.js` or via `tsx` (or detected package manager
+/// fallback) for monorepo `src/runner.ts`.
+pub(crate) fn resolve_ts_runner_command(
     project_dir: &Path,
-    runner_args: &[String],
-    extra_envs: &[(&str, &str)],
-) -> Result<()> {
+) -> Result<(PathBuf, String, Vec<String>)> {
     let abs_project = resolve_abs_dir(project_dir);
     let runner_path = find_runner_script(&abs_project)?;
     let runner_str = runner_path.to_string_lossy().into_owned();
@@ -129,8 +124,11 @@ pub fn invoke_ts_runner_with_env(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"));
 
-    let (program, mut args) = if is_compiled_js {
-        (resolve_local_program(&abs_project, "node"), vec![runner_str])
+    let (program, args) = if is_compiled_js {
+        (
+            resolve_local_program(&abs_project, "node"),
+            vec![runner_str],
+        )
     } else if let Some(tsx_bin) = find_local_tsx(&abs_project) {
         (tsx_bin.to_string_lossy().into_owned(), vec![runner_str])
     } else {
@@ -150,6 +148,23 @@ pub fn invoke_ts_runner_with_env(
             ),
         }
     };
+
+    Ok((abs_project, program, args))
+}
+
+/// Invokes `@draki/core`'s runner directly via `node` for compiled `dist/runner.js`
+/// or via `tsx` (or detected package manager fallback) for monorepo `src/runner.ts`.
+pub fn invoke_ts_runner(project_dir: &Path, runner_args: &[String]) -> Result<()> {
+    invoke_ts_runner_with_env(project_dir, runner_args, &[])
+}
+
+/// Invokes `@draki/core`'s runner with extra environment variables (e.g. `DRAKI_RELEASE=1`).
+pub fn invoke_ts_runner_with_env(
+    project_dir: &Path,
+    runner_args: &[String],
+    extra_envs: &[(&str, &str)],
+) -> Result<()> {
+    let (abs_project, program, mut args) = resolve_ts_runner_command(project_dir)?;
     args.extend(runner_args.iter().cloned());
 
     let mut cmd = Command::new(&program);
@@ -387,6 +402,447 @@ pub fn run_codegen_for_config_with_mode(
     let prepared =
         prepare_resolved_codegen_config(project_dir, abs_config, raw_config, resolved_config)?;
     run_codegen_with_mode(project_dir, prepared.path(), devtools, release)
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// Single NDJSON build request line sent to `@draki/core`'s `--daemon` runner on `stdin`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmBuildRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub devtools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemap_out: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub release: bool,
+}
+
+/// Single NDJSON build response line emitted by `@draki/core`'s `--daemon` runner on `stdout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmBuildResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// Encodes a [`WarmBuildRequest`] as a single newline-terminated NDJSON line.
+pub fn encode_warm_build_request(req: &WarmBuildRequest) -> Result<String> {
+    let mut line = serde_json::to_string(req)
+        .context("failed to serialize NDJSON build request for warm TS runner")?;
+    line.push('\n');
+    Ok(line)
+}
+
+/// Parses a single NDJSON response line received from the warm TS runner daemon's `stdout`.
+pub fn parse_warm_build_response(raw_line: &str) -> Result<WarmBuildResponse> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        bail!("warm TS runner returned an empty NDJSON response line");
+    }
+    serde_json::from_str(trimmed)
+        .with_context(|| format!("invalid NDJSON response from warm TS runner: {trimmed}"))
+}
+
+const WARM_RUNNER_EOF_GRACE: Duration = Duration::from_millis(250);
+
+struct WarmRunnerProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+#[derive(Debug, Clone)]
+enum WarmRunnerLauncher {
+    TsRunner,
+    Custom {
+        program: String,
+        args: Vec<String>,
+        envs: Vec<(String, String)>,
+    },
+}
+
+enum WarmAttemptError {
+    Transport(anyhow::Error),
+    BuildFailed(anyhow::Error),
+}
+
+/// Persistent warm TypeScript codegen daemon (`runner.ts --daemon`) for `draki dev`.
+///
+/// Lazily spawns the Node/`tsx` runner child process with piped `stdin`/`stdout` (keeping
+/// Tailwind v4, MDX/Shiki, `esbuild`, and `rustfmt` caches warm across file saves),
+/// automatically respawns once if the child crashes or closes unexpectedly, and shuts down
+/// the child process cleanly in [`Drop`].
+pub struct WarmRunner {
+    project_dir: PathBuf,
+    launcher: WarmRunnerLauncher,
+    active: Option<WarmRunnerProcess>,
+    next_request_id: u64,
+    spawn_count: u64,
+}
+
+impl WarmRunner {
+    /// Creates a new unspawned [`WarmRunner`] rooted at `project_dir`.
+    pub fn new(project_dir: &Path) -> Self {
+        Self {
+            project_dir: resolve_abs_dir(project_dir),
+            launcher: WarmRunnerLauncher::TsRunner,
+            active: None,
+            next_request_id: 1,
+            spawn_count: 0,
+        }
+    }
+
+    /// Creates a [`WarmRunner`] backed by an explicit custom daemon command.
+    pub fn with_custom_command(
+        project_dir: &Path,
+        program: impl Into<String>,
+        args: Vec<String>,
+        envs: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            project_dir: resolve_abs_dir(project_dir),
+            launcher: WarmRunnerLauncher::Custom {
+                program: program.into(),
+                args,
+                envs,
+            },
+            active: None,
+            next_request_id: 1,
+            spawn_count: 0,
+        }
+    }
+
+    /// Returns the number of daemon child spawns performed by this [`WarmRunner`].
+    pub fn spawn_count(&self) -> u64 {
+        self.spawn_count
+    }
+
+    /// Returns the OS PID of the currently tracked daemon child process, if any.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.active.as_ref().map(|p| p.child.id())
+    }
+
+    /// Returns `true` when a live daemon child process is currently active.
+    pub fn is_warm(&mut self) -> bool {
+        let exited = self
+            .active
+            .as_mut()
+            .is_some_and(|proc| !matches!(proc.child.try_wait(), Ok(None)));
+        if exited {
+            self.shutdown();
+        }
+        self.active.is_some()
+    }
+
+    /// Sends a single NDJSON build request to the persistent TS runner daemon, lazily spawning
+    /// it on first use and automatically respawning once if the child crashes or closes `stdout`.
+    pub fn build(&mut self, base_req: &WarmBuildRequest) -> Result<WarmBuildResponse> {
+        let mut req = base_req.clone();
+        if req.id.is_none() {
+            let id = self.next_request_id;
+            self.next_request_id = self.next_request_id.saturating_add(1);
+            req.id = Some(id);
+        }
+        if req.root_dir.is_none() {
+            req.root_dir = Some(self.project_dir.to_string_lossy().into_owned());
+        }
+
+        match self.attempt_once(&req) {
+            Ok(resp) => Ok(resp),
+            Err(WarmAttemptError::BuildFailed(err)) => Err(err),
+            Err(WarmAttemptError::Transport(first_err)) => {
+                self.shutdown();
+                if base_req.id.is_none() {
+                    let retry_id = self.next_request_id;
+                    self.next_request_id = self.next_request_id.saturating_add(1);
+                    req.id = Some(retry_id);
+                }
+                match self.attempt_once(&req) {
+                    Ok(resp) => Ok(resp),
+                    Err(WarmAttemptError::BuildFailed(err)) => Err(err),
+                    Err(WarmAttemptError::Transport(retry_err)) => {
+                        self.shutdown();
+                        Err(retry_err.context(format!(
+                            "warm TS runner failed after crash-restart retry (initial failure: {first_err})"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs TSX-to-Rust codegen over the persistent warm daemon.
+    pub fn run_codegen(&mut self, abs_config: &Path, devtools: bool) -> Result<()> {
+        self.run_codegen_with_mode(abs_config, devtools, false)
+    }
+
+    /// Runs TSX-to-Rust codegen over the persistent warm daemon with optional `release` mode.
+    pub fn run_codegen_with_mode(
+        &mut self,
+        abs_config: &Path,
+        devtools: bool,
+        release: bool,
+    ) -> Result<()> {
+        self.build(&WarmBuildRequest {
+            id: None,
+            root_dir: Some(self.project_dir.to_string_lossy().into_owned()),
+            config: Some(abs_config.to_string_lossy().into_owned()),
+            devtools,
+            codemap_out: None,
+            release,
+        })
+        .map(|_| ())
+    }
+
+    /// Runs TSX-to-Rust codegen for a resolved engine configuration over the persistent warm daemon.
+    pub fn run_codegen_for_config(
+        &mut self,
+        abs_config: &Path,
+        raw_config: Option<&DrakiConfig>,
+        resolved_config: Option<&DrakiConfig>,
+        devtools: bool,
+    ) -> Result<()> {
+        self.run_codegen_for_config_with_mode(
+            abs_config,
+            raw_config,
+            resolved_config,
+            devtools,
+            false,
+        )
+    }
+
+    /// Same as [`WarmRunner::run_codegen_for_config`], forwarding `release` mode per request.
+    pub fn run_codegen_for_config_with_mode(
+        &mut self,
+        abs_config: &Path,
+        raw_config: Option<&DrakiConfig>,
+        resolved_config: Option<&DrakiConfig>,
+        devtools: bool,
+        release: bool,
+    ) -> Result<()> {
+        let prepared = prepare_resolved_codegen_config(
+            &self.project_dir,
+            abs_config,
+            raw_config,
+            resolved_config,
+        )?;
+        self.run_codegen_with_mode(prepared.path(), devtools, release)
+    }
+
+    /// Gracefully closes `stdin` (allowing clean daemon EOF exit) and terminates/reaps the child
+    /// process tree if it does not exit within the shutdown grace window.
+    pub fn shutdown(&mut self) {
+        let Some(mut proc) = self.active.take() else {
+            return;
+        };
+        // Drop stdin first so `runner.ts --daemon` sees EOF and exits cleanly with code 0.
+        drop(proc.stdin.take());
+        shutdown_warm_runner_child(&mut proc.child, WARM_RUNNER_EOF_GRACE);
+    }
+
+    fn spawn_daemon(&mut self) -> Result<()> {
+        self.shutdown();
+        let (program, mut args, extra_envs) = match &self.launcher {
+            WarmRunnerLauncher::TsRunner => {
+                let (_, program, mut base_args) = resolve_ts_runner_command(&self.project_dir)?;
+                base_args.push("--daemon".to_string());
+                (
+                    program,
+                    base_args,
+                    vec![("DRAKI_RUNNER_DAEMON".to_string(), "1".to_string())],
+                )
+            }
+            WarmRunnerLauncher::Custom {
+                program,
+                args,
+                envs,
+            } => (program.clone(), args.clone(), envs.clone()),
+        };
+
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
+            .current_dir(&self.project_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        for (key, value) in &extra_envs {
+            cmd.env(key, value);
+        }
+
+        let mut child = spawn_in_process_group(&mut cmd).with_context(|| {
+            format!(
+                "failed to spawn warm TS runner `{program} {}` in {}",
+                std::mem::take(&mut args).join(" "),
+                self.project_dir.display()
+            )
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .context("warm TS runner child was spawned without piped stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("warm TS runner child was spawned without piped stdout")?;
+
+        self.spawn_count = self.spawn_count.saturating_add(1);
+        self.active = Some(WarmRunnerProcess {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+        });
+        Ok(())
+    }
+
+    fn attempt_once(
+        &mut self,
+        req: &WarmBuildRequest,
+    ) -> std::result::Result<WarmBuildResponse, WarmAttemptError> {
+        if !self.is_warm() {
+            self.spawn_daemon().map_err(WarmAttemptError::Transport)?;
+        }
+
+        let payload = encode_warm_build_request(req).map_err(WarmAttemptError::BuildFailed)?;
+        let proc = self
+            .active
+            .as_mut()
+            .expect("warm TS runner process must be present after spawn_daemon");
+
+        let stdin = proc.stdin.as_mut().ok_or_else(|| {
+            WarmAttemptError::Transport(anyhow::anyhow!("warm TS runner stdin is closed"))
+        })?;
+        stdin
+            .write_all(payload.as_bytes())
+            .and_then(|()| stdin.flush())
+            .context("failed to write NDJSON build request to warm TS runner")
+            .map_err(WarmAttemptError::Transport)?;
+
+        let mut raw_line = String::new();
+        loop {
+            raw_line.clear();
+            let bytes_read = proc
+                .stdout
+                .read_line(&mut raw_line)
+                .context("failed to read NDJSON response from warm TS runner")
+                .map_err(WarmAttemptError::Transport)?;
+            if bytes_read == 0 {
+                let exit_detail = match proc.child.try_wait() {
+                    Ok(Some(status)) => format!(" (exited with {status})"),
+                    _ => String::new(),
+                };
+                return Err(WarmAttemptError::Transport(anyhow::anyhow!(
+                    "warm TS runner closed stdout unexpectedly{exit_detail}"
+                )));
+            }
+            if !raw_line.trim().is_empty() {
+                break;
+            }
+        }
+
+        let resp = parse_warm_build_response(&raw_line).map_err(WarmAttemptError::Transport)?;
+        if req.id.is_some() && resp.id != req.id {
+            return Err(WarmAttemptError::Transport(anyhow::anyhow!(
+                "warm TS runner response id mismatch: expected {:?}, got {:?}",
+                req.id,
+                resp.id
+            )));
+        }
+
+        if !resp.ok {
+            let err_msg = resp
+                .error
+                .unwrap_or_else(|| "Draki TSX runner build failed".to_string());
+            return Err(WarmAttemptError::BuildFailed(anyhow::anyhow!("{err_msg}")));
+        }
+
+        Ok(resp)
+    }
+}
+
+impl Drop for WarmRunner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn shutdown_warm_runner_child(child: &mut Child, eof_grace: Duration) {
+    const POLL_STEP: Duration = Duration::from_millis(5);
+
+    let deadline = Instant::now() + eof_grace;
+    let mut reaped = false;
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            reaped = true;
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(POLL_STEP));
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = libc::pid_t::try_from(child.id())
+            && pgid > 1
+        {
+            // SAFETY: `pgid > 1`, so `-pgid <= -2` targets only the runner's process group.
+            if unsafe { libc::kill(-pgid, 0) == 0 } {
+                // SAFETY: `pgid > 1`, sending SIGTERM then SIGKILL to remaining group members.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                // SAFETY: `pgid > 1`, cleaning up any surviving process group members.
+                if unsafe { libc::kill(-pgid, 0) == 0 } {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if !reaped {
+            let pid = child.id();
+            if pid > 0 {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    if !reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Executes a `cargo` subcommand (`build`, `run`, `add`, etc.) inside `project_dir`.
@@ -1032,5 +1488,299 @@ fn main() {
         run_codegen_with_mode(published.path(), &dummy_cfg, true, true)
             .expect("release codegen invocation should succeed");
         assert_eq!(fs::read_to_string(&env_probe_out).unwrap(), "1");
+    }
+
+    #[test]
+    fn warm_runner_ndjson_protocol_roundtrips_and_rejects_malformed_lines() {
+        let minimal = WarmBuildRequest::default();
+        let encoded_min = encode_warm_build_request(&minimal).expect("encode minimal request");
+        assert_eq!(encoded_min, "{}\n");
+
+        let full = WarmBuildRequest {
+            id: Some(42),
+            root_dir: Some("/workspace/demo".to_string()),
+            config: Some("/workspace/demo/draki.json".to_string()),
+            devtools: true,
+            codemap_out: Some(".draki/gpui/demo.draki-codemap.json".to_string()),
+            release: true,
+        };
+        let encoded_full = encode_warm_build_request(&full).expect("encode full request");
+        assert!(encoded_full.ends_with('\n'));
+        assert_eq!(encoded_full.matches('\n').count(), 1);
+        let decoded_req: WarmBuildRequest =
+            serde_json::from_str(encoded_full.trim()).expect("decode serialized request");
+        assert_eq!(decoded_req, full);
+        let raw_json: serde_json::Value = serde_json::from_str(encoded_full.trim()).unwrap();
+        assert_eq!(raw_json["id"], 42);
+        assert_eq!(raw_json["rootDir"], "/workspace/demo");
+        assert_eq!(raw_json["config"], "/workspace/demo/draki.json");
+        assert_eq!(raw_json["devtools"], true);
+        assert_eq!(
+            raw_json["codemapOut"],
+            ".draki/gpui/demo.draki-codemap.json"
+        );
+        assert_eq!(raw_json["release"], true);
+
+        let ok_resp = parse_warm_build_response(
+            r#"{"ok":true,"id":42,"projectDir":"/workspace/demo","targets":["gpui"],"files":["src/generated/mod.rs"]}"#,
+        )
+        .expect("parse ok NDJSON response");
+        assert!(ok_resp.ok);
+        assert_eq!(ok_resp.id, Some(42));
+        assert_eq!(ok_resp.project_dir.as_deref(), Some("/workspace/demo"));
+        assert_eq!(ok_resp.targets, vec!["gpui"]);
+        assert_eq!(ok_resp.files, vec!["src/generated/mod.rs"]);
+        assert_eq!(ok_resp.error, None);
+
+        let err_resp = parse_warm_build_response(
+            r#"{"ok":false,"id":43,"error":"[StaticEvalError] broken JSX","kind":"StaticEvalError"}"#,
+        )
+        .expect("parse error NDJSON response");
+        assert!(!err_resp.ok);
+        assert_eq!(err_resp.id, Some(43));
+        assert_eq!(
+            err_resp.error.as_deref(),
+            Some("[StaticEvalError] broken JSX")
+        );
+        assert_eq!(err_resp.kind.as_deref(), Some("StaticEvalError"));
+
+        assert!(parse_warm_build_response("   \n").is_err());
+        assert!(parse_warm_build_response("not valid json").is_err());
+    }
+
+    #[test]
+    fn warm_runner_reuses_persistent_daemon_survives_eval_errors_and_cleans_up_on_drop() {
+        let project = tempfile::tempdir().expect("temp project");
+        let dist_dir = project.path().join("node_modules/@draki/core/dist");
+        fs::create_dir_all(&dist_dir).unwrap();
+        let dist_runner = dist_dir.join("runner.js");
+        let cfg_path = project.path().join("draki.json");
+        fs::write(&cfg_path, r#"{"engine":"iced"}"#).unwrap();
+
+        fs::write(
+            &dist_runner,
+            r#"import { appendFileSync, writeFileSync } from "node:fs";
+import * as readline from "node:readline";
+
+if (!process.argv.includes("--daemon") && process.env.DRAKI_RUNNER_DAEMON !== "1") {
+  process.stderr.write("expected daemon mode\n");
+  process.exit(2);
+}
+
+appendFileSync("spawns.log", `${process.pid}\n`);
+let inMemoryBuildCount = 0;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
+  const req = JSON.parse(trimmed);
+  inMemoryBuildCount += 1;
+  process.stderr.write(`[mock-daemon] build #${inMemoryBuildCount}\n`);
+  if (req.config && String(req.config).endsWith("fail-eval.json")) {
+    process.stdout.write(JSON.stringify({
+      ok: false,
+      id: req.id,
+      error: "[StaticEvalError] simulated TSX error",
+      kind: "StaticEvalError",
+    }) + "\n");
+    continue;
+  }
+  writeFileSync("last_request.json", JSON.stringify({ req, inMemoryBuildCount }));
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    id: req.id,
+    projectDir: req.rootDir,
+    targets: ["iced"],
+    files: [`build-${inMemoryBuildCount}.rs`],
+  }) + "\n");
+}
+writeFileSync("clean_eof.txt", `eof:${inMemoryBuildCount}`);
+"#,
+        )
+        .unwrap();
+
+        let daemon_pid = {
+            let mut warm = WarmRunner::new(project.path());
+            assert_eq!(warm.spawn_count(), 0, "WarmRunner must spawn lazily");
+            assert!(!warm.is_warm());
+
+            // 1. First build spawns the daemon once.
+            let resp1 = warm
+                .build(&WarmBuildRequest {
+                    config: Some(cfg_path.to_string_lossy().into_owned()),
+                    devtools: true,
+                    ..WarmBuildRequest::default()
+                })
+                .expect("first warm build succeeds");
+            assert!(resp1.ok);
+            assert_eq!(resp1.files, vec!["build-1.rs"]);
+            assert_eq!(warm.spawn_count(), 1);
+            assert!(warm.is_warm());
+            let pid1 = warm.child_pid().expect("active daemon PID");
+
+            // 2. Second build reuses the exact same daemon PID and preserves in-memory state.
+            let resp2 = warm
+                .build(&WarmBuildRequest {
+                    config: Some(cfg_path.to_string_lossy().into_owned()),
+                    devtools: true,
+                    ..WarmBuildRequest::default()
+                })
+                .expect("second warm build reuses daemon");
+            assert_eq!(resp2.files, vec!["build-2.rs"]);
+            assert_eq!(warm.spawn_count(), 1);
+            assert_eq!(warm.child_pid(), Some(pid1));
+
+            // 3. Structured compile/eval failure returns Err WITHOUT restarting the warm daemon.
+            let bad_cfg = project.path().join("fail-eval.json");
+            let eval_err = warm
+                .run_codegen(&bad_cfg, true)
+                .expect_err("StaticEvalError must surface to caller");
+            assert!(
+                eval_err.to_string().contains("StaticEvalError"),
+                "unexpected error: {eval_err}"
+            );
+            assert_eq!(
+                warm.spawn_count(),
+                1,
+                "eval error must not kill or respawn warm daemon"
+            );
+            assert_eq!(warm.child_pid(), Some(pid1));
+
+            // 4. Subsequent build succeeds immediately with in-memory counter = 4!
+            let resp4 = warm
+                .build(&WarmBuildRequest {
+                    config: Some(cfg_path.to_string_lossy().into_owned()),
+                    release: true,
+                    ..WarmBuildRequest::default()
+                })
+                .expect("fourth warm build succeeds on still-warm daemon");
+            assert_eq!(resp4.files, vec!["build-4.rs"]);
+            assert_eq!(warm.spawn_count(), 1);
+
+            pid1
+        };
+
+        let spawns = fs::read_to_string(project.path().join("spawns.log")).unwrap();
+        assert_eq!(spawns.lines().count(), 1);
+        assert_eq!(
+            fs::read_to_string(project.path().join("clean_eof.txt")).unwrap(),
+            "eof:4",
+            "Drop must close stdin first so the warm daemon exits cleanly on EOF"
+        );
+
+        #[cfg(unix)]
+        if let Ok(pid) = libc::pid_t::try_from(daemon_pid)
+            && pid > 1
+        {
+            // SAFETY: signal 0 only checks process existence after Drop reaped child.
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        }
+    }
+
+    #[test]
+    fn warm_runner_respawns_once_on_crash_and_bounds_persistent_crash_retries() {
+        // Case A: First daemon crashes mid-request (and later exits unexpectedly between saves);
+        // WarmRunner automatically respawns once and recovers seamlessly.
+        let transient = tempfile::tempdir().expect("temp transient project");
+        let dist_dir = transient.path().join("node_modules/@draki/core/dist");
+        fs::create_dir_all(&dist_dir).unwrap();
+        let cfg_path = transient.path().join("draki.json");
+        fs::write(&cfg_path, r#"{"engine":"gpui"}"#).unwrap();
+
+        fs::write(
+            dist_dir.join("runner.js"),
+            r#"import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import * as readline from "node:readline";
+
+appendFileSync("spawns.log", `${process.pid}\n`);
+if (!existsSync("crashed_once.flag")) {
+  writeFileSync("crashed_once.flag", "1");
+  // Simulate unexpected crash before emitting NDJSON response.
+  process.exit(1);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
+  const req = JSON.parse(trimmed);
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    id: req.id,
+    projectDir: req.rootDir,
+    targets: ["gpui"],
+    files: ["src/generated/mod.rs"],
+  }) + "\n");
+  if (req.codemapOut === "exit-after-reply") {
+    // Simulate unexpected background daemon exit between file saves.
+    process.exit(0);
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        {
+            let mut warm = WarmRunner::new(transient.path());
+            // Attempt 1 crashes -> automatically respawns child #2 and succeeds!
+            let recovered = warm
+                .build(&WarmBuildRequest {
+                    config: Some(cfg_path.to_string_lossy().into_owned()),
+                    codemap_out: Some("exit-after-reply".to_string()),
+                    ..WarmBuildRequest::default()
+                })
+                .expect("WarmRunner must respawn once and recover from initial daemon crash");
+            assert!(recovered.ok);
+            assert_eq!(warm.spawn_count(), 2);
+
+            // Wait briefly for `exit-after-reply` child #2 to terminate between saves.
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while warm.is_warm() && Instant::now() < wait_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            // Next file save detects child #2 exited, spawns child #3, and stays warm!
+            warm.run_codegen(&cfg_path, true)
+                .expect("WarmRunner must respawn cleanly after daemon exits between saves");
+            assert_eq!(warm.spawn_count(), 3);
+            let pid3 = warm.child_pid();
+
+            warm.run_codegen(&cfg_path, true)
+                .expect("subsequent save reuses warm child #3");
+            assert_eq!(warm.spawn_count(), 3);
+            assert_eq!(warm.child_pid(), pid3);
+        }
+
+        // Case B: Persistent crash on every spawn retries once (total 2 spawns) and returns an error.
+        let persistent = tempfile::tempdir().expect("temp persistent crash project");
+        let bad_dist_dir = persistent.path().join("node_modules/@draki/core/dist");
+        fs::create_dir_all(&bad_dist_dir).unwrap();
+        let bad_cfg = persistent.path().join("draki.json");
+        fs::write(&bad_cfg, r#"{"engine":"iced"}"#).unwrap();
+        fs::write(
+            bad_dist_dir.join("runner.js"),
+            r#"import { appendFileSync } from "node:fs";
+appendFileSync("spawns.log", `${process.pid}\n`);
+process.exit(99);
+"#,
+        )
+        .unwrap();
+
+        let mut failing_warm = WarmRunner::new(persistent.path());
+        let err = failing_warm
+            .run_codegen(&bad_cfg, true)
+            .expect_err("persistent daemon crash must fail after single respawn");
+        assert!(
+            format!("{err:#}").contains("after crash-restart retry"),
+            "expected crash-restart context in error, got: {err:#}"
+        );
+        assert_eq!(
+            failing_warm.spawn_count(),
+            2,
+            "persistent crash must attempt initial spawn + exactly 1 respawn"
+        );
+        let crash_spawns = fs::read_to_string(persistent.path().join("spawns.log")).unwrap();
+        assert_eq!(crash_spawns.lines().count(), 2);
     }
 }

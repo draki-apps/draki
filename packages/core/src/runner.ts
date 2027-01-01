@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
+import * as readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildProject, clearRegisteredAssets, loadDrakiConfig } from "./config.ts";
 import { evaluatePageFile } from "./eval.ts";
@@ -396,7 +397,275 @@ function requireFlagValue(flag: string, rest: string[], index: number): string {
   return value;
 }
 
+export interface RunnerDaemonRequest {
+  /** Optional correlation identifier echoed back on the NDJSON response line. */
+  id?: number | string;
+  /** Optional project root directory used to resolve relative `config` and `codemapOut` paths. */
+  rootDir?: string;
+  /** Path to `draki.json` or `draki.config.ts` (defaults to `"draki.json"` inside `rootDir` or `cwd`). */
+  config?: string;
+  /** Enable DevTools instrumentation and sidecar `.draki-codemap.json` emission (`--devtools`). */
+  devtools?: boolean;
+  /** Optional override output path for the generated `.draki-codemap.json` sidecar file. */
+  codemapOut?: string;
+  /** Run build in release mode (`DRAKI_RELEASE=1`). */
+  release?: boolean;
+}
+
+export type RunnerDaemonResponse =
+  | {
+      ok: true;
+      id?: number | string;
+      projectDir: string;
+      targets: string[];
+      files: string[];
+    }
+  | {
+      ok: false;
+      id?: number | string;
+      error: string;
+      kind: "StaticEvalError" | "Error";
+    };
+
+export interface RunnerDaemonStreamOptions {
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+  errorOutput?: NodeJS.WritableStream;
+}
+
+interface ExecutedBuildSummary {
+  projectDir: string;
+  targets: string[];
+  files: string[];
+}
+
+async function withScopedReleaseEnv<T>(
+  release: boolean | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (release === undefined) {
+    return fn();
+  }
+  const prev = process.env.DRAKI_RELEASE;
+  if (release) {
+    process.env.DRAKI_RELEASE = "1";
+  } else {
+    delete process.env.DRAKI_RELEASE;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) {
+      delete process.env.DRAKI_RELEASE;
+    } else {
+      process.env.DRAKI_RELEASE = prev;
+    }
+  }
+}
+
+async function executeBuildRequest(
+  req: RunnerDaemonRequest,
+  logLine: (line: string) => void,
+): Promise<ExecutedBuildSummary> {
+  const explicitRoot = req.rootDir !== undefined ? resolve(req.rootDir) : undefined;
+  const configArg = req.config ?? "draki.json";
+  const absConfig = explicitRoot ? resolve(explicitRoot, configArg) : resolve(configArg);
+  const projectDir = explicitRoot ?? dirname(absConfig);
+  const forceDevtools = Boolean(req.devtools);
+
+  return withScopedReleaseEnv(req.release, async () => {
+    let config = absConfig.endsWith(".json")
+      ? await loadJsonConfig(absConfig, projectDir, forceDevtools)
+      : await loadDrakiConfig(absConfig);
+
+    if (forceDevtools && !config.devtools) {
+      config = { ...config, devtools: true };
+    }
+
+    const result = await buildProject(config, projectDir, {
+      ...(req.codemapOut !== undefined ? { codemapOut: req.codemapOut } : {}),
+    });
+    const relFiles: string[] = [];
+    for (const file of result.files) {
+      const rel = relative(projectDir, file.path) || file.path;
+      relFiles.push(rel);
+      logLine(`[draki:${result.targets.join(",")}] generated ${rel}`);
+    }
+    return {
+      projectDir: result.projectDir,
+      targets: result.targets,
+      files: relFiles,
+    };
+  });
+}
+
+class DaemonRequestParseError extends StaticEvalError {
+  readonly requestId?: number | string;
+
+  constructor(message: string, requestId?: number | string) {
+    super(message);
+    this.requestId = requestId;
+  }
+}
+
+function parseDaemonRequestLine(rawLine: string): RunnerDaemonRequest {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawLine);
+  } catch (err) {
+    throw new DaemonRequestParseError(
+      `Invalid NDJSON build request: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new DaemonRequestParseError("NDJSON build request must be a JSON object.");
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  let id: number | string | undefined;
+  if (obj.id !== undefined) {
+    if (
+      (typeof obj.id === "number" && Number.isFinite(obj.id)) ||
+      typeof obj.id === "string"
+    ) {
+      id = obj.id;
+    } else {
+      throw new DaemonRequestParseError(
+        'Daemon request field "id" must be a string or finite number.',
+      );
+    }
+  }
+
+  for (const key of ["rootDir", "config", "codemapOut"] as const) {
+    const val = obj[key];
+    if (val !== undefined && (typeof val !== "string" || val.trim().length === 0)) {
+      throw new DaemonRequestParseError(
+        `Daemon request field "${key}" must be a non-empty string.`,
+        id,
+      );
+    }
+  }
+
+  for (const key of ["devtools", "release"] as const) {
+    const val = obj[key];
+    if (val !== undefined && typeof val !== "boolean") {
+      throw new DaemonRequestParseError(
+        `Daemon request field "${key}" must be a boolean.`,
+        id,
+      );
+    }
+  }
+
+  return {
+    ...(id !== undefined ? { id } : {}),
+    ...(typeof obj.rootDir === "string" ? { rootDir: obj.rootDir } : {}),
+    ...(typeof obj.config === "string" ? { config: obj.config } : {}),
+    ...(typeof obj.devtools === "boolean" ? { devtools: obj.devtools } : {}),
+    ...(typeof obj.codemapOut === "string" ? { codemapOut: obj.codemapOut } : {}),
+    ...(typeof obj.release === "boolean" ? { release: obj.release } : {}),
+  };
+}
+
+async function writeNdjsonLine(
+  stream: NodeJS.WritableStream,
+  payload: RunnerDaemonResponse,
+): Promise<void> {
+  const line = `${JSON.stringify(payload)}\n`;
+  if (!stream.write(line)) {
+    await new Promise<void>((resolveDrain) => stream.once("drain", resolveDrain));
+  }
+}
+
+/**
+ * Runs the persistent NDJSON build daemon: reads one JSON build request per line from
+ * `input` (`stdin`), keeps all compile-time caches warm across rebuilds, routes diagnostic
+ * logs to `errorOutput` (`stderr`), writes exactly one NDJSON response line per request to
+ * `output` (`stdout`), and exits cleanly on `input` EOF.
+ */
+export async function runRunnerDaemon(
+  options: RunnerDaemonStreamOptions = {},
+): Promise<void> {
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  const errorOutput = options.errorOutput ?? process.stderr;
+
+  const interceptConsole = output === process.stdout;
+  const origLog = console.log;
+  const origInfo = console.info;
+  const origDebug = console.debug;
+  if (interceptConsole) {
+    const redirectToStderr = (...args: unknown[]) => {
+      console.error(...args);
+    };
+    console.log = redirectToStderr;
+    console.info = redirectToStderr;
+    console.debug = redirectToStderr;
+  }
+
+  const rl = readline.createInterface({
+    input,
+    crlfDelay: Infinity,
+    terminal: false,
+  });
+
+  try {
+    for await (const rawLine of rl) {
+      const trimmed = rawLine.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+
+      let reqId: number | string | undefined;
+      let response: RunnerDaemonResponse;
+      try {
+        const req = parseDaemonRequestLine(trimmed);
+        reqId = req.id;
+        const summary = await executeBuildRequest(req, (msg) => {
+          errorOutput.write(`${msg}\n`);
+        });
+        response = {
+          ok: true,
+          ...(reqId !== undefined ? { id: reqId } : {}),
+          projectDir: summary.projectDir,
+          targets: summary.targets,
+          files: summary.files,
+        };
+      } catch (err) {
+        if (reqId === undefined && err instanceof DaemonRequestParseError) {
+          reqId = err.requestId;
+        }
+        const isStatic = err instanceof StaticEvalError;
+        const message = isStatic
+          ? `[StaticEvalError] ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+        response = {
+          ok: false,
+          ...(reqId !== undefined ? { id: reqId } : {}),
+          error: message,
+          kind: isStatic ? "StaticEvalError" : "Error",
+        };
+      }
+
+      await writeNdjsonLine(output, response);
+    }
+  } finally {
+    rl.close();
+    if (interceptConsole) {
+      console.log = origLog;
+      console.info = origInfo;
+      console.debug = origDebug;
+    }
+  }
+}
+
 async function runBuild(rest: string[]): Promise<void> {
+  if (rest.length === 1 && rest[0] === "--daemon") {
+    await runRunnerDaemon();
+    return;
+  }
+
   let configArg = "draki.json";
   let forceDevtools = false;
   for (let i = 0; i < rest.length; i++) {
@@ -413,21 +682,10 @@ async function runBuild(rest: string[]): Promise<void> {
     }
   }
 
-  const absConfig = resolve(configArg);
-  const projectDir = dirname(absConfig);
-  let config = absConfig.endsWith(".json")
-    ? await loadJsonConfig(absConfig, projectDir, forceDevtools)
-    : await loadDrakiConfig(absConfig);
-
-  if (forceDevtools && !config.devtools) {
-    config = { ...config, devtools: true };
-  }
-
-  const result = await buildProject(config, projectDir);
-  for (const file of result.files) {
-    const rel = relative(projectDir, file.path) || file.path;
-    console.log(`[draki:${result.targets.join(",")}] generated ${rel}`);
-  }
+  await executeBuildRequest(
+    { config: configArg, devtools: forceDevtools },
+    (msg) => console.log(msg),
+  );
 }
 
 async function runEval(rest: string[]): Promise<void> {
@@ -490,6 +748,14 @@ async function runEval(rest: string[]): Promise<void> {
 export async function runRunner(argv: string[]): Promise<void> {
   const [command, ...rest] = argv;
 
+  if (
+    ((command === "--daemon" || command === "daemon") && rest.length === 0) ||
+    (!command && process.env.DRAKI_RUNNER_DAEMON === "1")
+  ) {
+    await runRunnerDaemon();
+    return;
+  }
+
   if (!command || command === "--help" || command === "-h") {
     console.log(
       [
@@ -498,6 +764,7 @@ export async function runRunner(argv: string[]): Promise<void> {
         "Usage:",
         "  runner build --config <draki.json|draki.config.ts> [--devtools]",
         "  runner eval --entry <page.tsx> [--kind page|layout] [--xml]",
+        "  runner --daemon   (or DRAKI_RUNNER_DAEMON=1; persistent NDJSON build loop)",
       ].join("\n"),
     );
     return;

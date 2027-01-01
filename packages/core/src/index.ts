@@ -104,7 +104,13 @@ export {
   type DrakiWindowConfig,
 } from "./types.ts";
 
-export { buildProject, clearRegisteredAssets, defineConfig, loadDrakiConfig } from "./config.ts";
+export {
+  buildProject,
+  clearRegisteredAssets,
+  defineConfig,
+  loadDrakiConfig,
+  type BuildProjectOptions,
+} from "./config.ts";
 export {
   assignDebugNodeIds,
   collectDevToolsCodeMap,
@@ -132,9 +138,17 @@ export {
   type DevToolsSourceLocation,
 } from "./devtools.ts";
 export {
+  BARREL_IMPORT_MODULE_THRESHOLD,
+  KNOWN_ICON_BARREL_HINTS,
+  analyzeBarrelImports,
   bundleWithEsbuild,
   evaluateModuleWithEsbuild,
   evaluatePageFile,
+  extractNodeModulesPackageName,
+  formatBarrelImportWarning,
+  resetBarrelImportWarnings,
+  withBarrelImportWarningScope,
+  type BarrelImportDiagnostic,
   type BundledPageArtifact,
   type EsbuildBundleOptions,
   type EvaluatePageOptions,

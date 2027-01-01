@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync, rmSync, statSync } from "node:fs";
 import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
@@ -264,6 +265,222 @@ async function resolveExternalMdxRuntimeUrl(startDir: string): Promise<string | 
   return resolvedUrl;
 }
 
+/**
+ * Default per-route module count threshold at which a single `node_modules/<pkg>`
+ * triggers a compile-time barrel-import bloat warning.
+ */
+export const BARREL_IMPORT_MODULE_THRESHOLD = 80;
+
+/**
+ * Tailored direct-subpath import guidance for well-known large icon packages.
+ */
+export const KNOWN_ICON_BARREL_HINTS: Readonly<Record<string, string>> = Object.freeze({
+  "@phosphor-icons/react":
+    'Use direct subpath imports (e.g. `@phosphor-icons/react/dist/ssr/<Icon>`) instead of importing from `"@phosphor-icons/react"`.',
+  "lucide-react":
+    'Use direct subpath imports (e.g. `lucide-react/dist/esm/icons/<icon-kebab>`) instead of importing from `"lucide-react"`.',
+  "@tabler/icons-react":
+    'Use direct subpath imports (e.g. `@tabler/icons-react/dist/esm/icons/Icon<Name>.mjs`) instead of importing from `"@tabler/icons-react"`.',
+  "react-icons":
+    'Import individual icon modules (e.g. `@react-icons/all-files/<set>/<Icon>`) instead of full icon-set barrels (`react-icons/<set>`).',
+  "@heroicons/react":
+    'Use direct subpath imports (e.g. `@heroicons/react/24/outline/<Icon>Icon`) instead of importing from an icon-set barrel.',
+  "iconoir-react":
+    'Use direct subpath imports (e.g. `iconoir-react/regular/<Icon>`) instead of importing from `"iconoir-react"`.',
+  "@mui/icons-material":
+    'Use direct subpath imports (e.g. `@mui/icons-material/<Icon>`) instead of importing from `"@mui/icons-material"`.',
+  "@radix-ui/react-icons":
+    'Use direct subpath imports (e.g. `@radix-ui/react-icons/dist/<Icon>Icon.js`) instead of importing from `"@radix-ui/react-icons"`.',
+});
+
+export interface BarrelImportDiagnostic {
+  /** Package name extracted from `node_modules/<pkg>` (e.g. `"@phosphor-icons/react"`). */
+  packageName: string;
+  /** Total modules from this package traversed by esbuild (`metafile.inputs`) for the route. */
+  moduleCount: number;
+  /** Modules from this package retained with non-zero bytes in the tree-shaken bundle output. */
+  usedModuleCount: number;
+  /** Modules from this package parsed by esbuild that contributed zero bytes to the output. */
+  unusedModuleCount: number;
+  /** Display path of the route/entry module that triggered the barrel traversal. */
+  entry: string;
+  /** Actionable subpath import recommendation for this package. */
+  recommendation: string;
+  /** True when `packageName` is listed in {@link KNOWN_ICON_BARREL_HINTS}. */
+  knownIconPackage: boolean;
+}
+
+const BARREL_WARN_STORAGE_KEY = Symbol.for("draki.esbuild.barrelWarningStorage");
+const BARREL_WARN_DEFAULT_SET_KEY = Symbol.for("draki.esbuild.barrelWarningDefaultSet");
+
+function getBarrelWarningStorage(): AsyncLocalStorage<Set<string>> {
+  const g = globalThis as Record<symbol, unknown>;
+  let storage = g[BARREL_WARN_STORAGE_KEY] as AsyncLocalStorage<Set<string>> | undefined;
+  if (!storage) {
+    storage = new AsyncLocalStorage<Set<string>>();
+    g[BARREL_WARN_STORAGE_KEY] = storage;
+  }
+  return storage;
+}
+
+function getDefaultBarrelWarningSet(): Set<string> {
+  const g = globalThis as Record<symbol, unknown>;
+  let set = g[BARREL_WARN_DEFAULT_SET_KEY] as Set<string> | undefined;
+  if (!set) {
+    set = new Set<string>();
+    g[BARREL_WARN_DEFAULT_SET_KEY] = set;
+  }
+  return set;
+}
+
+function getActiveBarrelWarningSet(): Set<string> {
+  return getBarrelWarningStorage().getStore() ?? getDefaultBarrelWarningSet();
+}
+
+/**
+ * Scopes barrel-import warning deduplication to a single logical build (`buildProject` or
+ * `discoverAndEvaluateAppTree`). Nested calls reuse the enclosing build scope so each bloated
+ * package emits at most one warning per build regardless of route or target count.
+ */
+export function withBarrelImportWarningScope<T>(fn: () => T): T {
+  const storage = getBarrelWarningStorage();
+  if (storage.getStore() !== undefined) {
+    return fn();
+  }
+  return storage.run(new Set<string>(), fn);
+}
+
+/** Clears deduplicated barrel-import package state for standalone `bundleWithEsbuild` calls. */
+export function resetBarrelImportWarnings(): void {
+  getBarrelWarningStorage().getStore()?.clear();
+  getDefaultBarrelWarningSet().clear();
+}
+
+/**
+ * Extracts the innermost npm package name (`"pkg"` or `"@scope/pkg"`) from a filesystem path
+ * inside `node_modules` (supporting hoisted, nested, pnpm `.pnpm/.../node_modules/...`, and Windows paths).
+ */
+export function extractNodeModulesPackageName(filePath: string): string | null {
+  const normalized = filePath.replace(/\\/g, "/");
+  const marker = "/node_modules/";
+  let searchEnd = normalized.length;
+
+  while (searchEnd > 0) {
+    let rest: string | undefined;
+    const idx = normalized.lastIndexOf(marker, searchEnd - 1);
+    if (idx !== -1) {
+      rest = normalized.slice(idx + marker.length);
+      searchEnd = idx;
+    } else if (normalized.startsWith("node_modules/")) {
+      rest = normalized.slice("node_modules/".length);
+      searchEnd = 0;
+    } else {
+      break;
+    }
+
+    const parts = rest.split("/");
+    const first = parts[0];
+    if (!first || first.startsWith(".")) {
+      continue;
+    }
+    if (first.startsWith("@")) {
+      const second = parts[1];
+      if (!second || second.startsWith(".") || parts.length < 3) {
+        continue;
+      }
+      return `${first}/${second}`;
+    }
+    if (parts.length < 2) {
+      continue;
+    }
+    return first;
+  }
+
+  return null;
+}
+
+function isVirtualMetafileInput(inputKey: string): boolean {
+  return /^[a-z0-9_+-]+:/i.test(inputKey) && !/^[A-Za-z]:[\\/]/.test(inputKey);
+}
+
+function formatEntryForWarning(absEntry: string, baseDir: string): string {
+  const rel = relative(baseDir, absEntry);
+  if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+    return rel.replace(/\\/g, "/");
+  }
+  return absEntry;
+}
+
+/**
+ * Inspects an esbuild `Metafile` for `node_modules/<pkg>` packages contributing at least
+ * `threshold` modules (`default: 80`) to a single route bundle.
+ */
+export function analyzeBarrelImports(
+  metafile: esbuild.Metafile,
+  baseDir: string,
+  entryPath: string,
+  threshold = BARREL_IMPORT_MODULE_THRESHOLD,
+): BarrelImportDiagnostic[] {
+  const firstOutput = Object.values(metafile.outputs)[0];
+  const outputInputs = firstOutput?.inputs ?? {};
+  const counts = new Map<string, { total: number; used: number }>();
+
+  for (const inputKey of Object.keys(metafile.inputs)) {
+    if (isVirtualMetafileInput(inputKey)) continue;
+    const absInput = resolve(baseDir, inputKey);
+    const pkgName = extractNodeModulesPackageName(absInput);
+    if (!pkgName) continue;
+
+    let entry = counts.get(pkgName);
+    if (!entry) {
+      entry = { total: 0, used: 0 };
+      counts.set(pkgName, entry);
+    }
+    entry.total += 1;
+    if ((outputInputs[inputKey]?.bytesInOutput ?? 0) > 0) {
+      entry.used += 1;
+    }
+  }
+
+  const displayEntry = formatEntryForWarning(entryPath, baseDir);
+  const diagnostics: BarrelImportDiagnostic[] = [];
+  const sortedPackages = Array.from(counts.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  for (const pkgName of sortedPackages) {
+    const stats = counts.get(pkgName)!;
+    if (stats.total < threshold) continue;
+
+    const knownHint = KNOWN_ICON_BARREL_HINTS[pkgName];
+    const recommendation =
+      knownHint ??
+      `Import specific submodules directly (e.g. \`${pkgName}/<subpath>\`) instead of importing from the \`"${pkgName}"\` package barrel.`;
+
+    diagnostics.push({
+      packageName: pkgName,
+      moduleCount: stats.total,
+      usedModuleCount: stats.used,
+      unusedModuleCount: Math.max(0, stats.total - stats.used),
+      entry: displayEntry,
+      recommendation,
+      knownIconPackage: knownHint !== undefined,
+    });
+  }
+
+  return diagnostics;
+}
+
+/** Formats a single actionable compile-time warning line for a {@link BarrelImportDiagnostic}. */
+export function formatBarrelImportWarning(diag: BarrelImportDiagnostic): string {
+  const unusedDetail =
+    diag.unusedModuleCount > 0
+      ? ` (${diag.unusedModuleCount} unused barrel modules parsed; ${diag.usedModuleCount} retained)`
+      : "";
+  return (
+    `[draki] Warning: Route "${diag.entry}" pulled in ${diag.moduleCount} modules from "${diag.packageName}"${unusedDetail}, ` +
+    `slowing compile-time bundling. ${diag.recommendation}`
+  );
+}
+
 export interface EsbuildBundleOptions {
   /** Entry `.tsx`, `.ts`, `.mdx`, or `.js` module path. */
   entry: string;
@@ -271,6 +488,14 @@ export interface EsbuildBundleOptions {
   guardBranching?: boolean;
   /** Additional compile-time `define` replacements for dead-code elimination / pruning. */
   define?: Readonly<Record<string, string>>;
+  /** Emit compile-time barrel-import bloat diagnostics from esbuild's `metafile` (default: `true`). */
+  checkBarrelImports?: boolean;
+  /** Override per-package module threshold for barrel diagnostics (default: `80`). */
+  barrelModuleThreshold?: number;
+  /** Optional explicit per-build deduplication set of already-warned package names. */
+  warnedBarrelPackages?: Set<string>;
+  /** Optional sink for barrel-import warnings (defaults to `console.warn`). */
+  onBarrelWarning?: (warning: string, diagnostic: BarrelImportDiagnostic) => void;
 }
 
 export interface BundledPageArtifact {
@@ -284,6 +509,8 @@ export interface BundledPageArtifact {
   dependencies: string[];
   /** UTF-8 byte length of the bundled output. */
   bytes: number;
+  /** Detected barrel-import diagnostics for this route bundle before deduplication filtering. */
+  barrelDiagnostics: BarrelImportDiagnostic[];
 }
 
 interface VirtualContractData {
@@ -596,9 +823,29 @@ export async function bundleWithEsbuild(
 
   const baseDir = projectRoot ?? entryDir;
   const dependencies = Object.keys(result.metafile.inputs)
-    .filter((input) => !input.includes(":"))
+    .filter((input) => !isVirtualMetafileInput(input))
     .map((input) => resolve(baseDir, input))
     .sort();
+
+  const barrelDiagnostics =
+    options.checkBarrelImports === false
+      ? []
+      : analyzeBarrelImports(
+          result.metafile,
+          baseDir,
+          absEntry,
+          options.barrelModuleThreshold ?? BARREL_IMPORT_MODULE_THRESHOLD,
+        );
+
+  if (barrelDiagnostics.length > 0) {
+    const warnedSet = options.warnedBarrelPackages ?? getActiveBarrelWarningSet();
+    const emitWarning = options.onBarrelWarning ?? ((msg: string) => console.warn(msg));
+    for (const diag of barrelDiagnostics) {
+      if (warnedSet.has(diag.packageName)) continue;
+      warnedSet.add(diag.packageName);
+      emitWarning(formatBarrelImportWarning(diag), diag);
+    }
+  }
 
   return {
     code: outFile.text,
@@ -606,6 +853,7 @@ export async function bundleWithEsbuild(
     baseDir,
     dependencies,
     bytes: outFile.contents.byteLength,
+    barrelDiagnostics,
   };
 }
 
