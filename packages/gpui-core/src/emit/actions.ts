@@ -1,10 +1,14 @@
 import {
   StaticEvalError,
   toPascalCase,
+  toSnakeCase,
   type IrExpr,
   type IrValue,
+  type LocalStateDecl,
   type LocalStructField,
+  type LocalStructFieldKind,
   type PrimitiveTag,
+  type RustContractSpec,
 } from "@draki/core";
 import {
   COPY_RETURN_OPS,
@@ -20,6 +24,7 @@ import {
   emitLiteralStructIrExpr,
   emitLiteralStructListIrExpr,
   emitStatePathExpr,
+  findUiStructFieldsByName,
   resolveUiStateField,
 } from "./expr.ts";
 import {
@@ -28,7 +33,249 @@ import {
   formatFloat,
   loopItemExpr,
   resolveUiStructModPrefix,
+  type StateSource,
 } from "./primitives.ts";
+
+const COPY_SCALAR_RUST_TYPES: ReadonlySet<string> = new Set([
+  "bool",
+  "usize",
+  "isize",
+  "i8",
+  "u8",
+  "i16",
+  "u16",
+  "i32",
+  "u32",
+  "i64",
+  "u64",
+  "i128",
+  "u128",
+  "f32",
+  "f64",
+  "char",
+  "()",
+]);
+
+/** Returns `true` when `rustType` is a known Rust `Copy` scalar (or `Option` of a `Copy` scalar). */
+export function isCopyScalarRustType(rustType: string | undefined): boolean {
+  if (!rustType) return false;
+  const norm = rustType.trim().replace(/^::/, "");
+  if (COPY_SCALAR_RUST_TYPES.has(norm)) return true;
+  const primMatch = /^(?:std|core)::primitive::([a-z0-9]+)$/.exec(norm);
+  if (primMatch && COPY_SCALAR_RUST_TYPES.has(primMatch[1]!)) return true;
+  for (const optPrefix of ["Option<", "std::option::Option<", "core::option::Option<"]) {
+    if (norm.startsWith(optPrefix) && norm.endsWith(">")) {
+      return isCopyScalarRustType(norm.slice(optPrefix.length, -1));
+    }
+  }
+  return false;
+}
+
+function findTopLevelDelimiter(src: string, ch: string): number {
+  let depth = 0;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if (c === "<" || c === "[" || c === "(" || c === "{") depth++;
+    else if (c === ">" || c === "]" || c === ")" || c === "}") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && c === ch) return i;
+  }
+  return -1;
+}
+
+/** Extracts element type `T` from `Vec<T>`, `&Vec<T>`, `&[T]`, or `[T; N]`. */
+export function extractListElementRustType(rustType: string | undefined): string | undefined {
+  if (!rustType) return undefined;
+  const stripped = rustType.replace(/^(?:&\s*(?:'[A-Za-z0-9_]+\s+)?(?:mut\s+)?)*/, "").trim();
+  if (stripped.startsWith("[") && stripped.endsWith("]")) {
+    const inner = stripped.slice(1, -1);
+    const semi = findTopLevelDelimiter(inner, ";");
+    return (semi >= 0 ? inner.slice(0, semi) : inner).trim();
+  }
+  const norm = stripped.replace(/^::/, "");
+  for (const prefix of ["Vec<", "std::vec::Vec<", "alloc::vec::Vec<"]) {
+    if (norm.startsWith(prefix) && norm.endsWith(">")) {
+      return norm.slice(prefix.length, -1).trim();
+    }
+  }
+  return undefined;
+}
+
+function uiFieldKindToRustType(
+  kind: LocalStateDecl["kind"] | LocalStructFieldKind,
+  structName?: string,
+): string | undefined {
+  switch (kind) {
+    case "bool":
+      return "bool";
+    case "int":
+      return "i32";
+    case "float":
+    case "pane_grid":
+      return "f32";
+    case "string":
+    case "markdown_items":
+    case "qr_data":
+      return "String";
+    case "string_list":
+    case "combo_box":
+      return "Vec<String>";
+    case "struct":
+      return structName;
+    case "struct_list":
+      return structName ? `Vec<${structName}>` : undefined;
+    case "text_editor":
+      return undefined;
+  }
+}
+
+function resolveStructPathRustType(
+  baseRustType: string | undefined,
+  path: readonly string[],
+  ctx: EmitViewContext,
+): string | undefined {
+  let cur = baseRustType;
+  for (const seg of path) {
+    if (!cur) return undefined;
+    const clean = cur.replace(/^(?:&\s*(?:'[A-Za-z0-9_]+\s+)?(?:mut\s+)?)*/, "").trim();
+    const bare = clean.split("::").pop()!;
+    const snakeSeg = toSnakeCase(seg);
+    const contractStruct = ctx.contract?.structs?.find(
+      (s) => s.name === clean || s.name === bare,
+    );
+    if (contractStruct) {
+      const cf = contractStruct.fields.find((f) => f.name === seg || f.name === snakeSeg);
+      if (!cf) return undefined;
+      cur = cf.rustType;
+      continue;
+    }
+    const uiFields = findUiStructFieldsByName(ctx.autoMessages?.decls, bare);
+    if (uiFields) {
+      const uf = uiFields.find(
+        (f) => f.rust_name === seg || f.rust_name === snakeSeg || f.name === seg,
+      );
+      if (!uf) return undefined;
+      cur = uiFieldKindToRustType(uf.kind, uf.struct_name);
+      continue;
+    }
+    return undefined;
+  }
+  return cur;
+}
+
+export function resolveStateExprRustType(
+  path: readonly string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+  indexVar?: string,
+  keyExpr?: IrExpr,
+): string | undefined {
+  const uiInfo = resolveUiStateField([...path], ctx, source, indexVar, keyExpr);
+  if (uiInfo) {
+    return uiFieldKindToRustType(uiInfo.fieldKind, uiInfo.structName);
+  }
+  if (source !== "ui" && ctx.contract && path.length > 0) {
+    const rootSeg = path[0]!;
+    const rootSnake = toSnakeCase(rootSeg);
+    const cf = ctx.contract.fields.find((f) => f.name === rootSeg || f.name === rootSnake);
+    if (cf) {
+      return path.length === 1
+        ? cf.rustType
+        : resolveStructPathRustType(cf.rustType, path.slice(1), ctx);
+    }
+  }
+  return undefined;
+}
+
+export function resolveLoopItemRustType(
+  varName: string,
+  path: readonly string[],
+  ctx: EmitViewContext,
+): string | undefined {
+  const base = ctx.loopItemTypes?.get(varName);
+  if (!base) return undefined;
+  return path.length === 0 ? base : resolveStructPathRustType(base, path, ctx);
+}
+
+export function resolveListExprElementRustType(
+  expr: IrExpr,
+  ctx: EmitViewContext,
+): string | undefined {
+  switch (expr.kind) {
+    case "state":
+      return extractListElementRustType(
+        resolveStateExprRustType(expr.path, ctx, expr.source, expr.index_var, expr.key_expr),
+      );
+    case "loop_item":
+      return extractListElementRustType(resolveLoopItemRustType(expr.var_name, expr.path, ctx));
+    case "literal_string_list":
+      return "String";
+    case "literal_struct_list":
+      return expr.struct_name;
+    case "method_call":
+      return extractListElementRustType(
+        ctx.contract?.methods.find((m) => m.name === expr.method)?.returnRustType,
+      );
+    case "op_call": {
+      if (
+        (expr.op === "filter" ||
+          expr.op === "reverse" ||
+          expr.op === "take" ||
+          expr.op === "skip") &&
+        expr.args[0]
+      ) {
+        return resolveListExprElementRustType(expr.args[0], ctx);
+      }
+      if (expr.op === "map" && expr.args[0] && expr.args[1]?.kind === "op_lambda") {
+        const srcElem = resolveListExprElementRustType(expr.args[0], ctx);
+        const body = expr.args[1].body;
+        if (body.kind === "op_var") {
+          return !body.path || body.path.length === 0
+            ? srcElem
+            : resolveStructPathRustType(srcElem, body.path, ctx);
+        }
+        if (body.kind === "op_call") {
+          if (USIZE_RETURN_OPS.has(body.op)) return "usize";
+          if (STRING_RETURN_OPS.has(body.op)) return "String";
+          if (
+            body.op === "num_add" ||
+            body.op === "num_sub" ||
+            body.op === "num_mul" ||
+            body.op === "num_div" ||
+            body.op === "num_rem"
+          ) {
+            return "f64";
+          }
+          if (COPY_RETURN_OPS.has(body.op)) return "bool";
+        }
+      }
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function resolveContractVariantParamRustType(
+  variant: string,
+  argIndex: number,
+  contract: RustContractSpec | undefined,
+): string | undefined {
+  if (!contract) return undefined;
+  for (const m of contract.methods) {
+    if (
+      (m.kind === "action" || m.kind === "async_action" || m.kind === "callback") &&
+      toPascalCase(m.name) === variant
+    ) {
+      return m.params[argIndex]?.rustType;
+    }
+  }
+  for (const f of contract.fields) {
+    if (f.autoSet && `Set${toPascalCase(f.name)}` === variant) {
+      return argIndex === 0 ? f.rustType : undefined;
+    }
+  }
+  return undefined;
+}
 
 /** Returns `true` when `val` is a unit action (does not expect an event payload argument). */
 export function isUnitActionValue(val: IrValue): boolean {
@@ -81,7 +328,9 @@ function emitContractActionArg(
   arg: IrExpr,
   enumType: string | undefined,
   ctx: EmitViewContext,
+  expectedRustType?: string,
 ): string {
+  const isCopyTarget = isCopyScalarRustType(expectedRustType);
   if (enumType && arg.kind === "literal_string") {
     const stateModPath = ctx.mode.stateModPath;
     const prefix = stateModPath ? `${stateModPath}::` : "";
@@ -113,10 +362,27 @@ function emitContractActionArg(
         if (info.fieldKind === "struct") return code;
       }
     }
+    const stateRustTy = resolveStateExprRustType(
+      arg.path,
+      ctx,
+      arg.source,
+      arg.index_var,
+      arg.key_expr,
+    );
+    if (isCopyTarget || isCopyScalarRustType(stateRustTy)) {
+      return code;
+    }
     return `${code}.clone()`;
   }
   if (arg.kind === "loop_item") {
-    return `${loopItemExpr(arg.var_name, arg.path)}.clone()`;
+    const itemExpr = loopItemExpr(arg.var_name, arg.path);
+    const itemRustTy = resolveLoopItemRustType(arg.var_name, arg.path, ctx);
+    if (isCopyTarget || isCopyScalarRustType(itemRustTy)) {
+      return arg.path.length === 0 && !isLoopItemOwned(arg.var_name, ctx)
+        ? `*${itemExpr}`
+        : itemExpr;
+    }
+    return `${itemExpr}.clone()`;
   }
   if (
     arg.kind === "route_pathname" ||
@@ -128,10 +394,14 @@ function emitContractActionArg(
     return `${emitIrExpr(arg, ctx)}.to_string()`;
   }
   const code = emitIrExpr(arg, ctx);
-  if (
-    ctx.hoistPool?.isHoistedIdent(code) &&
-    !(arg.kind === "op_call" && COPY_RETURN_OPS.has(arg.op))
-  ) {
+  const isCopyExpr =
+    isCopyTarget ||
+    (arg.kind === "op_call" && (COPY_RETURN_OPS.has(arg.op) || USIZE_RETURN_OPS.has(arg.op))) ||
+    (arg.kind === "method_call" &&
+      isCopyScalarRustType(
+        ctx.contract?.methods.find((m) => m.name === arg.method)?.returnRustType,
+      ));
+  if (ctx.hoistPool?.isHoistedIdent(code) && !isCopyExpr) {
     return `${code}.clone()`;
   }
   return code;
@@ -427,7 +697,16 @@ function emitLocalContractAction(
   const variant = assertIdent(val.variant, "contract action variant");
   const variantWithArgs =
     val.args && val.args.length > 0
-      ? `${variant}(${val.args.map((a) => emitContractActionArg(a, val.enumType, ctx)).join(", ")})`
+      ? `${variant}(${val.args
+          .map((a, idx) =>
+            emitContractActionArg(
+              a,
+              val.enumType,
+              ctx,
+              resolveContractVariantParamRustType(variant, idx, ctx.contract),
+            ),
+          )
+          .join(", ")})`
       : variant;
   const inner = `${enumPath}::${variantWithArgs}`;
   return ctx.dataMsgWrap ? ctx.dataMsgWrap(inner) : inner;

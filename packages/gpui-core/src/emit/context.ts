@@ -5,6 +5,7 @@ import {
   type ImageFileAsset,
   type IrNode,
   type PageIrEntry,
+  type RustContractSpec,
 } from "@draki/core";
 import type { ViewHoistPool } from "./hoist.ts";
 import type { AutoMessageCollector } from "../state_emit.ts";
@@ -52,6 +53,8 @@ export interface EmitViewContext {
   /** Module path containing generated `useUiState` structs (e.g. `page_home` or `page_home_ui`). */
   uiStateModPath?: string;
   batchMsgCtor?: string;
+  /** Optional paired Rust `#[draki_model]` contract metadata for type-aware emission. */
+  contract?: RustContractSpec;
   mode: ViewMode;
   svgPool?: Map<string, string>;
   imagePool?: Map<string, string>;
@@ -77,6 +80,8 @@ export interface EmitViewContext {
   loopItemLocalBorrow?: boolean;
   /** Per-loop-variable ownership map so nested `<For>` loops never shadow outer item borrow modes. */
   loopItemOwnedVars?: ReadonlyMap<string, boolean>;
+  /** Per-loop-variable Rust element type map (e.g. `usize`, `bool`, `Project`, `UiTasksItem`). */
+  loopItemTypes?: ReadonlyMap<string, string>;
   /** True when emitting inside a GPUI `&mut gpui::App` closure (such as `element_tooltip`) rather than `&mut gpui::Context<App>`. */
   inAppCx?: boolean;
   /** Optional capture sink for hoisting dynamic values out of `'static` closures like `element_tooltip`. */

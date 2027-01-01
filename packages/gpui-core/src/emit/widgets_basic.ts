@@ -12,7 +12,11 @@ import {
   emitAppMessageExpr,
   emitGpuiClickClosure,
   emitPayloadAppMessageBinding,
+  extractListElementRustType,
   isUnitActionValue,
+  resolveListExprElementRustType,
+  resolveLoopItemRustType,
+  resolveStateExprRustType,
 } from "./actions.ts";
 import {
   allocElementIdExpr,
@@ -125,6 +129,20 @@ export function emitForVecExpr(
   const ownedThisLoop = isOwned && !isHoisted;
   const nextOwnedVars = new Map(ctx.loopItemOwnedVars ?? []);
   nextOwnedVars.set(itemVar, ownedThisLoop);
+  const elemRustType =
+    each.kind === "state"
+      ? extractListElementRustType(
+          resolveStateExprRustType(each.path, ctx, each.source, each.index_var, each.key_expr),
+        )
+      : each.kind === "loop_item"
+        ? extractListElementRustType(resolveLoopItemRustType(each.var_name, each.path, ctx))
+        : resolveListExprElementRustType(each.expr, ctx);
+  const nextItemTypes = new Map(ctx.loopItemTypes ?? []);
+  if (elemRustType) {
+    nextItemTypes.set(itemVar, elemRustType);
+  } else {
+    nextItemTypes.delete(itemVar);
+  }
   const innerCtx: EmitViewContext = {
     ...ctx,
     loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
@@ -133,6 +151,7 @@ export function emitForVecExpr(
     loopItemOwned: ownedThisLoop,
     loopItemLocalBorrow: isOwned && isHoisted,
     loopItemOwnedVars: nextOwnedVars,
+    loopItemTypes: nextItemTypes,
   };
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
   const keyBindStmt =

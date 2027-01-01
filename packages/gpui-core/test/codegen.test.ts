@@ -7047,4 +7047,366 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(viewSection, /\.min_w_0\(\)\.min_h_0\(\)\.flex_1\(\)\.flex_shrink_0\(\)/);
     assert.match(viewSection, /Body row[\s\S]*?\.flex_shrink\(\)/);
   });
+
+  test("emits #[inline(never)] on view functions and avoids clippy::clone_on_copy on Copy scalar action arguments", () => {
+    const contract: RustContractSpec = {
+      rsPath: "/tmp/draki-gpui-clippy/app/page.rs",
+      genTsPath: "/tmp/draki-gpui-clippy/app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      structs: [
+        {
+          name: "HitItem",
+          fields: [
+            { name: "id", rustType: "usize", tsType: "number" },
+            { name: "pinned", rustType: "bool", tsType: "boolean" },
+            { name: "score", rustType: "f64", tsType: "number" },
+            { name: "title", rustType: "String", tsType: "string" },
+          ],
+        },
+      ],
+      fields: [
+        { name: "active", rustType: "bool", tsType: "boolean", autoSet: true, autoToggle: false },
+        { name: "selected_idx", rustType: "usize", tsType: "number", autoSet: true, autoToggle: false },
+        { name: "offset", rustType: "isize", tsType: "number", autoSet: false, autoToggle: false },
+        { name: "count_i32", rustType: "i32", tsType: "number", autoSet: false, autoToggle: false },
+        { name: "count_u32", rustType: "u32", tsType: "number", autoSet: false, autoToggle: false },
+        { name: "ts_i64", rustType: "i64", tsType: "number", autoSet: false, autoToggle: false },
+        { name: "seq_u64", rustType: "u64", tsType: "number", autoSet: false, autoToggle: false },
+        { name: "ratio_f32", rustType: "f32", tsType: "number", autoSet: false, autoToggle: false },
+        { name: "ratio_f64", rustType: "f64", tsType: "number", autoSet: false, autoToggle: false },
+        { name: "query", rustType: "String", tsType: "string", autoSet: false, autoToggle: false },
+        { name: "hits", rustType: "Vec<HitItem>", tsType: "readonly HitItem[]", autoSet: false, autoToggle: false },
+        { name: "recent_ids", rustType: "Vec<usize>", tsType: "readonly number[]", autoSet: false, autoToggle: false },
+      ],
+      methods: [
+        {
+          name: "activate_hit",
+          kind: "action",
+          params: [
+            { name: "idx", rustType: "usize", tsType: "number" },
+            { name: "pinned", rustType: "bool", tsType: "boolean" },
+            { name: "title", rustType: "String", tsType: "string" },
+          ],
+        },
+        {
+          name: "record_scalars",
+          kind: "action",
+          params: [
+            { name: "off", rustType: "isize", tsType: "number" },
+            { name: "ci", rustType: "i32", tsType: "number" },
+            { name: "cu", rustType: "u32", tsType: "number" },
+            { name: "ti", rustType: "i64", tsType: "number" },
+            { name: "su", rustType: "u64", tsType: "number" },
+            { name: "rf", rustType: "f32", tsType: "number" },
+            { name: "rd", rustType: "f64", tsType: "number" },
+          ],
+        },
+        {
+          name: "select_id",
+          kind: "action",
+          params: [{ name: "id", rustType: "usize", tsType: "number" }],
+        },
+        {
+          name: "total_hits",
+          kind: "getter",
+          params: [],
+          returnRustType: "usize",
+          returnTsType: "number",
+        },
+      ],
+    };
+
+    interface HitItemExpr {
+      readonly id: NumExpr;
+      readonly pinned: BoolExpr;
+      readonly score: NumExpr;
+      readonly title: StrExpr;
+    }
+
+    const pageIr = runWithEvalContext({}, (ctx) => {
+      const model = createContractModelProxy<{
+        readonly active: BoolExpr;
+        readonly selected_idx: NumExpr;
+        readonly offset: NumExpr;
+        readonly count_i32: NumExpr;
+        readonly count_u32: NumExpr;
+        readonly ts_i64: NumExpr;
+        readonly seq_u64: NumExpr;
+        readonly ratio_f32: NumExpr;
+        readonly ratio_f64: NumExpr;
+        readonly query: StrExpr;
+        readonly hits: ListExpr<HitItemExpr>;
+        readonly recent_ids: ListExpr<number>;
+        total_hits(): NumExpr;
+      }>({
+        structs: {
+          HitItem: { id: "num", pinned: "bool", score: "num", title: "str" },
+        },
+        fields: {
+          active: "bool",
+          selected_idx: "num",
+          offset: "num",
+          count_i32: "num",
+          count_u32: "num",
+          ts_i64: "num",
+          seq_u64: "num",
+          ratio_f32: "num",
+          ratio_f64: "num",
+          query: "str",
+          hits: { listStruct: "HitItem" },
+          recent_ids: "list_num",
+        },
+        getters: {
+          total_hits: { kind: "num" },
+        },
+      });
+
+      const setActive = createContractAction<[BoolExpr]>("SetActive");
+      const setSelectedIdx = createContractAction<[NumExpr]>("SetSelectedIdx");
+      const activateHit = createContractAction<[NumExpr, BoolExpr, StrExpr]>("ActivateHit");
+      const recordScalars = createContractAction<
+        [NumExpr, NumExpr, NumExpr, NumExpr, NumExpr, NumExpr, NumExpr]
+      >("RecordScalars");
+      const selectId = createContractAction<[NumExpr]>("SelectId");
+
+      const [uiFlag] = useUiState(true, "uiFlag");
+      const total = model.total_hits();
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          children: [
+            // Call total_hits() twice so CSE hoists it into `let __draki_c0 = state.data.total_hits();`
+            jsx(Text, { children: ["Total: ", total] }),
+            jsx(Button, { onClick: setActive(model.active), children: "EchoActive" }),
+            jsx(Button, { onClick: setActive(uiFlag), children: "UiActive" }),
+            jsx(Button, { onClick: setSelectedIdx(model.selected_idx), children: "EchoIdx" }),
+            jsx(Button, { onClick: setSelectedIdx(total), children: "SelectHoistedTotal" }),
+            jsx(Button, {
+              onClick: recordScalars(
+                model.offset,
+                model.count_i32,
+                model.count_u32,
+                model.ts_i64,
+                model.seq_u64,
+                model.ratio_f32,
+                model.ratio_f64,
+              ),
+              children: "RecordAllScalars",
+            }),
+            model.hits.each((hit, idx) =>
+              jsxs(Row, {
+                children: [
+                  jsx(Button, {
+                    onClick: activateHit(hit.id, hit.pinned, hit.title),
+                    children: hit.title,
+                  }),
+                  jsx(Button, {
+                    onClick: activateHit(idx, model.active, model.query),
+                    children: "ByLoopIndex",
+                  }),
+                ],
+              }),
+            ),
+            model.recent_ids.each((recentId) =>
+              jsx(Button, {
+                onClick: selectId(recentId),
+                children: "RecentId",
+              }),
+            ),
+          ],
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const layoutRoot = validateAndLowerNode(
+      jsx(Container, {
+        children: {
+          [Symbol.for("draki.hnode")]: true,
+          tag: "Slot",
+          spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+          rawProps: { name: "children" },
+          rawChildren: [],
+        },
+      }),
+      { allowSlot: true, expectedSlots: ["children"] },
+    );
+
+    const settingsRoot = validateAndLowerNode(jsx(Text, { children: "Settings" }));
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-clippy/app",
+        layouts: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-clippy/app/layout.tsx",
+            moduleName: "layout_root",
+            fieldName: "root",
+            appMsgVariant: "LayoutRoot",
+            viewFnName: "view_layout_root",
+            params: [],
+            slotNames: [],
+            parallelSlotIndices: [],
+            ir: {
+              version: 1,
+              kind: "layout",
+              source: "app/layout.tsx",
+              root: layoutRoot,
+            },
+          },
+        ],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-clippy/app/page.tsx",
+            rsPath: contract.rsPath,
+            contract,
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [0],
+            ir: pageIr,
+          },
+          {
+            segments: [{ kind: "static", name: "settings" }],
+            tsxPath: "/tmp/draki-gpui-clippy/app/settings/page.tsx",
+            variantName: "Settings",
+            moduleName: "page_settings",
+            appMsgVariant: "PageSettings",
+            viewFnName: "view_page_settings",
+            params: [],
+            layoutIndices: [0],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/settings/page.tsx",
+              root: settingsRoot,
+            },
+          },
+        ],
+      },
+      "/tmp/draki-gpui-clippy/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    assert.ok(code.includes("#![allow(clippy::clone_on_copy)]"));
+
+    // Every generated page & layout view function carries #[inline(never)] for stack-safety
+    assert.match(code, /#\[inline\(never\)\]\s*#\[allow\([^\]]+\)\]\s*fn view_layout_root\(/);
+    assert.match(code, /#\[inline\(never\)\]\s*#\[allow\([^\]]+\)\]\s*fn view_page_home\(/);
+    assert.match(code, /#\[inline\(never\)\]\s*#\[allow\([^\]]+\)\]\s*fn view_page_settings\(/);
+
+    const viewHome = sliceRustSection(code, "fn view_page_home(", "fn view_page_settings(");
+    // Zero `.clone()` on bool, usize, isize, i32, u32, i64, u64, f32, f64 state fields, loop fields, borrowed scalar loop items, or hoisted Copy getters
+    assert.ok(viewHome.includes("SetActive(state.data.active)"));
+    assert.ok(viewHome.includes("SetActive(state.ui.ui_flag)"));
+    assert.ok(viewHome.includes("SetSelectedIdx(state.data.selected_idx)"));
+    assert.match(viewHome, /let (__draki_c\d+) = state\.data\.total_hits\(\);[\s\S]*?SetSelectedIdx\(\1\)/);
+    assert.ok(
+      viewHome.includes(
+        "RecordScalars(state.data.offset, state.data.count_i32, state.data.count_u32, state.data.ts_i64, state.data.seq_u64, state.data.ratio_f32, state.data.ratio_f64)",
+      ),
+    );
+    // Struct loop fields: Copy scalars (`item.id`, `item.pinned`) have zero `.clone()`, while `String` (`item.title.clone()`) still clones!
+    assert.ok(viewHome.includes("ActivateHit(item.id, item.pinned, item.title.clone())"));
+    assert.ok(viewHome.includes("ActivateHit(index, state.data.active, state.data.query.clone())"));
+    // Borrowed scalar loop item (`&usize` from `Vec<usize>::iter()`) dereferences `*item` instead of `item.clone()`
+    assert.ok(viewHome.includes("SelectId(*item)"));
+    assert.doesNotMatch(viewHome, /\bactive\.clone\(\)/);
+    assert.doesNotMatch(viewHome, /\bselected_idx\.clone\(\)/);
+    assert.doesNotMatch(viewHome, /\bitem\.id\.clone\(\)/);
+    assert.doesNotMatch(viewHome, /\bitem\.pinned\.clone\(\)/);
+    assert.doesNotMatch(viewHome, /\bitem\.clone\(\)/);
+  });
+
+  test("emits GPUI .window_control_area(gpui::WindowControlArea::*) for windowControlArea, windowDrag, and data-window-drag on Container, Row, and Column", () => {
+    const pageRoot = validateAndLowerNode(
+      jsxs(Column, {
+        windowControlArea: "drag",
+        class: "w-full h-full",
+        children: [
+          jsxs(Row, {
+            windowDrag: true,
+            class: "w-full h-10 items-center px-3",
+            children: [
+              jsx(Container, {
+                "data-window-drag": true,
+                class: "flex-1 bg-white dark:bg-zinc-950",
+                children: jsx(Text, { children: "Borderless CSD Header" }),
+              }),
+              jsx(Container, { windowControlArea: "min", class: "w-6 h-6" }),
+              jsx(Container, { windowControlArea: "max", class: "w-6 h-6" }),
+              jsx(Container, { windowControlArea: "close", class: "w-6 h-6" }),
+            ],
+          }),
+          jsx(Row, {
+            windowDrag: false,
+            children: jsx(Text, { children: "Client body" }),
+          }),
+        ],
+      }),
+    );
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/draki-gpui-csd/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/tmp/draki-gpui-csd/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1,
+            kind: "page",
+            source: "app/page.tsx",
+            root: pageRoot,
+          },
+        },
+      ],
+    };
+
+    for (const devtools of [false, true]) {
+      const code = generateGpuiAppRs(tree, "/tmp/draki-gpui-csd/src/generated", {
+        devtools,
+        window: { decorations: false, transparentTitlebar: false },
+      });
+      assertValidRustSyntax(code);
+      const viewSection = sliceRustFrom(code, "fn view_page_home(");
+      assert.equal(
+        (viewSection.match(/\.window_control_area\(gpui::WindowControlArea::Drag\)/g) ?? []).length,
+        3,
+      );
+      assert.equal(
+        (viewSection.match(/\.window_control_area\(gpui::WindowControlArea::Min\)/g) ?? []).length,
+        1,
+      );
+      assert.equal(
+        (viewSection.match(/\.window_control_area\(gpui::WindowControlArea::Max\)/g) ?? []).length,
+        1,
+      );
+      assert.equal(
+        (viewSection.match(/\.window_control_area\(gpui::WindowControlArea::Close\)/g) ?? []).length,
+        1,
+      );
+    }
+  });
 });
