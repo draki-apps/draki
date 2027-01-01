@@ -14,6 +14,8 @@ pub fn build_rpm_package(
     options: &BundleOptions,
     assets: &LinuxPackageAssets<'_>,
 ) -> Result<PathBuf> {
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+
     let pkg_name = sanitize_linux_package_name(&options.binary_name);
     let identifier = options.config.resolved_identifier(&options.binary_name);
     let version = options.config.resolved_version();
@@ -114,8 +116,12 @@ fn add_resource_recursive_inner(
                 .map_err(|err| BundlerError::io(src, err))?;
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
+                let child_src = entry.path();
+                if crate::codemap::is_forbidden_nested_entry(root, &child_src) {
+                    continue;
+                }
                 let child_dst = format!("{dst}/{}", entry.file_name().to_string_lossy());
-                add_resource_recursive_inner(builder, &entry.path(), &child_dst, root, stack)?;
+                add_resource_recursive_inner(builder, &child_src, &child_dst, root, stack)?;
             }
             stack.pop();
         }
@@ -130,8 +136,13 @@ fn add_resource_recursive_inner(
                 ),
             )?;
         }
-        ClassifiedPath::Symlink { resolved, .. } => {
-            add_resource_recursive_inner(builder, &resolved, dst, root, stack)?;
+        ClassifiedPath::Symlink {
+            link_target,
+            resolved,
+        } => {
+            if !crate::codemap::is_forbidden_symlink_within(root, &link_target, &resolved) {
+                add_resource_recursive_inner(builder, &resolved, dst, root, stack)?;
+            }
         }
     }
     Ok(())

@@ -38,6 +38,14 @@ impl Drop for RemoveDirGuard {
 /// generate JS glue bindings, optionally runs `wasm-opt` when present, writes `index.html` and
 /// PWA `manifest.json`, generates app icons, and copies static assets.
 pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+    if let Some(public_dir) = &options.config.wasm.public_dir {
+        crate::codemap::validate_bundle_resources(
+            &options.project_dir,
+            std::slice::from_ref(public_dir),
+        )?;
+    }
+
     let search_paths = options.tool_search_paths.as_deref();
     let Some(wasm_bindgen) = find_tool("wasm-bindgen", search_paths) else {
         return Err(BundlerError::MissingExternalTool {
@@ -366,7 +374,11 @@ fn resolve_path(project_dir: &Path, path: &Path) -> std::path::PathBuf {
 fn copy_dir_contents(src_dir: &Path, dst_dir: &Path) -> Result<()> {
     for entry in fs::read_dir(src_dir).map_err(|err| BundlerError::io(src_dir, err))? {
         let entry = entry.map_err(|err| BundlerError::io(src_dir, err))?;
-        copy_path_recursive(&entry.path(), &dst_dir.join(entry.file_name()))?;
+        let child_src = entry.path();
+        if crate::codemap::is_forbidden_nested_entry(src_dir, &child_src) {
+            continue;
+        }
+        copy_path_recursive(&child_src, &dst_dir.join(entry.file_name()))?;
     }
     Ok(())
 }

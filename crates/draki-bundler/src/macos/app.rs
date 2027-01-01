@@ -30,6 +30,12 @@ const MAX_FAT_ARCH_COUNT: u32 = 20;
 
 /// Builds `<Product>.app` under `parent_dir`, returning the `.app` bundle path and raw `.icns` bytes.
 pub fn build_app_bundle(options: &BundleOptions, parent_dir: &Path) -> Result<(PathBuf, Vec<u8>)> {
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+    crate::codemap::validate_bundle_resources(
+        &options.project_dir,
+        &options.config.macos.frameworks,
+    )?;
+
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let app_dir = parent_dir.join(format!("{product_name}.app"));
     let contents_dir = app_dir.join("Contents");
@@ -896,7 +902,13 @@ fn copy_path_recursive_inner(
         return Ok(());
     }
     match classify_within(root, src, stack)? {
-        ClassifiedPath::Symlink { link_target, .. } => {
+        ClassifiedPath::Symlink {
+            link_target,
+            resolved,
+        } => {
+            if crate::codemap::is_forbidden_symlink_within(root, &link_target, &resolved) {
+                return Ok(());
+            }
             #[cfg(unix)]
             {
                 if let Some(parent) = dst.parent() {
@@ -930,12 +942,11 @@ fn copy_path_recursive_inner(
                 if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
                     continue;
                 }
-                copy_path_recursive_inner(
-                    &entry.path(),
-                    &dst.join(entry.file_name()),
-                    root,
-                    stack,
-                )?;
+                let child_src = entry.path();
+                if crate::codemap::is_forbidden_nested_entry(root, &child_src) {
+                    continue;
+                }
+                copy_path_recursive_inner(&child_src, &dst.join(entry.file_name()), root, stack)?;
             }
             stack.pop();
             Ok(())

@@ -20,6 +20,7 @@ pub fn bundle_windows(
     options: &BundleOptions,
     formats: &[BundleFormat],
 ) -> Result<Vec<BundleArtifact>> {
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
     let mut artifacts = Vec::new();
     for &format in formats {
         match format {
@@ -55,6 +56,7 @@ pub fn bundle_windows(
 
 /// Builds a pure-Rust portable `.zip` archive containing `<Product>/<bin>.exe` and resources.
 pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let version = options.config.resolved_version();
     let arch = arch_from_triple(&options.target_triple);
@@ -144,16 +146,12 @@ fn add_path_to_zip_inner(
                 if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
                     continue;
                 }
+                let child_src = entry.path();
+                if crate::codemap::is_forbidden_nested_entry(root, &child_src) {
+                    continue;
+                }
                 let child = format!("{entry_name}/{}", entry.file_name().to_string_lossy());
-                add_path_to_zip_inner(
-                    zip,
-                    &entry.path(),
-                    &child,
-                    file_opts,
-                    zip_path,
-                    root,
-                    stack,
-                )?;
+                add_path_to_zip_inner(zip, &child_src, &child, file_opts, zip_path, root, stack)?;
             }
             stack.pop();
         }
@@ -164,8 +162,15 @@ fn add_path_to_zip_inner(
             zip.write_all(&bytes)
                 .map_err(|err| BundlerError::io(zip_path, err))?;
         }
-        ClassifiedPath::Symlink { resolved, .. } => {
-            add_path_to_zip_inner(zip, &resolved, entry_name, file_opts, zip_path, root, stack)?;
+        ClassifiedPath::Symlink {
+            link_target,
+            resolved,
+        } => {
+            if !crate::codemap::is_forbidden_symlink_within(root, &link_target, &resolved) {
+                add_path_to_zip_inner(
+                    zip, &resolved, entry_name, file_opts, zip_path, root, stack,
+                )?;
+            }
         }
     }
     Ok(())
@@ -265,14 +270,30 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
 
     let mut resource_lines = String::new();
     for res in &options.config.resources {
+        let candidate = if res.is_absolute() {
+            res.strip_prefix(&options.project_dir).unwrap_or(res)
+        } else {
+            res.as_path()
+        };
+        if crate::codemap::is_forbidden_bundle_resource(candidate) {
+            continue;
+        }
         let src = if res.is_absolute() {
             res.clone()
         } else {
             options.project_dir.join(res)
         };
+        if fs::read_link(&src)
+            .ok()
+            .is_some_and(|target| crate::codemap::is_forbidden_bundle_resource(&target))
+        {
+            continue;
+        }
         let esc_src = nsis_host_path(&src);
         if src.is_dir() {
-            resource_lines.push_str(&format!("  File /r \"{esc_src}\"\n"));
+            resource_lines.push_str(&format!(
+                "  File /r /x \".draki\" /x \"*.draki-codemap.json\" /x \"*.draki-codemap.json.sha256\" \"{esc_src}\"\n"
+            ));
         } else {
             resource_lines.push_str(&format!("  File \"{esc_src}\"\n"));
         }
@@ -330,6 +351,7 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
 
 /// Writes `<Product>.nsi` and compiles it via `makensis` (returns `MissingExternalTool` if absent).
 pub fn build_nsis_installer(options: &BundleOptions) -> Result<PathBuf> {
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let version = options.config.resolved_version();
     let arch = arch_from_triple(&options.target_triple);
@@ -624,6 +646,14 @@ fn collect_wix_resource_tree(options: &BundleOptions, raw_exe_name: &str) -> Wix
     let mut visited = BTreeSet::new();
 
     for res in &options.config.resources {
+        let candidate = if res.is_absolute() {
+            res.strip_prefix(&options.project_dir).unwrap_or(res)
+        } else {
+            res.as_path()
+        };
+        if crate::codemap::is_forbidden_bundle_resource(candidate) {
+            continue;
+        }
         let src = if res.is_absolute() {
             res.clone()
         } else {
@@ -681,6 +711,9 @@ fn collect_wix_dir_recursive(dir: &Path, node: &mut WixDirNode, visited: &mut BT
     });
 
     for entry in entries {
+        if crate::codemap::is_forbidden_bundle_resource(Path::new(&entry.file_name())) {
+            continue;
+        }
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -826,6 +859,7 @@ fn render_wix_file_associations(
 
 /// Writes `<Product>.wxs` and builds `<Product>_<ver>_<arch>.msi` via WiX v4 (`wix`).
 pub fn build_msi_installer(options: &BundleOptions) -> Result<PathBuf> {
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let version = options.config.resolved_version();
     let arch = arch_from_triple(&options.target_triple);

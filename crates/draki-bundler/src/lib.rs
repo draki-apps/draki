@@ -9,6 +9,7 @@
 //! - WebAssembly: static web distribution (`bundle/wasm/`)
 //! - Optional updater manifest (`update-manifest.json`) hashed with `aws-lc-rs::digest::SHA256`
 
+pub mod codemap;
 pub mod config;
 pub mod error;
 pub mod linux;
@@ -20,10 +21,14 @@ pub mod updater;
 pub mod wasm;
 pub mod windows;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use draki_runtime::{BundleFormat, EngineKind, PluginBundleMetadata, TargetPlatform};
 
+pub use codemap::{
+    MAX_CODEMAP_BYTES, SymbolArtifact, is_forbidden_bundle_resource, package_codemap_sidecar,
+    validate_bundle_resources,
+};
 pub use config::{
     BuildRunner, BundleConfig, FileAssociation, LinuxBundleConfig, MacosBundleConfig,
     UpdaterBundleConfig, UpdaterSigningConfig, WasmBundleConfig, WindowsBundleConfig,
@@ -99,11 +104,12 @@ pub struct BundleArtifact {
     pub notes: Vec<String>,
 }
 
-/// Complete output of [`bundle_project`].
+/// Complete output of [`bundle_project`] and [`bundle_project_with_codemap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleOutput {
     pub artifacts: Vec<BundleArtifact>,
     pub updater_manifest: Option<PathBuf>,
+    pub symbol_artifact: Option<SymbolArtifact>,
 }
 
 /// Validates engine target/bundle capabilities and plans the exact compile + bundle pipeline.
@@ -189,7 +195,22 @@ pub fn plan_bundle(req: &BundlePlanRequest) -> Result<BundlePlan> {
 
 /// Packages a compiled binary into the requested platform bundles and optional updater manifest.
 pub fn bundle_project(options: &BundleOptions) -> Result<BundleOutput> {
+    bundle_project_with_codemap(options, None, true)
+}
+
+/// Packages a compiled binary into the requested platform bundles, optional sidecar CodeMap
+/// symbol artifact (`<out_dir>/symbols/*.draki-codemap.json`), and optional updater manifest.
+pub fn bundle_project_with_codemap(
+    options: &BundleOptions,
+    codemap_path: Option<&Path>,
+    strip_abs_paths: bool,
+) -> Result<BundleOutput> {
     validate_bundle_identity(options)?;
+    codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+    codemap::validate_bundle_resources(&options.project_dir, &options.config.macos.frameworks)?;
+    if let Some(public_dir) = &options.config.wasm.public_dir {
+        codemap::validate_bundle_resources(&options.project_dir, std::slice::from_ref(public_dir))?;
+    }
     if !options.binary_path.is_file() {
         return Err(BundlerError::MissingBinary {
             path: options.binary_path.clone(),
@@ -212,12 +233,20 @@ pub fn bundle_project(options: &BundleOptions) -> Result<BundleOutput> {
         }
     }
 
+    let prepared_codemap = codemap_path
+        .map(|path| codemap::prepare_codemap_sidecar(path, &options.project_dir, strip_abs_paths))
+        .transpose()?;
+
     let artifacts = match options.target_platform {
         TargetPlatform::Macos => macos::bundle_macos(options, &formats)?,
         TargetPlatform::Linux => linux::bundle_linux(options, &formats)?,
         TargetPlatform::Windows => windows::bundle_windows(options, &formats)?,
         TargetPlatform::Wasm => vec![wasm::bundle_wasm(options)?],
     };
+
+    let symbol_artifact = prepared_codemap
+        .map(|prepared| codemap::emit_prepared_codemap(prepared, options))
+        .transpose()?;
 
     let updater_manifest = if options.emit_updater_manifest || options.config.updater.is_enabled() {
         Some(updater::write_update_manifest(options, &artifacts)?)
@@ -228,6 +257,7 @@ pub fn bundle_project(options: &BundleOptions) -> Result<BundleOutput> {
     Ok(BundleOutput {
         artifacts,
         updater_manifest,
+        symbol_artifact,
     })
 }
 

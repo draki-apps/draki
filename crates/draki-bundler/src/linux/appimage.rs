@@ -22,6 +22,8 @@ pub fn build_appimage(
     options: &BundleOptions,
     assets: &LinuxPackageAssets<'_>,
 ) -> Result<BundleArtifact> {
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let identifier = options.config.resolved_identifier(&options.binary_name);
     let version = options.config.resolved_version();

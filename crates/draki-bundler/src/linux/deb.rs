@@ -16,6 +16,8 @@ pub fn build_deb_package(
     options: &BundleOptions,
     assets: &LinuxPackageAssets<'_>,
 ) -> Result<PathBuf> {
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+
     let pkg_name = sanitize_linux_package_name(&options.binary_name);
     let identifier = options.config.resolved_identifier(&options.binary_name);
     let version = options.config.resolved_version();
@@ -244,9 +246,12 @@ fn append_host_path_to_tar_inner<W: std::io::Write>(
                 if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
                     continue;
                 }
+                let child_src = entry.path();
+                if crate::codemap::is_forbidden_nested_entry(root, &child_src) {
+                    continue;
+                }
                 let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
-                total +=
-                    append_host_path_to_tar_inner(tar, &entry.path(), &child_tar, root, stack)?;
+                total += append_host_path_to_tar_inner(tar, &child_src, &child_tar, root, stack)?;
             }
             stack.pop();
             Ok(total)
@@ -258,7 +263,13 @@ fn append_host_path_to_tar_inner<W: std::io::Write>(
             append_tar_file(tar, tar_path, &data, bundled_file_mode(&meta))?;
             Ok(data.len() as u64)
         }
-        ClassifiedPath::Symlink { resolved, .. } => {
+        ClassifiedPath::Symlink {
+            link_target,
+            resolved,
+        } => {
+            if crate::codemap::is_forbidden_symlink_within(root, &link_target, &resolved) {
+                return Ok(0);
+            }
             append_host_path_to_tar_inner(tar, &resolved, tar_path, root, stack)
         }
     }
