@@ -122,6 +122,13 @@ pub fn strip_line_breaks(value: &str) -> String {
         .collect()
 }
 
+/// Returns `true` for macOS Finder `.DS_Store` or AppleDouble `._*` sidecar entries
+/// that must never be copied into bundles, tarballs, staging trees, or directory hashes.
+pub fn is_macos_metadata_junk(file_name: &std::ffi::OsStr) -> bool {
+    let bytes = file_name.as_encoded_bytes();
+    bytes == b".DS_Store" || bytes.starts_with(b"._")
+}
+
 #[derive(Debug)]
 pub enum ClassifiedPath {
     File,
@@ -318,6 +325,17 @@ mod tests {
     }
 
     #[test]
+    fn detects_macos_ds_store_and_apple_double_junk() {
+        use std::ffi::OsStr;
+        assert!(is_macos_metadata_junk(OsStr::new(".DS_Store")));
+        assert!(is_macos_metadata_junk(OsStr::new("._Info.plist")));
+        assert!(is_macos_metadata_junk(OsStr::new("._")));
+        assert!(!is_macos_metadata_junk(OsStr::new(".VolumeIcon.icns")));
+        assert!(!is_macos_metadata_junk(OsStr::new(".DirIcon")));
+        assert!(!is_macos_metadata_junk(OsStr::new("AppIcon.icns")));
+    }
+
+    #[test]
     fn rejects_identity_and_scheme_injection() {
         assert!(validate_bundle_component("productName", "My App").is_ok());
         assert!(validate_bundle_component("version", "1.2.3-beta.1").is_ok());
@@ -371,17 +389,29 @@ mod tests {
         let root = tmp.path().join("resources");
         fs::create_dir_all(root.join("nested")).unwrap();
         fs::write(root.join("nested/file.txt"), b"ok").unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", root.join("abs")).unwrap();
-        std::os::unix::fs::symlink("../outside", root.join("nested/escape")).unwrap();
-        std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
         fs::create_dir_all(tmp.path().join("outside")).unwrap();
+        fs::write(tmp.path().join("outside/secret.txt"), b"nope").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", root.join("abs")).unwrap();
+        std::os::unix::fs::symlink("../../outside/secret.txt", root.join("nested/escape")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
 
         let mut stack = Vec::new();
-        assert!(classify_within(&root, &root.join("abs"), &mut stack).is_err());
+        assert!(matches!(
+            classify_within(&root, &root.join("abs"), &mut stack),
+            Err(BundlerError::InvalidConfig { ref message })
+                if message.contains("refusing absolute symlink")
+        ));
         stack.clear();
-        assert!(classify_within(&root, &root.join("nested/escape"), &mut stack).is_err());
+        assert!(matches!(
+            classify_within(&root, &root.join("nested/escape"), &mut stack),
+            Err(BundlerError::InvalidConfig { ref message }) if message.contains("escapes")
+        ));
         stack.clear();
-        assert!(classify_within(&root, &root.join("loop"), &mut stack).is_err());
+        assert!(matches!(
+            classify_within(&root, &root.join("loop"), &mut stack),
+            Err(BundlerError::InvalidConfig { ref message })
+                if message.contains("cyclic symlink")
+        ));
         stack.clear();
         std::os::unix::fs::symlink("file.txt", root.join("nested/ok")).unwrap();
         let classified = classify_within(&root, &root.join("nested/ok"), &mut stack).unwrap();

@@ -141,6 +141,9 @@ fn add_path_to_zip_inner(
                     .then_with(|| a.file_name().cmp(&b.file_name()))
             });
             for entry in entries {
+                if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+                    continue;
+                }
                 let child = format!("{entry_name}/{}", entry.file_name().to_string_lossy());
                 add_path_to_zip_inner(
                     zip,

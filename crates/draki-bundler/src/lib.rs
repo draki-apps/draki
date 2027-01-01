@@ -1,7 +1,9 @@
 //! Cross-platform native and WebAssembly application bundler for Draki.
 //!
-//! Supports pure-Rust packaging across host operating systems:
-//! - macOS: `.app` bundles + compressed UDIF `.dmg` images (HFS+ via `fstool` + `.DS_Store` + `udif`)
+//! Supports packaging across host operating systems:
+//! - macOS: `.app` bundles (with inside-out Mach-O `codesign` on macOS hosts), clean `.app.tar.gz`
+//!   updater archives, and compressed UDIF `.dmg` images (native `hdiutil create -format UDZO` on
+//!   macOS hosts with a pure-Rust `fstool` + `udif` `kUDIFPartitionImageType` cross-compile fallback)
 //! - Linux: `.deb`, `.rpm`, and `.AppImage` / `.AppDir`
 //! - Windows: portable `.zip`, NSIS `.nsi` (`makensis`), and WiX v4 `.wxs` (`wix`)
 //! - WebAssembly: static web distribution (`bundle/wasm/`)
@@ -27,6 +29,7 @@ pub use config::{
     UpdaterBundleConfig, UpdaterSigningConfig, WasmBundleConfig, WindowsBundleConfig,
 };
 pub use error::{BundlerError, Result};
+pub use macos::pack_app_tarball;
 pub use rsyncable::{RsyncableDeflateWriter, RsyncableGzipWriter};
 pub use runner::{
     BuildCommandSpec, BuildPlanInput, arch_from_triple, execute_build_step,

@@ -179,9 +179,7 @@ pub fn write_update_manifest(
 }
 
 fn format_manifest_rel_path(path: &Path, out_dir: &Path, flat_urls: bool) -> String {
-    if flat_urls
-        && let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned())
-    {
+    if flat_urls && let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) {
         return name;
     }
     path.strip_prefix(out_dir)
@@ -447,6 +445,9 @@ fn collect_hash_entries(root: &Path, current: &Path, out: &mut Vec<HashEntry>) -
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
+        if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+            continue;
+        }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|err| BundlerError::io(&path, err))?;
         let rel = path
@@ -1148,7 +1149,8 @@ mod tests {
                 flat_asset_urls: Some(true),
                 pub_date: Some("2026-12-31T00:00:00Z".to_string()),
                 endpoints: vec![
-                    "https://github.com/acme/demo/releases/download/v{{version}}/update.json".into(),
+                    "https://github.com/acme/demo/releases/download/v{{version}}/update.json"
+                        .into(),
                 ],
                 signing: UpdaterSigningConfig {
                     private_key: Some(encode_base64(&seed)),

@@ -227,6 +227,9 @@ fn append_appdir_path_sorted<W: std::io::Write>(
                 .then_with(|| a.file_name().cmp(&b.file_name()))
         });
         for entry in entries {
+            if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+                continue;
+            }
             let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
             append_appdir_path_sorted(tar, &entry.path(), &child_tar, tarball_path, root, stack)?;
         }

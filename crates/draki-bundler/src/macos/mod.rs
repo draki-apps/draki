@@ -6,6 +6,9 @@ pub mod ds_store;
 pub mod hfs;
 pub mod icon;
 
+pub use app::pack_app_tarball;
+pub use dmg::build_dmg_pure_rust;
+
 use std::fs;
 
 use draki_runtime::BundleFormat;

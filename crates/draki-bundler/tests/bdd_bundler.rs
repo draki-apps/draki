@@ -650,6 +650,10 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 &dmg_bytes[dmg_bytes.len() - 512..dmg_bytes.len() - 508],
                 b"koly"
             );
+            assert_eq!(
+                &dmg_bytes[dmg_bytes.len() - 512 + 488..dmg_bytes.len() - 512 + 492],
+                &2u32.to_be_bytes()
+            );
 
             let mut archive = udif::DmgArchive::open(dmg_path).expect("open dmg");
             let hfs_bytes = archive.extract_main_partition().expect("extract HFS+");

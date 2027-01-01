@@ -48,17 +48,19 @@ pub fn build_hfs_image(req: &HfsImageRequest<'_>, output_path: &Path) -> Result<
     plan.apply_to(&mut opts);
 
     let planned = plan.total_size().saturating_add(VOLUME_HEADROOM_BYTES);
-    let volume_bytes = planned
-        .max(MIN_VOLUME_BYTES)
-        .div_ceil(BLOCK_SIZE)
-        * BLOCK_SIZE;
+    let volume_bytes = planned.max(MIN_VOLUME_BYTES).div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
 
     let mut dev = FileBackend::create(output_path, volume_bytes)
         .map_err(|err| BundlerError::Hfs(err.to_string()))?;
-    let mut hfs = HfsPlus::format(&mut dev, &opts)
-        .map_err(|err| BundlerError::Hfs(err.to_string()))?;
+    let mut hfs =
+        HfsPlus::format(&mut dev, &opts).map_err(|err| BundlerError::Hfs(err.to_string()))?;
 
-    copy_dir_into_hfs(&mut hfs, &mut dev, req.app_dir, &format!("/{}", req.app_entry_name))?;
+    copy_dir_into_hfs(
+        &mut hfs,
+        &mut dev,
+        req.app_dir,
+        &format!("/{}", req.app_entry_name),
+    )?;
 
     hfs.create_symlink(&mut dev, "/Applications", "/Applications", 0o777, 0, 0, 0)
         .map_err(|err| BundlerError::Hfs(err.to_string()))?;
@@ -140,6 +142,9 @@ fn plan_tree(plan: &mut HfsPlusSizePlan, host_path: &Path, hfs_path: &str) -> Re
             .map_err(|err| BundlerError::io(host_path, err))?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
+            if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             let child_hfs = format!("{hfs_path}/{name}");
             plan_tree(plan, &entry.path(), &child_hfs)?;
@@ -172,6 +177,9 @@ fn copy_dir_into_hfs<D: BlockDevice>(
             .map_err(|err| BundlerError::io(host_path, err))?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
+            if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             let child_hfs = format!("{hfs_path}/{name}");
             copy_dir_into_hfs(hfs, dev, &entry.path(), &child_hfs)?;

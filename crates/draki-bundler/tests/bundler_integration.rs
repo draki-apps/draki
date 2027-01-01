@@ -446,6 +446,11 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
         b"koly",
         "UDIF trailer must start with `koly` magic"
     );
+    assert_eq!(
+        &dmg_bytes[dmg_bytes.len() - 512 + 488..dmg_bytes.len() - 512 + 492],
+        &2u32.to_be_bytes(),
+        "pure-Rust UDIF trailer image_variant must be kUDIFPartitionImageType (2) to avoid macOS Error -192"
+    );
 
     let mut archive = udif::DmgArchive::open(dmg_path).expect("udif opens generated DMG");
     let partitions = archive.partitions();
@@ -1895,8 +1900,6 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         }
     ));
 
-
-
     // 2c. Positive plan_bundle controls: GPUI succeeds for desktop and WASM, Iced succeeds for WASM.
     let gpui_desktop_plan = plan_bundle(&BundlePlanRequest {
         engine: EngineKind::Gpui,
@@ -2438,4 +2441,870 @@ fn deb_and_zip_single_resource_change_preserves_high_blockmap_download_plan_reus
         zip_plan.reused_bytes,
         zip_plan.total_size,
     );
+}
+
+#[cfg(target_os = "macos")]
+mod macos_native_verification {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    /// RAII mount guard ensuring `hdiutil detach` always runs even if an assertion panics.
+    struct MountedDmg {
+        mount_point: PathBuf,
+        detached: bool,
+    }
+
+    impl MountedDmg {
+        fn attach(dmg_path: &Path, mount_point: PathBuf) -> Self {
+            fs::create_dir_all(&mount_point).expect("create mount point");
+            let out = Command::new("hdiutil")
+                .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+                .arg(&mount_point)
+                .arg(dmg_path)
+                .output()
+                .expect("invoke hdiutil attach");
+            assert!(
+                out.status.success(),
+                "hdiutil attach failed for {}: stdout={} stderr={}",
+                dmg_path.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Self {
+                mount_point,
+                detached: false,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.mount_point
+        }
+
+        fn detach(mut self) {
+            self.detach_now();
+        }
+
+        fn detach_now(&mut self) {
+            if self.detached {
+                return;
+            }
+            let normal = Command::new("hdiutil")
+                .arg("detach")
+                .arg(&self.mount_point)
+                .output();
+            if normal.as_ref().is_ok_and(|o| o.status.success()) {
+                self.detached = true;
+                return;
+            }
+            let forced = Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&self.mount_point)
+                .output()
+                .expect("invoke hdiutil detach -force");
+            assert!(
+                forced.status.success(),
+                "hdiutil detach -force failed for {}: {}",
+                self.mount_point.display(),
+                String::from_utf8_lossy(&forced.stderr)
+            );
+            self.detached = true;
+        }
+    }
+
+    impl Drop for MountedDmg {
+        fn drop(&mut self) {
+            if self.detached {
+                return;
+            }
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&self.mount_point)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            self.detached = true;
+        }
+    }
+
+    fn compile_c_macho(out_path: &Path, extra_args: &[&str], c_source: &[u8]) {
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).expect("create Mach-O parent dir");
+        }
+        let mut child = Command::new("clang")
+            .args(extra_args)
+            .args(["-x", "c", "-", "-o"])
+            .arg(out_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn clang");
+        child
+            .stdin
+            .as_mut()
+            .expect("clang stdin")
+            .write_all(c_source)
+            .expect("write C source");
+        let output = child.wait_with_output().expect("wait clang");
+        assert!(
+            output.status.success(),
+            "clang failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn assert_codesign_verify_strict(target: &Path) {
+        let out = Command::new("codesign")
+            .args(["--verify", "--deep", "--strict", "--verbose=4"])
+            .arg(target)
+            .output()
+            .expect("invoke codesign --verify");
+        assert!(
+            out.status.success(),
+            "codesign --verify --deep --strict failed on {}: {}",
+            target.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn codesign_display_stderr(target: &Path, extra_args: &[&str]) -> String {
+        let out = Command::new("codesign")
+            .arg("-dvvv")
+            .args(extra_args)
+            .arg(target)
+            .output()
+            .expect("invoke codesign -dvvv");
+        assert!(
+            out.status.success(),
+            "codesign -dvvv failed on {}: {}",
+            target.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn collect_junk_files(root: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if draki_bundler::paths::is_macos_metadata_junk(&name) {
+                found.push(entry.path());
+            }
+            if entry
+                .file_type()
+                .map(|ft| ft.is_dir() && !ft.is_symlink())
+                .unwrap_or(false)
+            {
+                collect_junk_files(&entry.path(), found);
+            }
+        }
+    }
+
+    struct SparkFixture {
+        project_dir: PathBuf,
+        main_bin: PathBuf,
+        config: BundleConfig,
+        plugin_metadata: PluginBundleMetadata,
+    }
+
+    fn setup_real_macho_spark_project(tmp: &Path) -> SparkFixture {
+        let project_dir = tmp.join("spark-project");
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let main_bin = project_dir.join("draki-spark");
+        compile_c_macho(
+            &main_bin,
+            &["-Wl,-adhoc_codesign"],
+            b"int main(void) { return 0; }\n",
+        );
+
+        // Nested helper Mach-O binary (`resources/bin/rg`) deliberately stripped of `+x` (0o644)
+        // and surrounded by `.DS_Store` / AppleDouble `._*` junk + Finder detritus xattr.
+        let res_bin_dir = project_dir.join("resources/bin");
+        let rg_src = res_bin_dir.join("rg");
+        compile_c_macho(
+            &rg_src,
+            &["-Wl,-adhoc_codesign"],
+            b"int main(void) { return 42; }\n",
+        );
+        let initial_rg_sig = codesign_display_stderr(&rg_src, &[]);
+        assert!(
+            initial_rg_sig.contains("linker-signed"),
+            "clang -Wl,-adhoc_codesign Mach-O must start linker-signed: {initial_rg_sig}"
+        );
+        fs::set_permissions(&rg_src, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let xattr_set = Command::new("xattr")
+            .args([
+                "-wx",
+                "com.apple.FinderInfo",
+                "5445585454545854000000000000000000000000000000000000000000000000",
+            ])
+            .arg(&rg_src)
+            .output()
+            .expect("invoke xattr -wx");
+        assert!(
+            xattr_set.status.success(),
+            "failed to attach com.apple.FinderInfo to fixture: {}",
+            String::from_utf8_lossy(&xattr_set.stderr)
+        );
+
+        let helper_script = res_bin_dir.join("env.sh");
+        fs::write(&helper_script, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&helper_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(res_bin_dir.join(".DS_Store"), b"finder-junk").unwrap();
+        fs::write(res_bin_dir.join("._rg"), b"apple-double-junk").unwrap();
+
+        // Nested code bundle (`resources/plugins/Preview.bundle`) with its own Mach-O MH_BUNDLE.
+        let plugin_bundle = project_dir.join("resources/plugins/Preview.bundle");
+        let plugin_macho = plugin_bundle.join("Contents/MacOS/Preview");
+        compile_c_macho(
+            &plugin_macho,
+            &["-bundle"],
+            b"int draki_preview_entry(void) { return 7; }\n",
+        );
+        fs::write(
+            plugin_bundle.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>Preview</string>
+  <key>CFBundleIdentifier</key><string>dev.draki.spark.preview</string>
+  <key>CFBundleName</key><string>Preview</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleShortVersionString</key><string>0.3.0</string>
+  <key>CFBundleVersion</key><string>0.3.0</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        // Nested framework (`Demo.framework`) with standard Versions/Current symlink topology.
+        let fw_dir = project_dir.join("Demo.framework");
+        let fw_ver_a = fw_dir.join("Versions/A");
+        fs::create_dir_all(fw_ver_a.join("Resources")).unwrap();
+        compile_c_macho(
+            &fw_ver_a.join("Demo"),
+            &["-dynamiclib"],
+            b"int draki_demo_fw(void) { return 9; }\n",
+        );
+        fs::set_permissions(fw_ver_a.join("Demo"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(fw_ver_a.join(".DS_Store"), b"fw-ds-store").unwrap();
+        fs::write(
+            fw_ver_a.join("Resources/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>Demo</string>
+  <key>CFBundleIdentifier</key><string>dev.draki.spark.demo</string>
+  <key>CFBundleName</key><string>Demo</string>
+  <key>CFBundlePackageType</key><string>FMWK</string>
+  <key>CFBundleShortVersionString</key><string>0.3.0</string>
+  <key>CFBundleVersion</key><string>0.3.0</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("A", fw_dir.join("Versions/Current")).unwrap();
+        std::os::unix::fs::symlink("Versions/Current/Demo", fw_dir.join("Demo")).unwrap();
+        std::os::unix::fs::symlink("Versions/Current/Resources", fw_dir.join("Resources")).unwrap();
+
+        let mut config = sample_bundle_config();
+        config.product_name = Some("Draki Spark".to_string());
+        config.identifier = Some("dev.draki.spark".to_string());
+        config.version = Some("0.3.0".to_string());
+        config.resources = vec![
+            PathBuf::from("resources/bin"),
+            PathBuf::from("resources/plugins"),
+        ];
+        config.macos.frameworks = vec![PathBuf::from("Demo.framework")];
+        config.macos.signing_identity = Some("   ".to_string()); // blank must normalize to ad-hoc "-"
+        config.updater.pub_date = Some("2026-12-31T00:00:00Z".to_string());
+
+        let mut plugin_metadata = sample_plugin_metadata();
+        plugin_metadata.entitlements = vec!["com.apple.security.network.client".to_string()];
+
+        SparkFixture {
+            project_dir,
+            main_bin,
+            config,
+            plugin_metadata,
+        }
+    }
+
+    #[test]
+    fn macos_native_bundle_signs_nested_macho_inside_out_mounts_dmg_and_hashes_post_sign() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fixture = setup_real_macho_spark_project(tmp.path());
+
+        let signed_out = tmp.path().join("out-signed");
+        let signed_options = BundleOptions {
+            project_dir: fixture.project_dir.clone(),
+            binary_path: fixture.main_bin.clone(),
+            binary_name: "draki-spark".to_string(),
+            out_dir: signed_out.clone(),
+            target_triple: draki_bundler::host_target_triple().to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::App, BundleFormat::Dmg],
+            config: fixture.config.clone(),
+            plugin_metadata: fixture.plugin_metadata.clone(),
+            no_sign: false,
+            emit_updater_manifest: true,
+            tool_search_paths: None,
+        };
+
+        let output = bundle_project(&signed_options).expect("signed macOS app + dmg bundle");
+        assert_eq!(output.artifacts.len(), 2);
+        let app_artifact = &output.artifacts[0];
+        let dmg_artifact = &output.artifacts[1];
+        assert_eq!(app_artifact.format, BundleFormat::App);
+        assert!(
+            app_artifact.notes.is_empty(),
+            "signed macOS .app must not emit unsigned note: {:?}",
+            app_artifact.notes
+        );
+
+        let app_path = &app_artifact.path;
+        assert!(
+            app_path
+                .join("Contents/_CodeSignature/CodeResources")
+                .is_file(),
+            "ad-hoc bundle seal must create Contents/_CodeSignature/CodeResources"
+        );
+
+        let mut junk = Vec::new();
+        collect_junk_files(app_path, &mut junk);
+        assert!(
+            junk.is_empty(),
+            ".DS_Store and AppleDouble ._* files must never enter .app: {junk:?}"
+        );
+
+        // Nested 0o644 Mach-O `rg` must be promoted to 0o755, stripped of FinderInfo detritus xattr,
+        // executable, and properly signed (not linker-signed).
+        let bundled_rg = app_path.join("Contents/Resources/bin/rg");
+        assert!(
+            !Command::new("xattr")
+                .args(["-p", "com.apple.FinderInfo"])
+                .arg(&bundled_rg)
+                .output()
+                .expect("check bundled rg FinderInfo xattr")
+                .status
+                .success(),
+            "copy_file_clean must strip com.apple.FinderInfo detritus xattr from bundled files"
+        );
+        assert_eq!(
+            fs::metadata(&bundled_rg).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "nested MH_EXECUTE Mach-O must receive 0o755 permissions"
+        );
+        assert_eq!(
+            Command::new(&bundled_rg)
+                .status()
+                .expect("run bundled rg")
+                .code(),
+            Some(42)
+        );
+        let rg_sig = codesign_display_stderr(&bundled_rg, &[]);
+        assert!(
+            !rg_sig.contains("linker-signed"),
+            "nested Resources/bin/rg must be re-signed inside-out (not left linker-signed): {rg_sig}"
+        );
+        let main_sig = codesign_display_stderr(&app_path.join("Contents/MacOS/draki-spark"), &[]);
+        assert!(
+            !main_sig.contains("linker-signed"),
+            "main executable must carry bundle seal instead of ld64 linker-signed stub: {main_sig}"
+        );
+
+        // Outer .app carries entitlements, while nested helper Mach-O does not inherit leaked outer entitlements.
+        let app_ents = codesign_display_stderr(app_path, &["--entitlements", ":-"]);
+        assert!(
+            app_ents.contains("com.apple.security.network.client"),
+            "outer .app must embed merged entitlements: {app_ents}"
+        );
+        let rg_ents = codesign_display_stderr(&bundled_rg, &["--entitlements", ":-"]);
+        assert!(
+            !rg_ents.contains("com.apple.security.network.client"),
+            "nested helper binary must not receive outer app entitlements: {rg_ents}"
+        );
+
+        assert_codesign_verify_strict(app_path);
+
+        // Verify signed `.dmg` via `codesign --verify`, `hdiutil verify`, `hdiutil imageinfo`, and real mount!
+        let dmg_path = &dmg_artifact.path;
+        assert_codesign_verify_strict(dmg_path);
+
+        let verify_out = Command::new("hdiutil")
+            .arg("verify")
+            .arg(dmg_path)
+            .output()
+            .expect("hdiutil verify");
+        assert!(
+            verify_out.status.success(),
+            "hdiutil verify failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&verify_out.stdout),
+            String::from_utf8_lossy(&verify_out.stderr)
+        );
+
+        let info_out = Command::new("hdiutil")
+            .args(["imageinfo", "-plist"])
+            .arg(dmg_path)
+            .output()
+            .expect("hdiutil imageinfo");
+        assert!(
+            info_out.status.success(),
+            "hdiutil imageinfo failed: {}",
+            String::from_utf8_lossy(&info_out.stderr)
+        );
+        let info_plist = plist::Value::from_reader(std::io::Cursor::new(&info_out.stdout))
+            .expect("parse imageinfo plist");
+        assert_eq!(
+            info_plist
+                .as_dictionary()
+                .and_then(|d| d.get("Format"))
+                .and_then(plist::Value::as_string),
+            Some("UDZO")
+        );
+
+        let mount_point = tmp.path().join("mnt-native");
+        let mounted = MountedDmg::attach(dmg_path, mount_point.clone());
+        assert_eq!(
+            fs::read_link(mounted.path().join("Applications")).expect("Applications symlink"),
+            Path::new("/Applications")
+        );
+        let mounted_app = mounted.path().join("Draki Spark.app");
+        assert!(mounted_app.is_dir());
+        let mut mounted_junk = Vec::new();
+        collect_junk_files(mounted.path(), &mut mounted_junk);
+        assert!(
+            mounted_junk.is_empty(),
+            "mounted native DMG must contain zero .DS_Store / ._* junk: {mounted_junk:?}"
+        );
+        assert_codesign_verify_strict(&mounted_app);
+        let mounted_rg = mounted_app.join("Contents/Resources/bin/rg");
+        assert_eq!(
+            Command::new(&mounted_rg)
+                .status()
+                .expect("execute mounted rg")
+                .code(),
+            Some(42)
+        );
+        mounted.detach();
+        assert!(
+            !mount_point.join("Draki Spark.app").exists(),
+            "DMG volume must be cleanly detached"
+        );
+
+        // Verify update-manifest.json and .blockmap reflect POST-SIGNING .dmg and .app bytes.
+        let unsigned_out = tmp.path().join("out-unsigned");
+        let unsigned_output = bundle_project(&BundleOptions {
+            out_dir: unsigned_out,
+            no_sign: true,
+            ..signed_options.clone()
+        })
+        .expect("unsigned comparison bundle");
+        let unsigned_dmg_bytes = fs::read(&unsigned_output.artifacts[1].path).unwrap();
+        let signed_dmg_bytes = fs::read(dmg_path).unwrap();
+        assert_ne!(
+            signed_dmg_bytes, unsigned_dmg_bytes,
+            "codesigning .dmg must alter the final .dmg bytes"
+        );
+
+        let manifest_path = output.updater_manifest.expect("update-manifest.json");
+        let manifest: UpdateManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let dmg_entry = manifest
+            .artifacts
+            .iter()
+            .find(|a| a.format == BundleFormat::Dmg)
+            .expect("dmg entry");
+        let expected_signed_sha = sha256_bytes(&signed_dmg_bytes);
+        assert_eq!(dmg_entry.sha256, expected_signed_sha);
+        assert_eq!(dmg_entry.size, signed_dmg_bytes.len() as u64);
+        assert_ne!(dmg_entry.sha256, sha256_bytes(&unsigned_dmg_bytes));
+
+        let platform_entry = manifest
+            .platforms
+            .get(draki_bundler::host_target_triple())
+            .expect("host platform release entry");
+        assert_eq!(platform_entry.sha256, expected_signed_sha);
+        assert_eq!(platform_entry.size, signed_dmg_bytes.len() as u64);
+
+        let bm_path = signed_out.join(dmg_entry.blockmap_file.as_deref().unwrap());
+        let bm = BlockMap::from_bytes(&fs::read(&bm_path).unwrap()).expect("decode blockmap");
+        assert_eq!(bm.total_size(), signed_dmg_bytes.len() as u64);
+
+        let app_entry = manifest
+            .artifacts
+            .iter()
+            .find(|a| a.format == BundleFormat::App)
+            .expect("app entry");
+        let (post_sign_app_sha, post_sign_app_size) =
+            draki_bundler::updater::sha256_directory(app_path).unwrap();
+        assert_eq!(app_entry.sha256, post_sign_app_sha);
+        assert_eq!(app_entry.size, post_sign_app_size);
+    }
+
+    #[test]
+    fn macos_pure_rust_fallback_dmg_passes_hdiutil_verify_and_attach_without_error_192() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fixture = setup_real_macho_spark_project(tmp.path());
+
+        // 1. Build a signed `.app` bundle natively first.
+        let app_out = tmp.path().join("out-app");
+        let base_options = BundleOptions {
+            project_dir: fixture.project_dir,
+            binary_path: fixture.main_bin,
+            binary_name: "draki-spark".to_string(),
+            out_dir: app_out,
+            target_triple: draki_bundler::host_target_triple().to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::App],
+            config: fixture.config,
+            plugin_metadata: fixture.plugin_metadata,
+            no_sign: false,
+            emit_updater_manifest: false,
+            tool_search_paths: None,
+        };
+        let app_res = bundle_project(&base_options).expect("build signed .app");
+        let signed_app = &app_res.artifacts[0].path;
+
+        // 2. Package the signed `.app` through `dmg::build_dmg_bundle` with `tool_search_paths: Some(vec![])`
+        //    (exercising automatic pure-Rust fallback dispatch + custom volume icon HFS+ catalog flags)
+        //    and verify macOS `hdiutil verify` + `hdiutil attach` succeed without `Error -192`.
+        let icns_bytes = fs::read(signed_app.join("Contents/Resources/AppIcon.icns"))
+            .expect("read generated AppIcon.icns");
+        let fallback_options = BundleOptions {
+            out_dir: tmp.path().join("out-pure-rust-dmg"),
+            tool_search_paths: Some(Vec::new()),
+            ..base_options
+        };
+        let pure_dmg = draki_bundler::macos::dmg::build_dmg_bundle(
+            &fallback_options,
+            signed_app,
+            Some(&icns_bytes),
+        )
+        .expect("build_dmg_bundle must fall back to pure-Rust DMG when hdiutil is absent");
+
+        let verify_out = Command::new("hdiutil")
+            .arg("verify")
+            .arg(&pure_dmg)
+            .output()
+            .expect("hdiutil verify pure-Rust DMG");
+        assert!(
+            verify_out.status.success(),
+            "pure-Rust fallback DMG must pass hdiutil verify without Error -192: stdout={} stderr={}",
+            String::from_utf8_lossy(&verify_out.stdout),
+            String::from_utf8_lossy(&verify_out.stderr)
+        );
+
+        let mount_point = tmp.path().join("mnt-pure-rust");
+        let mounted = MountedDmg::attach(&pure_dmg, mount_point.clone());
+        assert_eq!(
+            fs::read_link(mounted.path().join("Applications")).expect("Applications symlink"),
+            Path::new("/Applications")
+        );
+        assert!(mounted.path().join(".DS_Store").is_file());
+        assert!(mounted.path().join(".VolumeIcon.icns").is_file());
+        let mounted_app = mounted.path().join("Draki Spark.app");
+        assert_codesign_verify_strict(&mounted_app);
+        mounted.detach();
+    }
+
+    #[test]
+    fn macos_pack_app_tarball_excludes_apple_double_and_preserves_valid_codesign_seal() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fixture = setup_real_macho_spark_project(tmp.path());
+
+        let out_dir = tmp.path().join("out");
+        let output = bundle_project(&BundleOptions {
+            project_dir: fixture.project_dir,
+            binary_path: fixture.main_bin,
+            binary_name: "draki-spark".to_string(),
+            out_dir: out_dir.clone(),
+            target_triple: draki_bundler::host_target_triple().to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::App],
+            config: fixture.config,
+            plugin_metadata: fixture.plugin_metadata,
+            no_sign: false,
+            emit_updater_manifest: false,
+            tool_search_paths: None,
+        })
+        .expect("bundle signed .app");
+        let app_dir = &output.artifacts[0].path;
+        let (clean_sha, clean_size) = draki_bundler::updater::sha256_directory(app_dir).unwrap();
+
+        // Simulate Finder / AppleDouble pollution dropped into the .app directory after signing.
+        fs::write(app_dir.join(".DS_Store"), b"post-sign-ds-store").unwrap();
+        fs::write(
+            app_dir.join("Contents/._Info.plist"),
+            b"post-sign-apple-double",
+        )
+        .unwrap();
+
+        // sha256_directory must also ignore .DS_Store / ._* junk deterministically.
+        assert_eq!(
+            draki_bundler::updater::sha256_directory(app_dir).unwrap(),
+            (clean_sha, clean_size)
+        );
+
+        let tar_a = tmp.path().join("DrakiSpark-a.app.tar.gz");
+        let tar_b = tmp.path().join("DrakiSpark-b.app.tar.gz");
+        draki_bundler::pack_app_tarball(app_dir, &tar_a).expect("pack_app_tarball a");
+        draki_bundler::pack_app_tarball(app_dir, &tar_b).expect("pack_app_tarball b");
+
+        let bytes_a = fs::read(&tar_a).unwrap();
+        let bytes_b = fs::read(&tar_b).unwrap();
+        assert_eq!(bytes_a, bytes_b, ".app.tar.gz must be deterministic");
+        assert_eq!(&bytes_a[4..8], &[0, 0, 0, 0], "gzip MTIME must be 0");
+
+        let mut saw_fw_symlink = false;
+        let mut archive = tar::Archive::new(GzDecoder::new(std::io::Cursor::new(&bytes_a)));
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().replace('\\', "/");
+            let file_name = Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            assert_ne!(file_name, ".DS_Store", "tarball leaked .DS_Store: {path}");
+            assert!(
+                !file_name.starts_with("._"),
+                "tarball leaked AppleDouble sidecar: {path}"
+            );
+            if path.ends_with("Contents/Frameworks/Demo.framework/Versions/Current") {
+                assert_eq!(entry.header().entry_type(), tar::EntryType::Symlink);
+                saw_fw_symlink = true;
+            }
+        }
+        assert!(
+            saw_fw_symlink,
+            "framework Versions/Current symlink must be preserved as a symlink entry"
+        );
+
+        // Extract with system `/usr/bin/tar` and prove the extracted `.app` still passes strict codesign!
+        let extract_dir = tmp.path().join("extracted");
+        fs::create_dir_all(&extract_dir).unwrap();
+        let untar = Command::new("tar")
+            .arg("-xzf")
+            .arg(&tar_a)
+            .arg("-C")
+            .arg(&extract_dir)
+            .output()
+            .expect("extract .app.tar.gz");
+        assert!(untar.status.success());
+        assert_codesign_verify_strict(&extract_dir.join("Draki Spark.app"));
+    }
+
+    #[test]
+    fn macos_developer_id_signing_passes_hardened_runtime_timestamp_and_retries_busy_hdiutil() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fixture = setup_real_macho_spark_project(tmp.path());
+        let mock_tools = tmp.path().join("mock-tools");
+        fs::create_dir_all(&mock_tools).unwrap();
+
+        let codesign_log = tmp.path().join("codesign.log");
+        let hdiutil_attempts = tmp.path().join("hdiutil.attempts");
+
+        let mock_codesign = mock_tools.join("codesign");
+        fs::write(
+            &mock_codesign,
+            format!(
+                "#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\nprintf '\\n' >> '{}'\nexit 0\n",
+                codesign_log.display(),
+                codesign_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_codesign, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Mock hdiutil fails attempt 1 with transient "Resource busy", then validates staged
+        // `-srcfolder` contents (exercising the non-`ditto` fallback) and succeeds on attempt 2.
+        let mock_hdiutil = mock_tools.join("hdiutil");
+        fs::write(
+            &mock_hdiutil,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 count_file='{}'\n\
+                 n=0\n\
+                 if [ -f \"$count_file\" ]; then n=$(cat \"$count_file\"); fi\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > \"$count_file\"\n\
+                 if [ \"$n\" -eq 1 ]; then\n\
+                   echo 'hdiutil: create failed - Resource busy' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 srcfolder=''\n\
+                 last=''\n\
+                 while [ \"$#\" -gt 0 ]; do\n\
+                   if [ \"$1\" = '-srcfolder' ]; then\n\
+                     srcfolder=\"$2\"\n\
+                     shift 2\n\
+                   else\n\
+                     last=\"$1\"\n\
+                     shift\n\
+                   fi\n\
+                 done\n\
+                 [ -f \"$srcfolder/Draki Spark.app/Contents/MacOS/draki-spark\" ]\n\
+                 [ -L \"$srcfolder/Applications\" ]\n\
+                 [ \"$(readlink \"$srcfolder/Applications\")\" = '/Applications' ]\n\
+                 [ -z \"$(find \"$srcfolder\" \\( -name '.DS_Store' -o -name '._*' \\) -print -quit)\" ]\n\
+                 printf 'UDZO-MOCK-DMG' > \"$last\"\n\
+                 exit 0\n",
+                hdiutil_attempts.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_hdiutil, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut dev_cfg = fixture.config.clone();
+        dev_cfg.macos.signing_identity =
+            Some("Developer ID Application: Example Labs (TEAM999)".to_string());
+
+        let out_dir = tmp.path().join("out-dev-id");
+        let output = bundle_project(&BundleOptions {
+            project_dir: fixture.project_dir.clone(),
+            binary_path: fixture.main_bin.clone(),
+            binary_name: "draki-spark".to_string(),
+            out_dir: out_dir.clone(),
+            target_triple: draki_bundler::host_target_triple().to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::App, BundleFormat::Dmg],
+            config: dev_cfg.clone(),
+            plugin_metadata: fixture.plugin_metadata.clone(),
+            no_sign: false,
+            emit_updater_manifest: false,
+            tool_search_paths: Some(vec![mock_tools.clone()]),
+        })
+        .expect("Developer ID mock signing + hdiutil retry must succeed");
+        assert_eq!(output.artifacts.len(), 2);
+        assert_eq!(
+            fs::read_to_string(&hdiutil_attempts).unwrap(),
+            "2",
+            "hdiutil must retry transient Resource busy and succeed on attempt 2"
+        );
+
+        let calls: Vec<Vec<String>> = fs::read_to_string(&codesign_log)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                line.trim_end_matches('|')
+                    .split('|')
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            calls.len(),
+            7,
+            "expected 5 nested items + outer .app + .dmg: {calls:?}"
+        );
+
+        let find_call = |suffix: &str| -> usize {
+            calls
+                .iter()
+                .position(|args| args.last().is_some_and(|t| t.ends_with(suffix)))
+                .unwrap_or_else(|| panic!("missing codesign call ending with {suffix}: {calls:?}"))
+        };
+        assert!(
+            !calls.iter().any(|args| args
+                .last()
+                .is_some_and(|t| t.ends_with("Contents/MacOS/draki-spark"))),
+            "main executable must be signed once via outer .app, not in nested pre-pass: {calls:?}"
+        );
+        assert!(
+            find_call("Demo.framework/Versions/A/Demo")
+                < find_call("Contents/Frameworks/Demo.framework")
+        );
+        assert!(find_call("Preview.bundle/Contents/MacOS/Preview") < find_call("Preview.bundle"));
+        assert!(find_call("Contents/Resources/bin/rg") < find_call("Draki Spark.app"));
+        assert!(find_call("Contents/Frameworks/Demo.framework") < find_call("Draki Spark.app"));
+        assert!(find_call("Preview.bundle") < find_call("Draki Spark.app"));
+
+        for args in &calls[..calls.len() - 1] {
+            assert_eq!(
+                &args[..6],
+                &[
+                    "--force",
+                    "--sign",
+                    "Developer ID Application: Example Labs (TEAM999)",
+                    "--options",
+                    "runtime",
+                    "--timestamp",
+                ],
+                "all code/bundle Developer ID calls must preserve identity arg and `--options runtime --timestamp`: {args:?}"
+            );
+        }
+        let app_call = &calls[calls.len() - 2];
+        assert!(
+            app_call.last().unwrap().ends_with("Draki Spark.app")
+                && app_call.iter().any(|a| a == "--entitlements"),
+            "outer .app must be signed after nested items with --entitlements: {app_call:?}"
+        );
+        for nested_call in &calls[..calls.len() - 2] {
+            assert!(
+                !nested_call.iter().any(|a| a == "--entitlements"),
+                "nested items must not receive outer --entitlements: {nested_call:?}"
+            );
+        }
+        let dmg_call = calls.last().unwrap();
+        assert!(
+            dmg_call.last().unwrap().ends_with(".dmg")
+                && dmg_call.iter().any(|a| a == "--timestamp")
+                && !dmg_call.iter().any(|a| a == "--options")
+                && !dmg_call.iter().any(|a| a == "runtime")
+                && !dmg_call.iter().any(|a| a == "--entitlements"),
+            "final .dmg call must sign with --timestamp and without hardened runtime or entitlements: {dmg_call:?}"
+        );
+
+        // Permanent hdiutil error must fail immediately on attempt 1 without retrying.
+        let perm_attempts = tmp.path().join("hdiutil-perm.attempts");
+        fs::write(
+            &mock_hdiutil,
+            format!(
+                "#!/bin/sh\n\
+                 count_file='{}'\n\
+                 n=0\n\
+                 if [ -f \"$count_file\" ]; then n=$(cat \"$count_file\"); fi\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > \"$count_file\"\n\
+                 echo 'hdiutil: create failed - Invalid argument' >&2\n\
+                 exit 1\n",
+                perm_attempts.display()
+            ),
+        )
+        .unwrap();
+        let err = bundle_project(&BundleOptions {
+            project_dir: fixture.project_dir,
+            binary_path: fixture.main_bin,
+            binary_name: "draki-spark".to_string(),
+            out_dir: tmp.path().join("out-perm-fail"),
+            target_triple: draki_bundler::host_target_triple().to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::Dmg],
+            config: dev_cfg,
+            plugin_metadata: fixture.plugin_metadata,
+            no_sign: false,
+            emit_updater_manifest: false,
+            tool_search_paths: Some(vec![mock_tools]),
+        })
+        .expect_err("permanent hdiutil failure must error");
+        assert!(matches!(
+            err,
+            BundlerError::CommandFailed { ref stderr, .. } if stderr.contains("Invalid argument")
+        ));
+        assert_eq!(
+            fs::read_to_string(&perm_attempts).unwrap(),
+            "1",
+            "non-transient hdiutil errors must not retry"
+        );
+    }
 }

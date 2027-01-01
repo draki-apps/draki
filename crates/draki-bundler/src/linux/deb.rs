@@ -241,6 +241,9 @@ fn append_host_path_to_tar_inner<W: std::io::Write>(
             });
             let mut total = 0u64;
             for entry in entries {
+                if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+                    continue;
+                }
                 let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
                 total +=
                     append_host_path_to_tar_inner(tar, &entry.path(), &child_tar, root, stack)?;
