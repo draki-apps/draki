@@ -71,6 +71,8 @@ export interface CollapsibleProps {
   fade?: boolean;
   /** Unmount/collapse completely after exit finishes (defaults to `closedSize === 0`). */
   unmountOnExit?: boolean;
+  /** Start settled when initially mounted open, while animating subsequent toggles (default: `true`). */
+  skipInitialEnter?: boolean;
   transition?: MotionTransition;
   children?: DrakiChild;
 }
@@ -88,6 +90,7 @@ export function Collapsible({
   slideOffset = 0,
   fade,
   unmountOnExit,
+  skipInitialEnter = true,
   transition = springs.sidebar,
   children,
 }: CollapsibleProps): RawHNode {
@@ -132,6 +135,7 @@ export function Collapsible({
     exit: closedPose,
     clip: true,
     unmountOnExit: shouldUnmount,
+    skipInitialEnter,
     transition,
     children,
   }) as RawHNode;

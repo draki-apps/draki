@@ -44,35 +44,35 @@ export function Dialog({
   ...rest
 }: DialogProps) {
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      cardClass={cn(
-        "w-full max-w-md p-6 rounded-xl bg-white border border-zinc-200 shadow-2xl dark:bg-zinc-950 dark:border-zinc-800",
-        className,
-      )}
-    >
+    <Modal open={open} onClose={onClose} cardClass="w-full max-w-md">
       <Motion
-        initial={{ y: 8, scale: 0.97, opacity: 0 }}
+        initial={{ y: 8, scale: 0.97, opacity: 0.01 }}
         animate={{ y: 0, scale: 1, opacity: 1 }}
         transition={springs.modal}
       >
-        <Column {...rest} class="w-full gap-4">
-          <Column class="w-full gap-1">
-            <Text class="text-base font-semibold text-zinc-950 dark:text-zinc-50">
-              {title}
-            </Text>
-            {description ? (
-              <Text class="text-xs text-zinc-500 dark:text-zinc-400">
-                {description}
+        <Container
+          class={cn(
+            "w-full p-6 rounded-xl bg-white border border-zinc-200 shadow-2xl dark:bg-zinc-950 dark:border-zinc-800",
+            className,
+          )}
+        >
+          <Column {...rest} class="w-full gap-4">
+            <Column class="w-full gap-1">
+              <Text class="text-base font-semibold text-zinc-950 dark:text-zinc-50">
+                {title}
               </Text>
+              {description ? (
+                <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+                  {description}
+                </Text>
+              ) : null}
+            </Column>
+            <Column class="w-full gap-3">{children}</Column>
+            {footer ? (
+              <Row class="w-full gap-2 items-center">{footer}</Row>
             ) : null}
           </Column>
-          <Column class="w-full gap-3">{children}</Column>
-          {footer ? (
-            <Row class="w-full gap-2 items-center">{footer}</Row>
-          ) : null}
-        </Column>
+        </Container>
       </Motion>
     </Modal>
   );

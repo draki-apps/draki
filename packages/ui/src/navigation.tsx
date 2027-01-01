@@ -437,7 +437,7 @@ export function SidebarSection({
   return (
     <Column class={cn("w-full px-3 py-2 gap-1", className)}>
       <Row class="w-full px-2 py-1 items-center">
-        <Text class="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+        <Text class="text-xs font-semibold text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
           {title}
         </Text>
         <Spacer />
@@ -477,7 +477,7 @@ export function SidebarItem({
   const inner = (
     <Row class="w-full gap-2 items-center">
       {icon ? icon : null}
-      <Text data-active={active} class="text-xs font-medium">
+      <Text data-active={active} class="text-xs font-medium whitespace-nowrap">
         {children}
       </Text>
       <Spacer />

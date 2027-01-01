@@ -86,6 +86,7 @@ const MOTION_ALLOWED_KEYS = new Set([
   "when",
   "clip",
   "unmountOnExit",
+  "skipInitialEnter",
   "layout",
   "layoutId",
 ]);
@@ -623,7 +624,7 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     for (const rawKey of Object.keys(rawProps)) {
       if (rawProps[rawKey] !== undefined && !MOTION_ALLOWED_KEYS.has(rawKey)) {
         throw new StaticEvalError(
-          `Unsupported prop "${rawKey}" on <Motion>. Supported props: initial, animate, exit, whileHover, whileTap, variants, transition, when, clip, unmountOnExit, layout, layoutId.`,
+          `Unsupported prop "${rawKey}" on <Motion>. Supported props: initial, animate, exit, whileHover, whileTap, variants, transition, when, clip, unmountOnExit, skipInitialEnter, layout, layoutId.`,
           { tag: "Motion", prop: rawKey },
         );
       }

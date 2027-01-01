@@ -136,6 +136,7 @@ describe("@draki/motion standalone package", () => {
       assert.equal(c0.node.props.motion.initial.opacity, 0);
       assert.equal(c0.node.props.motion.clip, true);
       assert.equal(c0.node.props.motion.unmount_on_exit, true);
+      assert.equal(c0.node.props.motion.skip_initial_enter, true);
       assert.deepEqual(c0.node.props.motion.spring, { stiffness: 360, damping: 35, mass: 1 });
 
       assert.deepEqual(c1.node.props.when, { kind: "state", path: ["open"], source: "ui" });
@@ -143,6 +144,7 @@ describe("@draki/motion standalone package", () => {
       assert.equal(c1.node.props.motion.animate.width, 224);
       assert.equal(c1.node.props.motion.clip, true);
       assert.equal(c1.node.props.motion.unmount_on_exit, undefined);
+      assert.equal(c1.node.props.motion.skip_initial_enter, true);
       assert.equal(c1.node.props.motion.initial.opacity, undefined);
       assert.deepEqual(c1.node.props.motion.spring, { stiffness: 380, damping: 36, mass: 1 });
 
@@ -151,6 +153,7 @@ describe("@draki/motion standalone package", () => {
       assert.equal(c2.node.props.motion.initial.y, -6);
       assert.equal(c2.node.props.motion.initial.opacity, undefined);
       assert.equal(c2.node.props.motion.unmount_on_exit, undefined);
+      assert.equal(c2.node.props.motion.skip_initial_enter, true);
       assert.deepEqual(c2.node.props.motion.spring, { stiffness: 440, damping: 32, mass: 1 });
     }
   });

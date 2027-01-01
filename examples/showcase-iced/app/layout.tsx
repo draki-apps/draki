@@ -68,7 +68,7 @@ export default function RootLayout({
                 <FiSidebar className="size-4 text-zinc-700 dark:text-zinc-200" />
               </Button>
               <Show when={sidebarOpen}>
-                <Text style={{ fontFamily: sans }} class="text-sm font-bold text-zinc-900 dark:text-zinc-50">
+                <Text style={{ fontFamily: sans }} class="text-sm font-bold text-zinc-900 dark:text-zinc-50 whitespace-nowrap">
                   Draki Iced
                 </Text>
               </Show>
@@ -158,7 +158,7 @@ export default function RootLayout({
             <Divider />
 
             <Show when={sidebarOpen}>
-              <Text style={{ fontFamily: mono }} class="text-[11px] text-zinc-500 dark:text-zinc-400">
+              <Text style={{ fontFamily: mono }} class="text-[11px] text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
                 Zero-JS · Iced 0.14
               </Text>
             </Show>

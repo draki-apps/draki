@@ -500,8 +500,30 @@ class DrakiAppDriver:
         if self.client is None or not self.is_running:
             return metrics
 
-        # Allow a brief beat so the final visual state lands in at least 2-3 frames.
-        time.sleep(0.35)
+        # Let any trailing transition/layout settle and flush at least 2 fresh frames
+        # after the final assertion so record_stop never cuts off the last visual update.
+        try:
+            self.wait_until_layout_stable(
+                timeout=3.0,
+                min_wait=0.0,
+                raise_on_timeout=False,
+                require_frame_advance=(self.engine == "iced"),
+            )
+        except Exception:
+            pass
+
+        try:
+            baseline_frames = int(self.client.snapshot().get("recorder", {}).get("frame_count", 0))
+            target_frames = baseline_frames + 2
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                cur_frames = int(self.client.snapshot().get("recorder", {}).get("frame_count", 0))
+                if cur_frames >= target_frames:
+                    break
+                time.sleep(0.08)
+        except Exception:
+            time.sleep(0.35)
+
         snap = self.client.command({"type": "record_stop"})
         rec = snap.get("recorder", {})
         metrics.frame_count = int(rec.get("frame_count", 0))

@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use draki_devtools::{
@@ -559,9 +559,43 @@ pub fn wrap_frame_bounds_scope_synced<'a, M: 'a>(
     })
 }
 
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+#[inline]
+fn fnv1a_u32(mut hash: u64, val: u32) -> u64 {
+    for byte in val.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn hash_layout_node(node: &iced::advanced::layout::Node, mut hash: u64) -> u64 {
+    let b = node.bounds();
+    hash = fnv1a_u32(hash, b.x.to_bits());
+    hash = fnv1a_u32(hash, b.y.to_bits());
+    hash = fnv1a_u32(hash, b.width.to_bits());
+    hash = fnv1a_u32(hash, b.height.to_bits());
+    let children = node.children();
+    hash = fnv1a_u32(hash, children.len() as u32);
+    for child in children {
+        hash = hash_layout_node(child, hash);
+    }
+    hash
+}
+
+#[inline]
+fn layout_tree_hash(node: &iced::advanced::layout::Node) -> u64 {
+    hash_layout_node(node, FNV_OFFSET_BASIS)
+}
+
 #[derive(Debug, Default)]
 struct FrameBoundsScopeState {
     last_max_size: Option<iced::Size>,
+    latest_layout_hash: u64,
+    last_drawn_layout_hash: AtomicU64,
+    has_drawn_layout: AtomicBool,
 }
 
 struct FrameBoundsScope<'a, M> {
@@ -604,15 +638,28 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
     ) -> iced::advanced::layout::Node {
         let state = tree.state.downcast_mut::<FrameBoundsScopeState>();
         let max_size = limits.max();
+        let mut dirty = false;
         if state.last_max_size != Some(max_size) {
             let had_previous = state.last_max_size.replace(max_size).is_some();
-            if had_previous && let Some(sync) = self.sync {
-                sync.mark_dirty();
+            if had_previous {
+                dirty = true;
             }
         }
-        self.content
+        let node = self
+            .content
             .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+            .layout(&mut tree.children[0], renderer, limits);
+        let layout_hash = layout_tree_hash(&node);
+        state.latest_layout_hash = layout_hash;
+        if state.has_drawn_layout.load(Ordering::Acquire)
+            && state.last_drawn_layout_hash.load(Ordering::Acquire) != layout_hash
+        {
+            dirty = true;
+        }
+        if dirty && let Some(sync) = self.sync {
+            sync.mark_dirty();
+        }
+        node
     }
 
     fn operate(
@@ -698,6 +745,11 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
             viewport,
         );
         self.hub.commit_frame_nodes();
+        let state = tree.state.downcast_ref::<FrameBoundsScopeState>();
+        state
+            .last_drawn_layout_hash
+            .store(state.latest_layout_hash, Ordering::Release);
+        state.has_drawn_layout.store(true, Ordering::Release);
         if let Some(sync) = self.sync {
             sync.mark_drawn_generation(self.view_hub_gen);
         }
@@ -1569,5 +1621,83 @@ mod tests {
             .clean_token(&hub)
             .expect("clean after draining command, rebuilding view, and drawing");
         assert!(sync.is_clean_at(&hub, tok3));
+    }
+
+    #[test]
+    fn surface_sync_catches_internal_layout_change_and_allows_steady_relayout() {
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+
+        let hub = DevToolsHub::new("iced", "Internal Layout Sync Test", "{}");
+        let sync = IcedSurfaceSync::default();
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let viewport = iced::Rectangle::with_size(iced::Size::new(640.0, 400.0));
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size());
+
+        let build_view = |sidebar_w: f32| -> iced::Element<'_, ()> {
+            let sidebar = iced::widget::Space::new()
+                .width(iced::Length::Fixed(sidebar_w))
+                .height(iced::Length::Fill);
+            let body = iced::widget::text("Draki Iced");
+            wrap_frame_bounds_scope_synced(
+                iced::widget::row![sidebar, body].spacing(12).into(),
+                &hub,
+                &sync,
+            )
+        };
+
+        let mut root1 = build_view(191.0);
+        let mut tree = Tree::new(&root1);
+        let node1 = root1.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        root1.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Light,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&node1),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let tok1 = sync.clean_token(&hub).expect("clean after initial draw");
+
+        // Steady-state AboutToWait view + diff + layout at identical child bounds stays clean.
+        let mut root_steady = build_view(191.0);
+        tree.diff(root_steady.as_widget());
+        let _ = root_steady.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert!(sync.is_clean_at(&hub, tok1));
+
+        // Internal child layout shift (e.g. Collapsible settling 191px -> 236px at same outer
+        // viewport limits) marks surface dirty during layout BEFORE pre-draw screenshot runs.
+        let mut root_shifted = build_view(236.0);
+        tree.diff(root_shifted.as_widget());
+        let node_shifted = root_shifted
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(sync.clean_token(&hub), None);
+        assert!(!sync.is_clean_at(&hub, tok1));
+
+        // Subsequent RedrawRequested draw repopulates text paragraphs and restores clean state.
+        root_shifted.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Light,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&node_shifted),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let tok2 = sync.clean_token(&hub).expect("clean after settled draw");
+        assert_ne!(tok2, tok1);
+
+        // Steady-state relayout at the new 236px width remains clean.
+        let mut root_settled = build_view(236.0);
+        tree.diff(root_settled.as_widget());
+        let _ = root_settled.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert!(sync.is_clean_at(&hub, tok2));
     }
 }

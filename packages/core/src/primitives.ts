@@ -123,6 +123,7 @@ export interface MotionProps {
   when?: BoolInput;
   clip?: boolean;
   unmountOnExit?: boolean;
+  skipInitialEnter?: boolean;
   layout?: boolean;
   layoutId?: string;
   transition?: MotionTransition;

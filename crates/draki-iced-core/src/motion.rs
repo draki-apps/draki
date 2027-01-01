@@ -298,7 +298,10 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         let when_changed = state.controller.set_active_when(self.config, self.active_when)
             || std::mem::take(&mut state.pending_retarget);
         let (redraw_when, relayout_when) = state.sync_retarget(when_changed, self.config, now);
-        if redraw_when {
+        if redraw_when || (state.controller.is_animating() && state.last_tick.is_none()) {
+            if state.last_tick.is_none() {
+                state.last_tick = Some(now);
+            }
             shell.request_redraw();
         }
         if relayout_when {

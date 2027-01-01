@@ -90,6 +90,7 @@ export interface DevToolsMotionSpec {
   spring?: { stiffness: number; damping: number; mass: number };
   clip?: boolean;
   unmountOnExit?: boolean;
+  skipInitialEnter?: boolean;
   layout?: boolean;
   layoutId?: string;
   hasKeyframes: boolean;
@@ -587,6 +588,7 @@ function collectMotionSpec(
     ...(spec.spring ? { spring: { ...spec.spring } } : {}),
     ...(spec.clip ? { clip: true } : {}),
     ...(spec.unmount_on_exit ? { unmountOnExit: true } : {}),
+    ...(spec.skip_initial_enter ? { skipInitialEnter: true } : {}),
     ...(spec.layout ? { layout: true } : {}),
     ...(spec.layout_id ? { layoutId: spec.layout_id } : {}),
     hasKeyframes: Boolean(spec.keyframes && spec.keyframes.length > 0),

@@ -169,6 +169,29 @@ describe("@draki/ui shadcn component library", () => {
 
     assert.equal(ir.tag, "Stack");
     assert.equal(ir.children.length, 2);
+    const dialogShow = ir.children[1];
+    assert.equal(dialogShow?.kind, "node");
+    if (dialogShow?.kind === "node") {
+      // Walk down to Motion inside Modal -> ensure outer Modal card wrapper has no opaque bg,
+      // while Motion carries non-collapsed initial opacity (0.01) and owns the opaque card Container.
+      const findTag = (n: typeof ir, tag: string): typeof ir | undefined => {
+        if (n.tag === tag) return n;
+        for (const ch of n.children) {
+          if (ch.kind === "node") {
+            const found = findTag(ch.node, tag);
+            if (found) return found;
+          }
+        }
+        return undefined;
+      };
+      const motionNode = findTag(dialogShow.node, "Motion");
+      assert.ok(motionNode && motionNode.props.motion?.kind === "motion");
+      assert.equal(motionNode.props.motion.initial.opacity, 0.01);
+      const innerCard = motionNode.children[0];
+      assert.ok(innerCard?.kind === "node" && innerCard.node.tag === "Container");
+      assert.equal(innerCard.node.props.bg?.kind, "color");
+      assert.deepEqual(innerCard.node.props.border_width, { kind: "number", value: 1 });
+    }
   });
 
   test("lowers shadcn ChartCard, LineChart, AreaChart, BarChart, DonutChart, and Sparkline", () => {

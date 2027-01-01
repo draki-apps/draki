@@ -162,6 +162,7 @@ export interface IrMotionSpec {
   spring?: MotionSpringSpec;
   clip?: boolean;
   unmount_on_exit?: boolean;
+  skip_initial_enter?: boolean;
   layout?: boolean;
   layout_id?: string;
   keyframes?: ResolvedMotionPose[];

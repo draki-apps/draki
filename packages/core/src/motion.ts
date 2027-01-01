@@ -41,6 +41,7 @@ export const MOTION_PRIMITIVE_SPEC: PrimitiveSpec = {
     "when",
     "clip",
     "unmount_on_exit",
+    "skip_initial_enter",
     "layout",
     "layout_id",
   ]),
@@ -364,6 +365,15 @@ export function lowerMotionProps(
       prop: "unmountOnExit",
     });
   }
+  if (
+    rawProps.skipInitialEnter !== undefined &&
+    typeof rawProps.skipInitialEnter !== "boolean"
+  ) {
+    throw new StaticEvalError(`<Motion skipInitialEnter={...}> must be a boolean.`, {
+      tag: "Motion",
+      prop: "skipInitialEnter",
+    });
+  }
   if (rawProps.layout !== undefined && typeof rawProps.layout !== "boolean") {
     throw new StaticEvalError(`<Motion layout={...}> must be a boolean.`, {
       tag: "Motion",
@@ -453,6 +463,7 @@ export function lowerMotionProps(
     exit?.height !== undefined;
   const clip = rawProps.clip !== undefined ? (rawProps.clip as boolean) : animatesSize;
   const unmountOnExit = rawProps.unmountOnExit === true;
+  const skipInitialEnter = rawProps.skipInitialEnter === true;
   const layout = rawProps.layout === true;
   const layoutId =
     typeof rawProps.layoutId === "string" ? rawProps.layoutId.trim() : undefined;
@@ -484,6 +495,7 @@ export function lowerMotionProps(
       ...(spring ? { spring } : {}),
       ...(clip ? { clip: true } : {}),
       ...(unmountOnExit ? { unmount_on_exit: true } : {}),
+      ...(skipInitialEnter ? { skip_initial_enter: true } : {}),
       ...(layout ? { layout: true } : {}),
       ...(layoutId ? { layout_id: layoutId } : {}),
       ...(keyframes ? { keyframes } : {}),

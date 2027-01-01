@@ -286,7 +286,7 @@ export function KitSidebarItem({
   const inner = (
     <Row class="w-full gap-2.5 items-center">
       {icon ? icon : null}
-      <Text data-active={active} class="text-[13px] font-medium">
+      <Text data-active={active} class="text-[13px] font-medium whitespace-nowrap">
         {children}
       </Text>
       <Spacer />

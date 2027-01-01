@@ -29,6 +29,7 @@ Feature: App Router, Collapsible Sidebar, Parallel Slot, and Theme Switching
     And I click "toggle-sidebar-btn"
     Then the width of "sidebar-panel" should be larger than recorded
     And "nav-forms" should be visible
+    When I wait for the layout to stabilize
 
   Scenario: Dynamic route params, query strings, and DevTools history navigation work
     Given the showcase application is running

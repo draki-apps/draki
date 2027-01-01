@@ -46,6 +46,9 @@ pub struct MotionConfig {
     pub clip: bool,
     /// When `true`, collapses/unmounts the child once the `exit` transition settles.
     pub unmount_on_exit: bool,
+    /// Start directly settled at `animate` when mounted with `active_when == true`, while
+    /// preserving `initial`/`exit` for subsequent interactive open/close transitions.
+    pub skip_initial_enter: bool,
     /// Optional 65-sample baked keyframe pose track.
     pub keyframes: Option<&'static [MotionPose; 65]>,
     /// Enable FLIP layout animation when element bounds change across frames.
@@ -68,6 +71,7 @@ impl Default for MotionConfig {
             reverse: false,
             clip: false,
             unmount_on_exit: false,
+            skip_initial_enter: false,
             keyframes: None,
             layout: false,
             layout_id: None,
@@ -142,7 +146,11 @@ impl MotionController {
     /// Constructs a new controller synchronized with the initial `active_when` state.
     pub fn new(config: MotionConfig, active_when: bool) -> Self {
         let (start_pose, target_pose, phase) = if active_when {
-            (config.initial, config.animate, MotionPhase::Entering)
+            if config.skip_initial_enter {
+                (config.animate, config.animate, MotionPhase::Active)
+            } else {
+                (config.initial, config.animate, MotionPhase::Entering)
+            }
         } else {
             // Start already collapsed/inactive on initial mount when `when={false}` so
             // hidden sidebars/modals don't flash open on first paint.
@@ -1108,5 +1116,64 @@ mod tests {
             huge.x,
             precise.x
         );
+    }
+
+    #[test]
+    fn skip_initial_enter_starts_at_animate_when_active_but_still_animates_on_toggle() {
+        let _g = AnimDebugGuard::lock();
+        let cfg = MotionConfig {
+            initial: MotionPose {
+                width: Some(64.0),
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                width: Some(236.0),
+                ..MotionPose::IDENTITY
+            },
+            exit: Some(MotionPose {
+                width: Some(64.0),
+                ..MotionPose::IDENTITY
+            }),
+            driver: TransitionDriver::Spring(SpringParams::SIDEBAR),
+            clip: true,
+            skip_initial_enter: true,
+            ..MotionConfig::default()
+        };
+
+        // Mounted open (`active_when == true`) starts settled at 236px without boot relayout jitter.
+        let mut open_ctrl = MotionController::new(cfg, true);
+        assert_eq!(open_ctrl.current_pose().width, Some(236.0));
+        assert_eq!(open_ctrl.phase(), MotionPhase::Active);
+        assert!(!open_ctrl.is_animating());
+
+        // Interactive collapse still animates smoothly via spring down to 64px.
+        assert!(open_ctrl.set_active_when(cfg, false));
+        assert_eq!(open_ctrl.phase(), MotionPhase::Exiting);
+        assert!(open_ctrl.is_animating());
+        for _ in 0..240 {
+            if !open_ctrl.tick(cfg, 1.0 / 60.0) {
+                break;
+            }
+        }
+        assert_eq!(open_ctrl.current_pose().width, Some(64.0));
+        assert_eq!(open_ctrl.phase(), MotionPhase::Exited);
+
+        // Interactive expand animates smoothly via spring back to 236px.
+        assert!(open_ctrl.set_active_when(cfg, true));
+        assert_eq!(open_ctrl.phase(), MotionPhase::Entering);
+        assert!(open_ctrl.is_animating());
+        for _ in 0..240 {
+            if !open_ctrl.tick(cfg, 1.0 / 60.0) {
+                break;
+            }
+        }
+        assert_eq!(open_ctrl.current_pose().width, Some(236.0));
+        assert_eq!(open_ctrl.phase(), MotionPhase::Active);
+
+        // Mounted closed (`active_when == false`) still starts settled at 64px.
+        let closed_ctrl = MotionController::new(cfg, false);
+        assert_eq!(closed_ctrl.current_pose().width, Some(64.0));
+        assert_eq!(closed_ctrl.phase(), MotionPhase::Exited);
+        assert!(!closed_ctrl.is_animating());
     }
 }
